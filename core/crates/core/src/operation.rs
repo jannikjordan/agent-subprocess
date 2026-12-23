@@ -752,7 +752,9 @@ async fn execute(
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
         return Box::pin(claude_session::app_tools::run(
-            request, config, &cwd, (&mut state.decoder, &mut state.private_file), state.writer, stop, deadline,
+            request, config, &cwd,
+            (&mut state.decoder, &mut state.auth_source, &mut state.private_file),
+            state.writer, stop, deadline,
         )).await;
     }
     let selection = match &opt_in {

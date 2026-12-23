@@ -257,7 +257,11 @@ impl Connection<'_> {
         frame: &Value,
     ) -> Result<bool> {
         if self.failed {
-            // The relay refuses every call by now. The checks are over.
+            // The relay refuses every call by now. Only the account evidence
+            // can still change.
+            if contradicts_account(frame) {
+                self.events.account(Evidence::revoke);
+            }
             let mut replies = Vec::new();
             let app = self.app.as_mut().expect("app session");
             let relayed = app.guard.relay(frame, &mut replies).unwrap_or(true);
@@ -272,6 +276,8 @@ impl Connection<'_> {
         let mut replies = Vec::new();
         let app = self.app.as_mut().expect("app session");
         let step = app.guard.receive(frame, &mut replies);
+        self.events
+            .account(|account| observe_account(account, frame, step.as_ref().ok()));
         self.send_all(replies)?;
         self.publish_app_calls().await?;
         step

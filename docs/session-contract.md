@@ -127,7 +127,7 @@ support. [Negotiation](protocol.md#versioning)
 | `cache_write_input_tokens` | Input tokens written to cache |
 | `output_tokens` | Output tokens as counted by the provider |
 | `reasoning_tokens` | Reasoning output tokens, when reported |
-| `turns` | Native turns attributable to the run |
+| `turns` | Native turns attributable to the run or submitted prompt |
 | `tool_calls` | Tool invocations on routes with complete accounting |
 
 A zero is a reading and `None` is unknown. Follow the
@@ -496,6 +496,26 @@ policy value, plus a qualified manual route. The SDK consumes policy receipts
 without an iterator and rejects competing manual run replies. See
 [configured run policies](configured-runs.md#optional-approval-policies) for
 request settings, bounds and mixed-version refusals.
+
+### Interactive turn usage
+
+`TurnFinished.usage_summary` and `UsageUpdate.usage_summary` carry the
+same optional `RunUsage` type as one-shot runs. Use `turn_id` to associate
+a reading with its turn and replace older readings when a new one arrives.
+The terminal summary is available independently of intermediate updates.
+A late Codex update can revise the reading for an already finished turn.
+The original `TurnFinished` remains immutable. Failed and interrupted
+turns may have partial counts. An absent summary means usage is unknown
+or the core predates `turn_usage`. The legacy `UsageUpdate.usage` dictionary
+still carries provider counters, which are cumulative for Codex.
+
+Check `list_providers(operation="interactive")` and
+`feature_status(operation="interactive", ...)` for the `turn_usage` status
+on the selected route. An unavailable status means the route has no passing
+live receipt. Events on that route can still carry a summary. For app-only
+sessions, pass `selected=("turn_usage",)`. The `turn_usage` entry then follows
+the profile's `app_tools` entry.
+[Provider accounting](providers.md#interactive-turn-usage)
 
 ### Turns and approvals
 
@@ -888,6 +908,25 @@ Each event has a run ID, a provider, a kind and a per-run sequence number.
 Sequence gives the order observed by the library. The event stream ends with
 one `finished` event carrying a `RunResult`, including when startup fails.
 
+`event.run_id` is the correlation ID of the run. It is the same on every
+event, including each answer delta and snapshot, and equals
+`Session.run_id` and `RunResult.run_id`. An application that merges several
+runs into one stream routes text by this ID. `sequence` orders events within
+one run only. Chat events carry a `turn_id` instead.
+
+Which runs stream text depends on the route:
+
+| Route | Live answer text |
+| --- | --- |
+| Restricted Codex run | Complete snapshots only, because `codex exec --json` reports finished messages |
+| Restricted or app-only Claude run | Deltas, then a snapshot |
+| Configured Codex run | Snapshots. With [`answer_deltas=True`](#answer-deltas), deltas and then a snapshot |
+| Configured Claude run | Snapshots. With `answer_deltas=True`, deltas and then a snapshot |
+| Codex or Claude [chat](#turns-and-approvals), and app-only sessions | Deltas, then a snapshot |
+
+To stream Codex text, use a [configured run](configured-runs.md) with
+`answer_deltas=True` or a chat. Restricted Codex runs refuse the selector.
+
 | Event | Meaning |
 | --- | --- |
 | `started` | The managed launch is active. Native session metadata can arrive later. |
@@ -898,7 +937,8 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `app_tool` | Call, result or denial of an app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
 
-`RunResult.auth_source` and `ProviderInfo.auth_source` have type
+`RunResult.auth_source`, `SessionResult.auth_source` and
+`ProviderInfo.auth_source` have type
 `AuthSource | None`. `AuthSource` is the literal union of
 `"subscription"` and `"api_key"`. Older cores and routes without
 verified evidence yield `None`. See [authentication source](providers.md#authentication-source)

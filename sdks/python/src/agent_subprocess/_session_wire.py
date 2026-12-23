@@ -14,6 +14,7 @@ from ._wire import (
     Field,
     Hello,
     WireError,
+    _AUTH_SOURCE,
     _argv,
     _bad_frame,
     _bad_request,
@@ -36,6 +37,7 @@ from ._wire import (
     _one_of,
     _provider,
     _RUN_ID,
+    _USAGE_SUMMARY,
     _validate,
     _whole,
     _working_directory,
@@ -189,6 +191,7 @@ _COMMANDS = {
             ),
             required=False,
         ),
+        "usage_summary": _USAGE_SUMMARY,
         "next_mode": Field(_IDENTIFIER, required=False),
     },
     "interrupt": {},
@@ -348,7 +351,7 @@ _DATA = {
         },)),
         "truncated": _TRUNCATED,
     },
-    "usage": {"usage": _USAGE},
+    "usage": {"usage": _USAGE, "usage_summary": _USAGE_SUMMARY},
     "title": _TITLE,
     "notice": {
         "reason": Field(_one_of(*tables.NOTICE_REASONS)),
@@ -361,6 +364,7 @@ _DATA = {
     },
     "turn_finished": {
         "outcome": Field(_one_of(*tables.TURN_OUTCOMES)), "error": _ERROR,
+        "usage_summary": _USAGE_SUMMARY,
         "next_mode": Field(_one_of(*tables.PLAN_EXIT_MODES), required=False),
     },
 }
@@ -396,7 +400,7 @@ _EVENT = {
 _FINISHED = {
     "session": Field(_is_object, inner={
         **_IDENTITY, "status": Field(_one_of(*tables.SESSION_STATUSES)),
-        "error": _ERROR, "native_session_id": _NATIVE,
+        "error": _ERROR, "native_session_id": _NATIVE, "auth_source": _AUTH_SOURCE,
     }),
     "result": _FORBIDDEN,
     "providers": _FORBIDDEN,

@@ -705,22 +705,32 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     admission_names = ("usage_headroom", "image_input")
     retention = "resume" if resume else session
 
+    def turn_usage_verified(profile, keep, mode):
+        return f"turn_usage/{profile}/{keep}/{mode}" in facts.get("evidence", ())
+
     if permissions == "app_tools":
         interactive = operation == "interactive"
         base_bit = "interactive_app_tools" if interactive else "app_tools"
         required = ("interactive", "interactive_ephemeral", base_bit) if interactive else (base_bit,)
         route = "session" if interactive else "run"
+        # Applications unpack the profile's single entry, so a part appears on request.
+        parts = (*_APP_TOOLS_PARTS, "turn_usage") if interactive else tuple(_APP_TOOLS_PARTS)
+        foreign = set(selected) - set(parts)
 
-        def app_status(name, bit):
-            problem, minimum = facts.get(name, (None, None))
+        def app_status(name):
+            bit = base_bit if name == "app_tools" else name
+            source = "app_tools" if name == "turn_usage" else name
+            problem, minimum = facts.get(source, (None, None))
             reason = "unqualified_platform"
+            if name == "turn_usage" and problem is None and not turn_usage_verified(permissions, retention, approval_mode):
+                problem, minimum = "Turn usage has no live evidence for this route.", None
             if info.provider != "claude":
                 problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
-            elif retention != "ephemeral" or set(selected) - set(_APP_TOOLS_PARTS) or native_tools or approval_mode != "ask":
+            elif retention != "ephemeral" or foreign or native_tools or approval_mode != "ask":
                 problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
             elif not all(item in hello for item in (*required, bit)):
                 problem, reason = f"Upgrade the SDK and bundled core together for {bit} support.", "worker"
-            elif name not in facts:
+            elif source not in facts:
                 problem, reason = f'Request a provider inventory with operation="{operation}".', "missing_inventory"
             elif minimum is not None:
                 reason = "candidate"
@@ -732,9 +742,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
             )
 
-        # Applications unpack the profile's single entry, so a part appears on request.
-        parts = (app_status(name, name) for name in _APP_TOOLS_PARTS if name in selected)
-        return (app_status("app_tools", base_bit), *parts)
+        return tuple(app_status(name) for name in ("app_tools", *(part for part in parts if part in selected)))
 
     def admission_status(name):
         combination = set(selected) | {name}
@@ -849,6 +857,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                         return failed
                 if "approval_policy" not in hello:
                     return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
+        if "turn_usage" in names:
+            if "turn_usage" not in hello:
+                return "core_error", "Upgrade the SDK and bundled core together for turn usage."
+            if (operation != "interactive" or tools or set(names) & {"auto_approve", "auto_deny"}
+                    or not turn_usage_verified(profile, keep, approval_mode)):
+                return "unsupported_setting", "Turn usage has no live evidence for this route."
         if operation == "run" and any(x in names for x in ("auto_approve", "auto_deny")) and "approval_policy" not in hello:
             return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
@@ -978,6 +992,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                     reason="unsupported_route", live_verified=False,
                 ))
             continue
+        if name == "turn_usage" and operation != "interactive":
+            continue
         if name in ("model_catalog", "codex_model_aliases"):
             if operation == "run":
                 checks.append(model_status(name))
@@ -990,7 +1006,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             checks.append(FeatureStatus(name, False, "unsupported_setting",
                                         "This combination has no verified admission route.", live_verified=False))
             continue
-        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns")):
+        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns", "turn_usage")):
             checks.append(native_status(name, (*selected, name), tools))
             continue
         failed = evaluate((*selected, name))
@@ -1001,7 +1017,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
         checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
-                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None))
+                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None,
+                                    live_verified=failed is None if name == "turn_usage" else None))
     if operation == "run" or tools:
         for name in _NATIVE_RULES["tools"]:
             if set(selected) & set(admission_names):

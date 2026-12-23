@@ -183,10 +183,6 @@ class AppToolsTest(unittest.TestCase):
         self.assertEqual(finished.result.tool_inventory.native_tools, ())
         self.assertIsNone(finished.result.auth_source)
 
-    def test_auth_source_deferral_is_documented(self):
-        providers = (REPOSITORY / "docs/providers.md").read_text(encoding="utf-8")
-        self.assertIn("App-tool runs currently return `None` for `auth_source`.", providers)
-
     def test_rejects_unsolicited_terminal_inventory(self):
         inbound = InboundFrames("run", "claude")
         self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["tool_inventory"])
@@ -247,6 +243,23 @@ class AppToolsTest(unittest.TestCase):
         object.__setattr__(info, "_hello_features", ("app_tools",))
         _, worker = info.feature_status(operation="run", permissions="app_tools", selected=parts[:1])
         self.assertEqual((worker.available, worker.reason), (False, "worker"))
+
+    def test_turn_usage_is_a_selected_part_of_sessions_only(self):
+        info = ProviderInfo("claude")
+        object.__setattr__(info, "_hello_features", (
+            "app_tools", "interactive", "interactive_ephemeral", "interactive_app_tools", "turn_usage",
+        ))
+        profile = ("app_tools", (None, "2.1.353"))
+        selectors = dict(permissions="app_tools", session="ephemeral", selected=("turn_usage",))
+        for evidence, available in (((), False), (("turn_usage/app_tools/ephemeral/ask",), True)):
+            with self.subTest(available=available):
+                facts = (profile, ("evidence", evidence))
+                object.__setattr__(info, "_feature_checks", (("interactive", facts), ("run", facts)))
+                statuses = info.feature_status(operation="interactive", **selectors)
+                self.assertEqual([(item.name, item.available, item.live_verified) for item in statuses],
+                                 [("app_tools", True, True), ("turn_usage", available, available)])
+                run, = info.feature_status(operation="run", **selectors)
+                self.assertEqual((run.name, run.available, run.reason), ("app_tools", False, "unsupported_combination"))
 
 
 class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
@@ -339,6 +352,8 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
             codex, claude = await client.list_providers(operation="interactive")
         selectors = dict(operation="interactive", permissions="app_tools", session="ephemeral")
         app, = claude.feature_status(**selectors)
+        _, usage = claude.feature_status(**selectors, selected=("turn_usage",))
+        self.assertEqual((usage.name, usage.available, usage.live_verified), ("turn_usage", False, False))
         self.assertEqual((app.available, app.reason, app.live_verified), (False, "unqualified_platform", False))
         self.assertIn("pending live qualification", app.message)
         denied, = codex.feature_status(**selectors)

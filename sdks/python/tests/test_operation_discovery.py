@@ -132,7 +132,7 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan',
                           'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage',
                           'run_usage', 'live_usage', 'max_turns')
-        a = entry()
+        a = entry(bits=(*BITS, "turn_usage"))
         run = statuses(a)
         self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases',
                                      'web_search', 'web_fetch', 'image_generation',
@@ -142,11 +142,20 @@ class OperationDiscoveryTest(unittest.TestCase):
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))
         chat = a.feature_status(operation='interactive', session='ephemeral')
-        self.assertEqual(tuple(x.name for x in chat), expected_names)
+        self.assertEqual(tuple(x.name for x in chat), (*expected_names[:-1], "turn_usage", "max_turns"))
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
                                                 'run_usage', 'live_usage', 'max_turns'})
+
+        facts = dict(a._feature_checks)
+        interactive = dict(facts["interactive"])
+        interactive["evidence"] += ("turn_usage/user_cli/persistent/ask",)
+        object.__setattr__(a, "_feature_checks", (("interactive", tuple(interactive.items())),))
+        for retention in ("persistent", "ephemeral"):
+            status = next(item for item in a.feature_status(operation="interactive", session=retention)
+                          if item.name == "turn_usage")
+            self.assertEqual((status.available, status.live_verified), (retention == "persistent",) * 2)
 
     def test_named_app_servers_require_the_app_tools_profile(self):
         for operation in ("run", "interactive"):

@@ -298,6 +298,7 @@ class SessionOperation:
         return Finished(SessionResult(
             record["session_ref"], record["provider"], record["status"],
             None if error is None else SessionFailure(**error), record["native_session_id"],
+            auth_source=record.get("auth_source"),
         ))
 
 

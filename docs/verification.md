@@ -64,6 +64,40 @@ versions identify the runs.
 - Configuration: on Linux and Windows, trust was granted and revoked through
   the SDK, and the Codex `config.toml` hash matched before and after.
 
+## Authentication source qualification
+
+`tests/test_live_auth_source.py` checks the reported category on a machine
+that is signed in with subscriptions. It uses Haiku and `gpt-6-luna` at low
+effort and prints only statuses and categories. The chat and configured rows
+need a scratch workspace that both CLIs already trust.
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core" \
+AGENT_SUBPROCESS_LIVE_AUTH_SOURCE=1 \
+AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE=/path/to/trusted/workspace \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_auth_source
+```
+
+All rows passed on December 23, 2026 on macOS 27.2 (arm64) with a debug core,
+Claude Code 2.1.357 and Codex CLI 0.180.0.
+
+| Row | Claude | Codex |
+| --- | --- | --- |
+| Inventory | `subscription` | `subscription` |
+| Restricted `prompt_only` run | `subscription` | `subscription` |
+| Configured run | `subscription` | `subscription` |
+| App-only run | `subscription` | Not available |
+| Ephemeral app-only session, one turn | `subscription` | Not available |
+| Ephemeral chat, one turn | `None`, as documented | `subscription` |
+
+On the same day and host, Claude Code 2.1.357 started with a synthetic
+`ANTHROPIC_AUTH_TOKEN` and no prompt. Its `initialize` reply still described the
+stored subscription and named no token source. Claude chat therefore reports no
+category.
+
+The rows have not run on Linux or Windows. API-key accounts, account changes
+and late contradictions are covered with fake CLIs only.
+
 ## Library checks
 
 Use synthetic child processes and event fixtures so the normal test suite
@@ -147,6 +181,8 @@ core and the fake CLI and cover:
 - the unit tests;
 - every conformance case in `protocol/conformance`, run through a Rust
   harness that acts as a minimal SDK;
+- whole runs and sessions on a core with a 768 KiB main thread stack, because
+  Windows reserves only 1 MiB and debug builds use far more than release builds;
 - the fault tests in `core/crates/core/tests/faults.rs`, which also cover
   handshake and frame cap cases.
 
@@ -1389,7 +1425,8 @@ Claude run (`thread 'main' has overflowed its stack`), which the SDK
 reported as `core_error`. A copy of the debug core with a 64 MiB stack
 reserve in its PE header passed the same runs, and the release core with
 the default stack passed a configured Claude text run. The restricted runs
-and the configured Codex runs were unaffected.
+and the configured Codex runs were unaffected. The overflow was fixed on
+December 23, 2026.
 
 Configured Codex close diagnostic: the Windows core refuses diagnostic
 arguments, as the previous section states. Running it with
@@ -1706,6 +1743,40 @@ aborted result. In the next turn Haiku called ping before lookup, and both
 calls belonged to the new prompt. The seven rows also passed on macOS 26.6.1
 (arm64) with 2.1.354 and on Windows 11 (x64) with 2.1.353, on the same
 qualification build as the run rows.
+
+## Interactive turn usage qualification
+
+Opt-in checks in `tests/test_live_turn_usage.py` compare SDK summaries with
+native counters. Set `AGENT_SUBPROCESS_LIVE_TURN_USAGE=1`, the absolute
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` and
+`AGENT_SUBPROCESS_LIVE_SESSION_CODEX` paths, and
+`AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a pre-trusted scratch workspace
+with a readable file. The app-only row needs an app-session qualification
+build. Rows use Haiku or gpt-6-luna with low effort. The recorder saves numeric
+observations, and the tests print counts, booleans and outcomes. Add a route
+receipt after its row passes. Installed help was checked with Codex CLI
+0.179.0 and Claude Code 2.1.353.
+
+On December 22, 2026, every row compared five turns with the native
+counters: two with a tool call, one interrupted at an approval, the next
+one, and one after a cold resume. App-only rows compared two turns with one
+app call each.
+
+| Route | macOS arm64 | Linux x86-64 | Windows x64 |
+| --- | --- | --- | --- |
+| Claude, persistent `ask` | Passed | Passed | Passed |
+| Claude app tool session | Passed | Passed | Passed |
+| Codex, persistent `ask` | Passed | Passed | Open |
+
+Claude Code was 2.1.353 (2.1.354 for the macOS app session) and Codex CLI
+0.179.0. On Windows with Codex CLI 0.178.0, the row failed twice: over SSH
+its shell tool did not run, and in a desktop session the recorder saw no
+usage sample for the turn after the interrupt. The SDK reported that turn
+as unknown, and the row stays open. Ephemeral `user_cli` sessions and other
+approval modes have not run.
+
+[Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
+[Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
 
 ## Subscription usage guard
 

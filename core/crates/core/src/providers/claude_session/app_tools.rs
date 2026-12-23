@@ -15,7 +15,8 @@ use fence::Fence;
 use guard::{Guard, Step};
 use relay::Relay;
 
-use super::{STORE_FAILURE, codec, configured, read_failure};
+use super::{STORE_FAILURE, codec, configured, read_failure, result_failure};
+use crate::auth::Evidence;
 use crate::claims::Store;
 use crate::compat::{HelpCache, Installation};
 use crate::failure::{Failure, Result};
@@ -848,7 +849,11 @@ pub(crate) async fn run(
     config: &Config,
     cwd: &Path,
     // The caller drops the file after it has settled every process of the run.
-    (decoder, private_file): (&mut Decoder, &mut Option<PrivateFile>),
+    (decoder, auth_source, private_file): (
+        &mut Decoder,
+        &mut Option<crate::auth::AuthSource>,
+        &mut Option<PrivateFile>,
+    ),
     writer: &Writer,
     stop: &Stop,
     deadline: Instant,
@@ -873,6 +878,8 @@ pub(crate) async fn run(
     let fence = Fence::new(stop.clone(), deadline);
     // Whether the server was already lost when Claude's exchange ended.
     let lost = Cell::new(false);
+    let mut account = Evidence::default();
+    let evidence = &mut account;
     let (command, store, fence, lost) = (&command, &store, &fence, &lost);
     let claude = |links| async move {
         let (relay, replies) = connect(config, fence, links, stop, startup).await?;
@@ -881,6 +888,7 @@ pub(crate) async fn run(
             request,
             writer,
             decoder,
+            account: evidence,
             stop,
             deadline,
             startup,
@@ -915,7 +923,9 @@ pub(crate) async fn run(
         )
         .await
     };
-    match beside_servers(config, cwd, fence, writer, startup, claude).await {
+    let ended = beside_servers(config, cwd, fence, writer, startup, claude).await;
+    *auth_source = account.source();
+    match ended {
         // The app must survive until Claude settled, also after the final answer.
         (Err(_), Ok(())) => Err(server_error(true).into()),
         // Claude's later complaint is then only a consequence. A server that
@@ -977,6 +987,7 @@ struct Turn<'a> {
     request: &'a RunFrame,
     writer: &'a Writer,
     decoder: &'a mut Decoder,
+    account: &'a mut Evidence,
     stop: &'a Stop,
     deadline: Instant,
     startup: Instant,
@@ -1110,7 +1121,9 @@ impl Turn<'_> {
                         return self.stdout_closed();
                     };
                     let mut answers = Vec::new();
-                    let step = self.guard.receive(&frame, &mut answers)?;
+                    let step = self.guard.receive(&frame, &mut answers);
+                    observe_account(self.account, &frame, step.as_ref().ok());
+                    let step = step?;
                     if frame["type"] == "result" && matches!(step, Step::Record) {
                         // This process gets no second turn.
                         answers.extend(self.guard.end_writes());
@@ -1222,6 +1235,27 @@ fn count_informational(kind: &str, ignored: &mut u32) -> Result<()> {
         return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
     }
     Ok(())
+}
+
+/// The status check admitted a subscription, and a checked `system/init` shows
+/// that this process uses it.
+fn observe_account(account: &mut Evidence, frame: &Value, step: Option<&Step>) {
+    if contradicts_account(frame) {
+        account.revoke();
+    } else if matches!(step, Some(Step::Opened(_))) {
+        account.confirm(None);
+    }
+}
+
+/// Whether Claude reports an API key or rejects the sign-in, in any phase.
+fn contradicts_account(frame: &Value) -> bool {
+    let failure = match frame["type"].as_str() {
+        Some("system") => return frame["subtype"] == "init" && frame["apiKeySource"] != "none",
+        Some("assistant") => configured::assistant_error(&frame["error"]),
+        Some("result") if frame["is_error"] == true => result_failure(frame),
+        _ => None,
+    };
+    failure.is_some_and(|failure| crate::auth::invalidates_source(failure.code))
 }
 
 /// Whether a record takes part in the turn or controls it. Claude adds other

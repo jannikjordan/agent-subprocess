@@ -4,6 +4,7 @@ use crate::protocol::Inbound;
 use std::fs;
 use std::path::PathBuf;
 
+mod auth_source;
 mod relay;
 mod servers;
 mod session;

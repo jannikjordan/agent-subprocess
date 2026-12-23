@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     "install_cli",
     "run_user_cli",
     RUN_USAGE,
+    crate::run_usage::TURN_USAGE,
     crate::turn_limit::FEATURE,
     crate::usage_headroom::FEATURE,
     crate::image_input::FEATURE,
@@ -1321,12 +1322,7 @@ impl Serialize for RunResult {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
-        // Authentication contradictions supersede any earlier route attestation.
-        if let Some(source) = self.auth_source
-            && !error_code.is_some_and(|code| {
-                code == "invalid_request" || crate::auth::invalidates_source(code)
-            })
-        {
+        if let Some(source) = crate::auth::result_source(self.auth_source, error_code) {
             result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
         }
         if let Some(model) = &self.resolved_model {

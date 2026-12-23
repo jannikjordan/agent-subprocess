@@ -50,6 +50,7 @@ ENUMS = (
     ("NATIVE_TOOL_ERROR_CODES", "common", "/$defs/run_error/then/properties/code"),
     ("NATIVE_TOOL_NAMES", "common", "/$defs/native_tools/items"),
     ("PROVIDERS", "common", "/$defs/provider"),
+    ("AUTH_SOURCES", "common", "/$defs/auth_source"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
     ("CONFIGURED_RUN_ONLY_ERROR_CODES", "common", "/$defs/configured_run_only_error_code"),

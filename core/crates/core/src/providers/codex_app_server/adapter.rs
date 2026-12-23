@@ -8,7 +8,7 @@ use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
-use crate::run_usage::{CumulativeUsage, ThreadUsage, Totals};
+use crate::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Transport, approval, transport,
@@ -204,6 +204,7 @@ impl AppServer {
         stop: &Stop,
     ) -> Result<()> {
         loop {
+            events.account(crate::auth::Evidence::restart);
             let store = self.store.clone();
             tokio::select! {
                 biased;
@@ -332,8 +333,10 @@ struct Connection<'a> {
     answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
+    chat_account: ChatAccount,
     empty_baseline: Totals,
     resume_usage: Option<ResumeUsage>,
+    interactive_usage: InteractiveUsage,
 }
 
 struct Rename {
@@ -447,13 +450,18 @@ impl<'a> Connection<'a> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
+        let mut chat_account = ChatAccount::default();
         let (reader, writer, initialize) =
-            rpc::initialize(reader, writer, startup, true, |event| {
-                if let Received::UnsupportedRequest { method } = event
-                    && unsupported.len() < CONTROL_QUEUE
-                {
+            rpc::initialize(reader, writer, startup, true, |event| match event {
+                Received::UnsupportedRequest { method } if unsupported.len() < CONTROL_QUEUE => {
                     unsupported.push(method);
                 }
+                Received::Message(message)
+                    if !server.configured && chat_account.consistent(&message, "") == Some(false) =>
+                {
+                    events.account(crate::auth::Evidence::revoke);
+                }
+                _ => {}
             })
             .await
             .map_err(|error| {
@@ -482,8 +490,10 @@ impl<'a> Connection<'a> {
             configured: server.configured,
             answer_deltas: server.answer_deltas,
             account_plan: None,
+            chat_account,
             empty_baseline: Totals::default(),
             resume_usage: None,
+            interactive_usage: InteractiveUsage::default(),
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -576,6 +586,8 @@ impl<'a> Connection<'a> {
             .settings
             .attest(&opened)
             .map_err(AttestationRefusal::failure)?;
+        connection.chat_account.openai_route = super::openai_route(&opened);
+        connection.confirm_account();
         if request.ephemeral
             && (opened["thread"]["ephemeral"] != true
                 || opened["thread"].get("path") != Some(&Value::Null))
@@ -596,11 +608,14 @@ impl<'a> Connection<'a> {
         connection.thread = thread.to_owned();
         if let Some(baseline) = connection.resume_usage.as_mut() {
             baseline.confirm(&opened["thread"]);
-        } else if events.collect_usage
+        } else if !connection.configured && request.resume.is_some() {
+            connection.interactive_usage.expect_replay();
+        } else if (!connection.configured || events.collect_usage)
             && request.resume.is_none()
             && opened["thread"]["turns"].as_array().is_some_and(Vec::is_empty)
         {
             connection.empty_baseline = Totals::EMPTY_THREAD;
+            connection.interactive_usage.seed(Totals::EMPTY_THREAD);
         }
         if let Some(error) = connection.early_settings.remove(thread) {
             return Err(error.failure().into());
@@ -910,8 +925,28 @@ impl<'a> Connection<'a> {
                 self.expired_probe = None;
                 continue;
             }
+            self.observe_account(&message);
             approvals::cap_permission_request(&mut message);
             return Ok(message);
+        }
+    }
+
+    /// Collect account evidence for a chat result. A chat accepts any account,
+    /// so nothing here refuses or delays it. Configured runs check their own.
+    fn observe_account(&mut self, message: &Message) {
+        if self.configured {
+            return;
+        }
+        match self.chat_account.consistent(message, &self.thread) {
+            Some(true) => self.confirm_account(),
+            Some(false) => self.events.account(crate::auth::Evidence::revoke),
+            None => {}
+        }
+    }
+
+    fn confirm_account(&self) {
+        if self.chat_account.openai_route && let Some(plan) = &self.chat_account.plan {
+            self.events.account(|account| account.confirm(Some(plan)));
         }
     }
 
@@ -1075,6 +1110,7 @@ impl<'a> Connection<'a> {
                                 ThreadUsage::new(baseline)
                             });
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
+                            self.interactive_usage.start();
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
                                 revoked: Some(revoked),
@@ -1231,7 +1267,36 @@ impl<'a> Connection<'a> {
     fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);
+        } else if !self.configured
+            && params["threadId"] == self.thread
+            && method == "thread/tokenUsage/updated"
+            && let Some(native) = usage_turn_id(params)
+        {
+            // Startup RPCs can read the replay before the session is ready.
+            self.interactive_usage.late(native, Totals::app_server(params));
         }
+    }
+
+    async fn interactive_sample(&mut self, turn: Option<&Turn>, params: &Value) -> Result<()> {
+        let Some(native) = usage_turn_id(params) else {
+            return Ok(());
+        };
+        let total = Totals::app_server(params);
+        let active = turn.filter(|turn| !turn.ended());
+        if let Some(turn) = active.filter(|turn| turn.matches(params)) {
+            let summary = self.interactive_usage.sample(total);
+            self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        } else if let Some((id, summary)) = self.interactive_usage.late(native, total) {
+            let mut data = events::usage(&params["tokenUsage"]["total"]);
+            if let Some(summary) = summary {
+                data["usage_summary"] = json!(summary);
+            }
+            self.events.send(ProviderEvent::LateUsage(id, data)).await?;
+        } else if let Some(turn) = active {
+            let summary = self.interactive_usage.summary(false);
+            self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        }
+        Ok(())
     }
 
     async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
@@ -1295,9 +1360,13 @@ impl<'a> Connection<'a> {
                         }
                     }
                     _ => {
+                        let interactive_sample = !self.configured && method == "thread/tokenUsage/updated";
+                        if interactive_sample && !self.drifted() {
+                            self.interactive_sample(turn.as_deref(), &params).await?;
+                        }
                         if let Some(turn) = turn {
                             self.turn_notification(turn, &method, params).await?;
-                        } else {
+                        } else if !interactive_sample {
                             self.observe_idle_usage(&method, &params);
                         }
                     }
@@ -1351,6 +1420,14 @@ impl<'a> Connection<'a> {
             }
             turn.outcome = Some(outcome);
             self.events.stop_grants(turn.id);
+            if !self.configured {
+                let completed = outcome == "completed" && params["turn"]["error"].is_null();
+                let summary = self.interactive_usage.summary(completed);
+                self.interactive_usage.finish(
+                    turn.id, turn.native.clone().expect("matching turn"), completed,
+                );
+                self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+            }
             if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
                 answer.complete(turn.id, self.events).await?;
             }
@@ -1386,6 +1463,13 @@ impl<'a> Connection<'a> {
                     .await?
             {
                 return Ok(());
+            }
+            if !self.configured
+                && matches!(method, "item/started" | "item/completed")
+                && params["item"]["type"] == "contextCompaction"
+            {
+                self.interactive_usage.ambiguous();
+                self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
             }
             self.patch_notification(turn, method, &params).await?;
             turn.events
@@ -1729,6 +1813,10 @@ impl Turn {
     }
 }
 
+fn usage_turn_id(params: &Value) -> Option<&str> {
+    params["turnId"].as_str().filter(|id| crate::protocol::is_wire_id(id))
+}
+
 fn turn_id(value: &Value) -> Result<&str> {
     value["turn"]["id"]
         .as_str()
@@ -1749,6 +1837,54 @@ fn one_turn_close(events: &ProviderEvents, diagnostic: Option<&process::CloseDia
     events
         .graceful_close_deadline()
         .map_or(budget, |until| until.min(budget))
+}
+
+/// What Codex tells a chat about its account, which the chat never asks for.
+#[derive(Default)]
+struct ChatAccount {
+    plan: Option<String>,
+    /// The opened thread uses the OpenAI provider that the account belongs to.
+    openai_route: bool,
+}
+
+impl ChatAccount {
+    /// Whether `message` agrees with one subscription, or `None` if it says
+    /// nothing about the account.
+    fn consistent(&mut self, message: &Message, thread: &str) -> Option<bool> {
+        let accepted = |failure: Option<Failure>| {
+            failure.is_none_or(|failure| !crate::auth::invalidates_source(failure.code))
+        };
+        let (method, params) = match message {
+            Message::Notification { method, params } => {
+                (method.as_str(), params.as_ref().unwrap_or(&Value::Null))
+            }
+            // The session can stop before it reports a rejected request.
+            Message::Error { error, .. } => {
+                return (!accepted(Some(remote_failure(error, None)))).then_some(false);
+            }
+            _ => return None,
+        };
+        match method {
+            "account/updated" | "account/login/completed" => Some(match &self.plan {
+                Some(plan) => account_drift(plan, message).is_ok(),
+                None => {
+                    self.plan = (method == "account/updated")
+                        .then(|| crate::auth::codex_reported_plan(params))
+                        .flatten();
+                    self.plan.is_some()
+                }
+            }),
+            _ if params["threadId"] != thread => None,
+            SETTINGS_UPDATED => Some(
+                params["threadSettings"]
+                    .get("modelProvider")
+                    .is_none_or(|provider| provider == "openai"),
+            ),
+            "turn/completed" => Some(accepted(turn_failure(&params["turn"]["error"]))),
+            "error" if params["willRetry"] != true => Some(accepted(turn_failure(&params["error"]))),
+            _ => None,
+        }
+    }
 }
 
 /// Configured runs keep the account `account/read` proved. Any other account
@@ -1971,6 +2107,23 @@ fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
         .and_then(|id| missing_session_failure(Provider::Codex, &error.message, id))
         .or_else(|| super::super::recognized_error(&error.message))
         .unwrap_or_else(|| Failure::new("provider_error", "Codex rejected an App Server request."))
+}
+
+#[cfg(test)]
+mod chat_account_tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_request_contradicts_the_account_only_for_its_sign_in() {
+        for (text, expected) in [
+            ("401 Unauthorized", Some(false)),
+            ("no active turn to interrupt", None),
+        ] {
+            let frame = json!({"id":7,"error":{"code":-32603,"message":text}}).to_string();
+            let message = Message::decode(frame.as_bytes()).unwrap();
+            assert_eq!(ChatAccount::default().consistent(&message, "thread"), expected, "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -32,6 +32,8 @@ mod fixture_allocation;
 mod policy_assertions;
 #[path = "conformance/run_producer_barrier.rs"]
 mod run_producer_barrier;
+#[path = "conformance/small_stack.rs"]
+mod small_stack;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{self, Environment, Platform};
