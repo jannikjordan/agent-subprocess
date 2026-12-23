@@ -1,7 +1,10 @@
 //! File-tool observations for forwarded requests, not host filesystem isolation.
 //! Schemas follow the Agent SDK TypeScript Tool Input Types reference.
 //! Native target equivalence and creation behavior still require OS live qualification.
-use crate::session::approval::{Proof, Qualification, filesystem::Workspace};
+use crate::session::approval::{
+    Proof, Qualification,
+    filesystem::{FileUse, Workspace},
+};
 use crate::user_cli::screen::Screen;
 use serde_json::Value;
 use std::path::Path;
@@ -54,27 +57,12 @@ pub(super) fn qualify(
     blocked: &[Value],
 ) -> Option<Qualification> {
     let native = target(tool, input)?;
-    #[cfg(not(windows))]
-    if native.contains(['\0', '\\', ':'])
-        || native.starts_with("//")
-        || native.split('/').any(|part| matches!(part, "." | ".."))
-    {
-        return None;
-    }
-    let path = context.workspace.resolve(Path::new(native)).ok()?;
-    // Exact spelling avoids native normalization and symlink interpretation assumptions.
-    if !same_spelling(Path::new(native), path.resolved()) {
-        return None;
-    }
-    if tool != "Read" && (path.in_metadata() || path.exists() && path.link_count() != Some(1)) {
-        return None;
-    }
-    if !path.exists()
-        && (tool != "Write" || !same_spelling(Path::new(native).parent()?, path.nearest_existing()))
-    {
-        return None;
-    }
-    let path = path.excluding_screened(context.screen).ok()?;
+    let usage = match tool {
+        "Read" => FileUse::Read,
+        "Write" => FileUse::Write,
+        _ => FileUse::Update,
+    };
+    let path = context.workspace.file_target(native, usage, context.screen)?;
     let mut paths = Vec::new();
     for value in blocked {
         let blocked = context.workspace.resolve(Path::new(value.as_str()?)).ok()?;
@@ -95,20 +83,6 @@ pub(super) fn qualify(
         bounded_effects: Proof::Proven(true),
         paths,
     })
-}
-
-/// Compare ordinary native names with canonical names without admitting namespaces.
-fn same_spelling(native: &Path, resolved: &Path) -> bool {
-    #[cfg(not(windows))]
-    {
-        native.as_os_str() == resolved.as_os_str()
-    }
-    #[cfg(windows)]
-    {
-        let resolved = crate::platform::simplify(resolved.to_path_buf());
-        // Preserve component case rather than assuming Unicode case folding matches Windows.
-        native.components().eq(resolved.components())
-    }
 }
 
 #[cfg(test)]

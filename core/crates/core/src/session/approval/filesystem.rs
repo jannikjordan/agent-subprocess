@@ -21,6 +21,17 @@ pub(crate) enum Unsupported {
     Changed,
 }
 
+/// What granting a request lets the provider do with one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileUse {
+    /// Read an existing file.
+    Read,
+    /// Replace an existing file, or create one in an existing directory.
+    Write,
+    /// Change an existing file.
+    Update,
+}
+
 /// Folders with repository or CLI data that can run code later, in upper case.
 const METADATA: [&str; 5] = [".GIT", ".AGENTS", ".CODEX", ".AWS", ".CLAUDE"];
 
@@ -104,6 +115,44 @@ impl Workspace {
             observations,
             protection: None,
         })
+    }
+
+    /// Resolve the native spelling of one file and apply every path rule of an automatic
+    /// grant. A refused or unsupported target is absent.
+    pub(crate) fn file_target(
+        &self,
+        native: &str,
+        usage: FileUse,
+        screen: &Screen,
+    ) -> Option<PathEvidence> {
+        #[cfg(not(windows))]
+        if native.contains(['\0', '\\', ':'])
+            || native.starts_with("//")
+            || native.split('/').any(|part| matches!(part, "." | ".."))
+        {
+            return None;
+        }
+        let path = self.resolve(Path::new(native)).ok()?;
+        // Exact spelling avoids native normalization and symlink interpretation assumptions.
+        if !same_spelling(Path::new(native), path.resolved()) {
+            return None;
+        }
+        if usage != FileUse::Read
+            && (path.in_metadata() || path.exists() && path.link_count() != Some(1))
+        {
+            return None;
+        }
+        let present = match usage {
+            FileUse::Read | FileUse::Update => path.exists(),
+            FileUse::Write => {
+                path.exists()
+                    || same_spelling(Path::new(native).parent()?, path.nearest_existing())
+            }
+        };
+        if !present {
+            return None;
+        }
+        path.excluding_screened(screen).ok()
     }
 }
 
@@ -200,6 +249,20 @@ impl PathEvidence {
             return Err(Unsupported::Changed);
         }
         Ok(())
+    }
+}
+
+/// Compare ordinary native names with canonical names without admitting namespaces.
+fn same_spelling(native: &Path, resolved: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        native.as_os_str() == resolved.as_os_str()
+    }
+    #[cfg(windows)]
+    {
+        let resolved = crate::platform::simplify(resolved.to_path_buf());
+        // Preserve component case rather than assuming Unicode case folding matches Windows.
+        native.components().eq(resolved.components())
     }
 }
 
