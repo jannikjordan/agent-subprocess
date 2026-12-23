@@ -626,7 +626,8 @@ loader.exec_module(live_run)
   non-empty thread, turn and item IDs and a valid decision array when one
   is offered. The array must include the matcher's intended reply. A
   Codex file change also needs the in-progress `item/started` notification
-  for the same thread, turn and item.
+  for the same thread, turn and item. A `pathUri` or `movePathUri` has to be
+  null or name the displayed local path.
 - Claude keeps a directory change between Bash calls, so its session
   directory does not say where a command runs. A Claude row asks for the
   line `claude_bash(command)` returns, `cd <cwd> && <command>` with the
@@ -930,8 +931,9 @@ On December 23, 2026, the App Server protocol sources of `rust-v0.180.0` and
 to file changes, as null when unknown. The spelling follows its
 [path reference](https://github.com/openai/codex/blob/rust-v0.181.0-alpha.12/codex-rs/utils/path-uri/src/environment_path_uri.rs).
 Fake App Servers replay both shapes in a chat session and in a configured run.
-Unit tests cover the POSIX, drive and UNC spellings on every OS. No live run
-against a 0.181 build was made.
+One replay has the shape of frames recorded from a live 0.181.0-alpha.12 turn
+on Linux, with synthetic IDs, times and paths. Unit tests cover the POSIX, drive
+and UNC spellings on every OS.
 
 ### Private Codex configured adapter checks
 
