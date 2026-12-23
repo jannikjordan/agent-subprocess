@@ -1138,6 +1138,10 @@ calls can wait for one app server at a time, and at most 128 for all servers of
 a request together. The core refuses more. The run also
 fails if Claude reports success for a call the app did not complete.
 
+The core sets no time limit for a single call. The run deadline or the
+session's turn deadline ends it, or Claude's own
+[tool time limit](https://code.claude.com/docs/en/mcp), about 28 hours by default.
+
 The app still authorizes each call for its user and validates the arguments.
 A cancelled or failed run can have committed an action. Use app-owned
 idempotency before retrying.

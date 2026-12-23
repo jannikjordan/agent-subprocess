@@ -174,6 +174,81 @@ fn app_tools_relay_binds_each_call_to_its_tool_turn_and_first_use() {
     );
 }
 
+/// Synthetic values in the shape that Claude Code sends.
+pub(super) fn heartbeat(call: &str, tool: &str, number: usize) -> Value {
+    json!({"type":"tool_progress", "tool_use_id":format!("{call}-heartbeat-{number}"),
+        "tool_name":format!("mcp__app__{tool}"), "parent_tool_use_id":call,
+        "elapsed_time_seconds":30 * (number + 1), "heartbeat":true})
+}
+
+#[test]
+fn app_tools_heartbeats_neither_open_nor_end_anything() {
+    let mut rig = Rig::new();
+    rig.relay.open_turn(&mut rig.calls);
+    for (id, tool) in [("one", "ping"), ("two", "lookup")] {
+        rig.announce(id, tool);
+        rig.send(&call(id, id, tool)).unwrap();
+        assert!(rig.jobs.try_recv().is_ok());
+    }
+    rig.announce("denied", "ping");
+    rig.calls.refused("denied", "mcp__app__ping", config(), &rig.events);
+    // Several per call, for parallel calls in any order and after a refusal.
+    for (id, tool, number) in [
+        ("one", "ping", 0),
+        ("two", "lookup", 0),
+        ("two", "lookup", 1),
+        ("one", "ping", 1),
+        ("denied", "ping", 0),
+    ] {
+        let beat = heartbeat(id, tool, number);
+        rig.calls.observe(&beat, config(), &rig.events).unwrap();
+    }
+    assert_eq!(phases(&rig.events), [("denied".to_owned(), "denied".to_owned())]);
+    // Its own ID was never announced.
+    rig.refuses("heartbeat ID", &call("c2", "one-heartbeat-0", "ping"));
+
+    // One that crosses the call's result does not end the turn.
+    let settled = json!({"type":"user", "message":{"content":[
+        {"type":"tool_result", "tool_use_id":"one", "is_error":true, "content":"Synthetic"}]}});
+    rig.calls.observe(&settled, config(), &rig.events).unwrap();
+    let beat = heartbeat("one", "ping", 2);
+    rig.calls.observe(&beat, config(), &rig.events).unwrap();
+
+    let nested = "Claude reported an unexpected nested app_tools record.";
+    for (key, value, message) in [
+        ("heartbeat", json!(false), nested),
+        ("parent_tool_use_id", json!("other"), nested),
+        ("parent_tool_use_id", json!(1), nested),
+        ("tool_use_id", json!("one"), nested),
+        ("tool_use_id", json!("one-heartbeat-"), nested),
+        ("tool_use_id", json!("one-heartbeat-0x"), nested),
+        ("tool_use_id", json!("two-heartbeat-0"), nested),
+        ("type", json!("assistant"), nested),
+        (
+            "tool_name",
+            json!("mcp__app__lookup"),
+            "Claude sent malformed app_tools call metadata.",
+        ),
+        (
+            "tool_name",
+            json!("Bash"),
+            "Claude attempted a tool outside the app_tools allowlists.",
+        ),
+    ] {
+        let mut changed = beat.clone();
+        changed[key] = value;
+        let refused = rig.calls.observe(&changed, config(), &rig.events);
+        let refused = refused.expect_err(&changed.to_string()).into_failure();
+        assert_eq!(refused.message, message, "{changed}");
+    }
+
+    // One of an earlier turn is late and does not concern the open turn.
+    assert!(!rig.calls.is_late(&beat, true));
+    rig.relay.end_turn(&mut rig.calls, &rig.events);
+    rig.relay.open_turn(&mut rig.calls);
+    assert!(rig.calls.is_late(&beat, true));
+}
+
 #[test]
 fn app_tools_bounds_waiting_calls_per_server_and_in_total() {
     let (_stop, fence) = fence();
