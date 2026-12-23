@@ -10,10 +10,12 @@ Install the package in an isolated environment using the
 its test fixtures and set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the
 example tests that start a core are skipped. The script needs `cargo` on
 `PATH` and copies the core to `core/target/fixtures`, where a plain
-`cargo build` does not replace it. Unset the variable before you rebuild.
+`cargo build` does not replace it. With the variable already set, the script
+builds nothing, so the recipe clears it first.
 Then run the library, repository script and example suites:
 
 ```sh
+unset AGENT_SUBPROCESS_CORE_PATH
 export AGENT_SUBPROCESS_CORE_PATH="$(python sdks/python/tests/_binaries.py debug-core)"
 python -m unittest discover -s sdks/python/tests
 python -m unittest discover -s tests
