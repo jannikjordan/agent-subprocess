@@ -257,6 +257,19 @@ class ProtocolAdmission(unittest.TestCase):
             self.assertEqual(result.error.code, code)
             self.assertEqual(result.image_cleanup_error.reason, "process_unsettled")
 
+    def test_codex_request_and_result_with_images(self):
+        stills = (png(), png(2, 2))
+        request = RunRequest("codex", Path.cwd(), Prompt.text("x", images=tuple(map(ImageInput.from_bytes, stills))))
+        frame, opt_ins = prepare_run("test", request, None)
+        sent = json.loads(frame)
+        self.assertEqual((sent["provider"], sent["prompt"], opt_ins), ("codex", "x", frozenset({"images"})))
+        self.assertEqual([base64.b64decode(image["data"], validate=True) for image in sent["images"]], list(stills))
+        frames = InboundFrames("test", "codex", opt_ins)
+        frames.accept(hello("image_input"))
+        result = frames.accept(finished(provider="codex", actual_model="gpt-fixture")).result
+        self.assertEqual((result.provider, result.status, result.text, result.actual_model),
+                         ("codex", "succeeded", "OK", "gpt-fixture"))
+
     def test_sdk_exact_frame_cap_with_images(self):
         # A legal prompt of escaped control characters and a large executable
         # operand fill the final frame with its fixed-width deadline slot.
