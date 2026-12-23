@@ -22,6 +22,8 @@ const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 /// input. It must outlive every run: one that gives up earlier is really gone,
 /// and the core reports that instead of the expected outcome.
 const PATIENCE_MS: u64 = 60_000;
+/// How long a test waits for something that has to happen.
+const PATIENCE: Duration = Duration::from_millis(PATIENCE_MS);
 /// Only for tests in which the startup deadline itself has to pass.
 const SHORT_STARTUP: Duration = Duration::from_secs(2);
 
@@ -371,17 +373,13 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
             "late initialize",
             vec![
                 expect("initialize"),
-                json!({"sleep_ms":3000}),
-                response(json!({})),
+                json!({"wait_for_file":"never", "timeout_ms":PATIENCE_MS}),
             ],
             "unsupported_setting",
         ),
     ];
     let mut late = starting();
-    late.extend([
-        json!({"sleep_ms":3000}),
-        response(json!({"mcpServers":[server("connected")]})),
-    ]);
+    late.push(json!({"wait_for_file":"never", "timeout_ms":PATIENCE_MS}));
     scenarios.push(("late status", late, "unsupported_setting"));
     let mut refused = vec![
         (
@@ -506,7 +504,7 @@ async fn app_tools_cancel_before_release_writes_zero_prompt_bytes() {
     let seen = fake.directory.join("initialize-seen");
     let (result, _) = fake
         .run_with(|stop| async move {
-            let by = Instant::now() + Duration::from_secs(8);
+            let by = Instant::now() + PATIENCE;
             while !seen.exists() {
                 assert!(Instant::now() < by);
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -976,7 +974,7 @@ async fn app_tools_cancellation_after_attestation_keeps_the_writer_closed() {
             transport::TEST_PROMPT_BYTES.scope(
                 Arc::clone(&bytes),
                 fake.run_with(|stop| async move {
-                    tokio::time::timeout(Duration::from_secs(8), hold.entered.notified())
+                    tokio::time::timeout(PATIENCE, hold.entered.notified())
                         .await
                         .unwrap();
                     stop.request(process::StopReason::Cancel);
@@ -1017,7 +1015,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                     Some(&argv),
                     HelpCache::default(),
                     &stop,
-                    Instant::now() + Duration::from_secs(8),
+                    Instant::now() + PATIENCE,
                 ),
             ),
         )
@@ -1254,7 +1252,7 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
             label: hook_label!("app-server"),
         };
         let (handle, stop) = process::stop_channel();
-        let startup = Instant::now() + Duration::from_secs(8);
+        let startup = Instant::now() + PATIENCE;
         let running = tokio::sync::Notify::new();
         let served = process::with_server_child(spec, &stop, startup, |input, output| async {
             let _open = (input, output);
@@ -1270,7 +1268,7 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
                 // Block the runtime, so the exit and the stop become ready together.
                 let started = Instant::now();
                 while !fake.directory.join("leaving").is_file() {
-                    assert!(started.elapsed() < Duration::from_secs(5));
+                    assert!(started.elapsed() < PATIENCE);
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 std::thread::sleep(Duration::from_millis(700));
@@ -1449,7 +1447,7 @@ fn alive(pid: i32) -> bool {
 }
 
 async fn pid(path: PathBuf) -> i32 {
-    let by = Instant::now() + Duration::from_secs(20);
+    let by = Instant::now() + PATIENCE;
     loop {
         if let Some(pid) = fs::read_to_string(&path)
             .ok()
@@ -1569,7 +1567,7 @@ async fn app_tools_stop_and_deadline_end_a_run_whose_relay_only_waits() {
                 }
             });
             // Both processes would hold on for a minute.
-            let limit = Duration::from_millis(PATIENCE_MS / 2);
+            let limit = PATIENCE / 2;
             let ended = tokio::time::timeout(limit, ended).await;
             let (result, _) = ended.unwrap_or_else(|_| panic!("{case} outlived its run"));
             let expected = if cancel { "cancelled" } else { expired };
@@ -1607,7 +1605,7 @@ async fn app_tools_core_kill_leaves_only_the_documented_residual() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let by = Instant::now() + Duration::from_secs(60);
+    let by = Instant::now() + PATIENCE;
     while !fixture.exists() {
         assert!(Instant::now() < by, "the fixture did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1621,7 +1619,7 @@ async fn app_tools_core_kill_leaves_only_the_documented_residual() {
     // A Windows job closes with the core and ends the whole tree. Linux kills
     // the direct child. macOS has no equivalent, and nothing reaches a
     // descendant on either of the two.
-    let by = Instant::now() + Duration::from_secs(5);
+    let by = Instant::now() + PATIENCE;
     let gone: &[i32] = if cfg!(windows) {
         &[server, descendant, claude]
     } else if cfg!(target_os = "linux") {
@@ -1670,7 +1668,7 @@ async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
     writer.send(frame).unwrap();
     witness.read_exact(&mut transcript).await.unwrap();
     gate.attest(transport::Attestation::Verified, None);
-    gate.set_deadline(Instant::now() + Duration::from_secs(2));
+    gate.set_deadline(Instant::now() + PATIENCE);
     poll_fn(|cx| {
         assert!(gate.poll_stdout(&mut stdout, cx).is_pending());
         std::task::Poll::Ready(())

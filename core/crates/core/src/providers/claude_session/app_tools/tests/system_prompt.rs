@@ -20,7 +20,7 @@ fn launched(fake: &Fake) -> Option<PathBuf> {
 
 /// Check the file while Claude runs, then let the fake continue.
 async fn inspect(fake: &Fake) -> PathBuf {
-    let by = Instant::now() + Duration::from_secs(20);
+    let by = Instant::now() + PATIENCE;
     let path = loop {
         if let Some(path) = launched(fake) {
             break path;

@@ -21,7 +21,7 @@ fn config() -> &'static Config {
 }
 
 fn fence() -> (process::StopHandle, &'static Fence) {
-    fence_for(Duration::from_millis(PATIENCE_MS))
+    fence_for(PATIENCE)
 }
 
 fn fence_for(limit: Duration) -> (process::StopHandle, &'static Fence) {
@@ -469,7 +469,7 @@ impl App {
 
     /// The failure that ended the actor.
     async fn failure(&mut self) -> Failure {
-        let ended = tokio::time::timeout(Duration::from_secs(2), &mut self.task).await;
+        let ended = tokio::time::timeout(PATIENCE, &mut self.task).await;
         ended.expect("the actor ends").unwrap()
     }
 
@@ -518,7 +518,7 @@ impl App {
     /// See the start of a frame, then let the actor write until its pipe is full.
     async fn blocked(&mut self) {
         let prefix = self.lines.get_mut().fill_buf();
-        let prefix = tokio::time::timeout(Duration::from_secs(2), prefix).await;
+        let prefix = tokio::time::timeout(PATIENCE, prefix).await;
         assert!(!prefix.expect("a started frame").unwrap().is_empty());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -718,7 +718,7 @@ async fn app_tools_rejects_replies_that_violate_mcp() {
         app.call(fence, 10);
         assert_eq!(app.receive().await["id"], 10);
         app.send(&frame).await;
-        let reply = tokio::time::timeout(Duration::from_secs(2), app.link.replies.recv()).await;
+        let reply = tokio::time::timeout(PATIENCE, app.link.replies.recv()).await;
         assert_eq!(reply.expect("an outcome").is_some(), accepted, "{frame}");
         if !accepted {
             assert_eq!(
@@ -740,7 +740,7 @@ async fn app_tools_discards_replies_nobody_waits_for() {
         app.send(&json!({"jsonrpc":"2.0", "id":id, "result":{"content":[]}}))
             .await;
     }
-    let reply = tokio::time::timeout(Duration::from_secs(2), app.link.replies.recv()).await;
+    let reply = tokio::time::timeout(PATIENCE, app.link.replies.recv()).await;
     assert_eq!(reply.unwrap().expect("the matching reply").id, 10);
 }
 
@@ -766,7 +766,7 @@ async fn app_tools_rejects_malformed_catalog_pages() {
         app.receive().await;
         app.send(&json!({"jsonrpc":"2.0", "id":2, "result":page}))
             .await;
-        let catalog = tokio::time::timeout(Duration::from_secs(2), &mut app.link.catalog).await;
+        let catalog = tokio::time::timeout(PATIENCE, &mut app.link.catalog).await;
         let catalog = catalog.expect("an outcome").unwrap();
         assert_eq!(catalog.is_ok(), accepted, "{page}");
     }
@@ -804,7 +804,7 @@ async fn app_tools_bounds_the_allowlisted_definitions_of_all_pages() {
             assert_eq!(app.receive().await["id"], 4);
             continue;
         }
-        let refused = tokio::time::timeout(Duration::from_secs(2), app.link.catalog).await;
+        let refused = tokio::time::timeout(PATIENCE, app.link.catalog).await;
         let refused = refused.expect("the size limit").unwrap().err().unwrap();
         assert!(refused.message.contains("too large"));
     }

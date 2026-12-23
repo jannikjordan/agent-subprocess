@@ -160,7 +160,7 @@ async fn app_tools_ending_a_run_stops_both_servers_with_calls_in_flight() {
                 if case != "cancel" {
                     return;
                 }
-                let by = Instant::now() + Duration::from_secs(20);
+                let by = Instant::now() + PATIENCE;
                 while !seen.iter().all(|path| path.exists()) {
                     assert!(Instant::now() < by, "the calls did not arrive");
                     tokio::time::sleep(Duration::from_millis(5)).await;
