@@ -1680,7 +1680,7 @@ mod claude_configured {
     #[tokio::test]
     async fn configured_claude_policy_git_hook_changes() {
         // The twin differs only in the folder name.
-        for (folder, changes) in [(".git", true), (".got", true)] {
+        for (folder, changes) in [(".git", false), (".got", true)] {
             for (tool, granted) in [("Read", true), ("Write", changes), ("Edit", changes)] {
                 let (case, mut request, fixture) = setup(None, None);
                 request.approval_policy = Some("auto_approve".into());

@@ -255,6 +255,21 @@ nonregular or protected targets, and multiply linked modification targets are
 refused. Windows namespaces, alternate data streams, reserved device names,
 trailing-dot/space aliases and other unqualified path forms are refused.
 
+Since 0.14.1, `Write` and `Edit` are also refused when any path component below
+the workspace root is `.git`, `.agents`, `.codex`, `.aws` or `.claude`, in any
+letter case, at any depth and whether or not it exists. `Read` stays granted,
+as do changes to `.gitignore`, `.gitattributes` and `.github/`. A workspace that
+itself lies below such a folder, for example `.claude/worktrees/x`, works as any
+other. To let a run change these files, omit `approval_policy` and answer its
+cards with `events()` and `reply()`.
+
+This rule goes by folder name and has limits:
+
+- A bare repository, or a workspace that is itself a `.git` folder, is not
+  protected: its `hooks/` lies at the workspace root.
+- Other files that run later, such as build scripts, `package.json`, `.husky/`
+  or CI files, stay in scope.
+
 Claude `auto_approve` requires the 0.8.0 core. Update the Python SDK and any
 separately installed core together. With the 0.8.0 SDK and the 0.7.0 core,
 discovery can report the policy as available. The request passes SDK preflight,
