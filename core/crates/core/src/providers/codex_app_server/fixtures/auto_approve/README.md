@@ -34,11 +34,13 @@ patch, notification ordering for all changes, or an atomic final approval check.
 A local working directory, catalog, empty selection or future-turn setting
 supplies no independent patch-locality proof.
 
-The library retains missing scope proofs and refuses automatic grants. A
-complete manual preview remains usable by a caller handling approvals itself.
-The tests also refuse claimed local identity: that field alone cannot establish
-continuous locality or qualified file effects. Successful patch grants and
-positive native qualification remain unmet; issue #173 remains open.
+The library refuses automatic grants for these fixtures. A complete manual
+preview remains usable by a caller handling approvals itself. A claimed local
+identity in a request is no proof either: grants need the closed `item/started`
+frame, the attested environment of the connection and the path checks in
+`file_scope.rs`. The turns in `session/one_turn/tests/codex.rs` use the frame
+shapes recorded live on 2026-12-23. See the
+[verification guide](../../../../../../../../docs/verification.md#codex-file-change-scope).
 
 References for a later source and live investigation:
 

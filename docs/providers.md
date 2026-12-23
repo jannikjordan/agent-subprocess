@@ -1093,11 +1093,11 @@ CLI reopens a path provides no isolation against concurrent filesystem changes.
 Tools already allowed by the user's setup execute without a card and never
 reach the policy. See the [complete file-tool scope](configured-runs.md#optional-approval-policies).
 
-Codex configured `auto_approve` is unavailable on
-every OS because of missing native patch-locality proof. Omit `approval_policy`
-and handle approvals with `events()` and `reply()`, or use `auto_deny` on a
-qualified worker. Native request capture (X1) and the original shell-frame
-explanation (X2) are not established; #173 remains open. See
+Codex configured `auto_approve` is unavailable on every OS because its
+file-change scope qualification is incomplete
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)). Omit
+`approval_policy` and handle approvals with `events()` and `reply()`, or use
+`auto_deny` on a qualified worker. See
 [policy qualification and reasons](configured-runs.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
