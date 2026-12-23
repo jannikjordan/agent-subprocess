@@ -193,6 +193,33 @@ class OperationDiscoveryTest(unittest.TestCase):
         self.assertFalse(statuses(candidate, selected=("image_input",))["usage_headroom"].available)
         self.assertEqual(statuses(candidate, permissions="user_cli")["usage_headroom"].code, "limit_unsupported")
 
+    def test_codex_images_need_a_row_and_a_new_enough_version(self):
+        from agent_subprocess import _run_rules
+
+        candidate = entry(bits=(*BITS, "image_input"))
+        facts = dict(candidate._feature_checks)
+        run = dict(facts["run"])
+
+        def images(floor, problem=None):
+            run["route_checks"] = (("prompt_only/ephemeral/image_input", problem),)
+            facts["run"] = tuple(run.items())
+            object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
+            row = ("image_input", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", "", floor, None)
+            with patch.object(_run_rules._tables, "ADMISSION_ROUTES", (row,)):
+                return statuses(candidate)["image_input"]
+
+        verified = images((0, 1, 0))
+        self.assertEqual((verified.available, verified.live_verified, verified.minimum_version), (True, True, "0.1.0"))
+        self.assertEqual(verified.deferred_checks,
+                         ("account", "model", "image_validation", "held_acceptance", "cleanup"))
+        older = images((999, 0, 0))
+        self.assertEqual((older.available, older.code, older.message, older.minimum_version),
+                         (False, "unsupported_input", "Image input requires Codex CLI 999.0.0 or newer.", "999.0.0"))
+        refused = "Image input has no live-qualified route for this request."
+        for closed in (images(None), images((0, 1, 0), refused)):
+            self.assertEqual((closed.available, closed.code, closed.message, closed.minimum_version),
+                             (False, "unsupported_input", refused, None))
+
     def test_windows_combined_route_requires_trigger_delivery_proof(self):
         from agent_subprocess import _run_rules
 
