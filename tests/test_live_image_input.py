@@ -52,6 +52,8 @@ class ImageRows:
     words: staticmethod
     # Three stills of this size fill the byte limit when they are stored uncompressed.
     large: tuple[int, int]
+    # Pixels per cell of a JPEG, in blocks of eight.
+    jpeg_scale = 2
     # Part of the message when the images are not accepted in time.
     expired = ""
 
@@ -67,7 +69,7 @@ class ImageRows:
         return png(self.draw(code), width, height, **options)
 
     def jpeg(self, code):
-        return jpeg(self.draw(code))
+        return jpeg(self.draw(code), self.jpeg_scale)
 
     def start(self, stills, mode="relay", question=None, **options):
         client = Client(executables={
@@ -223,6 +225,8 @@ class ClaudeImageInput(ImageRows, unittest.IsolatedAsyncioTestCase):
 class CodexImageInput(ImageRows, unittest.IsolatedAsyncioTestCase):
     provider, cli, options = "codex", CODEX, {"model": "gpt-6-luna", "effort": "low"}
     draw, words, large = staticmethod(squares), staticmethod(color_names), (360, 360)
+    # 1024x512. gpt-6-luna misread the same picture at 512x256, as a PNG too.
+    jpeg_scale = 4
     question = (
         "Every attached image shows four colored squares in a row. Reply only with one line per image, "
         "in attachment order, including identical ones: its four colors from left to right, "
