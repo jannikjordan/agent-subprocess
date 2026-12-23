@@ -678,10 +678,43 @@ impl Request {
         let eligible = (policy == "auto_approve")
             .then(|| scope::evaluate(self))
             .flatten();
+        let declinable = policy == "auto_approve"
+            && self.preview["kind"] == "command"
+            && self.preview["action"]["command"].is_string();
         if let Some(choices) = self.preview["decisions"].as_array_mut() {
             choices.retain(|x| {
                 matches!(x.as_str(), Some("deny" | "decline" | "cancel")) || x.as_str() == eligible
             });
+            // Codex accepts `decline` for every command but does not always offer it, and
+            // `cancel` would end the run for one refused command.
+            // https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/bespoke_event_handling.rs
+            if declinable && !choices.iter().any(|x| x == "decline") {
+                choices.insert(0, "decline".into());
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_approve_declines_a_refused_command_instead_of_ending_the_run() {
+    use serde_json::json;
+    let command = json!({"command":"echo test","cwd":std::env::temp_dir()});
+    let network = json!({"network":{"host":"example.invalid","protocol":"https"}});
+    for (kind, action, offered, approve, deny) in [
+        ("command", &command, json!(["accept", "cancel"]), json!(["decline", "cancel"]), json!(["cancel"])),
+        ("command", &command, json!(["accept", "decline", "cancel"]), json!(["decline", "cancel"]), json!(["decline", "cancel"])),
+        ("command", &command, json!(["accept"]), json!(["decline"]), json!([])),
+        ("command", &network, json!(["accept", "cancel"]), json!(["cancel"]), json!(["cancel"])),
+        ("file_change", &json!({"changes":[]}), json!(["accept", "cancel"]), json!(["cancel"]), json!(["cancel"])),
+    ] {
+        for (policy, expected) in [("auto_approve", approve), ("auto_deny", deny)] {
+            let mut request = test_request(kind, "accept", action.clone());
+            request.preview["decisions"] = offered.clone();
+            // The policy is applied when a card is made and again when it is published.
+            for _ in 0..2 {
+                request.restrict_policy(policy);
+                assert_eq!(request.preview["decisions"], expected, "{kind} {offered} {policy}");
+            }
         }
     }
 }

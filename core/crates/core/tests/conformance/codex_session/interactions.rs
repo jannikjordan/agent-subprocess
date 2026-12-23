@@ -1669,6 +1669,7 @@ fn policy_native_scope_has_no_grants_or_effects() {
             "network_amendment",
             "choice",
             "cancel",
+            "patch",
         ] {
             let work = policy_workspace();
             let mut native =
@@ -1693,20 +1694,33 @@ fn policy_native_scope_has_no_grants_or_effects() {
                     native["send"]["params"]["availableDecisions"] = json!(["accept", "decline", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}}])
                 }
                 "cancel" => native["send"]["params"]["availableDecisions"] = json!(["cancel"]),
+                // A patch that a configured run would grant.
+                "patch" => {
+                    let change = json!({"path":std::path::Path::new(&work.cwd).join("new.txt"),
+                        "kind":{"type":"add"},"diff":"Synthetic"});
+                    before.push(json!({"send":{"method":"item/started","params":{
+                        "threadId":ID,"turnId":TURN_ID,"startedAtMs":1000,
+                        "item":{"type":"fileChange","id":"file-1","changes":[change],
+                            "status":"inProgress","startedAtMs":1000,"completedAtMs":null}}}}));
+                    native = json!({"send":{"id":0,"method":"item/fileChange/requestApproval","params":{
+                        "threadId":ID,"turnId":TURN_ID,"itemId":"file-1","startedAtMs":1000,
+                        "reason":null,"grantRoot":null}}});
+                }
                 "root" => {
                     before.push(json!({"send":{"$template":"codex.file_change_started"}}));
                     native = json!({"send":{"$template":"codex.file_change_approval", "params":{"grantRoot":work.cwd,"environmentId":"local"}}});
                 }
                 _ => {}
             }
-            let decision = if scope == "cancel" {
+            // Only `auto_approve` declines a command that offers no `decline`.
+            let decision = if scope == "cancel" && policy == "auto_deny" {
                 "cancel"
             } else {
                 "decline"
             };
             before.extend([native, response(json!(0), json!({"decision":decision}))]);
             before.push(json!({"touch":"native-settled"}));
-            if scope == "cancel" {
+            if decision == "cancel" {
                 before.push(expect(json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}})));
                 before.push(json!({"send":{"id":8,"result":{}}}));
             }
