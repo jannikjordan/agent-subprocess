@@ -1265,6 +1265,31 @@ needs no change on this host. The launch used no `scripts/live-run` launch
 slot, so the harness settings guard was replaced by a digest comparison of
 the CLI settings files before and after each run.
 
+### Claude configured failure with nonzero counts, 2026-12-23 (#295)
+
+Claude Code 2.1.357 ran with `--model haiku` (reported `claude-haiku-5-5`)
+through the SDK. A pass-through launcher gave the CLI
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS=60` and noted the native result counts. The
+core never sets that limit itself. After three continuations Claude ended the
+turn with a `max_output_tokens` assistant error and one result with
+`is_error: true` and four turns. The SDK returned `provider_error` and
+emitted one usage event before `finished`, equal to the summary and to the
+native counts. Counts are input, cache reads, cache writes and output.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| macOS arm64, configured ephemeral failure | Pass | `8 / 87060 / 51400 / 240`, four turns. |
+| Linux x64, configured ephemeral failure | Pass | `8 / 48949 / 58095 / 240`, four turns. |
+| Windows x64, configured ephemeral failure | Not run | The route stays without a receipt. |
+
+A native `--max-turns 1` cutoff in a macOS configured run also reported
+nonzero counts (`2 / 15236 / 16682 / 77`, two turns). Direct runs stopped by
+`--max-budget-usd` ended in `error_max_budget_usd` with zero counts after
+real inference, so that lever cannot qualify the row.
+
+Repeat with `python -m unittest tests.test_live_claude_failure_usage`. Its
+docstring names the two variables it needs.
+
 ### Configured Codex close diagnostic
 
 For the configured text and controlled tool cases, first measure close with

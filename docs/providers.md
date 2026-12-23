@@ -721,8 +721,9 @@ runs on macOS, Linux and Windows. Configured ephemeral Codex runs on all
 three platforms support pre-terminal usage. Codex restricted resume reported
 cumulative output on all three platforms, so it has no usage receipt.
 Configured runs still need a post-completion update for terminal token
-accounting. Configured Claude usage remains unqualified: the macOS and
-Windows checks recorded a native failure result with zero counts.
+accounting. Claude terminal usage is also qualified for default options on
+configured ephemeral runs on macOS and Linux, including a native failure
+with nonzero counts. On Windows that failure row has not run yet.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
