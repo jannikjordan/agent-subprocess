@@ -6,9 +6,14 @@ use crate::exact_json::Payload;
 use crate::process::{
     RecordMode, restricted_environment, run_child_with_settlement, settle_orphans,
 };
+use crate::providers::claude_session::codec::is_activity;
 use crate::usage_headroom::{Clock, Guard, Snapshot};
 #[cfg(test)]
 use std::time::Duration;
+
+/// Codex reports the whole user configuration twice, which grows with the
+/// number of trusted projects.
+const MAX_PROBE_BYTES: usize = 1_048_576;
 
 pub(crate) fn probe_failed() -> Failure {
     Failure::new(
@@ -40,7 +45,7 @@ async fn settle_probe(
         cwd,
         input: initial,
         interactive: true,
-        records: RecordMode::BoundedJson(MAX_STATUS_BYTES),
+        records: RecordMode::BoundedJson(MAX_PROBE_BYTES),
         label: hook_label!("usage-guard"),
     };
     let exit = run_probe(invocation, &mut reply, stop, deadline, cleanup, |_| None).await?;
@@ -195,6 +200,10 @@ fn claude_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> 
         Some(Value::Bool(true)) => (),
         _ => return Err(probe_failed()),
     }
+    // The CLI reports null until it has a reading, for example on a new host.
+    if result["rate_limits"].is_null() {
+        return Ok(Vec::new());
+    }
     let usage = result["rate_limits"].as_object().ok_or_else(probe_failed)?;
     let names = [
         (LimitKind::Session, "five_hour", "session"),
@@ -262,7 +271,10 @@ impl ControlProbe for ClaudeProbe {
     }
 
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let message = strict_record(record, MAX_STATUS_BYTES)?;
+        let message = strict_record(record, MAX_PROBE_BYTES)?;
+        if !is_activity(&message) {
+            return Ok(Reply::Nothing);
+        }
         let reply = &message["response"];
         let result = &reply["response"];
         if message["type"] != "control_response"
@@ -404,12 +416,17 @@ impl ControlProbe for CodexProbe {
     }
 
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let message = strict_record(record, MAX_STATUS_BYTES)?;
+        let message = strict_record(record, MAX_PROBE_BYTES)?;
         use CodexStep::*;
+        let notification = message.get("id").is_none() && message["method"].is_string();
+        // App Server reports other state, such as skills, at any time.
+        if notification && message["method"] != "account/updated" {
+            return Ok(Reply::Nothing);
+        }
         if matches!(self.step, Finished) {
             return Err(probe_failed());
         }
-        if message.get("id").is_none() && message["method"] == "account/updated" {
+        if notification {
             if self.plan.is_empty() {
                 if self.notifications.len() == 8 {
                     return Err(unverified());
@@ -702,6 +719,44 @@ mod tests {
             probe.handle(external).err().unwrap().code,
             "subscription_required"
         );
+    }
+
+    #[test]
+    fn codex_notifications_about_other_state_do_not_fail_the_probe() {
+        let mut probe = codex(account());
+        for method in ["remoteControl/status/changed", "skills/changed"] {
+            let frame = json!({"method":method, "params":{}}).to_string();
+            assert!(matches!(probe.handle(frame.as_bytes()), Ok(Reply::Nothing)), "{method}");
+        }
+        assert!(matches!(
+            probe.handle(br#"{"id":7,"result":{"accountId":"synthetic-workspace"}}"#),
+            Ok(Reply::Send(_))
+        ));
+        let request = br#"{"id":8,"method":"skills/changed","params":{}}"#;
+        assert_eq!(probe.handle(request).err().unwrap().code, "usage_probe_failed");
+    }
+
+    #[test]
+    fn claude_informational_records_and_null_limits_leave_usage_unavailable() {
+        let mut probe = ClaudeProbe::default();
+        let informational: [&[u8]; 2] = [
+            br#"{"type":"system","subtype":"ui_invalidate","event":"ui.render"}"#,
+            br#"{"type":"command_lifecycle","state":"queued"}"#,
+        ];
+        for record in informational {
+            assert!(matches!(probe.handle(record), Ok(Reply::Nothing)));
+        }
+        let ready = br#"{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}"#;
+        assert!(matches!(probe.handle(ready), Ok(Reply::Send(_))));
+        assert_eq!(
+            probe.handle(br#"{"type":"assistant","message":{}}"#).err().unwrap().code,
+            "usage_probe_failed"
+        );
+        let usage = br#"{"type":"control_response","response":{"request_id":"usage","subtype":"success","response":{"rate_limits_available":true,"rate_limits":null}}}"#;
+        assert!(matches!(probe.handle(usage), Ok(Reply::Close)));
+        let (_, windows) = probe.sample.unwrap();
+        assert!(windows.is_empty());
+        assert!(claude_readings(&json!({"rate_limits_available":true,"rate_limits":[]})).is_err());
     }
 
     #[test]

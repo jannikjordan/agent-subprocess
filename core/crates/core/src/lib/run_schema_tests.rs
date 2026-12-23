@@ -1544,3 +1544,45 @@ async fn windows_refuses_combined_run_before_any_provider_launch() {
     assert_eq!(result["error"]["code"], "unsupported_input");
     assert!(fake.observations().is_empty());
 }
+
+/// The configuration replies stand for a user with many trusted projects.
+#[tokio::test]
+async fn guarded_codex_probe_settles_with_notifications_and_a_large_configuration() {
+    for (policy, expected) in [("refuse", "usage_unavailable"), ("allow", "auth_check_failed")] {
+        let fake = Fake::new(Provider::Codex, true, Vec::new(), Vec::new());
+        let path = fake.root.path().join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let account = json!({"account":{"type":"chatgpt","planType":"plus"}, "requiresOpenaiAuth":true,
+            "workspaceRouting":{"chatgptAccountId":"synthetic-workspace","backendOrigin":"https://chatgpt.com",
+                "accountRoutingOverride":"NO_CONSTRAINT"}});
+        let sign_in = json!({"authMethod":"chatgpt","requiresOpenaiAuth":true,"authToken":null});
+        let config = json!({"config":{"model_provider":"openai","chatgpt_base_url":"https://chatgpt.com/backend-api/",
+            "projects":"x".repeat(70_000)}});
+        let quota = json!({"accountId":"synthetic-workspace"});
+        let mut script = vec![
+            json!({"expect":{"id":1,"method":"initialize"}}),
+            json!({"send":{"id":1,"result":{}}}),
+            json!({"expect":{"method":"initialized"}}),
+            json!({"send":{"method":"remoteControl/status/changed","params":{}}}),
+            json!({"send":{"method":"skills/changed","params":{}}}),
+        ];
+        for (id, method, result) in [
+            (2, "account/read", &account), (3, "getAuthStatus", &sign_in), (4, "config/read", &config),
+            (5, "config/read", &config), (6, "account/read", &account), (7, "account/rateLimits/read", &quota),
+            (8, "account/read", &account), (9, "getAuthStatus", &sign_in),
+        ] {
+            script.push(json!({"expect":{"id":id,"method":method}}));
+            script.push(json!({"send":{"id":id,"result":result}}));
+        }
+        script.push(json!({"expect_eof":true}));
+        scenario["session"] = json!({"script":script});
+        fs::write(path, scenario.to_string()).unwrap();
+        let mut request = fake.request(None, Permission::PromptOnly);
+        request.usage_guard =
+            crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), Some(&json!(policy))).unwrap();
+        let result = drive(request, vec![], |_, _| ready(())).await;
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
+    }
+}
+

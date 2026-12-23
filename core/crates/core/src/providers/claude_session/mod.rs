@@ -2,7 +2,7 @@
 
 pub(crate) mod app_tools;
 pub(crate) mod images;
-mod codec;
+pub(crate) mod codec;
 pub(crate) mod configured;
 mod events;
 mod file_scope;
