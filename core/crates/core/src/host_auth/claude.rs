@@ -221,20 +221,24 @@ impl Bound<'_> {
             Some(&self.context.store),
         )
         .await?;
+        let auth_source = account.auth_source();
         Ok(match account {
             ClaudeAccount::Out => Snapshot {
                 status: Status::Out,
+                auth_source,
                 plan: None,
             },
             ClaudeAccount::Eligible(plan) => Snapshot {
                 status: Status::Eligible,
+                auth_source,
                 plan: crate::run_rules::AUTH_PLANS
                     .iter()
                     .copied()
                     .find(|known| *known == plan),
             },
-            ClaudeAccount::Ineligible => Snapshot {
+            ClaudeAccount::Ineligible(_) => Snapshot {
                 status: Status::Ineligible,
+                auth_source,
                 plan: None,
             },
         })
@@ -526,6 +530,7 @@ pub(super) async fn inventory(
     if let Ok(snapshot) = &outcome {
         info.compatible = true;
         info.plan = snapshot.plan.map(str::to_owned);
+        info.auth_source = snapshot.auth_source;
         info.auth_status = match snapshot.status {
             Status::Out => "signed_out",
             Status::Eligible => "signed_in",

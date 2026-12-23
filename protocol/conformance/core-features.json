@@ -24,6 +24,7 @@
     "native_tools",
     "tool_inventory",
     "app_tools",
+    "auth_source",
     "model_catalog",
     "codex_model_aliases"
   ],
@@ -51,6 +52,7 @@
     "native_tools",
     "tool_inventory",
     "app_tools",
+    "auth_source",
     "model_catalog",
     "codex_model_aliases",
     "x_test_interactive",

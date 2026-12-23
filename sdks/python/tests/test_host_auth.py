@@ -135,6 +135,25 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 if number == 4:
                     self.assertEqual(status.outcome, "failed")
 
+    async def test_auth_inventory_reports_each_provider_source(self):
+        for codex_account, claude_account, source, status in (
+            (ELIGIBLE, {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                        "subscriptionType": "pro"}, "subscription", "signed_in"),
+            ({"requiresOpenaiAuth": True, "account": {"type": "apiKey"}},
+             {"loggedIn": True, "authMethod": "api_key_helper"}, "api_key", "subscription_required"),
+            ({"requiresOpenaiAuth": False, "account": ELIGIBLE["account"]},
+             {"loggedIn": True, "authMethod": "unrecognized"}, None, "unknown"),
+        ):
+            with self.subTest(source=source):
+                self.install(read_account(2, codex_account))
+                client = Client(executables={
+                    "codex": self.root / ("codex" + fake_cli().suffix),
+                    "claude": self.install_claude({"result": claude_account}),
+                })
+                codex, claude = await client.list_providers(operation="auth")
+                self.assertEqual((codex.auth_source, claude.auth_source), (source, source))
+                self.assertEqual((codex.auth_status, claude.auth_status), (status, status))
+
     async def test_logout_verifies_signed_out(self):
         updated = {"send": {"method": "account/updated", "emittedAtMs": 1,
                             "params": {"authMode": None, "planType": None, "reason": None}}}

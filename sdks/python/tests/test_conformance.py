@@ -353,6 +353,7 @@ def result_view(result) -> dict:
     summary = getattr(result, "usage_summary", None)
     return {
         "status": result.status,
+        "auth_source": getattr(result, "auth_source", None),
         "text": result.text,
         "error": None if error is None else {
             key: value for key, value in asdict(error).items() if value is not None
@@ -384,6 +385,7 @@ def provider_view(info, fake: Path, root: Path) -> dict:
         "compatible": info.compatible,
         "features": list(info.features),
         "auth_status": info.auth_status,
+        "auth_source": info.auth_source,
         "plan": info.plan,
         "limits": [
             {
@@ -480,7 +482,7 @@ class _CaseMixin(ScopedCoreTestMixin):
         self.assertEqual(view["status"], expected["status"], context)
         if "error" in expected:
             self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output", "tool_inventory"):
+        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output", "tool_inventory", "auth_source"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
         if "structured_output_json" in expected:

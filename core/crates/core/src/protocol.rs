@@ -48,6 +48,7 @@ pub const FEATURES: &[&str] = &[
     "native_tools",
     "tool_inventory",
     "app_tools",
+    crate::auth::AUTH_SOURCE,
     crate::model_catalog::FEATURE,
     crate::model_catalog::ALIASES,
     #[cfg(debug_assertions)]
@@ -1299,6 +1300,7 @@ pub(crate) struct RunResult {
     pub(crate) resolved_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
+    pub(crate) auth_source: Option<crate::auth::AuthSource>,
     pub(crate) partial_text: Option<String>,
     pub(crate) usage_readings: Vec<crate::auth::Window>,
     pub(crate) image_cleanup_error: Option<&'static str>,
@@ -1311,6 +1313,15 @@ impl Serialize for RunResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
+        let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
+        // Authentication contradictions supersede any earlier route attestation.
+        if let Some(source) = self.auth_source
+            && !error_code.is_some_and(|code| {
+                code == "invalid_request" || crate::auth::invalidates_source(code)
+            })
+        {
+            result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
+        }
         if let Some(model) = &self.resolved_model {
             result.serialize_entry("resolved_model", model)?;
         }
@@ -2186,6 +2197,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         resolved_model: None,
         usage: None,
         usage_summary: None,
+        auth_source: None,
         partial_text: None,
         tool_inventory: None,
         structured_output: None,
@@ -2935,6 +2947,7 @@ mod tests {
         resolved_model: None,
             usage: None,
             usage_summary: None,
+            auth_source: None,
             partial_text: None,
             tool_inventory: None,
             structured_output: None,
