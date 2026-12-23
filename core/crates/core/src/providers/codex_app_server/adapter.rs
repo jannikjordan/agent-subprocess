@@ -1,6 +1,6 @@
 use super::{
     AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, answer, approvals,
-    attest_requirements, events, launch, matches_cwd, reviews, rpc, trust,
+    attest_requirements, events, file_scope, launch, matches_cwd, reviews, rpc, trust,
 };
 use crate::claims::Store;
 use crate::failure::{Error, Failure, Result};
@@ -330,6 +330,8 @@ struct Connection<'a> {
     command_scope_visible: bool,
     expired_probe: Option<RequestId>,
     configured: bool,
+    /// What a configured run may grant without a person. Chat never has one.
+    file_scope: Option<file_scope::FileScope>,
     answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
@@ -488,6 +490,10 @@ impl<'a> Connection<'a> {
             command_scope_visible: false,
             expired_probe: None,
             configured: server.configured,
+            file_scope: request
+                .screen
+                .clone()
+                .and_then(|screen| file_scope::FileScope::retain(&request.cwd, screen)),
             answer_deltas: server.answer_deltas,
             account_plan: None,
             chat_account,
@@ -1559,7 +1565,20 @@ impl<'a> Connection<'a> {
             credit: None,
         };
         request.evidence = (!approval::over_preview_cap(&params)).then(|| {
-            approval::Evidence::decode("codex", &request.key, params.clone(), &request.preview)
+            let evidence =
+                approval::Evidence::decode("codex", &request.key, params.clone(), &request.preview);
+            let proof = self
+                .file_scope
+                .as_ref()
+                .filter(|_| kind == Kind::File)
+                .zip(turn.patches.closed(&item))
+                .and_then(|(scope, patch)| {
+                    scope.qualify(&params, patch, self.generation, turn.id)
+                });
+            match proof {
+                Some(proof) => evidence.with_qualification(proof),
+                None => evidence,
+            }
         });
         request.normalize()?;
         self.events.retain_live(self.generation, &mut self.pending);
@@ -1625,7 +1644,11 @@ impl<'a> Connection<'a> {
         let Some(id) = id.as_str().filter(|id| crate::protocol::is_wire_id(id)) else {
             return Ok(());
         };
-        turn.patches.update(id, method, patch);
+        if method == "item/started" {
+            turn.patches.start(id, patch, file_scope::is_closed(params));
+        } else {
+            turn.patches.update(id, method, patch);
+        }
         // A later patch cannot be authorized by an approval for the old preview.
         let changed = self
             .events

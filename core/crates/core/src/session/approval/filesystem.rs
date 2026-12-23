@@ -31,6 +31,8 @@ pub(crate) enum FileUse {
     Write,
     /// Change an existing file.
     Update,
+    /// Create a file that does not exist, with any missing parent directories.
+    Create,
 }
 
 /// Folders with repository or CLI data that can run code later, in upper case.
@@ -143,14 +145,16 @@ impl Workspace {
         {
             return None;
         }
-        let present = match usage {
+        let allowed = match usage {
             FileUse::Read | FileUse::Update => path.exists(),
             FileUse::Write => {
                 path.exists()
                     || same_spelling(Path::new(native).parent()?, path.nearest_existing())
             }
+            // The nearest ancestor is a directory, but not inside a removed workspace.
+            FileUse::Create => !path.exists() && path.nearest_existing().starts_with(&self.0),
         };
-        if !present {
+        if !allowed {
             return None;
         }
         path.excluding_screened(screen).ok()

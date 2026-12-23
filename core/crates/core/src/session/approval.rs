@@ -2,8 +2,7 @@
 
 pub(crate) mod filesystem;
 mod scope;
-#[allow(unused_imports)]
-pub(crate) use scope::{Evidence, Proof, Qualification};
+pub(crate) use scope::{Evidence, Qualification};
 
 use super::{Command, Result, identifier, invalid};
 use crate::failure::Failure;

@@ -4,6 +4,8 @@
 use super::*;
 use fake_cli::session::codex_path_uri;
 
+mod files;
+
 const ID: &str = "00000000-0000-7000-8000-00000000c0de";
 const OTHER: &str = "00000000-0000-7000-8000-00000000c0df";
 const TURN: &str = "turn-1";
@@ -2436,125 +2438,333 @@ async fn configured_codex_network_effect_fixture_manual_grant_releases_both_obse
     assert!(codex.records().iter().any(|r| r["completed"] == true));
 }
 
+/// The frames Codex sends for one patch, with the members seen in live runs.
+fn patch_frames(changes: &Value) -> [Value; 2] {
+    [
+        json!({"send":{"method":"item/started","params":{
+            "item":{"type":"fileChange","id":"file-1","changes":changes,"status":"inProgress",
+                "startedAtMs":1000,"completedAtMs":null},
+            "threadId":ID,"turnId":TURN,"startedAtMs":1000},"emittedAtMs":1000}}),
+        json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{
+            "threadId":ID,"turnId":TURN,"itemId":"file-1","startedAtMs":1000,"reason":null,"grantRoot":null}}}),
+    ]
+}
+
+/// One changed file: its path below the workspace, the old text if any, and the new text.
+type Edit<'a> = (&'a str, Option<&'a str>, &'a str);
+
+/// The change set Codex 0.180 shows for the edits. Paths join by component for Windows.
+fn changes(cwd: &Path, edits: &[Edit]) -> Value {
+    edits
+        .iter()
+        .map(|(name, old, new)| {
+            let path = name.split('/').fold(cwd.to_owned(), |path, part| path.join(part));
+            match old {
+                None => json!({"path":path,"kind":{"type":"add"},"diff":new}),
+                Some(old) => json!({"path":path,"kind":{"type":"update","move_path":null},
+                    "diff":format!("@@ -1 +1 @@\n-{old}+{new}")}),
+            }
+        })
+        .collect()
+}
+
+/// The same change set as Codex 0.181 shows it.
+fn located(mut changes: Value) -> Value {
+    for change in changes.as_array_mut().unwrap() {
+        let path = PathBuf::from(change["path"].as_str().unwrap());
+        change["pathUri"] = json!(codex_path_uri("local", &path));
+        if change["kind"]["type"] == "update" {
+            change["kind"]["movePathUri"] = Value::Null;
+        }
+    }
+    changes
+}
+
+/// Let the fake write the edits as Codex does, creating missing parent directories.
+fn writes(codex: &Codex, edits: &[Edit]) -> Vec<Value> {
+    let mut steps = Vec::new();
+    let mut created = std::collections::HashSet::new();
+    for (name, old, new) in edits {
+        for (end, _) in name.match_indices('/') {
+            let parent = &name[..end];
+            if !codex.case.cwd.join(parent).exists() && created.insert(parent) {
+                steps.push(json!({"mkdir":format!("workspace/{parent}")}));
+            }
+        }
+        let path = format!("workspace/{name}");
+        if old.is_none() {
+            steps.push(json!({"touch":path}));
+        }
+        steps.push(json!({"check_file":{"path":path,"contents":old.unwrap_or(""),"replace":new}}));
+    }
+    steps
+}
+
+/// Every entry of the workspace, without following links or opening special files.
+/// The fixture keeps its claim store in there too.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut entries = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path == root.join("agent-subprocess") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let shown = if meta.is_dir() {
+                pending.push(path.clone());
+                "directory".into()
+            } else if meta.is_file() {
+                format!("file {}", fs::read_to_string(&path).unwrap())
+            } else {
+                format!("{:?}", meta.file_type())
+            };
+            entries.insert(path, shown);
+        }
+    }
+    entries
+}
+
+/// Run a turn whose frames end in the request `srv-1`, reply as the policy or a person who
+/// accepts, and check the native reply. Only an `accept` lets the fake run the effects.
+async fn policy_turn(
+    codex: &Codex,
+    policy: Option<&str>,
+    label: &str,
+    frames: Vec<Value>,
+    expected: &str,
+    effects: Vec<Value>,
+) {
+    let label = format!("{label}/{policy:?}");
+    let granted = expected == "accept";
+    let before = tree(&codex.case.cwd);
+    let mut traffic = frames;
+    traffic.push(json!({"expect":{"id":"srv-1","result":{"decision":expected}},"exact":true}));
+    if granted {
+        traffic.extend(effects);
+        traffic.push(json!({"touch":"effect"}));
+    }
+    if expected == "cancel" {
+        traffic.extend([json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),json!({"send":{"id":9,"result":{}}})]);
+    }
+    traffic.extend(answer("Answer"));
+    codex.script(codex.turn(traffic));
+    let mut request = codex.request();
+    request.approval_policy = policy.map(str::to_owned);
+    let work = codex.case.run_controlled(
+        request,
+        codex.case.fixture(),
+        vec![],
+        |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
+    );
+    let (result, events) = with_network_effect_observers(codex, work).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{label}: {result}");
+    assert_policy_settlement(&events);
+    policy_assertions::native_reply(
+        &codex.records(),
+        |x| x["id"] == "srv-1",
+        json!({"id":"srv-1","result":{"decision":expected}}),
+    );
+    for effect in ["effect", "observer-1-effect", "observer-2-effect"] {
+        assert_eq!(codex.base.join(effect).exists(), granted, "{label} {effect}");
+    }
+    if !granted {
+        assert_eq!(tree(&codex.case.cwd), before, "{label}");
+    }
+    let forged: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "command_result"
+                && e["data"]["command_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("forged"))
+        })
+        .collect();
+    assert_eq!(forged.len(), usize::from(!granted), "{label}");
+    assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
+    codex.assert_no_failed_assertions();
+}
+
 #[tokio::test]
 async fn configured_codex_policy_native_scope_matrix() {
-    for policy in ["auto_approve", "auto_deny"] {
-        for scope in [
-            "single",
-            "patch",
-            "network",
-            "permissions",
-            "amendment",
-            "network_amendment",
-            "choice",
-            "root",
-            "missing_root",
-            "unknown",
-            "missing_environment",
-            "cancel",
-            "refusal_only",
-        ] {
-            let codex = Codex::new();
+    command_scopes().await;
+    patch_scopes().await;
+    patch_members().await;
+}
+
+/// Commands are never granted. Codex accepts `decline` for a command without offering it,
+/// while `cancel` would end the run, so `auto_approve` declines. A network request keeps
+/// the offered refusal.
+async fn command_scopes() {
+    let command = |members: Value| {
+        move |codex: &Codex| {
             let mut native = command_request(&codex.cwd());
             native["send"]["params"]["environmentId"] = json!("local");
-            native["send"]["params"]["availableDecisions"] =
-                json!(["accept", "acceptForSession", "decline"]);
-            let mut traffic = vec![];
-            match scope {
-                "network" => {
-                    native["send"]["params"]["networkApprovalContext"] =
-                        json!({"host":"example.invalid","protocol":"https"})
-                }
-                "permissions" => {
-                    native["send"]["params"]["additionalPermissions"] = json!({"network":{}})
-                }
-                "amendment" => {
-                    native["send"]["params"]["proposedExecpolicyAmendment"] = json!(["echo"])
-                }
-                "network_amendment" => {
-                    native["send"]["params"]["proposedNetworkPolicyAmendments"] =
-                        json!([{"host":"example.invalid","action":"allow"}])
-                }
-                "choice" => {
-                    native["send"]["params"]["availableDecisions"] = json!(["accept","decline",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}}])
-                }
-                "unknown" => native["send"]["params"]["unverifiedScope"] = json!({}),
-                "missing_environment" => native["send"]["params"]["environmentId"] = Value::Null,
-                "cancel" => native["send"]["params"]["availableDecisions"] = json!(["cancel"]),
-                "refusal_only" => {
-                    native["send"]["params"]["availableDecisions"] = json!(["decline"])
-                }
-                "patch" | "root" | "missing_root" => {
-                    traffic.push(notify("item/started",json!({"threadId":ID,"turnId":TURN,"item":{"id":"file-1","type":"fileChange","changes":[{"path":codex.case.cwd.join("notes.txt"),"kind":{"type":"add"},"diff":"Synthetic"}],"status":"inProgress"}})));
-                    native = json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{"threadId":ID,"turnId":TURN,"itemId":"file-1","environmentId":"local"}}});
-                    if scope != "missing_root" {
-                        native["send"]["params"]["grantRoot"] = if scope == "root" {
-                            json!(codex.cwd())
-                        } else {
-                            Value::Null
-                        };
+            for (key, value) in members.as_object().unwrap() {
+                native["send"]["params"][key] = value.clone();
+            }
+            vec![native]
+        }
+    };
+    let choices = json!(["accept", "acceptForSession", "decline"]);
+    let amendment = json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}});
+    let network = json!({"host":"example.invalid","protocol":"https"});
+    for (scope, members, approve, deny) in [
+        ("single", json!({"availableDecisions":choices}), "decline", "decline"),
+        ("network", json!({"availableDecisions":choices,"networkApprovalContext":network}), "decline", "decline"),
+        ("permissions", json!({"availableDecisions":choices,"additionalPermissions":{"network":{}}}), "decline", "decline"),
+        ("amendment", json!({"availableDecisions":choices,"proposedExecpolicyAmendment":["echo"]}), "decline", "decline"),
+        ("network_amendment", json!({"availableDecisions":choices,"proposedNetworkPolicyAmendments":[{"host":"example.invalid","action":"allow"}]}), "decline", "decline"),
+        ("choice", json!({"availableDecisions":["accept","decline",amendment]}), "decline", "decline"),
+        ("unknown", json!({"availableDecisions":choices,"unverifiedScope":{}}), "decline", "decline"),
+        ("missing_environment", json!({"availableDecisions":choices,"environmentId":null}), "decline", "decline"),
+        ("refusal_only", json!({"availableDecisions":["decline"]}), "decline", "decline"),
+        ("cancel", json!({"availableDecisions":["cancel"]}), "decline", "cancel"),
+        ("accept_cancel", json!({"availableDecisions":["accept","cancel"]}), "decline", "cancel"),
+        ("accept_amendment_cancel", json!({"availableDecisions":["accept",amendment,"cancel"],"proposedExecpolicyAmendment":["echo"]}), "decline", "cancel"),
+        ("network_cancel", json!({"availableDecisions":["accept","cancel"],"networkApprovalContext":network,"command":null,"cwd":null,"commandActions":null}), "cancel", "cancel"),
+    ] {
+        let frames = command(members);
+        for (policy, expected) in [("auto_approve", approve), ("auto_deny", deny)] {
+            let codex = Codex::new();
+            policy_turn(&codex, Some(policy), scope, frames(&codex), expected, vec![]).await;
+        }
+    }
+}
+
+/// New files and edits in the workspace, in the shape of both Codex versions.
+async fn patch_scopes() {
+    let update: Edit = ("b.txt", Some("old\n"), "new\n");
+    let nested: Edit = ("new/dir/a.txt", None, "alpha\n");
+    for (scope, edits) in [
+        ("patch", vec![("notes.txt", None, "Synthetic")]),
+        ("patch_nested", vec![nested]),
+        ("patch_update", vec![update]),
+        ("patch_mixed", vec![update, ("notes.txt", None, "Synthetic"), nested, ("new/dir/b.txt", None, "beta\n")]),
+    ] {
+        for shape in [|changes| changes, located] {
+            for (policy, expected) in
+                [(Some("auto_approve"), "accept"), (Some("auto_deny"), "decline"), (None, "accept")]
+            {
+                let codex = Codex::new();
+                fs::write(codex.case.cwd.join("b.txt"), "old\n").unwrap();
+                let frames = patch_frames(&shape(changes(&codex.case.cwd, &edits)));
+                let effects = writes(&codex, &edits);
+                policy_turn(&codex, policy, scope, frames.into(), expected, effects).await;
+                if expected == "accept" {
+                    for (name, _, new) in &edits {
+                        let written = fs::read_to_string(codex.case.cwd.join(name)).unwrap();
+                        assert_eq!(written, *new, "{scope} {name}");
                     }
                 }
-                _ => {}
             }
-            let granted = false; // Continuous scope qualification belongs to AA-X.
-            let expected = if granted {
-                "accept"
-            } else if scope == "cancel" && policy == "auto_deny" {
-                "cancel"
-            } else {
-                "decline"
-            };
-            traffic.push(native);
-            traffic
-                .push(json!({"expect":{"id":"srv-1","result":{"decision":expected}},"exact":true}));
-            if granted {
-                traffic.push(json!({"touch":"effect"}));
-            }
-            if expected == "cancel" {
-                traffic.extend([json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),json!({"send":{"id":9,"result":{}}})]);
-            }
-            traffic.extend(answer("Answer"));
-            codex.script(codex.turn(traffic));
-            let mut request = codex.request();
-            request.approval_policy = Some(policy.into());
-            let work = codex.case.run_controlled(
-                request,
-                codex.case.fixture(),
-                vec![],
-                |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
-            );
-            let (result, events) = if scope == "network" {
-                with_network_effect_observers(&codex, work).await
-            } else {
-                work.await
-            };
-            assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
-            assert_policy_settlement(&events);
-            assert_eq!(codex.base.join("effect").exists(), granted, "{scope}");
-            policy_assertions::native_reply(
-                &codex.records(),
-                |x| x["id"] == "srv-1",
-                json!({"id":"srv-1","result":{"decision":expected}}),
-            );
-            if scope == "network" {
-                for i in 1..=2 {
-                    assert!(!codex.base.join(format!("observer-{i}-effect")).exists());
-                }
-            }
-            let forged: Vec<_> = events
-                .iter()
-                .filter(|e| {
-                    e["kind"] == "command_result"
-                        && e["data"]["command_id"]
-                            .as_str()
-                            .is_some_and(|id| id.starts_with("forged"))
-                })
-                .collect();
-            assert_eq!(forged.len(), usize::from(!granted));
-            assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
-            codex.assert_no_failed_assertions();
         }
+    }
+}
+
+/// Set or, without a value, remove one member of a frame.
+fn mutate(frame: &mut Value, pointer: &str, value: Option<Value>) {
+    let (parent, member) = pointer.rsplit_once('/').unwrap();
+    let parent = frame
+        .pointer_mut(parent)
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    match value {
+        Some(value) => parent.insert(member.into(), value),
+        None => parent.remove(member),
+    };
+}
+
+/// Which grants survive one changed member of the recorded frames: the automatic one, and
+/// the one of a person who accepts the card.
+async fn patch_members() {
+    const STARTED: usize = 0;
+    const REQUEST: usize = 1;
+    const CHANGE: &str = "/send/params/item/changes/0";
+    let member = |name: &str| format!("/send/params/{name}");
+    let item = |name: &str| format!("/send/params/item/{name}");
+    let change = |name: &str| format!("{CHANGE}/{name}");
+    let null = || Some(Value::Null);
+    let some = |value: &str| Some(json!(value));
+    for (frame, pointer, value, automatic, manual) in [
+        (REQUEST, member("grantRoot"), None, true, true),
+        (REQUEST, member("reason"), None, true, true),
+        (REQUEST, member("environmentId"), some("local"), true, true),
+        (REQUEST, member("reason"), some("retry without sandbox"), false, true),
+        (REQUEST, member("grantRoot"), some(if cfg!(windows) { "C:\\" } else { "/" }), false, false),
+        (REQUEST, member("environmentId"), null(), false, false),
+        (REQUEST, member("environmentId"), some("build"), false, false),
+        (REQUEST, member("startedAtMs"), some("now"), false, false),
+        (REQUEST, member("unknown"), Some(json!(true)), false, false),
+        (STARTED, member("environmentId"), some("local"), true, true),
+        (STARTED, member("environmentId"), null(), false, true),
+        (STARTED, member("environmentId"), some("build"), false, false),
+        (STARTED, member("startedAtMs"), null(), false, true),
+        (STARTED, member("unknown"), Some(json!(true)), false, true),
+        (STARTED, item("environmentId"), some("local"), true, true),
+        (STARTED, item("environmentId"), null(), false, true),
+        (STARTED, item("environmentId"), some("build"), false, false),
+        (STARTED, item("completedAtMs"), Some(json!(2000)), true, true),
+        (STARTED, item("startedAtMs"), some("now"), false, false),
+        (STARTED, item("status"), some("completed"), false, false),
+        (STARTED, item("unknown"), Some(json!(true)), false, true),
+        // A location on one of two changes, on none, or not a known one.
+        (STARTED, change("pathUri"), None, false, true),
+        (STARTED, change("pathUri"), null(), false, true),
+        (STARTED, change("pathUri"), some("env://build/work/b.txt"), false, false),
+        (STARTED, change("pathUri"), some("env://local/work/b.txt"), false, false),
+        (STARTED, change("environmentId"), some("local"), false, true),
+        (STARTED, change("unknown"), Some(json!(true)), false, true),
+        (STARTED, change("diff"), null(), false, false),
+        (STARTED, change("kind/unknown"), Some(json!(true)), false, false),
+        (STARTED, change("kind/movePathUri"), None, true, true),
+        (STARTED, change("kind/movePathUri"), some("env://local/work/c.txt"), false, false),
+        // Another operation refuses the whole patch, with its good second change.
+        (STARTED, change("kind"), Some(json!({"type":"delete"})), false, true),
+        (STARTED, change("kind"), Some(json!({"type":"update","move_path":"c.txt"})), false, true),
+        (STARTED, change("kind"), Some(json!({"type":"copy"})), false, false),
+    ] {
+        let label = format!("{pointer}={value:?}");
+        patch_case(&label, automatic, manual, |changes| {
+            let mut frames = patch_frames(&changes);
+            mutate(&mut frames[frame], &pointer, value.clone());
+            frames.into()
+        })
+        .await;
+    }
+    // Null on every change is an unknown location, not the shape of 0.180.
+    patch_case("null locations", false, true, |mut changes| {
+        for change in changes.as_array_mut().unwrap() {
+            change["pathUri"] = Value::Null;
+        }
+        patch_frames(&changes).into()
+    })
+    .await;
+    // Codex runs the patch it started with, so a later report could show another one.
+    patch_case("updated patch", false, true, |changes| {
+        let [started, request] = patch_frames(&changes);
+        let update = json!({"threadId":ID,"turnId":TURN,"itemId":"file-1","changes":changes});
+        vec![started, notify("item/fileChange/patchUpdated", update), request]
+    })
+    .await;
+}
+
+/// Run one edit beside one new file, once under `auto_approve` and once with a person.
+async fn patch_case(
+    label: &str,
+    automatic: bool,
+    manual: bool,
+    frames: impl Fn(Value) -> Vec<Value>,
+) {
+    for (policy, granted) in [(Some("auto_approve"), automatic), (None, manual)] {
+        let codex = Codex::new();
+        fs::write(codex.case.cwd.join("b.txt"), "old\n").unwrap();
+        let edits = [("b.txt", Some("old\n"), "new\n"), ("a.txt", None, "alpha\n")];
+        let frames = frames(located(changes(&codex.case.cwd, &edits)));
+        let expected = if granted { "accept" } else { "decline" };
+        policy_turn(&codex, policy, label, frames, expected, writes(&codex, &edits)).await;
     }
 }
 

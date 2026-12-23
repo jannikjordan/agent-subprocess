@@ -884,6 +884,10 @@ impl ProviderEvents {
     /// Once the native turn is ending, queued replies can only refuse.
     pub(crate) fn stop_grants(&self, turn: u64) {
         self.gate.lock().unwrap().stop_grants(turn);
+        #[cfg(test)]
+        if let Some(hold) = &self.test_hold {
+            hold.stopped.notify_one();
+        }
     }
 
     pub(crate) fn grants_stopped(&self, turn: u64) -> bool {
