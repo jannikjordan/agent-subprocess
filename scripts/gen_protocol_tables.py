@@ -460,10 +460,13 @@ def admission_routes() -> tuple:
                 or (permissions, retention) != ("prompt_only", "ephemeral")
                 or (feature == "usage_headroom" and window not in ("session", "weekly"))
                 or (feature != "usage_headroom" and (
-                    provider != "claude" or feature not in ("image_input", "usage_headroom_with_images") or window
+                    feature not in (("image_input", "usage_headroom_with_images") if provider == "claude"
+                                    else ("image_input",)) or window
                 ))
                 or (minimum is None) != (receipt is None)
-                or (model is not None) != (feature != "usage_headroom" and minimum is not None)
+                # Codex checks its own model catalog, so a Codex row names no model.
+                or (model is not None) != (
+                    provider == "claude" and feature != "usage_headroom" and minimum is not None)
                 or model is not None and not re.fullmatch(r"claude-haiku-[a-zA-Z0-9.-]+", model)
                 or minimum is not None and (
                     not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) or not receipt.strip()

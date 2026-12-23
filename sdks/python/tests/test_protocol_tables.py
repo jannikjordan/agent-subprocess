@@ -49,6 +49,29 @@ class ProtocolTablesTest(unittest.TestCase):
                         path.write_text(json.dumps(evidence), encoding="utf-8")
                         generator.policy_evidence()
 
+    def test_image_routes_name_a_model_for_claude_only(self):
+        def row(provider, model, **changes):
+            return {"feature": "image_input", "provider": provider, "os": "linux", "permissions": "prompt_only",
+                    "retention": "ephemeral", "window": "", "minimum": "1.2.3", "model": model,
+                    "receipt": "fixture receipt", **changes}
+
+        def routes(entry):
+            path.write_text(json.dumps({"admission_routes": [entry]}), encoding="utf-8")
+            return generator.admission_routes()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            with patch.object(generator, "RUN_EVIDENCE", path):
+                key = ("linux", "prompt_only", "ephemeral", "", (1, 2, 3))
+                self.assertEqual(routes(row("codex", None)), (("image_input", "codex", *key, None),))
+                self.assertEqual(routes(row("claude", "claude-haiku-fixture")),
+                                 (("image_input", "claude", *key, "claude-haiku-fixture"),))
+                for entry in (row("claude", None), row("codex", "claude-haiku-fixture"),
+                              row("codex", "gpt-fixture"), row("codex", None, receipt=None),
+                              row("codex", None, feature="usage_headroom_with_images")):
+                    with self.subTest(entry=entry), self.assertRaises(ValueError):
+                        routes(entry)
+
     def test_macos_installer_routes_require_unique_providers_with_receipts(self):
         row = {"provider": "codex", "receipt": "fixture receipt"}
         evidence = json.loads(generator.RUN_EVIDENCE.read_text())
