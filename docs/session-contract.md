@@ -1005,8 +1005,9 @@ sessions and on self-hosted runners
 these names returns `invalid_request`.
 The 8 KiB budget applies across all servers and counts the server name
 once per server and once per allowed tool. Set the native read allowlist on the wrapper for a
-run. Leave each nested `native_tools` empty. Named servers require separate
-live evidence for each platform and operation. Check them with
+run. Leave each nested `native_tools` empty. Named servers are
+available on macOS arm64, Linux x86-64 and Windows x64 with Claude Code 2.1.357
+or newer. Check them with
 `feature_status(..., selected=("app_tools_multi_server",))`, which returns this
 entry after the one for the profile.
 
@@ -1029,9 +1030,9 @@ NUL characters return `invalid_request`.
 
 The prompt is guidance for the model. The tool allowlists and the app's own
 checks remain the permission boundary. Check availability with
-`feature_status(..., selected=("app_tools_system_prompt",))`. It requires
-separate live evidence for each platform and operation. A request with named
-servers and a system prompt needs both.
+`feature_status(..., selected=("app_tools_system_prompt",))`. It is
+available on the same platforms and from the same version as named servers. A
+request with named servers and a system prompt needs both.
 
 The core guarantees this boundary:
 

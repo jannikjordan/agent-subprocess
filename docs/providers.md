@@ -1233,11 +1233,12 @@ has no app tools route.
 
 | Request | Run inventory flag | Interactive inventory flag |
 | --- | --- | --- |
-| Named servers via `AppToolsServers` | `app_tools_multi_server`, pending live evidence | `app_tools_multi_server`, pending live evidence |
-| App system prompt via `system_prompt` | `app_tools_system_prompt`, pending live evidence | `app_tools_system_prompt`, pending live evidence |
+| Named servers via `AppToolsServers` | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 |
+| App system prompt via `system_prompt` | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 |
 
-Each row requires separate live evidence for each OS, architecture and
-operation. Before opening the route, pass the flag in `selected` to
+Both require Claude Code 2.1.357 or newer. Every other OS and architecture
+needs its own [live evidence](verification.md#claude-app-tools) per operation
+first. Before opening the route, pass the flag in `selected` to
 `feature_status` with `permissions="app_tools"` and `session="ephemeral"`.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
@@ -1252,7 +1253,10 @@ MCP launch, the run fails with `managed_mcp_conflict`,
 With `system_prompt`, the launch adds `--system-prompt-file` and the path of a
 private temporary file. The CLI documents the flag, but its help names it only
 in prose. The core therefore looks for the declared `--system-prompt` option.
-A CLI without the file flag exits on the unknown option.
+A CLI without the file flag exits on the unknown option. Nothing at runtime
+notices a CLI that accepts the flag and ignores it: Claude reports no system
+prompt that the core could check. Only the
+[live rows](verification.md#claude-app-tools) prove that the text takes effect.
 
 The prompt waits for a completed MCP handshake through the core and a
 connected `mcp_status` reply with the exact tool list for every server. The core also polls

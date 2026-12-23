@@ -1648,27 +1648,48 @@ fn unqualified_platforms_are_refused_for_runs_and_sessions() {
     }
 }
 
-/// The evidence of the profile, of the other part or of the other route opens nothing.
+/// Each part needs its own row, and the newest minimum of all needed rows applies.
 #[test]
 fn each_part_of_a_route_opens_only_with_its_own_evidence() {
     use platform::Platform::{Darwin, Linux, Win32};
     let evidence: Value =
         serde_json::from_str(include_str!("../../../../../../../protocol/run-evidence.json")).unwrap();
     for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
-        for (registry, route, named, system_prompt) in [
-            ("app_tools_multi_server_routes", Route::Run, true, false),
-            ("app_tools_multi_server_session_routes", Route::Session, true, false),
-            ("app_tools_system_prompt_routes", Route::Run, false, true),
-            ("app_tools_system_prompt_session_routes", Route::Session, false, true),
-        ] {
-            let qualified = evidence[registry]
-                .as_array()
-                .unwrap()
+        let recorded = |registry: &str| -> Option<[u32; 3]> {
+            let rows = evidence[registry].as_array().unwrap();
+            let row = rows
                 .iter()
-                .any(|row| row["os"] == platform.name() && row["arch"] == machine);
-            let needs = Needs { route, named, system_prompt };
-            let opened = minimum(Provider::Claude, platform, machine, needs).is_ok();
-            assert_eq!(opened, qualified, "{registry} {machine}");
+                .find(|row| row["os"] == platform.name() && row["arch"] == machine)?;
+            let version = row["minimum"].as_str().unwrap().split('.');
+            let numbers: Vec<u32> = version.map(|part| part.parse().unwrap()).collect();
+            Some(numbers.try_into().unwrap())
+        };
+        for (route, base, multi_server, prompt) in [
+            (
+                Route::Run,
+                "app_tools_routes",
+                "app_tools_multi_server_routes",
+                "app_tools_system_prompt_routes",
+            ),
+            (
+                Route::Session,
+                "app_tools_session_routes",
+                "app_tools_multi_server_session_routes",
+                "app_tools_system_prompt_session_routes",
+            ),
+        ] {
+            for (named, system_prompt) in [(true, false), (false, true), (true, true)] {
+                let needed = [(true, base), (named, multi_server), (system_prompt, prompt)];
+                let expected = needed
+                    .into_iter()
+                    .filter(|(needed, _)| *needed)
+                    .map(|(_, registry)| recorded(registry))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|versions| versions.into_iter().max());
+                let needs = Needs { route, named, system_prompt };
+                let actual = minimum(Provider::Claude, platform, machine, needs).ok();
+                assert_eq!(actual, expected, "{base} {machine} {named} {system_prompt}");
+            }
         }
     }
 }
