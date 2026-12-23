@@ -1012,9 +1012,9 @@ async fn adapter(
         return Ok(Box::new(scripted::load(&path)?));
     }
     if one_turn::configured_codex() {
-        return Ok(Box::new(
-            codex_app_server::prepare_configured(request, stop, startup).await?,
-        ));
+        let adapter = codex_app_server::prepare_configured(request, stop, startup).await?;
+        one_turn::native_adapter_selected();
+        return Ok(Box::new(adapter));
     }
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
@@ -1043,9 +1043,9 @@ async fn adapter(
         ));
     }
     if (one_turn::active() && provider == Provider::Claude) || claude_session::supported(provider) {
-        return Ok(Box::new(
-            claude_session::prepare(request, stop, startup).await?,
-        ));
+        let adapter = claude_session::prepare(request, stop, startup).await?;
+        one_turn::native_adapter_selected();
+        return Ok(Box::new(adapter));
     }
     Err(Failure::new(
         "unsupported_setting",

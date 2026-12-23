@@ -16,6 +16,21 @@ use tokio::time::Instant;
 
 pub(crate) mod guard;
 
+pub(crate) const AUTH_SOURCE: &str = "auth_source";
+
+/// Coarse authentication evidence safe to expose across the SDK boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AuthSource {
+    Subscription,
+    ApiKey,
+}
+
+/// Whether a failure invalidates authentication evidence already collected.
+pub(crate) fn invalidates_source(code: &str) -> bool {
+    matches!(code, "auth_required" | "subscription_required" | "auth_check_failed")
+}
+
 const MAX_STATUS_BYTES: usize = 65_536;
 const CODEX_PLANS: [&str; 15] = [
     "go",
@@ -355,6 +370,7 @@ struct CodexAccountRead {
     size: usize,
     initialized: bool,
     include_usage: bool,
+    api_key: bool,
     plan: Option<String>,
     limits: Vec<Window>,
 }
@@ -398,6 +414,7 @@ impl ControlProbe for CodexAccountRead {
         if request_id != 2 || !self.initialized || self.plan.is_some() {
             return Err(unverified());
         }
+        self.api_key = codex_api_key(result);
         let plan = codex_account_plan(result)?;
         self.plan = Some(plan);
         if self.include_usage {
@@ -415,6 +432,16 @@ pub(crate) fn public_codex_plan(plan: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|known| *known == plan)
+}
+
+/// Recognize the exact API key account variant on the OpenAI route.
+pub(crate) fn codex_api_key(result: &Map<String, Value>) -> bool {
+    result.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true)
+        && result
+            .get("account")
+            .and_then(|account| account.get("type"))
+            .and_then(Value::as_str)
+            == Some("apiKey")
 }
 
 /// Accept only a signed-in subscription account from an `account/read` result.
@@ -612,10 +639,26 @@ pub async fn check_subscription(
     deadline: Instant,
     include_usage: bool,
 ) -> Result<Subscription> {
+    check_account(provider, argv, cwd, stop, deadline, include_usage, &mut None).await
+}
+
+/// Read subscription admission and retain the category even for a refused key.
+pub(crate) async fn check_account(
+    provider: Provider,
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    include_usage: bool,
+    auth_source: &mut Option<AuthSource>,
+) -> Result<Subscription> {
     let checked = match provider {
-        Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage).await,
-        Provider::Claude => check_claude(argv, cwd, stop, deadline, include_usage).await,
+        Provider::Codex => check_codex(argv, cwd, stop, deadline, include_usage, auth_source).await,
+        Provider::Claude => check_claude(argv, cwd, stop, deadline, include_usage, auth_source).await,
     };
+    if checked.is_ok() {
+        *auth_source = Some(AuthSource::Subscription);
+    }
     checked.map_err(|error| match error {
         Error::Fail(failure) if failure.code != "protocol_error" => Error::Fail(failure),
         _ => unverified().into(),
@@ -628,11 +671,13 @@ async fn check_codex(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
     let mut account = CodexAccountRead {
         size: 0,
         initialized: false,
         include_usage,
+        api_key: false,
         plan: None,
         limits: Vec::new(),
     };
@@ -649,6 +694,9 @@ async fn check_codex(
     {
         Ok(code) => code,
         Err(error) => {
+            if account.api_key && error.code() == Some("subscription_required") {
+                *auth_source = Some(AuthSource::ApiKey);
+            }
             if is_cancelled(&error) || !include_usage {
                 return Err(error);
             }
@@ -678,7 +726,17 @@ async fn check_codex(
 pub(crate) enum ClaudeAccount {
     Out,
     Eligible(String),
-    Ineligible,
+    Ineligible(Option<AuthSource>),
+}
+
+impl ClaudeAccount {
+    pub(crate) fn auth_source(&self) -> Option<AuthSource> {
+        match self {
+            Self::Out => None,
+            Self::Eligible(_) => Some(AuthSource::Subscription),
+            Self::Ineligible(source) => *source,
+        }
+    }
 }
 
 /// Read bounded status using the same restricted argv for every Claude caller.
@@ -738,7 +796,7 @@ async fn claude_account_with(
             let status = status.lock().unwrap();
             match decode_guarded_claude_status(&status, exit.code) {
                 Ok((_, ClaudeAccount::Out)) => Some(signed_out(Provider::Claude)),
-                Ok((_, ClaudeAccount::Ineligible)) => Some(subscription_required()),
+                Ok((_, ClaudeAccount::Ineligible(_))) => Some(subscription_required()),
                 Ok((_, ClaudeAccount::Eligible(_))) => None,
                 Err(failure) => Some(failure),
             }
@@ -819,15 +877,21 @@ fn decode_claude_account(
             if plan_supported(plan, &CLAUDE_PLANS) {
                 Ok(ClaudeAccount::Eligible(plan.to_lowercase()))
             } else {
-                Ok(ClaudeAccount::Ineligible)
+                Ok(ClaudeAccount::Ineligible(None))
             }
         }
         (
             Some(Value::Bool(true)),
             0,
+            Some("api_key" | "api_key_helper"),
+        ) if matches!(data.get("apiProvider"), None | Some(Value::Null))
+            || provider == Some("firstParty") => Ok(ClaudeAccount::Ineligible(Some(AuthSource::ApiKey))),
+        (
+            Some(Value::Bool(true)),
+            0,
             Some("oauth_token" | "api_key" | "api_key_helper" | "third_party"),
-        ) => Ok(ClaudeAccount::Ineligible),
-        (Some(Value::Bool(true)), 0, _) if !host_auth => Ok(ClaudeAccount::Ineligible),
+        ) => Ok(ClaudeAccount::Ineligible(None)),
+        (Some(Value::Bool(true)), 0, _) if !host_auth => Ok(ClaudeAccount::Ineligible(None)),
         _ => Err(unverified()),
     }
 }
@@ -846,7 +910,7 @@ pub(crate) async fn check_app_tools_subscription(
 fn claude_subscription_plan(account: ClaudeAccount) -> Result<String> {
     match account {
         ClaudeAccount::Out => Err(signed_out(Provider::Claude).into()),
-        ClaudeAccount::Ineligible => Err(subscription_required().into()),
+        ClaudeAccount::Ineligible(_) => Err(subscription_required().into()),
         ClaudeAccount::Eligible(plan) => Ok(plan),
     }
 }
@@ -857,8 +921,13 @@ async fn check_claude(
     stop: &Stop,
     deadline: Instant,
     include_usage: bool,
+    auth_source: &mut Option<AuthSource>,
 ) -> Result<Subscription> {
-    let plan = claude_subscription_plan(claude_account(argv, cwd, stop, deadline, None).await?)?;
+    let account = claude_account(argv, cwd, stop, deadline, None).await?;
+    if account.auth_source() == Some(AuthSource::ApiKey) {
+        *auth_source = Some(AuthSource::ApiKey);
+    }
+    let plan = claude_subscription_plan(account)?;
     let mut limits = Vec::new();
     if include_usage {
         let mut probe = ClaudeUsageRead {
@@ -943,11 +1012,58 @@ mod tests {
     }
 
     #[test]
+    fn codex_api_key_requires_the_exact_account_and_openai_route() {
+        for (account, required, expected) in [
+            (json!({"type":"apiKey"}), json!(true), true),
+            (json!({"type":"apiKey"}), json!(false), false),
+            (json!({"type":"apiKey"}), Value::Null, false),
+            (json!({"type":"apikey"}), json!(true), false),
+            (json!({"type":"chatgptAuthTokens"}), json!(true), false),
+            (json!({"type":"amazonBedrock","credentialSource":"codexManaged"}), json!(true), false),
+            (Value::Null, json!(true), false),
+        ] {
+            let result = json!({"account": account, "requiresOpenaiAuth": required});
+            assert_eq!(codex_api_key(result.as_object().unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn claude_auth_source_requires_consistent_status() {
+        for (method, provider, plan, signed_in, code, expected) in [
+            ("claude.ai", "firstParty", "pro", true, 0, Some(AuthSource::Subscription)),
+            ("claude.ai", "firstParty", "free", true, 0, None),
+            ("api_key", "firstParty", "none", true, 0, Some(AuthSource::ApiKey)),
+            ("api_key_helper", "firstParty", "none", true, 0, Some(AuthSource::ApiKey)),
+            ("oauth_token", "firstParty", "pro", true, 0, None),
+            ("third_party", "bedrock", "none", true, 0, None),
+            ("api_key", "bedrock", "none", true, 0, None),
+            ("api-key", "firstParty", "none", true, 0, None),
+            ("unknown", "firstParty", "none", true, 0, None),
+            ("api_key", "firstParty", "none", true, 1, None),
+            ("api_key", "firstParty", "none", false, 1, None),
+            ("none", "firstParty", "none", false, 1, None),
+        ] {
+            let status = json!({
+                "loggedIn": signed_in, "authMethod": method, "apiProvider": provider,
+                "subscriptionType": plan,
+            });
+            let data = status.as_object().unwrap();
+            for host_auth in [false, true] {
+                let source = decode_claude_account(data, code, host_auth)
+                    .ok()
+                    .and_then(|account| account.auth_source());
+                assert_eq!(source, expected, "{status}");
+            }
+        }
+    }
+
+    #[test]
     fn account_probe_uses_the_stable_handshake_and_reads_without_refresh() {
         let mut probe = CodexAccountRead {
             size: 0,
             initialized: false,
             include_usage: false,
+            api_key: false,
             plan: None,
             limits: Vec::new(),
         };

@@ -1371,6 +1371,7 @@ mod claude_configured {
             if success {
                 assert_eq!(result["result"]["text"], "Answer", "{result}");
                 assert_eq!(result["result"]["actual_model"], reported);
+                assert_eq!(result["result"]["auth_source"], "subscription");
             } else {
                 assert_eq!(
                     result["result"]["error"]["code"], "unsupported_setting",
@@ -1941,6 +1942,7 @@ mod claude_configured {
             });
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["status"], "failed", "{kind}: {result}");
+            assert!(result["result"].get("auth_source").is_none());
             assert!(
                 records(&case)
                     .iter()
@@ -1987,6 +1989,78 @@ mod claude_configured {
                 "{events:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_auth_source_is_omitted_after_late_contradictions() {
+        for invalid in [false, true] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |value| {
+                let script = value["session"]["script"].as_array_mut().unwrap();
+                let mut second_init = script[3].clone();
+                second_init["send"]["apiKeySource"] = json!("user");
+                script.truncate(4);
+                script.push(json!({"send":{"type":"control_request","request_id":"auth-card",
+                    "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool-1",
+                    "input":{"file_path":"synthetic.txt","content":"Synthetic"}}}}));
+                script.push(json!({"expect":{"type":"control_response","response":{
+                    "request_id":"auth-card","response":{"behavior":"deny"}}}}));
+                if !invalid {
+                    script.push(second_init);
+                }
+                script.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                script.push(json!({"expect_eof":true}));
+            });
+            let (result, _) = case.run_controlled(request, fixture, vec![], |writer, stop, inbound| async move {
+                // Claude only surfaces the card once the first init has been attested.
+                let card = poll_fixture(|| writer.take_event_for_one_turn_test()
+                    .filter(|event| event["kind"] == "approval_request")).await.unwrap();
+                if invalid {
+                    stop.request(StopReason::Invalid);
+                } else {
+                    let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],
+                        "decision":"deny"});
+                    inbound.try_send(Inbound::Command("auth-deny".into(), reply.as_object().unwrap().clone())).unwrap();
+                }
+            }).await;
+            let result = &result["result"];
+            assert_eq!(result["error"]["code"], if invalid { "invalid_request" } else { "subscription_required" }, "{result}");
+            assert!(result.get("auth_source").is_none(), "{result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_cancel_after_account_change_keeps_auth_source_absent() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |value| {
+            let script = value["session"]["script"].as_array_mut().unwrap();
+            let mut second_init = script[3].clone();
+            second_init["send"]["apiKeySource"] = json!("user");
+            script.truncate(4);
+            script.extend([
+                json!({"send":{"type":"control_request","request_id":"auth-card",
+                    "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool-1",
+                    "input":{"file_path":"synthetic.txt","content":"Synthetic"}}}}),
+                json!({"wait_for_file":"auth-card-visible"}),
+                second_init,
+                json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                json!({"wait_for_file":"auth-card-revoked"}),
+            ]);
+        });
+        let visible = case.root.path().join("auth-card-visible");
+        let revoked = case.root.path().join("auth-card-revoked");
+        let (result, _) = case.run_controlled(request, fixture, vec![], |writer, stop, _| async move {
+            poll_fixture(|| writer.take_event_for_one_turn_test()
+                .filter(|event| event["kind"] == "approval_request")).await.unwrap();
+            fs::write(visible, "").unwrap();
+            poll_fixture(|| writer.take_event_for_one_turn_test()
+                .filter(|event| event["kind"] == "approval_resolved")).await.unwrap();
+            stop.request(StopReason::Cancel);
+            fs::write(revoked, "").unwrap();
+        }).await;
+        let result = &result["result"];
+        assert_eq!(result["error"]["code"], "cancelled", "{result}");
+        assert!(result.get("auth_source").is_none(), "{result}");
     }
 
     #[tokio::test]

@@ -449,11 +449,12 @@ pub(crate) enum Route {
 fn minimum(
     provider: Provider,
     platform: platform::Platform,
+    machine: &str,
     route: Route,
     named: bool,
 ) -> std::result::Result<[u32; 3], Failure> {
     require_claude(Some(provider))?;
-    crate::evidence::app_tools_minimum(platform, platform::machine(), route == Route::Session, named)
+    crate::evidence::app_tools_minimum(platform, machine, route == Route::Session, named)
         .ok_or_else(|| {
             unsupported(match (route, named) {
                 (_, true) => "Claude app_tools_multi_server is pending live qualification on this worker platform.",
@@ -489,7 +490,7 @@ async fn installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let minimum = minimum(provider, platform, route, named)?;
+    let minimum = minimum(provider, platform, platform::machine(), route, named)?;
     let account = crate::auth::account_launch(provider, probe)?;
     let inventory = inventory_help.is_some();
     let installation = crate::operation::select_installation(
@@ -524,7 +525,7 @@ pub(crate) async fn discovery(
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
-    let minimum = minimum(provider, platform, route, named);
+    let minimum = minimum(provider, platform, platform::machine(), route, named);
     let probe = async {
         minimum.clone()?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;

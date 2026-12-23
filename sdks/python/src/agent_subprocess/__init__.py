@@ -39,6 +39,7 @@ from ._models import (
     SessionRequest,
     TaskReport,
     UsageStatus,
+    AuthSource,
 )
 from ._session_api import AssistantSession
 from ._session_events import (
@@ -107,6 +108,7 @@ __all__ = [
     "SessionMode",
     "TaskReport",
     "UsageStatus",
+    "AuthSource",
     "AnswerDelta",
     "AnswerSnapshot",
     "ApprovalRequest",

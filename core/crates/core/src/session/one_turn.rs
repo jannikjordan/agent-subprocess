@@ -81,6 +81,8 @@ struct State {
     provider: Provider,
     answer_deltas: bool,
     collect_usage: bool,
+    native_adapter: bool,
+    auth_source: Option<crate::auth::AuthSource>,
     inventory_events: bool,
     tool_inventory: Option<crate::tool_inventory::ToolInventory>,
     usage: Option<UsageObservation>,
@@ -101,11 +103,20 @@ struct State {
 }
 
 impl State {
+    fn record_failure(&mut self, failure: &Failure) {
+        if crate::auth::invalidates_source(failure.code) {
+            self.auth_source = None;
+        }
+        self.failure.get_or_insert_with(|| failure.clone());
+    }
+
     fn new(provider: Provider, prompt: Option<String>, deadline: Instant) -> Self {
         Self {
             provider,
             answer_deltas: false,
             collect_usage: false,
+            native_adapter: false,
+            auth_source: None,
             inventory_events: false,
             tool_inventory: None,
             usage: None,
@@ -193,6 +204,11 @@ pub(crate) fn claude_policy() -> Option<crate::providers::claude_session::config
         .ok()
         .flatten()
 }
+/// Record which configured runs use the native subscription-admitting adapters.
+pub(super) fn native_adapter_selected() {
+    let _ = STATE.try_with(|state| state.borrow_mut().native_adapter = true);
+}
+
 pub(super) fn configured_codex() -> bool {
     STATE
         .try_with(|state| state.borrow().provider == Provider::Codex)
@@ -259,6 +275,14 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
         match frame["kind"].as_str() {
             Some("session") => {
                 state.model = frame["data"]["model"].as_str().map(str::to_owned);
+                // Native readiness follows Codex account/read or the Claude
+                // scoped status check and the provider's no-key init attestation.
+                if state.native_adapter
+                    && state.failure.is_none()
+                    && frame["data"]["state"] == "attested"
+                {
+                    state.auth_source = Some(crate::auth::AuthSource::Subscription);
+                }
             }
             Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
             Some(kind @ ("answer_snapshot" | "answer_delta")) => {
@@ -274,7 +298,7 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                     limit - state.bytes
                 };
                 if let Err(failure) = crate::operation::check_answer_bytes(text.len(), remaining) {
-                    state.failure.get_or_insert(failure);
+                    state.record_failure(&failure);
                     return false;
                 }
                 if !final_answer {
@@ -333,10 +357,7 @@ pub(super) fn complete(failure: Option<&Failure>) -> bool {
     STATE
         .try_with(|state| {
             if let Some(failure) = failure {
-                state
-                    .borrow_mut()
-                    .failure
-                    .get_or_insert_with(|| failure.clone());
+                state.borrow_mut().record_failure(failure);
             }
         })
         .is_ok()
@@ -701,6 +722,7 @@ pub(crate) async fn run(
                     state.family.as_ref()?.resolved.get().cloned()
                 }),
                 usage_summary,
+                auth_source: state.auth_source,
                 tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
                 structured_output: None,
                 partial_text: None,

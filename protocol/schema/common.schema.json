@@ -347,6 +347,10 @@
       "then": {"required": ["is_error"]},
       "else": {"not": {"required": ["is_error"]}}
     },
+    "auth_source": {
+      "description": "Authentication category supported by the selected provider evidence.",
+      "enum": ["subscription", "api_key"]
+    },
     "run_result": {
       "type": "object",
       "required": [
@@ -357,6 +361,7 @@
         "error"
       ],
       "properties": {
+        "auth_source": {"$ref": "#/$defs/auth_source"},
         "usage_readings": {
           "description": "Verified readings for requested windows, session then weekly.",
           "type": "array", "minItems": 1, "maxItems": 2,
@@ -541,6 +546,7 @@
         "error"
       ],
       "properties": {
+        "auth_source": {"$ref": "#/$defs/auth_source"},
         "provider": {
           "$ref": "#/$defs/provider"
         },

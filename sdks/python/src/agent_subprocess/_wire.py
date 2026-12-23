@@ -1245,7 +1245,9 @@ _APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
     "phase": Field(_one_of("call", "result", "denied")),
     "is_error": Field(_is_bool, required=False),
 }))
+_AUTH_SOURCE = Field(_one_of("subscription", "api_key"), required=False, unique=True)
 _RESULT = {
+    "auth_source": _AUTH_SOURCE,
     "tool_inventory": _TOOL_INVENTORY,
     "usage_summary": _USAGE_SUMMARY,
     "image_cleanup_error": Field(_is_object, required=False, unique=True, inner=_ClosedMembers({
@@ -1290,6 +1292,7 @@ _RESULT["usage_readings"] = Field(
     }),),
 )
 _PROVIDER_INFO = {
+    "auth_source": _AUTH_SOURCE,
     "models": Field(lambda value: _is_list(value) and len(value) <= 512, required=False, inner=(_ClosedMembers({
         "id": Field(_is_nonempty_str),
         "model": Field(_is_nonempty_str),
@@ -1524,6 +1527,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
         native_session_id=raw.get("native_session_id"),
         actual_model=raw.get("actual_model"),
         resolved_model=raw.get("resolved_model"),
+        auth_source=raw.get("auth_source"),
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
@@ -1641,6 +1645,7 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         version=raw["version"],
         compatible=raw["compatible"],
         auth_status=raw["auth_status"],
+        auth_source=raw.get("auth_source"),
         plan=raw["plan"],
         limits=tuple(map(_rate_limit, raw["limits"])),
         usage_status=raw["usage_status"],

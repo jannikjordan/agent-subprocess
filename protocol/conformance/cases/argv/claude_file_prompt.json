@@ -149,6 +149,7 @@
     },
     "result": {
       "status": "succeeded",
+      "auth_source": "subscription",
       "error": null,
       "text": "Ready.",
       "native_session_id": "test-session",

@@ -1,6 +1,6 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::auth::{Window, account_launch, check_subscription, usage_launches};
+use crate::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
 use crate::discovery;
@@ -370,6 +370,7 @@ struct RunState<'a> {
     schema_file: Option<SchemaFile>,
     structured_output: Option<Box<RawValue>>,
     usage_readings: Vec<Window>,
+    auth_source: Option<AuthSource>,
 }
 
 struct SchemaRun {
@@ -848,6 +849,7 @@ async fn execute(
                 false,
             )
             .await?;
+            state.auth_source = Some(AuthSource::Subscription);
         }
         (installation.argv, check)
     };
@@ -1131,6 +1133,7 @@ pub struct RunOutcome {
     image_run: bool,
     early_reported: bool,
     usage_readings: Vec<Window>,
+    auth_source: Option<AuthSource>,
 }
 
 impl RunOutcome {
@@ -1213,6 +1216,7 @@ impl RunOutcome {
                 self.usage_readings
             },
             image_cleanup_error,
+            auth_source: self.auth_source,
         });
     }
 }
@@ -1308,6 +1312,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema_file: None,
         structured_output: None,
         usage_readings: Vec::new(),
+        auth_source: None,
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
@@ -1343,6 +1348,10 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         state.publish_report_updates(pending);
     }
     let early_reported = cleanup.reported();
+    // A guarded drain can time out after the decoder received an auth failure.
+    let auth_source = state.auth_source.filter(|_| {
+        !state.decoder.error.as_ref().is_some_and(|failure| crate::auth::invalidates_source(failure.code))
+    });
     RunOutcome {
         run_id: request.run_id,
         resolved_model: request.selection.model,
@@ -1359,6 +1368,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         image_run: !request.images.is_empty(),
         early_reported,
         usage_readings: state.usage_readings,
+        auth_source,
     }
 }
 
@@ -1374,6 +1384,7 @@ pub struct ProviderInfo {
     pub(crate) feature_checks: Option<Value>,
     pub(crate) gui_sign_in_reason: Option<&'static str>,
     pub(crate) auth_status: &'static str,
+    pub(crate) auth_source: Option<AuthSource>,
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
@@ -1385,17 +1396,21 @@ pub struct ProviderInfo {
 
 impl ProviderInfo {
     fn to_json(&self) -> Value {
+        let auth_known = self.auth_status != "unknown";
         let mut entry = json!({
             "provider": self.provider.name(),
             "executable": self.executable,
             "version": self.version,
             "compatible": self.compatible,
             "auth_status": self.auth_status,
-            "plan": self.plan,
+            "plan": self.plan.as_deref().filter(|_| auth_known),
             "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
+        if let Some(source) = self.auth_source.filter(|_| auth_known) {
+            entry["auth_source"] = json!(source);
+        }
         let mut features = self.features.clone();
         if let Some(models) = &self.models {
             entry["models"] = json!(models);
@@ -1716,13 +1731,14 @@ async fn account_info(
             .missing(&usage_launches(info.provider).iter().collect::<Vec<_>>())
             .await?
             .is_none();
-    let account = check_subscription(
+    let account = check_account(
         info.provider,
         &installation.argv,
         cwd,
         stop,
         deadline,
         usage,
+        &mut info.auth_source,
     )
     .await?;
     info.auth_status = "signed_in";
@@ -1765,6 +1781,7 @@ async fn provider_info_with_models(
         feature_checks: None,
         gui_sign_in_reason: Some("unsupported_provider"),
         auth_status: "unknown",
+        auth_source: None,
         plan: None,
         limits: Vec::new(),
         models: None,
@@ -1813,7 +1830,10 @@ async fn provider_info_with_models(
             };
             info.error = Some(failure);
         }
-        Err(Error::Os(error)) => info.error = Some(os_failure(&error)),
+        Err(Error::Os(error)) => {
+            info.auth_status = "unknown";
+            info.error = Some(os_failure(&error));
+        }
     }
     if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
         info.model_catalog_error = Some(crate::model_catalog::unavailable());
@@ -1929,7 +1949,6 @@ pub fn finish_inventory(
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
-                info.plan = None;
                 if info.provider == Provider::Claude {
                     info.gui_sign_in_reason = Some("auth_check_failed");
                 }
@@ -2017,6 +2036,64 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn unknown_inventory_status_omits_auth_source_and_plan() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.352 (Claude Code)", &[]);
+        let directory = binary.parent().unwrap();
+        let scenario = directory.join("claude.exe.scenario.json");
+        let observations = directory.join("observed.jsonl");
+        let mut fixture: Value = serde_json::from_slice(&std::fs::read(&scenario).unwrap()).unwrap();
+        let executable = [binary.to_str().unwrap().to_owned()];
+        let deadline = || Instant::now() + Duration::from_secs(15);
+        for invalid in [false, true] {
+            let (handle, stop) = crate::process::stop_channel();
+            let info = provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()).await;
+            assert_eq!(info.to_json()["auth_source"], "subscription");
+            assert_eq!(info.to_json()["plan"], "pro");
+            let cleanup = if invalid {
+                handle.request(StopReason::Invalid);
+                None
+            } else {
+                Some(Failure::timeout())
+            };
+            let entries = finish_inventory(vec![info], &stop, cleanup, None);
+            let row = &entries[0];
+            assert_eq!(row["error"]["code"], if invalid { "invalid_request" } else { "timeout" });
+            assert_eq!(row["auth_status"], "unknown");
+            assert!(row.get("auth_source").is_none(), "{row}");
+            assert_eq!(row["plan"], Value::Null);
+        }
+
+        fixture["version"] = json!({"hang":true});
+        fixture["observe"] = json!("observed.jsonl");
+        std::fs::write(&scenario, fixture.to_string()).unwrap();
+        let (handle, stop) = crate::process::stop_channel();
+        let during_version = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let log = std::fs::read_to_string(&observations).unwrap_or_default();
+                    if log.contains(r#""kind":"version""#) {
+                        assert!(log.contains(r#""kind":"account""#), "{log}");
+                        handle.request(StopReason::Cancel);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("version probe launched");
+        };
+        let (info, _) = tokio::join!(
+            provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()),
+            during_version,
+        );
+        let row = info.to_json();
+        assert_eq!(row["error"]["code"], "cancelled", "{row}");
+        assert_eq!(row["auth_status"], "unknown");
+        assert!(row.get("auth_source").is_none(), "{row}");
+        assert_eq!(row["plan"], Value::Null);
     }
 
     #[tokio::test]
@@ -3024,6 +3101,29 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn restricted_auth_failure_remains_invalidated_after_drain_timeout() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+            "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let auth_failure = emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "session_id":"fixture","num_turns":1,"result":"login required"}));
+        for (next, code) in [
+            (json!({"exit":1}), "auth_required"),
+            (json!({"wait_for_file":"unreleased","timeout_ms":15000}), "timeout"),
+        ] {
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)", run_wire(
+                Provider::Claude, None, vec![init.clone(), auth_failure.clone(), next],
+                Duration::from_secs(4), |_, _| ready(()),
+            )).await;
+            let result = terminal(&bytes);
+            assert_error(&result, code);
+            assert!(result.get("auth_source").is_none(), "{result}");
+        }
+    }
+
+    #[tokio::test]
     async fn claude_max_turns_keeps_only_attributed_answers_before_cutoff() {
         if platform::current() != Some(Platform::Darwin) {
             return;
@@ -3307,6 +3407,7 @@ mod schema_tests {
             schema_file: None,
             structured_output: None,
             usage_readings: Vec::new(),
+            auth_source: None,
         };
         for _ in 0..crate::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();

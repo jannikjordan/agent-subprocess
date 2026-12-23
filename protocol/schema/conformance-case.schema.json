@@ -1020,6 +1020,7 @@
               "$ref": "common.schema.json#/$defs/usage"
             },
             "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+            "auth_source": {"enum": ["subscription", "api_key", null]},
             "tool_inventory": {"anyOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/tool_inventory"}]},
             "structured_output": {
               "description": "Opt-in output_schema: the provider-validated object, or null.",
@@ -1095,6 +1096,7 @@
         "features": {
           "$ref": "#/$defs/strings"
         },
+        "auth_source": {"enum": ["subscription", "api_key", null]},
         "auth_status": {
           "enum": [
             "signed_in",
@@ -1277,6 +1279,7 @@
         "native_tools",
         "tool_inventory",
         "app_tools",
+        "auth_source",
         "model_catalog",
         "codex_model_aliases",
         "x_test_interactive",
