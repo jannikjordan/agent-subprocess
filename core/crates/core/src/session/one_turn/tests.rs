@@ -1597,6 +1597,57 @@ mod claude_configured {
         }
     }
 
+    /// Forward one native tool request and check the single policy reply and its effect.
+    async fn policy_turn(
+        case: &Case,
+        request: RunFrame,
+        fixture: Fixture,
+        tool: &str,
+        input: Value,
+        granted: bool,
+    ) {
+        let label = format!("{:?} {tool} {input}", request.approval_policy);
+        let payload = if granted {
+            json!({"behavior":"allow","updatedInput":input})
+        } else {
+            json!({"behavior":"deny","message":"Tool use was denied by the host."})
+        };
+        edit(case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps.splice(4..4, [
+                json!({"send":{"type":"control_request","request_id":"policy-tool","request":{"subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":"tool-1"}}}),
+                json!({"expect":{"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":payload}},"exact":true}),
+            ]);
+            if granted {
+                steps.insert(6, json!({"touch":"effect"}));
+            }
+        });
+        let (result, events) = case
+            .run_controlled(request, fixture, vec![], |writer, _, inbound| {
+                policy_reply(writer, inbound, "allow", granted)
+            })
+            .await;
+        assert_eq!(result["result"]["status"], "succeeded", "{label}: {result}");
+        assert_policy_settlement(&events);
+        assert_eq!(case.root.path().join("effect").exists(), granted, "{label}");
+        let forged: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e["kind"] == "command_result"
+                    && e["data"]["command_id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("forged"))
+            })
+            .collect();
+        assert_eq!(forged.len(), usize::from(!granted), "{label}");
+        assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
+        policy_assertions::native_reply(
+            &records(case),
+            |x| x["type"] == "control_response" && x["response"]["request_id"] == "policy-tool",
+            json!({"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":payload}}),
+        );
+    }
+
     #[tokio::test]
     async fn configured_claude_policy_native_scope_matrix() {
         for policy in ["auto_approve", "auto_deny"] {
@@ -1621,48 +1672,28 @@ mod claude_configured {
                     "Write"
                 };
                 let granted = policy == "auto_approve" && scope == "single";
-                let payload = if granted {
-                    json!({"behavior":"allow","updatedInput":input})
-                } else {
-                    json!({"behavior":"deny","message":"Tool use was denied by the host."})
+                policy_turn(&case, request, fixture, tool, input, granted).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_policy_git_hook_changes() {
+        // The twin differs only in the folder name.
+        for (folder, changes) in [(".git", true), (".got", true)] {
+            for (tool, granted) in [("Read", true), ("Write", changes), ("Edit", changes)] {
+                let (case, mut request, fixture) = setup(None, None);
+                request.approval_policy = Some("auto_approve".into());
+                request.approval_timeout_seconds = Some(30.0);
+                let path = case.cwd.join(folder).join("hooks").join("pre-commit");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "old").unwrap();
+                let input = match tool {
+                    "Read" => json!({"file_path":path}),
+                    "Write" => json!({"file_path":path,"content":"new"}),
+                    _ => json!({"file_path":path,"old_string":"old","new_string":"new"}),
                 };
-                edit(&case, |v| {
-                    let steps = v["session"]["script"].as_array_mut().unwrap();
-                    steps.splice(4..4, [
-                        json!({"send":{"type":"control_request","request_id":"policy-tool","request":{"subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":"tool-1"}}}),
-                        json!({"expect":{"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":payload}},"exact":true}),
-                    ]);
-                    if granted {
-                        steps.insert(6, json!({"touch":"effect"}));
-                    }
-                });
-                let (result, events) = case
-                    .run_controlled(request, fixture, vec![], |writer, _, inbound| {
-                        policy_reply(writer, inbound, "allow", granted)
-                    })
-                    .await;
-                assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
-                assert_policy_settlement(&events);
-                assert_eq!(case.root.path().join("effect").exists(), granted);
-                let forged: Vec<_> = events
-                    .iter()
-                    .filter(|e| {
-                        e["kind"] == "command_result"
-                            && e["data"]["command_id"]
-                                .as_str()
-                                .is_some_and(|id| id.starts_with("forged"))
-                    })
-                    .collect();
-                assert_eq!(forged.len(), usize::from(!granted));
-                assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
-                policy_assertions::native_reply(
-                    &records(&case),
-                    |x| {
-                        x["type"] == "control_response"
-                            && x["response"]["request_id"] == "policy-tool"
-                    },
-                    json!({"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":payload}}),
-                );
+                policy_turn(&case, request, fixture, tool, input, granted).await;
             }
         }
     }
