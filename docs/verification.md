@@ -1301,6 +1301,31 @@ needs no change on this host. The launch used no `scripts/live-run` launch
 slot, so the harness settings guard was replaced by a digest comparison of
 the CLI settings files before and after each run.
 
+### Claude configured failure with nonzero counts, 2026-12-23 (#295)
+
+Claude Code 2.1.357 ran with `--model haiku` (reported `claude-haiku-5-5`)
+through the SDK. A pass-through launcher gave the CLI
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS=60` and noted the native result counts. The
+core never sets that limit itself. After three continuations Claude ended the
+turn with a `max_output_tokens` assistant error and one result with
+`is_error: true` and four turns. The SDK returned `provider_error` and
+emitted one usage event before `finished`, equal to the summary and to the
+native counts. Counts are input, cache reads, cache writes and output.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| macOS arm64, configured ephemeral failure | Pass | `8 / 87060 / 51400 / 240`, four turns. |
+| Linux x64, configured ephemeral failure | Pass | `8 / 48949 / 58095 / 240`, four turns. |
+| Windows x64, configured ephemeral failure | Pass | `8 / 58136 / 66136 / 240`, four turns. |
+
+A native `--max-turns 1` cutoff in a macOS configured run also reported
+nonzero counts (`2 / 15236 / 16682 / 77`, two turns). Direct runs stopped by
+`--max-budget-usd` ended in `error_max_budget_usd` with zero counts after
+real inference, so that lever cannot qualify the row.
+
+Repeat with `python -m unittest tests.test_live_claude_failure_usage`. Its
+docstring names the two variables it needs.
+
 ### Configured Codex close diagnostic
 
 For the configured text and controlled tool cases, first measure close with
@@ -1445,9 +1470,9 @@ preflight in `auth_check_failed` after a successful read, so no allowed
 run can pass on any system with this code. The guard stays unavailable.
 
 Image input: with a local route receipt for Claude Haiku on Windows, the
-core still returned `unsupported_input` before launch, because no native
-acceptance adapter exists in production code. No image reached the
-provider and the route stays closed.
+core of that build still returned `unsupported_input` before launch,
+because it had no native acceptance adapter. The
+[later rows](#image-input-qualification) replace this result.
 
 Native turn limit: skipped. `workspace_read` is refused on Windows, so the
 route has no eligible restricted tool turn.
@@ -1826,41 +1851,65 @@ during qualification.
 
 ## Image input qualification
 
-Image input is unavailable in this release.
+Set `AGENT_SUBPROCESS_LIVE_IMAGE_INPUT` to the absolute path of a signed-in
+Claude CLI and `AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a synthetic
+workspace. The core and the SDK need a route row for the host, so qualify a
+new one in a local build with a provisional row.
+
+```bash
+PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
+```
+
+| Row | What must happen |
+| --- | --- |
+| One PNG, one JPEG, portrait 1080x1920 | Claude reads the random number that only the still shows. |
+| Four stills with a repeated one | Claude reads all four numbers in attachment order. |
+| Long replay | Three stills with about 1.5 MiB of base64 come back in one record. |
+| Converted stills | One still over 2,000 pixels and one over 500 KiB return `unsupported_input`. No prompt is sent. |
+| Broken still | The run returns `invalid_request` and no turn starts. |
+| Cancel during the hold | The launcher keeps back the acceptance. The run ends `cancelled` and no prompt is sent. |
+| Never accepted | The run returns `unsupported_input` after 30 seconds and no prompt is sent. |
+
+The launcher records the kind of each turn record and the SHA-256 of each
+image. Every answered row requires one held message, its replay with the same
+digests in order, a result with zero turns and zero tokens, one prompt, one
+replay of it and one result with a turn. No row may leave a file or folder
+named after its session in the Claude configuration or the temporary folder.
+Only names are checked, so a copy under another name would not be found.
+The first rows on Linux and Windows searched only the `projects` folder.
+Haiku sometimes misreads a digit, so an answer gets three tries with new
+numbers, while the records have to be right on every try.
 
 | OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
 | --- | --- | --- | --- |
-| macOS | Fail | Not run | Not run |
-| Linux | Fail | Not run | Not run |
-| Windows | Pending | Pending | Closed pending delivery proof |
+| macOS | Pass | Pass | Closed |
+| Linux | Pass | Pass | Closed |
+| Windows | Pass | Pass | Closed |
 
-On macOS arm64 on December 21, 2026, a Claude Code 2.1.353 Haiku request
-with a PNG attachment returned `unsupported_input` ("no live-qualified
-route") with and without provisional admission receipts. Production has no
-live-qualified native acceptance adapter, so the held-turn witnesses could
-not run.
+On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
+(x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
+resolved `haiku` to `claude-haiku-5-5`. Each host used a release build of
+`0fd36482` with a provisional route row. The answered rows took 1 to 3
+seconds.
 
-On the lab Linux host (December 21, 2026), a Claude Haiku request with one
-synthetic PNG returned `unsupported_input` before launch, because no route
-is live-qualified.
+On macOS Haiku misread some stills, and sometimes answered one still with
+the same number twice. The records of those runs show one image and one
+prompt. In 96 direct CLI runs with one still, the input token count was the
+same for every run of the same size, so no image was delivered twice.
+Images up to 511,108 bytes came back unchanged and one of about 513,000
+bytes was converted to JPEG. A side over 2,000 pixels was scaled down.
 
-Use synthetic files to witness one PNG, one JPEG, repeated attachments,
-and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
-before sending content. Capture a sanitized request-level receipt
-showing the held submission, positive post-conversion acceptance with
-each source SHA-256 digest in attachment order, and one trigger that
-delivers exactly the accepted images with the
-original prompt text. A matched answer must describe a detail available
-only in the still. Also prove zero inference for a held or refused turn,
-and verify process settlement, retention, private residue, disabled
-tools and hooks, and restricted subscription routing. The combined
-witness repeats both qualifications and covers expiry during the hold.
-The synthetic receipt parser is compiled only into unit tests.
-Production requires a live-qualified native acceptance adapter and a
-matching route receipt. The combined witness must also verify that expiry
-prevents delivery while the inference trigger is blocked on stdin.
-Windows needs proof that the quota deadline holds through completion of
-the overlapped pipe write before the combined route can qualify.
+[`shouldQuery`](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)
+holds a message without a turn,
+[`--replay-user-messages`](https://code.claude.com/docs/en/cli-reference)
+returns the accepted messages and
+[`DISABLE_COMPACT`](https://code.claude.com/docs/en/env-vars) turns
+compaction off. The zero-turn result of a held message is observed behavior,
+so the core checks it on every run.
+
+Combining images with the usage guard stays closed. It needs proof that quota
+expiry prevents delivery while the prompt write is blocked, and on Windows
+that the deadline holds through completion of the overlapped pipe write.
 
 The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
 platform SIMD disabled. It adds `zune-core` 0.5.5. The previous

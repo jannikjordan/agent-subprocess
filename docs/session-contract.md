@@ -1245,7 +1245,8 @@ makes no quota reservation. See [provider status](providers.md#subscription-usag
 
 ## Image input
 
-Image input is unavailable in this release.
+Claude runs accept images on the hosts listed under
+[provider status](providers.md#image-input).
 
 Attach an ordered sequence of `ImageInput` objects to a nonempty
 `Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies
@@ -1266,13 +1267,29 @@ envelope fails with `invalid_request`. Closed routes and cores without
 before provider launch. A qualified route rejects malformed media as
 `invalid_request` and validator failures as `image_validation_failed`.
 
-The Claude candidate requires explicit `model="haiku"` and verifies the
-resolved canonical model before sending any user content. An omitted or
+Claude requires explicit `model="haiku"`. The core verifies the resolved
+canonical model before sending any user content. An omitted or
 different explicit model, or a `haiku` alias that resolves to another
 model, returns `unsupported_input`. All Codex routes return that code.
 Image input has separate qualification from native image generation.
-On Windows, the usage guard and image input cannot be combined until
-the trigger write has a verified delivery deadline.
+The usage guard and image input cannot be combined.
+
+Claude receives the images before the prompt and replays them after its own
+conversion. The core sends the prompt only if every image came back in order
+with the same type and bytes. Otherwise the run ends with
+`unsupported_input` and no inference. Claude Code 2.1.357 converts images
+over 2,000 pixels on one side or over 500 KiB, although the validator
+accepts them, so scale them down first. The same code ends a run whose
+images were not accepted within 30 seconds of the launch. A failure that
+Claude reports itself before that, such as a missing sign-in or a crash,
+keeps its own code.
+
+The replay proves what Claude Code accepted, not what the model received.
+After the prompt was sent, Claude Code itself can still strip an image from
+the request, and the provider can drop or refuse one. The core cannot see
+either.
+Compaction is turned off for these runs, and a compaction record fails the
+run.
 
 An unsettled image process or verified private residue produces
 `image_cleanup_error`. If cleanup is the only failure,

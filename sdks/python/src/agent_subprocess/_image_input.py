@@ -107,7 +107,12 @@ def _read_linux(parts: tuple[str, ...]) -> bytes:
 
 @dataclass(frozen=True, slots=True)
 class ImageInput:
-    """An immutable snapshot of one image for a starting prompt."""
+    """An immutable snapshot of one PNG or JPEG image for a starting prompt.
+
+    Up to 1 MiB is accepted here. In practice keep an image within 500 KiB and
+    2,000 pixels per side: Claude Code converts larger ones, and the run then
+    ends with ``unsupported_input`` before the prompt is sent.
+    """
 
     data: bytes = field(repr=False)
 

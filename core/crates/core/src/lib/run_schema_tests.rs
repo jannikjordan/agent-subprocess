@@ -1143,6 +1143,7 @@ async fn windows_quote_heavy_schema_is_guarded_before_inference() {
 
 fn image_fixture(hold_result: bool) -> (Fake, RunFrame) {
     use crate::image_input::Image;
+    use crate::providers::claude_session::images::native;
     let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
     let path = fake.root.path().join("scenario.json");
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1153,32 +1154,29 @@ fn image_fixture(hold_result: bool) -> (Fake, RunFrame) {
     let blocks: Vec<_> = data.iter().map(|data| {
         json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
     }).collect();
-    let accepted: Vec<_> = request.images.iter().enumerate().map(|(index, image)| json!({
-        "index":index, "type":"image", "media_type":"image/png",
-        "accepted":true, "sha256":image.digest().unwrap(),
-    })).collect();
+    let (held, trigger) = (json!({"$var":"held"}), json!({"$var":"trigger"}));
     let mut script = vec![
         json!({"expect":{"type":"control_request","request_id":"image-initialize","request":{"subtype":"initialize"}}}),
-        json!({"send":{"type":"control_response","response":{"request_id":"image-initialize",
-          "subtype":"success","response":{"image_input":{"hold_before_inference":true,
-          "effective_model":"claude-haiku-synthetic","effective_tools":[],"mcp_servers":[],"persistent":false}}}}}),
+        json!({"send":native::ready(native::MODEL)}),
         json!({"expect":{"type":"user","shouldQuery":false,"message":{"role":"user","content":blocks}},
             "capture":{"held":"/uuid"}}),
-        json!({"send":{"type":"image_acceptance","held_id":{"$var":"held"},"inference_started":false,
-          "effective_model":"claude-haiku-synthetic","blocks":accepted}}),
+        json!({"send":native::init()}),
+        json!({"send":native::replay(held.clone(), json!(blocks))}),
+        json!({"send":native::result(held, 0, "")}),
         json!({"expect":{"type":"user","shouldQuery":true, "message":{"role":"user",
-          "content":[{"type":"text","text":PROMPT}]}}}),
+          "content":[{"type":"text","text":PROMPT}]}}, "capture":{"trigger":"/uuid"}}),
     ];
     if hold_result {
         script.extend([json!({"touch":"turn-ready"}), json!({"wait_for_file":"turn-resume"})]);
     }
     script.extend([
-        json!({"send":{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}}),
-        json!({"send":{"type":"result","subtype":"success","result":"Synthetic image answer.","is_error":false}}),
+        json!({"send":native::init()}),
+        json!({"send":native::replay(trigger.clone(), json!([{"type":"text","text":PROMPT}]))}),
+        json!({"send":native::result(trigger, 1, "Synthetic image answer.")}),
     ]);
     scenario["session"] = json!({"script":script});
     scenario["version"] = json!("2.1.351 (Claude Code)");
-    scenario["record_env"] = json!(["ANTHROPIC_CONFIG_DIR"]);
+    scenario["record_env"] = json!(["ANTHROPIC_CONFIG_DIR", "DISABLE_COMPACT"]);
     fs::write(path, scenario.to_string()).unwrap();
     (fake, request)
 }
@@ -1232,7 +1230,87 @@ async fn image_run_entry_validates_then_releases_and_reports_private_residue() {
         } else {
             assert_eq!(result["status"], "succeeded", "{result}");
             assert_eq!(result["text"], "Synthetic image answer.");
+            let session = fake.observations().into_iter()
+                .find(|row| row["kind"] == "session" && row["argv"].is_array()).unwrap();
+            assert_eq!(session["env"]["DISABLE_COMPACT"], "1");
+            assert!(session["argv"].as_array().unwrap().contains(&json!("--replay-user-messages")));
         }
+    }
+}
+
+#[tokio::test]
+async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_deadline() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::providers::claude_session::images::TEST_ACCEPTANCE_LIMIT;
+    for (limit, deadline, cancel, expected) in [
+        (300, 18.0, false, "unsupported_input"),
+        (60_000, 18.0, true, "cancelled"),
+        (60_000, 6.0, false, "timeout"),
+    ] {
+        let (fake, mut request) = image_fixture(false);
+        request.deadline_seconds = deadline;
+        let root = fake.root.path();
+        let path = root.join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.truncate(4);
+        script.extend([json!({"touch":"turn-held"}), json!({"wait_for_file":"never"})]);
+        fs::write(path, scenario.to_string()).unwrap();
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
+            TEST_ACCEPTANCE_LIMIT.scope(Duration::from_millis(limit), TEST_IMAGE_ROUTE.scope((),
+                drive(request, vec![], |sender, _| async move {
+                    if cancel {
+                        wait_fixture(&root.join("turn-held")).await;
+                        sender.send(Inbound::Cancel).await.unwrap();
+                    }
+                })))).await;
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        assert!(result.get("image_cleanup_error").is_none());
+        assert!(!fake.observations().iter().any(|row| row["received"]["shouldQuery"] == true));
+    }
+}
+
+/// What the CLI reports about itself during the hold decides the result.
+#[tokio::test]
+async fn image_run_reports_a_native_failure_before_the_release() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::providers::claude_session::images::native;
+    let refused = |text: &str| {
+        let mut result = native::result(json!({"$var":"held"}), 1, text);
+        result["is_error"] = json!(true);
+        json!({"send":result})
+    };
+    let message = json!({"send":{"type":"assistant","session_id":native::SESSION,"error":"authentication_failed",
+        "message":{"model":"<synthetic>","content":[{"type":"text","text":"Please run /login"}]}}});
+    let start_error = json!({"send":{"type":"control_response","response":{"request_id":"image-initialize",
+        "subtype":"error","error":"Not logged in"}}});
+    // The number of scripted steps kept, the steps after them, and the exit code.
+    let cases = [
+        ("crash", 3, vec![], 7, "provider_error"),
+        ("crash after init", 4, vec![], 7, "provider_error"),
+        ("stderr", 3, vec![json!({"stderr":"Error: Not logged in\n"})], 1, "auth_required"),
+        ("early exit", 4, vec![], 0, "protocol_error"),
+        ("refused result", 4, vec![refused("Please run /login")], 1, "auth_required"),
+        ("refused message", 4, vec![message, refused("Please run /login")], 1, "auth_required"),
+        ("unknown refusal", 4, vec![refused("Synthetic failure.")], 1, "provider_error"),
+        ("refused start", 1, vec![start_error], 0, "auth_required"),
+    ];
+    for (name, kept, steps, code, expected) in cases {
+        let (fake, request) = image_fixture(false);
+        let root = fake.root.path();
+        let path = root.join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.truncate(kept);
+        script.extend(steps);
+        script.push(json!({"exit":code}));
+        fs::write(path, scenario.to_string()).unwrap();
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
+            TEST_IMAGE_ROUTE.scope((), drive(request, vec![], |_, _| ready(())))).await;
+        assert_eq!(result["error"]["code"], expected, "{name}: {result}");
+        assert!(!fake.observations().iter().any(|row| row["received"]["shouldQuery"] == true), "{name}");
     }
 }
 
@@ -1440,8 +1518,10 @@ async fn delayed_image_cleanup_preserves_validation_and_native_errors() {
         } else {
             let path = root.join("scenario.json");
             let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            scenario["session"]["script"][6] = json!({"send":{"type":"result", "subtype":"error_during_execution",
-                "is_error":true, "result":"Please log in."}});
+            let mut failed = crate::providers::claude_session::images::native::result(json!({"$var":"trigger"}), 1, "Please log in.");
+            failed["subtype"] = json!("error_during_execution");
+            failed["is_error"] = json!(true);
+            scenario["session"]["script"][9] = json!({"send":failed});
             scenario["session"]["exit_code"] = json!(1);
             fs::write(path, scenario.to_string()).unwrap();
             helper_success()
