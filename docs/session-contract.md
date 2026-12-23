@@ -1128,18 +1128,18 @@ The app server has to run until Claude has finished, also after the final
 answer. If it exits, or sends a frame that is larger than 4 MiB or violates
 MCP, the run ends with `app_server_lost`. If Claude failed first, the run
 reports Claude's failure. If Claude does not answer a status request within 30
-seconds, the run ends with `app_mcp_timeout`, even if its result has arrived.
-The core asks every 250 milliseconds during a turn and not again after the
-result, so it can miss a server change in the last 250 milliseconds. The core
-does not restart the server. A tool result can contain `text`, `image`,
-`audio`, `resource_link` and `resource` blocks with their required fields.
-These are all types of MCP 2025-11-25, and the core accepts them for every
-supported revision. Any other type violates MCP. The core discards a reply
-whose valid ID matches no open call. The allowlisted tool definitions together
-can also take up to 4 MiB. At most 32 calls can wait for one app server at a
-time, and at most 128 for all servers of a request together. The core refuses
-more. The run also fails if Claude reports success for a call the app did not
-complete.
+seconds while the app servers still run, the run ends with `app_mcp_timeout`,
+even if its result has arrived. During a turn the core asks again 250
+milliseconds after each reply, but not after the result, so it can miss a
+server change since the last reply. The core does not restart the server. A
+tool result can contain `text`, `image`, `audio`, `resource_link` and
+`resource` blocks with their required fields. These are all types of MCP
+2025-11-25, and the core accepts them for every supported revision. Any other
+type violates MCP. The core discards a reply whose valid ID matches no open
+call. The allowlisted tool definitions together can also take up to 4 MiB. At
+most 32 calls can wait for one app server at a time, and at most 128 for all
+servers of a request together. The core refuses more. The run also fails if
+Claude reports success for a call the app did not complete.
 
 The core sets no time limit for a single call. The run deadline or the
 session's turn deadline ends it, or Claude's own

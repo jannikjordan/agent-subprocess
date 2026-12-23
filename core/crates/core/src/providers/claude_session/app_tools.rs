@@ -1094,7 +1094,7 @@ impl Turn<'_> {
                 )
                 .into());
             }
-            if let Some(request) = self.guard.tick()? {
+            if let Some(request) = self.guard.tick(self.replies.is_closed())? {
                 input.as_ref().unwrap().send(request)?;
             }
             if self.guard.quiet()
@@ -1133,7 +1133,8 @@ impl Turn<'_> {
                         return self.stdout_closed();
                     };
                     let mut answers = Vec::new();
-                    let step = self.guard.receive(&frame, &mut answers);
+                    let lost = self.replies.is_closed();
+                    let step = self.guard.receive(&frame, &mut answers, lost);
                     observe_account(self.account, &frame, step.as_ref().ok());
                     let step = step?;
                     if frame["type"] == "result" && matches!(step, Step::Record) {

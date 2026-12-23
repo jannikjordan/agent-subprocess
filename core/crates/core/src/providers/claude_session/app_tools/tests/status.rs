@@ -12,6 +12,8 @@ const LATE: &str = "Claude did not report its MCP servers in time.";
 /// A guard whose clock moves only when the test says so.
 struct Rig {
     guard: Guard<'static>,
+    /// Whether an app server has stopped.
+    lost: bool,
     /// The status request that Claude has not answered.
     status: String,
     _stop: process::StopHandle,
@@ -44,6 +46,7 @@ impl Rig {
         );
         let mut rig = Self {
             guard,
+            lost: false,
             status: String::new(),
             _stop: stop,
             _jobs: jobs,
@@ -74,7 +77,7 @@ impl Rig {
     }
 
     fn receive(&mut self, frame: &Value) -> Result<Step> {
-        self.guard.receive(frame, &mut Vec::new())
+        self.guard.receive(frame, &mut Vec::new(), self.lost)
     }
 
     fn reply(&mut self, body: Value) -> Result<Step> {
@@ -82,9 +85,13 @@ impl Rig {
             "request_id":self.status, "subtype":"success", "response":body}}))
     }
 
+    fn tick(&mut self) -> Result<Option<Value>> {
+        self.guard.tick(self.lost)
+    }
+
     /// Send the status request that is due now.
     fn poll(&mut self) {
-        let request = self.guard.tick().unwrap().expect("a status request");
+        let request = self.tick().unwrap().expect("a status request");
         assert_eq!(request["request"]["subtype"], "mcp_status");
         self.status = request["request_id"].as_str().unwrap().to_owned();
     }
@@ -112,7 +119,7 @@ async fn app_tools_accepts_a_slow_status_and_checks_it() {
     for finished in [false, true] {
         let mut rig = Rig::waiting(finished, None).await;
         advance(CONTROL_TIMEOUT - Duration::from_millis(1)).await;
-        assert!(rig.guard.tick().unwrap().is_none());
+        assert!(rig.tick().unwrap().is_none());
         rig.reply(servers()).unwrap();
         // Nothing is owed after the result. An open turn goes on asking.
         assert_eq!(rig.guard.quiet(), finished);
@@ -134,7 +141,7 @@ async fn app_tools_never_accepts_a_status_after_its_limit() {
                 assert_eq!(rig.guard.wake(), Some(Instant::now() + CONTROL_TIMEOUT));
                 advance(late).await;
                 let missing = match reply {
-                    None => failure(rig.guard.tick()),
+                    None => failure(rig.tick()),
                     Some(body) => failure(rig.reply(body)),
                 };
                 assert_eq!(missing.code, "provider_error");
@@ -142,9 +149,26 @@ async fn app_tools_never_accepts_a_status_after_its_limit() {
                 assert_eq!(missing.message, LATE);
                 // The refusal stays, whatever arrives next.
                 assert_eq!(failure(rig.reply(servers())).message, LATE);
-                assert_eq!(failure(rig.guard.tick()).message, LATE);
+                assert_eq!(failure(rig.tick()).message, LATE);
                 assert!(!rig.guard.quiet());
             }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_tools_lost_server_explains_a_missing_status() {
+    for finished in [false, true] {
+        for reply in [None, Some(servers())] {
+            let mut rig = Rig::waiting(finished, None).await;
+            rig.lost = true;
+            advance(CONTROL_TIMEOUT).await;
+            let failed = match reply {
+                None => failure(rig.tick()),
+                Some(body) => failure(rig.reply(body)),
+            };
+            assert_eq!(failed.code, "provider_error");
+            assert_eq!(failed.reason(), Some("app_server_lost"));
         }
     }
 }
@@ -154,7 +178,7 @@ async fn app_tools_run_deadline_takes_precedence_over_a_missing_status() {
     let limit = Duration::from_secs(10);
     let mut rig = Rig::waiting(false, Some(limit)).await;
     advance(limit).await;
-    assert_eq!(failure(rig.guard.tick()).code, "timeout");
+    assert_eq!(failure(rig.tick()).code, "timeout");
 }
 
 #[tokio::test]
@@ -183,4 +207,49 @@ async fn app_tools_missing_status_ends_runs_and_sessions_without_a_server_loss()
         assert_eq!(ended["error"]["reason"], "app_mcp_timeout", "{ended}");
         assert_eq!(ended["error"]["message"], LATE);
     }
+}
+
+/// The loss of either server counts, also while Claude owes its last status.
+#[tokio::test]
+async fn app_tools_lost_server_is_reported_although_the_status_is_missing() {
+    tokio::join!(
+        lose_a_server(false, true, "server.json"),
+        lose_a_server(false, true, "other.json"),
+        lose_a_server(false, false, "server.json"),
+        lose_a_server(false, false, "other.json"),
+        lose_a_server(true, true, "server.json"),
+        lose_a_server(true, true, "other.json"),
+        lose_a_server(true, false, "server.json"),
+        lose_a_server(true, false, "other.json"),
+    );
+}
+
+async fn lose_a_server(interactive: bool, finished: bool, server: &str) {
+    let fake = session::named_servers(interactive, false);
+    let hold = json!({"wait_for_file":"never", "timeout_ms":PATIENCE_MS});
+    update(&fake, |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        let end = script.iter().position(|step| step["send"]["type"] == "result");
+        script.truncate(end.unwrap() + usize::from(finished));
+        // Claude stays silent from here on.
+        script.extend([json!({"touch":"lose"}), hold.clone()]);
+    });
+    rewrite(&fake, server, |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.push(json!({"wait_for_file":"lose", "timeout_ms":PATIENCE_MS}));
+        script.push(json!({"exit":0}));
+    });
+    // Only a finished run needs the limit to notice. The server has that long to exit.
+    let limit = Duration::from_secs(if finished && !interactive { 15 } else { 60 });
+    let ended = if interactive {
+        let steps = [("awaiting_attestation", session::send(PROMPT))];
+        let chat = session::chat(&fake, &steps);
+        TEST_STATUS_LIMIT.scope(limit, chat).await.0["session"].clone()
+    } else {
+        TEST_STATUS_LIMIT.scope(limit, fake.run()).await.0
+    };
+    let case = format!("{interactive} {finished} {server}: {ended}");
+    assert_eq!(ended["status"], "failed", "{case}");
+    assert_eq!(ended["error"]["reason"], "app_server_lost", "{case}");
+    session::assert_named_servers_gone(&fake);
 }

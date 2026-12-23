@@ -7,8 +7,8 @@ use super::calls::{Calls, stream_continuation};
 use super::relay::Relay;
 use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
-    check_mode, check_provenance, codec, configured, mismatch, same_names, server, status_limit,
-    status_matches, unsupported,
+    check_mode, check_provenance, codec, configured, mismatch, same_names, server, server_error,
+    status_limit, status_matches, unsupported,
 };
 use crate::failure::{Failure, Result};
 use crate::platform;
@@ -132,7 +132,8 @@ impl<'a> Guard<'a> {
     }
 
     /// Apply what [`Guard::wake`] waited for and return the next request.
-    pub(super) fn tick(&mut self) -> Result<Option<Value>> {
+    /// `lost` tells whether an app server has stopped.
+    pub(super) fn tick(&mut self, lost: bool) -> Result<Option<Value>> {
         let now = Instant::now();
         match self.phase {
             Phase::Starting if now >= self.startup => {
@@ -149,7 +150,7 @@ impl<'a> Guard<'a> {
             }
             _ => {}
         }
-        self.check_overdue()?;
+        self.check_overdue(lost)?;
         if self.next_status.is_none_or(|at| now < at) {
             return Ok(None);
         }
@@ -164,9 +165,9 @@ impl<'a> Guard<'a> {
         Ok(Some(self.control.request("mcp_status", by)))
     }
 
-    /// A missing reply says nothing about the app servers. The core watches
-    /// those itself.
-    fn check_overdue(&self) -> Result<()> {
+    /// A missing reply alone says nothing about the app servers. The core
+    /// watches those itself, and their loss is the better explanation.
+    fn check_overdue(&self, lost: bool) -> Result<()> {
         if !self.control.overdue() {
             return Ok(());
         }
@@ -174,6 +175,8 @@ impl<'a> Guard<'a> {
             unsupported("Claude did not return the required app_tools control reply.")
         } else if self.deadline.is_some_and(|by| Instant::now() >= by) {
             Failure::timeout()
+        } else if lost {
+            server_error(true)
         } else {
             app_failure(
                 "app_mcp_timeout",
@@ -238,7 +241,12 @@ impl<'a> Guard<'a> {
     }
 
     /// Check the next stdout frame and collect the frames to send back.
-    pub(super) fn receive(&mut self, frame: &Value, replies: &mut Vec<Value>) -> Result<Step> {
+    pub(super) fn receive(
+        &mut self,
+        frame: &Value,
+        replies: &mut Vec<Value>,
+        lost: bool,
+    ) -> Result<Step> {
         let kind = frame["type"].as_str().ok_or_else(codec::invalid)?;
         if self.relay(frame, replies)? {
             return Ok(Step::Settled);
@@ -250,7 +258,7 @@ impl<'a> Guard<'a> {
                 self.interrupt = None;
                 return Ok(Step::Record);
             }
-            return self.control_reply(frame);
+            return self.control_reply(frame, lost);
         }
         check_mode(frame)?;
         if kind == "stream_event"
@@ -276,8 +284,8 @@ impl<'a> Guard<'a> {
         self.record(kind, frame, replies)
     }
 
-    fn control_reply(&mut self, frame: &Value) -> Result<Step> {
-        self.check_overdue()?;
+    fn control_reply(&mut self, frame: &Value, lost: bool) -> Result<Step> {
+        self.check_overdue(lost)?;
         let (subtype, body) = self.control.reply(frame)?;
         check_mode(body)?;
         if subtype == "initialize" {
