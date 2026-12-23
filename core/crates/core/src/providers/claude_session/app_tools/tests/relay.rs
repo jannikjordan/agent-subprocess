@@ -16,11 +16,11 @@ fn server_config() -> ServerConfig {
     }
 }
 
-fn config() -> &'static Config {
+pub(super) fn config() -> &'static Config {
     Box::leak(Box::new(Config::single(server_config())))
 }
 
-fn fence() -> (process::StopHandle, &'static Fence) {
+pub(super) fn fence() -> (process::StopHandle, &'static Fence) {
     fence_for(PATIENCE)
 }
 

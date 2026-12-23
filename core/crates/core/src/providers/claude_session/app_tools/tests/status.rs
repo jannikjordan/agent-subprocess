@@ -1,0 +1,173 @@
+//! Claude's reports about its MCP servers after the prompt: late, missing or changed.
+
+use super::super::guard::{Guard, Step};
+use super::super::relay::Relay;
+use super::super::server::Catalog;
+use super::relay::{config, fence};
+use super::*;
+use tokio::time::advance;
+
+const LATE: &str = "Claude did not report its MCP servers in time.";
+
+/// A guard whose clock moves only when the test says so.
+struct Rig {
+    guard: Guard<'static>,
+    /// The status request that Claude has not answered.
+    status: String,
+    _stop: process::StopHandle,
+    _jobs: mpsc::Receiver<server::Job>,
+}
+
+impl Rig {
+    /// Play a turn up to an open status request. `finished` adds the result.
+    async fn waiting(finished: bool, deadline: Option<Duration>) -> Self {
+        let (stop, fence) = fence();
+        let (sender, jobs) = mpsc::channel(3 * server::MAX_PENDING);
+        let catalog = Catalog {
+            greeting: json!({}),
+            tools: Vec::new(),
+            next_id: 3,
+        };
+        let selection = crate::protocol::ModelSelection {
+            model: None,
+            effort: None,
+        };
+        let now = Instant::now();
+        let guard = Guard::new(
+            config(),
+            Box::leak(Box::new(selection)),
+            Path::new("/synthetic"),
+            Box::leak(Box::new(Writer::new())),
+            Relay::new(config(), fence, vec![(catalog, sender)]),
+            now + CONTROL_TIMEOUT,
+            deadline.map(|limit| now + limit),
+        );
+        let mut rig = Self {
+            guard,
+            status: String::new(),
+            _stop: stop,
+            _jobs: jobs,
+        };
+        rig.status = rig.guard.begin()["request_id"].as_str().unwrap().to_owned();
+        for step in starting() {
+            if step["send"]["type"] == "control_request" {
+                rig.receive(&step["send"]).unwrap();
+            }
+        }
+        rig.reply(json!({})).unwrap();
+        rig.poll();
+        assert!(matches!(rig.reply(servers()).unwrap(), Step::Ready(_)));
+        rig.guard.prompted("prompt".into()).unwrap();
+        let init = json!({"type":"system", "subtype":"init", "cwd":"/synthetic",
+            "model":"claude-haiku-4-5", "permissionMode":"dontAsk", "apiKeySource":"none",
+            "session_id":ID, "tools":["mcp__app__ping", "mcp__app__lookup"],
+            "mcp_servers":[{"name":"app", "source":"sdk", "status":"connected"}]});
+        assert!(matches!(rig.receive(&init).unwrap(), Step::Opened(_)));
+        advance(POLL).await;
+        rig.poll();
+        if finished {
+            rig.receive(&session::session_result()["send"]).unwrap();
+            assert!(rig.guard.ended());
+        }
+        assert!(!rig.guard.quiet());
+        rig
+    }
+
+    fn receive(&mut self, frame: &Value) -> Result<Step> {
+        self.guard.receive(frame, &mut Vec::new())
+    }
+
+    fn reply(&mut self, body: Value) -> Result<Step> {
+        self.receive(&json!({"type":"control_response", "response":{
+            "request_id":self.status, "subtype":"success", "response":body}}))
+    }
+
+    /// Send the status request that is due now.
+    fn poll(&mut self) {
+        let request = self.guard.tick().unwrap().expect("a status request");
+        assert_eq!(request["request"]["subtype"], "mcp_status");
+        self.status = request["request_id"].as_str().unwrap().to_owned();
+    }
+}
+
+fn servers() -> Value {
+    json!({"mcpServers":[{"name":"app", "source":"sdk", "status":"connected",
+        "tools":[{"name":"ping"}, {"name":"lookup"}]}]})
+}
+
+/// The servers of a Claude that gained one of its own.
+fn changed() -> Value {
+    let mut servers = servers();
+    let other = json!({"name":"other", "source":"user", "status":"connected", "tools":[]});
+    servers["mcpServers"].as_array_mut().unwrap().push(other);
+    servers
+}
+
+fn failure<T>(outcome: Result<T>) -> Failure {
+    outcome.err().expect("a failure").into_failure()
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_tools_accepts_a_slow_status_and_checks_it() {
+    for finished in [false, true] {
+        let mut rig = Rig::waiting(finished, None).await;
+        advance(CONTROL_TIMEOUT - Duration::from_millis(1)).await;
+        assert!(rig.guard.tick().unwrap().is_none());
+        rig.reply(servers()).unwrap();
+        // Nothing is owed after the result. An open turn goes on asking.
+        assert_eq!(rig.guard.quiet(), finished);
+        assert_eq!(rig.guard.wake().is_some(), !finished);
+
+        let mut rig = Rig::waiting(finished, None).await;
+        advance(CONTROL_TIMEOUT - Duration::from_millis(1)).await;
+        assert_eq!(failure(rig.reply(changed())).code, "permission_denied");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_tools_reports_a_missing_status_as_its_own_failure() {
+    for finished in [false, true] {
+        let mut rig = Rig::waiting(finished, None).await;
+        assert_eq!(rig.guard.wake(), Some(Instant::now() + CONTROL_TIMEOUT));
+        advance(CONTROL_TIMEOUT).await;
+        for missing in [
+            failure(rig.guard.tick()),
+            // It does not matter whether the clock or the frame comes first.
+            failure(rig.reply(servers())),
+            failure(rig.reply(changed())),
+        ] {
+            assert_eq!(missing.code, "provider_error");
+            assert_eq!(missing.reason(), Some("app_mcp_timeout"));
+            assert_eq!(missing.message, LATE);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_tools_run_deadline_takes_precedence_over_a_missing_status() {
+    let limit = Duration::from_secs(10);
+    let mut rig = Rig::waiting(false, Some(limit)).await;
+    advance(limit).await;
+    assert_eq!(failure(rig.guard.tick()).code, "timeout");
+}
+
+#[tokio::test]
+async fn app_tools_run_without_a_status_reply_ends_without_a_server_loss() {
+    for finished in [false, true] {
+        let fake = Fake::new(released());
+        update(&fake, |scenario| {
+            let script = scenario["session"]["script"].as_array_mut().unwrap();
+            script.push(init(&fake, &[]));
+            if finished {
+                script.push(result());
+            }
+            script.push(json!({"wait_for_file":"never", "timeout_ms":PATIENCE_MS}));
+        });
+        let limit = Duration::from_millis(500);
+        let (result, _) = TEST_STATUS_LIMIT.scope(limit, fake.run()).await;
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["error"]["reason"], "app_mcp_timeout", "{result}");
+        assert_eq!(result["error"]["message"], LATE);
+        assert!(result["text"].is_null(), "{result}");
+    }
+}

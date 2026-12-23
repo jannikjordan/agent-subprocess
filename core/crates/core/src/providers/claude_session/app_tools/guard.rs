@@ -6,14 +6,13 @@
 use super::calls::{Calls, stream_continuation};
 use super::relay::Relay;
 use super::{
-    Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, carries_turn, check_mode,
-    check_provenance, codec, configured, mismatch, same_names, server, server_error,
+    Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
+    check_mode, check_provenance, codec, configured, mismatch, same_names, server, status_limit,
     status_matches, unsupported,
 };
 use crate::failure::{Failure, Result};
 use crate::platform;
 use crate::protocol::ModelSelection;
-use crate::session::CONTROL_TIMEOUT;
 use crate::tool_inventory::{self, ToolInventory};
 use serde_json::Value;
 use std::path::Path;
@@ -150,14 +149,7 @@ impl<'a> Guard<'a> {
             }
             _ => {}
         }
-        if matches!(&self.control.outstanding, Some((_, _, by)) if now >= *by) {
-            return Err(if self.prompt_sent() {
-                server_error(true)
-            } else {
-                unsupported("Claude did not return the required app_tools control reply.")
-            }
-            .into());
-        }
+        self.check_overdue()?;
         if self.next_status.is_none_or(|at| now < at) {
             return Ok(None);
         }
@@ -165,11 +157,30 @@ impl<'a> Guard<'a> {
         let by = if self.phase == Phase::Starting {
             self.startup
         } else {
-            let by = now + CONTROL_TIMEOUT;
+            let by = now + status_limit();
             self.deadline.map_or(by, |deadline| deadline.min(by))
         };
         self.status_follows_handshake = self.relay.ready();
         Ok(Some(self.control.request("mcp_status", by)))
+    }
+
+    /// A missing reply says nothing about the app servers. The core watches
+    /// those itself.
+    fn check_overdue(&self) -> Result<()> {
+        if !self.control.overdue() {
+            return Ok(());
+        }
+        Err(if !self.prompt_sent() {
+            unsupported("Claude did not return the required app_tools control reply.")
+        } else if self.deadline.is_some_and(|by| Instant::now() >= by) {
+            Failure::timeout()
+        } else {
+            app_failure(
+                "app_mcp_timeout",
+                "Claude did not report its MCP servers in time.",
+            )
+        }
+        .into())
     }
 
     /// The prompt with this ID reached Claude and starts a turn.
@@ -266,6 +277,7 @@ impl<'a> Guard<'a> {
     }
 
     fn control_reply(&mut self, frame: &Value) -> Result<Step> {
+        self.check_overdue()?;
         let (subtype, body) = self.control.reply(frame)?;
         check_mode(body)?;
         if subtype == "initialize" {

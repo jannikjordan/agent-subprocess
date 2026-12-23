@@ -8,6 +8,7 @@ mod auth_source;
 mod relay;
 mod servers;
 mod session;
+mod status;
 mod system_prompt;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
