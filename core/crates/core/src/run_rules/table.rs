@@ -20,9 +20,9 @@ pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwi
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
-    ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", None, None),
-    ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", None, None),
-    ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", None, None),
+    ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", Some([2, 1, 357]), Some("claude-haiku-5-5")),
+    ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", Some([2, 1, 357]), Some("claude-haiku-5-5")),
+    ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", Some([2, 1, 357]), Some("claude-haiku-5-5")),
     ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "session", None, None),
     ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "weekly", None, None),
     ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "session", None, None),
@@ -234,6 +234,7 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_usage", "claude", "win32", "prompt_only", "ephemeral"),
     ("run_usage", "claude", "win32", "prompt_only", "persistent"),
     ("run_usage", "claude", "win32", "prompt_only", "resume"),
+    ("run_usage", "claude", "win32", "user_cli", "ephemeral"),
     ("run_usage", "codex", "darwin", "prompt_only", "ephemeral"),
     ("run_usage", "codex", "darwin", "prompt_only", "persistent"),
     ("run_usage", "codex", "linux", "prompt_only", "ephemeral"),

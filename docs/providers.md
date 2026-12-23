@@ -42,7 +42,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
-| [Image input](#image-input) [12] | P | R | P | R | P | R |
+| [Image input](#image-input) [12] | S | R | S | R | S | R |
 | [Native run turn limit](#native-turn-limit) | S | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
 | [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | S | S |
@@ -722,8 +722,8 @@ three platforms support pre-terminal usage. Codex restricted resume reported
 cumulative output on all three platforms, so it has no usage receipt.
 Configured runs still need a post-completion update for terminal token
 accounting. Claude terminal usage is also qualified for default options on
-configured ephemeral runs on macOS and Linux, including a native failure
-with nonzero counts. On Windows that failure row has not run yet.
+configured ephemeral runs on macOS, Linux and Windows, including a native
+failure with nonzero counts.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
@@ -1286,11 +1286,12 @@ app-tools, persistent, resume and workspace-read routes are excluded.
 
 ## Image input
 
-[12] Image input is unavailable in this release. Claude candidates use fresh
-ephemeral restricted `prompt_only` with explicit `haiku`. The resolved
-canonical model, positive held-turn
-acceptance, exact once-only release, and cleanup each require live
-evidence. Codex image input is excluded before CLI discovery, including
+[12] Claude accepts images on fresh ephemeral restricted `prompt_only`
+runs with explicit `haiku`. The host needs a live receipt and at least the
+Claude Code version in it. The core sends the images first, in a message
+that starts no inference, and sends the prompt only after Claude replayed
+every image unchanged. Images cannot be combined with the subscription
+usage guard. Codex image input is excluded before CLI discovery, including
 exec, resume and App Server. The `image_generation` native tool has
 independent qualification.
 [Live witnesses](verification.md#image-input-qualification)
