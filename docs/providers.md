@@ -103,7 +103,8 @@ provider inventory source is unavailable.
 9. Configured runs use `permissions="user_cli"`, `session="ephemeral"` and
    explicit workspace consent. Codex requires existing native workspace trust.
    Claude auto-approve applies to eligible workspace `Read`, `Write` and
-   `Edit` requests.
+   `Edit` requests, without changes below `.git`, `.agents`, `.codex`, `.aws`
+   or `.claude`.
 
 ## Model catalog
 
@@ -1082,7 +1083,8 @@ workspace files using absolute native paths. New files require `Write` and an
 existing workspace directory. Other tools (including Bash, WebFetch, NotebookEdit
 and MCP), outside-workspace paths, nonregular or protected targets, multiply
 linked modification targets, Windows special path forms and unknown request or
-input fields are refused. Fresh ephemeral interactive `ask` sessions qualify
+input fields are refused, as are changes below `.git`, `.agents`, `.codex`,
+`.aws` or `.claude` in the workspace. Fresh ephemeral interactive `ask` sessions qualify
 `auto_deny` separately. See the [interactive qualification procedure](verification.md#interactive-approval-policy-qualification).
 
 These checks assume a trusted stable workspace. Static file-type and identity

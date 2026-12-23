@@ -21,6 +21,9 @@ pub(crate) enum Unsupported {
     Changed,
 }
 
+/// Folders with repository or CLI data that can run code later, in upper case.
+const METADATA: [&str; 5] = [".GIT", ".AGENTS", ".CODEX", ".AWS", ".CLAUDE"];
+
 type Result<T> = std::result::Result<T, Unsupported>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +153,19 @@ impl PathEvidence {
     /// Existing regular-file native identity, absent for a new target.
     pub(crate) fn identity(&self) -> Option<&Identity> {
         self.exists.then_some(&self.observations[0].id)
+    }
+    /// Whether a component below the workspace root names repository or CLI metadata,
+    /// at any depth and existing or not. The root's own location does not count.
+    pub(crate) fn in_metadata(&self) -> bool {
+        self.resolved
+            .strip_prefix(&self.workspace.0)
+            .is_ok_and(|below| {
+                below.components().any(|component| {
+                    // Not ASCII only: APFS opens `.agent` plus U+017F as `.agents`.
+                    let name = component.as_os_str().to_string_lossy().to_uppercase();
+                    METADATA.contains(&name.as_str())
+                })
+            })
     }
     /// Compare both screened paths and IDs. The source inventory remains owned by Screen.
     pub(crate) fn protected_by(&self, screen: &Screen) -> bool {

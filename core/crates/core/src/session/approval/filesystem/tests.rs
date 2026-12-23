@@ -279,3 +279,38 @@ fn windows_file_ids_link_counts_and_other_drive_boundary() {
     };
     assert!(ws.resolve(Path::new(other)).is_err());
 }
+
+#[test]
+fn metadata_components_match_below_the_root_in_any_unicode_case() {
+    // Nothing is created, so every target is a missing suffix.
+    let (_tmp, ws, root) = fixture();
+    for (path, expected) in [
+        (".git", true),
+        (".agents", true),
+        (".codex", true),
+        (".aws", true),
+        (".claude", true),
+        (".git/hooks/pre-commit", true),
+        ("vendor/library/.git/config", true),
+        ("vendor/.CLAUDE/settings.json", true),
+        (".Git/config", true),
+        (".agent\u{17f}/skills/x/SKILL.md", true),
+        ("git", false),
+        (".gitignore", false),
+        (".gitattributes", false),
+        (".github/workflows/ci.yml", false),
+        (".claude-plugin/plugin.json", false),
+        (".agent/x", false),
+        ("AGENTS.md", false),
+    ] {
+        let target = ws.resolve(&root.join(path)).unwrap();
+        assert!(!target.exists(), "{path}");
+        assert_eq!(target.in_metadata(), expected, "{path}");
+    }
+    let nested = root.join(".claude").join("worktrees").join("x");
+    fs::create_dir_all(&nested).unwrap();
+    let ws = Workspace::retain(&nested).unwrap();
+    for (path, expected) in [("file", false), (".claude/settings.json", true)] {
+        assert_eq!(ws.resolve(&nested.join(path)).unwrap().in_metadata(), expected, "{path}");
+    }
+}

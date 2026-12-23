@@ -882,6 +882,8 @@ files with absolute native paths; new Write targets need an existing workspace
 directory. Other tools, outside or protected targets, nonregular files, multiply
 linked modification targets, Windows special path forms and unknown request or
 input fields are refused. Static exclusions are independent of concurrency.
+The refusal of changes below `.git`, `.agents`, `.codex`, `.aws` and `.claude`
+was added in 0.14.1 and rests on fake-CLI tests, not on a live row.
 Identity observations and rechecks followed by native reopening are non-atomic
 and assume a caller-owned trusted stable workspace; they do not isolate
 concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).
