@@ -22,6 +22,8 @@ const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 /// input. It must outlive every run: one that gives up earlier is really gone,
 /// and the core reports that instead of the expected outcome.
 const PATIENCE_MS: u64 = 60_000;
+/// Only for tests in which the startup deadline itself has to pass.
+const SHORT_STARTUP: Duration = Duration::from_secs(2);
 
 struct Fake {
     _root: TemporaryDirectory,
@@ -29,6 +31,7 @@ struct Fake {
     store: PathBuf,
     workspace: PathBuf,
     request: Value,
+    startup: Duration,
 }
 
 impl Fake {
@@ -71,6 +74,7 @@ impl Fake {
             directory,
             workspace,
             request,
+            startup: CONTROL_TIMEOUT,
         }
     }
 
@@ -104,7 +108,7 @@ impl Fake {
                 [2, 1, 353],
                 process::CHILD_ENVIRONMENT.scope(
                     self.environment(),
-                    TEST_STARTUP_BUDGET.scope(Duration::from_secs(2), serve)
+                    TEST_STARTUP_BUDGET.scope(self.startup, serve)
                 ),
             ),
             async { trigger(receive.await.unwrap()).await },
@@ -464,7 +468,10 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
         if matches!(name, "missing initialize" | "missing status") {
             script.push(json!({"exit":0}));
         }
-        let fake = Fake::new(script);
+        let mut fake = Fake::new(script);
+        if matches!(name, "late initialize" | "late status" | "absent app") {
+            fake.startup = SHORT_STARTUP;
+        }
         let bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (result, _) = transport::TEST_PROMPT_BYTES
             .scope(Arc::clone(&bytes), fake.run())
@@ -1080,6 +1087,9 @@ async fn app_tools_server_startup_failures_never_start_claude() {
         });
         if case == "no program" {
             fake.request["app_tools"]["command"] = json!(fake.directory.join("absent"));
+        }
+        if case == "no answer" {
+            fake.startup = SHORT_STARTUP;
         }
         let (result, _) = fake.run().await;
         assert_eq!(
