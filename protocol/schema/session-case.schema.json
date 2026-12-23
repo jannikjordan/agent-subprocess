@@ -310,6 +310,7 @@
           "additionalProperties": false,
           "required": ["status"],
           "properties": {
+            "auth_source": {"$ref": "common.schema.json#/$defs/auth_source"},
             "status": {"$ref": "common.schema.json#/$defs/session_status"},
             "error": {
               "oneOf": [

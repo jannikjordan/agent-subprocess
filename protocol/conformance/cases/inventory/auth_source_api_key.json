@@ -1,0 +1,59 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Explicit API key evidence survives subscription refusal while account data stays private.",
+  "requires": ["auth_source"],
+  "operation": "list_providers",
+  "request": {"include_usage": true},
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "requiresOpenaiAuth": true,
+          "account": {
+            "type": "apiKey",
+            "email": "auth-fixture@example.com",
+            "organization": "synthetic-auth-organization",
+            "apiKey": "synthetic-auth-secret"
+          }
+        }
+      }
+    },
+    "claude": {
+      "version": "2.1.330 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "api_key_helper",
+          "apiProvider": "firstParty",
+          "email": "auth-fixture@example.com",
+          "organization": "synthetic-auth-organization",
+          "apiKey": "synthetic-auth-secret"
+        }
+      }
+    }
+  },
+  "expect": {
+    "providers": [
+      {
+        "provider": "codex",
+        "compatible": true,
+        "auth_status": "subscription_required",
+        "auth_source": "api_key",
+        "plan": null,
+        "usage_status": "unavailable",
+        "error": {"code": "subscription_required"}
+      },
+      {
+        "provider": "claude",
+        "compatible": true,
+        "auth_status": "subscription_required",
+        "auth_source": "api_key",
+        "plan": null,
+        "usage_status": "unavailable",
+        "error": {"code": "subscription_required"}
+      }
+    ],
+    "redacted": ["auth-fixture@example.com", "synthetic-auth-organization", "synthetic-auth-secret"]
+  }
+}

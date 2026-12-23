@@ -13,6 +13,7 @@ from ._models import (
     AuthStatus,
     EventKind,
     AppToolsConfig,
+    AppToolsServers,
     AppToolEvent,
     McpServer,
     ToolInventory,
@@ -38,6 +39,7 @@ from ._models import (
     SessionRequest,
     TaskReport,
     UsageStatus,
+    AuthSource,
 )
 from ._session_api import AssistantSession
 from ._session_events import (
@@ -79,6 +81,7 @@ __all__ = [
     "Client",
     "EventKind",
     "AppToolsConfig",
+    "AppToolsServers",
     "AppToolEvent",
     "McpServer",
     "ToolInventory",
@@ -105,6 +108,7 @@ __all__ = [
     "SessionMode",
     "TaskReport",
     "UsageStatus",
+    "AuthSource",
     "AnswerDelta",
     "AnswerSnapshot",
     "ApprovalRequest",

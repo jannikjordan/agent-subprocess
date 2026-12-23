@@ -50,6 +50,7 @@ ENUMS = (
     ("NATIVE_TOOL_ERROR_CODES", "common", "/$defs/run_error/then/properties/code"),
     ("NATIVE_TOOL_NAMES", "common", "/$defs/native_tools/items"),
     ("PROVIDERS", "common", "/$defs/provider"),
+    ("AUTH_SOURCES", "common", "/$defs/auth_source"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
     ("CONFIGURED_RUN_ONLY_ERROR_CODES", "common", "/$defs/configured_run_only_error_code"),
@@ -414,6 +415,7 @@ def render_python(data: dict) -> str:
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"APP_SERVER_RESERVED_NAMES = {app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
     app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
     app_codes = {
@@ -471,9 +473,9 @@ def admission_routes() -> tuple:
     return tuple((*key, *proof) for key, proof in sorted(result.items()))
 
 
-def app_tools_routes() -> tuple:
+def app_tools_routes(registry: str) -> tuple:
     """Passing Claude app_tools cells and their minimum stable versions."""
-    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["app_tools_routes"]
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))[registry]
     result = {}
     for row in rows:
         key = (row["os"], row["arch"])
@@ -484,6 +486,23 @@ def app_tools_routes() -> tuple:
             raise ValueError(f"invalid app_tools qualification: {key}")
         result[key] = tuple(map(int, minimum.split(".")))
     return tuple((os, arch, version) for (os, arch), version in sorted(result.items()))
+
+
+def macos_installer_routes() -> tuple:
+    """Providers with passing macOS arm64 SDK installer receipts."""
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["macos_installer_routes"]
+    if not isinstance(rows, list):
+        raise ValueError("invalid macOS installer qualification list")
+    providers = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"provider", "receipt"}:
+            raise ValueError("invalid macOS installer qualification record")
+        provider, receipt = row["provider"], row["receipt"]
+        if (provider not in ("codex", "claude") or provider in providers
+                or not isinstance(receipt, str) or not receipt.strip()):
+            raise ValueError(f"invalid macOS installer qualification: {provider}")
+        providers.add(provider)
+    return tuple(sorted(providers))
 
 
 def native_tool_candidates() -> tuple:
@@ -558,6 +577,12 @@ def policy_tables() -> tuple:
         if value in seen:
             raise ValueError("Duplicate approval policy evidence row")
         seen.add(value)
+        if row["operation"] == "interactive" and (
+            not provisional or (row["mode"], row["retention"], row["policy"]) != (
+                "ask", "ephemeral", "auto_deny"
+            )
+        ):
+            raise ValueError("Interactive policy evidence requires a status and fresh ephemeral ask with auto_deny")
         if provisional:
             if (type(row["enabled"]) is not bool or row["status"] not in ("PROVISIONAL", "PASS")
                 or (row["enabled"] and row["status"] != "PASS")):
@@ -577,6 +602,11 @@ def policy_tables() -> tuple:
                 raise ValueError("Run policy evidence requires a configured manual route (U3)")
         rows.append(value)
     return tuple(sorted(rows)), tuple(sorted(disabled))
+
+
+def app_server_reserved_names() -> tuple[str, ...]:
+    """The app server names that Claude Code keeps for itself."""
+    return tuple(load("common")["$defs"]["app_server_name"]["not"]["enum"])
 
 
 def rust_str(text: str) -> str:
@@ -604,11 +634,17 @@ def render_rust(data: dict) -> str:
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
     lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
+    lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
-    app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
-                           for os, arch, version in app_tools_routes())
-    lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
+    for registry in ("app_tools_routes", "app_tools_session_routes",
+                     "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
+                     "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
+        routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
+                           for os, arch, version in app_tools_routes(registry))
+        lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
+    lines.append('#[cfg(target_os = "macos")]')
+    lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum, model in admission_routes():
         version = "None" if minimum is None else f"Some({list(minimum)})"

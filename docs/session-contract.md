@@ -127,7 +127,7 @@ support. [Negotiation](protocol.md#versioning)
 | `cache_write_input_tokens` | Input tokens written to cache |
 | `output_tokens` | Output tokens as counted by the provider |
 | `reasoning_tokens` | Reasoning output tokens, when reported |
-| `turns` | Native turns attributable to the run |
+| `turns` | Native turns attributable to the run or submitted prompt |
 | `tool_calls` | Tool invocations on routes with complete accounting |
 
 A zero is a reading and `None` is unknown. Follow the
@@ -284,7 +284,8 @@ async def converse(trusted_workspace, prompts):
 ### Workspace and modes
 
 Set `workspace_trusted=True` after your app has approved the workspace for
-this user. The `user_cli` profile loads the provider's user configuration
+this user. Without it, `open_session` raises `RunSettingError` before launch.
+The `user_cli` profile loads the provider's user configuration
 and applicable workspace configuration, including instruction files, hooks,
 MCP servers and plugins. The CLI can act with the access of the worker
 account and the selected mode. Launches disable telemetry and forward a
@@ -406,7 +407,8 @@ Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
 Claude configured `auto_approve` is enabled on these OS, qualified with Claude
-Code 2.1.351 and Haiku. Interactive policy cells remain disabled; Codex configured
+Code 2.1.351 and Haiku. Interactive `auto_deny` is enabled for
+both providers on these OS with `approval_mode="ask"` and `session="ephemeral"`. Codex configured
 `auto_approve` remains disabled. Disabled-cell errors and
 `ProviderInfo.feature_status()` use the same provider and OS cell:
 
@@ -430,10 +432,10 @@ Check availability before showing a policy option. This example keeps manual
 approvals until the selected policy cell has evidence:
 
 ```python
-checks = provider.feature_status(operation="interactive", approval_mode="ask")
+checks = provider.feature_status(operation="interactive", approval_mode="ask", session="ephemeral")
 auto_deny = next(item for item in checks if item.name == "auto_deny")
 request = SessionRequest(
-    "codex", workspace, workspace_trusted=True, approval_mode="ask",
+    "codex", workspace, workspace_trusted=True, approval_mode="ask", session="ephemeral",
     approval_timeout_seconds=30,
     approval_policy="auto_deny" if auto_deny.available else None,
 )
@@ -455,6 +457,12 @@ revision. Missing proof prevents automatic approval. The same evaluator filters
 public choices, validates SDK replies and authorizes the final native write.
 Python selects an offered one-use choice or refusal without interpreting tools,
 commands or paths.
+
+With `auto_deny`, the app still receives `approval_request`,
+`approval_resolved` and the reply's `command_result`. A `deny` or `decline`
+lets the turn continue. When `cancel` is the only refusal, it interrupts the
+turn and the session can accept the next prompt. If the provider offers no
+refusal choice, the adapter sends its native denial without publishing a card.
 
 Claude's closed action set is one-use `Read`, `Write` and `Edit` on regular files
 inside the canonical workspace, with absolute native paths and closed documented
@@ -488,6 +496,26 @@ policy value, plus a qualified manual route. The SDK consumes policy receipts
 without an iterator and rejects competing manual run replies. See
 [configured run policies](configured-runs.md#optional-approval-policies) for
 request settings, bounds and mixed-version refusals.
+
+### Interactive turn usage
+
+`TurnFinished.usage_summary` and `UsageUpdate.usage_summary` carry the
+same optional `RunUsage` type as one-shot runs. Use `turn_id` to associate
+a reading with its turn and replace older readings when a new one arrives.
+The terminal summary is available independently of intermediate updates.
+A late Codex update can revise the reading for an already finished turn.
+The original `TurnFinished` remains immutable. Failed and interrupted
+turns may have partial counts. An absent summary means usage is unknown
+or the core predates `turn_usage`. The legacy `UsageUpdate.usage` dictionary
+still carries provider counters, which are cumulative for Codex.
+
+Check `list_providers(operation="interactive")` and
+`feature_status(operation="interactive", ...)` for the `turn_usage` status
+on the selected route. An unavailable status means the route has no passing
+live receipt. Events on that route can still carry a summary. For app-only
+sessions, pass `selected=("turn_usage",)`. The `turn_usage` entry then follows
+the profile's `app_tools` entry.
+[Provider accounting](providers.md#interactive-turn-usage)
 
 ### Turns and approvals
 
@@ -880,6 +908,25 @@ Each event has a run ID, a provider, a kind and a per-run sequence number.
 Sequence gives the order observed by the library. The event stream ends with
 one `finished` event carrying a `RunResult`, including when startup fails.
 
+`event.run_id` is the correlation ID of the run. It is the same on every
+event, including each answer delta and snapshot, and equals
+`Session.run_id` and `RunResult.run_id`. An application that merges several
+runs into one stream routes text by this ID. `sequence` orders events within
+one run only. Chat events carry a `turn_id` instead.
+
+Which runs stream text depends on the route:
+
+| Route | Live answer text |
+| --- | --- |
+| Restricted Codex run | Complete snapshots only, because `codex exec --json` reports finished messages |
+| Restricted or app-only Claude run | Deltas, then a snapshot |
+| Configured Codex run | Snapshots. With [`answer_deltas=True`](#answer-deltas), deltas and then a snapshot |
+| Configured Claude run | Snapshots. With `answer_deltas=True`, deltas and then a snapshot |
+| Codex or Claude [chat](#turns-and-approvals), and app-only sessions | Deltas, then a snapshot |
+
+To stream Codex text, use a [configured run](configured-runs.md) with
+`answer_deltas=True` or a chat. Restricted Codex runs refuse the selector.
+
 | Event | Meaning |
 | --- | --- |
 | `started` | The managed launch is active. Native session metadata can arrive later. |
@@ -887,8 +934,15 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `answer_delta` | Append this text to the current response. Produced by a transport that exposes text deltas. |
 | `answer_snapshot` | Replace the current response with this complete text. Used for completed messages or to reconcile the displayed answer. |
 | `tool_inventory` | Provider-reported native tools and MCP servers when the inventory becomes known. |
-| `app_tool` | Call, result or explicit Claude denial for an allowlisted app tool. |
+| `app_tool` | Call, result or denial of an app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
+
+`RunResult.auth_source`, `SessionResult.auth_source` and
+`ProviderInfo.auth_source` have type
+`AuthSource | None`. `AuthSource` is the literal union of
+`"subscription"` and `"api_key"`. Older cores and routes without
+verified evidence yield `None`. See [authentication source](providers.md#authentication-source)
+for the admission rules.
 
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
 `failed`, `timed_out` or `cancelled`. A successful result carries `text`.
@@ -961,68 +1015,189 @@ Malformed selections use `invalid_request`. Closed tool cells use
 
 An image selection requires `artifact_dir`. The result contract exposes
 `RunResult.artifacts`, a tuple of `RunArtifact` records with an absolute
-`path`, `media_type` and `byte_count` for each published file. All image
-routes are currently closed.
+`path`, `media_type` and `byte_count` for each published file. All
+`image_generation` routes are currently closed.
 
 ### App tools
 
-The Claude app tools profile is unavailable in this release.
+The Claude app tools profile is available on macOS arm64, Linux x86-64 and Windows x64.
+Other platforms refuse it until their [live rows](verification.md#claude-app-tools) pass.
 
-`permissions="app_tools"` selects a fresh ephemeral Claude run with one
-app-owned stdio MCP server. Supply an `AppToolsConfig` and explicitly set
-`host_policy_attested=True` for a supervisor-enrolled worker. The core
-assigns the server name `app`. Supply an absolute worker-local executable,
-literal argv and 1-32 unique app tool names matching
-`[a-z][a-z0-9_]{0,63}`. The config accepts at most 64 arguments and 8 KiB
-across the compact MCP config and qualified app allowlist. The optional
-native allowlist accepts only distinct `Read`, `Grep` and `Glob`. These
-tools can read paths accessible to the worker, including absolute paths
-and symlink targets. Apply OS-level confinement where the app needs a
-filesystem boundary. The profile supports usage and SDK-local tags.
+`permissions="app_tools"` selects a fresh ephemeral Claude run with
+app-owned stdio MCP servers. An `AppToolsConfig` registers one server named
+`app`. Supply an absolute worker-local executable, literal argv
+and 1-32 unique app tool names matching `[a-z][a-z0-9_]{0,63}`. The config
+accepts at most 64 arguments and 8 KiB of UTF-8 across the command, arguments
+and tool names, measured before JSON escaping. The optional native allowlist
+accepts only distinct `Read`, `Grep` and `Glob`. These tools can read paths accessible to the worker,
+including absolute paths and symlink targets. Apply OS-level confinement
+where the app needs a filesystem boundary. The profile supports usage and
+SDK-local tags.
 
-Before Claude starts, the core checks the supervisor enrollment against
-the worker, candidate executable and launcher prefix, and its dedicated
-credential store. Enrollment is required through the run deadline. The
-supervisor owns the login and policy generations and invalidates the
-record before changes. The spawner checks enrollment before creating
-the process, and the core checks it again before the native exec gate
-opens. The writer reads the current generation under the supervisor's
-shared lock and holds it through the first user-frame write. After
-subprocess settlement the core uses the same lock to check the current
-generation and publish success. See the [supervisor setup](integration.md#run-with-app-owned-tools).
-A managed local policy file, an unresolved policy source or missing
-enrollment causes refusal. Server-managed policy, MDM
-and registry exclusion are also part of supervisor enrollment.
+Use `AppToolsServers({"catalog": catalog, "lookup": lookup})` to name
+1-8 servers, each configured with an `AppToolsConfig`. Names contain 1-32
+lowercase ASCII letters or digits, with optional single hyphens or
+underscores between them. Claude Code reserves `workspace`,
+`claude-in-chrome` and `computer-use`
+([MCP reference](https://code.claude.com/docs/en/mcp)), and `widgets` in cloud
+sessions and on self-hosted runners
+([changelog](https://code.claude.com/docs/en/changelog)). A request with one of
+these names returns `invalid_request`.
+The 8 KiB budget applies across all servers and counts the server name
+once per server and once per allowed tool. Set the native read allowlist on the wrapper for a
+run. Leave each nested `native_tools` empty. Named servers are
+available on macOS arm64, Linux x86-64 and Windows x64 with Claude Code 2.1.357
+or newer. Check them with
+`feature_status(..., selected=("app_tools_multi_server",))`, which returns this
+entry after the one for the profile.
 
-The core sends control frames first. A successful `initialize` and a
-correlated `mcp_status` reply must attest exactly the connected dynamic
-`app` server and exactly the requested app tools before the writer starts
-the user frame. The writer also checks cancellation. On `system/init`,
-the core checks the complete tool inventory, server, `dontAsk` mode,
-workspace, subscription authentication, model, session ID and any reported
-explicit effort. Assistant output and tool events require a valid init.
-The spike observed an interval of
-roughly 30 ms between prompt submission and init. This is an observation,
-and timing can vary. During that interval the CLI has the prompt and
-native tool exposure depends on its handling of `--tools`. A CLI that
-misapplies the flag can act before the core learns of the mismatch.
+Set `system_prompt` on the request to give Claude the app's own instructions.
+It works with both server configurations and only with
+`permissions="app_tools"`; other profiles refuse it with
+`unsupported_setting`. Supply 1 byte to 16 KiB of UTF-8 text. Blank text and
+NUL characters return `invalid_request`.
 
-The app owns authorization for every call and must validate the caller,
-the tool and its arguments before effects. Bind the grant once to the
-authenticated first server instance. Keep the tool inventory immutable
-for the run. Revoke the grant on attempted mutation, disconnect,
-completion, cancellation, timeout, policy invalidation or expiry. Fence
-commits on both the grant and the supervisor policy generation, including
-work already handed to the app. A short change between core polls or a
-same-inventory replacement can evade observation. The broker still
-enforces effect authority. A failed run can have committed an action.
-Use app-owned idempotency before retrying.
+- The text replaces Claude's default system prompt. The CLI still adds a
+  line of its own that identifies the agent, and managed settings still apply.
+- The core writes the text to a private temporary file that only the worker
+  account can access and passes its path with `--system-prompt-file`. It
+  removes the file after Claude exits.
+- The text stays out of the process arguments, events, errors and `repr`.
+  The model reads it and can repeat it in an answer, so keep secrets out.
+- Claude Code treats a line containing only
+  `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` as a cache marker
+  ([CLI reference](https://code.claude.com/docs/en/cli-reference)).
+
+The prompt is guidance for the model. The tool allowlists and the app's own
+checks remain the permission boundary. Check availability with
+`feature_status(..., selected=("app_tools_system_prompt",))`. It is
+available on the same platforms and from the same version as named servers. A
+request with named servers and a system prompt needs both.
+
+The core guarantees this boundary:
+
+- The core forwards only allowlisted app tools.
+- Built-in tools are switched off by CLI flags and confirmed absent in
+  `init`, just after the prompt; any deviation stops the CLI. Selected
+  native read tools are the explicit exception.
+- Managed (admin) settings, including managed hooks, apply as in the CLI and
+  run outside the relay.
+
+Two limits remain. A CLI that ignores its flags could act before the core
+detects it. An app action already handed over may finish after a cancel.
+
+The core starts each app server in the restricted environment used for CLI
+launches, completes its MCP handshake and reads its tool list once. A
+server that does not start or lacks an allowlisted tool ends the run with
+`app_server_startup` before Claude starts. Claude sees only the allowlisted
+definitions. The list stays fixed for the run: change notices are ignored,
+and server requests such as sampling, roots and elicitation are refused.
+
+The core checks subscription authentication and the credential store before
+the launch, and the store again before the prompt. The prompt also waits
+until Claude has completed its MCP handshake with the core and `mcp_status`
+shows every requested server connected with exactly its requested tools.
+An incomplete inventory can finish within the shared startup deadline.
+On `system/init`, the core checks the complete tool inventory, server,
+`dontAsk` mode, workspace, subscription authentication, model, session ID
+and any reported explicit effort. It also refuses loaded skills and slash
+commands. Assistant output and tool calls require a valid init.
+
+Claude also sends records that only inform a user interface, such as status
+and lifecycle notices, before, during and after the turn. The core ignores
+them, including types it does not know, and publishes nothing about them.
+An unknown control request, a background task or a record of any type that
+names a different permission mode still ends the run. More than 65,536
+ignored records end it too. `keep_alive` lines do not count toward that limit.
+
+A call reaches the app only while the turn is open, between a valid init and
+the turn's result. Its tool-use ID must come from an earlier Claude record of
+the same turn, name the same tool and be unused. Any other call gets an MCP
+error and the turn continues. The core checks this again when it writes the
+first byte to the app server. From that byte on, the call counts as handed
+over. When Claude withdraws a call, the core drops it if the app has seen
+nothing of it. Otherwise the core finishes writing it and sends
+`notifications/cancelled`. Claude's final answer, cancellation, timeout and
+failure end all writes to the app. They drop the waiting calls, and a partly
+written call is never completed. On Windows one exception remains: if the core
+already gave the last bytes of a call to the system, the call can still arrive.
+As on every run, a cancel that arrives after the core has settled the result
+does not change it.
+
+The app server has to run until Claude has finished, also after the final
+answer. If it exits, or sends a frame that is larger than 4 MiB or violates
+MCP, the run ends with `app_server_lost`. If Claude failed first, the run
+reports Claude's failure. The core does not restart the server. A tool result
+can contain `text`, `image`, `audio`, `resource_link` and `resource` blocks
+with their required fields. These are all types of MCP 2025-11-25, and the
+core accepts them for every supported revision. Any other type violates MCP.
+The core discards a reply whose valid ID matches no open call. The
+allowlisted tool definitions together can also take up to 4 MiB. At most 32
+calls can wait for one app server at a time, and at most 128 for all servers of
+a request together. The core refuses more. The run also
+fails if Claude reports success for a call the app did not complete.
+
+The app still authorizes each call for its user and validates the arguments.
+A cancelled or failed run can have committed an action. Use app-owned
+idempotency before retrying.
 
 App calls emit `app_tool` events with the unqualified name, call ID and
-`call`, `result` or `denied` phase. A native error result has
-`is_error=True`. A later explicit Claude denial can follow an error
-result. Native read calls use ordinary activity events. Events carry
-no tool arguments, results or provider diagnostics.
+`call`, `result` or `denied` phase. `call` means the core started to write the
+call to the app. `result` follows the server's reply, with `is_error=True` for
+a tool or protocol error or a cancelled call. `denied` means the core or
+Claude refused the call, or it was withdrawn before the app saw it. Native read calls use ordinary activity events. Events carry no
+tool arguments, results or provider diagnostics.
+
+The provider guide lists [what can remain after a core kill](providers.md#app-tool-runs).
+
+#### App tools in interactive sessions
+
+Use `SessionRequest(permissions="app_tools", session="ephemeral", app_tools=...)`
+with Claude and the same server configuration as the run profile. Omit workspace trust,
+approval, environment passthrough, title, resume and native tool settings.
+The session reports `approval_mode="ask"` and emits no approval requests.
+App servers live across turns, and a `system_prompt` applies to every turn. Check
+`feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
+on the worker's Claude inventory before opening. The profile is available on
+macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own
+[passing live session checks](verification.md#claude-app-tool-sessions) first.
+
+The core forwards only allowlisted app tools. Built-in tools are switched off
+by CLI flags and confirmed absent in `init`, just after each prompt. Any
+deviation stops the CLI. A CLI that ignores its flags could act before the
+core detects it. Managed (admin) settings, including managed hooks, apply as
+in the CLI and run outside the relay.
+
+Before releasing the first prompt, the core checks the subscription and
+credential store, completes both MCP handshakes and checks the connected tool
+inventory. The inventory stays fixed for the session. A call needs an unused
+tool-use ID registered for that server and tool in the current turn after a
+valid `system/init`. A refusal returns an MCP error to Claude. The core drops late
+replies and refuses calls it can attribute to earlier turns.
+
+A delayed record that names no earlier prompt, message, call or result cannot be told apart from the open turn, so its call can reach the app once, for an allowlisted tool only.
+
+An interrupt revokes the turn's app calls and lets the session take a new turn
+after Claude acknowledges the interrupt and finishes the old turn. An interrupt
+before the turn starts can end that turn as `failed`. The interrupted
+prompt stays in Claude's conversation, so a later turn can still act on it and
+call allowlisted tools. Open a new session to rule that out. The core drops calls
+it has not started writing to the server. It completes a started write and
+sends MCP cancellation for an interrupted turn. Close, cancel and
+terminal failure instead close the pipe and stop the app server. An app
+action already handed over may still finish. On Windows, a write already
+handed to the operating system can still arrive. The app authorizes each call,
+validates arguments and owns idempotency.
+
+`ToolCall` events carry the unqualified tool name in `tool`, an opaque
+`call_id`, category `mcp`, and status `started`, `completed`, `failed` or
+`declined`. Arguments and results are absent. A server that cannot start
+fails the session with `provider_error` and reason `app_server_startup`.
+Loss of any server ends the session with `app_server_lost` and stops the
+remaining servers. An MCP timeout can report `app_mcp_timeout`. The core
+never restarts a server during the session. The [provider guide](providers.md#app-tool-runs) describes what can
+remain if the core itself is killed.
+
 
 ### Tool inventory
 
@@ -1038,8 +1213,6 @@ also have unknown provenance or tool names.
 
 ## Subscription usage guard
 
-The subscription usage guard is unavailable in this release.
-
 Pass `max_used_percent={"session": 80, "weekly": 90}` on a fresh
 ephemeral restricted `prompt_only` run to check subscription headroom
 before inference. A value strictly above its threshold returns
@@ -1049,11 +1222,22 @@ verified, requested windows, in session then weekly order. These
 snapshots measure quota utilization. Token and tool counts remain in
 `usage_summary`.
 
+The guard opens per provider and system, and each window needs its own
+live evidence. See [provider status](providers.md#subscription-usage-guard).
+Without evidence for the provider and system, the run returns
+`limit_unsupported` and starts no CLI.
+
 The default `on_unavailable="refuse"` returns `usage_unavailable` if a
 requested window is unavailable and no verified reading exceeds its
-threshold. Explicit `"allow"` still requires independent proof of the
-inference account, credential backend and endpoint. Both providers
-currently return `auth_check_failed` when that proof is unavailable.
+threshold. A window counts as unavailable when the provider does not
+report it, its reading is too old or does not belong to the signed-in
+account, or the window has no live evidence. Explicit `"allow"` covers only
+a requested window that the provider does not report. If the provider
+reports it and the core cannot verify the reading, the run still returns
+`usage_unavailable`, so a reported number is never ignored. `"allow"` also
+still requires a verified account and returns `auth_check_failed` without
+one.
+
 A failed or unsettled probe without a specific diagnosis returns
 `usage_probe_failed`. A complete Claude auth status reply can report
 `auth_required` or `subscription_required` while the core still owns
@@ -1061,16 +1245,66 @@ the probe process and its resources. Login failure, invalid routing,
 timeout, and cancellation stop the run. A guard on
 an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
 older core without the hello bit returns the same code as a terminal
-result before receiving request data.
+result before receiving request data. The guard cannot be combined with
+image input.
+
+What a Codex reading proves:
+
+- Codex reports its saved login's account and endpoint. The quota reading
+  must match that account. The run launches within five seconds of the
+  quota request, with the same credential-store and routing settings.
+  Codex does not report the account the run uses; a login change in
+  between can go unnoticed.
+- A quota reading for another account returns `auth_check_failed`. The
+  core checks the age again directly before it starts the process.
+- The probe loads the user configuration and the run does not. The guard
+  returns `auth_check_failed` if a user or project setting selects the
+  credential store, the login method or workspace, an account or identity
+  feature, the proxy route or a profile. It recognizes them by name, so a
+  new Codex setting whose name refers to a login also refuses.
+
+What a Claude reading proves:
+
+- Claude reports its sign-in and its usage in the process that then
+  receives the prompt. The `started` event follows the delivery of the
+  whole prompt. A refused run has no `started` event.
+- Claude can reuse a reading for about a minute. The guard accepts a
+  reading up to 90 seconds old. The reply carries no time. The age comes
+  from `cachedUsageUtilization` in Claude's `.claude.json`, an
+  undocumented Claude record that any process of the same user can edit.
+  If a Claude version changes or drops the record, or its account or values
+  differ from the reply, the reading is unavailable.
+- The account and the organization that the running CLI names must match
+  the ones in that file, including the organization's ID. Otherwise the
+  run returns `auth_check_failed`.
+- The usage record names its account but not its organization. The guard
+  refuses a reading that is older than the account profile Claude last
+  stored. If someone switches between organizations of one account and
+  Claude does not store a new profile time, a reading of the previous
+  organization can pass for up to 90 seconds.
+- Claude also renews that profile time now and then without a sign-in. The
+  cached reading is then older than the profile, and guarded runs return
+  `usage_unavailable` until Claude fetches its usage again, for up to about
+  a minute. Retry the run after that.
+- The account, the credential backend and the endpoint of the run are
+  Claude's own statements. If Claude reports an API key as the source of
+  the run, the core stops it. That report arrives after the prompt was
+  sent, so it does not prevent the request.
+- Only a guarded run lets Claude refresh its usage. It replaces
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` with `DISABLE_TELEMETRY`,
+  `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER` and
+  `DISABLE_FEEDBACK_COMMAND`, and keeps `DO_NOT_TRACK`. Claude may then
+  also fetch release notes, availability checks and plugin sources, but
+  sends no telemetry.
 
 The worker owner must keep the executable, credential store and routing
-stable across admission. A residual race exists between separate native
-processes. Two concurrent runs can act on the same reading. The library
-makes no quota reservation. See [provider status](providers.md#subscription-usage-guard).
+stable across admission. Two concurrent runs can act on the same reading.
+The library makes no quota reservation.
 
 ## Image input
 
-Image input is unavailable in this release.
+Claude runs accept images on the hosts listed under
+[provider status](providers.md#image-input).
 
 Attach an ordered sequence of `ImageInput` objects to a nonempty
 `Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies
@@ -1091,13 +1325,29 @@ envelope fails with `invalid_request`. Closed routes and cores without
 before provider launch. A qualified route rejects malformed media as
 `invalid_request` and validator failures as `image_validation_failed`.
 
-The Claude candidate requires explicit `model="haiku"` and verifies the
-resolved canonical model before sending any user content. An omitted or
+Claude requires explicit `model="haiku"`. The core verifies the resolved
+canonical model before sending any user content. An omitted or
 different explicit model, or a `haiku` alias that resolves to another
 model, returns `unsupported_input`. All Codex routes return that code.
 Image input has separate qualification from native image generation.
-On Windows, the usage guard and image input cannot be combined until
-the trigger write has a verified delivery deadline.
+The usage guard and image input cannot be combined.
+
+Claude receives the images before the prompt and replays them after its own
+conversion. The core sends the prompt only if every image came back in order
+with the same type and bytes. Otherwise the run ends with
+`unsupported_input` and no inference. Claude Code 2.1.357 converts images
+over 2,000 pixels on one side or over 500 KiB, although the validator
+accepts them, so scale them down first. The same code ends a run whose
+images were not accepted within 30 seconds of the launch. A failure that
+Claude reports itself before that, such as a missing sign-in or a crash,
+keeps its own code.
+
+The replay proves what Claude Code accepted, not what the model received.
+After the prompt was sent, Claude Code itself can still strip an image from
+the request, and the provider can drop or refuse one. The core cannot see
+either.
+Compaction is turned off for these runs, and a compaction record fails the
+run.
 
 An unsettled image process or verified private residue produces
 `image_cleanup_error`. If cleanup is the only failure,

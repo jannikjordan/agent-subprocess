@@ -134,7 +134,7 @@ class ApprovalTest(unittest.TestCase):
         approval = {"id": 8, "state": "APPROVED", "author_association": "OWNER",
                     "commit_id": MAIN, "user": {"login": ci.OWNER}}
         pr = {**release_pr(), "user": {"login": ci.BOT}}
-        dispatch = suite(1, 1, event="workflow_dispatch", pull_requests=[])
+        dispatch = dispatched_suite(1, 1)
         for title in ("Release checks / PR 17 / main", "Release checks / PR 17 / main / dispatched separately"):
             for status, conclusion in (("completed", "action_required"), ("in_progress", None),
                                        ("completed", "success"), ("completed", "cancelled")):
@@ -144,7 +144,9 @@ class ApprovalTest(unittest.TestCase):
                                      triggering_actor={"login": ci.OWNER})
                     with (
                         patch.object(ci, "release_pr", return_value=pr),
-                        patch.object(ci, "paged", side_effect=[[approval], [dispatch, pr_event], [dispatch, pr_event]]),
+                        patch.object(ci, "paged", side_effect=[
+                            [approval], [dispatch, pr_event], [commit_status()], [dispatch, pr_event],
+                        ]),
                         patch.object(ci, "attempt_verdict", return_value="success") as verdict,
                     ):
                         self.assertEqual(ci.approval_state(REPO, 17, MAIN, 8), "success")
@@ -178,7 +180,7 @@ class ApprovalTest(unittest.TestCase):
         for status in ("queued", "pending", "waiting", "in_progress", "requested"):
             with self.subTest(status=status), patch.object(ci, "attempt_verdict") as verdict:
                 runs = [suite(1, 1), suite(2, 2, status=status)]
-                self.assertEqual(ci.verdict_state(REPO, runs, MAIN), "pending")
+                self.assertEqual(ci.verdict_state(REPO, runs, MAIN)[0], "pending")
                 verdict.assert_not_called()
 
     def test_latest_start_uses_its_own_verdict_even_with_an_earlier_green(self):
@@ -192,20 +194,20 @@ class ApprovalTest(unittest.TestCase):
                 "check_suite": {"id": 101}, "conclusion": "failure",
             }) as api,
         ):
-            self.assertEqual(ci.verdict_state(REPO, [earlier_green, latest_red], MAIN), "failure")
+            self.assertEqual(ci.verdict_state(REPO, [earlier_green, latest_red], MAIN)[0], "failure")
         paged.assert_called_once_with(REPO, "actions/runs/1/attempts/1/jobs", "jobs")
         api.assert_called_once_with(REPO, "check-runs/57")
 
     def test_missing_completed_verdict_never_uses_an_earlier_green(self):
         with patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict:
-            self.assertEqual(ci.verdict_state(REPO, [suite(1, 1), suite(2, 2)], MAIN), "missing")
+            self.assertEqual(ci.verdict_state(REPO, [suite(1, 1), suite(2, 2)], MAIN)[0], "missing")
             self.assertEqual(verdict.call_count, 1)
 
     def test_cancelled_first_attempt_blocks_an_earlier_green_suite(self):
         cancelled = suite(2, 2, conclusion="cancelled")
         earlier = suite(1, 1)
         with patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict:
-            self.assertEqual(ci.verdict_state(REPO, [earlier, cancelled], MAIN), "cancelled")
+            self.assertEqual(ci.verdict_state(REPO, [earlier, cancelled], MAIN)[0], "cancelled")
         verdict.assert_called_once_with(REPO, cancelled, MAIN)
 
     def test_cancelled_rerun_without_any_prior_verdict_blocks(self):
@@ -215,7 +217,7 @@ class ApprovalTest(unittest.TestCase):
             patch.object(ci, "attempt_verdict", side_effect=[None, None, "success"]) as verdict,
             patch.object(ci, "api", return_value=first),
         ):
-            self.assertEqual(ci.verdict_state(REPO, [suite(2, 2), rerun], MAIN), "cancelled")
+            self.assertEqual(ci.verdict_state(REPO, [suite(2, 2), rerun], MAIN)[0], "cancelled")
         self.assertEqual(verdict.call_count, 2)
 
     def test_cancelled_rerun_without_a_verdict_can_use_the_previous_green(self):
@@ -225,7 +227,7 @@ class ApprovalTest(unittest.TestCase):
             patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict,
             patch.object(ci, "api", return_value=previous) as api,
         ):
-            self.assertEqual(ci.verdict_state(REPO, [cancelled], MAIN), "success")
+            self.assertEqual(ci.verdict_state(REPO, [cancelled], MAIN)[0], "success")
         api.assert_called_once_with(REPO, "actions/runs/1/attempts/1")
         self.assertEqual([call.args[1] for call in verdict.call_args_list], [cancelled, previous])
 
@@ -235,7 +237,7 @@ class ApprovalTest(unittest.TestCase):
             patch.object(ci, "attempt_verdict", side_effect=[None, "success", "failure"]) as verdict,
             patch.object(ci, "api", return_value=suite(1, 1)),
         ):
-            self.assertEqual(ci.verdict_state(REPO, [cancelled, suite(2, 2)], MAIN), "failure")
+            self.assertEqual(ci.verdict_state(REPO, [cancelled, suite(2, 2)], MAIN)[0], "failure")
         self.assertEqual(verdict.call_args.args[1]["id"], 2)
 
     def test_approval_rechecks_the_suite_after_reading_green_verdict(self):
@@ -432,49 +434,361 @@ class OpenReleaseTest(unittest.TestCase):
                     self.assertIn(f"Could not verify the required staging branch {ci.STAGING_BASE}.", result.stderr)
 
 
-@unittest.skipIf(os.name != "posix", "The publisher shell test requires POSIX Bash")
-@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "publisher test uses Bash, jq, and Ruby")
-class SyncPublisherTest(unittest.TestCase):
-    def test_publisher_posts_only_for_the_open_bot_pr_at_the_tested_head(self):
-        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release-checks.yml"
-        publisher = json.loads(subprocess.check_output([
-            "ruby", "-rpsych", "-rjson", "-e",
-            'puts JSON.generate(Psych.safe_load(File.read(ARGV[0]), aliases: true)["jobs"]["publish-sync-status"])',
-            str(workflow),
-        ], text=True))
-        self.assertEqual(publisher["permissions"], {"pull-requests": "read", "statuses": "write"})
-        self.assertEqual(len(publisher["steps"]), 1)
-        self.assertIn("needs.verdict.result == 'success'", publisher["if"])
-        shell = '''
-          gh() {
-            case "$*" in
-              "api repos/$GITHUB_REPOSITORY/pulls/$PR") printf '%s\\n' "$LIVE" ;;
-              "api --method POST repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA "*) printf '%s\\n' "$*" ;;
-              *) return 1 ;;
-            esac
-          }
-        ''' + publisher["steps"][0]["run"]
-        live = sync_pr(CHILD)
-        env = {**os.environ, "PR": "7", "GITHUB_REPOSITORY": REPO, "HEAD_SHA": CHILD,
-               "GITHUB_SHA": CHILD, "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "50",
-               "GITHUB_RUN_ATTEMPT": "2"}
-        for pr, success in (
-            (live, True), (sync_pr(OLDER), False), (sync_pr(CHILD, merged=True), False),
-            (sync_pr(CHILD, draft=True), False),
-            ({**live, "base": {"ref": "main"}}, False),
-            ({**live, "user": {"login": "human"}}, False),
-            ({**live, "head": {**live["head"], "repo": {"full_name": "other/repo"}}}, False),
+def commit_status(state="success", *, run_id=1, context="ci-ok (main)", creator=ci.BOT):
+    return {"context": context, "state": state, "creator": {"login": creator},
+            "target_url": f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/1"}
+
+
+def dispatched_suite(run_id, start):
+    return suite(run_id, start, event="workflow_dispatch", pull_requests=[],
+                 html_url=f"https://github.com/{REPO}/actions/runs/{run_id}")
+
+
+class RequiredStatusTest(unittest.TestCase):
+    def state(self, run, statuses):
+        with patch.object(ci, "paged", return_value=statuses):
+            return ci.required_status_state(REPO, MAIN, run)
+
+    def test_dispatched_verdict_needs_the_newest_status_of_its_run(self):
+        run = dispatched_suite(1, 1)
+        self.assertEqual(self.state(run, [commit_status(), commit_status("pending")]), "success")
+        for statuses in (
+            [], [commit_status(context="ci-ok (dev)")], [commit_status(run_id=2)], [commit_status(creator="human")],
+            [commit_status("pending"), commit_status()], [commit_status("failure"), commit_status()],
         ):
-            with self.subTest(pr=pr):
-                result = subprocess.run(["bash", "-c", shell], env={**env, "LIVE": json.dumps(pr)},
-                                        text=True, capture_output=True)
-                if success:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(f"statuses/{CHILD} -f context=ci-ok (dev) -f state=success", result.stdout)
-                    self.assertIn(f"https://github.com/{REPO}/actions/runs/50/attempts/2", result.stdout)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(result.stdout, "")
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.state(run, statuses), ci.MISSING_STATUS)
+
+    def test_pr_event_verdict_only_refuses_a_leftover_that_is_not_success(self):
+        for statuses in ([], [commit_status(run_id=9)], [commit_status("failure", context="ci-ok (dev)")]):
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.state(suite(2, 2), statuses), "success")
+        for leftover in ("pending", "failure", "error"):
+            with self.subTest(leftover=leftover):
+                self.assertIn(f"blocked by a {leftover} commit status", self.state(suite(2, 2), [commit_status(leftover)]))
+
+    def approval(self, runs, statuses, rechecked=None):
+        with (
+            patch.object(ci, "release_pr", return_value={**release_pr(), "user": {"login": ci.BOT}}),
+            patch.object(ci, "paged", side_effect=[[{
+                "id": 8, "state": "APPROVED", "author_association": "OWNER",
+                "commit_id": MAIN, "user": {"login": ci.OWNER},
+            }], statuses]),
+            patch.object(ci, "relevant_runs", side_effect=[runs, rechecked or runs]),
+            patch.object(ci, "attempt_verdict", return_value="success"),
+        ):
+            return ci.approval_state(REPO, 17, MAIN, 8)
+
+    def test_bot_release_approval_applies_the_status_to_the_newest_verdict(self):
+        dispatch = dispatched_suite(1, 1)
+        self.assertEqual(self.approval([dispatch], []), ci.MISSING_STATUS)
+        self.assertEqual(self.approval([dispatch], [commit_status()]), "success")
+        # A maintainer's reopen is newer than the dispatch and needs no status.
+        self.assertEqual(self.approval([dispatch, suite(2, 2)], []), "success")
+        self.assertEqual(self.approval([dispatch], [], [dispatch, suite(2, 2)]), "pending")
+
+    def test_dependabot_pr_with_only_dispatched_runs_stops_with_the_reason(self):
+        approval = {"id": 8, "state": "APPROVED", "author_association": "OWNER",
+                    "commit_id": MAIN, "user": {"login": ci.OWNER}}
+        pr = {**release_pr(), "user": {"login": "dependabot[bot]"}}
+        for runs, expected in (
+            ([dispatched_suite(1, 1)], ci.UNCOUNTED_VERDICT),
+            ([suite(2, 1), dispatched_suite(1, 2)], "success"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.object(ci, "release_pr", return_value=pr),
+                patch.object(ci, "paged", return_value=[approval]),
+                patch.object(ci, "relevant_runs", return_value=runs),
+                patch.object(ci, "attempt_verdict", return_value="success"),
+            ):
+                self.assertEqual(ci.approval_state(REPO, 17, MAIN, 8), expected)
+
+    def test_missing_status_waits_until_the_timeout_names_it(self):
+        with (
+            patch.object(ci, "approval_state", return_value=ci.MISSING_STATUS),
+            patch.object(ci.time, "monotonic", side_effect=[0, 0, 3600]),
+            patch.object(ci.time, "sleep"),
+            self.assertRaisesRegex(ValueError, f"Timed out.*{ci.MISSING_STATUS}"),
+        ):
+            ci.wait_for_approval(REPO, 17, MAIN, 8)
+
+
+class PublishStatusTest(unittest.TestCase):
+    ENV = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": CHILD,
+           "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "50", "GITHUB_RUN_ATTEMPT": "2"}
+
+    def publish(self, live, base, state="success", post_failures=0, **env):
+        """Return the posted fields, one list per attempt."""
+        posts = []
+
+        def api(repo, path, *args):
+            if path == "pulls/7":
+                return live
+            self.assertEqual((path, args[:2]), (f"statuses/{CHILD}", ("--method", "POST")))
+            posts.append(list(args[3::2]))
+            if len(posts) <= post_failures:
+                raise subprocess.CalledProcessError(1, "gh")
+            return {}
+
+        ref = "refs/heads/release/1.2.3" if base == "main" else ci.SYNC_REF
+        environ = {**self.ENV, "GITHUB_REF": ref, "SYNC_HEAD": "" if base == "main" else CHILD, **env}
+        with patch.dict(os.environ, environ), patch.object(ci, "api", side_effect=api), patch.object(ci.time, "sleep"):
+            ci.publish_status(REPO, 7, base, CHILD, state)
+        return posts
+
+    def live(self, base):
+        pr = sync_pr(CHILD, base=base)
+        if base == "main":
+            pr["head"]["ref"] = "release/1.2.3"
+        return pr
+
+    def test_posts_the_context_of_the_verified_ref_and_base(self):
+        target = f"target_url=https://github.com/{REPO}/actions/runs/50/attempts/2"
+        for base, state, kind in (
+            ("dev", "success", "Sync"), ("main", "pending", "Release"),
+            ("main", "success", "Release"), ("main", "failure", "Release"),
+        ):
+            with self.subTest(base=base, state=state):
+                self.assertEqual(self.publish(self.live(base), base, state), [[
+                    f"context=ci-ok ({base})", f"state={state}", f"description={kind} PR #7", target,
+                ]])
+
+    def test_refuses_stale_or_foreign_prs(self):
+        for base in ("dev", "main"):
+            live = self.live(base)
+            changes = [
+                {"head": {**live["head"], "sha": OLDER}}, {"state": "closed"}, {"draft": True},
+                {"base": {"ref": "other"}}, {"head": {**live["head"], "repo": {"full_name": "other/repo"}}},
+                {"head": {**live["head"], "ref": "other"}},
+            ]
+            if base == "dev":
+                changes.append({"user": {"login": "human"}})
+            for change in changes:
+                with self.subTest(base=base, change=change), self.assertRaisesRegex(ValueError, "not the open bot PR"):
+                    self.publish({**live, **change}, base)
+
+    def test_a_maintainers_release_pr_gets_no_status(self):
+        self.assertEqual(self.publish({**self.live("main"), "user": {"login": "human"}}, "main"), [])
+
+    def test_a_run_cannot_post_the_other_branchs_status(self):
+        for base, state, env in (
+            ("main", "success", {"GITHUB_REF": ci.SYNC_REF, "SYNC_HEAD": CHILD}),
+            ("dev", "success", {"GITHUB_REF": "refs/heads/release/1.2.3"}),
+            ("dev", "success", {"SYNC_HEAD": OLDER}),
+            ("dev", "failure", {}),
+            ("main", "success", {"GITHUB_EVENT_NAME": "pull_request"}),
+        ):
+            with self.subTest(base=base, state=state, env=env), self.assertRaisesRegex(ValueError, "cannot post"):
+                self.publish(self.live(base), base, state, **env)
+        with self.assertRaisesRegex(ValueError, "Dispatch tested"):
+            self.publish(self.live("main"), "main", GITHUB_SHA=OLDER)
+
+    def test_retries_the_post_a_bounded_number_of_times(self):
+        self.assertEqual(len(self.publish(self.live("main"), "main", post_failures=2)), ci.STATUS_ATTEMPTS)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish(self.live("main"), "main", post_failures=ci.STATUS_ATTEMPTS)
+
+
+class FastForwardTest(unittest.TestCase):
+    RELEASED = "d" * 40
+
+    def released_pr(self, **updates):
+        return {**release_pr(), "head": {**release_pr()["head"], "sha": self.RELEASED},
+                "merged_at": "2026-12-21T23:18:47Z", "merge_commit_sha": MAIN,
+                "user": {"login": ci.BOT}, **updates}
+
+    def sync(self, *, parents=None, trees=("tree", "tree"), prs=None, verdict="success", up_to_date=True,
+             dev_ancestor=True, pushes=(), post_fails=False, contains=(False, False), leftover=(),
+             close_fails=False, statuses=(), retract_fails=False, parents_in_dev=True):
+        """Run sync_dev with the real posting helper. Return its result and the steps.
+
+        A False in `pushes` rejects that push attempt. `statuses` are on main before
+        the run. `contains` answers each check of main against dev.
+        """
+        events, pushes, posted, contains = [], list(pushes), list(statuses), list(contains)
+
+        def git(*args):
+            if args[:2] == ("rev-parse", "HEAD"):
+                return MAIN
+            if args[0] == "show":
+                return parents if parents is not None else f"{OLDER} {self.RELEASED}"
+            if args[0] == "rev-parse":
+                return trees[0] if args[1] == f"{MAIN}^{{tree}}" else trees[1]
+            if args[0] == "push":
+                self.assertEqual(args, ("push", "origin", f"{MAIN}:refs/heads/dev"))
+                events.append("push")
+                if pushes and not pushes.pop(0):
+                    raise subprocess.CalledProcessError(1, "git push")
+            return ""
+
+        def is_ancestor(ancestor, tip):
+            if (ancestor, tip) == (OLDER, self.RELEASED):
+                return up_to_date
+            self.assertEqual((ancestor, tip), ("FETCH_HEAD", MAIN))
+            return dev_ancestor
+
+        def head_verdict(repo, pr, sha):
+            self.assertEqual(sha, self.RELEASED)
+            return verdict, dispatched_suite(9, 1) if verdict == "success" else None
+
+        def api(repo, path, *args):
+            if path == f"git/commits/{CHILD}":
+                return {"parents": [{"sha": OLDER}]}
+            fields = dict(item.split("=", 1) for item in args[3::2])
+            self.assertEqual((path, fields["context"], fields["target_url"]), (
+                f"statuses/{MAIN}", "ci-ok (dev)", f"https://github.com/{REPO}/actions/runs/9/attempts/1",
+            ))
+            state = fields["state"]
+            events.append("status" if state == "success" else state)
+            if post_fails if state == "success" else retract_fails:
+                raise subprocess.CalledProcessError(1, "gh")
+            posted.insert(0, commit_status(state, run_id=9, context="ci-ok (dev)"))
+            return {}
+
+        def paged(repo, path, **query):
+            if path == "pulls":
+                return list(leftover)
+            if path == f"commits/{MAIN}/statuses":
+                return list(posted)
+            return [self.released_pr()] if prs is None else prs
+
+        def github(*args):
+            events.append(args[:3])
+            if close_fails:
+                raise subprocess.CalledProcessError(1, "gh")
+
+        with (
+            patch.object(ci, "git", side_effect=git),
+            patch.object(ci, "paged", side_effect=paged),
+            patch.object(ci, "api", side_effect=api),
+            patch.object(ci, "github", side_effect=github),
+            patch.object(ci, "head_verdict", side_effect=head_verdict),
+            patch.object(ci, "is_ancestor", side_effect=is_ancestor),
+            patch.object(ci, "dev_contains",
+                         side_effect=lambda sha: parents_in_dev if sha == OLDER else contains.pop(0)),
+            patch.object(ci.time, "sleep"),
+            patch.object(ci, "update_sync_pr", return_value=(7, CHILD, MAIN)) as update,
+            patch.object(ci, "sync_mergeability", return_value=(sync_pr(CHILD), "open")),
+        ):
+            result = ci.sync_dev(REPO)
+        self.assertEqual(update.called, result is not None)
+        return result, events
+
+    PULL_REQUEST = (MAIN, 7, CHILD)
+
+    def test_fast_forwards_dev_after_posting_the_status(self):
+        self.assertEqual(self.sync(), (None, ["status", "push"]))
+
+    def test_any_failed_condition_uses_the_pull_request_without_a_status(self):
+        cases = {
+            "dev has own commits": {"dev_ancestor": False},
+            "not a merge commit": {"parents": OLDER},
+            "head behind main": {"up_to_date": False},
+            "different tree": {"trees": ("main", "released")},
+            "no release PR": {"prs": []},
+            "another merge commit": {"prs": [self.released_pr(merge_commit_sha=OLDER)]},
+            "unmerged PR": {"prs": [self.released_pr(merged_at=None)]},
+            "not a release branch": {"prs": [self.released_pr(
+                head={"sha": self.RELEASED, "ref": "dependabot/x", "repo": {"full_name": REPO}})]},
+            "fork": {"prs": [self.released_pr(
+                head={"sha": self.RELEASED, "ref": "release/1.2.3", "repo": {"full_name": "other/repo"}})]},
+            "failed verdict": {"verdict": "failure"},
+            "missing verdict": {"verdict": "missing"},
+            "missing status": {"verdict": ci.MISSING_STATUS},
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.sync(**case), (self.PULL_REQUEST, []))
+
+    def test_a_status_or_push_failure_is_bounded_and_uses_the_pull_request(self):
+        self.assertEqual(self.sync(post_fails=True), (self.PULL_REQUEST, ["status"] * ci.STATUS_ATTEMPTS))
+        self.assertEqual(self.sync(pushes=[False]), (None, ["status", "push", "push"]))
+        # Dev moved or GitHub refuses the push: both attempts are rejected.
+        self.assertEqual(self.sync(pushes=[False, False]),
+                         (self.PULL_REQUEST, ["status", "push", "push", "failure"]))
+        self.assertEqual(self.sync(pushes=[False, False], contains=(False, True)),
+                         (None, ["status", "push", "push"]))
+
+    def test_a_failing_retraction_stops_the_sync(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sync(pushes=[False, False], retract_fails=True)
+
+    def test_a_later_run_retracts_the_status_an_interrupted_one_left(self):
+        left = [commit_status(run_id=9, context="ci-ok (dev)")]
+        self.assertEqual(self.sync(dev_ancestor=False, statuses=left), (self.PULL_REQUEST, ["failure"]))
+        for statuses in (
+            [commit_status("failure", run_id=9, context="ci-ok (dev)"), *left],
+            [commit_status(run_id=9, context="ci-ok (dev)", creator="human")],
+        ):
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.sync(dev_ancestor=False, statuses=statuses), (self.PULL_REQUEST, []))
+
+    def test_a_rerun_on_a_synced_dev_closes_the_leftover_pr(self):
+        self.assertEqual(self.sync(contains=(True,), leftover=[sync_pr(CHILD)]), (None, [("pr", "close", "7")]))
+        self.assertEqual(self.sync(contains=(True,), leftover=[sync_pr(CHILD)], parents_in_dev=False), (None, []))
+
+    def test_closes_a_leftover_sync_pr_and_never_fails_on_it(self):
+        foreign = {**sync_pr(CHILD), "number": 8, "user": {"login": "human"}}
+        for close_fails in (False, True):
+            with self.subTest(close_fails=close_fails):
+                self.assertEqual(self.sync(leftover=[sync_pr(CHILD), foreign], close_fails=close_fails),
+                                 (None, ["status", "push", ("pr", "close", "7")]))
+
+    def test_an_observer_of_a_closed_sync_pr_is_done_when_dev_has_main(self):
+        closed = {**sync_pr(CHILD), "state": "closed"}
+        with patch.object(ci, "dev_contains", return_value=True):
+            self.assertEqual(ci.sync_pr_state(closed, REPO, MAIN, CHILD), "done")
+        with patch.object(ci, "dev_contains", return_value=False), self.assertRaisesRegex(ValueError, "selected"):
+            ci.sync_pr_state(closed, REPO, MAIN, CHILD)
+
+
+@unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
+class StatusWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        cls.checks, cls.release = (json.loads(subprocess.check_output([
+            "ruby", "-rpsych", "-rjson", "-e", "puts JSON.generate(Psych.safe_load(File.read(ARGV[0])))",
+            str(workflows / name),
+        ], text=True))["jobs"] for name in ("release-checks.yml", "release.yml"))
+
+    def test_both_status_jobs_share_one_step_and_minimal_permissions(self):
+        pending, publish = self.checks["mark-status-pending"], self.checks["publish-status"]
+        for job in (pending, publish):
+            self.assertEqual(job["permissions"],
+                             {"contents": "read", "pull-requests": "read", "statuses": "write"})
+            self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
+        self.assertEqual(
+            [{**step, "env": {**step.get("env", {}), "STATE": None}} for step in pending["steps"]],
+            [{**step, "env": {**step.get("env", {}), "STATE": None}} for step in publish["steps"]],
+        )
+
+    def test_status_jobs_run_on_exactly_these_conditions_with_these_states(self):
+        pending, publish = self.checks["mark-status-pending"], self.checks["publish-status"]
+        self.assertEqual(pending["steps"][-1]["env"]["STATE"], "pending")
+        self.assertEqual(publish["steps"][-1]["env"]["STATE"],
+                         "${{ needs.verdict.result == 'success' && 'success' || 'failure' }}")
+        self.assertEqual(" ".join(pending["if"].split()), (
+            "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/') && "
+            "needs.candidate.outputs.base == 'main' && !inputs.sync_head"
+        ))
+        # A release run whose candidate job failed still replaces an older success.
+        self.assertEqual(" ".join(publish["if"].split()), (
+            "!cancelled() && github.event_name == 'workflow_dispatch' && "
+            "((startsWith(github.ref, 'refs/heads/release/') && !inputs.sync_head && "
+            "(needs.candidate.outputs.base || inputs.base) == 'main') || "
+            "(github.ref == 'refs/heads/sync/main' && inputs.sync_head == github.sha && "
+            "needs.candidate.result == 'success' && needs.candidate.outputs.base == 'dev' && "
+            "needs.verdict.result == 'success'))"
+        ))
+        self.assertIn("mark-status-pending", publish["needs"])
+        writers = {name for name, job in self.checks.items() if "write" in job.get("permissions", {}).values()}
+        self.assertEqual(writers, {"mark-status-pending", "publish-status"})
+
+    def test_approval_jobs_can_read_statuses(self):
+        for name in ("approval", "merge"):
+            self.assertEqual(self.release[name]["permissions"]["statuses"], "read")
 
 
 @unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
@@ -493,9 +807,14 @@ class ScheduledRecoveryTest(unittest.TestCase):
         jobs = recovery["jobs"]
         self.assertEqual(set(jobs), {"recover", "prepare-sync", "recover-sync"})
         self.assertTrue(jobs["recover"]["if"].startswith("github.event_name == 'workflow_run' &&"))
+        # The preparing job fast-forwards dev; its callers must allow that.
+        fast_forward = {"actions": "read", "checks": "read", "contents": "write",
+                        "pull-requests": "write", "statuses": "write"}
+        self.assertEqual(prepare_sync["jobs"]["prepare"]["permissions"], fast_forward)
+        self.assertEqual(release["jobs"]["reconcile"]["permissions"], fast_forward)
         for job in (jobs["prepare-sync"], reconcile["jobs"]["sync"]):
             self.assertEqual(job["uses"], "./.github/workflows/prepare-sync.yml")
-            self.assertEqual(job["permissions"], {"contents": "write", "pull-requests": "write"})
+            self.assertEqual(job["permissions"], fast_forward)
         self.assertEqual(jobs["prepare-sync"]["if"], "github.event_name == 'schedule' && github.ref == 'refs/heads/main'")
         self.assertEqual(jobs["recover-sync"]["needs"], "prepare-sync")
         self.assertEqual(set(prepare_sync["jobs"]), {"prepare"})
@@ -544,6 +863,8 @@ class SyncTest(unittest.TestCase):
                 self.subTest(base=base, merged=merged),
                 patch.object(ci, "git", side_effect=[MAIN, OLDER, f"{CHILD}\t{ci.SYNC_REF}", "",
                                                      f"{OLDER}\nSync main into dev (#7)", OLDER, "", ""]) as git,
+                patch.object(ci, "fast_forward_dev", return_value=False),
+            patch.object(ci, "retract_dev_status"),
                 patch.object(ci, "dev_contains", return_value=False),
                 patch.object(ci, "paged", return_value=[]),
                 patch.object(ci, "is_ancestor", side_effect=[False, True]),
@@ -707,7 +1028,9 @@ class SyncTest(unittest.TestCase):
     def test_prepare_retries_older_merge_and_hands_off_exact_candidate(self):
         with (
             patch.object(ci, "git", return_value=MAIN),
-            patch.object(ci, "dev_contains", side_effect=[False, False]),
+            patch.object(ci, "dev_contains", side_effect=[False, False, False]),
+            patch.object(ci, "fast_forward_dev", return_value=False),
+            patch.object(ci, "retract_dev_status"),
             patch.object(ci, "update_sync_pr", side_effect=[(6, "d" * 40, OLDER), (7, CHILD, MAIN)]) as update,
             patch.object(ci, "api", side_effect=[sync_pr(OLDER, merged=True), sync_pr(CHILD)]),
             patch.object(ci, "github") as gh,
@@ -750,12 +1073,14 @@ class SyncTest(unittest.TestCase):
                 patch.object(ci, "git", side_effect=git),
                 patch.object(ci, "sync_ref_is_owned", return_value=True),
                 patch.object(ci, "sync_commit", return_value=CHILD),
+                patch.object(ci, "fast_forward_dev", return_value=False),
+            patch.object(ci, "retract_dev_status"),
                 patch.object(ci, "dev_contains", return_value=False) as contains,
                 patch.object(ci, "api", side_effect=replies) as api,
                 patch.object(ci, "github") as gh,
             ):
                 self.assertEqual(ci.sync_dev(REPO), (MAIN, 7, CHILD))
-                contains.assert_called_once_with(MAIN)
+                self.assertEqual(contains.call_args_list, [call(MAIN), call(MAIN)])
                 self.assertEqual([request.args[3] if len(request.args) > 2 else "GET"
                                   for request in api.call_args_list], methods)
                 self.assertEqual(gh.call_args_list, [] if prs == [ready] else [
@@ -766,10 +1091,12 @@ class SyncTest(unittest.TestCase):
         with (
             patch.object(ci, "git", return_value=MAIN),
             patch.object(ci, "dev_contains", return_value=True) as contains,
+            patch.object(ci, "close_obsolete_sync_prs") as close,
             patch.object(ci, "update_sync_pr") as update,
         ):
             self.assertIsNone(ci.sync_dev(REPO))
             contains.assert_called_once_with(MAIN)
+            close.assert_called_once_with(REPO)
             update.assert_not_called()
 
     def test_finish_requires_the_exact_generated_child_of_a_main_snapshot(self):

@@ -132,7 +132,7 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan',
                           'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage',
                           'run_usage', 'live_usage', 'max_turns')
-        a = entry()
+        a = entry(bits=(*BITS, "turn_usage"))
         run = statuses(a)
         self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases',
                                      'web_search', 'web_fetch', 'image_generation',
@@ -142,24 +142,54 @@ class OperationDiscoveryTest(unittest.TestCase):
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))
         chat = a.feature_status(operation='interactive', session='ephemeral')
-        self.assertEqual(tuple(x.name for x in chat), expected_names)
+        self.assertEqual(tuple(x.name for x in chat), (*expected_names[:-1], "turn_usage", "max_turns"))
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
                                                 'run_usage', 'live_usage', 'max_turns'})
 
+        facts = dict(a._feature_checks)
+        interactive = dict(facts["interactive"])
+        interactive["evidence"] += ("turn_usage/user_cli/persistent/ask",)
+        object.__setattr__(a, "_feature_checks", (("interactive", tuple(interactive.items())),))
+        for retention in ("persistent", "ephemeral"):
+            status = next(item for item in a.feature_status(operation="interactive", session=retention)
+                          if item.name == "turn_usage")
+            self.assertEqual((status.available, status.live_verified), (retention == "persistent",) * 2)
+
+    def test_named_app_servers_require_the_app_tools_profile(self):
+        for operation in ("run", "interactive"):
+            options = entry("claude").feature_status(
+                operation=operation, selected=("app_tools_multi_server",), session="ephemeral",
+            )
+            named = next(feature for feature in options if feature.name == "app_tools_multi_server")
+            self.assertEqual((named.available, named.reason), (False, "unsupported_route"))
+
     def test_admission_discovery_separates_policy_from_live_evidence(self):
+        from agent_subprocess import _run_rules
+
         candidate = entry(bits=(*BITS, "usage_headroom", "image_input"))
         facts = dict(candidate._feature_checks)
         run = dict(facts["run"])
         run["route_checks"] = (*run["route_checks"], ("prompt_only/ephemeral/usage_headroom", None))
         facts["run"] = tuple(run.items())
         object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-        options = statuses(candidate)
-        self.assertFalse(options["usage_headroom"].available)
-        self.assertFalse(options["usage_headroom"].live_verified)
-        self.assertIn("account", options["usage_headroom"].deferred_checks)
-        self.assertEqual(options["image_input"].code, "unsupported_input")
+        def usage(*windows):
+            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor, None)
+                         for window, floor in zip(("session", "weekly"), windows))
+            with patch.object(_run_rules._tables, "ADMISSION_ROUTES", rows):
+                return statuses(candidate)["usage_headroom"]
+
+        closed = usage(None, None)
+        self.assertEqual((closed.available, closed.live_verified, closed.code), (False, False, "limit_unsupported"))
+        newer = usage(None, (999, 0, 0))
+        self.assertEqual((newer.available, newer.minimum_version), (False, "999.0.0"))
+        weekly = usage(None, (0, 1, 0))
+        self.assertEqual((weekly.available, weekly.live_verified, weekly.message),
+                         (True, True, "Only the weekly window is live-verified."))
+        self.assertIn("account", weekly.deferred_checks)
+        self.assertIsNone(usage((0, 1, 0), (0, 1, 0)).message)
+        self.assertEqual(statuses(candidate)["image_input"].code, "unsupported_input")
         self.assertFalse(statuses(candidate, selected=("image_input",))["usage_headroom"].available)
         self.assertEqual(statuses(candidate, permissions="user_cli")["usage_headroom"].code, "limit_unsupported")
 

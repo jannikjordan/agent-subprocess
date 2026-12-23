@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc as sync_mpsc;
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, Ordering}};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -167,13 +167,26 @@ impl Stop {
 }
 
 /// What a record handler wants sent back to an interactive process.
-type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
+pub(crate) type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
+
+/// A frame that may be sent while `gate` agrees.
+pub(crate) struct Released {
+    pub(crate) data: Vec<u8>,
+    pub(crate) gate: InputGate,
+    /// Runs once the whole frame is written.
+    pub(crate) delivered: Box<dyn FnOnce() + Send>,
+}
+
+/// Decides whether to send a frame.
+pub(crate) type Prepared = Pin<Box<dyn Future<Output = Result<Released>> + Send>>;
 
 pub enum Reply {
     Nothing,
     Send(Vec<u8>),
     /// Check the admission proof at each actual write, including the JSON terminator.
     SendGuarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Wait for the decision without holding up the output, then send as `SendGuarded`.
+    Prepare(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Close the process's stdin.
     Close,
 }
@@ -187,6 +200,8 @@ pub(crate) enum RecordMode {
     Text,
     Json,
     StrictJson,
+    /// Strict JSON whose records may be this long, for replayed attachments.
+    LongJson(usize),
     BoundedJson(usize),
 }
 
@@ -251,6 +266,8 @@ tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
     pub(crate) static CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+    /// Asked on the spawner thread, right before the next process starts.
+    pub(crate) static SPAWN_GATE: std::cell::Cell<Option<InputGate>>;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]
@@ -280,6 +297,8 @@ pub(super) enum StdioMode {
     Pipes,
     #[cfg(target_os = "macos")]
     ObservedPipes,
+    #[cfg(target_os = "macos")]
+    ObservedNull,
     Null,
     GuiAuth,
     Terminal,
@@ -290,89 +309,38 @@ type SpawnRequest = (
     StdioMode,
     Stop,
     Instant,
-    Option<PolicyAdmission>,
+    Option<InputGate>,
     oneshot::Sender<Result<Child>>,
 );
+static SPAWNER: OnceLock<std::sync::Mutex<sync_mpsc::Sender<SpawnRequest>>> = OnceLock::new();
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Admission {
-    Checking,
-    Admitted,
-    Withdrawn,
-}
-
-#[derive(Clone)]
-struct PolicyAdmission {
-    policy: Arc<crate::providers::claude_session::app_tools::Policy>,
-    environment: Vec<(OsString, OsString)>,
-    state: Arc<AtomicU8>,
-}
-
-impl PolicyAdmission {
-    fn transition(&self, next: Admission) -> bool {
-        self.state.compare_exchange(
-            Admission::Checking as u8, next as u8, Ordering::AcqRel, Ordering::Acquire,
-        ).is_ok()
-    }
-}
-struct Spawners {
-    runtime: tokio::runtime::Handle,
-    ordinary: sync_mpsc::Sender<SpawnRequest>,
-    guarded: Option<sync_mpsc::Sender<SpawnRequest>>,
-}
-
-static SPAWNER: OnceLock<Mutex<Spawners>> = OnceLock::new();
-
-/// Keep the spawning thread alive while its children run. Linux tracks the
-/// thread that forked a child for delivery of the parent-death signal.
+/// Start the thread that creates every provider process.
+///
+/// One long-lived thread spawns all children. On Linux the parent-death
+/// signal follows the thread that forked the child, so a short-lived worker
+/// thread would kill its children when it exits.
 pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
-    let ordinary = spawn_thread(runtime.clone(), "spawner")?;
-    SPAWNER
-        .set(Mutex::new(Spawners { runtime, ordinary, guarded: None }))
-        .map_err(|_| io::Error::other("the spawner is already running"))
-}
-
-fn spawn_thread(
-    runtime: tokio::runtime::Handle,
-    name: &'static str,
-) -> io::Result<sync_mpsc::Sender<SpawnRequest>> {
     let (sender, receiver) = sync_mpsc::channel::<SpawnRequest>();
     std::thread::Builder::new()
-        .name(name.to_owned())
+        .name("spawner".to_owned())
         .spawn(move || {
             let _context = runtime.enter();
-            for (spec, mode, stop, deadline, admission, reply) in receiver {
+            for (spec, mode, stop, deadline, gate, reply) in receiver {
                 #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
                 #[cfg(debug_assertions)]
                 if mode == StdioMode::Terminal {
                     hooks::exit_gate("claude-terminal-before-spawn");
                 }
-                let started = (|| {
-                    if let Some(admission) = admission {
-                        if reply.is_closed() || admission.state.load(Ordering::Acquire) != Admission::Checking as u8 {
-                            return Err(Failure::cancelled().into());
-                        }
-                        admission.policy.check_spec(&spec, &admission.environment)?;
-                        check_deadline(deadline)?;
-                        // A timeout may withdraw admission while filesystem I/O is blocked.
-                        // After admission, the caller retains the usual obligation to reap.
-                        stop.with_reason(|reason| {
-                            if reason.is_some() || reply.is_closed() || !admission.transition(Admission::Admitted) {
-                                Err(Failure::cancelled())
-                            } else {
-                                Ok(())
-                            }
-                        })?;
-                    } else if mode != StdioMode::Pipes {
-                        if stop.is_set() {
-                            return Err(Failure::cancelled().into());
-                        }
-                        check_deadline(deadline)?;
-                    }
+                let started = if mode != StdioMode::Pipes && stop.is_set() {
+                    Err(Failure::cancelled().into())
+                } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
+                    Err(Failure::timeout().into())
+                } else if let Some(Err(failure)) = gate.map(|mut gate| gate()) {
+                    Err(failure.into())
+                } else {
                     sys::spawn(&spec, mode)
-                })();
+                };
                 #[cfg(debug_assertions)]
                 if started.is_ok() {
                     if mode == StdioMode::Terminal {
@@ -387,7 +355,9 @@ fn spawn_thread(
                 drop(reply.send(started));
             }
         })?;
-    Ok(sender)
+    SPAWNER
+        .set(std::sync::Mutex::new(sender))
+        .map_err(|_| io::Error::other("the spawner is already running"))
 }
 
 /// Keep the reactor used by the shared spawner alive across test runtimes.
@@ -413,25 +383,16 @@ fn request_spawn(
     mode: StdioMode,
     stop: Stop,
     deadline: Instant,
-    admission: Option<PolicyAdmission>,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
-    let mut spawners = SPAWNER
+    let gate = SPAWN_GATE.try_with(std::cell::Cell::take).ok().flatten();
+    let spawner = SPAWNER
         .get()
-        .ok_or_else(|| io::Error::other("the spawner is not running"))?
+        .ok_or_else(|| io::Error::other("the spawner is not running"))?;
+    spawner
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let queue = if admission.is_some() {
-        // A filesystem lookup stuck during app discovery must not hold up the
-        // ordinary provider probes running concurrently in this core.
-        if spawners.guarded.is_none() {
-            spawners.guarded = Some(spawn_thread(spawners.runtime.clone(), "guarded-spawner")?);
-        }
-        spawners.guarded.as_ref().unwrap()
-    } else {
-        &spawners.ordinary
-    };
-    queue.send((spec, mode, stop, deadline, admission, reply))
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .send((spec, mode, stop, deadline, gate, reply))
         .map_err(|_| io::Error::other("the spawner stopped"))?;
     Ok(receiver)
 }
@@ -565,7 +526,7 @@ pub(crate) async fn run_child_with_settlement(
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_UNCONFIRMED_CLEANUP: (&'static str, std::sync::Arc<Notify>);
-    pub(crate) static TEST_SPAWN_REPLY_DELAY: (&'static str, Arc<Notify>, Arc<Notify>);
+    pub(crate) static TEST_SPAWN_REPLY_DELAY: (&'static str, std::sync::Arc<Notify>, std::sync::Arc<Notify>);
 }
 
 /// Snapshot used by both the restricted process and its native store lookup.
@@ -713,22 +674,7 @@ async fn start_child_with_notice(
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
     let mut child = spawn_contained_with_status(spec, stop, deadline, mode, report_spawn).await?;
-    let started = async {
-        #[cfg(unix)]
-        if let Some(policy) = crate::providers::claude_session::app_tools::spawn_policy() {
-            return child.tree.start_with(Some(Box::pin(async {
-                #[cfg(test)]
-                crate::run_test_hooks::before_provider_exec();
-                policy.validate(stop, deadline).await?;
-                if stop.is_set() {
-                    return Err(Failure::cancelled().into());
-                }
-                check_deadline(deadline).map_err(Into::into)
-            }))).await;
-        }
-        child.tree.start().await
-    };
-    let started = before_stop(started, stop, deadline)
+    let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
         .and_then(|started| started);
@@ -875,6 +821,53 @@ where
     outcome
 }
 
+/// Run a helper that has to live until `stop`. Its exit is a failure, even if
+/// a descendant still holds its pipes open.
+pub(crate) async fn with_server_child<F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+) -> Result<()>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<std::convert::Infallible>>,
+{
+    let mut child = start_child(spec, stop, startup).await?;
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
+    // Dropping the exchange closes the server's stdin and makes it exit, so it
+    // has to outlive the check for an earlier exit.
+    let mut exchange = Box::pin(exchange(input, output));
+    let outcome = tokio::select! {
+        biased;
+        // The stop can arrive together with an exit it did not cause.
+        () = stop.wait() => match tokio::time::timeout(Duration::ZERO, child.tree.wait()).await {
+            Ok(_) => Err(server_exited()),
+            Err(_) => Ok(()),
+        },
+        result = &mut exchange => result.map(|never| match never {}),
+        _ = child.tree.wait() => Err(server_exited()),
+    };
+    drop(exchange);
+    // Its stdin is closed now. Give it the usual time to exit on its own.
+    child.tree.wait_settled(GRACE).await;
+    cleanup(&mut child).await;
+    if let Some(drain) = drain {
+        drain.abort();
+    }
+    outcome
+}
+
+fn server_exited() -> Error {
+    Failure::new("provider_error", "The server process exited.").into()
+}
+
 /// Run a session and classify a bounded stderr sample without forwarding it.
 pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     spec: Spec,
@@ -902,8 +895,9 @@ where
     });
     let mut child_exit = None;
     let outcome = {
-        let exchange = exchange(input, output);
-        tokio::pin!(exchange);
+        // Every wrapper of this future embeds it, and unoptimized code copies
+        // it in each of their frames: too much for a 1 MiB main thread stack.
+        let mut exchange = Box::pin(exchange(input, output));
         loop {
             tokio::select! {
                 biased;
@@ -1022,7 +1016,7 @@ where
         spec,
         stop,
         deadline,
-        |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
+        |input, output| async move { before_stop(Box::pin(exchange(input, output)), stop, deadline).await? },
         |_| Some(deadline.min(Instant::now() + ONE_TURN_CLOSE)),
         None,
         classify,
@@ -1102,16 +1096,11 @@ async fn spawn_contained_with_status(
             StartFailure::after_spawn(io::Error::other("the spawner stopped"))
         }
     };
-    let admission = crate::providers::claude_session::app_tools::spawn_policy().map(|policy| PolicyAdmission {
-        policy,
-        environment: restricted_environment(),
-        state: Arc::new(AtomicU8::new(Admission::Checking as u8)),
-    });
     #[cfg(test)]
     let delay = TEST_SPAWN_REPLY_DELAY.try_with(|(label, ready, permit)| {
         (*label == spec.label).then(|| (ready.clone(), permit.clone()))
     }).ok().flatten();
-    let reply = request_spawn(spec, mode, stop.clone(), deadline, admission.clone())
+    let reply = request_spawn(spec, mode, stop.clone(), deadline)
         .map_err(StartFailure::before_spawn)?;
     let spawn = async {
         let result = reply.await;
@@ -1128,9 +1117,6 @@ async fn spawn_contained_with_status(
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
         Ok(Err(_)) => Err(missing_confirmation()),
         Err(failure) => {
-            if admission.is_some_and(|admission| admission.transition(Admission::Withdrawn)) {
-                return Err(StartFailure::before_spawn(failure));
-            }
             #[cfg(debug_assertions)]
             if mode == StdioMode::Terminal {
                 for stage in [
@@ -1185,6 +1171,8 @@ pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may 
 
 pub(crate) enum AuthProgress<'a> {
     Quiet,
+    #[cfg(target_os = "macos")]
+    QuietObserved,
     Terminal(&'a dyn Fn() -> Result<()>),
     Gui {
         confirmed: &'a dyn Fn() -> Result<()>,
@@ -1202,6 +1190,8 @@ pub(crate) async fn run_auth_command(
 ) -> Result<()> {
     let (mode, started, execution_possible, cleanup_unsafe) = match progress {
         AuthProgress::Quiet => (StdioMode::Null, None, None, None),
+        #[cfg(target_os = "macos")]
+        AuthProgress::QuietObserved => (StdioMode::ObservedNull, None, None, None),
         AuthProgress::Terminal(started) => (StdioMode::Terminal, Some(started), None, None),
         AuthProgress::Gui {
             confirmed,
@@ -1229,7 +1219,11 @@ pub(crate) async fn run_auth_command(
         ),
     };
     let unsafe_cleanup = || {
-        let code = if mode == StdioMode::GuiAuth {
+        #[cfg(target_os = "macos")]
+        let observed_installer = mode == StdioMode::ObservedNull;
+        #[cfg(not(target_os = "macos"))]
+        let observed_installer = false;
+        let code = if mode == StdioMode::GuiAuth || observed_installer {
             "auth_cleanup_unsafe"
         } else {
             "auth_flow_failed"
@@ -1303,10 +1297,23 @@ pub(crate) async fn run_auth_command(
     let restoration = child.tree.restore_terminal();
     orphans.map_err(|_| unsafe_cleanup())?;
     #[cfg(target_os = "macos")]
-    let verification_safe = child
-        .tree
-        .wait_for_observed_descendants(deadline + GRACE)
-        .await;
+    let verification_safe = if mode == StdioMode::ObservedNull {
+        // The installer can receive a stop while it waits on an escaped child.
+        // Report unsafe cleanup before the SDK watchdog ends the core.
+        tokio::select! {
+            biased;
+            _ = stop.wait() => {
+                let until = (Instant::now() + GRACE).min(deadline + GRACE);
+                child.tree.wait_for_observed_descendants(until).await
+            }
+            settled = child.tree.wait_for_observed_descendants(deadline + GRACE) => settled,
+        }
+    } else {
+        child
+            .tree
+            .wait_for_observed_descendants(deadline + GRACE)
+            .await
+    };
     #[cfg(target_os = "macos")]
     if !verification_safe {
         return Err(unsafe_cleanup().into());
@@ -1332,6 +1339,7 @@ pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Insta
 enum Input {
     Data(Vec<u8>),
     Guarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Prepared(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Close,
 }
 
@@ -1716,6 +1724,12 @@ async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedRec
                 write_guarded(&mut stdin, &data, &mut gate).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
             }
+            Input::Prepared(prepared, delivered) => {
+                let mut frame = prepared.await?;
+                write_guarded(&mut stdin, &frame.data, &mut frame.gate).await?;
+                delivered.store(true, std::sync::atomic::Ordering::Release);
+                (frame.delivered)();
+            }
             Input::Close => break,
         }
     }
@@ -1729,7 +1743,7 @@ async fn write_guarded(
     gate: &mut impl FnMut() -> std::result::Result<(), Failure>,
 ) -> Result<()> {
     let boundary = frame.len().checked_sub(2).filter(|&offset| &frame[offset..] == b"}\n")
-        .ok_or_else(|| Failure::protocol("The image trigger is not a complete JSON frame."))?;
+        .ok_or_else(|| Failure::protocol("The held prompt is not a complete JSON frame."))?;
     let mut offset = 0;
     for end in [boundary, frame.len()] {
         while offset < end {
@@ -1738,7 +1752,7 @@ async fn write_guarded(
                 Pin::new(&mut *stdin).poll_write(cx, &frame[offset..end]).map_err(Error::from)
             }).await?;
             if count == 0 || (end == frame.len() && count != end - offset) {
-                return Err(Failure::protocol("The image trigger write was incomplete.").into());
+                return Err(Failure::protocol("The held prompt was not written completely.").into());
             }
             offset += count;
         }
@@ -1763,9 +1777,12 @@ async fn read_records(
     };
     let mut reader = BufReader::with_capacity(65_536, stdout);
     let mut record = Vec::new();
-    let strict = matches!(mode, RecordMode::StrictJson | RecordMode::BoundedJson(_));
+    let strict = matches!(mode, RecordMode::StrictJson | RecordMode::LongJson(_) | RecordMode::BoundedJson(_));
     let mut total = 0;
-    let too_large = || Failure::protocol("The CLI sent a record larger than 1 MiB.");
+    let (max_record, too_large) = match mode {
+        RecordMode::LongJson(limit) => (limit, "The CLI sent a record larger than the attachment limit."),
+        _ => (MAX_RECORD, "The CLI sent a record larger than 1 MiB."),
+    };
     loop {
         let available = reader.fill_buf().await;
         // Nothing read after the deadline counts: no record, no size
@@ -1798,8 +1815,8 @@ async fn read_records(
                 return Err(Failure::protocol("The CLI exceeded the probe stdout budget.").into());
             }
         }
-        if record.len() + take > MAX_RECORD {
-            return Err(too_large().into());
+        if record.len() + take > max_record {
+            return Err(Failure::protocol(too_large).into());
         }
         record.extend_from_slice(&available[..take]);
         reader.consume(take);
@@ -1843,7 +1860,11 @@ fn handle_record(
             }
             Reply::SendGuarded(data, gate, delivered) => {
                 replies.send(Input::Guarded(data, gate, delivered))
-                    .map_err(|_| Failure::protocol("The image trigger pipe closed."))?;
+                    .map_err(|_| Failure::protocol("The held prompt's pipe closed."))?;
+            }
+            Reply::Prepare(prepared, delivered) => {
+                replies.send(Input::Prepared(prepared, delivered))
+                    .map_err(|_| Failure::protocol("The held prompt's pipe closed."))?;
             }
             Reply::Close => {
                 let _ = replies.send(Input::Close);

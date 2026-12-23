@@ -135,6 +135,25 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 if number == 4:
                     self.assertEqual(status.outcome, "failed")
 
+    async def test_auth_inventory_reports_each_provider_source(self):
+        for codex_account, claude_account, source, status in (
+            (ELIGIBLE, {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                        "subscriptionType": "pro"}, "subscription", "signed_in"),
+            ({"requiresOpenaiAuth": True, "account": {"type": "apiKey"}},
+             {"loggedIn": True, "authMethod": "api_key_helper"}, "api_key", "subscription_required"),
+            ({"requiresOpenaiAuth": False, "account": ELIGIBLE["account"]},
+             {"loggedIn": True, "authMethod": "unrecognized"}, None, "unknown"),
+        ):
+            with self.subTest(source=source):
+                self.install(read_account(2, codex_account))
+                client = Client(executables={
+                    "codex": self.root / ("codex" + fake_cli().suffix),
+                    "claude": self.install_claude({"result": claude_account}),
+                })
+                codex, claude = await client.list_providers(operation="auth")
+                self.assertEqual((codex.auth_source, claude.auth_source), (source, source))
+                self.assertEqual((codex.auth_status, claude.auth_status), (status, status))
+
     async def test_logout_verifies_signed_out(self):
         updated = {"send": {"method": "account/updated", "emittedAtMs": 1,
                             "params": {"authMode": None, "planType": None, "reason": None}}}
@@ -1074,7 +1093,9 @@ asyncio.run(main())
         if os.name == "posix":
             descendant[:0] = [{"setsid": True}, {"write_pid": "descendant-pid"}]
             spawn = {"spawn": {"steps": [
-                {"write_pid": "intermediate-pid"}, spawn, {"sleep_ms": 250},
+                {"write_pid": "intermediate-pid"}, spawn,
+                # Give Darwin's observer time to see the child before reparenting.
+                {"wait_for_file": "descendant-running"}, {"sleep_ms": 300},
                 {"touch": "intermediate-exiting"}, {"exit": 0},
             ]}}
         cli = self.install_claude(login={
@@ -1154,6 +1175,8 @@ asyncio.run(main())
             self.assertTrue(await wait_for_path(self.root / "escaped-running", 3))
             self.assertNotEqual(os.tcgetpgrp(fd), original[0])
             self.assertNotEqual(termios.tcgetattr(fd), original[1])
+            # Give Darwin's observer several polls before the child is reparented.
+            await asyncio.sleep(0.3)
             (self.root / "allow-login-exit").touch()
             async with asyncio.timeout(2):
                 while (os.tcgetpgrp(fd), termios.tcgetattr(fd)) != original:

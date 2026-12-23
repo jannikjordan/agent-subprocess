@@ -2,13 +2,16 @@
 
 import ast
 import json
+import pickle
 import re
 import unittest
 from dataclasses import fields, replace
 from decimal import Decimal
 from pathlib import Path
 
-from agent_subprocess import Prompt, RunRequest, _protocol_tables
+from agent_subprocess import Prompt, RunRequest, RunUsage, _protocol_tables
+from agent_subprocess._core import SessionOperation
+from agent_subprocess._session_events import SessionResult, public_event
 from agent_subprocess._models import SessionRequest
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import WireError, encode_run
@@ -29,6 +32,53 @@ def provider_literals(source: str) -> list[tuple[int, str]]:
 
 
 class SessionWireTest(unittest.TestCase):
+    def test_optional_turn_usage_uses_the_run_decoder(self):
+        for kind, data in (
+            ("usage", {"usage": {"input_tokens": 50}}),
+            ("turn_finished", {"outcome": "completed", "error": None}),
+        ):
+            for payload, expected in (
+                ({}, None),
+                ({"usage_summary": {"input_tokens": 4, "cached_input_tokens": 0}},
+                 RunUsage(input_tokens=4, cached_input_tokens=0)),
+            ):
+                decoder = SessionFrames("s1", "claude")
+                hello = json.loads(_HELLO)
+                if payload:
+                    hello["features"].append("turn_usage")
+                decoder.accept(json.dumps(hello).encode())
+                frame = {"type": "session_event", "session_ref": "s1", "provider": "claude",
+                         "sequence": 1, "turn_id": "t1", "kind": kind, "data": {**data, **payload}}
+                event = public_event(decoder.accept(json.dumps(frame).encode()))
+                self.assertEqual(event.usage_summary, expected)
+                if kind == "usage":
+                    self.assertEqual(event.usage, data["usage"])
+
+    def finish(self, features=("auth_source",), **members):
+        decoder = SessionFrames("s1", "claude")
+        hello = json.loads(_HELLO)
+        hello["features"].extend(features)
+        decoder.accept(json.dumps(hello).encode())
+        return decoder.accept(json.dumps({"type": "finished", "session": {
+            "session_ref": "s1", "provider": "claude", "status": "closed", "error": None,
+            "native_session_id": None, **members,
+        }}).encode())
+
+    def test_session_result_decodes_the_authentication_source(self):
+        for source in ("subscription", "api_key"):
+            finished = SessionOperation.finished(self.finish(auth_source=source))
+            self.assertEqual(finished.result.auth_source, source)
+        self.assertIsNone(SessionOperation.finished(self.finish(features=())).result.auth_source)
+        with self.assertRaises(WireError):
+            self.finish(auth_source="oauth_token")
+
+    def test_session_result_restores_an_older_pickle(self):
+        result = SessionOperation.finished(self.finish(auth_source="subscription")).result
+        self.assertEqual(pickle.loads(pickle.dumps(result)), result)
+        older = object.__new__(SessionResult)
+        older.__setstate__([getattr(result, name.name) for name in fields(result)][:-1])
+        self.assertEqual(older, replace(result, auth_source=None))
+
     def test_run_output_error_is_invalid_in_a_session(self):
         decoder = SessionFrames("s1", "claude")
         decoder.accept(_HELLO)

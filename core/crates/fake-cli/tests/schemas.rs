@@ -192,18 +192,21 @@ fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
     let run = validator(&registry, "run.schema.json");
     let request = json!({
         "type":"run", "run_id":"synthetic", "provider":"claude", "cwd":"/w", "prompt":"Fixture",
-        "permissions":"app_tools","deadline_seconds": 1, "host_policy_attested":true,
+        "permissions":"app_tools","deadline_seconds": 1,
         "app_tools":{"command":"/synthetic/server", "allowed_tools":["ping"]}
     });
     assert!(run.is_valid(&request));
-    for field in ["approval_mode", "acknowledge_unrestricted", "env_passthrough", "trust_workspace"] {
+    for field in ["approval_mode", "acknowledge_unrestricted", "env_passthrough", "trust_workspace", "host_policy_attested"] {
         let mut frame = request.clone();
         frame[field] = Value::Null;
         assert!(!run.is_valid(&frame), "{field}");
     }
+    let mut codex = request.clone();
+    codex["provider"] = json!("codex");
+    assert!(!run.is_valid(&codex));
     let finished = validator(&registry, "finished.schema.json");
     for (reason, correct, wrong) in [
-        ("enrollment_changed", "unsupported_setting", "provider_error"),
+        ("managed_mcp_conflict", "unsupported_setting", "provider_error"),
         ("app_server_lost", "provider_error", "unsupported_setting"),
     ] {
         let mut result = json!({"type":"finished","result":{
@@ -214,6 +217,25 @@ fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
         result["result"]["error"]["code"] = json!(wrong);
         assert!(!finished.is_valid(&result));
     }
+}
+
+#[test]
+fn app_tools_session_allows_only_an_empty_nested_native_list() {
+    let registry = registry();
+    let open = validator(&registry, "open-session.schema.json");
+    let mut request = json!({
+        "type": "open_session", "session_ref": "synthetic", "provider": "claude",
+        "cwd": "/w", "permissions": "app_tools", "session": "ephemeral",
+        "app_tools": {"command": "/synthetic/server", "allowed_tools": ["ping"]}
+    });
+    assert!(open.is_valid(&request));
+    request["app_tools"]["native_tools"] = json!([]);
+    assert!(open.is_valid(&request));
+    request["app_tools"]["native_tools"] = json!(["Read"]);
+    assert!(!open.is_valid(&request));
+    request["app_tools"]["native_tools"] = json!([]);
+    request["native_tools"] = json!([]);
+    assert!(!open.is_valid(&request));
 }
 
 #[test]

@@ -14,9 +14,11 @@
       "account": {
         "result": {
           "loggedIn": true,
-          "authMethod": "api-key",
-          "apiProvider": "anthropic",
-          "subscriptionType": "max"
+          "authMethod": "api_key",
+          "apiProvider": "firstParty",
+          "email": "claude-run-fixture@example.invalid",
+          "organization": "synthetic-claude-run-organization",
+          "apiKey": "synthetic-claude-run-key"
         }
       },
       "run": {
@@ -36,13 +38,16 @@
     },
     "result": {
       "status": "failed",
+      "auth_source": null,
       "error": {
         "code": "subscription_required"
       },
       "text": null
     },
     "redacted": [
-      "private-status"
+      "claude-run-fixture@example.invalid",
+      "synthetic-claude-run-organization",
+      "synthetic-claude-run-key"
     ],
     "observed": {
       "claude": {

@@ -10,16 +10,18 @@ import struct
 import sys
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zlib
 
 from agent_subprocess import Client, ImageInput, Prompt, RunRequest, RunSettingError, Session
+from agent_subprocess import _protocol_tables as _tables, _run_rules
 from agent_subprocess._core import RunOperation, _request_frame
 from agent_subprocess._run_rules import snapshot_usage_guard
 from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
 from _binaries import real_core
-from _scenarios import install_fake, launches
+from _scenarios import install_fake, launches, observations
 
 
 def png(width=1, height=1, *, depth=8, color=0, extra=(), zlib_suffix=b"", pixels=None):
@@ -226,8 +228,10 @@ class ProtocolAdmission(unittest.TestCase):
         ):
             with self.assertRaises(WireError):
                 inbound("max_used_percent").accept(frame)
-        with self.assertRaises(WireError):
-            inbound("max_used_percent", policy="allow").accept(finished("usage_unavailable"))
+        # A reported window that cannot be verified refuses under both policies.
+        for policy in ("refuse", "allow"):
+            refused = inbound("max_used_percent", policy=policy).accept(finished("usage_unavailable"))
+            self.assertEqual(refused.result.error.code, "usage_unavailable")
         with self.assertRaises(WireError):
             inbound().accept(finished("usage_headroom", usage_readings=[reading]))
 
@@ -316,51 +320,82 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                 self.fail("An excluded request opened a handle.")
         self.assertEqual(raised.exception.code, "limit_unsupported")
 
-    async def test_pending_claude_guard_blocks_both_policies_without_inference_proof(self):
+    def guard_open(self, provider):
+        """Whether the bundled evidence opens the weekly guard on this system."""
+        return any(row[:3] == ("usage_headroom", provider, _run_rules.host_os()) and row[5] == "weekly" and row[6]
+                   for row in _tables.ADMISSION_ROUTES)
+
+    async def check_guard(self, provider, path, scenario, inference):
+        """Run once below, once above and once without the requested window."""
+        client = Client(executables={provider: install_fake(path, provider, scenario)})
+        request = RunRequest(provider, path, Prompt.text("Synthetic."), model="haiku" if provider == "claude" else None,
+                             max_used_percent={"weekly": 80})
+        if not self.guard_open(provider):
+            for policy in ("refuse", "allow"):
+                closed = await client.run(replace(request, on_unavailable=policy))
+                self.assertEqual(closed.error.code, "limit_unsupported")
+            self.assertEqual(launches(path, provider), [])
+            return
+        for thresholds, policy, code, readings, prompts in (
+            ({"weekly": 80}, "refuse", None, ["weekly"], 1),
+            ({"weekly": 39}, "allow", "usage_headroom", ["weekly"], 0),
+            ({"session": 80}, "refuse", "usage_unavailable", [], 0),
+            ({"session": 80}, "allow", None, [], 1),
+        ):
+            with self.subTest(thresholds=thresholds, policy=policy):
+                before = inference()
+                result = await client.run(replace(request, max_used_percent=thresholds, on_unavailable=policy))
+                self.assertEqual(result.error and result.error.code, code)
+                self.assertEqual([reading.kind for reading in result.usage_readings], readings)
+                self.assertEqual(inference() - before, prompts)
+
+    async def test_claude_guard_reads_its_usage_before_the_prompt(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
-            path = Path(temp)
-            store = path / ".claude"
-            store.mkdir()
-            account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
-                       "subscriptionType": "max", "configDirectory": str(store)}
+            path = Path(temp).resolve()
+            (path / ".claude").mkdir()
+            week = {"utilization": 40, "resets_at": "2031-01-01T00:00:00Z"}
+            (path / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"accountUuid": "synthetic-account", "organizationUuid": "synthetic-organization",
+                                 "emailAddress": "user@example.test", "organizationName": "Synthetic",
+                                 "profileFetchedAt": 1_700_000_000_000},
+                "cachedUsageUtilization": {"accountUuid": "synthetic-account", "fetchedAtMs": int(time.time() * 1000),
+                                           "utilization": {"seven_day": week}},
+            }))
+
+            def reply(id, response):
+                return {"send": {"type": "control_response",
+                                 "response": {"subtype": "success", "request_id": id, "response": response}}}
+
+            script = [
+                {"expect": {"type": "control_request", "request_id": "initialize"}},
+                reply("initialize", {"account": {"email": "user@example.test", "organization": "Synthetic",
+                                                 "subscriptionType": "max", "apiProvider": "firstParty"},
+                                     "stored_login_organization_uuid": "synthetic-organization"}),
+                {"expect": {"type": "control_request", "request_id": "usage"}},
+                reply("usage", {"rate_limits_available": True, "rate_limits": {"seven_day": week}}),
+                {"expect": {"type": "user"}},
+                {"send": {"type": "system", "subtype": "init", "session_id": "synthetic", "tools": [],
+                          "mcp_servers": [], "apiKeySource": "none", "permissionMode": "dontAsk"}},
+                {"send": {"type": "result", "subtype": "success", "is_error": False, "result": "OK", "num_turns": 1,
+                          "session_id": "synthetic"}},
+            ]
             scenario = {
-                "version": "2.1.351 (Claude Code)",
-                "account": {"result": account, "report_config_dir": True},
-                "usage": {"result": {"rate_limits_available": True, "rate_limits": {
-                    "five_hour": {"utilization_precise": 85, "resets_at": "2030-01-01T00:00:00Z"},
-                }}},
-                "run": {"steps": [
-                    {"read_stdin": {"expect": "Synthetic."}},
-                    {"emit": {"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}},
-                    {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": "OK"}},
-                ]},
+                "version": "999.0.0 (Claude Code)",
+                "account": {"result": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                                       "subscriptionType": "max", "configDirectory": str(path / ".claude")}},
+                "session": {"script": script},
             }
-            request = RunRequest("claude", path, Prompt.text("Synthetic."),
-                                 model="haiku", max_used_percent={"session": 80})
+
+            def inference():
+                return sum((entry.get("received") or {}).get("type") == "user" for entry in observations(path, "claude"))
+
             with patch.dict(os.environ, {"HOME": str(path), "USERPROFILE": str(path),
                                          "CLAUDE_CONFIG_DIR": str(path / "conflicting"),
                                          "ANTHROPIC_CONFIG_DIR": str(path / "conflicting"),
                                          "ANTHROPIC_PROFILE": "conflicting"}):
-                client = Client(executables={"claude": install_fake(path, "claude", scenario)})
-                refused = await client.run(request)
-                self.assertEqual(refused.error.code, "usage_unavailable")
-                self.assertEqual(refused.usage_readings, ())
-                self.assertNotIn("run", [entry["kind"] for entry in launches(path, "claude")])
-                unbound = await client.run(replace(request, on_unavailable="allow"))
-                self.assertEqual(unbound.error.code, "auth_check_failed")
-                self.assertEqual(unbound.usage_readings, ())
-                self.assertNotIn("run", [entry["kind"] for entry in launches(path, "claude")])
-                scenario["usage"]["exit_code"] = 1
-                client = Client(executables={"claude": install_fake(path, "claude", scenario)})
-                failed = await client.run(replace(request, on_unavailable="allow"))
-                self.assertEqual(failed.error.code, "usage_probe_failed")
-                scenario["account"] = {"result": {"loggedIn": False, "authMethod": "none"}}
-                client = Client(executables={"claude": install_fake(path, "claude", scenario)})
-                signed_out = await client.run(replace(request, on_unavailable="allow"))
-                self.assertEqual(signed_out.error.code, "auth_required")
-                self.assertNotIn("run", [entry["kind"] for entry in launches(path, "claude")])
+                await self.check_guard("claude", path, scenario, inference)
 
-    async def test_codex_probe_needs_independent_exec_binding(self):
+    async def test_codex_guard_reads_its_usage_before_exec(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             path = Path(temp)
             account = {
@@ -369,9 +404,10 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                                      "accountRoutingOverride": "NO_CONSTRAINT"},
             }
             auth = {"authMethod": "chatgpt", "requiresOpenaiAuth": True}
-            config = {"config": {"model_provider": "openai", "chatgpt_base_url": "https://chatgpt.com/backend-api/"}}
+            config = {"config": {"model_provider": "openai", "chatgpt_base_url": "https://chatgpt.com/backend-api/"},
+                      "origins": {}}
             quota = {"accountId": "synthetic", "rateLimits": {"limitId": "codex", "primary": {
-                "windowDurationMins": 300, "usedPercent": 85, "resetsAt": 1_950_000_000,
+                "windowDurationMins": 10080, "usedPercent": 40, "resetsAt": 1_950_000_000,
             }}}
 
             def rpc(id, method, result, **request):
@@ -392,16 +428,16 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                 {"expect_eof": True},
             ]
             script[13]["exact"] = True  # Rate-limit requests carry no params.
-            client = Client(executables={"codex": install_fake(path, "codex", {
-                "version": "codex-cli 0.179.0", "session": {"script": script},
-            })})
-            request = RunRequest("codex", path, Prompt.text("Synthetic."), max_used_percent={"session": 80})
-            refused = await client.run(request)
-            self.assertEqual(refused.error.code, "usage_unavailable")
-            self.assertEqual(refused.usage_readings, ())
-            unbound = await client.run(replace(request, on_unavailable="allow"))
-            self.assertEqual(unbound.error.code, "auth_check_failed")
-            self.assertNotIn("run", [entry["kind"] for entry in launches(path, "codex")])
+            scenario = {"version": "codex-cli 999.0.0", "session": {"script": script}, "run": {"steps": [
+                {"read_stdin": {"expect": "Synthetic."}},
+                {"emit": {"type": "item.completed", "item": {"id": "answer", "type": "agent_message", "text": "OK"}}},
+                {"emit": {"type": "turn.completed"}},
+            ]}}
+
+            def inference():
+                return sum(entry["kind"] == "run" and "argv" in entry for entry in launches(path, "codex"))
+
+            await self.check_guard("codex", path, scenario, inference)
 
     async def test_image_refusal_through_all_entry_points(self):
         real_core()

@@ -725,7 +725,7 @@
         "images": {"$ref": "run.schema.json#/properties/images"},
         "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
         "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
-        "host_policy_attested": {"$ref": "run.schema.json#/properties/host_policy_attested"},
+        "system_prompt": {"$ref": "run.schema.json#/properties/system_prompt"},
         "native_tools": {"type": "array", "items": {"type": "string"}},
         "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {
@@ -1021,6 +1021,7 @@
               "$ref": "common.schema.json#/$defs/usage"
             },
             "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+            "auth_source": {"enum": ["subscription", "api_key", null]},
             "tool_inventory": {"anyOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/tool_inventory"}]},
             "structured_output": {
               "description": "Opt-in output_schema: the provider-validated object, or null.",
@@ -1096,6 +1097,7 @@
         "features": {
           "$ref": "#/$defs/strings"
         },
+        "auth_source": {"enum": ["subscription", "api_key", null]},
         "auth_status": {
           "enum": [
             "signed_in",
@@ -1260,6 +1262,7 @@
         "install_cli",
         "run_user_cli",
         "run_usage",
+        "turn_usage",
         "max_turns",
         "usage_headroom",
         "image_input",
@@ -1268,6 +1271,9 @@
         "interactive_event_credit",
         "interactive_permission_modes",
         "interactive_ephemeral",
+        "interactive_app_tools",
+        "app_tools_multi_server",
+        "app_tools_system_prompt",
         "output_schema",
         "reports",
         "answer_deltas",
@@ -1276,6 +1282,7 @@
         "native_tools",
         "tool_inventory",
         "app_tools",
+        "auth_source",
         "model_catalog",
         "codex_model_aliases",
         "x_test_interactive",

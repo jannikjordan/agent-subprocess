@@ -305,7 +305,7 @@ enum VersionReply {
     Read(Vec<u8>),
 }
 
-/// Scoped to one operation. Searches reuse successful help probes by argv and scope.
+/// Operation-scoped help and version probes keyed by CLI argv and, for help, scope.
 #[derive(Clone, Default)]
 pub(crate) struct HelpCache(
     Arc<Mutex<HashMap<HelpKey, HelpProbe>>>,
@@ -446,7 +446,11 @@ impl<'a> Installation<'a> {
                     .into_iter()
                     .filter(|&option| {
                         !(help.options.contains(option)
-                            || hidden_turn_limit && option == crate::turn_limit::FLAG)
+                            || hidden_turn_limit && option == crate::turn_limit::FLAG
+                            // The help names the file form in prose only. A CLI
+                            // without it exits with an unknown option error.
+                            || option == crate::providers::SYSTEM_PROMPT_FILE_FLAG
+                                && help.options.contains("--system-prompt"))
                     })
                     .map(|option| (option.to_owned(), scope.join(" "), feature)),
             );
@@ -579,7 +583,27 @@ impl<'a> Installation<'a> {
 
     /// Require a stable installed version at or above a qualified floor.
     pub(crate) async fn require_version(&self, minimum: [u32; 3], feature: &str) -> Result<()> {
-        let output = self.probe_version(VersionPolicy::Required).await?;
+        self.check_version(minimum, feature, VersionPolicy::Required)
+            .await
+    }
+
+    /// Check a route floor without retrying a failed inventory version probe.
+    pub(crate) async fn inventory_version_floor(
+        &self,
+        minimum: [u32; 3],
+        feature: &str,
+    ) -> Result<()> {
+        self.check_version(minimum, feature, VersionPolicy::Remembered)
+            .await
+    }
+
+    async fn check_version(
+        &self,
+        minimum: [u32; 3],
+        feature: &str,
+        policy: VersionPolicy,
+    ) -> Result<()> {
+        let output = self.probe_version(policy).await?;
         if let Some(failure) = version_failure(
             self.provider, &output, minimum, feature, BuildMetadata::Reject,
         ) {

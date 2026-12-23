@@ -1,8 +1,9 @@
 //! Claude Code's persistent stream-json adapter.
 
 pub(crate) mod app_tools;
+pub(crate) mod guarded;
 pub(crate) mod images;
-mod codec;
+pub(crate) mod codec;
 pub(crate) mod configured;
 mod events;
 mod file_scope;
@@ -528,6 +529,7 @@ struct Turn {
     interrupt: Option<String>,
     interrupt_ack: bool,
     outcome: Option<&'static str>,
+    pending_usage: Option<crate::run_usage::RunUsage>,
 }
 
 struct Rename {
@@ -605,6 +607,8 @@ fn verify_child_store(store: &Store, pinned: bool) -> std::result::Result<(), Fa
 }
 
 struct Connection<'a> {
+    /// The relay checks of an app-only session.
+    app: Option<app_tools::session::App<'a>>,
     deferred: Vec<Value>,
     configured_turn: configured::Turn,
     settings: &'a Settings,
@@ -645,6 +649,17 @@ fn read_failure(error: transport::ReadError) -> Error {
     }
 }
 
+/// Classify the diagnostics of an error result.
+fn result_failure(frame: &Value) -> Option<Failure> {
+    frame["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(frame["result"].as_str())
+        .find_map(recognized_error)
+}
+
 fn connection_closed() -> Failure {
     Failure::new("provider_error", "The Claude session connection closed.")
 }
@@ -663,6 +678,7 @@ impl<'a> Connection<'a> {
         stdout: ChildOutput,
     ) -> Self {
         Self {
+            app: None,
             deferred: Vec::new(),
             configured_turn: configured::Turn::default(),
             settings,
@@ -719,7 +735,13 @@ impl<'a> Connection<'a> {
                 self.writer.finish().await?;
                 return Ok(Next::Close);
             }
-            result = timeout_at(deadline, self.initialize(startup)) => match result {
+            result = timeout_at(deadline, async {
+                if self.app.is_some() {
+                    self.initialize_app().await
+                } else {
+                    self.initialize(startup).await
+                }
+            }) => match result {
                 Ok(result) => result,
                 Err(_) if Instant::now() >= startup => return Err(Failure::timeout().into()),
                 Err(_) => return Err(Failure::new("provider_error", "Claude did not answer initialize.")
@@ -921,6 +943,7 @@ impl<'a> Connection<'a> {
                         self.verification = None;
                         self.prompt = None;
                         self.refuse_held()?;
+                        self.close_app().await?;
                         closing = true;
                     }
                     _ => return Err(codec::invalid().into()),
@@ -948,6 +971,11 @@ impl<'a> Connection<'a> {
                 () = sleep_until(rename_by.unwrap_or_else(Instant::now)), if rename_by.is_some() => {
                     self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
                 }
+                input = async { self.app.as_mut().unwrap().input().await }, if self.app.is_some() => {
+                    if let Err(error) = self.app_input(input).await {
+                        self.fail(error).await?;
+                    }
+                }
                 input = io => match input {
                     ExchangeInput::Checked(Ok(())) => {}
                     ExchangeInput::Checked(Err(error)) => self.fail(error).await?,
@@ -965,7 +993,13 @@ impl<'a> Connection<'a> {
                         }
                         return self.stdout_closed().await;
                     };
-                    if let Err(error) = self.receive(frame, closing).await {
+                    let received = async {
+                        if self.app.is_none() || self.app_frame(&frame).await? {
+                            self.receive(frame, closing).await?;
+                        }
+                        Ok(())
+                    };
+                    if let Err(error) = received.await {
                         self.fail(error).await?;
                     }
                     }
@@ -1097,6 +1131,7 @@ impl<'a> Connection<'a> {
                 self.attest_by = Some(deadline);
             }
         }
+        self.app_prompted(id, &prompt_id)?;
         self.output.start_turn();
         self.turn = Some(Turn {
             id,
@@ -1104,6 +1139,7 @@ impl<'a> Connection<'a> {
             interrupt: None,
             interrupt_ack: false,
             outcome: None,
+            pending_usage: None,
         });
         Ok(())
     }
@@ -1132,6 +1168,7 @@ impl<'a> Connection<'a> {
                 self.interrupt(turn.id).await?;
             }
         }
+        self.close_app().await?;
         self.failed = true;
         self.verification = None;
         self.prompt = None;
@@ -1163,7 +1200,9 @@ impl<'a> Connection<'a> {
             }
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
+            let withdrawn = self.app_interrupted(&request);
             self.send(codec::control(&request, "interrupt"))?;
+            self.send_all(withdrawn)?;
         } else {
             self.events.send(ProviderEvent::Interrupted(id)).await?;
         }
@@ -1294,8 +1333,11 @@ impl<'a> Connection<'a> {
                 }
             }
             Some("result")
-                if frame["session_id"].as_str() == self.native_id.as_deref()
-                    && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id)) => {}
+                if self.app.is_none()
+                    && (frame["session_id"].as_str() == self.native_id.as_deref()
+                        && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id))
+                        || self.settings.configured.is_none()
+                            && frame.as_object().is_some_and(|result| !crate::run_usage::claude_invocation(result))) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result")
                 if self.turn.as_ref().is_some_and(|turn| {
@@ -1311,18 +1353,11 @@ impl<'a> Connection<'a> {
                 {
                     return Err(codec::invalid().into());
                 }
-                if let Ok(id) = codec::id(&frame["uuid"]) {
+                if self.app.is_none() && let Ok(id) = codec::id(&frame["uuid"]) {
                     self.result_ids.insert(id.to_owned());
                 }
                 if self.settings.configured.is_some() && frame["is_error"] == true {
-                    let failure = frame["errors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .chain(frame["result"].as_str())
-                        .find_map(recognized_error);
-                    if let Some(failure) = failure {
+                    if let Some(failure) = result_failure(&frame) {
                         return Err(failure.into());
                     }
                 }
@@ -1347,14 +1382,27 @@ impl<'a> Connection<'a> {
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
+                let summary = if self.settings.configured.is_none()
+                    && !self.failed
+                    && self.native_id.is_some()
+                    && codec::id(&frame["uuid"]).is_ok()
+                    && codec::prompt_match(&frame, &turn.prompt_id) == Some(true)
+                {
+                    frame.as_object()
+                        .filter(|result| crate::run_usage::claude_invocation(result))
+                        .and_then(crate::run_usage::RunUsage::claude_turn)
+                } else {
+                    None
+                };
+                if let Some(summary) = summary {
+                    if self.attested && self.verification.is_none() {
+                        self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
+                    } else {
+                        turn.pending_usage = Some(summary);
+                    }
+                }
                 if !closing && let Some(usage) = super::usage(frame.get("usage")) {
-                    super::session_events::emit(
-                        self.events,
-                        turn.id,
-                        "usage",
-                        json!({"usage":usage}),
-                    )
-                    .await?;
+                    super::session_events::emit(self.events, turn.id, "usage", json!({"usage":usage})).await?;
                 }
             }
             _ if !closing
@@ -1450,7 +1498,7 @@ impl<'a> Connection<'a> {
     }
 
     async fn finish_turn(&mut self) -> Result<()> {
-        if let Some(turn) = self.turn.as_ref().filter(|turn| {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| {
             turn.outcome.is_some()
                 && (turn.interrupt.is_none() || turn.interrupt_ack)
                 && (turn.outcome != Some("completed") || self.verification.is_none())
@@ -1466,6 +1514,11 @@ impl<'a> Connection<'a> {
                     json!({"text":text, "final":true}),
                 )
                 .await?;
+            }
+            if self.attested && self.verification.is_none()
+                && let Some(summary) = turn.pending_usage.take()
+            {
+                self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
             }
             let event = if turn.interrupt_ack {
                 ProviderEvent::FinishedAfterInterrupt(turn.id, outcome)
@@ -1515,7 +1568,10 @@ impl<'a> Connection<'a> {
 
     fn observe_status(&self, frame: &Value) -> Result<()> {
         // The status stream also carries compaction updates without a mode.
-        if let Some(mode) = frame.get("permissionMode") {
+        // The guard of an app-only session checks its own mode.
+        if self.app.is_none()
+            && let Some(mode) = frame.get("permissionMode")
+        {
             check_mode(&self.settings.mode, mode)?;
             self.reported_session_id(frame)?;
         }
@@ -1534,7 +1590,9 @@ impl<'a> Connection<'a> {
     }
 
     fn observe_init(&mut self, frame: &Value, deadline: Instant) -> Result<()> {
-        check_mode(&self.settings.mode, &frame["permissionMode"])?;
+        if self.app.is_none() {
+            check_mode(&self.settings.mode, &frame["permissionMode"])?;
+        }
         if let Some(policy) = &self.settings.configured {
             policy.model(&frame["model"], &self.settings.selection)?;
             if frame["apiKeySource"] != "none" {

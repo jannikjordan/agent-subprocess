@@ -99,7 +99,7 @@ pub(super) fn prompt_match(frame: &Value, id: &str) -> Option<bool> {
     })
 }
 
-fn response(id: &str, payload: Value) -> Value {
+pub(super) fn response(id: &str, payload: Value) -> Value {
     json!({
         "type":"control_response",
         "response":{"subtype":"success", "request_id":id, "response":payload},
@@ -316,4 +316,18 @@ fn oversized_metadata_retains_no_blocked_targets_or_evidence() {
     let approval = Approval::new(1, 1, "request", &mut data, "Write").unwrap();
     assert!(approval.blocked_paths.is_empty());
     assert!(approval.request.evidence.is_none());
+}
+
+/// Control replies and records that show or start model work. The CLI also
+/// sends informational records before and between them, and adds new kinds
+/// often, so an ordered exchange looks only at these.
+pub(crate) fn is_activity(value: &Value) -> bool {
+    match value["type"].as_str() {
+        Some("system") => value["subtype"] == "init" || value["status"] == "requesting",
+        Some(
+            "assistant" | "user" | "stream_event" | "result" | "tool_progress" | "control_request"
+            | "control_response",
+        ) => true,
+        _ => false,
+    }
 }

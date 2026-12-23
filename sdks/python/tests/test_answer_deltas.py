@@ -262,6 +262,27 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_default_claude_streaming_keeps_its_native_deltas(self):
         await self.observe(explicit=False, cancel=False)
 
+    @needs_debug_core
+    async def test_restricted_codex_snapshots_carry_the_run_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / 'workspace'
+            workspace.mkdir()
+            message = lambda text: {'emit': {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}}}
+            run = {'steps': [{'emit': {'type': 'thread.started', 'thread_id': 'native'}}, {'emit': {'type': 'turn.started'}},
+                             message('First.'), message('Second.'), {'emit': {'type': 'turn.completed'}}]}
+            argv = install_fake(root, 'codex', {'account': {'result': FIXTURE_ACCOUNTS['codex']}, 'run': run})
+            hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + 'FIXTURE_CLI': argv[0], CONFINE_HOOK: str(root)}
+            request = RunRequest('codex', workspace, Prompt.text('Synthetic.'), deadline_seconds=20)
+            with patch.dict(os.environ, hooks):
+                async with Client(executables={'codex': tuple(argv)}).start(request) as handle:
+                    events = [event async for event in handle.events()]
+                    result = await handle.wait()
+            self.assertEqual((result.status, result.text), ('succeeded', 'Second.'), result.error)
+            self.assertEqual([(event.run_id, event.kind, event.text) for event in events if event.kind.startswith('answer')],
+                             [(handle.run_id, 'answer_snapshot', 'First.'), (handle.run_id, 'answer_snapshot', 'Second.')])
+            self.assertEqual({event.run_id for event in events} | {result.run_id}, {handle.run_id})
+
     async def observe(self, *, explicit, cancel, shape='plain'):
         """Repeat delivery with fine, 15.6 ms and constant diagnostic clock samples."""
         for quantum in (1, 15_600_000, 10**30):

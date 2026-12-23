@@ -128,7 +128,8 @@
       "required": ["call_id", "tool", "category", "status"],
       "properties": {
         "call_id": {"$ref": "common.schema.json#/$defs/wire_id"},
-        "tool": {"type": "string"},
+        "tool": {"type": "string", "description": "Unqualified app tool name on an app_tools session."},
+        "server": {"$ref": "common.schema.json#/$defs/app_server_name"},
         "category": {
           "enum": ["read", "edit", "write", "delete", "move", "command", "search", "web", "mcp", "task", "think", "switch_mode", "other"]
         },
@@ -335,7 +336,7 @@
         "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
-    "usage": {"type": "object", "required": ["usage"], "properties": {"usage": {"$ref": "common.schema.json#/$defs/usage"}}},
+    "usage": {"type": "object", "required": ["usage"], "properties": {"usage": {"$ref": "common.schema.json#/$defs/usage"}, "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"}}},
     "title": {
       "type": "object",
       "required": ["title", "title_source"],
@@ -379,6 +380,7 @@
       "required": ["outcome", "error"],
       "properties": {
         "outcome": {"enum": ["completed", "interrupted", "failed", "plan_accepted"]},
+        "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
         "error": {"description": "Set exactly when the outcome is failed.", "$ref": "common.schema.json#/$defs/optional_session_error"},
         "next_mode": {
           "description": "With plan_accepted: the mode the provider reopens in, never plan.",

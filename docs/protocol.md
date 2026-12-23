@@ -154,6 +154,10 @@ run members.
   [opening](#opening) for retention checks. The release does not implement
   `reports` or `output_schema`. Later cores list both; see
   [structured output](#structured-output) and [task reports](#task-reports).
+- `turn_usage` advertises optional `usage_summary` on session `usage` and
+  `turn_finished` event data. Both use the shared `run_usage` schema.
+  A missing summary indicates unknown usage. The feature bit describes
+  the wire fields, and interactive inventory carries route qualification.
 
 A usage event replaces the previous reading. An all-null observation clears
 it. The core retains accepted accounting before trying to enqueue the event
@@ -257,7 +261,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.13.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -496,8 +500,13 @@ An inventory has no events. `finished.providers` always holds two entries,
 
 ```jsonl
 {"type":"list_providers","include_usage":true,"deadline_seconds":15,"executables":{"codex":["/opt/tools/codex"]}}
-{"type":"finished","providers":[{"provider":"codex","executable":"/opt/tools/codex","version":"codex-cli 0.171.0","compatible":true,"auth_status":"signed_in","plan":"plus","limits":[{"kind":"session","used_percent":0.0,"resets_at":"2026-11-07T02:40:00+00:00","window_minutes":300}],"usage_status":"available","error":null},{"provider":"claude","executable":null,"version":null,"compatible":false,"auth_status":"unknown","plan":null,"limits":[],"usage_status":"unavailable","error":{"code":"cli_missing","message":"Install the requested official provider CLI."}}]}
+{"type":"finished","providers":[{"provider":"codex","executable":"/opt/tools/codex","version":"codex-cli 0.171.0","compatible":true,"auth_status":"signed_in","auth_source":"subscription","plan":"plus","limits":[{"kind":"session","used_percent":0.0,"resets_at":"2026-11-07T02:40:00+00:00","window_minutes":300}],"usage_status":"available","error":null},{"provider":"claude","executable":null,"version":null,"compatible":false,"auth_status":"unknown","plan":null,"limits":[],"usage_status":"unavailable","error":{"code":"cli_missing","message":"Install the requested official provider CLI."}}]}
 ```
+
+The `auth_source` hello feature advertises an optional `auth_source` member
+on provider entries, one-shot run results and session results. The only
+values are `"subscription"` and `"api_key"`. Omission means there is no
+verified category. Older SDKs ignore the member. No request option is required.
 
 ### Executable overrides
 
@@ -705,14 +714,14 @@ A peer advertising `interactive_event_credit` also supports the optional
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `session`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
+| SDK to core | `open_session` | [open-session](../protocol/schema/open-session.schema.json) | `session_ref`, `provider`, `cwd`, `permissions` (`user_cli` or `app_tools`), `workspace_trusted`, `approval_mode`, optional `model`, `effort`, `session`, `resume_session_id`, `title`, the four bounds, `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted`. App-only sessions use the shape below. |
 | SDK to core | commands | [session-command](../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
 | core to SDK | `session_event` | [session-event](../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
-| core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
+| core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](#provider-inventory) |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.13.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -740,8 +749,8 @@ A peer advertising `interactive_event_credit` also supports the optional
 ### Opening
 
 The core validates `open_session` before it starts any provider and
-answers a refused setting with a failed `finished`. Missing or false
-`workspace_trusted` returns `invalid_request`. A `resume_session_id` that
+answers a refused setting with a failed `finished`. With `user_cli`, missing
+or false `workspace_trusted` returns `invalid_request`. A `resume_session_id` that
 isn't a lowercase canonical UUID, a missing working directory or a reserved
 name in `env_passthrough` also returns `invalid_request`. The core reserves
 its telemetry variables and `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`.
@@ -774,7 +783,7 @@ mode requires `acknowledge_unrestricted: true` on that frame. Omission or
 `invalid_request`. Selecting `auto_review` is its opt-in. The SDK omits
 the acknowledgement for legacy modes.
 
-Workspace trust. `workspace_trusted: true` is the app's acknowledgement
+Workspace trust for `user_cli`. `workspace_trusted: true` is the app's acknowledgement
 that its user trusts the folder; without it nothing starts. The library
 never overrides a provider's own trust decision:
 
@@ -1194,6 +1203,10 @@ events), and for a rejected
 `approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`
 and `decision_not_offered` (`invalid_request`). The native tool refusal reasons
 are `configured` (`unsupported_setting`) and `invalid` (`invalid_request`).
+App tools can report `app_server_startup`, `app_server_lost` and
+`app_mcp_timeout` with `provider_error`. Managed MCP restrictions report
+`managed_mcp_conflict`, `mcp_sideload_disabled` or `mcp_server_filtered`
+with `unsupported_setting`.
 `consumer_stalled` is
 reserved for SDKs, which report it when their control reserve fills; the
 core never sends it.
@@ -1646,7 +1659,8 @@ operation, provider, OS, mode, retention and policy value in
 `protocol/run-evidence.json`. Both providers support configured `auto_deny`
 on macOS, Linux and Windows. On those systems, Claude also supports configured
 `auto_approve` for eligible workspace `Read`, `Write` and `Edit` requests.
-Codex configured auto-approve and interactive policies remain disabled.
+Codex configured auto-approve remains disabled. Interactive sessions support
+`auto_deny` only, in fresh ephemeral `ask` sessions.
 [Policy qualification](configured-runs.md#optional-approval-policies)
 
 ## Negotiated interactive event credit
@@ -1796,18 +1810,59 @@ for admission and recovery.
 
 A core that implements the app profile advertises `app_tools` in
 `hello.features`. Require it before sending a run with
-`permissions: "app_tools"`, `host_policy_attested: true` and
+`permissions: "app_tools"` and
 `app_tools: {command, args, allowed_tools, native_tools}`. The latter two
 lists refer to the unqualified app MCP tool names and exact native tool
 names respectively. `args` and the native list default to empty. The
-profile accepts ephemeral Claude runs only. Both app config fields are
-exclusive to this profile and are forbidden on `open_session`.
+serialized `app_tools` value can take up to 64 KiB. A run with the
+removed `host_policy_attested` field fails with `unsupported_setting`. The
+profile accepts ephemeral Claude runs only.
 
-The core assigns the MCP server `app` and checks same-process
-`initialize` and `mcp_status` replies before writing the user frame.
+With `app_tools_multi_server` in hello, the alternative payload is
+`app_tools: {servers: [[name, server_config], ...], native_tools?}`.
+The array preserves startup order. The top-level native allowlist applies
+only to runs. Each server config supplies its own command, args and tool
+allowlist. Both inventory operations report a separate
+`app_tools_multi_server` eligibility entry.
+
+With `app_tools_system_prompt` in hello, `run` and `open_session` accept
+`system_prompt` beside `app_tools`: 1 byte to 16 KiB of UTF-8 text that is not
+blank and contains no NUL. A malformed value returns `invalid_request`. Any
+other permission profile returns `unsupported_setting`. The field replaces
+Claude's default system prompt, and no frame repeats it. Both inventory
+operations report a separate `app_tools_system_prompt` eligibility entry.
+
+The core starts the named MCP servers itself and relays authorized calls
+over Claude's control channel. It checks same-process `initialize` and
+`mcp_status` replies and the MCP handshake before writing the user frame.
 The profile opts into `event(kind="app_tool")` with
-`app_tool: {name, call_id, phase, is_error?}`. Result phases include
+`app_tool: {name, call_id, phase, is_error?, server?}`. Result phases include
 `is_error`. Call and denial phases omit it.
+
+An interactive app-only session requires `interactive_app_tools` in hello,
+plus `interactive` and `interactive_ephemeral`. The feature bit describes
+the wire contract. The worker's live evidence and runtime checks determine
+whether the request can start. Send `provider: "claude"`,
+`permissions: "app_tools"`, `session: "ephemeral"` and
+`app_tools: {command, args, allowed_tools}` on `open_session`. The model,
+effort, executable, startup timeout, turn deadline and idle close timeout are
+optional. Omit trust, approval, environment, title, resume and native tool
+fields. An unavailable route or incompatible setting returns
+`unsupported_setting`. A malformed app configuration returns
+`invalid_request`. Worker permissions, subscription checks and inconsistent
+provider records can end the session with `permission_denied`,
+`subscription_required` and `protocol_error`, respectively.
+
+App-only sessions emit `tool_call` on the turn with
+`data: {call_id, category: "mcp", tool, status}`. The name is unqualified
+and the status is `started`, `completed`, `failed` or `declined`. Session
+state reports `approval_mode: "ask"`. No approval frames are emitted.
+Both event shapes include `server` for named configurations. The single
+`AppToolsConfig` form omits it and registers its server as `app`.
+An interactive provider inventory reports
+the eligibility of this profile in `feature_checks.interactive.app_tools`
+with `problem` and `minimum_version`. Run eligibility lives separately in
+`feature_checks.run.app_tools`.
 
 When hello lists `tool_inventory`, the SDK sends `tool_inventory: true`
 to receive `event(kind="tool_inventory")`. The event's `tool_inventory`

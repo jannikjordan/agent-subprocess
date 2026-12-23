@@ -14,7 +14,10 @@
       "account": {
         "result": {
           "account": {
-            "type": "apiKey"
+            "type": "apiKey",
+            "email": "codex-run-fixture@example.invalid",
+            "organization": "synthetic-codex-run-organization",
+            "apiKey": "synthetic-codex-run-key"
           },
           "requiresOpenaiAuth": true
         }
@@ -36,13 +39,16 @@
     },
     "result": {
       "status": "failed",
+      "auth_source": null,
       "error": {
         "code": "subscription_required"
       },
       "text": null
     },
     "redacted": [
-      "private-status"
+      "codex-run-fixture@example.invalid",
+      "synthetic-codex-run-organization",
+      "synthetic-codex-run-key"
     ],
     "observed": {
       "codex": {

@@ -220,7 +220,10 @@ impl Launch {
     }
 }
 
-pub(crate) struct SchemaOperand(usize);
+/// Claude lists this option only in prose. Its declared counterpart is `--system-prompt`.
+pub(crate) const SYSTEM_PROMPT_FILE_FLAG: &str = "--system-prompt-file";
+
+pub(crate) struct FileOperand(usize);
 
 impl Launch {
     /// Include the flag in the same scoped requirements as the other options.
@@ -228,7 +231,7 @@ impl Launch {
     ///
     /// Process listings can expose inline Claude schemas and both providers'
     /// report instructions. Keep secrets out of those values. Prompts stay on stdin.
-    pub(crate) fn add_output_schema(&mut self, provider: Provider) -> SchemaOperand {
+    pub(crate) fn add_output_schema(&mut self, provider: Provider) -> FileOperand {
         self.run_feature = Some(RunOptIn::OutputSchema);
         self.add_run_option(RunOptIn::OutputSchema.flag(provider), String::new())
     }
@@ -242,13 +245,18 @@ impl Launch {
         }
     }
 
-    fn add_run_option(&mut self, flag: &str, value: String) -> SchemaOperand {
+    /// Replace the default prompt. The text stays in a file, out of process listings.
+    pub(crate) fn add_system_prompt_file(&mut self) -> FileOperand {
+        self.add_run_option(SYSTEM_PROMPT_FILE_FLAG, String::new())
+    }
+
+    fn add_run_option(&mut self, flag: &str, value: String) -> FileOperand {
         // Codex exec options stay before the prompt positional or nested resume.
         let insertion =
             self.args.len() - usize::from(self.args.last().is_some_and(|arg| arg == "-"));
         self.args
             .splice(insertion..insertion, [flag.to_owned(), value]);
-        SchemaOperand(self.globals.len() + self.scope.len() + insertion + 1)
+        FileOperand(self.globals.len() + self.scope.len() + insertion + 1)
     }
 
     /// Add the instruction to the already restricted launch without changing its tools.
@@ -278,7 +286,7 @@ impl RunOptIn {
     }
 }
 
-impl SchemaOperand {
+impl FileOperand {
     pub(crate) fn bind(self, launch_args: &mut [OsString], value: &OsStr) {
         launch_args[self.0] = value.to_owned();
     }
@@ -436,7 +444,15 @@ pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
 /// (`merge_configured_model_providers` in model-provider-info/src/lib.rs).
 const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
 
-/// Build the App Server launch that reads account status.
+/// Build the App Server launch that reads account status. It opens the user's
+/// Codex databases, as every normal `codex` start does: Codex can migrate them,
+/// write logs, index sessions or set a corrupt database aside. An empty state
+/// directory would avoid that, but App Server then first indexes every saved
+/// session again, which took 8 to 10 s with 661 sessions
+/// (`wait_for_backfill_gate` in
+/// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/rollout/src/state_db.rs).
+/// A `sqlite_home` in the user configuration applies here. A run that ignores
+/// that configuration uses the default directory instead.
 pub fn codex_account_launch(cwd: &str) -> Launch {
     let directory = json_string(cwd);
     let config = codex_config_options(
@@ -444,7 +460,6 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
         &[
             CODEX_PROBE_DISCOVERY.to_owned(),
             "features.shell_tool=false".to_owned(),
-            format!("sqlite_home={directory}"),
             format!("log_dir={directory}"),
         ],
     );
@@ -2189,7 +2204,7 @@ pub struct Decoder {
     max_turns: Option<i32>,
     capped_answer: Option<Box<ClaudeReports>>,
     pub(crate) turn_cutoff: bool,
-    app_tool_names: Option<Vec<String>>,
+    app_tools: bool,
     native_web_search: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
@@ -2241,7 +2256,7 @@ impl Decoder {
             max_turns: None,
             capped_answer: None,
             turn_cutoff: false,
-            app_tool_names: None,
+            app_tools: false,
             native_web_search: false,
             output_schema: false,
             codex_authority: None,
@@ -2369,17 +2384,18 @@ impl Decoder {
         )
     }
 
-    pub(crate) fn attest_app_init(&mut self, id: &str, model: &str, tools: Vec<String>) {
+    pub(crate) fn attest_app_init(&mut self, id: &str, model: &str) {
         self.start();
         self.claude_initialized = true;
         self.native_session_id = Some(id.to_owned());
         self.actual_model = Some(model.to_owned());
-        self.app_tool_names = Some(tools);
+        self.app_tools = true;
     }
 
     fn allows_claude_tool(&self, name: &str) -> bool {
-        if let Some(tools) = &self.app_tool_names {
-            return tools.iter().any(|tool| tool == name);
+        if self.app_tools {
+            // The app_tools driver checks every tool record before decoding it.
+            return true;
         }
         if self.output_schema && name == "StructuredOutput" {
             return true;
@@ -3025,7 +3041,7 @@ impl Decoder {
             && event.get("is_error").and_then(Value::as_bool).is_some()
         {
             let mut summary = RunUsage::claude(event);
-            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && self.app_tool_names.is_none() {
+            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && !self.app_tools {
                 summary.tool_calls = Some(0);
             }
             self.usage_summary = Some(summary);

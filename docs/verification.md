@@ -64,6 +64,40 @@ versions identify the runs.
 - Configuration: on Linux and Windows, trust was granted and revoked through
   the SDK, and the Codex `config.toml` hash matched before and after.
 
+## Authentication source qualification
+
+`tests/test_live_auth_source.py` checks the reported category on a machine
+that is signed in with subscriptions. It uses Haiku and `gpt-6-luna` at low
+effort and prints only statuses and categories. The chat and configured rows
+need a scratch workspace that both CLIs already trust.
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core" \
+AGENT_SUBPROCESS_LIVE_AUTH_SOURCE=1 \
+AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE=/path/to/trusted/workspace \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_auth_source
+```
+
+All rows passed on December 23, 2026 on macOS arm64, Linux x86-64 and Windows
+x64 with a debug core, Claude Code 2.1.357 and Codex CLI 0.180.0. The Windows
+rows ran in a desktop session.
+
+| Row | Claude | Codex |
+| --- | --- | --- |
+| Inventory | `subscription` | `subscription` |
+| Restricted `prompt_only` run | `subscription` | `subscription` |
+| Configured run | `subscription` | `subscription` |
+| App-only run | `subscription` | Not available |
+| Ephemeral app-only session, one turn | `subscription` | Not available |
+| Ephemeral chat, one turn | `None`, as documented | `subscription` |
+
+On the same day on macOS, Claude Code 2.1.357 started with a synthetic
+`ANTHROPIC_AUTH_TOKEN` and no prompt. Its `initialize` reply still described the
+stored subscription and named no token source. Claude chat therefore reports no
+category.
+
+API-key accounts, account changes and late contradictions are covered with fake CLIs only.
+
 ## Library checks
 
 Use synthetic child processes and event fixtures so the normal test suite
@@ -147,6 +181,8 @@ core and the fake CLI and cover:
 - the unit tests;
 - every conformance case in `protocol/conformance`, run through a Rust
   harness that acts as a minimal SDK;
+- whole runs and sessions on a core with a 768 KiB main thread stack, because
+  Windows reserves only 1 MiB and debug builds use far more than release builds;
 - the fault tests in `core/crates/core/tests/faults.rs`, which also cover
   handshake and frame cap cases.
 
@@ -170,6 +206,45 @@ release PR, check the five **Build artifacts** smoke jobs. After an approved
 version bump reaches `main`, open the **Publish release** run. Verify the
 tag points to the merged commit, the notes match `CHANGELOG.md` and the
 release lists five wheels, the sdist, five cores and `SHA256SUMS`.
+
+## Interactive approval policy qualification
+
+Run `SessionPolicyQualification` in `tests/test_live_session_policy.py` on
+each provider and OS to qualify fresh ephemeral `ask` sessions with
+`auto_deny`. Set `AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to an absolute,
+disposable workspace already trusted by the CLI. Set
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` or `AGENT_SUBPROCESS_LIVE_SESSION_CODEX`
+to the absolute path to the installed, signed-in CLI. The test selects
+Haiku or `gpt-6-luna` with low effort, respectively.
+For Codex, grant native workspace trust first with
+`Client.grant_workspace_trust`. Without it, opening the session fails with
+the reason `workspace_untrusted`.
+
+Set `AGENT_SUBPROCESS_CORE_PATH` to the candidate core and `PYTHONPATH` to
+`sdks/python/src`. Run the provider's `test_<provider>_manual` method first.
+For the automatic check, stage the proposed evidence row on the local
+qualification candidate, regenerate the tables with
+`python3 scripts/gen_protocol_tables.py write`, and rebuild the core.
+Select a method from the repository root
+with `python3 -m unittest tests.test_live_session_policy.SessionPolicyQualification.test_codex_auto_deny`,
+substituting the method for the row under test.
+
+Each row must expose one approval card and one resolution. The manual
+acceptance must create the marker file. Automatic refusal must leave it
+absent. The first turn must end `completed` after manual acceptance,
+`deny` or `decline`, and `interrupted` after `cancel`. The second turn
+must end `completed` in the same session without requesting approval.
+A write with no approval card gives no qualification evidence. Retain the
+JSON row, including the refusal choice and first-turn outcome, along with
+the tested CLI version and platform. Keep prompts, answers and account
+data out of the receipt.
+
+Keep the evidence row only after both methods pass for the same provider
+and OS. In `protocol/run-evidence.json` under `policy_routes`, use
+`feature="approval_policy"`, `operation="interactive"`, `mode="ask"`,
+`retention="ephemeral"`, `policy="auto_deny"`, `status="PASS"` and
+`enabled=true`. Set `provider` to `claude` or `codex`, `os` to `darwin`,
+`linux` or `win32`, and `receipt` to the observed result.
 
 ## Interactive release evidence
 
@@ -585,16 +660,60 @@ null stdin and used the provider's default release channel.
 | Codex | Exit zero, native launcher target under the expected standalone releases directory, CLI 0.179.0 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
 
 Both SDK calls returned `installer_unavailable` with
-`unqualified_platform`. The core only implements the Linux x86-64 recipes,
-so SDK install, no-change and cancellation remain unqualified on macOS.
+`unqualified_platform`. At the time, the core implemented only the Linux
+x86-64 recipes. SDK installation remained unqualified on macOS.
 The test account stayed signed out and its installer-created files were
 removed.
 
 On December 21, 2026, a repeat as the same account with a system-only PATH
-confirmed that `list_providers` reports `unqualified_platform` for both
-providers and `install_cli` returns `installer_unavailable`. The core
-compiles the install recipes for Linux only. macOS SDK installation is
-unavailable in this release. Nothing was installed.
+confirmed that `list_providers` reported `unqualified_platform` for both
+providers and `install_cli` returned `installer_unavailable`, before the
+macOS backend was enabled.
+
+### macOS arm64 SDK installer qualification
+
+On December 22, 2026, both providers passed on macOS 26.6.1 arm64 using
+candidate `c4e1c5a3` (integrated into dev as `2948137b`). The tests used a
+disposable non-admin, signed-out account with a system-only PATH. The
+candidate was built with
+`AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path core/Cargo.toml -p agent-subprocess-core`.
+The passing receipts enable both providers in regular arm64 builds. A regular
+release build of the enabling change passed the fresh and repeat rows for
+both providers on the same host.
+
+```sh
+PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \
+  --provider claude --core core/target/debug/agent-subprocess-core \
+  --disposable-account REPLACE_WITH_DISPOSABLE_ACCOUNT
+```
+
+Run `fresh` for each provider on a clean account. Use `repeat` for the
+same release and confirm `installer_no_change`. Run `update` with an earlier
+standalone install in the disposable account after a newer release becomes
+available on the default channel. It must change the installed binary,
+select it through ordinary discovery and detect the signed-out state. The
+Codex row also checks which executable a new login shell selects from a
+system-only starting PATH.
+Record the candidate revision and version pairs as evidence. Dispose of the
+test account after recording the results.
+
+| Provider | Fresh install | No change | Update | Sign-in detection | New login shell |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | `installed`, 2.1.354 | `installer_no_change` | `installed`, 2.1.353 to 2.1.354 | `signed_out` in every row | Not applicable |
+| Codex | `installed`, 0.179.0 | `installer_no_change` | `installed`, 0.178.0 to 0.179.0 | `signed_out` in every row | Selected the installed Codex in every row |
+
+With the host's Homebrew and npm copies visible, the core reported
+`package_managed_installation` for both providers. For the rows above, a
+`sandbox-exec` profile hid only those copies and the Codex desktop app
+bundle from the test process.
+
+Codex fresh installs succeeded in all five attempts on a stable network,
+taking about 21 seconds each. Two earlier fresh attempts returned the typed
+`timeout` and left no CLI behind. One coincided with a measured network
+outage. The cause of the other is unconfirmed.
+
+The fake installer tests cover download failures, invalid payloads, refused
+destinations, deadlines, cancellation and cleanup.
 
 ## Host authentication qualification
 
@@ -1066,9 +1185,10 @@ The fake CLI cases use synthetic status and do not open a browser.
 ### CLI installation
 
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
-cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
-by default and `update_override` for an explicit executable override.
-The official macOS bootstraps passed the recipe checks.
+cancellation. Live macOS arm64 SDK checks covered fresh install, no-change,
+upgrade and signed-out inventory for both providers. Windows and Intel macOS
+use the `manual_install` remedy. Explicit executable overrides use
+`update_override`.
 [Installer qualification](#official-installer-qualification)
 
 ### Restricted Claude runs on Windows
@@ -1180,6 +1300,31 @@ settled within about 20 ms of the close start, so the production budget
 needs no change on this host. The launch used no `scripts/live-run` launch
 slot, so the harness settings guard was replaced by a digest comparison of
 the CLI settings files before and after each run.
+
+### Claude configured failure with nonzero counts, 2026-12-23 (#295)
+
+Claude Code 2.1.357 ran with `--model haiku` (reported `claude-haiku-5-5`)
+through the SDK. A pass-through launcher gave the CLI
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS=60` and noted the native result counts. The
+core never sets that limit itself. After three continuations Claude ended the
+turn with a `max_output_tokens` assistant error and one result with
+`is_error: true` and four turns. The SDK returned `provider_error` and
+emitted one usage event before `finished`, equal to the summary and to the
+native counts. Counts are input, cache reads, cache writes and output.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| macOS arm64, configured ephemeral failure | Pass | `8 / 87060 / 51400 / 240`, four turns. |
+| Linux x64, configured ephemeral failure | Pass | `8 / 48949 / 58095 / 240`, four turns. |
+| Windows x64, configured ephemeral failure | Pass | `8 / 58136 / 66136 / 240`, four turns. |
+
+A native `--max-turns 1` cutoff in a macOS configured run also reported
+nonzero counts (`2 / 15236 / 16682 / 77`, two turns). Direct runs stopped by
+`--max-budget-usd` ended in `error_max_budget_usd` with zero counts after
+real inference, so that lever cannot qualify the row.
+
+Repeat with `python -m unittest tests.test_live_claude_failure_usage`. Its
+docstring names the two variables it needs.
 
 ### Configured Codex close diagnostic
 
@@ -1305,7 +1450,8 @@ Claude run (`thread 'main' has overflowed its stack`), which the SDK
 reported as `core_error`. A copy of the debug core with a 64 MiB stack
 reserve in its PE header passed the same runs, and the release core with
 the default stack passed a configured Claude text run. The restricted runs
-and the configured Codex runs were unaffected.
+and the configured Codex runs were unaffected. The overflow was fixed on
+December 23, 2026.
 
 Configured Codex close diagnostic: the Windows core refuses diagnostic
 arguments, as the previous section states. Running it with
@@ -1321,12 +1467,13 @@ session window, and no Claude windows. Every guarded Claude and Codex run
 returned `usage_probe_failed` within one second, before inference, with
 the route receipts enabled in a local build. The core also ends its
 preflight in `auth_check_failed` after a successful read, so no allowed
-run can pass on any system with this code. The guard stays unavailable.
+run could pass on any system with that code. The later usage guard rows
+replace this result.
 
 Image input: with a local route receipt for Claude Haiku on Windows, the
-core still returned `unsupported_input` before launch, because no native
-acceptance adapter exists in production code. No image reached the
-provider and the route stays closed.
+core of that build still returned `unsupported_input` before launch,
+because it had no native acceptance adapter. The
+[later rows](#image-input-qualification) replace this result.
 
 Native turn limit: skipped. `workspace_read` is refused on Windows, so the
 route has no eligible restricted tool turn.
@@ -1493,101 +1640,222 @@ Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools
 
-Claude app tools on Linux are unavailable in this release. Run each row on
-every proposed OS and architecture with explicit Haiku. Record the Claude version, exact argv,
-frame order, signal fields and independent effect markers. Keep credentials
-and transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed
-the connected app MCP inventory before the prompt and `system/init`
-afterward. The spike did not qualify the route.
+Claude app tools are available on macOS arm64, Linux x86-64 and Windows x64. Run each row on every further
+OS and architecture with explicit Haiku before enabling it. Keep credentials and
+transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed the
+connected app MCP inventory before the prompt and `system/init` afterward.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
-| App-only and native opt-in | No native tools by default. Repeat for each eligible tool and a mixed selection. Match inventory and correlate both app calls and effect markers. | Not run |
-| Tool exclusion | Extra app inventory blocks the prompt. An excluded tool has a denial witness. Built-ins and helpers outside the native allowlist stay absent, and read reach is measured with fixture data. | Not run |
-| Settings and auto memory | Positive controls load inherited instructions, settings, hooks, plugins, skills, a same-name server and an existing memory sentinel. The app launch excludes their effects, context and memory writes. | Not run |
-| Managed policy and active invalidation | Managed-file fixtures are refused before launch. Invalidation while an action is pending fails the core and fences the commit. | Not run |
-| App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Check outcomes and effect markers. | Not run |
-| Late and transient inventory change | An observed late tool stops the run. Mutation and reversal between polls cannot restore grant authority. | Not run |
-| Pending cancellation and timeout | Pause an action before commit on both routes. Confirm revocation or expiry prevents its commit. | Not run |
-| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Incomplete: Linux probes ran; the connected-tool witness is missing |
+| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Linux, macOS, Windows: passed |
+| Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Linux, macOS, Windows: passed |
+| Unlisted tool | The server offers a third tool. The app never receives a call to it. | Linux, macOS, Windows: passed |
+| Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Linux, macOS, Windows: passed |
+| Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Linux, macOS, Windows: passed |
+| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Linux, macOS, Windows: passed |
+| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it. macOS: the same. Windows: passed, outcome not kept |
+| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Linux: passed. macOS and Windows: restricted routes passed, configured route not run |
 
-On a lab Linux host (x86-64, December 21, 2026), a public SDK
-`app_tools` request with explicit Haiku and Claude Code 2.1.353 returned
-`unsupported_setting` at the qualification gate. The host had no supervisor
-enrollment or witness manifest. The app-only, native opt-in, exclusion,
-settings and memory, managed policy, active invalidation, app denial,
-server loss, inventory drift, cancellation and timeout rows remain pending.
+The Linux results are from December 22, 2026 on a lab host (x86-64) with
+Claude Code 2.1.353, Haiku and a qualification build. Claude's first
+`mcp_status` reply can list no server, a few milliseconds before the app
+server appears. Claude also sent `ui_invalidate`, `command_lifecycle`,
+`status` and `rate_limit_event` records around and during the turn. The
+offline tests replay them in this order. All rows passed on revision
+`23fe4117`.
 
-The existing-route probes with the same CLI returned one empty inventory
-before the first answer on each restricted ephemeral, persistent and resumed
-run. The configured prompt returned one inventory before the answer. A
-configured test with a project MCP fixture returned the synthetic file
-marker but emitted no inventory event, leaving the required connected
-`fixture` tool witness unverified. The full inventory row remains pending.
+On the same day the rows passed on a macOS 26.6.1 host (arm64) with Claude
+Code 2.1.354 and on a Windows 11 host (x64) with 2.1.353, with Haiku and a
+qualification build of `187c9634`. The configured inventory row did not run
+there, because it needs a prepared trusted workspace.
 
-A later attempt (December 21, 2026) did not run these rows. The host has no
-supervisor, broker grants or independent witness counters, which the manifest
-requires, so every row stays not run.
+`tests/test_live_app_tools.py` holds these rows and needs no supervisor or
+manifest. The core refuses the route without passing evidence, so use a
+qualification build: add a temporary row for the host with its `os`, `arch`,
+`minimum` and `receipt` to `app_tools_routes` in `protocol/run-evidence.json`,
+run `python3 scripts/gen_protocol_tables.py write` and build the core. Do not
+commit that row before every check passes. Then run:
 
-The opt-in SDK checks in `tests/test_live_app_tools.py` take a
-supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.
-Use a qualification build on an enrolled worker. The manifest supplies
-the `claude` executable and prefix and the exact `rows` set named in the
-test. Each row supplies a scratch `cwd`, fixture `prompt`,
-`deadline_seconds` and a `witnesses` object mapping the required witness
-names to independent absolute counter paths. Initialize each counter
-before the run, including those expected to stay at zero. Each witness
-must remain readable when the harness checks it. The test owns expected
-outcomes and counter deltas. App rows also supply the `server` executable
-and optional literal `args`. The app-only and native rows require two
-successful calls to `ping` and `lookup`, each with one correlated call ID
-and result. The restricted resume row supplies a previous `resume_session_id`.
-The configured row loads `Read` and an MCP server named `fixture` with
-one tool named `lookup`.
-The supervisor supplies the per-row broker grants, captures provider
-frame order and named controls, and revokes the grant before raising the
-`grant_revoked` witness used for cancellation. Ordinary test discovery
-skips the live suite when the manifest is absent.
+```sh
+AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
+AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsQualification
+```
+
+The harness starts Claude through a launcher that passes every byte through.
+It prints only field names, counts, booleans and listed literal values. An
+unlisted value appears as `<string>`, so a failed check still shows which
+field differs. The shapes settle three assumptions: `mcp_status` and `init`
+name the origin of an `sdk` server `sdk` or `dynamic` or omit it, both list
+exactly one server, and `init` lists no skills or slash commands.
+
+The email check sets `ANTHROPIC_BASE_URL` for one session to a local sink. The
+sink reads the request body in memory, compares it with the address from
+`claude auth status --json`, records booleans and refuses the request, so it
+forwards nothing. The row prints the finding and does not judge it. It fails as
+inconclusive if no request carries the prompt or the address is unknown. The
+finding covers this setup only: Claude can build its context differently for a
+custom base URL.
+
+Set `AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD` to a trusted workspace for the
+configured inventory row. Its approved `.mcp.json` names a server `fixture`
+that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
+test discovery skips all live rows and checks only the fixture.
+
+Named servers qualify separately for runs and sessions. The opt-in Haiku
+rows call two servers with the same tool name, then exercise server loss.
+Each server logs the tool-use ID of its call. The row matches it to the server
+and call ID of the event, so swapped servers fail.
+Record passing receipts per OS and architecture under
+`app_tools_multi_server_routes` and `app_tools_multi_server_session_routes`.
+
+An app system prompt qualifies separately too. The rows
+`test_run_system_prompt` and `test_session_system_prompt` put one codeword in
+the prompt and another in the workspace's `CLAUDE.md` and `AGENTS.md`. The
+answer has to name only the first, also on the second turn of a session, and
+the private file has to be gone afterwards. The run row repeats the check with
+named servers. Record passing receipts under `app_tools_system_prompt_routes`
+and `app_tools_system_prompt_session_routes`.
+
+On December 23, 2026 the named server and system prompt rows, run and session,
+passed on Linux (x86-64), macOS 27.2 (arm64) and Windows 11 (x64) with Claude
+Code 2.1.357, Haiku and a qualification build of `0db32a60`. The other rows of
+the file ran on the same build. They passed on Linux and macOS, except the
+configured inventory row, which did not run on any of the three hosts. On
+Windows the session row for the unlisted tool failed once, because Haiku called
+the allowed `lookup` and the row allowed no call at all. The unlisted tool
+never reached the app. Three repeats passed.
+
+## Claude app tool sessions
+
+Qualify sessions independently from one-shot runs. On each OS and architecture,
+use the existing qualification build procedure with the temporary row in
+`app_tools_session_routes` in `protocol/run-evidence.json`. Build from the
+candidate under review and run the seven session rows with Haiku.
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
+AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsSessionQualification
+```
+
+In PowerShell, set the two executable variables with `$env:` and use the
+Windows path separator in `PYTHONPATH`.
+
+```powershell
+$env:PYTHONPATH = "sdks/python/src;tests"
+python -m unittest -v test_live_app_tools.AppToolsSessionQualification
+```
+
+| Row | What must happen |
+| --- | --- |
+| Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
+| Unlisted tool | The app log never contains the unlisted tool, and no event reports it as started or finished. Claude may call an allowed tool instead. If Claude makes no attempt, the row establishes only that the app received no such call. |
+| Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
+| Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and no call reaches the app. The next turn completes a lookup. Claude may also call ping there, because the interrupted prompt stays in its conversation. |
+| Close mid-call | Close after the app sees the call. The session closes and the app server exits. |
+| App server death | The server exits after receiving a call. The session fails with `provider_error` and reason `app_server_lost`. |
+| Earlier turn | The launcher replays the first turn's call just after the second turn's init. The relay refuses it and the app log shows only the two genuine calls. |
+
+The launcher keeps the replay in memory and records only whether it was sent
+and refused. Preserve the tool names, counts and booleans. Record the tested
+CLI version and candidate revision with the receipt. Add passing rows only
+after the checks pass on that OS and architecture.
+
+All seven rows passed on December 22, 2026 on a lab Linux host (x86-64) with
+Claude Code 2.1.353, Haiku and a regular release build of `177efed4`. The early
+interrupt ended `interrupted`: Claude sent `init` for the prompt and then an
+aborted result. In the next turn Haiku called ping before lookup, and both
+calls belonged to the new prompt. The seven rows also passed on macOS 26.6.1
+(arm64) with 2.1.354 and on Windows 11 (x64) with 2.1.353, on the same
+qualification build as the run rows.
+
+## Interactive turn usage qualification
+
+Opt-in checks in `tests/test_live_turn_usage.py` compare SDK summaries with
+native counters. Set `AGENT_SUBPROCESS_LIVE_TURN_USAGE=1`, the absolute
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` and
+`AGENT_SUBPROCESS_LIVE_SESSION_CODEX` paths, and
+`AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a pre-trusted scratch workspace
+with a readable file. The app-only row needs an app-session qualification
+build. Rows use Haiku or gpt-6-luna with low effort. The recorder saves numeric
+observations, and the tests print counts, booleans and outcomes. Add a route
+receipt after its row passes. Installed help was checked with Codex CLI
+0.179.0 and Claude Code 2.1.353.
+
+On December 22, 2026, every row compared five turns with the native
+counters: two with a tool call, one interrupted at an approval, the next
+one, and one after a cold resume. App-only rows compared two turns with one
+app call each.
+
+| Route | macOS arm64 | Linux x86-64 | Windows x64 |
+| --- | --- | --- | --- |
+| Claude, persistent `ask` | Passed | Passed | Passed |
+| Claude app tool session | Passed | Passed | Passed |
+| Codex, persistent `ask` | Passed | Passed | Open |
+
+Claude Code was 2.1.353 (2.1.354 for the macOS app session) and Codex CLI
+0.179.0. On December 23, the Codex row passed again on Linux with 0.180.0 and
+failed three of three times in a Windows desktop session with the same version.
+There Codex sends no usage sample for an interrupted turn. The next sample
+includes the tokens of both turns, so the SDK reports both as unknown instead
+of a wrong count. The Windows row stays open, and resume was not reached
+there. Ephemeral `user_cli` sessions and other approval modes have not run.
+
+[Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
+[Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
 
 ## Subscription usage guard
 
-The guard is unavailable in this release. Claude witnesses use explicit `model="haiku"`.
-Each platform and provider needs a settled quota-only read and allowed
-and refused guarded runs. Record session and weekly readings separately.
-A quota-only probe and each refusal must send no user input and start no
-inference. An all-zero snapshot leaves the over-threshold witness pending.
+`tests/test_live_usage_guard.py` runs the witnesses with explicit
+`model="haiku"` on Claude and `gpt-6-luna` at low effort on Codex. A
+pass-through launcher notes prompts and model output. Each platform and
+provider needs these rows for every window it opens:
 
-| OS | Provider | Quota-only read | Allowed run | Refused run | Session | Weekly |
-| --- | --- | --- | --- | --- | --- | --- |
-| macOS | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
-| macOS | Codex | Weekly only | Fail | Fail | Not run | Read only |
-| Linux | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
-| Linux | Codex | Unavailable | Fail | Not run | Not run | Not run |
-| Windows | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
-| Windows | Codex | Pending | Pending | Pending | Pending | Pending |
+- allowed: the threshold is above the reading, and the run answers
+- refused: the threshold is below the reading, under both policies. The
+  launcher sees no prompt and no model output. An all-zero reading leaves
+  this row open.
+- missing window: `"refuse"` starts no inference, `"allow"` answers
+- Claude only, old record: with the refresh blocked, a record older than
+  90 seconds refuses. With the refresh, the same state gets a new reading.
 
-On macOS arm64 on December 21, 2026, `list_providers(include_usage=True)`
-returned no Claude windows (`usage_status` unavailable) and a weekly Codex
-window only. Every guarded run on both providers returned
-`usage_probe_failed` ("could not be verified and settled") before inference,
-with and without `on_unavailable="allow"` and with provisional route
-receipts present. The failing probe step was not isolated. The guard stays
-unqualified on macOS.
+| OS | Provider | Allowed | Refused | Missing window | Old record | Session | Weekly |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| macOS | Claude Haiku | Pass | Pass | Pass | Pass | Not reported | Pass |
+| macOS | Codex | Pass | Pass | Pass | Not applicable | Not reported | Pass |
+| Linux | Claude Haiku | Pass | Pass | Not observed | Pass | Pass | Pass |
+| Linux | Codex | Pass | Pass | Pass | Not applicable | Not reported | Pass |
+| Windows | Claude Haiku | Pass | Pass | Not observed | Pass | Pass | Pass |
+| Windows | Codex | Pass | Pass | Pass | Not applicable | Not reported | Pass |
 
-On the lab Linux host (December 21, 2026), a guarded request with
-`max_used_percent` on Claude Haiku and Codex returned `usage_probe_failed`
-with and without `on_unavailable="allow"`, about 0.3 to 0.5 seconds after
-the call and before any inference. `list_providers(include_usage=True)`
-returned no usage. The probe failed before the allowed and refused
-threshold witnesses could run.
+These rows passed on December 23, 2026 on macOS 27.2 (arm64), Linux
+(x86-64) and Windows 11 (x64) with Claude Code 2.1.357 and codex-cli
+0.180.0, each with a build of `067781c8`. The Claude account on Linux and
+Windows reported both windows, so no missing window was observed there. An
+old record refuses under both policies. In an earlier build, the first Claude
+run on Linux and Windows started without a usage record and passed with a new
+one. Refusals took about 2 to 3 seconds on Codex and 0.4 to 3 seconds on
+Claude.
 
-Record sanitized account binding across the probe and inference CLI,
-effective backend and credential store, a runtime fresh-fetch signal,
-clock skew, the settled exit, and the window resets. Codex requires a
-matching quota `accountId` and an independent pre-prompt binding to exec.
-The guard recognizes `workspaceRoutingReady`, the value in the tagged
-Serde declaration and generated schema. Confirm it for the installed CLI
-during qualification.
+The Codex account check no longer uses an empty state directory. With one,
+App Server indexed all saved sessions again before it answered: 8 to 10
+seconds on a Mac with 661 sessions, 0.1 to 0.2 seconds with Codex's own.
+On all three systems, four inventories with usage ran next to an active
+`codex exec`. Each took 1.6 to 2.7 seconds, and the session finished
+normally without a database or lock message.
+
+Six guarded Claude runs over about 80 seconds passed on each system with
+cached readings. On Linux, a stored profile time set back by three days made
+Claude refresh its profile. The run that did so passed. Guarded runs in the
+following 20 seconds returned `usage_unavailable`, because the cached reading
+was older than the new profile time. Claude did not refresh a profile that
+was 16 hours old.
+
+Not proven: that `codex exec` uses the account that App Server reported,
+that Claude's `.claude.json` is unmodified, and the windows marked as not
+reported. The guard recognizes `workspaceRoutingReady`, the value in the tagged Serde
+declaration and generated schema.
 [Account routing](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L672)
 [Quota response](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L392)
 [Quota reader](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs#L1215)
@@ -1596,41 +1864,65 @@ during qualification.
 
 ## Image input qualification
 
-Image input is unavailable in this release.
+Set `AGENT_SUBPROCESS_LIVE_IMAGE_INPUT` to the absolute path of a signed-in
+Claude CLI and `AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a synthetic
+workspace. The core and the SDK need a route row for the host, so qualify a
+new one in a local build with a provisional row.
+
+```bash
+PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
+```
+
+| Row | What must happen |
+| --- | --- |
+| One PNG, one JPEG, portrait 1080x1920 | Claude reads the random number that only the still shows. |
+| Four stills with a repeated one | Claude reads all four numbers in attachment order. |
+| Long replay | Three stills with about 1.5 MiB of base64 come back in one record. |
+| Converted stills | One still over 2,000 pixels and one over 500 KiB return `unsupported_input`. No prompt is sent. |
+| Broken still | The run returns `invalid_request` and no turn starts. |
+| Cancel during the hold | The launcher keeps back the acceptance. The run ends `cancelled` and no prompt is sent. |
+| Never accepted | The run returns `unsupported_input` after 30 seconds and no prompt is sent. |
+
+The launcher records the kind of each turn record and the SHA-256 of each
+image. Every answered row requires one held message, its replay with the same
+digests in order, a result with zero turns and zero tokens, one prompt, one
+replay of it and one result with a turn. No row may leave a file or folder
+named after its session in the Claude configuration or the temporary folder.
+Only names are checked, so a copy under another name would not be found.
+The first rows on Linux and Windows searched only the `projects` folder.
+Haiku sometimes misreads a digit, so an answer gets three tries with new
+numbers, while the records have to be right on every try.
 
 | OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
 | --- | --- | --- | --- |
-| macOS | Fail | Not run | Not run |
-| Linux | Fail | Not run | Not run |
-| Windows | Pending | Pending | Closed pending delivery proof |
+| macOS | Pass | Pass | Closed |
+| Linux | Pass | Pass | Closed |
+| Windows | Pass | Pass | Closed |
 
-On macOS arm64 on December 21, 2026, a Claude Code 2.1.353 Haiku request
-with a PNG attachment returned `unsupported_input` ("no live-qualified
-route") with and without provisional admission receipts. Production has no
-live-qualified native acceptance adapter, so the held-turn witnesses could
-not run.
+On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
+(x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
+resolved `haiku` to `claude-haiku-5-5`. Linux and Windows used release
+builds of `f9e65ac5`, macOS a build of `067781c8`. The answered rows took
+1 to 3 seconds.
 
-On the lab Linux host (December 21, 2026), a Claude Haiku request with one
-synthetic PNG returned `unsupported_input` before launch, because no route
-is live-qualified.
+On macOS Haiku misread some stills, and sometimes answered one still with
+the same number twice. The records of those runs show one image and one
+prompt. In 96 direct CLI runs with one still, the input token count was the
+same for every run of the same size, so no image was delivered twice.
+Images up to 511,108 bytes came back unchanged and one of about 513,000
+bytes was converted to JPEG. A side over 2,000 pixels was scaled down.
 
-Use synthetic files to witness one PNG, one JPEG, repeated attachments,
-and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
-before sending content. Capture a sanitized request-level receipt
-showing the held submission, positive post-conversion acceptance with
-each source SHA-256 digest in attachment order, and one trigger that
-delivers exactly the accepted images with the
-original prompt text. A matched answer must describe a detail available
-only in the still. Also prove zero inference for a held or refused turn,
-and verify process settlement, retention, private residue, disabled
-tools and hooks, and restricted subscription routing. The combined
-witness repeats both qualifications and covers expiry during the hold.
-The synthetic receipt parser is compiled only into unit tests.
-Production requires a live-qualified native acceptance adapter and a
-matching route receipt. The combined witness must also verify that expiry
-prevents delivery while the inference trigger is blocked on stdin.
-Windows needs proof that the quota deadline holds through completion of
-the overlapped pipe write before the combined route can qualify.
+[`shouldQuery`](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)
+holds a message without a turn,
+[`--replay-user-messages`](https://code.claude.com/docs/en/cli-reference)
+returns the accepted messages and
+[`DISABLE_COMPACT`](https://code.claude.com/docs/en/env-vars) turns
+compaction off. The zero-turn result of a held message is observed behavior,
+so the core checks it on every run.
+
+Combining images with the usage guard stays closed. It needs proof that quota
+expiry prevents delivery while the prompt write is blocked, and on Windows
+that the deadline holds through completion of the overlapped pipe write.
 
 The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
 platform SIMD disabled. It adds `zune-core` 0.5.5. The previous

@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     "install_cli",
     "run_user_cli",
     RUN_USAGE,
+    crate::run_usage::TURN_USAGE,
     crate::turn_limit::FEATURE,
     crate::usage_headroom::FEATURE,
     crate::image_input::FEATURE,
@@ -39,6 +40,9 @@ pub const FEATURES: &[&str] = &[
     "interactive_event_credit",
     "interactive_permission_modes",
     "interactive_ephemeral",
+    "interactive_app_tools",
+    crate::providers::claude_session::app_tools::MULTI_SERVER,
+    crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
     crate::evidence::ANSWER_DELTAS,
@@ -47,6 +51,7 @@ pub const FEATURES: &[&str] = &[
     "native_tools",
     "tool_inventory",
     "app_tools",
+    crate::auth::AUTH_SOURCE,
     crate::model_catalog::FEATURE,
     crate::model_catalog::ALIASES,
     #[cfg(debug_assertions)]
@@ -209,15 +214,25 @@ pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, (
     Ok(Some(argv))
 }
 
+/// Older SDKs request a supervised app tools run with this member. Unknown
+/// members are ignored, so it has to stay known to be refused.
+pub(crate) const REMOVED_ATTESTATION: &str = "host_policy_attested";
+
 /// Validate only the selection, before any opt-in payload is compiled.
 fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     let invalid = crate::run_rules::invalid_selector;
     if deadline(frame).is_err() {
         return Some(crate::run_rules::validation_failure("deadline"));
     }
+    if frame.contains_key(REMOVED_ATTESTATION) {
+        return Some(Failure::new(
+            "unsupported_setting",
+            "This core no longer runs app tools under an attested supervisor. Update the SDK.",
+        ));
+    }
     if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
         || frame.contains_key("app_tools")
-        || frame.contains_key("host_policy_attested")
+        || frame.contains_key("system_prompt")
     {
         return crate::providers::claude_session::app_tools::config(frame).err();
     }
@@ -359,7 +374,9 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         return Inbound::Invalid;
     };
     let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
-        || frame.contains_key("app_tools") || frame.contains_key("host_policy_attested")
+        || frame.contains_key("app_tools")
+        || frame.contains_key("system_prompt")
+        || frame.contains_key(REMOVED_ATTESTATION)
         || frame.contains_key(crate::turn_limit::FEATURE)
         || frame
             .get("native_tools")
@@ -742,8 +759,9 @@ const OPEN_SESSION: &[Field] = &[
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
     payload("native_tools"),
-    payload("app_tools"),
-    payload("host_policy_attested"),
+    raw_payload("app_tools"),
+    consent("system_prompt"),
+    payload(REMOVED_ATTESTATION),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -863,7 +881,8 @@ const RUN: &[Field] = &[
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
-    consent("host_policy_attested"),
+    consent("system_prompt"),
+    payload(REMOVED_ATTESTATION),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
     payload("env_passthrough"),
@@ -893,7 +912,8 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
         run_id,
         provider,
         scoped: presence.contains_key("app_tools")
-            || presence.contains_key("host_policy_attested")
+            || presence.contains_key("system_prompt")
+            || presence.contains_key(REMOVED_ATTESTATION)
             || presence.contains_key("workspace_trusted")
             || presence.contains_key(crate::turn_limit::FEATURE)
             || presence.contains_key("native_tools")
@@ -1288,6 +1308,7 @@ pub(crate) struct RunResult {
     pub(crate) resolved_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
+    pub(crate) auth_source: Option<crate::auth::AuthSource>,
     pub(crate) partial_text: Option<String>,
     pub(crate) usage_readings: Vec<crate::auth::Window>,
     pub(crate) image_cleanup_error: Option<&'static str>,
@@ -1300,6 +1321,10 @@ impl Serialize for RunResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
+        let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
+        if let Some(source) = crate::auth::result_source(self.auth_source, error_code) {
+            result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
+        }
         if let Some(model) = &self.resolved_model {
             result.serialize_entry("resolved_model", model)?;
         }
@@ -2175,6 +2200,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         resolved_model: None,
         usage: None,
         usage_summary: None,
+        auth_source: None,
         partial_text: None,
         tool_inventory: None,
         structured_output: None,
@@ -2234,6 +2260,26 @@ mod tests {
             assert_eq!(failure["code"], "unsupported_setting");
             assert_eq!(failure["tool"], "image_generation");
             assert_eq!(failure["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn removed_attestation_is_refused_on_every_operation() {
+        for (permissions, fields) in [
+            ("app_tools", r#","app_tools":{"command":"/synthetic/server","allowed_tools":["ping"]}"#),
+            ("prompt_only", ""),
+        ] {
+            for value in ["true", "false", "null"] {
+                let frame = format!(
+                    r#"{{"type":"run","run_id":"old","provider":"claude","cwd":"/synthetic","prompt":"Synthetic","deadline_seconds":5,"permissions":"{permissions}"{fields},"host_policy_attested":{value}}}"#
+                );
+                let Inbound::Run(request) = parse_frame(frame.as_bytes(), true) else {
+                    panic!("attributable request");
+                };
+                let failure = request.selector_failure.expect("refused");
+                assert_eq!(failure.code, "unsupported_setting", "{frame}");
+                assert!(failure.message.contains("supervisor"));
+            }
         }
     }
 
@@ -2904,6 +2950,7 @@ mod tests {
         resolved_model: None,
             usage: None,
             usage_summary: None,
+            auth_source: None,
             partial_text: None,
             tool_inventory: None,
             structured_output: None,

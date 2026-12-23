@@ -47,7 +47,8 @@
           ],
           "absent_substring": [
             "forced_login_method",
-            "model_catalog_url"
+            "model_catalog_url",
+            "sqlite_home"
           ]
         }
       },
@@ -147,6 +148,7 @@
     },
     "result": {
       "status": "succeeded",
+      "auth_source": "subscription",
       "error": null,
       "text": "Ready.",
       "native_session_id": "test-thread",

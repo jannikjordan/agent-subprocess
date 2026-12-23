@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
-from ._run_rules import invalid_selector
+from ._run_rules import APP_TOOLS_MULTI_SERVER, APP_TOOLS_SYSTEM_PROMPT, app_server_name, invalid_selector
 from ._models import (
     AppToolEvent,
     McpServer,
@@ -91,7 +91,7 @@ _OPT_IN_FIELDS = {
     "on_unavailable": "usage_headroom",
     "images": "image_input",
     "app_tools": "app_tools",
-    "host_policy_attested": "app_tools",
+    "system_prompt": APP_TOOLS_SYSTEM_PROMPT,
     "tool_inventory": "tool_inventory",
     "output_schema": "output_schema",
     "session": "session",
@@ -252,7 +252,10 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["on_unavailable"] = request.on_unavailable
     try:
         if (app_tools := app_tools_config(request)) is not None:
-            return {**fields, "app_tools": app_tools, "host_policy_attested": True}
+            fields["app_tools"] = app_tools
+            if request.system_prompt is not None:
+                fields["system_prompt"] = request.system_prompt
+            return fields
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
         if request.max_turns is not None:
@@ -368,7 +371,10 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
-    return line, frozenset(opt_ins)
+    features = frozenset(opt_ins)
+    if "servers" in opt_ins.get("app_tools", {}):
+        features |= {APP_TOOLS_MULTI_SERVER}
+    return line, features
 
 
 def _report_spec(spec: object) -> bytes:
@@ -1237,12 +1243,15 @@ _TOOL_INVENTORY = Field(_is_object, required=False, inner=_ClosedMembers({
     }),)),
 }))
 _APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
+    "server": Field(app_server_name, required=False),
     "name": Field(_matches(re.compile(r"[a-z][a-z0-9_]{0,63}"))),
     "call_id": _INVENTORY_LABEL,
     "phase": Field(_one_of("call", "result", "denied")),
     "is_error": Field(_is_bool, required=False),
 }))
+_AUTH_SOURCE = Field(_one_of(*_protocol_tables.AUTH_SOURCES), required=False, unique=True)
 _RESULT = {
+    "auth_source": _AUTH_SOURCE,
     "tool_inventory": _TOOL_INVENTORY,
     "usage_summary": _USAGE_SUMMARY,
     "image_cleanup_error": Field(_is_object, required=False, unique=True, inner=_ClosedMembers({
@@ -1287,6 +1296,7 @@ _RESULT["usage_readings"] = Field(
     }),),
 )
 _PROVIDER_INFO = {
+    "auth_source": _AUTH_SOURCE,
     "models": Field(lambda value: _is_list(value) and len(value) <= 512, required=False, inner=(_ClosedMembers({
         "id": Field(_is_nonempty_str),
         "model": Field(_is_nonempty_str),
@@ -1521,6 +1531,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
         native_session_id=raw.get("native_session_id"),
         actual_model=raw.get("actual_model"),
         resolved_model=raw.get("resolved_model"),
+        auth_source=raw.get("auth_source"),
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
@@ -1638,6 +1649,7 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         version=raw["version"],
         compatible=raw["compatible"],
         auth_status=raw["auth_status"],
+        auth_source=raw.get("auth_source"),
         plan=raw["plan"],
         limits=tuple(map(_rate_limit, raw["limits"])),
         usage_status=raw["usage_status"],
@@ -1768,6 +1780,8 @@ class InboundFrames:
         for field, bit, code in (
             ("max_used_percent", "usage_headroom", "limit_unsupported"),
             ("images", "image_input", "unsupported_input"),
+            (APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER, "unsupported_setting"),
+            ("system_prompt", APP_TOOLS_SYSTEM_PROMPT, "unsupported_setting"),
             ("model_selector", "codex_model_aliases", "model_catalog_unavailable"),
             ("model_catalog", "model_catalog", "model_catalog_unavailable"),
         ):
@@ -1862,6 +1876,8 @@ class InboundFrames:
         call = None
         if "app_tool" in frame:
             item = frame["app_tool"]
+            if "server" in item:
+                self._solicited(APP_TOOLS_MULTI_SERVER)
             if (item["phase"] == "result") != ("is_error" in item):
                 raise _bad_frame("The core sent an invalid app tool phase.")
             call = AppToolEvent(**item)
@@ -1897,9 +1913,9 @@ class InboundFrames:
         code = (result["error"] or {}).get("code")
         over = any(item.used_percent > self._thresholds[item.kind] for item in readings)
         missing = len(readings) != len(self._thresholds)
-        if over != (code == "usage_headroom") or (code == "usage_unavailable" and (
-            not missing or self._on_unavailable != "refuse"
-        )) or (code is None and missing and self._on_unavailable == "refuse") or (
+        if over != (code == "usage_headroom") or (
+            code == "usage_unavailable" and not missing
+        ) or (code is None and missing and self._on_unavailable == "refuse") or (
             readings and code in ("usage_probe_failed", "limit_unsupported", "unsupported_input")
         ):
             raise _bad_frame("The core sent a result that contradicts the usage guard.")

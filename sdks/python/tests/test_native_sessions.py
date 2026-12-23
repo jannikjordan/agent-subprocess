@@ -6,16 +6,17 @@ import unittest
 from contextlib import asynccontextmanager
 from unittest.mock import Mock, patch
 
-from _binaries import needs_debug_core
+from _binaries import fake_cli, needs_debug_core
 from _process_fixture import ProcessHandle, eventually, lock_held
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
 from _session_cases import BOUND, legacy_event_stream
 from agent_subprocess import (
     AnswerDelta, AnswerSnapshot, ApprovalRequest, ApprovalResolved, ApprovalReviewCompleted,
-    ApprovalReviewStarted, Client, SessionFailure, SessionFinished,
+    ApprovalReviewStarted, Client, CommandResult, SessionFailure, SessionFinished,
     SessionError, SessionNotice, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
 from agent_subprocess._session_queue import SessionQueue
+from agent_subprocess import _protocol_tables, _run_rules
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 ELEVATED_MODES = ("auto_review", "full_access")
@@ -289,6 +290,119 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(getattr(result, name), value, name)
         self.assertEqual([event async for event in events], [])
         return result
+
+    def policy_scenario(self, provider, automatic, codex_choices=("accept", "decline")):
+        """Return a two-turn native script with a file effect after a grant."""
+        effect = [] if automatic else [{"touch": "approval-effect"}]
+        if provider == "claude":
+            action = {"file_path": "approved.txt", "content": "Synthetic"}
+            reply = DENIAL if automatic else {"behavior": "allow", "updatedInput": action}
+            scenario = claude_scenario(
+                self.workspace, "manual", claude_input("First"), native("claude.system_init"),
+                *claude_approval("write", "Write", action, **reply), *effect,
+                native("claude.result"), claude_input("Second", CLAUDE_ID),
+                native("claude.result", uuid="00000000-0000-4000-8000-000000000009"),
+                {"touch": "policy-finished"},
+            )
+            scenario["version"] = "2.1.347 (Claude Code)"
+            scenario["session"]["expect_argv"] = {"contains": ["--no-session-persistence"]}
+            return scenario
+
+        opened = codex_opened(self.workspace)
+        opened["thread"].update(ephemeral=True, path=None)
+        cancel_only = codex_choices == ("cancel",)
+        decision = "cancel" if cancel_only else ("decline" if automatic else "accept")
+        interrupt = rpc("turn/interrupt", 8, {}, exact=True, threadId=CODEX_ID, turnId=CODEX_TURN) if cancel_only else []
+        scenario = codex_scenario(
+            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *rpc("thread/start", 4, opened, ephemeral=True), *codex_ready(self.workspace),
+            *codex_turn(7, "First"),
+            codex_command(100, command="touch approved.txt", cwd=str(self.workspace), environmentId="local",
+                          availableDecisions=list(codex_choices)),
+            codex_decision(100, decision), *effect, *interrupt,
+            codex_completed("interrupted" if cancel_only else "completed"),
+            *codex_turn(9 if cancel_only else 8, "Second", turn_id=CODEX_ID), codex_completed(turn_id=CODEX_ID),
+            {"touch": "policy-finished"},
+        )
+        scenario["version"] = "codex-cli 0.177.10"
+        return scenario
+
+    @needs_debug_core
+    async def test_ephemeral_approval_policy_and_next_turn(self):
+        for provider, automatic, codex_choices in (
+            ("claude", True, ()), ("codex", True, ("accept", "decline")),
+            ("codex", True, ("accept",)), ("codex", True, ("cancel",)),
+            ("claude", False, ()), ("codex", False, ("accept", "decline")),
+        ):
+            with self.subTest(provider=provider, automatic=automatic, codex_choices=codex_choices):
+                for name in ("approval-effect", "policy-finished"):
+                    (self.root / name).unlink(missing_ok=True)
+                scenario = self.policy_scenario(provider, automatic, codex_choices)
+                row = ("interactive", provider, _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
+                hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+                with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
+                    async with self.client(provider, scenario, **hooks) as client:
+                        async with await self.open(
+                            client, provider, effort="low" if provider == "codex" else None,
+                            approval_mode="ask", session="ephemeral",
+                            approval_policy="auto_deny" if automatic else None,
+                        ) as session:
+                            await self.check_policy_turns(session, provider, automatic, codex_choices)
+
+    async def check_policy_turns(self, session, provider, automatic, codex_choices):
+        events = session.events()
+        send = await self.accepted(session.send("First"))
+        refusal_offered = codex_choices != ("accept",)
+        cancel_only = codex_choices == ("cancel",)
+        refusal = "deny" if provider == "claude" else ("cancel" if cancel_only else "decline")
+        grant = "allow" if provider == "claude" else "accept"
+        cards, resolutions, receipts = [], [], []
+        async for event in events:
+            if isinstance(event, ApprovalRequest):
+                cards.append(event)
+                if not automatic:
+                    await self.accepted(session.reply(event.request_id, grant))
+            elif isinstance(event, ApprovalResolved):
+                resolutions.append(event)
+            elif isinstance(event, CommandResult) and event.command_id != send.command_id:
+                receipts.append(event.outcome)
+            elif isinstance(event, TurnFinished):
+                self.assertEqual(event.outcome, "interrupted" if cancel_only else "completed")
+                first_turn = event.turn_id
+                break
+            elif isinstance(event, SessionFinished):
+                self.fail("Session ended during the first turn")
+        else:
+            self.fail("No first turn result")
+        self.assertEqual(len(cards), int(refusal_offered))
+        self.assertEqual(len(resolutions), len(cards))
+        if cards:
+            card, resolved = cards[0], resolutions[0]
+            self.assertEqual(resolved.request_id, card.request_id)
+            self.assertEqual(resolved.reason, "answered")
+            self.assertEqual(resolved.decision, refusal if automatic else grant)
+            choices = (refusal, "cancel") if provider == "claude" else (refusal,)
+            self.assertEqual(tuple(card.decisions), choices if automatic else (grant, *choices))
+        self.assertEqual(receipts, ["accepted"] if refusal_offered else [])
+        self.assertEqual((self.root / "approval-effect").is_file(), not automatic)
+        await self.accepted(session.send("Second"))
+        second = await self.until(events, TurnFinished, outcome="completed")
+        self.assertNotEqual(first_turn, second.turn_id)
+        await self.written("policy-finished")
+        await self.accepted(session.close())
+        await self.terminal(events, "closed")
+
+    @needs_debug_core
+    async def test_unqualified_ephemeral_policy_stops_before_fake_cli(self):
+        for provider in MODELS:
+            with self.subTest(provider=provider):
+                async with self.client(provider, self.policy_scenario(provider, True)) as client:
+                    with patch.object(_run_rules, "host_os", return_value="unknown"):
+                        with self.assertRaises(SessionError) as caught:
+                            await self.open(client, provider, approval_mode="ask", session="ephemeral",
+                                            approval_policy="auto_deny")
+                    self.assertEqual(caught.exception.code, "unsupported_setting")
+                    self.assertEqual(launches(self.root, provider), [])
 
     async def test_claude_turns_exact_approvals_interrupt_title_mode_reopen_and_resume(self):
         allow = {"file_path": "approved.txt", "content": "Synthetic text"}

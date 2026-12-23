@@ -1,9 +1,9 @@
 # Multi-language architecture plan
 
 The Rust core and Python SDK support host authentication and native workspace
-trust maintenance. The core offers opt-in Linux CLI installation, detailed
-authentication inventory and Claude GUI sign-in on qualified Linux, macOS
-and Windows desktops. The
+trust maintenance. The core offers opt-in CLI installation on Linux x86-64
+and macOS arm64, detailed authentication inventory, and Claude GUI sign-in on
+qualified Linux, macOS and Windows desktops. The
 [provider guide](providers.md) records limits for configured runs, clean runs
 and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.
@@ -109,7 +109,7 @@ off, gets `unsupported_setting` before any provider starts.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli`), `workspace_trusted`, `approval_mode`, and optional fields including `session`, `resume_session_id`, `title` and `acknowledge_unrestricted`. See [wire fields](protocol.md#interactive-sessions). |
+| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli` or `app_tools`). The `user_cli` profile takes workspace consent and an approval mode. The `app_tools` profile takes app server configurations and requires a fresh ephemeral Claude session. See [wire fields](protocol.md#interactive-sessions). |
 | SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
 | core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
 | core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |
@@ -458,6 +458,11 @@ Each phase is one or more PRs into `dev` with independent review.
    Version 0.12.0 adds typed run usage, a native turn limit for Claude on
    macOS, the CLIs' model catalogs and Codex family selectors in configured
    runs. [Feature support](providers.md#feature-support)
+   Version 0.13.0 adds app-only Claude runs and sessions on the core's own relay, with
+   several app servers and an app system prompt. It also adds usage for each
+   chat turn, the reported authentication source, Claude image input and the
+   subscription usage guard, and installs the CLIs on macOS arm64.
+   [App tools](session-contract.md#app-tools)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
    on those routes on macOS, Linux x64 and Windows 11.

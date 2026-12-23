@@ -12,6 +12,7 @@ MAX_PROMPT_BYTES = 1_048_576
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
+AuthSource = Literal["subscription", "api_key"]
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
 Permission = Literal["prompt_only", "workspace_read", "user_cli", "app_tools"]
@@ -161,7 +162,7 @@ class _RunInput(_ProviderTarget):
 
 @dataclass(frozen=True, slots=True)
 class AppToolsConfig:
-    """One app-owned stdio server and its exact per-run tool allowlists."""
+    """One app-owned stdio server and its exact tool allowlists."""
 
     command: str | Path = field(repr=False)
     args: tuple[str, ...] | list[str] = field(default=(), repr=False)
@@ -173,6 +174,27 @@ class AppToolsConfig:
             value = getattr(self, name)
             if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
                 object.__setattr__(self, name, tuple(value))
+
+
+@dataclass(frozen=True, slots=True)
+class AppToolsServers:
+    """Ordered mapping of app-owned stdio servers and a run-wide read allowlist."""
+
+    servers: Mapping[str, AppToolsConfig] = field(repr=False)
+    native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.servers, Mapping):
+            object.__setattr__(self, "servers", MappingProxyType(dict(self.servers)))
+        if type(self.native_tools) is list:
+            object.__setattr__(self, "native_tools", tuple(self.native_tools))
+
+    def __getstate__(self):
+        return [dict(self.servers), self.native_tools]
+
+    def __setstate__(self, state):
+        _restore_slots(self, state)
+        self.__post_init__()
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,8 +220,9 @@ class RunRequest(_ModelSelection, _RunInput):
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
-    The app_tools profile takes an AppToolsConfig and requires explicit
-    host_policy_attested=True on a supervisor-enrolled worker.
+    The app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.
+    It also accepts `system_prompt`, up to 16 KiB of text that replaces
+    Claude's default system prompt.
     An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -221,25 +244,41 @@ class RunRequest(_ModelSelection, _RunInput):
     tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
     max_turns: int | None = field(default=None, kw_only=True)
 
-    app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
-    host_policy_attested: bool = field(default=False, kw_only=True)
+    app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False, kw_only=True)
 
     max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
     model_literal: bool = field(default=False, kw_only=True)
+    system_prompt: str | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        """Restore a pickle, also one with the removed `host_policy_attested` slot."""
+        # The slot held a bool where `max_used_percent` holds a mapping or None.
+        removed = [definition.name for definition in fields(self)].index("max_used_percent")
+        if len(state) > removed and type(state[removed]) is bool:
+            if state[removed]:
+                raise RunSettingError(
+                    "unsupported_setting", "App tools no longer run under an attested supervisor. Build the request again.",
+                )
+            state = [*state[:removed], *state[removed + 1:]]
+        _restore_slots(self, state)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionRequest(_ModelSelection, _ProviderTarget):
-    """Settings for opening or resuming an interactive session."""
+    """Settings for opening or resuming an interactive session.
 
-    workspace_trusted: bool
-    permissions: Literal["user_cli"] = "user_cli"
+    The default user_cli profile requires workspace_trusted=True. A fresh
+    ephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.
+    That profile also accepts `system_prompt`, up to 16 KiB of text that
+    replaces Claude's default system prompt for the whole session.
+    """
+
+    workspace_trusted: bool = False
+    permissions: Literal["user_cli", "app_tools"] = "user_cli"
     approval_mode: str = "ask"
     resume_session_id: str | None = field(default=None, repr=False)
     title: str | None = field(default=None, repr=False)
@@ -253,6 +292,8 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     session: SessionMode = "persistent"
     approval_policy: Literal["auto_approve", "auto_deny"] | None = None
     native_tools: tuple[str, ...] | list[str] = ()
+    app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False)
+    system_prompt: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -370,6 +411,7 @@ class ProviderInfo:
     _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
     models: tuple[ModelInfo, ...] | None = None
     model_catalog_error: RunError | None = None
+    auth_source: AuthSource | None = None
 
     __setstate__ = _restore_slots
 
@@ -465,6 +507,7 @@ class AppToolEvent:
     call_id: str
     phase: Literal["call", "result", "denied"]
     is_error: bool | None = None
+    server: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +533,7 @@ class RunResult:
     usage_readings: tuple[RateLimitWindow, ...] = ()
     image_cleanup_error: RunError | None = None
     resolved_model: str | None = None
+    auth_source: AuthSource | None = None
 
     __setstate__ = _restore_slots
 

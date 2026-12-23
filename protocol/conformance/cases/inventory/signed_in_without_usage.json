@@ -1,7 +1,7 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "Signed-in subscriptions report version, plan and no usage by default, without account identity.",
-  "requires": ["interactive"],
+  "requires": ["interactive", "auth_source"],
   "operation": "list_providers",
   "request": {
     "include_usage": false,
@@ -44,6 +44,7 @@
         "compatible": true,
         "features": ["interactive", "interactive_auto_review", "interactive_full_access"],
         "auth_status": "signed_in",
+        "auth_source": "subscription",
         "plan": "prolite",
         "limits": [],
         "usage_status": "not_requested",
@@ -55,6 +56,7 @@
         "version": "2.1.330 (Claude Code)",
         "compatible": true,
         "auth_status": "signed_in",
+        "auth_source": "subscription",
         "plan": "max",
         "limits": [],
         "usage_status": "not_requested",

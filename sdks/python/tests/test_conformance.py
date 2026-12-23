@@ -98,19 +98,27 @@ def excluded_tags(case: dict) -> list[str]:
     return excluded
 
 
-def opt_in_fields(spec: dict) -> dict:
+def opt_in_fields(spec: dict, workspace: Path | None = None) -> dict:
     """The case request's opt-in fields, as RunRequest keywords."""
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
         fields["reports"] = report_spec(fields["reports"])
-    for field in ("max_used_percent", "on_unavailable"):
+    for field in ("max_used_percent", "on_unavailable", "system_prompt"):
         if field in spec:
             fields[field] = spec[field]
     if "app_tools" in spec:
-        from agent_subprocess import AppToolsConfig
-        fields["app_tools"] = AppToolsConfig(**spec["app_tools"])
-    if "host_policy_attested" in spec:
-        fields["host_policy_attested"] = spec["host_policy_attested"]
+        from agent_subprocess import AppToolsConfig, AppToolsServers
+
+        def server_config(server):
+            command = workspace if server["command"] == "{cwd}" else server["command"]
+            return AppToolsConfig(**{**server, "command": command})
+
+        config = spec["app_tools"]
+        if "servers" in config:
+            servers = {name: server_config(server) for name, server in config["servers"]}
+            fields["app_tools"] = AppToolsServers(servers, native_tools=config.get("native_tools", ()))
+        else:
+            fields["app_tools"] = server_config(config)
     return {**fields, **exact_schema_fields(spec)}
 
 
@@ -355,6 +363,7 @@ def result_view(result) -> dict:
     summary = getattr(result, "usage_summary", None)
     return {
         "status": result.status,
+        "auth_source": getattr(result, "auth_source", None),
         "text": result.text,
         "error": None if error is None else {
             key: value for key, value in asdict(error).items() if value is not None
@@ -386,6 +395,7 @@ def provider_view(info, fake: Path, root: Path) -> dict:
         "compatible": info.compatible,
         "features": list(info.features),
         "auth_status": info.auth_status,
+        "auth_source": info.auth_source,
         "plan": info.plan,
         "limits": [
             {
@@ -482,7 +492,7 @@ class _CaseMixin(ScopedCoreTestMixin):
         self.assertEqual(view["status"], expected["status"], context)
         if "error" in expected:
             self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output", "tool_inventory"):
+        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output", "tool_inventory", "auth_source"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
         if "structured_output_json" in expected:
@@ -900,7 +910,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             effort=spec.get("effort"),
             permissions=spec.get("permissions", "prompt_only"),
             deadline_seconds=spec.get("deadline_seconds", DEFAULT_RUN_DEADLINE),
-            **opt_in_fields(spec),
+            **opt_in_fields(spec, workspace),
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())

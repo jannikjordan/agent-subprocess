@@ -56,6 +56,8 @@ pub(crate) struct OpenSession {
     idle: Option<f64>,
     approval_timeout: Option<f64>,
     approval_policy: Option<String>,
+    /// The app server of an app-only session.
+    app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
 
 fn invalid() -> Failure {
@@ -140,10 +142,8 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 }
 
 impl OpenSession {
-    fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
-            return Err(invalid());
-        }
+    /// Check the consent settings of a `user_cli` session and return its mode.
+    fn configured_mode(provider: Provider, frame: &Map<String, Value>) -> Result<&str> {
         if let Some(failure) = crate::run_rules::native_tool_failure(
             frame.get("native_tools"),
             None,
@@ -162,8 +162,21 @@ impl OpenSession {
         {
             return Err(invalid());
         }
-        let (mode, acknowledged) = mode_request(&frame)?;
+        let (mode, acknowledged) = mode_request(frame)?;
         validate_mode(provider, mode, acknowledged)?;
+        Ok(mode)
+    }
+
+    fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
+        if frame.contains_key(crate::protocol::REMOVED_ATTESTATION) {
+            return Err(invalid());
+        }
+        let app_tools = claude_session::app_tools::session_config(provider, &frame)?;
+        let mode = if app_tools.is_some() {
+            "ask"
+        } else {
+            Self::configured_mode(provider, &frame)?
+        };
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
         let resume = optional("resume_session_id")?;
@@ -220,7 +233,12 @@ impl OpenSession {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
             None => Vec::new(),
         };
-        let environment = user_cli::launch_environment(&crate::platform::environment(), &names)?;
+        let environment = if app_tools.is_some() {
+            // The app route builds its own restricted environment.
+            Vec::new()
+        } else {
+            user_cli::launch_environment(&crate::platform::environment(), &names)?
+        };
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
         validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
@@ -246,6 +264,7 @@ impl OpenSession {
             idle: seconds(&frame, "idle_close_seconds")?,
             approval_timeout: seconds(&frame, "approval_timeout_seconds")?,
             approval_policy,
+            app_tools: app_tools.map(Arc::new),
         })
     }
 }
@@ -267,6 +286,8 @@ pub(crate) enum ProviderEvent {
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
     RunUsage(crate::run_usage::UsageObservation),
+    TurnUsage(u64, Option<crate::run_usage::RunUsage>),
+    LateUsage(u64, Value),
     RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
@@ -308,10 +329,12 @@ struct ProviderState {
     writing: Option<WritingApproval>,
     next_instance: u64,
     grants_closed_through: u64,
+    app_turn_deadline: Option<(u64, Instant)>,
     connected: bool,
     draining: bool,
     input_closed: bool,
     graceful_close_deadline: Option<Instant>,
+    account: crate::auth::Evidence,
 }
 
 impl Default for ProviderState {
@@ -323,10 +346,12 @@ impl Default for ProviderState {
             writing: None,
             next_instance: 0,
             grants_closed_through: 0,
+            app_turn_deadline: None,
             connected: true,
             draining: false,
             input_closed: false,
             graceful_close_deadline: None,
+            account: crate::auth::Evidence::default(),
         }
     }
 }
@@ -452,10 +477,19 @@ impl ProviderEvents {
         Ok(())
     }
 
+    /// Update the account evidence at once. A queued event could be lost
+    /// behind a cancel and leave a contradicted value in the result.
+    pub(crate) fn account(&self, update: impl FnOnce(&mut crate::auth::Evidence)) {
+        update(&mut self.gate.lock().unwrap().account);
+    }
+
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
-        if matches!(event, ProviderEvent::Failed(_)) {
+        if let ProviderEvent::Failed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);
+            if crate::auth::invalidates_source(error.code) {
+                self.account(crate::auth::Evidence::revoke);
+            }
         }
         // A report carrying a native ID is acknowledged only after the driver
         // owns that ID. A provider may otherwise write before the report is consumed.
@@ -835,7 +869,12 @@ impl ProviderEvents {
         self.stop.with_reason(|stop| {
             let blocked = state.draining
                 || state.input_closed
-                || turn.is_some_and(|turn| turn <= state.grants_closed_through)
+                || turn.is_some_and(|turn| {
+                    turn <= state.grants_closed_through
+                        || state.app_turn_deadline.is_some_and(|(active, by)| {
+                            turn == active && Instant::now() >= by
+                        })
+                })
                 || stop.is_some()
                 || close.is_some();
             (!blocked).then(send)
@@ -986,9 +1025,9 @@ async fn adapter(
         return Ok(Box::new(scripted::load(&path)?));
     }
     if one_turn::configured_codex() {
-        return Ok(Box::new(
-            codex_app_server::prepare_configured(request, stop, startup).await?,
-        ));
+        let adapter = codex_app_server::prepare_configured(request, stop, startup).await?;
+        one_turn::native_adapter_selected();
+        return Ok(Box::new(adapter));
     }
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
@@ -1005,15 +1044,21 @@ async fn adapter(
             .map_err(|_| Failure::new("core_error", "The adapter could not be loaded."))??;
         return Ok(Box::new(script));
     }
+    if let Some(config) = &request.app_tools {
+        let config = Arc::clone(config);
+        return Ok(Box::new(
+            claude_session::app_tools::session::prepare(request, config, stop, startup).await?,
+        ));
+    }
     if provider == Provider::Codex && evidence::supports(provider, evidence::INTERACTIVE) {
         return Ok(Box::new(
             codex_app_server::prepare(request, stop, startup).await?,
         ));
     }
     if (one_turn::active() && provider == Provider::Claude) || claude_session::supported(provider) {
-        return Ok(Box::new(
-            claude_session::prepare(request, stop, startup).await?,
-        ));
+        let adapter = claude_session::prepare(request, stop, startup).await?;
+        one_turn::native_adapter_selected();
+        return Ok(Box::new(adapter));
     }
     Err(Failure::new(
         "unsupported_setting",
@@ -1092,7 +1137,7 @@ async fn run_open(
         Ok(Some((adapter, request, startup, claim, modes)))
     }
     .await;
-    let (outcome, native_id) = match prepared {
+    let (outcome, native_id, auth_source) = match prepared {
         Ok(Some((adapter, request, startup, claim, modes))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState {
@@ -1197,10 +1242,11 @@ async fn run_open(
             let outcome = outcome.and(transport.admission_dir.as_deref().map_or(Ok(()), |dir| {
                 scripted::record_admitted(dir, &session.commands)
             }));
-            (outcome, session.native_id)
+            let auth_source = session.gate.lock().unwrap().account.source();
+            (outcome, session.native_id, auth_source)
         }
-        Ok(None) => (Ok(()), Value::Null),
-        Err(error) => (Err(error), Value::Null),
+        Ok(None) => (Ok(()), Value::Null, None),
+        Err(error) => (Err(error), Value::Null, None),
     };
     if one_turn::complete(outcome.as_ref().err()) {
         return;
@@ -1211,10 +1257,16 @@ async fn run_open(
         Some("cancelled") => "cancelled",
         Some(_) => "failed",
     };
-    writer.finish_session(json!({
+    let auth_source =
+        crate::auth::result_source(auth_source, outcome.as_ref().err().map(|error| error.code));
+    let mut result = json!({
         "session_ref": id.run_id, "provider": id.provider.name(), "status": status,
         "error": outcome.err().map(|error| error.to_json()), "native_session_id": native_id,
-    }));
+    });
+    if let Some(source) = auth_source {
+        result[crate::auth::AUTH_SOURCE] = json!(source);
+    }
+    writer.finish_session(result);
 }
 
 struct Command {
@@ -1277,6 +1329,7 @@ struct Turn {
     deadline: Option<Instant>,
     end: Option<(&'static str, Option<Failure>)>,
     provider_failure: Option<Failure>,
+    usage_summary: Option<crate::run_usage::RunUsage>,
     next_mode: Option<&'static str>,
 }
 
@@ -1719,7 +1772,12 @@ impl<'a> Session<'a> {
                 self.closing = true;
                 return Ok(());
             }
-            "interrupt" => return self.interrupt(Some(command)),
+            "interrupt" => {
+                if self.request.app_tools.is_some() && let Some(turn) = &self.turn {
+                    self.gate.lock().unwrap().stop_grants(turn.id);
+                }
+                return self.interrupt(Some(command));
+            }
             "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
                 if self.request.approval_policy.is_some()
                     && !crate::run_rules::POLICY_MODES.contains(&mode)
@@ -1781,7 +1839,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn begin_turn(&mut self, permit: mpsc::Permit<'_, Control>) {
+    fn begin_turn(&mut self, permit: mpsc::Permit<'_, Control>, state: &mut ProviderState) {
         let (command, text) = self.pending_send.take().expect("send is pending");
         let Some(terminal) = self.writer.turn_slot() else {
             self.result(command, Some(&event_backlog()));
@@ -1789,6 +1847,10 @@ impl<'a> Session<'a> {
             return;
         };
         let id = self.turn_count + 1;
+        let deadline = self.request.turn.map(|seconds| deadline_after(seconds, Instant::now()));
+        if self.request.app_tools.is_some() {
+            state.app_turn_deadline = deadline.map(|by| (id, by));
+        }
         permit.send(Control::Send { turn: id, text });
         let command_id = command.id.clone();
         self.result(command, None);
@@ -1802,12 +1864,10 @@ impl<'a> Session<'a> {
         self.turn = Some(Turn {
             id,
             terminal,
-            deadline: self
-                .request
-                .turn
-                .map(|seconds| deadline_after(seconds, Instant::now())),
+            deadline,
             end: None,
             provider_failure: None,
+            usage_summary: None,
             next_mode: None,
         });
     }
@@ -2004,6 +2064,13 @@ impl<'a> Session<'a> {
             return outcome;
         }
         self.settle_approvals(close);
+        if self.request.app_tools.is_some()
+            && self.interrupt.is_some()
+            && let Some(turn) = &self.turn
+            && turn.id > state.grants_closed_through
+        {
+            state.stop_grants(turn.id);
+        }
         let outcome = outcome.and(self.finish_turn());
         if outcome.is_err() && !self.closing {
             return outcome;
@@ -2020,7 +2087,9 @@ impl<'a> Session<'a> {
                 && let Some(turn) = &self.turn
             {
                 permit.send(Control::Interrupt(turn.id));
-                state.stop_grants(turn.id);
+                if self.request.app_tools.is_none() {
+                    state.stop_grants(turn.id);
+                }
                 interrupt.sent = true;
             } else if self.closing
                 && (eof || self.turn.is_none() || self.interrupt_ack)
@@ -2044,7 +2113,7 @@ impl<'a> Session<'a> {
                 {
                     permit.send(Control::SetTitle(title));
                 } else {
-                    self.begin_turn(permit);
+                    self.begin_turn(permit, &mut state);
                 }
             }
         }
@@ -2144,7 +2213,16 @@ impl<'a> Session<'a> {
             ProviderEvent::RunUsage(summary) if one_turn::active() => {
                 one_turn::usage(self.writer, summary);
             }
+            ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
+                self.turn.as_mut().unwrap().usage_summary = usage;
+            }
+            ProviderEvent::LateUsage(id, data) if !self.closing && !one_turn::active() => {
+                self.emit("usage", Some(id), data, SessionCapacity::Event);
+            }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
+                if kind == "usage" && let Some(usage) = self.turn.as_ref().and_then(|turn| turn.usage_summary) {
+                    data["usage_summary"] = json!(usage);
+                }
                 if is_review_event(&kind) {
                     // Adapters correlate with an opaque key. Only the core assigns its wire namespace.
                     let Some(key) = data
@@ -2339,21 +2417,21 @@ impl<'a> Session<'a> {
             self.approvals.push(pending);
             return Ok(());
         }
-        if let Some(policy) = self.request.approval_policy.as_deref() {
+        let policy = self.request.approval_policy.as_deref();
+        let configured_run = one_turn::active();
+        if let Some(policy) = policy {
             pending.request.restrict_policy(policy);
-            if approval::offered_refusal(&pending.request.preview).is_none() {
-                pending.terminal = Some("turn_ended");
-                self.approvals.push(pending);
-                return Ok(());
-            }
         }
-        if one_turn::active() {
+        if configured_run {
             one_turn::restrict_request(&mut pending.request);
-            if approval::offered_refusal(&pending.request.preview).is_none() {
-                pending.terminal = Some("turn_ended");
-                self.approvals.push(pending);
-                return Ok(());
-            }
+        }
+        // Without a public refusal choice, settle through the adapter's native denial.
+        if (policy.is_some() || configured_run)
+            && approval::offered_refusal(&pending.request.preview).is_none()
+        {
+            pending.terminal = Some("turn_ended");
+            self.approvals.push(pending);
+            return Ok(());
         }
         if let Err(error) = pending.request.normalize() {
             pending.terminal = Some("draining");
@@ -2594,6 +2672,9 @@ impl<'a> Session<'a> {
                     self.pending_mode = Some((None, mode.to_owned()));
                 }
             }
+            if let Some(usage) = turn.usage_summary {
+                data["usage_summary"] = json!(usage);
+            }
             self.emit(
                 "turn_finished",
                 Some(turn.id),
@@ -2662,6 +2743,26 @@ mod tests {
     use crate::process::stop_channel;
     use crate::providers::Provider;
 
+    #[test]
+    fn open_session_refuses_app_tools_and_the_removed_attestation() {
+        for (field, accepted) in [
+            ("", true),
+            (r#","app_tools":{}"#, false),
+            (r#","host_policy_attested":true"#, false),
+        ] {
+            let text = format!(
+                r#"{{"type":"open_session","session_ref":"s","provider":"claude","cwd":".","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"{field}}}"#
+            );
+            let Inbound::OpenSession(id, Some(frame)) =
+                crate::protocol::parse_frame(text.as_bytes(), true)
+            else {
+                panic!("attributable request");
+            };
+            let parsed = OpenSession::parse(id.provider, frame);
+            assert_eq!(parsed.is_ok(), accepted, "{field}");
+        }
+    }
+
     fn with_turn(
         test: impl FnOnce(
             Session<'_>,
@@ -2676,6 +2777,20 @@ mod tests {
 
     fn with_policy_turn(
         policy: Option<&str>,
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::process::StopHandle,
+        ),
+    ) {
+        with_request_turn(policy, None, test);
+    }
+
+    fn with_request_turn(
+        policy: Option<&str>,
+        app_tools: Option<Arc<claude_session::app_tools::Config>>,
         test: impl FnOnce(
             Session<'_>,
             mpsc::Receiver<Control>,
@@ -2704,9 +2819,10 @@ mod tests {
             trust_workspace: false,
             environment: Vec::new(),
             startup: 120.0,
-            turn: None,
+            turn: app_tools.as_ref().map(|_| 5.0),
             approval_timeout: None,
             approval_policy: policy.map(str::to_owned),
+            app_tools,
             idle: None,
         };
         let (control, controls) = mpsc::channel(1);
@@ -2751,9 +2867,107 @@ mod tests {
             deadline: None,
             end: None,
             provider_failure: None,
+            usage_summary: None,
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn a_reported_sign_in_failure_revokes_the_source_before_it_is_consumed() {
+        for (code, expected) in [
+            ("provider_error", Some(crate::auth::AuthSource::Subscription)),
+            ("auth_required", None),
+            ("subscription_required", None),
+            ("auth_check_failed", None),
+        ] {
+            with_request_turn(None, None, |_, _, provider, _, _| {
+                provider.account(|account| account.confirm(None));
+                runtime()
+                    .block_on(provider.send(ProviderEvent::Failed(Failure::new(code, "Synthetic."))))
+                    .unwrap();
+                // A cancel can still end the session before it reads the failure.
+                assert_eq!(provider.gate.lock().unwrap().account.source(), expected, "{code}");
+            });
+        }
+    }
+
+    #[test]
+    fn app_tools_revokes_grants_before_interrupt_dispatch() {
+        let cwd = std::env::current_dir().unwrap();
+        let data = json!({
+            "permissions":"app_tools", "session":"ephemeral", "app_tools":
+            json!({"command":cwd.join("synthetic"), "allowed_tools":["ping"]}).to_string()
+        });
+        let config = claude_session::app_tools::session_config(
+            Provider::Claude, data.as_object().unwrap(),
+        ).unwrap().map(Arc::new);
+        assert!(config.is_some());
+        for expires in [false, true] {
+            with_request_turn(None, config.clone(), |mut session, mut controls, provider, _, _| {
+                runtime().block_on(async {
+                    tokio::time::pause();
+                    session.turn = None;
+                    session.pending_send = Some((
+                        Command {
+                            id: "send".into(),
+                            result: session.writer.command_slots_for_test(),
+                        },
+                        "first".into(),
+                    ));
+                    let control = session.control.clone();
+                    session.begin_turn(control.try_reserve().unwrap(), &mut provider.gate.lock().unwrap());
+                    assert!(provider.while_active(Some(1), || ()).is_some());
+                    if expires {
+                        tokio::time::advance(Duration::from_secs(5)).await;
+                    } else {
+                        session.command(
+                            "interrupt".into(),
+                            json!({"type":"interrupt"}).as_object().unwrap().clone(),
+                            session.writer.command_slots_for_test(),
+                        ).unwrap();
+                    }
+                    // The native send still occupies the queue. Neither the alarm
+                    // nor the interrupt command can have run the adapter yet.
+                    assert!(provider.while_active(Some(1), || ()).is_none());
+                    assert!(provider.while_active(None, || ()).is_some());
+                    assert!(matches!(controls.try_recv(), Ok(Control::Send { turn: 1, .. })));
+                    assert!(controls.try_recv().is_err());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn session_turn_usage_survives_a_discarded_update_under_backlog() {
+        with_turn(|mut session, _controls, _provider, _rx, _signal| {
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit("answer_snapshot", Some(1), json!({"text":"fixture"}), SessionCapacity::Event));
+            }
+            let summary = crate::run_usage::RunUsage {
+                input_tokens: Some(31),
+                cache_write_input_tokens: Some(7),
+                output_tokens: Some(9),
+                ..Default::default()
+            };
+            session.provider_event(ProviderEvent::TurnUsage(1, Some(summary)), None).unwrap();
+            session.provider_event(
+                ProviderEvent::Event(1, "usage".into(), json!({"usage":{"input_tokens":80}})), None,
+            ).unwrap();
+            assert!(session.backlog);
+            session.provider_event(ProviderEvent::Finished(1, "interrupted"), None).unwrap();
+            session.finish_turn().unwrap();
+            let mut terminal = None;
+            while let Some(event) = session.writer.take_session_event() {
+                assert_ne!(event["kind"], "usage");
+                if event["kind"] == "turn_finished" {
+                    terminal = Some(event);
+                }
+            }
+            let terminal = terminal.expect("reserved terminal reading");
+            assert_eq!(terminal["data"]["error"]["reason"], "event_backlog_full");
+            assert_eq!(terminal["data"]["usage_summary"], json!(summary));
+        });
     }
 
     #[test]
@@ -3101,6 +3315,7 @@ mod tests {
                             .unwrap();
                         session.pump(&mut events, &close, false).unwrap();
                         assert!(session.approvals.is_empty());
+                        assert!(session.writer.take_session_event().is_none());
                     });
                 },
             );

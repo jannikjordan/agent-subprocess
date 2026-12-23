@@ -26,6 +26,45 @@ class ProtocolTablesTest(unittest.TestCase):
     def test_the_packaged_tables_equal_the_schemas(self):
         self.assertEqual(generator.main(["check"]), 0)
 
+    def test_interactive_policy_evidence_requires_the_qualified_shape_and_status(self):
+        evidence = json.loads(generator.RUN_EVIDENCE.read_text())
+        row = dict(feature="approval_policy", operation="interactive", provider="codex",
+                   os="linux", mode="ask", retention="ephemeral", policy="auto_deny",
+                   status="PASS", enabled=True, receipt="Fixture manual and automatic evidence")
+        key = ("interactive", "codex", "linux", "ask", "ephemeral", "auto_deny")
+        baseline = [entry for entry in evidence["policy_routes"]
+                    if tuple(entry[name] for name in ("operation", "provider", "os", "mode", "retention", "policy")) != key]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            with patch.object(generator, "RUN_EVIDENCE", path):
+                for entry in (row, dict(row, status="PROVISIONAL", enabled=False)):
+                    evidence["policy_routes"] = [*baseline, entry]
+                    path.write_text(json.dumps(evidence), encoding="utf-8")
+                    self.assertEqual(key in generator.policy_evidence(), entry["enabled"])
+                for entry in (dict(row, mode="plan"), dict(row, retention="persistent"),
+                              dict(row, policy="auto_approve"), dict(row, status="PROVISIONAL"),
+                              {name: value for name, value in row.items() if name not in ("status", "enabled")}):
+                    with self.subTest(entry=entry), self.assertRaises(ValueError):
+                        evidence["policy_routes"] = [*baseline, entry]
+                        path.write_text(json.dumps(evidence), encoding="utf-8")
+                        generator.policy_evidence()
+
+    def test_macos_installer_routes_require_unique_providers_with_receipts(self):
+        row = {"provider": "codex", "receipt": "fixture receipt"}
+        evidence = json.loads(generator.RUN_EVIDENCE.read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            with patch.object(generator, "RUN_EVIDENCE", path):
+                evidence["macos_installer_routes"] = [row]
+                path.write_text(json.dumps(evidence))
+                self.assertEqual(generator.macos_installer_routes(), ("codex",))
+                for rows in (None, [{}], [row, row], [{**row, "provider": "other"}],
+                             [{**row, "receipt": None}], [{**row, "receipt": " "}]):
+                    with self.subTest(rows=rows), self.assertRaises(ValueError):
+                        evidence["macos_installer_routes"] = rows
+                        path.write_text(json.dumps(evidence))
+                        generator.macos_installer_routes()
+
     def test_disabled_policy_reasons_are_closed_and_generated_for_both_languages(self):
         rows = generator.policy_tables()[1]
         namespace = {}

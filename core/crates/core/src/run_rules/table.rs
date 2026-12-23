@@ -10,28 +10,36 @@ pub(crate) const RECEIPT_FRAMES: usize = 16385;
 pub(crate) const TITLE_PERMITS: usize = 256;
 pub(crate) const AUTH_PLANS: &[&str] = &["free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown"];
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
+pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = &["workspace", "claude-in-chrome", "computer-use", "widgets"];
 pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
-pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[];
+pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
+pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
+pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
+pub(crate) const APP_TOOLS_MULTI_SERVER_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
+pub(crate) const APP_TOOLS_SYSTEM_PROMPT_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
+pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
-    ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", None, None),
-    ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", None, None),
-    ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", None, None),
+    ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", Some([2, 1, 357]), Some("claude-haiku-5-5")),
+    ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", Some([2, 1, 357]), Some("claude-haiku-5-5")),
+    ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", Some([2, 1, 357]), Some("claude-haiku-5-5")),
     ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "session", None, None),
-    ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "weekly", None, None),
-    ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "session", None, None),
-    ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "weekly", None, None),
-    ("usage_headroom", "claude", "win32", "prompt_only", "ephemeral", "session", None, None),
-    ("usage_headroom", "claude", "win32", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "weekly", Some([2, 1, 357]), None),
+    ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "session", Some([2, 1, 357]), None),
+    ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "weekly", Some([2, 1, 357]), None),
+    ("usage_headroom", "claude", "win32", "prompt_only", "ephemeral", "session", Some([2, 1, 357]), None),
+    ("usage_headroom", "claude", "win32", "prompt_only", "ephemeral", "weekly", Some([2, 1, 357]), None),
     ("usage_headroom", "codex", "darwin", "prompt_only", "ephemeral", "session", None, None),
-    ("usage_headroom", "codex", "darwin", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "codex", "darwin", "prompt_only", "ephemeral", "weekly", Some([0, 180, 0]), None),
     ("usage_headroom", "codex", "linux", "prompt_only", "ephemeral", "session", None, None),
-    ("usage_headroom", "codex", "linux", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "codex", "linux", "prompt_only", "ephemeral", "weekly", Some([0, 180, 0]), None),
     ("usage_headroom", "codex", "win32", "prompt_only", "ephemeral", "session", None, None),
-    ("usage_headroom", "codex", "win32", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "codex", "win32", "prompt_only", "ephemeral", "weekly", Some([0, 180, 0]), None),
     ("usage_headroom_with_images", "claude", "darwin", "prompt_only", "ephemeral", "", None, None),
     ("usage_headroom_with_images", "claude", "linux", "prompt_only", "ephemeral", "", None, None),
     ("usage_headroom_with_images", "claude", "win32", "prompt_only", "ephemeral", "", None, None),
@@ -56,7 +64,7 @@ pub(crate) const POLICY_ELEVATED: &str = "Approval policies require ask, accept_
 pub(crate) const POLICY_UNAVAILABLE: &str = "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().";
 pub(crate) const POLICY_VALUES: &[&str] = &["auto_approve", "auto_deny"];
 pub(crate) const POLICY_MODES: &[&str] = &["ask", "accept_edits", "plan"];
-pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[("run", "claude", "darwin", "ask", "ephemeral", "auto_approve"), ("run", "claude", "darwin", "ask", "ephemeral", "auto_deny"), ("run", "claude", "linux", "ask", "ephemeral", "auto_approve"), ("run", "claude", "linux", "ask", "ephemeral", "auto_deny"), ("run", "claude", "win32", "ask", "ephemeral", "auto_approve"), ("run", "claude", "win32", "ask", "ephemeral", "auto_deny"), ("run", "codex", "darwin", "ask", "ephemeral", "auto_deny"), ("run", "codex", "linux", "ask", "ephemeral", "auto_deny"), ("run", "codex", "win32", "ask", "ephemeral", "auto_deny")];
+pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[("interactive", "claude", "darwin", "ask", "ephemeral", "auto_deny"), ("interactive", "claude", "linux", "ask", "ephemeral", "auto_deny"), ("interactive", "claude", "win32", "ask", "ephemeral", "auto_deny"), ("interactive", "codex", "darwin", "ask", "ephemeral", "auto_deny"), ("interactive", "codex", "linux", "ask", "ephemeral", "auto_deny"), ("interactive", "codex", "win32", "ask", "ephemeral", "auto_deny"), ("run", "claude", "darwin", "ask", "ephemeral", "auto_approve"), ("run", "claude", "darwin", "ask", "ephemeral", "auto_deny"), ("run", "claude", "linux", "ask", "ephemeral", "auto_approve"), ("run", "claude", "linux", "ask", "ephemeral", "auto_deny"), ("run", "claude", "win32", "ask", "ephemeral", "auto_approve"), ("run", "claude", "win32", "ask", "ephemeral", "auto_deny"), ("run", "codex", "darwin", "ask", "ephemeral", "auto_deny"), ("run", "codex", "linux", "ask", "ephemeral", "auto_deny"), ("run", "codex", "win32", "ask", "ephemeral", "auto_deny")];
 pub(crate) const POLICY_DISABLED: &[(&str, &str, &str, &str, &str, &str, &str)] = &[("run", "codex", "darwin", "ask", "ephemeral", "auto_approve", "auto_approve is unavailable for configured Codex runs on macOS: missing native patch-locality proof. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker."), ("run", "codex", "linux", "ask", "ephemeral", "auto_approve", "auto_approve is unavailable for configured Codex runs on Linux: missing native patch-locality proof. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker."), ("run", "codex", "win32", "ask", "ephemeral", "auto_approve", "auto_approve is unavailable for configured Codex runs on Windows: missing native patch-locality proof. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker.")];
 pub(super) const PROVIDER_LABELS: &[(&str, &str)] = &[("claude", "Claude"), ("codex", "Codex")];
 pub(super) const OS_LABELS: &[(&str, &str)] = &[("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")];
@@ -223,12 +231,15 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_usage", "claude", "darwin", "prompt_only", "persistent"),
     ("run_usage", "claude", "darwin", "prompt_only", "resume"),
     ("run_usage", "claude", "darwin", "workspace_read", "ephemeral"),
+    ("run_usage", "claude", "darwin", "user_cli", "ephemeral"),
     ("run_usage", "claude", "linux", "prompt_only", "ephemeral"),
     ("run_usage", "claude", "linux", "prompt_only", "persistent"),
     ("run_usage", "claude", "linux", "prompt_only", "resume"),
+    ("run_usage", "claude", "linux", "user_cli", "ephemeral"),
     ("run_usage", "claude", "win32", "prompt_only", "ephemeral"),
     ("run_usage", "claude", "win32", "prompt_only", "persistent"),
     ("run_usage", "claude", "win32", "prompt_only", "resume"),
+    ("run_usage", "claude", "win32", "user_cli", "ephemeral"),
     ("run_usage", "codex", "darwin", "prompt_only", "ephemeral"),
     ("run_usage", "codex", "darwin", "prompt_only", "persistent"),
     ("run_usage", "codex", "linux", "prompt_only", "ephemeral"),

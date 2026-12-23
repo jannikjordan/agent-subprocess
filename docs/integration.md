@@ -78,10 +78,11 @@ available installer. An older core may omit installer availability.
 
 Show the provider and `installer.source` before asking the user to confirm.
 After confirmation, call `await client.install_cli(provider)`. The helper
-runs the official installer as the worker's OS user on Linux x86-64.
-SDK installation on macOS is unavailable in this release. On macOS and
-Windows, show `installer.setup_url` for manual setup. Update custom executable
-overrides externally or change the path in the client.
+runs the official installer as the worker's OS user on Linux x86-64 and
+macOS arm64. On Intel macOS and Windows, show `installer.setup_url` for
+manual setup. If `installer.reason` or the install error reason is
+`package_managed_installation`, direct the user to the existing package manager.
+Update custom executable overrides externally or change the path in the client.
 
 On `installer_no_change`, the destination was absent or its binary content
 stayed the same. On `installer_selection_mismatch`, the installer changed
@@ -287,8 +288,10 @@ async def assistant_events(
 ```
 
 Append `answer_delta` and replace the current answer on `answer_snapshot`.
-Restricted Codex runs emit completed snapshots. Interactive Codex chat
-also emits deltas.
+Restricted Codex runs emit completed snapshots only. Interactive Codex chat
+also emits deltas, as do configured runs with `answer_deltas=True`. Use
+`event.run_id` to correlate each delta and snapshot with its run when several
+runs share one stream. [Streaming by route](session-contract.md#events-and-results)
 On `finished`, use the terminal result as the authoritative final answer and
 status. Feed `activity` into the progress UI. Some providers or
 runs produce no progress between start and completion. On disconnect, close
@@ -655,47 +658,21 @@ record the tested CLI versions and results for each operating system.
 Check the selected worker before opening a run or granting app authority.
 Await `Client.list_providers(operation="run")` and inspect the Claude
 entry's `feature_status(operation="run", permissions="app_tools")`. The
-profile is unavailable in this release. The transport support in the
-core handshake is independent of route availability.
+profile is available on macOS arm64, Linux x86-64 and Windows x64. Other platforms refuse it until their
+[live rows](verification.md#claude-app-tools) pass. The transport support in
+the core handshake is independent of route availability.
 
-After qualification, enroll a dedicated Linux worker with a supervisor that
-controls the executable, launcher prefix, credential store and Claude login
-under an unprivileged worker UID. The root-owned enrollment lives under
-`/etc/agent-subprocess/app-tools/<effective-uid>.json`. Provision a sibling
-`<effective-uid>.lock` file on a local filesystem. The parent directories
-and both files must be root-owned and unwritable by group and others.
-The lock file must be a regular file readable by the worker, with one
-link. Keep the store, lock and record outside the run workspace.
+The core starts the app server and forwards only the tools you list. Give
+the server an executable that speaks MCP over stdio and exits when its stdin
+closes. The server runs with the worker's rights, so it must check for each
+call which user it acts for. Pass a reference to that authorization in argv,
+never a secret, because other local processes can read argv.
 
-The record carries the effective UID as a string in `worker`, absolute
-resolved `executable`, literal `prefix`, absolute `credential_store`,
-`login_generation`, `policy_generation` and an integer Unix timestamp
-`expires_at`. `executable_identity` and `credential_identity` each list
-the device, inode, size, mtime seconds and nanoseconds, and ctime seconds
-and nanoseconds. The second identity covers the store's
-`.credentials.json` file. The core compares its metadata without reading
-credential contents. Refresh or replacement of that file invalidates the
-run until the supervisor enrolls the new revision. The directory
-`credential_store_identity` lists device and inode.
+After a cancel, no new call reaches the server. An action it already started
+may still finish, so make actions idempotent. Managed (admin) Claude settings
+apply as in the CLI.
 
-The supervisor verifies the launcher prefix, keeps its executable operands
-stable through settlement, and attests the absence of local, server-managed,
-MDM and organization policy. Use an exclusive `flock(2)` on the lock file
-to publish or revoke an enrollment. Keep the same lock inode while the
-worker can run and assign a new generation for each login or policy revision.
-When invalidating enrollment, revoke app grants before waiting for the
-exclusive lock. Invalidate enrollment before changing the bound login,
-policy or executable. The core takes a nonblocking shared lock to check
-the generation through the first prompt write and when publishing
-success. A missing or busy lock prevents either publication.
-macOS requires independent Keychain login attestation before
-enrollment can be enabled. Windows enrollment is unavailable.
-
-This example assumes the application has a broker and an enrolled worker.
-The reference passed in argv identifies a run. The server authenticates
-independently when binding the broker grant. Configure the broker to revoke
-on expiry, supervisor invalidation and server loss. The app also revokes
-before its run context exits as shown below.
+This example assumes the application has a store of short-lived grants.
 
 ```python
 from agent_subprocess import AppToolsConfig, Prompt, RunRequest
@@ -705,36 +682,31 @@ claude = next(info for info in providers if info.provider == "claude")
 profile, = claude.feature_status(operation="run", permissions="app_tools")
 if profile.available:
     app_names = ("lookup",)
-    grant = await broker.reserve(
-        caller=caller, allowed_tools=app_names, policy_generation=worker.policy_generation,
-    )
+    grant = await grants.create(caller=caller, allowed_tools=app_names)
     try:
         request = RunRequest(
             "claude", worker.workspace, Prompt.text("Look up the requested record."),
-            permissions="app_tools", model="haiku", host_policy_attested=True,
+            permissions="app_tools", model="haiku",
             app_tools=AppToolsConfig(
                 worker.server_executable, ("--run-ref", grant.reference),
                 allowed_tools=app_names, native_tools=("Read",),
             ),
         )
         async with client.start(request) as run:
-            try:
-                async for event in run.events():
-                    if event.tool_inventory is not None:
-                        show_inventory(event.tool_inventory)
-                    if event.app_tool is not None:
-                        show_tool_status(event.app_tool)
-                result = await run.wait()
-            finally:
-                await broker.revoke(grant)
+            async for event in run.events():
+                if event.tool_inventory is not None:
+                    show_inventory(event.tool_inventory)
+                if event.app_tool is not None:
+                    show_tool_status(event.app_tool)
+            result = await run.wait()
     finally:
-        await broker.revoke(grant)  # Idempotent, including failed context entry.
+        await grants.revoke(grant)
 ```
 
 The example opts into `Read`. Use the default empty native list for an
 app-only inventory. The app server authorizes each lookup before effects.
-See the [app tools contract](session-contract.md#app-tools) for the init
-window, filesystem reach and commit fencing.
+See the [app tools contract](session-contract.md#app-tools) for the exact
+guarantee, its limits and the reach of native read tools.
 
 For any run, check `result.tool_inventory` before displaying the loaded
 tools. A value of `None` means the provider did not supply a usable
@@ -743,9 +715,50 @@ Claude `app_tools` runs report MCP inventory before the prompt. Other
 Claude runs use the inventory in `system/init` for reporting only, just
 after the prompt.
 
-## Guard a subscription run
+## Open a session with app-owned tools
 
-The subscription usage guard is unavailable in this release.
+Check the interactive inventory for the worker that will run the session.
+Use a fresh ephemeral Claude session with one stdio MCP server, or several
+through `AppToolsServers`. The allowlists and grants apply for the whole
+session.
+
+```python
+from agent_subprocess import AppToolsConfig, SessionRequest, ToolCall
+
+providers = await client.list_providers(operation="interactive")
+claude = next(info for info in providers if info.provider == "claude")
+profile, = claude.feature_status(
+    operation="interactive", permissions="app_tools", session="ephemeral",
+)
+if profile.available:
+    app_names = ("lookup",)
+    grant = await grants.create(caller=caller, allowed_tools=app_names)
+    try:
+        request = SessionRequest(
+            "claude", worker.workspace, model="haiku",
+            permissions="app_tools", session="ephemeral",
+            app_tools=AppToolsConfig(
+                worker.server_executable, ("--grant-ref", grant.reference),
+                allowed_tools=app_names,
+            ),
+        )
+        async with await client.open_session(request) as session:
+            await session.send("Look up the requested record.")
+            async for event in session.events():
+                if isinstance(event, ToolCall):
+                    show_tool_status(event.tool, event.call_id, event.status)
+                elif event.kind == "turn_finished":
+                    await session.close()
+    finally:
+        await grants.revoke(grant)
+```
+
+For multi-turn chat, send the next message after `turn_finished` and close
+when the user leaves. Invalid app tool settings raise `RunSettingError`
+before the SDK launches the core. The stream delivers worker and provider
+failures in `SessionFinished`. See the [app-only session contract](session-contract.md#app-tools-in-interactive-sessions).
+
+## Guard a subscription run
 
 ```python
 from agent_subprocess import Client, Prompt, RunRequest
@@ -755,7 +768,7 @@ result = await Client().run(RunRequest(
     workspace,
     Prompt.text("Summarize the supplied text."),
     model="haiku",
-    max_used_percent={"session": 80, "weekly": 90},
+    max_used_percent={"weekly": 90},
 ))
 if result.error:
     print(result.error.code)
@@ -763,12 +776,12 @@ for reading in result.usage_readings:
     print(reading.kind, reading.used_percent, reading.resets_at)
 ```
 
-All reading rows await live evidence. The default policy refuses a run
-when a requested reading is unavailable. On current Codex and Claude
-routes, `on_unavailable="allow"` still refuses with `auth_check_failed`
-until independent inference routing is verified. Run inventory reports
-route availability through `feature_status(operation="run")` and
-`live_verified=False`.
+The windows with live evidence depend on the provider and system, see
+[provider status](providers.md#subscription-usage-guard). The default
+policy refuses a run when a requested reading is unavailable.
+`on_unavailable="allow"` runs only if the provider did not report the window,
+and only for a verified account. Run inventory reports route availability through
+`feature_status(operation="run")`.
 [Subscription usage guard](session-contract.md#subscription-usage-guard)
 
 ## Attach an image
@@ -785,13 +798,15 @@ result = await Client().run(RunRequest(
 ))
 ```
 
-Image input is unavailable in this release. The example returns
-`unsupported_input`.
-On a qualified worker the prompt and validated PNG or JPEG bytes go to
-the selected CLI, which may forward image metadata along with the image.
-The live gate covers any CLI-owned temporary storage or re-encoding and
-checks for private residue after forced termination. Use a fresh,
-ephemeral restricted `prompt_only` request. Image combinations with
-schema, reports, deltas, native tools and turn limits are excluded.
-Combining the subscription guard with images requires separate qualification.
+Image input works with Claude Haiku on the hosts listed under
+[provider status](providers.md#image-input). Elsewhere the example returns
+`unsupported_input`. Keep each image within 2,000 pixels per side and
+500 KiB. Claude converts larger ones, and the core then refuses the run
+before inference. The validated PNG or JPEG bytes go to the selected CLI,
+which may forward image metadata along with the image. Claude Code could
+keep a copy of its own: the [live rows](verification.md#image-input-qualification)
+check only for files named after the session. Use a fresh, ephemeral
+restricted `prompt_only` request. Image combinations with schema, reports,
+deltas, native tools, turn limits and the subscription usage guard are
+excluded.
 [Image input contract](session-contract.md#image-input)

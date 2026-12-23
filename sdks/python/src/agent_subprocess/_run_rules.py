@@ -9,7 +9,6 @@ path or login.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-import json
 import math
 from types import MappingProxyType
 from pathlib import Path
@@ -240,14 +239,40 @@ def validate_max_turns(value: object) -> None:
         raise RunSettingError("invalid_request", f"max_turns must be an integer from 1 to {_tables.MAX_TURNS}.")
 
 
+def _refuse_app_settings(request):
+    """Refuse settings of the app profile under any other one."""
+    from ._models import RunSettingError
+
+    if request.app_tools is not None:
+        raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+    if request.system_prompt is not None:
+        raise RunSettingError("unsupported_setting", 'system_prompt requires permissions="app_tools".')
+
+
+def _check_system_prompt(text):
+    """Check the app's replacement for Claude's default prompt without repeating it."""
+    from ._models import RunSettingError
+
+    try:
+        valid = text is None or (
+            type(text) is str and bool(text.strip()) and "\0" not in text
+            and len(text.encode()) <= MAX_SYSTEM_PROMPT_BYTES
+        )
+    except UnicodeEncodeError:
+        valid = False
+    if not valid:
+        raise RunSettingError(
+            "invalid_request",
+            "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
+        )
+
+
 def app_tools_config(request):
     """Validate the app profile before preparing its wire fields."""
-    from ._models import AppToolsConfig, RunSettingError
-    from ._wire import WireError, _path_text
+    from ._models import RunSettingError
 
     if request.permissions != "app_tools":
-        if request.app_tools is not None or request.host_policy_attested is not False:
-            raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+        _refuse_app_settings(request)
         return None
     if request.max_turns is not None:
         validate_max_turns(request.max_turns)
@@ -257,15 +282,90 @@ def app_tools_config(request):
         )
     if request.provider != "claude":
         raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")
-    if request.host_policy_attested is not True:
-        raise RunSettingError("unsupported_setting", "Claude app_tools requires host_policy_attested=True and an enrolled worker.")
     if (request.session != "ephemeral" or request.resume_session_id is not None
             or request.native_tools != () or request.artifact_dir is not None
             or request.workspace_trusted is not False or request.approval_policy is not None
             or request.approval_timeout_seconds is not None or request.output_schema is not None
             or request.reports is not None or request.answer_deltas is not False):
         raise RunSettingError("unsupported_setting", "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.")
-    config = request.app_tools
+    config = _app_tools_server_config(request.app_tools)
+    _check_system_prompt(request.system_prompt)
+    return config
+
+
+def session_launch_config(request):
+    """Check session consent and return the validated app server config, if selected."""
+    from ._models import RunSettingError
+
+    if request.permissions != "app_tools":
+        _refuse_app_settings(request)
+        if request.permissions == "user_cli" and request.workspace_trusted is not True:
+            raise RunSettingError(
+                "invalid_request",
+                'Set workspace_trusted=True to acknowledge the workspace for a user_cli session.',
+            )
+        return None
+    if request.provider != "claude":
+        raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")
+    if (request.session != "ephemeral" or request.resume_session_id is not None
+            or request.title is not None or request.env_passthrough is not None
+            or request.workspace_trusted is not False or request.trust_workspace is not None
+            or request.approval_mode != "ask" or request.acknowledge_unrestricted is not False
+            or request.approval_policy is not None or request.approval_timeout_seconds is not None
+            or request.native_tools != ()):
+        raise RunSettingError(
+            "unsupported_setting",
+            "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.",
+        )
+    fields = _app_tools_server_config(request.app_tools)
+    if fields.pop("native_tools"):
+        raise RunSettingError("unsupported_setting", "A Claude app_tools session offers only app tools. Omit native_tools.")
+    _check_system_prompt(request.system_prompt)
+    return fields
+
+
+APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
+APP_TOOLS_SYSTEM_PROMPT = "app_tools_system_prompt"
+MAX_SYSTEM_PROMPT_BYTES = 16 * 1024
+# Parts of the app profile with live evidence of their own.
+_APP_TOOLS_PARTS = {
+    APP_TOOLS_MULTI_SERVER: 'Named app servers require permissions="app_tools".',
+    APP_TOOLS_SYSTEM_PROMPT: 'A system prompt requires permissions="app_tools".',
+}
+
+
+def app_server_name(name):
+    """Match the server names used by the app tools wire contract."""
+    return (type(name) is str and 1 <= len(name) <= 32
+            and name not in _tables.APP_SERVER_RESERVED_NAMES
+            and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
+
+
+def _app_tools_server_config(config):
+    from ._models import AppToolsConfig, AppToolsServers, RunSettingError
+
+    if not isinstance(config, AppToolsServers):
+        return _one_app_server(config)[0]
+    bad = ("invalid_request", "Supply 1 to 8 distinct named app servers with native tools set only on the wrapper.")
+    if not isinstance(config.servers, Mapping) or not 1 <= len(config.servers) <= 8:
+        raise RunSettingError(*bad)
+    servers, launch_bytes = [], 0
+    for name, server in config.servers.items():
+        if not app_server_name(name) or not isinstance(server, AppToolsConfig) or server.native_tools:
+            raise RunSettingError(*bad)
+        fields, size = _one_app_server(server)
+        del fields["native_tools"]
+        launch_bytes += size + len(name) * (1 + len(fields["allowed_tools"]))
+        servers.append((name, fields))
+    if launch_bytes > 8192:
+        raise RunSettingError(*bad)
+    return dict(servers=servers, native_tools=_app_native_tools(config.native_tools))
+
+
+def _one_app_server(config):
+    from ._models import AppToolsConfig, RunSettingError
+    from ._wire import WireError, _path_text
+
     bad = ("invalid_request", "Supply a valid app_tools config with an absolute command and distinct app tool names.")
     if not isinstance(config, AppToolsConfig):
         raise RunSettingError(*bad)
@@ -280,18 +380,23 @@ def app_tools_config(request):
             or any(type(name) is not str or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) for name in allowed)
             or len(set(allowed)) != len(allowed)):
         raise RunSettingError(*bad)
+    try:
+        launch_bytes = sum(len(text.encode()) for text in (command, *args, *allowed))
+    except UnicodeEncodeError:
+        raise RunSettingError(*bad) from None
+    if launch_bytes > 8192:
+        raise RunSettingError(*bad)
+    return dict(command=command, args=args, allowed_tools=allowed, native_tools=_app_native_tools(native)), launch_bytes
+
+
+def _app_native_tools(native):
+    from ._models import RunSettingError
+
     if (type(native) is not tuple
             or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
             or len(set(native)) != len(native)):
         raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
-    mcp = {"mcpServers": {"app": {"type": "stdio", "command": command, "args": args}}}
-    try:
-        config_size = len(json.dumps(mcp, ensure_ascii=False, separators=(",", ":")).encode())
-    except UnicodeEncodeError:
-        raise RunSettingError(*bad) from None
-    if config_size + len(",".join(f"mcp__app__{name}" for name in allowed)) > 8192:
-        raise RunSettingError(*bad)
-    return dict(command=command, args=args, allowed_tools=allowed, native_tools=native)
+    return native
 
 
 GUARD_REMEDY = "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent."
@@ -494,16 +599,6 @@ def freeze_facts(raw: dict) -> tuple:
             rows = facts["evidence"]
             if any(type(row) is not list or len(row) != 3 or any(type(x) is not str for x in row) for row in rows):
                 raise ValueError()
-            app = facts.get("app_tools")
-            if app is not None:
-                if (type(app) is not dict or set(app) != {"problem", "minimum_version"}
-                        or app["problem"] is not None and type(app["problem"]) is not str
-                        or app["minimum_version"] is not None and (
-                            type(app["minimum_version"]) is not str
-                            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", app["minimum_version"])
-                        ) or app["minimum_version"] is None and app["problem"] is None):
-                    raise ValueError()
-                parsed["app_tools"] = (app["problem"], app["minimum_version"])
             caps = facts.get("capabilities")
             if type(caps) is not dict or type(facts.get("session")) is not bool:
                 raise ValueError()
@@ -525,6 +620,18 @@ def freeze_facts(raw: dict) -> tuple:
                 raise ValueError()
             parsed.update(evidence=tuple(facts["evidence"]), minimum_version=facts.get("minimum_version"),
                           ephemeral_error=None if error is None else (error["code"], error["message"]))
+        for feature in ("app_tools", *_APP_TOOLS_PARTS):
+            app = facts.get(feature)
+            if app is None:
+                continue
+            if (type(app) is not dict or set(app) != {"problem", "minimum_version"}
+                    or app["problem"] is not None and type(app["problem"]) is not str
+                    or app["minimum_version"] is not None and (
+                        type(app["minimum_version"]) is not str
+                        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", app["minimum_version"])
+                    ) or app["minimum_version"] is None and app["problem"] is None):
+                raise ValueError()
+            parsed[feature] = (app["problem"], app["minimum_version"])
         routes = facts.get("route_checks", {})
         if type(routes) is not dict or any(type(key) is not str or (value is not None and type(value) is not str) for key, value in routes.items()):
             raise ValueError()
@@ -598,25 +705,44 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     admission_names = ("usage_headroom", "image_input")
     retention = "resume" if resume else session
 
+    def turn_usage_verified(profile, keep, mode):
+        return f"turn_usage/{profile}/{keep}/{mode}" in facts.get("evidence", ())
+
     if permissions == "app_tools":
-        problem, minimum = facts.get("app_tools", (None, None))
-        reason = "unqualified_platform"
-        if info.provider != "claude" or operation != "run":
-            problem, reason = "The app_tools profile requires a Claude run.", "unsupported_route"
-        elif retention != "ephemeral" or selected or native_tools or approval_mode != "ask":
-            problem, reason = "Choose a fresh ephemeral Claude app_tools run with its own tool allowlists.", "unsupported_combination"
-        elif "app_tools" not in hello:
-            problem, reason = "Upgrade the SDK and bundled core together for app_tools support.", "worker"
-        elif "app_tools" not in facts:
-            problem, reason = 'Request a provider inventory with operation="run".', "missing_inventory"
-        elif minimum is not None:
-            reason = "candidate"
-        return (FeatureStatus(
-            "app_tools", problem is None, "unsupported_setting" if problem else None, problem,
-            minimum_version=minimum, reason=reason if problem else None,
-            deferred_checks=("host_enrollment", "managed_policy", "account", "mcp_status", "system_init") if not problem else (),
-            live_verified=minimum is not None, eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum else (),
-        ),)
+        interactive = operation == "interactive"
+        base_bit = "interactive_app_tools" if interactive else "app_tools"
+        required = ("interactive", "interactive_ephemeral", base_bit) if interactive else (base_bit,)
+        route = "session" if interactive else "run"
+        # Applications unpack the profile's single entry, so a part appears on request.
+        parts = (*_APP_TOOLS_PARTS, "turn_usage") if interactive else tuple(_APP_TOOLS_PARTS)
+        foreign = set(selected) - set(parts)
+
+        def app_status(name):
+            bit = base_bit if name == "app_tools" else name
+            source = "app_tools" if name == "turn_usage" else name
+            problem, minimum = facts.get(source, (None, None))
+            reason = "unqualified_platform"
+            if name == "turn_usage" and problem is None and not turn_usage_verified(permissions, retention, approval_mode):
+                problem, minimum = "Turn usage has no live evidence for this route.", None
+            if info.provider != "claude":
+                problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
+            elif retention != "ephemeral" or foreign or native_tools or approval_mode != "ask":
+                problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
+            elif not all(item in hello for item in (*required, bit)):
+                problem, reason = f"Upgrade the SDK and bundled core together for {bit} support.", "worker"
+            elif source not in facts:
+                problem, reason = f'Request a provider inventory with operation="{operation}".', "missing_inventory"
+            elif minimum is not None:
+                reason = "candidate"
+            return FeatureStatus(
+                name, problem is None, "unsupported_setting" if problem else None, problem,
+                minimum_version=minimum, reason=reason if problem else None,
+                deferred_checks=("account", "mcp_status", "system_init") if not problem else (),
+                live_verified=minimum is not None,
+                eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
+            )
+
+        return tuple(app_status(name) for name in ("app_tools", *(part for part in parts if part in selected)))
 
     def admission_status(name):
         combination = set(selected) | {name}
@@ -646,15 +772,18 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             return replace(pending, message=route_checks[route_key])
         version = facts.get("version")
         match = re.fullmatch(r"(?:codex-cli )?([0-9]+)\.([0-9]+)\.([0-9]+)(?: \(Claude Code\))?", version or "")
-        expected = 4 if combined else 2 if name == "usage_headroom" else 1
-        verified = bool(len(minimums) == expected and match
+        # One verified window opens the guard. The core treats the other as unavailable.
+        guard_only = name == "usage_headroom" and not combined
+        complete = bool(minimums) if guard_only else len(minimums) == (4 if combined else 1)
+        verified = bool(complete and match
                         and all(number == "0" or not number.startswith("0") for number in match.groups())
                         and tuple(map(int, match.groups())) >= max(minimums))
+        minimum = ".".join(map(str, max(minimums))) if minimums else None
         if name == "usage_headroom" and not verified:
             return replace(
-                pending, code="usage_unavailable",
-                message="Verified quota readings and independent inference routing are pending.",
-                deferred_checks=("account", "clock", "quota_probe", "thresholds"),
+                pending, minimum_version=minimum,
+                message=f"The usage guard requires {label} CLI {minimum} or newer." if minimum else
+                "The usage guard has no live verification for this provider and system.",
             )
         if (name == "image_input" or combined) and not verified:
             return pending
@@ -662,11 +791,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             ("model", "image_validation", "held_acceptance", "cleanup") if name == "image_input"
             else ("account", "clock", "quota_probe", "thresholds")
         )
+        windows = [row[5] for row in _tables.ADMISSION_ROUTES
+                   if row[:3] == (name, info.provider, host_os()) and row[6] is not None]
+        partial = guard_only and len(windows) < 2
         return FeatureStatus(
-            name, True,
-            message=None if verified else "Policy is available. Verified subscription readings are pending.",
-            minimum_version=".".join(map(str, max(minimums))) if minimums else None,
-            deferred_checks=deferred, live_verified=verified,
+            name, True, message=f"Only the {windows[0]} window is live-verified." if partial else None,
+            minimum_version=minimum, deferred_checks=deferred, live_verified=True,
         )
 
     usage_combination = "Run usage evidence covers default options for the selected profile and retention."
@@ -731,6 +861,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                         return failed
                 if "approval_policy" not in hello:
                     return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
+        if "turn_usage" in names:
+            if "turn_usage" not in hello:
+                return "core_error", "Upgrade the SDK and bundled core together for turn usage."
+            if (operation != "interactive" or tools or set(names) & {"auto_approve", "auto_deny"}
+                    or not turn_usage_verified(profile, keep, approval_mode)):
+                return "unsupported_setting", "Turn usage has no live evidence for this route."
         if operation == "run" and any(x in names for x in ("auto_approve", "auto_deny")) and "approval_policy" not in hello:
             return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
@@ -852,6 +988,16 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
+        if name in _APP_TOOLS_PARTS:
+            if name in selected:
+                checks.append(FeatureStatus(
+                    name, False, "unsupported_setting",
+                    _APP_TOOLS_PARTS[name],
+                    reason="unsupported_route", live_verified=False,
+                ))
+            continue
+        if name == "turn_usage" and operation != "interactive":
+            continue
         if name in ("model_catalog", "codex_model_aliases"):
             if operation == "run":
                 checks.append(model_status(name))
@@ -864,7 +1010,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             checks.append(FeatureStatus(name, False, "unsupported_setting",
                                         "This combination has no verified admission route.", live_verified=False))
             continue
-        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns")):
+        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns", "turn_usage")):
             checks.append(native_status(name, (*selected, name), tools))
             continue
         failed = evaluate((*selected, name))
@@ -875,7 +1021,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
         checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
-                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None))
+                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None,
+                                    live_verified=failed is None if name == "turn_usage" else None))
     if operation == "run" or tools:
         for name in _NATIVE_RULES["tools"]:
             if set(selected) & set(admission_names):

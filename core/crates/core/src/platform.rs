@@ -166,6 +166,11 @@ pub(crate) fn account_name() -> Option<OsString> {
     account_field(|account| account.pw_name)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn account_shell() -> Option<OsString> {
+    account_field(|account| account.pw_shell)
+}
+
 #[cfg(unix)]
 fn account_field(field: impl Fn(&libc::passwd) -> *const libc::c_char) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
@@ -556,7 +561,7 @@ impl TemporaryDirectory {
     }
 
     /// Create a private directory under a parent the caller has verified.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn under_trusted_parent(parent: &Path) -> io::Result<Self> {
         Self::create_in(parent, true, resolve)
     }

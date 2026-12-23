@@ -45,6 +45,7 @@ jobs:
       checks: read
       contents: read
       pull-requests: read
+      statuses: read
     outputs:
       merge: ${{ steps.wait.outputs.merge }}
     env:
@@ -75,6 +76,7 @@ jobs:
       checks: read
       contents: write
       pull-requests: write
+      statuses: read
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.pull_request.number }}
@@ -116,8 +118,11 @@ jobs:
       group: release
       cancel-in-progress: false
     permissions:
+      actions: read
+      checks: read
       contents: write
       pull-requests: write
+      statuses: write
     uses: ./.github/workflows/reconcile-release.yml
 
   finish-sync:

@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Refuse before transmitting an app server config to a core without app-only sessions.",
+  "scope": "public",
+  "requires": ["interactive", "interactive_ephemeral", "interactive_app_tools"],
+  "operation": "session",
+  "request": {"provider": "claude", "permissions": "app_tools", "session": "ephemeral", "app_tools": {"command": "{cwd}", "args": ["literal argument"], "allowed_tools": ["ping", "lookup"]}},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.12.0", "features": ["interactive", "interactive_ephemeral"]}},
+    {"wait_for_file": "release", "timeout_ms": 20000}
+  ]}},
+  "control": {"touch_after_result": "release"},
+  "expect": {"result": {"status": "failed", "error": {"code": "unsupported_setting"}}, "sdk_first_write": "none"}
+}

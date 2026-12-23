@@ -1,6 +1,6 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::auth::{Window, account_launch, check_subscription, usage_launches};
+use crate::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
 use crate::discovery;
@@ -10,8 +10,8 @@ use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::image_input::{self, validator};
-use crate::usage_headroom::{self, Guard};
-use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
+use crate::usage_headroom::{self, Guard, Route as GuardRoute};
+use crate::platform::schema_file::{PrivateFile, SCHEMA_FILE, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
@@ -110,7 +110,8 @@ pub(crate) async fn find_installation<'a>(
     .await
 }
 
-async fn select_installation<'a>(
+/// Select a CLI for these launches using the supplied operation probe cache.
+pub(crate) async fn select_installation<'a>(
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
@@ -235,7 +236,7 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
 }
 
 /// Python's `str.isspace`, which also counts the ASCII separators.
-fn is_python_space(character: char) -> bool {
+pub(crate) fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
@@ -363,13 +364,13 @@ struct RunState<'a> {
     answer_bytes: usize,
     partial_text: Option<String>,
     inventory_events: bool,
-    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
-    schema_file: Option<SchemaFile>,
+    private_file: Option<PrivateFile>,
     structured_output: Option<Box<RawValue>>,
     usage_readings: Vec<Window>,
+    auth_source: Option<AuthSource>,
 }
 
 struct SchemaRun {
@@ -750,10 +751,11 @@ async fn execute(
     check_executable(request.executable.as_deref())?;
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
-        state.app_policy = Some(Box::pin(claude_session::app_tools::run(
-            request, config, &cwd, &mut state.decoder, state.writer, stop, deadline,
-        )).await?);
-        return Ok(());
+        return Box::pin(claude_session::app_tools::run(
+            request, config, &cwd,
+            (&mut state.decoder, &mut state.auth_source, &mut state.private_file),
+            state.writer, stop, deadline,
+        )).await;
     }
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
@@ -763,12 +765,18 @@ async fn execute(
         },
     };
     let (_, session) = selection;
+    let guard = match &request.usage_guard {
+        Some(guard) => Some((guard, GuardRoute::select(request.provider).ok_or_else(usage_headroom::unsupported)?)),
+        None => None,
+    };
     let media = if image_route.is_some() {
         Some(validator::validate(&request.images, &cwd, stop, deadline, cleanup).await?)
     } else {
         None
     };
     let mut run = if image_route.is_some() {
+        claude_session::images::launch(settings.model, settings.effort)
+    } else if reads_own_usage(request) {
         claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
     } else {
         run_launch(&settings, &cwd, selection)?
@@ -838,6 +846,8 @@ async fn execute(
         }
         if let Some(route) = image_route {
             installation.require_image_version(route.minimum).await?;
+        } else if let Some((_, route)) = &guard {
+            installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
         }
         if request.usage_guard.is_none() {
             check_subscription(
@@ -849,6 +859,7 @@ async fn execute(
                 false,
             )
             .await?;
+            state.auth_source = Some(AuthSource::Subscription);
         }
         (installation.argv, check)
     };
@@ -866,8 +877,8 @@ async fn execute(
             let value = match request.provider {
                 Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
                 Provider::Codex => state
-                    .schema_file
-                    .insert(SchemaFile::new(&cwd, schema.schema.compact().as_bytes())?)
+                    .private_file
+                    .insert(PrivateFile::new(&SCHEMA_FILE, &cwd, schema.schema.compact().as_bytes())?)
                     .path_for_launch()?
                     .as_os_str(),
             };
@@ -875,12 +886,25 @@ async fn execute(
         }
         command
     };
-    let guard = if let Some(guard) = &request.usage_guard {
+    if let Some((guard, route)) = &guard
+        && reads_own_usage(request)
+    {
+        let policy = claude_session::guarded::Policy {
+            guard: (*guard).clone(),
+            route: route.clone(),
+            state: crate::auth::guard::claude_state(&argv, &cwd, stop, deadline, cleanup).await?,
+            readings: Arc::default(),
+            stop: stop.clone(),
+            deadline,
+        };
+        return Box::pin(run_guarded_claude(policy, &run_command, &cwd, prompt, state, cleanup)).await;
+    }
+    let guard = if let Some((guard, route)) = guard {
         let admission = crate::auth::guard::preflight(
-            request.provider, &argv, probe_directory.path(), &cwd, guard, stop, deadline, cleanup,
+            request.provider, &argv, probe_directory.path(), &cwd, guard, &route, stop, deadline, cleanup,
         ).await?;
-        state.usage_readings = admission.readings(guard, usage_headroom::Clock::now());
-        guard.admit(&state.usage_readings)?;
+        state.auth_source = Some(AuthSource::Subscription);
+        admission.admit(guard, &mut state.usage_readings)?;
         Some((guard.clone(), Arc::new(admission)))
     } else {
         None
@@ -889,17 +913,17 @@ async fn execute(
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let held = image_route.zip(media.as_deref()).map(|(route, media)| {
-        claude_session::images::HeldTurn::new(route.model, route.proof, prompt, &request.images, media)
-    }).transpose()?;
+        claude_session::images::HeldTurn::new(route.model, prompt, &request.images, media)
+    });
     let invocation = Invocation {
         argv: &run_command,
         cwd: &cwd,
         input: if held.is_some() { claude_session::images::HeldTurn::start() } else { prompt.as_bytes().to_vec() },
         interactive: held.is_some(),
-        records: if request.native_web_search || held.is_some() {
-            crate::process::RecordMode::StrictJson
-        } else {
-            crate::process::RecordMode::Json
+        records: match &held {
+            Some(held) => crate::process::RecordMode::LongJson(held.record_limit()),
+            None if request.native_web_search => crate::process::RecordMode::StrictJson,
+            None => crate::process::RecordMode::Json,
         },
         label: hook_label!("run"),
     };
@@ -917,24 +941,35 @@ async fn execute(
                 }
                 check_deadline(deadline)?;
                 if let Some((guard, admission)) = &guard {
-                    let mut readings = readings.lock().unwrap();
-                    *readings = admission.readings(guard, usage_headroom::Clock::now());
-                    guard.admit(&readings)?;
+                    admission.admit(guard, &mut readings.lock().unwrap())?;
                 }
                 Ok(())
             }, |record| state.record(record))
         };
-        let exit = crate::process::run_child_with_settlement(
-            invocation, &mut on_record, stop, deadline, Some(&mut started),
-            &|primary, exit| {
-                let turn = turn.lock().unwrap();
-                let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
-                cleanup.image_unsettled(primary.or(classified.as_ref()));
-            },
+        let limited = |held: &claude_session::images::HeldTurn, decoder: &Decoder, code: &str| {
+            let failed = code == "cancelled" && held.failed() && !stop.is_set();
+            held.expiry_behind(code)
+                .or_else(|| failed.then(|| decoder.error.clone().or_else(|| decoder.hint.clone()))?)
+        };
+        let settle = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
+            let turn = turn.lock().unwrap();
+            let expired = primary.and_then(|failure| limited(&turn.0, &turn.1.decoder, failure.code));
+            let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
+            cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
+        };
+        let (hold, held_stop) = crate::process::stop_channel();
+        let child = Box::pin(crate::process::run_child_with_settlement(
+            invocation, &mut on_record, &held_stop, deadline, Some(&mut started), &settle,
+        ));
+        let exit = claude_session::images::within_acceptance(
+            child, || turn.lock().unwrap().0.expire(), hold, stop,
         ).await;
         let (held, state) = turn.into_inner().unwrap();
         state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
-        return image_run_result(&state.decoder, held.released(), &exit?).map_err(Into::into);
+        let exit = exit.map_err(|error| {
+            error.code().and_then(|code| limited(&held, &state.decoder, code)).map_or(error, Into::into)
+        })?;
+        return image_run_result(&state.decoder, held.released(), &exit).map_err(Into::into);
     }
     let mut on_record = |record: &[u8]| {
         if state.schema.is_some() {
@@ -943,7 +978,15 @@ async fn execute(
             state.record(record)
         }
     };
-    let exit = run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)).await;
+    let gate = guard.map(|(guard, admission)| -> crate::process::InputGate {
+        // The readings must still hold when the process starts.
+        let readings = Arc::clone(&admitted_readings);
+        Box::new(move || admission.admit(&guard, &mut readings.lock().unwrap()))
+    });
+    let exit = crate::process::SPAWN_GATE.scope(
+        gate.into(),
+        run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)),
+    ).await;
     state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
     let exit = exit?;
     let decoder = &state.decoder;
@@ -980,14 +1023,93 @@ async fn execute(
     Ok(())
 }
 
-fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
-    if !released {
-        return Err(image_input::unsupported());
+/// Claude reports its usage in the process that answers the prompt.
+fn reads_own_usage(request: &RunFrame) -> bool {
+    request.provider == Provider::Claude && request.usage_guard.is_some() && request.images.is_empty()
+}
+
+/// Run a Claude prompt that its own process holds until the usage guard passes.
+/// The started event follows the delivery of the prompt, not the process start.
+async fn run_guarded_claude(
+    policy: claude_session::guarded::Policy,
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    prompt: &str,
+    state: &mut RunState<'_>,
+    cleanup: &RunCleanup<'_>,
+) -> Result<()> {
+    use claude_session::guarded::GuardedTurn;
+    let (stop, deadline, readings) = (policy.stop.clone(), policy.deadline, Arc::clone(&policy.readings));
+    let writer = state.writer.clone();
+    let invocation = Invocation {
+        argv,
+        cwd,
+        input: GuardedTurn::start(),
+        interactive: true,
+        records: crate::process::RecordMode::StrictJson,
+        label: hook_label!("run"),
+    };
+    let turn = std::sync::Mutex::new((GuardedTurn::new(policy, prompt), &mut *state));
+    let mut on_record = |record: &[u8]| {
+        let mut turn = turn.lock().unwrap();
+        let (held, state) = &mut *turn;
+        let writer = writer.clone();
+        held.record(
+            record,
+            move || writer.event(RunEvent::Plain(EventKind::Started, None)),
+            |record| state.record(record),
+        )
+    };
+    let settle = |primary: Option<&Failure>, _: Option<&crate::process::Exit>| {
+        if !turn.lock().unwrap().0.released() {
+            cleanup.probe_unsettled(primary.cloned().unwrap_or_else(crate::auth::guard::probe_failed));
+        }
+    };
+    let (hold, held_stop) = crate::process::stop_channel();
+    let env = claude_session::guarded::environment(restricted_environment());
+    let child = crate::process::CHILD_ENVIRONMENT.scope(env, Box::pin(
+        crate::process::run_child_with_settlement(
+            invocation, &mut on_record, &held_stop, deadline, None, &settle,
+        ),
+    ));
+    let exit = claude_session::images::within_acceptance(
+        child, || turn.lock().unwrap().0.expire(), hold, &stop,
+    ).await;
+    let (held, state) = turn.into_inner().unwrap();
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    if held.verified() {
+        state.auth_source = Some(AuthSource::Subscription);
+    }
+    if held.expired() {
+        return Err(crate::auth::guard::probe_failed().into());
+    }
+    let exit = exit?;
+    if !held.released() {
+        return Err(crate::auth::guard::probe_failed().into());
     }
     if let Some(failure) = exit.incomplete() {
-        return Err(failure);
+        return Err(failure.into());
     }
-    settle_provider(decoder, exit, None, usable_run_answer(decoder), FailureOrder::Plain)
+    settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
+        .map_err(Into::into)
+}
+
+fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
+    let answer = if !released {
+        Err(exit.incomplete().unwrap_or_else(|| ended_before_release(exit.code)))
+    } else if let Some(failure) = exit.incomplete() {
+        return Err(failure);
+    } else {
+        usable_run_answer(decoder)
+    };
+    settle_provider(decoder, exit, None, answer, FailureOrder::Plain)
+}
+
+fn ended_before_release(code: i32) -> Failure {
+    if code == 0 {
+        return missing_terminal();
+    }
+    Failure::new("provider_error", "The CLI failed before it accepted the images. The prompt was not sent.")
 }
 
 fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {
@@ -1123,15 +1245,16 @@ pub struct RunOutcome {
     error: Option<Failure>,
     decoder: Decoder,
     claim: Option<Claim>,
-    schema_file: Option<SchemaFile>,
+    private_file: Option<PrivateFile>,
     claude_profile_directory: Option<ProfileDirectory>,
-    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
+    app_tools: bool,
     inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
     partial_text: Option<String>,
     image_run: bool,
     early_reported: bool,
     usage_readings: Vec<Window>,
+    auth_source: Option<AuthSource>,
 }
 
 impl RunOutcome {
@@ -1151,14 +1274,14 @@ impl RunOutcome {
 
     /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub async fn finish(
+    pub fn finish(
         self,
         writer: &Writer,
         stop: &Stop,
         cleanup: Option<Failure>,
         deadline: Instant,
     ) {
-        drop(self.schema_file);
+        drop(self.private_file);
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
@@ -1174,25 +1297,14 @@ impl RunOutcome {
         let mut error = self.error
             .or_else(|| image_cleanup_error.map(|_| image_input::cleanup_failed()))
             .or(cleanup).or(profile_cleanup).or(release_error);
-        let _permit = if error.is_none() && let Some(policy) = &self.app_policy {
-            let permit = match policy.admit(stop, deadline).await {
-                Ok(permit) => Some(permit),
-                Err(failure) => {
-                    error = Some(failure.into_failure());
-                    None
-                }
+        if self.app_tools && error.is_none() {
+            // An app must not see success after its cancel or deadline.
+            error = if stop.is_set() {
+                Some(Failure::cancelled())
+            } else {
+                check_deadline(deadline).err()
             };
-            if error.is_none() {
-                error = if stop.is_set() {
-                    Some(Failure::cancelled())
-                } else {
-                    check_deadline(deadline).err()
-                };
-            }
-            permit
-        } else {
-            None
-        };
+        }
         if stop.reason() == Some(StopReason::Invalid) {
             error = Some(Failure::invalid_frame());
         }
@@ -1225,6 +1337,7 @@ impl RunOutcome {
                 self.usage_readings
             },
             image_cleanup_error,
+            auth_source: self.auth_source,
         });
     }
 }
@@ -1243,7 +1356,6 @@ pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(s
 struct ImageRoute {
     minimum: [u32; 3],
     model: &'static str,
-    proof: &'static dyn claude_session::images::ImageProof,
 }
 
 #[cfg(test)]
@@ -1251,7 +1363,9 @@ tokio::task_local! { pub(crate) static TEST_IMAGE_ROUTE: (); }
 
 fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     if request.images.is_empty() {
-        if request.usage_guard.is_some() && !Guard::eligible(request) {
+        if request.usage_guard.is_some()
+            && (!Guard::eligible(request) || GuardRoute::select(request.provider).is_none())
+        {
             return Err(usage_headroom::unsupported().into());
         }
         return Ok(None);
@@ -1275,10 +1389,8 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         return Ok(Some(ImageRoute {
             minimum: [2, 1, 0],
             model: "claude-haiku-synthetic",
-            proof: &claude_session::images::TestProof,
         }));
     }
-    let proof = claude_session::images::native_proof().ok_or_else(image_input::unsupported)?;
     let platform = platform::current().ok_or_else(image_input::unsupported)?;
     let floor = crate::run_rules::admission_evidence(image_input::FEATURE, "claude", platform.name(), "")
         .and_then(|(minimum, model)| Some((minimum, model?)))
@@ -1294,9 +1406,9 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
             ).ok_or_else(image_input::unsupported)?;
             minimum = minimum.max(window_floor);
         }
-        return Ok(Some(ImageRoute { minimum, model: floor.1, proof }));
+        return Ok(Some(ImageRoute { minimum, model: floor.1 }));
     }
-    Ok(Some(ImageRoute { minimum: floor.0, model: floor.1, proof }))
+    Ok(Some(ImageRoute { minimum: floor.0, model: floor.1 }))
 }
 
 /// Run one provider session and return its outcome.
@@ -1314,13 +1426,13 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         answer_bytes: 0,
         partial_text: request.max_turns.map(|_| String::new()),
         inventory_events: request.inventory_events,
-        app_policy: None,
         writer,
         claim: None,
         schema: None,
-        schema_file: None,
+        private_file: None,
         structured_output: None,
         usage_readings: Vec::new(),
+        auth_source: None,
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
@@ -1339,7 +1451,11 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
-        let env = isolated_claude_environment(profiles);
+        let mut env = isolated_claude_environment(profiles);
+        if image_route.is_some() {
+            let (name, value) = claude_session::images::NO_COMPACTION;
+            env.push((name.into(), value.into()));
+        }
         crate::process::CHILD_ENVIRONMENT
             .scope(env, Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)))
             .await
@@ -1356,6 +1472,10 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         state.publish_report_updates(pending);
     }
     let early_reported = cleanup.reported();
+    // A guarded drain can time out after the decoder received an auth failure.
+    let auth_source = state.auth_source.filter(|_| {
+        !state.decoder.error.as_ref().is_some_and(|failure| crate::auth::invalidates_source(failure.code))
+    });
     RunOutcome {
         run_id: request.run_id,
         resolved_model: request.selection.model,
@@ -1363,15 +1483,16 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
-        schema_file: state.schema_file,
+        private_file: state.private_file,
         claude_profile_directory,
-        app_policy: state.app_policy,
+        app_tools: request.app_tools.is_some(),
         inventory_events: state.inventory_events,
         structured_output: state.structured_output,
         partial_text: state.partial_text,
         image_run: !request.images.is_empty(),
         early_reported,
         usage_readings: state.usage_readings,
+        auth_source,
     }
 }
 
@@ -1387,6 +1508,7 @@ pub struct ProviderInfo {
     pub(crate) feature_checks: Option<Value>,
     pub(crate) gui_sign_in_reason: Option<&'static str>,
     pub(crate) auth_status: &'static str,
+    pub(crate) auth_source: Option<AuthSource>,
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
@@ -1398,17 +1520,21 @@ pub struct ProviderInfo {
 
 impl ProviderInfo {
     fn to_json(&self) -> Value {
+        let auth_known = self.auth_status != "unknown";
         let mut entry = json!({
             "provider": self.provider.name(),
             "executable": self.executable,
             "version": self.version,
             "compatible": self.compatible,
             "auth_status": self.auth_status,
-            "plan": self.plan,
+            "plan": self.plan.as_deref().filter(|_| auth_known),
             "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
+        if let Some(source) = self.auth_source.filter(|_| auth_known) {
+            entry["auth_source"] = json!(source);
+        }
         let mut features = self.features.clone();
         if let Some(models) = &self.models {
             entry["models"] = json!(models);
@@ -1453,7 +1579,7 @@ fn optional_facts(mut facts: Value, checked: Result<Value>) -> Value {
 
 async fn probe_provider(
     info: &mut ProviderInfo,
-    executable: Option<&[String]>,
+    (executable, help): (Option<&[String]>, &HelpCache),
     include_usage: bool,
     include_models: bool,
     operation: Option<&str>,
@@ -1497,7 +1623,6 @@ async fn probe_provider(
     }
     let account = account_launch(info.provider, check.path())?;
     let provider = info.provider;
-    let help = HelpCache::default();
     let (outcome, interactive) = tokio::join!(
         async {
             let mut installation = select_installation(
@@ -1554,8 +1679,11 @@ async fn probe_provider(
                 route_checks.insert("prompt_only/ephemeral/usage_headroom".to_owned(),
                     json!(installation.missing(&usage_check).await?));
                 if provider == Provider::Claude {
-                    let problem = if claude_session::images::native_proof().is_some() {
-                        let image = claude_launch(Permission::PromptOnly, Some("haiku"), None, "stream-json", Session::Ephemeral);
+                    let qualified = crate::run_rules::admission_evidence(
+                        image_input::FEATURE, "claude", platform.name(), "",
+                    ).is_some();
+                    let problem = if qualified {
+                        let image = claude_session::images::launch(Some("haiku"), None);
                         installation.missing(&[&account, &image]).await?
                     } else {
                         Some(image_input::unsupported().message)
@@ -1730,13 +1858,14 @@ async fn account_info(
             .missing(&usage_launches(info.provider).iter().collect::<Vec<_>>())
             .await?
             .is_none();
-    let account = check_subscription(
+    let account = check_account(
         info.provider,
         &installation.argv,
         cwd,
         stop,
         deadline,
         usage,
+        &mut info.auth_source,
     )
     .await?;
     info.auth_status = "signed_in";
@@ -1748,7 +1877,7 @@ async fn account_info(
     Ok(())
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
@@ -1779,6 +1908,7 @@ async fn provider_info_with_models(
         feature_checks: None,
         gui_sign_in_reason: Some("unsupported_provider"),
         auth_status: "unknown",
+        auth_source: None,
         plan: None,
         limits: Vec::new(),
         models: None,
@@ -1806,9 +1936,10 @@ async fn provider_info_with_models(
         .await;
         return info;
     }
+    let help = HelpCache::default();
     match probe_provider(
         &mut info,
-        executable,
+        (executable, &help),
         include_usage,
         include_models,
         operation,
@@ -1826,7 +1957,10 @@ async fn provider_info_with_models(
             };
             info.error = Some(failure);
         }
-        Err(Error::Os(error)) => info.error = Some(os_failure(&error)),
+        Err(Error::Os(error)) => {
+            info.auth_status = "unknown";
+            info.error = Some(os_failure(&error));
+        }
     }
     if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
         info.model_catalog_error = Some(crate::model_catalog::unavailable());
@@ -1850,12 +1984,33 @@ async fn provider_info_with_models(
             info.feature_checks = Some(json!({operation: facts}));
         }
     }
-    if operation == Some("run") && let Some(checks) = &mut info.feature_checks {
-        if let Some(platform) = platform::current() {
-            checks["run"]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
-                provider, platform, executable, info.executable.as_deref(), stop, deadline,
-            )).await;
-        }
+    let route = match operation {
+        Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
+        Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
+        _ => None,
+    };
+    // Facts about the app profile only extend an operation that has its own.
+    if let Some((operation, route)) = route
+        && let Some(platform) = platform::current()
+        && let Some(checks) = &mut info.feature_checks
+        && checks[operation].is_object()
+    {
+        let discover = |named, system_prompt| {
+            Box::pin(claude_session::app_tools::discovery(
+                provider,
+                claude_session::app_tools::Needs { route, named, system_prompt },
+                platform,
+                executable,
+                help.clone(),
+                stop,
+                deadline,
+            ))
+        };
+        let (single, named, prompt) =
+            tokio::join!(discover(false, false), discover(true, false), discover(false, true));
+        checks[operation]["app_tools"] = single;
+        checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
+        checks[operation][claude_session::app_tools::SYSTEM_PROMPT] = prompt;
     }
     info
 }
@@ -1915,7 +2070,6 @@ pub fn finish_inventory(
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
-                info.plan = None;
                 if info.provider == Provider::Claude {
                     info.gui_sign_in_reason = Some("auth_check_failed");
                 }
@@ -2003,6 +2157,64 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn unknown_inventory_status_omits_auth_source_and_plan() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.352 (Claude Code)", &[]);
+        let directory = binary.parent().unwrap();
+        let scenario = directory.join("claude.exe.scenario.json");
+        let observations = directory.join("observed.jsonl");
+        let mut fixture: Value = serde_json::from_slice(&std::fs::read(&scenario).unwrap()).unwrap();
+        let executable = [binary.to_str().unwrap().to_owned()];
+        let deadline = || Instant::now() + Duration::from_secs(15);
+        for invalid in [false, true] {
+            let (handle, stop) = crate::process::stop_channel();
+            let info = provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()).await;
+            assert_eq!(info.to_json()["auth_source"], "subscription");
+            assert_eq!(info.to_json()["plan"], "pro");
+            let cleanup = if invalid {
+                handle.request(StopReason::Invalid);
+                None
+            } else {
+                Some(Failure::timeout())
+            };
+            let entries = finish_inventory(vec![info], &stop, cleanup, None);
+            let row = &entries[0];
+            assert_eq!(row["error"]["code"], if invalid { "invalid_request" } else { "timeout" });
+            assert_eq!(row["auth_status"], "unknown");
+            assert!(row.get("auth_source").is_none(), "{row}");
+            assert_eq!(row["plan"], Value::Null);
+        }
+
+        fixture["version"] = json!({"hang":true});
+        fixture["observe"] = json!("observed.jsonl");
+        std::fs::write(&scenario, fixture.to_string()).unwrap();
+        let (handle, stop) = crate::process::stop_channel();
+        let during_version = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let log = std::fs::read_to_string(&observations).unwrap_or_default();
+                    if log.contains(r#""kind":"version""#) {
+                        assert!(log.contains(r#""kind":"account""#), "{log}");
+                        handle.request(StopReason::Cancel);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("version probe launched");
+        };
+        let (info, _) = tokio::join!(
+            provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()),
+            during_version,
+        );
+        let row = info.to_json();
+        assert_eq!(row["error"]["code"], "cancelled", "{row}");
+        assert_eq!(row["auth_status"], "unknown");
+        assert!(row.get("auth_source").is_none(), "{row}");
+        assert_eq!(row["plan"], Value::Null);
     }
 
     #[tokio::test]
@@ -2240,7 +2452,7 @@ mod tests {
         let platform = platform::current().unwrap();
         let binary = inventory_candidate(root.path(), "inventory", "2.1.351 (Claude Code)", &[]);
         let argv = [binary.to_str().unwrap().to_owned()];
-        // Inject the turn-limit route so every OS runs its version-gated check.
+        // Inject the routes so every OS runs their version-gated checks.
         let route = RunRoute::new(Provider::Claude, platform, Permission::WorkspaceRead, Session::Ephemeral);
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = calls.clone();
@@ -2251,14 +2463,128 @@ mod tests {
             let checks = &json["feature_checks"]["run"]["route_checks"];
             assert!(checks["user_cli/ephemeral"].is_string(), "{json}");
             assert!(checks["workspace_read/ephemeral/max_turns"].is_string(), "{json}");
+            let app_tools = &json["feature_checks"]["run"]["app_tools"];
+            assert_eq!(app_tools["minimum_version"], "2.1.353");
             assert_eq!(calls.get(), 1, "inventory must not retry optional metadata as required qualification");
+            assert!(
+                app_tools["problem"].as_str().unwrap().contains("The installed version could not be verified."),
+                "{json}"
+            );
         };
         crate::compat::VERSION_CAPTURE.scope(Box::new(move |_| {
             seen.set(seen.get() + 1);
             Err(Failure::timeout().into())
         }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)],
             TEST_DISCOVERY_CANDIDATES.scope(vec![binary.clone()],
-                evidence::TEST_RUN_ROUTES.scope(vec![route], inventory)))).await;
+                evidence::TEST_RUN_ROUTES.scope(vec![route],
+                    evidence::APP_TOOLS_TEST_MINIMUM.scope([2, 1, 353], inventory))))).await;
+    }
+
+    #[tokio::test]
+    async fn app_tools_run_inventory_reuses_successful_probes_and_checks_requirements() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::process::stop_channel();
+        for (slot, version, omit, expected) in [
+            ("ready", "2.1.353 (Claude Code)", &[][..], None),
+            (
+                "old",
+                "2.1.352 (Claude Code)",
+                &[][..],
+                Some("Detected 2.1.352."),
+            ),
+            (
+                "missing",
+                "2.1.353 (Claude Code)",
+                &["--setting-sources"][..],
+                Some("--setting-sources"),
+            ),
+        ] {
+            let binary = inventory_candidate(root.path(), slot, version, omit);
+            let directory = binary.parent().unwrap();
+            let scenario_path = directory.join("claude.exe.scenario.json");
+            let mut scenario: Value =
+                serde_json::from_slice(&std::fs::read(&scenario_path).unwrap()).unwrap();
+            scenario["observe"] = json!("observations.jsonl");
+            std::fs::write(&scenario_path, scenario.to_string()).unwrap();
+            let argv = [binary.to_str().unwrap().to_owned()];
+            let info = evidence::APP_TOOLS_TEST_MINIMUM
+                .scope(
+                    [2, 1, 353],
+                    provider_info_for(
+                        Provider::Claude,
+                        Some(&argv),
+                        false,
+                        Some("run"),
+                        &stop,
+                        Instant::now() + Duration::from_secs(15),
+                    ),
+                )
+                .await;
+            let json = info.to_json();
+            assert!(info.compatible, "{json}");
+            let app_tools = &json["feature_checks"]["run"]["app_tools"];
+            assert_eq!(app_tools["minimum_version"], "2.1.353");
+            match expected {
+                Some(fragment) => assert!(
+                    app_tools["problem"].as_str().unwrap().contains(fragment),
+                    "{json}"
+                ),
+                None => assert!(app_tools["problem"].is_null(), "{json}"),
+            }
+            let observations =
+                std::fs::read_to_string(directory.join("observations.jsonl")).unwrap();
+            let calls: Vec<Value> = observations
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row.get("argv").is_some())
+                .map(|row| row["kind"].clone())
+                .collect();
+            assert_eq!(calls, ["help", "help", "account", "version"], "{slot}");
+        }
+    }
+
+    #[tokio::test]
+    async fn app_tools_run_inventory_checks_the_candidate_selected_for_the_route() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let missing = inventory_candidate(
+            root.path(),
+            "missing",
+            "2.1.353 (Claude Code)",
+            &["--setting-sources"],
+        );
+        let old = inventory_candidate(root.path(), "old", "2.1.352 (Claude Code)", &[]);
+        let ready = inventory_candidate(root.path(), "ready", "2.1.353 (Claude Code)", &[]);
+        let (_handle, stop) = crate::process::stop_channel();
+        for (candidates, expected) in [
+            (vec![missing.clone(), ready.clone()], None),
+            (vec![missing.clone(), old, ready], Some("Detected 2.1.352.")),
+        ] {
+            let info = TEST_DISCOVERY_CANDIDATES
+                .scope(
+                    candidates,
+                    evidence::APP_TOOLS_TEST_MINIMUM.scope(
+                        [2, 1, 353],
+                        provider_info_for(
+                            Provider::Claude,
+                            None,
+                            false,
+                            Some("run"),
+                            &stop,
+                            Instant::now() + Duration::from_secs(15),
+                        ),
+                    ),
+                )
+                .await;
+            assert_eq!(info.executable.as_deref(), missing.to_str());
+            let json = info.to_json();
+            let problem = &json["feature_checks"]["run"]["app_tools"]["problem"];
+            match expected {
+                Some(fragment) => assert!(problem.as_str().unwrap().contains(fragment), "{json}"),
+                None => assert!(problem.is_null(), "{json}"),
+            }
+        }
     }
 
     struct PrivateSelector<'a> {
@@ -2896,6 +3222,29 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn restricted_auth_failure_remains_invalidated_after_drain_timeout() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+            "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let auth_failure = emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "session_id":"fixture","num_turns":1,"result":"login required"}));
+        for (next, code) in [
+            (json!({"exit":1}), "auth_required"),
+            (json!({"wait_for_file":"unreleased","timeout_ms":15000}), "timeout"),
+        ] {
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)", run_wire(
+                Provider::Claude, None, vec![init.clone(), auth_failure.clone(), next],
+                Duration::from_secs(4), |_, _| ready(()),
+            )).await;
+            let result = terminal(&bytes);
+            assert_error(&result, code);
+            assert!(result.get("auth_source").is_none(), "{result}");
+        }
+    }
+
+    #[tokio::test]
     async fn claude_max_turns_keeps_only_attributed_answers_before_cutoff() {
         if platform::current() != Some(Platform::Darwin) {
             return;
@@ -3173,13 +3522,13 @@ mod schema_tests {
             answer_bytes: 0,
             partial_text: Some(String::new()),
             inventory_events: false,
-            app_policy: None,
             writer: &Writer::new(),
             claim: None,
             schema: None,
-            schema_file: None,
+            private_file: None,
             structured_output: None,
             usage_readings: Vec::new(),
+            auth_source: None,
         };
         for _ in 0..crate::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();
