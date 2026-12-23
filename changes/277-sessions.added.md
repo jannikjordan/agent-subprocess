@@ -1,1 +1,1 @@
-Claude app-only sessions run a chat with only the tools of the app, on the same platforms, and report app calls as typed session events. [App-only sessions](docs/session-contract.md#app-tools-in-interactive-sessions)
+Claude app-only sessions run a chat with only the tools of the app, on macOS arm64, Linux x86-64 and Windows x64, and report app calls as typed session events. [App-only sessions](docs/session-contract.md#app-tools-in-interactive-sessions)
