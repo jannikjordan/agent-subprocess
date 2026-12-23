@@ -1695,6 +1695,23 @@ build. Rows use Haiku or gpt-6-luna with low effort. The recorder saves numeric
 observations, and the tests print counts, booleans and outcomes. Add a route
 receipt after its row passes. Installed help was checked with Codex CLI
 0.179.0 and Claude Code 2.1.353.
+
+On December 22, 2026, every row compared five turns with the native
+counters: two with a tool call, one interrupted at an approval, the next
+one, and one after a cold resume. App-only rows compared two turns with one
+app call each.
+
+| Route | macOS arm64 | Linux x86-64 | Windows x64 |
+| --- | --- | --- | --- |
+| Claude, persistent `ask` | Passed | Passed | Passed |
+| Claude app tool session | Passed | Passed | Passed |
+| Codex, persistent `ask` | Passed | Passed | Open |
+
+Claude Code was 2.1.353 (2.1.354 for the macOS app session) and Codex CLI
+0.179.0. On Windows, Codex CLI 0.178.0 sent no usage sample for the turn
+after the interrupt. The SDK reported that turn as unknown, and the row
+stays open. Ephemeral sessions and other approval modes have not run.
+
 [Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
 [Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
 

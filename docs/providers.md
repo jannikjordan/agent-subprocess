@@ -37,7 +37,8 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Authentication source](#authentication-source) | N | N | N | N | N | N |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
-| [Interactive turn usage](#interactive-turn-usage) | P | P | P | P | P | P |
+| [Interactive turn usage](verification.md#interactive-turn-usage-qualification), persistent `ask` | S | S | S | S | S | P |
+| [Interactive turn usage in Claude app tool sessions](verification.md#interactive-turn-usage-qualification) | S | R | S | R | S | R |
 | [Claude app tools](#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
