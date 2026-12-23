@@ -147,6 +147,8 @@ core and the fake CLI and cover:
 - the unit tests;
 - every conformance case in `protocol/conformance`, run through a Rust
   harness that acts as a minimal SDK;
+- whole runs and sessions on a core with a 768 KiB main thread stack, because
+  Windows reserves only 1 MiB and debug builds use far more than release builds;
 - the fault tests in `core/crates/core/tests/faults.rs`, which also cover
   handshake and frame cap cases.
 

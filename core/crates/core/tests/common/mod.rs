@@ -482,6 +482,36 @@ pub fn inherit_descriptor(command: &mut Command, file: &fs::File) {
     }
 }
 
+/// The core with a main thread stack of `bytes`. Its children inherit the limit.
+#[cfg(unix)]
+fn core_with_stack(_directory: &Path, bytes: usize) -> Command {
+    // macOS refuses to lower this limit in a child forked off the main thread,
+    // where tests run, so a shell lowers its own limit and becomes the core.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#"ulimit -S -s "$1" && exec "$2""#, "sh"])
+        .arg((bytes / 1024).to_string())
+        .arg(core_binary());
+    command
+}
+
+/// A copy of the core in `directory` with a main thread stack of `bytes`.
+/// Windows takes the size from the executable's header.
+#[cfg(windows)]
+fn core_with_stack(directory: &Path, bytes: usize) -> Command {
+    let mut image = fs::read(core_binary()).expect("read the core");
+    let header = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&image[header..header + 4], b"PE\0\0");
+    // The optional header follows the signature and the 20-byte file header.
+    let optional = header + 24;
+    assert_eq!(image[optional..optional + 2], 0x20b_u16.to_le_bytes(), "PE32+");
+    // SizeOfStackReserve.
+    image[optional + 72..optional + 80].copy_from_slice(&(bytes as u64).to_le_bytes());
+    let path = directory.join("small-stack-core.exe");
+    fs::write(&path, image).expect("write the core copy");
+    Command::new(path)
+}
+
 /// How much output a capped core's reader takes: `frames` after `hello`,
 /// and `bytes` in all.
 #[derive(Clone, Copy, Debug)]
@@ -539,6 +569,12 @@ impl Core {
     /// excess as an invalid line.
     pub fn start_capped(launch: Launch, cap: Cap) -> Self {
         Self::spawn(launch, Some(cap), false)
+    }
+
+    /// Start a core whose main thread stack has `bytes`. `directory` can take
+    /// a copy of the executable.
+    pub fn start_with_stack(launch: Launch, directory: &Path, bytes: usize) -> Self {
+        Self::spawn_command(core_with_stack(directory, bytes), launch, None, false)
     }
 
     fn spawn(launch: Launch, cap: Option<Cap>, capture_finished: bool) -> Self {
