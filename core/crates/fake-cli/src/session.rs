@@ -558,3 +558,22 @@ fn is_placeholder(map: &Map<String, Value>) -> bool {
         .iter()
         .any(|key| map.contains_key(*key))
 }
+
+/// The reference Codex 0.181 sends for a file, `env://<environment>/<path>`.
+/// It escapes what a URL would rewrite, and every byte outside ASCII.
+pub fn codex_path_uri(environment: &str, path: &std::path::Path) -> String {
+    let path = path.to_str().expect("test paths are UTF-8");
+    let path = if cfg!(windows) {
+        format!("/{}", path.replace('\\', "/"))
+    } else {
+        path.to_owned()
+    };
+    let mut uri = format!("env://{environment}");
+    for byte in path.bytes() {
+        match byte {
+            0..=b' ' | b'%' | b'?' | b'#' | b'\\' | 0x7f.. => uri += &format!("%{byte:02X}"),
+            _ => uri.push(char::from(byte)),
+        }
+    }
+    uri
+}

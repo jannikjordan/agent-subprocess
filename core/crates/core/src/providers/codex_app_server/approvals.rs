@@ -1,3 +1,4 @@
+use super::path_uri::names_local_path;
 use super::rpc::{Message, RequestId};
 use crate::session::approval;
 use serde_json::{Value, json};
@@ -242,6 +243,8 @@ fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
         .is_some_and(|fields| fields.iter().all(|(name, value)| valid(name, value)))
 }
 
+/// An unknown member can widen what accepting grants, as `grantRoot` does, and the
+/// preview would not show it. The patch alone cannot make such a request complete.
 fn file_request_is_complete(params: &Value) -> bool {
     members(params, |key, value| match key {
         "threadId" | "turnId" | "itemId" => nonempty(value),
@@ -258,7 +261,8 @@ fn file_request_is_complete(params: &Value) -> bool {
     })
 }
 
-/// Keep an approval patch only when its whole native envelope is understood.
+/// Keep an approval patch only when it is the pending one of the local environment.
+/// Unknown members do not change the path, kind and diff the preview shows.
 pub(super) fn patch_frame<'a>(
     method: &str,
     params: &'a Value,
@@ -266,28 +270,25 @@ pub(super) fn patch_frame<'a>(
     let item = &params["item"];
     match method {
         "item/started" if item["type"] == "fileChange" => {
-            let complete = item["status"] == "inProgress"
-                && members(params, |key, value| match key {
-                    "item" | "threadId" | "turnId" => true,
-                    "startedAtMs" => value.is_i64(),
-                    _ => false,
-                })
-                && members(item, |key, value| match key {
-                    "id" | "type" | "status" | "changes" => true,
-                    "startedAtMs" | "completedAtMs" => value.is_null() || value.is_i64(),
-                    _ => false,
-                });
+            let complete =
+                item["status"] == "inProgress" && valid_envelope(params) && valid_envelope(item);
             Some((&item["id"], complete.then_some(&item["changes"])))
         }
-        "item/fileChange/patchUpdated" => {
-            let complete = members(params, |key, _| {
-                matches!(key, "itemId" | "threadId" | "turnId" | "changes")
-            });
-            Some((&params["itemId"], complete.then_some(&params["changes"])))
-        }
+        "item/fileChange/patchUpdated" => Some((
+            &params["itemId"],
+            valid_envelope(params).then_some(&params["changes"]),
+        )),
         "item/completed" if item["type"] == "fileChange" => Some((&item["id"], None)),
         _ => None,
     }
+}
+
+fn valid_envelope(value: &Value) -> bool {
+    members(value, |key, value| match key {
+        "environmentId" => value.is_null() || value == "local",
+        "startedAtMs" | "completedAtMs" => value.is_null() || value.is_i64(),
+        _ => true,
+    })
 }
 
 fn valid_parsed_command_action(value: &Value) -> bool {
@@ -405,22 +406,23 @@ fn questions(value: &Value) -> Option<Vec<Value>> {
         .collect()
 }
 
-/// Translate the authoritative patch without accepting or guessing missing fields.
+/// Translate the authoritative patch for display without guessing missing fields.
+/// Other members of a change are ignored. The kind has to be known in full, because
+/// it says what happens to which file: an unknown member could be another target.
+/// The result is no proof of a closed schema, which an automatic grant would need.
 pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
     value
         .as_array()?
         .iter()
         .map(|entry| {
-            if entry.as_object()?.len() != 3 {
-                return None;
-            }
             let path = entry["path"]
                 .as_str()
                 .filter(|_| nonempty(&entry["path"]))?;
             let diff = entry["diff"].as_str()?;
             let kind = &entry["kind"];
             let valid = members(kind, |key, _| {
-                key == "type" || (key == "move_path" && kind["type"] == "update")
+                key == "type"
+                    || (matches!(key, "move_path" | "movePathUri") && kind["type"] == "update")
             });
             if !valid {
                 return None;
@@ -439,6 +441,22 @@ pub(super) fn changes(value: &Value) -> Option<Vec<Value>> {
         .collect()
 }
 
+/// Translate a patch for an approval. A stated location has to be the displayed one.
+/// Codex reports null when it does not know the environment.
+fn approvable_changes(value: &Value) -> Option<Vec<Value>> {
+    let located = |uri: &Value, path: &Value| {
+        uri.is_null()
+            || matches!((uri.as_str(), path.as_str()),
+                (Some(uri), Some(path)) if names_local_path(uri, path))
+    };
+    approval::array(value, |entry| {
+        let kind = &entry["kind"];
+        located(&entry["pathUri"], &entry["path"])
+            && located(&kind["movePathUri"], &kind["move_path"])
+    })
+    .then(|| changes(value))?
+}
+
 #[derive(Default)]
 pub(super) struct Patches(VecDeque<(String, Option<Value>)>);
 
@@ -452,7 +470,7 @@ impl Patches {
 
     pub fn update(&mut self, item: &str, method: &str, changes: Option<&Value>) {
         let patch = changes
-            .and_then(self::changes)
+            .and_then(approvable_changes)
             .map(Value::Array)
             .map(|patch| {
                 if approval::over_preview_cap(&patch) {
@@ -462,7 +480,7 @@ impl Patches {
                 }
             });
         if method == "item/fileChange/patchUpdated" {
-            // Only changes are replaced. An unknown started envelope cannot be repaired.
+            // Only changes are replaced. A refused started envelope cannot be repaired.
             if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| id == item) {
                 *current = patch;
             }

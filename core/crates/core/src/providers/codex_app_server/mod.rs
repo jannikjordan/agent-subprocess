@@ -12,6 +12,7 @@ mod answer;
 mod approvals;
 mod events;
 pub(crate) mod images;
+mod path_uri;
 mod reviews;
 #[allow(
     dead_code,

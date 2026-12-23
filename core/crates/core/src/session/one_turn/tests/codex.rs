@@ -2,6 +2,7 @@
 //! with a scripted App Server. Expected wire literals are written independently here.
 
 use super::*;
+use fake_cli::session::codex_path_uri;
 
 const ID: &str = "00000000-0000-7000-8000-00000000c0de";
 const OTHER: &str = "00000000-0000-7000-8000-00000000c0df";
@@ -2264,9 +2265,24 @@ async fn configured_codex_accepts_an_answer_that_overtakes_the_start_response() 
 
 #[tokio::test]
 async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply() {
+    // Codex 0.180 states no location. 0.181 states one, or null when it is unknown.
+    let local = |path: &Path| json!(codex_path_uri("local", path));
+    let build = |path: &Path| json!(codex_path_uri("build", path));
+    forward_file_approval(|_| None, "accept").await;
+    forward_file_approval(|path| Some(local(path)), "accept").await;
+    forward_file_approval(|_| Some(Value::Null), "accept").await;
+    forward_file_approval(|path| Some(build(path)), "decline").await;
+    forward_file_approval(|path| Some(local(&path.with_file_name("other.txt"))), "decline").await;
+}
+
+/// Reply to a forwarded file approval, which offers `accept` only for a known local path.
+async fn forward_file_approval(location: impl Fn(&Path) -> Option<Value>, decision: &'static str) {
     let codex = Codex::new();
-    let target = format!("{}/notes.txt", codex.cwd());
-    let changes = json!([{"path":target,"kind":{"type":"add"},"diff":"Synthetic content\n"}]);
+    let target = codex.case.cwd.join("notes.txt");
+    let mut changes = json!([{"path":target,"kind":{"type":"add"},"diff":"Synthetic content\n"}]);
+    if let Some(uri) = location(&target) {
+        changes[0]["pathUri"] = uri;
+    }
     let mut traffic = vec![
         notify(
             "item/started",
@@ -2276,7 +2292,7 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
         json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{
             "threadId":ID,"turnId":TURN,"itemId":"file-1","startedAtMs":1765300000000_u64,"grantRoot":null,
             "environmentId":"local"}}}),
-        json!({"expect":{"id":"srv-1","result":{"decision":"accept"}},"exact":true}),
+        json!({"expect":{"id":"srv-1","result":{"decision":decision}},"exact":true}),
     ];
     traffic.extend(answer("Answer"));
     codex.script(codex.turn(traffic));
@@ -2294,8 +2310,13 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
             .await
             .expect("forwarded file card");
             assert_eq!(card["data"]["kind"], "file_change", "{card}");
-            assert_eq!(card["data"]["decisions"], json!(["accept", "decline", "cancel"]), "{card}");
-            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
+            let offered = if decision == "accept" {
+                json!(["accept", "decline", "cancel"])
+            } else {
+                json!(["decline", "cancel"])
+            };
+            assert_eq!(card["data"]["decisions"], offered, "{card}");
+            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":decision});
             inbound
                 .try_send(Inbound::Command("reply-1".into(), reply.as_object().unwrap().clone()))
                 .unwrap();
