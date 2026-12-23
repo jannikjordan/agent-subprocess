@@ -14,6 +14,16 @@ fn login() -> Value {
     json!({"send":{"method":"account/login/completed","params":{"loginId":CANARY,"success":true}}})
 }
 
+/// A notice without params, which `null` also decodes to.
+fn empty(method: &str) -> Value {
+    json!({"send":{"method":method,"params":null}})
+}
+
+fn error(info: &str, retry: bool) -> Value {
+    json!({"send":{"method":"error","params":{"threadId":ID,"turnId":"first","willRetry":retry,
+        "error":{"message":CANARY,"codexErrorInfo":info}}}})
+}
+
 fn renamed(title: &str) -> Value {
     json!({"send":{"method":"thread/name/updated","params":{"threadId":ID,"threadName":title}}})
 }
@@ -99,6 +109,8 @@ fn codex_chat_reports_only_a_consistent_subscription() {
         ("signed out", Some("openai"), vec![chatgpt()], vec![account(Value::Null, "plus")], None, vec![], false),
         ("changed to a key", Some("openai"), vec![chatgpt()], vec![account(json!("apikey"), "plus")], None, vec![], false),
         ("changed plan", Some("openai"), vec![chatgpt()], vec![account(json!("chatgpt"), "pro")], None, vec![], false),
+        ("empty update", Some("openai"), vec![chatgpt()], vec![empty("account/updated")], None, vec![], false),
+        ("empty login", Some("openai"), vec![chatgpt()], vec![empty("account/login/completed")], None, vec![], false),
         ("changed back", Some("openai"), vec![chatgpt()], vec![login(), chatgpt()], None, vec![], false),
         ("login after the turn", Some("openai"), vec![chatgpt()], vec![], None, vec![login()], false),
         ("rejected sign-in", Some("openai"), vec![chatgpt()], vec![], Some(unauthorized), vec![], false),
@@ -202,6 +214,72 @@ fn codex_chat_failures_keep_a_contradicted_account_absent() {
             record.get("auth_source"),
             expected.then(|| json!("subscription")).as_ref(),
             "{ending}: {record}"
+        );
+    }
+}
+
+#[test]
+fn codex_chat_keeps_a_rejected_sign_in_when_the_turn_never_completes() {
+    if hooks_ignored() { return; }
+    for (reported, expected) in [
+        (error("unauthorized", false), false),
+        (error("unauthorized", true), true),
+        (error("serverOverloaded", false), true),
+    ] {
+        for ending in ["exit", "cancel"] {
+            let work = Workspace::new();
+            let mut steps = open_trusted(&work, reply(&work, false, Some("openai")));
+            steps.extend([
+                chatgpt(),
+                turn_start(7, "first"),
+                json!({"send":{"id":7,"result":{"turn":{"id":"first","status":"inProgress"}}}}),
+                reported.clone(),
+                renamed("first"),
+                json!({"wait_for_file":"ending"}),
+                json!({"exit":3}),
+            ]);
+            let mut core = work.start(&script(steps), json!({}));
+            await_mode(&core, "ask");
+            play(&mut core, "first");
+            if ending == "cancel" {
+                core.send(&json!({"type":"cancel"}));
+            } else {
+                work.touch("ending");
+            }
+            let record = record(core);
+            assert_eq!(
+                record.get("auth_source"),
+                expected.then(|| json!("subscription")).as_ref(),
+                "{ending}: {record}"
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_chat_resume_needs_its_own_account_report() {
+    if hooks_ignored() { return; }
+    for (reported, expected) in [
+        (vec![chatgpt()], true),
+        (vec![], false),
+        (vec![chatgpt(), login()], false),
+    ] {
+        let work = Workspace::new();
+        let mut steps = preflight(&work, work.trusted());
+        steps.extend([
+            expect_thread(&work, true, false),
+            json!({"send":reply(&work, false, Some("openai"))}),
+        ]);
+        steps.extend(resume_checks(&work));
+        steps.extend(turn(8, "first", reported, completed("first"), vec![]));
+        let mut core = work.start(&script(steps), json!({"resume_session_id":ID}));
+        await_mode(&core, "ask");
+        play(&mut core, "first");
+        let record = close(core);
+        assert_eq!(
+            record.get("auth_source"),
+            expected.then(|| json!("subscription")).as_ref(),
+            "{record}"
         );
     }
 }

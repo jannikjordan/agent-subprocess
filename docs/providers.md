@@ -727,11 +727,14 @@ key, a sign-in the library does not recognize, or a session that ended before
 the evidence arrived. Use inventory to look up the category before a chat.
 
 A Claude chat stays at `None` because its stream does not name the credential
-in use: with `ANTHROPIC_AUTH_TOKEN` set, Claude Code 2.1.357 still reported the
-stored plan in its `initialize` reply. A Codex mode switch starts a new process
-that has to report the account again. A sign-out, another account or plan, a
+in use. With `ANTHROPIC_AUTH_TOKEN` set, the `initialize` reply can still name
+the stored plan ([observation](verification.md#authentication-source-qualification)).
+A Codex mode switch starts a new process
+that has to report the account again. A reported plan or sign-in change, a
 completed login, another model provider, a reported API key or a rejected
-sign-in clears the value for the rest of the session.
+sign-in clears the value for the rest of the session. Codex names no account
+in its notice, so a switch between two accounts with the same plan can go
+unnoticed.
 
 Source formats are documented in the [Codex App Server account API](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 and the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).

@@ -90,6 +90,11 @@ Claude Code 2.1.357 and Codex CLI 0.180.0.
 | Ephemeral app-only session, one turn | `subscription` | Not available |
 | Ephemeral chat, one turn | `None`, as documented | `subscription` |
 
+On the same day and host, Claude Code 2.1.357 started with a synthetic
+`ANTHROPIC_AUTH_TOKEN` and no prompt. Its `initialize` reply still described the
+stored subscription and named no token source. Claude chat therefore reports no
+category.
+
 The rows have not run on Linux or Windows. API-key accounts, account changes
 and late contradictions are covered with fake CLIs only.
 
