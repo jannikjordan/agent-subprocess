@@ -1372,13 +1372,16 @@ Codex records the images first, without a turn. The core sends the prompt
 only after Codex accepted them and reported one message with every image in
 its place. Codex may return an image in another encoding, so the core
 compares the number and kind of the parts and refuses one that carries the
-bytes of another attached image. A missing image, or no confirmation within
+bytes of another attached image. It cannot detect a swap of images that Codex
+re-encoded. A missing image, or no confirmation within
 30 seconds of the launch, ends the run with `unsupported_input`, and the
 prompt is not sent.
 
 After that the 30 seconds no longer apply. A compaction fails the run with
 `protocol_error` and any tool use with `permission_denied`, both without an
-answer. The answer arrives as one snapshot at the end.
+answer. If Codex switches to another model, `actual_model` names it, and a
+model not listed with image input fails the run with `protocol_error`. The
+answer arrives as one snapshot at the end.
 
 These runs differ from Codex text runs:
 
@@ -1394,6 +1397,8 @@ These runs differ from Codex text runs:
   manages do.
 - A managed policy can turn the image budget off. Codex then reports large
   records, and the run fails with `protocol_error` above 8 MiB.
+- Codex keeps thread IDs and configuration rows in its own log and state
+  databases. No image data was found there.
 
 Codex marks the isolation and the image report as experimental. If a release
 drops one of them, image runs end with `unsupported_input` before the prompt

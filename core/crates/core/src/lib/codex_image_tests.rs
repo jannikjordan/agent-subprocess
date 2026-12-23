@@ -388,6 +388,10 @@ async fn codex_images_refuse_what_codex_did_not_keep() {
         ("swapped images", swapped, NOT_KEPT),
         ("second event", Server::accepting(vec![both(), both(), injected()]), NOT_KEPT),
         ("rejected injection", Server::accepting(vec![both(), reject(6, "invalid value")]), NOT_KEPT),
+        ("compaction started during the hold", Server::accepting(vec![
+            both(), item("item/started", "contextCompaction", "c", ""), injected()]), NOT_KEPT),
+        ("compaction completed during the hold", Server::accepting(vec![
+            both(), item("item/completed", "contextCompaction", "c", ""), injected()]), NOT_KEPT),
         ("early turn", Server::accepting(vec![injected(), started, both()]),
             "Codex started a turn before it confirmed the images."),
     ]);
@@ -449,6 +453,12 @@ async fn codex_images_need_an_isolated_session_and_an_image_model() {
     let named = |model| Server { model: Some(model), ..Server::default() };
     let mut bare = model("gpt-default", true, Value::Null);
     bare.as_object_mut().unwrap().remove("inputModalities");
+    let no_effort = |effort| {
+        let mut row = model("gpt-vision", false, json!(["text", "image"]));
+        row.as_object_mut().unwrap().remove("defaultReasoningEffort");
+        Server { effort, models: json!({"data":[row], "nextCursor":null}), ..Server::default() }
+    };
+    no_effort(Some("low")).run().await.answered("named effort without a default one");
     let mut foreign = Server::default();
     foreign.config["config"]["chatgpt_base_url"] = json!(SECRET);
     cases.extend([
@@ -459,6 +469,8 @@ async fn codex_images_need_an_isolated_session_and_an_image_model() {
         ("unknown model", named("gpt-unknown"), "unsupported_input", "image input for the model gpt-unknown"),
         ("undeclared modalities", Server { model: None, models: json!({"data":[bare], "nextCursor":null}),
             ..Server::default() }, "unsupported_input", "image input for its default model"),
+        ("no default effort", no_effort(None), "unsupported_input",
+            "Codex does not list a default effort for the model gpt-vision. Choose an effort."),
         ("malformed catalog", Server { models: json!({"data":SECRET}), ..Server::default() },
             "protocol_error", "invalid model list"),
         ("other endpoint", foreign, "auth_check_failed", ""),
@@ -494,7 +506,7 @@ async fn codex_images_take_an_omitted_model_and_effort_from_the_catalog() {
 
 #[tokio::test]
 async fn codex_images_keep_a_cancel_and_the_deadline_during_the_hold() {
-    for (cancel, deadline, code, status) in [(true, 18.0, "cancelled", "cancelled"), (false, 6.0, "timeout", "timed_out")] {
+    for (cancel, deadline, code, status) in [(true, 18.0, "cancelled", "cancelled"), (false, 10.0, "timeout", "timed_out")] {
         let server = Server::accepting(vec![injected(), json!({"touch":"held"}), json!({"wait_for_file":"never"})]);
         let outcome = server.run_with(Duration::from_secs(60), deadline, |sender, root| async move {
             if cancel {
@@ -504,6 +516,7 @@ async fn codex_images_keep_a_cancel_and_the_deadline_during_the_hold() {
         }).await;
         outcome.refused(code, code, "");
         assert_eq!(outcome.result["status"], status);
+        assert_eq!(outcome.sent("thread/inject_items"), 1, "{code} before the hold");
         assert!(outcome.result.get("image_cleanup_error").is_none());
     }
 }
@@ -559,6 +572,57 @@ async fn codex_images_return_no_answer_after_a_compaction_or_a_tool() {
     Server::turning([hook(), done()].concat()).run().await.answered("managed hook before the answer");
     Server::turning([answer("draft", "Synthetic draft."), hook(), done()].concat()).run().await
         .answered("managed stop hook that continues the turn");
+}
+
+#[tokio::test]
+async fn codex_images_follow_a_reroute_to_another_image_model() {
+    let reroute = |thread: &str, to: &str| notify("model/rerouted", json!({"threadId":thread, "turnId":TURN,
+        "fromModel":"gpt-vision", "toModel":to, "reason":SECRET}));
+    let held = |step| Server::accepting(vec![kept(vec![part("AAAA"), part("AAAB")]), step, injected()]);
+    let turning = |step| Server::turning([vec![step], answer("answer", ANSWER)].concat());
+    for (name, thread, to, model) in [
+        ("image model", THREAD, "gpt-default", "gpt-default"),
+        ("hidden image model", THREAD, "gpt-hidden", "gpt-hidden"),
+        ("other thread", "other", "gpt-text", "gpt-vision"),
+    ] {
+        for server in [held(reroute(thread, to)), turning(reroute(thread, to))] {
+            let outcome = server.run().await;
+            outcome.answered(name);
+            assert_eq!(outcome.result["actual_model"], model, "{name}");
+        }
+    }
+    let message = "Codex switched to a model that is not listed with image input.";
+    for (name, to, model) in [("text model", "gpt-text", json!("gpt-text")), ("unlisted model", SECRET, Value::Null)] {
+        let outcome = held(reroute(THREAD, to)).run().await;
+        outcome.refused(name, "protocol_error", message);
+        assert_eq!(outcome.result["actual_model"], model, "{name}");
+        let outcome = turning(reroute(THREAD, to)).run().await;
+        outcome.failed(name, "protocol_error", message);
+        assert_eq!(outcome.result["actual_model"], model, "{name}");
+    }
+}
+
+/// The core shares its stderr with the test, so a second test process keeps it.
+#[tokio::test]
+async fn codex_images_keep_provider_text_out_of_stderr() {
+    const CHILD: &str = "AGENT_SUBPROCESS_TEST_CODEX_IMAGE_STDERR";
+    if std::env::var_os(CHILD).is_some() {
+        let native = || json!({"stderr":format!("Error: {SECRET}\n")});
+        Server::accepting(vec![native(), kept(vec![part("AAAA"), part("AAAB")]), injected()])
+            .run().await.answered("accepted");
+        Server::accepting(vec![native(), reject(6, "invalid value")])
+            .run().await.refused("rejected injection", "unsupported_input", NOT_KEPT);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["run_schema_tests::codex_image_tests::codex_images_keep_provider_text_out_of_stderr", "--exact", "--nocapture"])
+        .env(CHILD, "1").output().unwrap();
+    for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(SECRET) && !text.contains("data:image"), "{stream}: {text}");
+    }
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child ran no test");
 }
 
 #[tokio::test]

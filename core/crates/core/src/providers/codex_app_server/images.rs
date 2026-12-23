@@ -55,6 +55,8 @@ pub(crate) fn launch(cwd: &str) -> Launch {
 /// What the held turn tells the run decoder.
 pub(crate) enum TurnUpdate {
     Thread { id: String, model: String },
+    /// The model that answers from now on. None is one the catalog does not list.
+    Rerouted(Option<String>),
     Started,
     Usage(RunUsage),
     Answered(Option<String>),
@@ -203,6 +205,10 @@ impl HeldTurn {
         let reply = match message {
             Message::Notification { method, params } => {
                 let params = params.unwrap_or_default();
+                if method == "model/rerouted" && params["threadId"] == self.thread {
+                    self.reroute(&params, publish)?;
+                    return Ok(Reply::Nothing);
+                }
                 if self.released() {
                     return self.turn_notification(&method, &params, publish);
                 }
@@ -298,16 +304,19 @@ impl HeldTurn {
     /// Codex drops images for a model without image input after it reported
     /// them as kept, so the catalog decides before anything is sent.
     fn start_thread(&mut self) -> Result<Reply, Failure> {
-        let row = self.catalog.input(self.model.as_deref()).filter(|row| row.images);
-        let selected = row.and_then(|row| {
-            Some((row.model.clone(), self.effort.clone().or_else(|| row.default_effort.clone())?))
-        });
-        let Some((model, effort)) = selected else {
+        let Some(row) = self.catalog.input(self.model.as_deref()).filter(|row| row.images) else {
             return Err(refused(match &self.model {
                 Some(model) => format!("Codex does not list image input for the model {model}."),
                 None => "Codex does not list image input for its default model. Choose a model.".to_owned(),
             }));
         };
+        let Some(effort) = self.effort.clone().or_else(|| row.default_effort.clone()) else {
+            return Err(refused(match &self.model {
+                Some(model) => format!("Codex does not list a default effort for the model {model}. Choose an effort."),
+                None => "Codex does not list a default effort for its default model. Choose an effort.".to_owned(),
+            }));
+        };
+        let model = row.model.clone();
         let params = json!({
             "ephemeral":true, "isolatedDynamicTools":true, "environments":[],
             "experimentalRawEvents":true, "sandbox":"read-only", "approvalPolicy":"never",
@@ -352,11 +361,30 @@ impl HeldTurn {
         }
     }
 
+    /// Codex can hand a thread to another model, which also has to take images.
+    fn reroute(
+        &mut self,
+        params: &Value,
+        mut publish: impl FnMut(TurnUpdate) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let row = params["toModel"].as_str().and_then(|model| self.catalog.input(Some(model)));
+        publish(TurnUpdate::Rerouted(row.map(|row| row.model.clone())))?;
+        if !row.is_some_and(|row| row.images) {
+            return Err(Failure::protocol(
+                "Codex switched to a model that is not listed with image input.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Raw items also carry instructions, so only the images are looked at.
     fn held_notification(&mut self, method: &str, params: &Value) -> Result<(), Failure> {
         match method {
             "turn/started" => {
                 return Err(refused("Codex started a turn before it confirmed the images."));
+            }
+            "item/started" | "item/completed" if params["item"]["type"] == "contextCompaction" => {
+                return Err(not_kept());
             }
             "rawResponseItem/completed" => {}
             _ => return Ok(()),
