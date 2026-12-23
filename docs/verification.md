@@ -1929,7 +1929,8 @@ Codex image input stays closed on every system until these rows pass there.
 They run with `gpt-6-luna` at low effort. Set
 `AGENT_SUBPROCESS_LIVE_IMAGE_INPUT_CODEX` to the absolute path of a signed-in
 Codex CLI and use the command above. The stills show four colored squares
-instead of digits, because this model misread the digits in 12 of 12 runs.
+instead of digits, because this model misread the dot matrix digits in 12 of
+12 runs while Codex kept the stills unchanged.
 
 The hook canary and the pins row change `config.toml` and restore it. They run
 only with `AGENT_SUBPROCESS_LIVE_CODEX_CONFIG=1`, on lab hosts. The managed hook
