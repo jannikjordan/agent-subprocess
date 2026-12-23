@@ -1925,51 +1925,90 @@ so the core checks it on every run.
 
 ### Codex images
 
-Codex image input stays closed on every system until these rows pass there.
-They run with `gpt-6-luna` at low effort. Set
+These rows run with `gpt-6-luna` at low effort. Set
 `AGENT_SUBPROCESS_LIVE_IMAGE_INPUT_CODEX` to the absolute path of a signed-in
-Codex CLI and use the command above. The stills show four colored squares
-instead of digits, because this model misread the dot matrix digits in 12 of
-12 runs while Codex kept the stills unchanged.
-
-The model also misread small stills. On December 23, 2026, on macOS and
-Linux, it never read the squares right at 512x256, although Codex kept every
-still of the library runs unchanged:
-
-| Squares | Route | Right answers |
-| --- | --- | --- |
-| JPEG 512x256 | Library | 0 of 9 |
-| JPEG 512x256 | Plain `codex exec --image` | 0 of 3 |
-| PNG 512x256 | Library | 0 of 2 |
-| PNG 512x256 | Plain `codex exec --image` | 0 of 1 |
-| JPEG 1024x512 | Library | 7 of 8 |
-
-The JPEG row therefore uses 1024x512. In the one miss there, the answer left
-out the line for the JPEG. Both routes sent the image part in the same form:
-the right media type, the unchanged file bytes and no `detail`. These counts
-are small and do not show why the model misreads a still.
-
-The hook canary and the pins row change `config.toml` and restore it. They run
-only with `AGENT_SUBPROCESS_LIVE_CODEX_CONFIG=1`, on lab hosts. The managed hook
-row needs `AGENT_SUBPROCESS_LIVE_MANAGED_HOOK`, the path of the file that the
+Codex CLI and use the command above. The hook canary and the pins row change
+`config.toml` and restore it. They run only with
+`AGENT_SUBPROCESS_LIVE_CODEX_CONFIG=1`, on lab hosts. The managed hook row
+needs `AGENT_SUBPROCESS_LIVE_MANAGED_HOOK`, the path of the file that the
 hook writes.
 
 | Row | What must happen | macOS | Linux | Windows |
 | --- | --- | --- | --- | --- |
-| Stills | One PNG, one JPEG, portrait, four with a repeated one, about 1.5 MiB of base64 and one over 2,048 pixels are answered in order. | Pending | Pending | Pending |
-| Refusals | A broken still, a cancel during the hold and a withheld confirmation send no prompt. | Pending | Pending | Pending |
-| Defaults | An omitted model and effort come from the catalog. | Pending | Pending | Pending |
-| Long turn | A turn over 60 seconds after the release still succeeds. | Pending | Pending | Pending |
-| Residue | No file under `CODEX_HOME` or the temporary folder holds the images, the prompt or the instructions, and `config.toml` is unchanged. | Pending | Pending | Pending |
-| MCP and `notify` canary | Neither runs in an isolated thread, and both run in the control. | Pending | Pending | Pending |
-| Hook canary | Trusted user hooks do not run in an isolated thread, and run in the control. | Not run | Pending | Pending |
-| Pins through the product | A user configuration that inflates or compacts images has no effect. | Not run | Pending | Not run |
-| Managed hook | It runs, and the image run is answered. | Not run | Pending | Not run |
+| Stills | One PNG, one JPEG, portrait, four with a repeated one, about 1.5 MiB of base64 and one over 2,048 pixels are answered in order. | Pass | Pass | Pass |
+| Refusals | A broken still, a cancel during the hold and a withheld confirmation send no prompt. | Pass | Pass | Pass |
+| Defaults | An omitted model and effort come from the catalog. | Pass | Pass | Pass |
+| Long turn | A turn over 60 seconds after the release still succeeds. | Pass | Pass | Pass |
+| Residue | No file under `CODEX_HOME` or the temporary folder holds the images, the prompt or the instructions, and `config.toml` is unchanged. | Pass | Pass | Pass |
+| MCP and `notify` canary | Neither runs in an isolated thread, and both run in the control. | Pass | Pass | Pass |
+| Hook canary | Trusted user hooks do not run in an isolated thread, and run in the control. | Not run | Pass | Pass |
+| Pins through the product | A user configuration that inflates or compacts images has no effect. | Not run | Pass | Not run |
+| Managed hook | It runs, and the image run is answered. | Not run | Pass | Not run |
+
+On December 23, 2026 the rows ran on macOS (arm64), on a lab Linux host
+(x86-64) and on a lab Windows 11 host (x64), with codex-cli 0.180.0 and
+release builds of `e5d510fd`. Codex confirmed the images 0.87 to 2.73 seconds
+after the launch and returned every still unchanged. The residue row searched
+the files changed since the start of the run for plain and base64 pieces, so
+it would not find a compressed copy. The Claude rows passed again on all three
+systems that day, because both providers share the fixture.
+
+The JPEG row and the row with four stills failed on Linux and Windows until
+the JPEG had 1024x512 pixels, as described below. The rows that had passed
+before were not repeated after that change, so the tests come from different
+commits:
+
+| Tests | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| `e5d510fd` | None | All other rows | All other rows |
+| Uncommitted, between `e5d510fd` and `1124e17a` | None | Hook canary, managed hook | None |
+| `1124e17a` | All other rows | None | Hook canary |
+| `00c2df83` | One JPEG, four stills, long turn | One JPEG, four stills, pins | One JPEG, four stills |
+
+The uncommitted versions differ from `e5d510fd` in the picture margin and the
+question. Both rows that used them send one PNG.
+
+Models other than `gpt-6-luna` are not live-tested. The refusal for models
+without image input is covered by fake App Server tests only.
+
+#### Misread stills
+
+Codex kept the stills unchanged and in order in every misread library run
+below. The first tries failed because the model misread the pictures:
+
+1. Dot matrix digits, as in the Claude rows: misread in 12 of 12 runs on
+   macOS. The stills show four colored squares since then.
+2. A JPEG of 512x128, then of 512x256 with a margin, with ordinary Huffman
+   tables and with a clearer question: the JPEG row and the row with four
+   stills failed all three tries, on Linux with both sizes and on Windows
+   with 512x256.
+3. The same picture at 1024x512, because the macOS runs in this table
+   showed that the model misreads 512x256 as a PNG and through `codex exec` too.
+
+| Squares | Route | macOS | Linux | Windows | Read right |
+| --- | --- | --- | --- | --- | --- |
+| JPEG 512x128 | Library | Not run | 1 of 6 | Not run | 1 of 6 |
+| JPEG 512x256 | Library | Not run | 0 of 9 | 0 of 6 | 0 of 15 |
+| JPEG 512x256 | Plain `codex exec --image` | 0 of 3 | Not run | Not run | 0 of 3 |
+| PNG 512x256 | Library | 0 of 2 | Not run | Not run | 0 of 2 |
+| PNG 512x256 | Plain `codex exec --image` | 0 of 1 | Not run | Not run | 0 of 1 |
+| JPEG 1024x512 | Library | 4 of 5 | 3 of 3 | 2 of 2 | 9 of 10 |
+
+The table counts the JPEG or the single PNG of a run, not the other stills
+beside it. In the one miss at 1024x512, the answer left out the line for the
+JPEG, and the second try passed. Both routes sent the image part in the same
+form: the right media type, the unchanged file bytes and no `detail`. These
+counts are small and do not show why the model misreads a still.
+
+#### Hooks on macOS
 
 There is no hook canary on macOS, because it would change the owner's Codex
-configuration. The evidence there is a spike with codex-cli 0.180.0, in
-which the trusted user hooks ran in no isolated thread and twice in the
-control, and the Codex source.
+configuration. The evidence there is indirect: a spike with codex-cli 0.180.0,
+in which Codex reported no hook in the isolated thread and two runs of the
+trusted user hooks in the control, and the Codex source, which limits
+isolated threads to managed hooks.
+
+#### Configuration overrides
 
 On December 23, 2026 direct App Server runs on a lab Linux host with
 codex-cli 0.180.0 checked the three configuration overrides against a user
@@ -1978,9 +2017,6 @@ came back as a record of 49.5 MB without the overrides and unchanged with
 them. The user values compacted the thread before the prompt and after the
 answer, and the overrides prevented both. Codex still reported the
 compacted turns as completed, so the core stops on the compaction itself.
-
-Models other than `gpt-6-luna` are not live-tested. The refusal for models
-without image input is covered by fake App Server tests only.
 
 ### Image rows with other features
 

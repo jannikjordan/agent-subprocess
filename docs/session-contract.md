@@ -1397,8 +1397,9 @@ These runs differ from Codex text runs:
   manages do.
 - A managed policy can turn the image budget off. Codex then reports large
   records, and the run fails with `protocol_error` above 8 MiB.
-- Codex keeps thread IDs and configuration rows in its own log and state
-  databases. No image data was found there.
+- Codex can keep thread IDs and configuration rows in its own log and state
+  databases. The [live rows](verification.md#codex-images) found no image,
+  prompt, instructions or thread ID there.
 
 Codex marks the isolation and the image report as experimental. If a release
 drops one of them, image runs end with `unsupported_input` before the prompt
