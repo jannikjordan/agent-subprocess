@@ -10,6 +10,9 @@ use super::{
 
 /// Enough for a single server on every host, but not for the newer parts.
 const SINGLE_SERVER_VERSION: &str = "2.1.354 (Claude Code)";
+/// Never started. The core refuses a command that is not absolute on its host.
+const APP_SERVER: &str =
+    if cfg!(windows) { r"C:\synthetic\app-server.exe" } else { "/synthetic/app-server" };
 const TOO_OLD: &str = "Claude app_tools requires Claude CLI 2.1.357 or newer. Detected 2.1.354. Upgrade the CLI or select a compatible installation with Client(executables=...).";
 
 /// Whether this host has passing evidence. The parts have it on the same hosts.
@@ -71,7 +74,7 @@ fn refused(operation: &str, part: &str, settings: &Value) {
 
 #[test]
 fn app_tools_named_servers_need_their_own_version() {
-    let server = json!({"command":"/synthetic/app-server", "allowed_tools":["ping"]});
+    let server = json!({"command":APP_SERVER, "allowed_tools":["ping"]});
     let settings = json!({"app_tools":{"servers":[["catalog", server]]}});
     for operation in ["run", "open_session"] {
         refused(operation, "app_tools_multi_server", &settings);
@@ -81,7 +84,7 @@ fn app_tools_named_servers_need_their_own_version() {
 #[test]
 fn app_tools_system_prompt_needs_its_own_version() {
     let settings = json!({
-        "app_tools":{"command":"/synthetic/app-server", "allowed_tools":["ping"]},
+        "app_tools":{"command":APP_SERVER, "allowed_tools":["ping"]},
         "system_prompt":"Synthetic app prompt.",
     });
     for operation in ["run", "open_session"] {
