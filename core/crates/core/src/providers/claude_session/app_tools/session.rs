@@ -85,7 +85,7 @@ impl Adapter for AppSession {
             ephemeral: true,
         };
         #[cfg(test)]
-        let max_ignored = max_ignored();
+        let (max_ignored, status_limit) = (max_ignored(), status_limit());
         transport::worker(
             events,
             TitleControl::Unsupported,
@@ -99,6 +99,8 @@ impl Adapter for AppSession {
                 // The worker is a task of its own.
                 #[cfg(test)]
                 let run = TEST_MAX_IGNORED.scope(max_ignored, run);
+                #[cfg(test)]
+                let run = TEST_STATUS_LIMIT.scope(status_limit, run);
                 Box::pin(run)
             },
         )
@@ -192,6 +194,10 @@ pub(in crate::providers::claude_session) enum Input {
 }
 
 impl App<'_> {
+    fn lost(&self) -> bool {
+        self.replies.as_ref().is_none_or(server::Replies::is_closed)
+    }
+
     /// Wait for the server or a deadline of the guard. Cancel safe.
     pub(in crate::providers::claude_session) async fn input(&mut self) -> Input {
         let wake = self.guard.wake();
@@ -238,7 +244,10 @@ impl Connection<'_> {
         let frame = match input {
             Input::Activity(event) => return self.publish_app_call(&event).await,
             Input::Reply(reply) => app.guard.reply(reply),
-            Input::Due => app.guard.tick()?,
+            Input::Due => {
+                let lost = app.lost();
+                app.guard.tick(lost)?
+            }
             Input::Lost => {
                 app.replies = None;
                 if self.failed {
@@ -275,7 +284,8 @@ impl Connection<'_> {
     async fn check_app_frame(&mut self, frame: &Value) -> Result<Step> {
         let mut replies = Vec::new();
         let app = self.app.as_mut().expect("app session");
-        let step = app.guard.receive(frame, &mut replies);
+        let lost = app.lost();
+        let step = app.guard.receive(frame, &mut replies, lost);
         self.events
             .account(|account| observe_account(account, frame, step.as_ref().ok()));
         self.send_all(replies)?;
