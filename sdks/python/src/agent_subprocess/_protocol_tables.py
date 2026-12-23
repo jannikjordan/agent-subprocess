@@ -39,6 +39,7 @@ NATIVE_TOOL_ERROR_CODES = frozenset({"invalid_request", "permission_denied", "un
 NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex_memories",
     "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})
+AUTH_SOURCES = frozenset({"api_key", "subscription"})
 ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli_missing",
     "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
     "quota_exceeded", "session_busy", "session_not_found", "subscription_required", "timeout",

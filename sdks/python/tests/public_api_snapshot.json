@@ -3070,7 +3070,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(session_ref: str, provider: Literal['codex', 'claude'], status: str, error: agent_subprocess.SessionFailure | None, native_session_id: str | None) -> None",
+        "signature": "(session_ref: str, provider: Literal['codex', 'claude'], status: str, error: agent_subprocess.SessionFailure | None, native_session_id: str | None, auth_source: Literal['subscription', 'api_key'] | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3106,6 +3106,13 @@
             "default": null,
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "auth_source",
+            "type": "Literal['subscription', 'api_key'] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }

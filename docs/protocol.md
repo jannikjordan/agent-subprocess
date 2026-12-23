@@ -504,9 +504,9 @@ An inventory has no events. `finished.providers` always holds two entries,
 ```
 
 The `auth_source` hello feature advertises an optional `auth_source` member
-on provider entries and one-shot run results. The only values are
-`"subscription"` and `"api_key"`. Omission means there is no verified
-category. Older SDKs ignore the member. No request option is required.
+on provider entries, one-shot run results and session results. The only
+values are `"subscription"` and `"api_key"`. Omission means there is no
+verified category. Older SDKs ignore the member. No request option is required.
 
 ### Executable overrides
 
@@ -718,7 +718,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | SDK to core | commands | [session-command](../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
 | core to SDK | `session_event` | [session-event](../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
-| core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
+| core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](#provider-inventory) |
 
 ```jsonl
 {"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}

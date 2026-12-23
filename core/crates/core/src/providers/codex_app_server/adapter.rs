@@ -204,6 +204,7 @@ impl AppServer {
         stop: &Stop,
     ) -> Result<()> {
         loop {
+            events.account(crate::auth::Evidence::restart);
             let store = self.store.clone();
             tokio::select! {
                 biased;
@@ -332,6 +333,10 @@ struct Connection<'a> {
     answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
+    /// The subscription plan Codex reported to a chat, which never asks for it.
+    chat_plan: Option<String>,
+    /// The opened chat thread uses the OpenAI provider that the account belongs to.
+    openai_route: bool,
     empty_baseline: Totals,
     resume_usage: Option<ResumeUsage>,
     interactive_usage: InteractiveUsage,
@@ -448,13 +453,16 @@ impl<'a> Connection<'a> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
+        let mut early_account = Vec::new();
         let (reader, writer, initialize) =
-            rpc::initialize(reader, writer, startup, true, |event| {
-                if let Received::UnsupportedRequest { method } = event
-                    && unsupported.len() < CONTROL_QUEUE
-                {
+            rpc::initialize(reader, writer, startup, true, |event| match event {
+                Received::UnsupportedRequest { method } if unsupported.len() < CONTROL_QUEUE => {
                     unsupported.push(method);
                 }
+                Received::Message(message) if account_notice(&message) => {
+                    early_account.push(message);
+                }
+                _ => {}
             })
             .await
             .map_err(|error| {
@@ -483,12 +491,17 @@ impl<'a> Connection<'a> {
             configured: server.configured,
             answer_deltas: server.answer_deltas,
             account_plan: None,
+            chat_plan: None,
+            openai_route: false,
             empty_baseline: Totals::default(),
             resume_usage: None,
             interactive_usage: InteractiveUsage::default(),
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
+        }
+        for message in early_account {
+            connection.observe_account(&message);
         }
         if server.configured {
             // Same-process proof: this connection, not the scratch probe, opens the thread.
@@ -578,6 +591,8 @@ impl<'a> Connection<'a> {
             .settings
             .attest(&opened)
             .map_err(AttestationRefusal::failure)?;
+        connection.openai_route = super::openai_route(&opened);
+        connection.confirm_account();
         if request.ephemeral
             && (opened["thread"]["ephemeral"] != true
                 || opened["thread"].get("path") != Some(&Value::Null))
@@ -915,8 +930,50 @@ impl<'a> Connection<'a> {
                 self.expired_probe = None;
                 continue;
             }
+            self.observe_account(&message);
             approvals::cap_permission_request(&mut message);
             return Ok(message);
+        }
+    }
+
+    /// Collect account evidence for a chat result. A chat accepts any account,
+    /// so nothing here refuses or delays it. Configured runs check their own.
+    fn observe_account(&mut self, message: &Message) {
+        let Message::Notification { method, params: Some(params) } = message else {
+            return;
+        };
+        if self.configured {
+            return;
+        }
+        let consistent = match method.as_str() {
+            _ if account_notice(message) => match &self.chat_plan {
+                Some(plan) => account_drift(plan, message).is_ok(),
+                None => {
+                    self.chat_plan = (method == "account/updated")
+                        .then(|| crate::auth::codex_reported_plan(params))
+                        .flatten();
+                    self.chat_plan.is_some()
+                }
+            },
+            SETTINGS_UPDATED if params["threadId"] == self.thread => params["threadSettings"]
+                .get("modelProvider")
+                .is_none_or(|provider| provider == "openai"),
+            "turn/completed" if params["threadId"] == self.thread => {
+                turn_failure(&params["turn"]["error"])
+                    .is_none_or(|failure| !crate::auth::invalidates_source(failure.code))
+            }
+            _ => return,
+        };
+        if consistent {
+            self.confirm_account();
+        } else {
+            self.events.account(crate::auth::Evidence::revoke);
+        }
+    }
+
+    fn confirm_account(&self) {
+        if self.openai_route && let Some(plan) = &self.chat_plan {
+            self.events.account(|account| account.confirm(Some(plan)));
         }
     }
 
@@ -1807,6 +1864,11 @@ fn one_turn_close(events: &ProviderEvents, diagnostic: Option<&process::CloseDia
     events
         .graceful_close_deadline()
         .map_or(budget, |until| until.min(budget))
+}
+
+fn account_notice(message: &Message) -> bool {
+    matches!(message, Message::Notification { method, .. }
+        if matches!(method.as_str(), "account/updated" | "account/login/completed"))
 }
 
 /// Configured runs keep the account `account/read` proved. Any other account

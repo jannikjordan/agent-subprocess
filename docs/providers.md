@@ -35,7 +35,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Authentication source](#authentication-source) | N | N | N | N | N | N |
+| [Authentication source](#authentication-source) [13] | S | S | N | N | N | N |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Interactive turn usage](#interactive-turn-usage) | P | P | P | P | P | P |
 | [Claude app tools](#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
@@ -692,6 +692,12 @@ receipt for each provider. [Installer verification](verification.md#official-ins
 
 ## Authentication source
 
+[13] Verified live on macOS arm64: `subscription` on inventory, restricted
+`prompt_only` runs, configured runs, Claude app-only runs, ephemeral Claude
+app-only sessions and ephemeral Codex chat. Claude chat reports `None`.
+`api_key` has fake-CLI coverage only.
+[Evidence](verification.md#authentication-source-qualification)
+
 `subscription` means the provider reported sign-in with a supported
 ChatGPT or Claude plan, regardless of how its token was obtained.
 `ProviderInfo.auth_source` reports `api_key` for Codex `apiKey` on an
@@ -704,8 +710,28 @@ alongside a `subscription_required` error.
 Restricted and configured runs require a supported subscription and
 refuse API-key accounts. Their results can report `subscription` once the
 selected route has verified the account. An earlier refusal leaves the
-result field empty, as does a later sign-in contradiction.
-App-tool runs currently return `None` for `auth_source`.
+result field empty, as does a later sign-in contradiction. The account's
+address, organization, plan and IDs never enter a result.
+
+| Route | Evidence for `subscription` | Otherwise |
+| --- | --- | --- |
+| Restricted run | Account check before the run | Refused |
+| Configured run | Account check, and Codex `account/read` or Claude's keyless `system/init` in the run's own process | Refused |
+| Claude app-only run or session | Account check and the keyless `system/init` of the first turn | Refused |
+| Codex chat | The `account/updated` notice Codex sends on its own, with a supported ChatGPT plan and the `openai` model provider | `None` |
+| Claude chat | None | `None` |
+
+Chat accepts any account the CLI accepts, including an API key, so its
+`auth_source` never affects admission. `None` in a chat result can mean an API
+key, a sign-in the library does not recognize, or a session that ended before
+the evidence arrived. Use inventory to look up the category before a chat.
+
+A Claude chat stays at `None` because its stream does not name the credential
+in use: with `ANTHROPIC_AUTH_TOKEN` set, Claude Code 2.1.357 still reported the
+stored plan in its `initialize` reply. A Codex mode switch starts a new process
+that has to report the account again. A sign-out, another account or plan, a
+completed login, another model provider, a reported API key or a rejected
+sign-in clears the value for the rest of the session.
 
 Source formats are documented in the [Codex App Server account API](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 and the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).

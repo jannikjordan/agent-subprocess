@@ -648,6 +648,17 @@ fn read_failure(error: transport::ReadError) -> Error {
     }
 }
 
+/// Classify the diagnostics of an error result.
+fn result_failure(frame: &Value) -> Option<Failure> {
+    frame["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(frame["result"].as_str())
+        .find_map(recognized_error)
+}
+
 fn connection_closed() -> Failure {
     Failure::new("provider_error", "The Claude session connection closed.")
 }
@@ -1345,14 +1356,7 @@ impl<'a> Connection<'a> {
                     self.result_ids.insert(id.to_owned());
                 }
                 if self.settings.configured.is_some() && frame["is_error"] == true {
-                    let failure = frame["errors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .chain(frame["result"].as_str())
-                        .find_map(recognized_error);
-                    if let Some(failure) = failure {
+                    if let Some(failure) = result_failure(&frame) {
                         return Err(failure.into());
                     }
                 }
