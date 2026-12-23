@@ -84,6 +84,26 @@ fn one_file_below_a_retained_workspace_is_granted_by_kind() {
     assert!(!f.offers("update", &f.native("alias")));
 }
 
+/// The card already refuses most of these. The proof must not depend on that.
+#[test]
+fn a_request_for_more_than_the_patch_has_no_proof() {
+    let f = Fixture::new();
+    let patch = json!([{"path":f.native("new"),"kind":"add","diff":"new\n"}]);
+    let request = json!({"threadId":"t","turnId":"u","itemId":"i","startedAtMs":1,
+        "reason":null,"grantRoot":null});
+    assert!(f.scope.qualify(&request, &patch, 1, 1).is_some());
+    for (field, value) in [
+        ("reason", json!("retry without sandbox")),
+        ("grantRoot", json!(f.root)),
+        ("environmentId", json!("remote")),
+        ("unknown", json!(null)),
+    ] {
+        let mut wider = request.clone();
+        wider[field] = value;
+        assert!(f.scope.qualify(&wider, &patch, 1, 1).is_none(), "{field}");
+    }
+}
+
 #[test]
 fn a_removed_workspace_has_no_scope() {
     let f = Fixture::new();
