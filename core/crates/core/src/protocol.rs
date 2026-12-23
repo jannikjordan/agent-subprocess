@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     "install_cli",
     "run_user_cli",
     RUN_USAGE,
+    crate::run_usage::TURN_USAGE,
     crate::turn_limit::FEATURE,
     crate::usage_headroom::FEATURE,
     crate::image_input::FEATURE,

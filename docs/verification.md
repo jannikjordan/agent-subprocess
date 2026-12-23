@@ -147,6 +147,8 @@ core and the fake CLI and cover:
 - the unit tests;
 - every conformance case in `protocol/conformance`, run through a Rust
   harness that acts as a minimal SDK;
+- whole runs and sessions on a core with a 768 KiB main thread stack, because
+  Windows reserves only 1 MiB and debug builds use far more than release builds;
 - the fault tests in `core/crates/core/tests/faults.rs`, which also cover
   handshake and frame cap cases.
 
@@ -1682,6 +1684,40 @@ aborted result. In the next turn Haiku called ping before lookup, and both
 calls belonged to the new prompt. The seven rows also passed on macOS 26.6.1
 (arm64) with 2.1.354 and on Windows 11 (x64) with 2.1.353, on the same
 qualification build as the run rows.
+
+## Interactive turn usage qualification
+
+Opt-in checks in `tests/test_live_turn_usage.py` compare SDK summaries with
+native counters. Set `AGENT_SUBPROCESS_LIVE_TURN_USAGE=1`, the absolute
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` and
+`AGENT_SUBPROCESS_LIVE_SESSION_CODEX` paths, and
+`AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a pre-trusted scratch workspace
+with a readable file. The app-only row needs an app-session qualification
+build. Rows use Haiku or gpt-6-luna with low effort. The recorder saves numeric
+observations, and the tests print counts, booleans and outcomes. Add a route
+receipt after its row passes. Installed help was checked with Codex CLI
+0.179.0 and Claude Code 2.1.353.
+
+On December 22, 2026, every row compared five turns with the native
+counters: two with a tool call, one interrupted at an approval, the next
+one, and one after a cold resume. App-only rows compared two turns with one
+app call each.
+
+| Route | macOS arm64 | Linux x86-64 | Windows x64 |
+| --- | --- | --- | --- |
+| Claude, persistent `ask` | Passed | Passed | Passed |
+| Claude app tool session | Passed | Passed | Passed |
+| Codex, persistent `ask` | Passed | Passed | Open |
+
+Claude Code was 2.1.353 (2.1.354 for the macOS app session) and Codex CLI
+0.179.0. On Windows with Codex CLI 0.178.0, the row failed twice: over SSH
+its shell tool did not run, and in a desktop session the recorder saw no
+usage sample for the turn after the interrupt. The SDK reported that turn
+as unknown, and the row stays open. Ephemeral `user_cli` sessions and other
+approval modes have not run.
+
+[Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
+[Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
 
 ## Subscription usage guard
 

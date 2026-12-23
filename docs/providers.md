@@ -37,6 +37,8 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Authentication source](#authentication-source) | N | N | N | N | N | N |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
+| [Interactive turn usage](verification.md#interactive-turn-usage-qualification), persistent `ask` | S | S | S | S | S | P |
+| [Interactive turn usage in Claude app tool sessions](verification.md#interactive-turn-usage-qualification) | S | R | S | R | S | R |
 | [Claude app tools](#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
@@ -746,6 +748,25 @@ default options for its profile and retention. Schema, reports, explicit
 deltas, native tool selections and approval policies need separate evidence.
 Missing evidence leaves counts opportunistic. The `workspace_read` profile
 is limited to macOS. [Live verification matrix](verification.md#run-usage-qualification)
+
+## Interactive turn usage
+
+Claude uses the result that identifies the submitted prompt in the attested
+session. It reads cache hits, cache writes and native turns from that result.
+The summary covers the main loop, including in app-only sessions. Error
+results with token counts can provide a lower bound.
+
+Codex subtracts the preceding boundary from the latest cumulative sample for
+the turn. A late sample can update the previous turn's usage until the next
+turn reports its first sample or native idle activity advances the total.
+The original turn result stays fixed. Later arrivals can make affected
+fields unknown on the new turn. A cold resume
+or a mode change that reopens the thread can use the first replay after the
+resume reply and before turn submission. If no replay arrives or a native
+idle turn advances the counters, the first submitted turn has unknown usage
+and can establish the next boundary.
+Repeats with no growth, including interrupts and standalone compaction,
+have unknown usage. In-turn compaction and subagent usage await qualification.
 
 ## Native turn limit
 

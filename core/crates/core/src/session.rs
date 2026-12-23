@@ -286,6 +286,8 @@ pub(crate) enum ProviderEvent {
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
     RunUsage(crate::run_usage::UsageObservation),
+    TurnUsage(u64, Option<crate::run_usage::RunUsage>),
+    LateUsage(u64, Value),
     RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
@@ -1309,6 +1311,7 @@ struct Turn {
     deadline: Option<Instant>,
     end: Option<(&'static str, Option<Failure>)>,
     provider_failure: Option<Failure>,
+    usage_summary: Option<crate::run_usage::RunUsage>,
     next_mode: Option<&'static str>,
 }
 
@@ -1846,6 +1849,7 @@ impl<'a> Session<'a> {
             deadline,
             end: None,
             provider_failure: None,
+            usage_summary: None,
             next_mode: None,
         });
     }
@@ -2191,7 +2195,16 @@ impl<'a> Session<'a> {
             ProviderEvent::RunUsage(summary) if one_turn::active() => {
                 one_turn::usage(self.writer, summary);
             }
+            ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
+                self.turn.as_mut().unwrap().usage_summary = usage;
+            }
+            ProviderEvent::LateUsage(id, data) if !self.closing && !one_turn::active() => {
+                self.emit("usage", Some(id), data, SessionCapacity::Event);
+            }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
+                if kind == "usage" && let Some(usage) = self.turn.as_ref().and_then(|turn| turn.usage_summary) {
+                    data["usage_summary"] = json!(usage);
+                }
                 if is_review_event(&kind) {
                     // Adapters correlate with an opaque key. Only the core assigns its wire namespace.
                     let Some(key) = data
@@ -2641,6 +2654,9 @@ impl<'a> Session<'a> {
                     self.pending_mode = Some((None, mode.to_owned()));
                 }
             }
+            if let Some(usage) = turn.usage_summary {
+                data["usage_summary"] = json!(usage);
+            }
             self.emit(
                 "turn_finished",
                 Some(turn.id),
@@ -2833,6 +2849,7 @@ mod tests {
             deadline: None,
             end: None,
             provider_failure: None,
+            usage_summary: None,
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
@@ -2882,6 +2899,38 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn session_turn_usage_survives_a_discarded_update_under_backlog() {
+        with_turn(|mut session, _controls, _provider, _rx, _signal| {
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit("answer_snapshot", Some(1), json!({"text":"fixture"}), SessionCapacity::Event));
+            }
+            let summary = crate::run_usage::RunUsage {
+                input_tokens: Some(31),
+                cache_write_input_tokens: Some(7),
+                output_tokens: Some(9),
+                ..Default::default()
+            };
+            session.provider_event(ProviderEvent::TurnUsage(1, Some(summary)), None).unwrap();
+            session.provider_event(
+                ProviderEvent::Event(1, "usage".into(), json!({"usage":{"input_tokens":80}})), None,
+            ).unwrap();
+            assert!(session.backlog);
+            session.provider_event(ProviderEvent::Finished(1, "interrupted"), None).unwrap();
+            session.finish_turn().unwrap();
+            let mut terminal = None;
+            while let Some(event) = session.writer.take_session_event() {
+                assert_ne!(event["kind"], "usage");
+                if event["kind"] == "turn_finished" {
+                    terminal = Some(event);
+                }
+            }
+            let terminal = terminal.expect("reserved terminal reading");
+            assert_eq!(terminal["data"]["error"]["reason"], "event_backlog_full");
+            assert_eq!(terminal["data"]["usage_summary"], json!(summary));
+        });
     }
 
     #[test]

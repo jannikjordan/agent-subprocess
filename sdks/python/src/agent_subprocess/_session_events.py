@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
-from ._models import Provider, _restore_slots
+from ._models import Provider, RunUsage, _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +215,7 @@ class UsageUpdate(SessionEvent):
 
     kind: Literal["usage"] = field(default="usage", init=False)
     usage: dict[str, int] | None = field(repr=False)
+    usage_summary: RunUsage | None = None
 
 
 @_session_event
@@ -257,6 +258,7 @@ class TurnFinished(SessionEvent):
     outcome: str
     error: SessionFailure | None
     next_mode: str | None = None
+    usage_summary: RunUsage | None = None
 
 
 @_session_event
@@ -282,6 +284,10 @@ def public_event(frame: dict[str, Any]) -> SessionEvent:
     data = frame["data"].copy()
     if data.get("error") is not None:
         data["error"] = SessionFailure(**data["error"])
+    if "usage_summary" in data:
+        from ._wire import _run_usage
+
+        data["usage_summary"] = _run_usage(data["usage_summary"])
     for key in ("paths", "decisions", "entries"):
         if key in data:
             data[key] = tuple(data[key])

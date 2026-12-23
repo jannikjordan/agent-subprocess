@@ -1261,6 +1261,7 @@
         "install_cli",
         "run_user_cli",
         "run_usage",
+        "turn_usage",
         "max_turns",
         "usage_headroom",
         "image_input",

@@ -22,7 +22,7 @@
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$"
     },
     "features": {
-      "description": "The features this core implements on the wire (output_schema, session, reports, answer_deltas, interactive, interactive_permission_modes, interactive_ephemeral, approval_policy, auth, auth_source, claude_gui_auth, operation_facts_v1, install_cli, workspace_trust, native_tools, run_usage, max_turns, usage_headroom, image_input, tool_inventory, app_tools, model_catalog, codex_model_aliases). The core always sends the list. An SDK reads a missing list as empty, sends an opt-in field or operation only when the core lists its feature, and ignores unknown names. interactive_event_credit selects bounded event credit and a terminal command barrier.",
+      "description": "The features this core implements on the wire (output_schema, session, reports, answer_deltas, interactive, interactive_permission_modes, interactive_ephemeral, approval_policy, auth, auth_source, claude_gui_auth, operation_facts_v1, install_cli, workspace_trust, native_tools, run_usage, turn_usage, max_turns, usage_headroom, image_input, tool_inventory, app_tools, model_catalog, codex_model_aliases). The core always sends the list. An SDK reads a missing list as empty, sends an opt-in field or operation only when the core lists its feature, and ignores unknown names. interactive_event_credit selects bounded event credit and a terminal command barrier.",
       "type": "array",
       "uniqueItems": true,
       "items": {

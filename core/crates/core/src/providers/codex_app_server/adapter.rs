@@ -8,7 +8,7 @@ use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
-use crate::run_usage::{CumulativeUsage, ThreadUsage, Totals};
+use crate::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Transport, approval, transport,
@@ -334,6 +334,7 @@ struct Connection<'a> {
     account_plan: Option<String>,
     empty_baseline: Totals,
     resume_usage: Option<ResumeUsage>,
+    interactive_usage: InteractiveUsage,
 }
 
 struct Rename {
@@ -484,6 +485,7 @@ impl<'a> Connection<'a> {
             account_plan: None,
             empty_baseline: Totals::default(),
             resume_usage: None,
+            interactive_usage: InteractiveUsage::default(),
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -596,11 +598,14 @@ impl<'a> Connection<'a> {
         connection.thread = thread.to_owned();
         if let Some(baseline) = connection.resume_usage.as_mut() {
             baseline.confirm(&opened["thread"]);
-        } else if events.collect_usage
+        } else if !connection.configured && request.resume.is_some() {
+            connection.interactive_usage.expect_replay();
+        } else if (!connection.configured || events.collect_usage)
             && request.resume.is_none()
             && opened["thread"]["turns"].as_array().is_some_and(Vec::is_empty)
         {
             connection.empty_baseline = Totals::EMPTY_THREAD;
+            connection.interactive_usage.seed(Totals::EMPTY_THREAD);
         }
         if let Some(error) = connection.early_settings.remove(thread) {
             return Err(error.failure().into());
@@ -1075,6 +1080,7 @@ impl<'a> Connection<'a> {
                                 ThreadUsage::new(baseline)
                             });
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
+                            self.interactive_usage.start();
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
                                 revoked: Some(revoked),
@@ -1231,7 +1237,36 @@ impl<'a> Connection<'a> {
     fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);
+        } else if !self.configured
+            && params["threadId"] == self.thread
+            && method == "thread/tokenUsage/updated"
+            && let Some(native) = usage_turn_id(params)
+        {
+            // Startup RPCs can read the replay before the session is ready.
+            self.interactive_usage.late(native, Totals::app_server(params));
         }
+    }
+
+    async fn interactive_sample(&mut self, turn: Option<&Turn>, params: &Value) -> Result<()> {
+        let Some(native) = usage_turn_id(params) else {
+            return Ok(());
+        };
+        let total = Totals::app_server(params);
+        let active = turn.filter(|turn| !turn.ended());
+        if let Some(turn) = active.filter(|turn| turn.matches(params)) {
+            let summary = self.interactive_usage.sample(total);
+            self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        } else if let Some((id, summary)) = self.interactive_usage.late(native, total) {
+            let mut data = events::usage(&params["tokenUsage"]["total"]);
+            if let Some(summary) = summary {
+                data["usage_summary"] = json!(summary);
+            }
+            self.events.send(ProviderEvent::LateUsage(id, data)).await?;
+        } else if let Some(turn) = active {
+            let summary = self.interactive_usage.summary(false);
+            self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        }
+        Ok(())
     }
 
     async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
@@ -1295,9 +1330,13 @@ impl<'a> Connection<'a> {
                         }
                     }
                     _ => {
+                        let interactive_sample = !self.configured && method == "thread/tokenUsage/updated";
+                        if interactive_sample && !self.drifted() {
+                            self.interactive_sample(turn.as_deref(), &params).await?;
+                        }
                         if let Some(turn) = turn {
                             self.turn_notification(turn, &method, params).await?;
-                        } else {
+                        } else if !interactive_sample {
                             self.observe_idle_usage(&method, &params);
                         }
                     }
@@ -1351,6 +1390,14 @@ impl<'a> Connection<'a> {
             }
             turn.outcome = Some(outcome);
             self.events.stop_grants(turn.id);
+            if !self.configured {
+                let completed = outcome == "completed" && params["turn"]["error"].is_null();
+                let summary = self.interactive_usage.summary(completed);
+                self.interactive_usage.finish(
+                    turn.id, turn.native.clone().expect("matching turn"), completed,
+                );
+                self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+            }
             if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
                 answer.complete(turn.id, self.events).await?;
             }
@@ -1386,6 +1433,13 @@ impl<'a> Connection<'a> {
                     .await?
             {
                 return Ok(());
+            }
+            if !self.configured
+                && matches!(method, "item/started" | "item/completed")
+                && params["item"]["type"] == "contextCompaction"
+            {
+                self.interactive_usage.ambiguous();
+                self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
             }
             self.patch_notification(turn, method, &params).await?;
             turn.events
@@ -1727,6 +1781,10 @@ impl Turn {
         }
         Some(ProviderEvent::Finished(self.id, self.outcome?))
     }
+}
+
+fn usage_turn_id(params: &Value) -> Option<&str> {
+    params["turnId"].as_str().filter(|id| crate::protocol::is_wire_id(id))
 }
 
 fn turn_id(value: &Value) -> Result<&str> {

@@ -949,3 +949,54 @@ async fn app_tools_session_accepts_more_informational_records_than_a_run() {
     );
     assert_eq!(outcomes(&events), ["completed"; 2]);
 }
+
+#[tokio::test]
+async fn session_turn_usage_claude_app_only() {
+    let fake = playing(|fake| {
+        let mut input = prompt("usage");
+        input["capture"] = json!({"prompt":"/uuid"});
+        let mut counted = session_result();
+        counted["send"]["user_message_uuid"] = json!({"$var":"prompt"});
+        counted["send"]["num_turns"] = json!(2);
+        counted["send"]["usage"] = json!({"input_tokens":3, "cache_read_input_tokens":20,
+            "cache_creation_input_tokens":10, "output_tokens":5});
+        vec![input, init(fake, &[]), waiting_for("usage-attested"), counted]
+    });
+    let (result, events) = chat(&fake, &[
+        ("awaiting_attestation", send("usage")),
+        (r#""state":"attested""#, json!({"touch":"usage-attested"})),
+        ("turn_finished", json!({"type":"close"})),
+    ]).await;
+    assert_eq!(result["session"]["status"], "closed", "{result}");
+    let expected = json!({"input_tokens":3, "cached_input_tokens":20, "cache_write_input_tokens":10,
+        "output_tokens":5, "turns":2, "reasoning_tokens":null, "tool_calls":null});
+    for kind in ["usage", "turn_finished"] {
+        let event = events.iter().find(|event| event["kind"] == kind).expect(kind);
+        assert_eq!(event["data"]["usage_summary"], expected, "{event}");
+    }
+}
+
+#[tokio::test]
+async fn session_turn_usage_claude_app_guard_checks_excluded_results() {
+    for replay in [false, true] {
+        let fake = playing(|fake| {
+            let mut rejected = session_result();
+            if replay {
+                rejected["send"]["isReplay"] = json!(true);
+                rejected["send"]["session_id"] = json!("foreign");
+            } else {
+                rejected["send"]["parent_tool_use_id"] = json!("nested-tool");
+            }
+            vec![prompt("usage"), init(fake, &[]), rejected]
+        });
+        let (finished, events) = chat(&fake, &[("awaiting_attestation", send("usage"))]).await;
+        let error = &finished["session"]["error"];
+        assert_eq!(error["code"], "permission_denied", "{finished}");
+        assert_eq!(error["message"], if replay {
+            "Claude reported a contradictory app_tools session ID."
+        } else {
+            "Claude reported an unexpected nested app_tools record."
+        });
+        assert!(!events.iter().any(|event| event["data"].get("usage_summary").is_some()));
+    }
+}
