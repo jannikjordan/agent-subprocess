@@ -1,0 +1,1 @@
+`SessionRequest.workspace_trusted` now defaults to `False`. `user_cli` sessions still need `workspace_trusted=True`; without it, `open_session` now raises `RunSettingError` before launch instead of ending the event stream with an error. (#277)
