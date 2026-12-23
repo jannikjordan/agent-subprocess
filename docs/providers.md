@@ -35,7 +35,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Authentication source](#authentication-source) [13] | S | S | N | N | N | N |
+| [Authentication source](#authentication-source) [13] | S | S | S | S | S | S |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Interactive turn usage](verification.md#interactive-turn-usage-qualification), persistent `ask` | S | S | S | S | S | P |
 | [Interactive turn usage in Claude app tool sessions](verification.md#interactive-turn-usage-qualification) | S | R | S | R | S | R |
@@ -693,9 +693,10 @@ receipt for each provider. [Installer verification](verification.md#official-ins
 
 ## Authentication source
 
-[13] Verified live on macOS arm64: `subscription` on inventory, restricted
-`prompt_only` runs, configured runs, Claude app-only runs, ephemeral Claude
-app-only sessions and ephemeral Codex chat. Claude chat reports `None`.
+[13] Verified live on macOS arm64, Linux x86-64 and Windows x64:
+`subscription` on inventory, restricted `prompt_only` runs, configured runs,
+Claude app-only runs, ephemeral Claude app-only sessions and ephemeral Codex
+chat. Claude chat reports `None`.
 `api_key` has fake-CLI coverage only.
 [Evidence](verification.md#authentication-source-qualification)
 
