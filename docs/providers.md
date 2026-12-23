@@ -44,7 +44,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | S | S | S | S | S | S |
-| [Image input](#image-input) [12] | S | R | S | R | S | R |
+| [Image input](#image-input) [12] | S | P | S | P | S | P |
 | [Native run turn limit](#native-turn-limit) | S | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
 | [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | S | S |
@@ -1376,7 +1376,14 @@ runs with explicit `haiku`. This works on macOS, Linux and Windows with
 Claude Code 2.1.357 or newer, while `haiku` resolves to `claude-haiku-5-5`.
 The core sends the images first, in a message that starts no inference, and
 sends the prompt only after Claude replayed every image unchanged. Images cannot be combined with the subscription
-usage guard. Codex image input is excluded before CLI discovery, including
-exec, resume and App Server. The `image_generation` native tool has
-independent qualification.
+usage guard. The `image_generation` native tool has independent
+qualification.
+
+Codex image input is implemented for the same kind of run and refused before
+CLI discovery until its live rows pass on a host. It uses a Codex App Server
+with an isolated ephemeral thread. The core puts the images into the thread
+without a turn, and starts the turn with the prompt only after Codex
+reported that it recorded every image. Any model that Codex's own catalog
+lists with image input can be selected.
+[Codex image runs](session-contract.md#codex-image-runs)
 [Live witnesses](verification.md#image-input-qualification)

@@ -1312,8 +1312,9 @@ The library makes no quota reservation.
 
 ## Image input
 
-Claude runs accept images on the hosts listed under
-[provider status](providers.md#image-input).
+Restricted runs accept images on the hosts listed under
+[provider status](providers.md#image-input). The rules for the attachments
+and for cleanup are the same for both providers.
 
 Attach an ordered sequence of `ImageInput` objects to a nonempty
 `Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies
@@ -1337,7 +1338,7 @@ before provider launch. A qualified route rejects malformed media as
 Claude requires explicit `model="haiku"`. The core verifies the resolved
 canonical model before sending any user content. An omitted or
 different explicit model, or a `haiku` alias that resolves to another
-model, returns `unsupported_input`. All Codex routes return that code.
+model, returns `unsupported_input`.
 Image input has separate qualification from native image generation.
 The usage guard and image input cannot be combined.
 
@@ -1357,6 +1358,49 @@ the request, and the provider can drop or refuse one. The core cannot see
 either.
 Compaction is turned off for these runs, and a compaction record fails the
 run.
+
+### Codex image runs
+
+Codex runs images through its App Server instead of `codex exec`, in an
+ephemeral thread without tools, MCP servers, environments or a workspace
+path. The core refuses the run before it sends an image if Codex does not
+confirm that isolation, or if Codex's model catalog does not list image
+input for the model. An omitted model or effort takes the catalog's default,
+not the value from `config.toml`.
+
+Codex records the images first, without a turn. The core sends the prompt
+only after Codex accepted them and reported one message with every image in
+its place. Codex may return an image in another encoding, so the core
+compares the number and kind of the parts and refuses one that carries the
+bytes of another attached image. A missing image, or no confirmation within
+30 seconds of the launch, ends the run with `unsupported_input`, and the
+prompt is not sent.
+
+After that the 30 seconds no longer apply. A compaction fails the run with
+`protocol_error` and any tool use with `permission_denied`, both without an
+answer. The answer arrives as one snapshot at the end.
+
+These runs differ from Codex text runs:
+
+- App Server loads `config.toml`. The core overrides three values that can
+  lose or inflate images: `features.unified_image_budget`,
+  `model_auto_compact_token_limit` and
+  `model_post_turn_compact_threshold_percent`. Settings such as
+  `model_verbosity`, `personality` and `model_context_window` can still
+  apply. A very small context window can force a compaction, which fails the
+  run.
+- The thread has short instructions of its own instead of Codex's.
+- Hooks from the user or a project do not run. Hooks that an administrator
+  manages do.
+- A managed policy can turn the image budget off. Codex then reports large
+  records, and the run fails with `protocol_error` above 8 MiB.
+
+Codex marks the isolation and the image report as experimental. If a release
+drops one of them, image runs end with `unsupported_input` before the prompt
+and text runs are unaffected. The core cannot see what the provider does with an
+image after the request.
+
+### Cleanup
 
 An unsettled image process or verified private residue produces
 `image_cleanup_error`. If cleanup is the only failure,

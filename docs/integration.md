@@ -798,11 +798,13 @@ result = await Client().run(RunRequest(
 ))
 ```
 
-Image input works with Claude Haiku on the hosts listed under
+Image input works on the hosts listed under
 [provider status](providers.md#image-input). Elsewhere the example returns
-`unsupported_input`. Keep each image within 2,000 pixels per side and
+`unsupported_input`. Claude needs `model="haiku"`. For Codex pass `"codex"`
+and any model that its catalog lists with image input, or omit the model to
+use the catalog's default. For Claude, keep each image within 2,000 pixels per side and
 500 KiB. Claude converts larger ones, and the core then refuses the run
-before inference. The validated PNG or JPEG bytes go to the selected CLI,
+before inference. Codex scales large images itself. The validated PNG or JPEG bytes go to the selected CLI,
 which may forward image metadata along with the image. Claude Code could
 keep a copy of its own: the [live rows](verification.md#image-input-qualification)
 check only for files named after the session. Use a fresh, ephemeral

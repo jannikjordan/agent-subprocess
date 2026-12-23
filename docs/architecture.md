@@ -461,7 +461,8 @@ Each phase is one or more PRs into `dev` with independent review.
    Version 0.13.0 adds app-only Claude runs and sessions on the core's own relay, with
    several app servers and an app system prompt. It also adds usage for each
    chat turn, the reported authentication source, Claude image input and the
-   subscription usage guard, and installs the CLIs on macOS arm64.
+   subscription usage guard, and installs the CLIs on macOS arm64. Codex image
+   input follows once its live rows pass.
    [App tools](session-contract.md#app-tools)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas

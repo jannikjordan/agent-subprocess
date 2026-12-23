@@ -1894,8 +1894,8 @@ the existing run lifecycle.
   `usage_headroom` and takes precedence over a missing window.
 - `images` is a nonempty ordered array of closed objects with a
   `data` string containing canonical padded base64. The SDK omits an
-  empty tuple. Duplicate members and invalid envelopes fail before
-  routing. The frame limit includes the newline, deadline slot and any
+  empty tuple. Both providers use the same frame. Duplicate members and
+  invalid envelopes fail before routing. The frame limit includes the newline, deadline slot and any
   negotiated extension.
 - `finished.result.image_cleanup_error` is a closed object containing
   `code: "image_cleanup_failed"` and either `reason: "process_unsettled"`

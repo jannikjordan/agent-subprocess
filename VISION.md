@@ -156,7 +156,7 @@ belong to the consuming orchestrator.
    prompt.
    It also adds usage for each chat turn, the reported authentication source,
    Claude image input and the subscription usage guard, and installs the CLIs
-   on macOS arm64.
+   on macOS arm64. Codex image input follows once its live rows pass.
    [App tools](docs/session-contract.md#app-tools)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
