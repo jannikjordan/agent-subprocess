@@ -7,6 +7,6 @@
 
 - Checks run and their results
 - Gaps or pending checks (write "None" if applicable)
-- [ ] Added a changelog fragment or marked this PR `no-changelog`.
+- [ ] Added a changelog fragment (plus `upgrade` if consumers must adapt) or marked this PR `no-changelog`.
 
 Fixes #N

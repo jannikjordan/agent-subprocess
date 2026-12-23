@@ -21,7 +21,16 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 UPSTREAM = "jannikjordan/agent-subprocess"
-NOTE_GROUPS = ("Added", "Fixed", "Changed", "Security", "Maintenance")
+UPGRADE_NOTES = "Upgrade notes"
+# Fragment group and heading, in release order.
+NOTE_GROUPS = {
+    "upgrade": UPGRADE_NOTES, "added": "Added", "fixed": "Fixed", "changed": "Changed",
+    "security": "Security", "maintenance": "Maintenance",
+}
+MISSING_UPGRADE_NOTES = (
+    "No upgrade notes. Add changes/<slug>.upgrade.md with one instruction for each change a "
+    "consuming project must make, or with 'No changes needed in consuming projects.'"
+)
 FRAGMENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.([a-z]+)\.md")
 FRAGMENT_MARKER = "<!-- Generated from changes/ -->"
 CHANGELOG_SECTION = re.compile(r"^## +([^\r\n]+)(?:\r?\n|$)", re.MULTILINE)
@@ -152,20 +161,20 @@ def grouped_bullets(groups: dict[str, list[str]]) -> str:
     """Render populated groups in release order."""
     return "\n\n".join(
         f"### {group}\n\n" + "\n".join(f"- {summary}" for summary in groups[group])
-        for group in NOTE_GROUPS
-        if groups[group]
+        for group in NOTE_GROUPS.values()
+        if groups.get(group)
     )
 
 
 def fragment_body(fragments: dict[str, str]) -> str:
     """Validate fragment names and contents, then render the pending changes."""
-    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS.values()}
     for filename, text in sorted(fragments.items()):
         name = FRAGMENT_NAME.fullmatch(filename)
         if not name:
             raise ValueError(f"Invalid changelog fragment: {filename}.")
-        group = name[1].capitalize()
-        if group not in groups:
+        group = NOTE_GROUPS.get(name[1])
+        if group is None:
             raise ValueError(f"Unknown changelog group in {filename}.")
         lines = text.splitlines()
         if len(lines) != 1 or not lines[0].strip():
@@ -175,6 +184,11 @@ def fragment_body(fragments: dict[str, str]) -> str:
             raise ValueError(f"{filename} must start with text, without a list marker.")
         groups[group].append(line)
     return grouped_bullets(groups)
+
+
+def has_upgrade_notes(body: str) -> bool:
+    """Whether rendered fragments open with the upgrade notes."""
+    return body.startswith(f"### {UPGRADE_NOTES}\n")
 
 
 def changelog_lf(changelog: str) -> str:
@@ -192,9 +206,47 @@ def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]
         raise ValueError(f"CHANGELOG.md already has a section for {version}.")
     if any(heading[1].strip() == "Unreleased" for heading in sections):
         raise ValueError("Move the Unreleased section to fragments before cutting a release.")
+    if not has_upgrade_notes(body):
+        raise ValueError(MISSING_UPGRADE_NOTES)
     start = sections[0].start() if sections else len(previous)
     section = f"## {version}\n\n{FRAGMENT_MARKER}\n\n{body}\n"
     return f"{previous[:start].rstrip()}\n\n{section}\n{previous[start:]}", section
+
+
+def released_groups(changelog: str) -> dict[str, list[tuple[str, int, int]]]:
+    """Locate the note groups of every version section as heading, start and end."""
+    masked = markdown_without_fences(changelog)
+    sections = list(CHANGELOG_SECTION.finditer(masked))
+    ends = [section.start() for section in sections[1:]] + [len(masked)]
+    versions = {}
+    for section, end in zip(sections, ends, strict=True):
+        if not VERSION.fullmatch(section[1].strip()):
+            continue
+        groups = list(NOTE_SECTIONS.finditer(masked, section.end(), end))
+        starts = [group.start() for group in groups] + [end]
+        versions[section[1].strip()] = [
+            (group[1].strip(), start, stop)
+            for group, start, stop in zip(groups, starts, starts[1:], strict=False)
+        ]
+    return versions
+
+
+def without_added_upgrade_notes(previous: str, current: str) -> str:
+    """Drop upgrade notes that `current` adds as the first group of a released section.
+
+    Only a list in the generated form counts, in a section that had no upgrade notes.
+    """
+    before = released_groups(previous)
+    # Later sections first, so the earlier offsets stay valid.
+    for version, groups in reversed(released_groups(current).items()):
+        known = before.get(version)
+        if known is None or not groups or any(group[0] == UPGRADE_NOTES for group in known):
+            continue
+        _, start, end = groups[0]
+        text = current[start:end]
+        if text == grouped_bullets({UPGRADE_NOTES: note_bullets(text)}) + "\n\n":
+            current = current[:start] + current[end:]
+    return current
 
 
 def build_changelog(root: Path, *, dry_run: bool) -> str:
@@ -212,6 +264,8 @@ def build_changelog(root: Path, *, dry_run: bool) -> str:
     if not body:
         raise ValueError("No changelog fragments in changes/.")
     if dry_run:
+        if not has_upgrade_notes(body):
+            print(f"Warning: {MISSING_UPGRADE_NOTES}", file=sys.stderr)
         return f"## Unreleased\n\n{body}\n"
 
     version = package_version((root / "sdks/python/pyproject.toml").read_text(encoding="utf-8"))
@@ -247,7 +301,7 @@ def release_notes(
             f"CHANGELOG.md needs exactly one nonempty '## {version}' entry."
         )
     tree_url = f"https://github.com/{repository}/blob/{commit}"
-    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS.values()}
     shorten = not entries[0].startswith(FRAGMENT_MARKER + "\n")
     preamble, *sections = NOTE_SECTIONS.split(entries[0])
     headings = ["Changed", *sections[::2]]
@@ -307,11 +361,12 @@ def check_changelog(
         removed = fragment_blobs(baseline).keys() - remaining.keys()
         if removed:
             raise ValueError(f"Only a release can remove fragments: {', '.join(sorted(removed))}.")
-        previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
-        current_log = git_raw("show", f"{head}:CHANGELOG.md")
-        if changelog_lf(previous_log) != changelog_lf(current_log):
+        previous_log = changelog_lf(git_raw("show", f"{baseline}:CHANGELOG.md"))
+        current_log = changelog_lf(git_raw("show", f"{head}:CHANGELOG.md"))
+        if without_added_upgrade_notes(previous_log, current_log) != previous_log:
             raise ValueError(
                 "Keep CHANGELOG.md byte-identical apart from CRLF. Add release notes in changes/."
+                " Only a released section without upgrade notes can get them later."
             )
         committed_fragment_body(remaining)
         return
