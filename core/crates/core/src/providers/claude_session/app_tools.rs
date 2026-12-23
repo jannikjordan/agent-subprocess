@@ -1082,7 +1082,7 @@ impl Turn<'_> {
         input.as_ref().unwrap().send(self.guard.begin())?;
         self.writer.event(RunEvent::Plain(EventKind::Started, None));
         let mut receipt: Option<transport::PromptReceipt> = None;
-        let prompt_id = codec::PromptIds::default().next();
+        let prompt_id = crate::providers::session_events::PromptIds::default().next();
         let mut answer_bytes = 0;
         let mut ignored = 0;
         let startup = self.startup;

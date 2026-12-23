@@ -240,7 +240,7 @@ impl Writer {
     }
 }
 
-fn request_frame(id: i64, method: &str, params: Value) -> Value {
+pub(super) fn request_frame(id: i64, method: &str, params: Value) -> Value {
     json!({ "id": id, "method": method, "params": params })
 }
 
@@ -261,6 +261,13 @@ pub(crate) fn initialize_request(id: i64) -> Value {
             "clientInfo": { "name": "agent_subprocess", "version": env!("CARGO_PKG_VERSION") }
         }),
     )
+}
+
+/// The handshake request that also opens the experimental methods and fields.
+pub(crate) fn experimental_initialize_request(id: i64) -> Value {
+    let mut request = initialize_request(id);
+    request["params"]["capabilities"] = json!({"experimentalApi":true});
+    request
 }
 
 /// Build the notification that acknowledges a successful initialization.
@@ -360,13 +367,13 @@ pub(crate) async fn initialize<R: AsyncBufRead + Unpin>(
     let result = tokio::time::timeout_at(deadline, async {
         let init_id = writer
             .request_with(|writer, id| {
-                let mut request = initialize_request(id);
-                if experimental_api {
-                    // This exposes command permission scope without enabling
-                    // the separate managed human checkpoint capability.
-                    request["params"]["capabilities"] = json!({"experimentalApi":true});
-                }
-                writer.send(request)
+                // The experimental API exposes command permission scope without
+                // enabling the separate managed human checkpoint capability.
+                writer.send(if experimental_api {
+                    experimental_initialize_request(id)
+                } else {
+                    initialize_request(id)
+                })
             })
             .map(|(id, ())| id)
             .map_err(ExchangeError::Write)?;

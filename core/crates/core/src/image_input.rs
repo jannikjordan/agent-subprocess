@@ -1,8 +1,10 @@
 //! Image request envelopes are checked before any route or media probe.
 
 use crate::failure::Failure;
+use crate::process::{Stop, StopHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 
 pub(crate) mod validator;
 
@@ -19,6 +21,11 @@ pub use budget::DecoderAllocator;
 pub(crate) const FEATURE: &str = "image_input";
 const MAX_BYTES: usize = 1_048_576;
 const MAX_ENCODED: usize = 1_572_864;
+/// Time from launch until the CLI has to accept the images or report its usage.
+const ACCEPTANCE_LIMIT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_ACCEPTANCE_LIMIT: Duration; }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -95,17 +102,41 @@ pub(crate) fn cleanup_failed() -> Failure {
 }
 
 pub(crate) fn unsupported() -> Failure {
-    Failure::new(
-        "unsupported_input",
-        "Image input has no live-qualified route for this request.",
-    )
+    refused("Image input has no live-qualified route for this request.")
 }
 
-/// Claude replaced or converted an attachment before inference.
-pub(crate) fn not_accepted() -> Failure {
-    Failure::new(
-        "unsupported_input",
-        "Claude did not accept the images unchanged and the prompt was not sent. \
-         Attach valid PNG or JPEG images of at most 2,000 pixels per side and 500 KiB.",
-    )
+/// The CLI cannot take these images, and the prompt was not sent.
+pub(crate) fn refused(message: impl Into<String>) -> Failure {
+    Failure::new("unsupported_input", message)
+}
+
+/// Run a held turn under its own stop signal, so that a CLI that never gets to
+/// the prompt is stopped before the run deadline. `expire` gives up on a turn
+/// that is still held and returns whether it was.
+pub(crate) async fn within_acceptance<T>(
+    run: impl Future<Output = T>,
+    expire: impl Fn() -> bool,
+    hold: StopHandle,
+    stop: &Stop,
+) -> T {
+    #[cfg(test)]
+    let limit = TEST_ACCEPTANCE_LIMIT.try_with(|limit| *limit).unwrap_or(ACCEPTANCE_LIMIT);
+    #[cfg(not(test))]
+    let limit = ACCEPTANCE_LIMIT;
+    let watch = async {
+        let mut requested = tokio::time::timeout(limit, stop.wait()).await.is_ok();
+        if !requested {
+            requested = expire();
+        }
+        if !requested {
+            stop.wait().await;
+        }
+        hold.request(stop.reason().unwrap_or(crate::process::StopReason::Cancel));
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        biased;
+        result = run => result,
+        never = watch => match never {},
+    }
 }

@@ -183,7 +183,7 @@ pub(super) fn interrupted() -> Value {
 
 pub(super) fn session_result() -> Value {
     let mut frame = result();
-    frame["send"]["uuid"] = json!(codec::PromptIds::default().next());
+    frame["send"]["uuid"] = json!(crate::providers::session_events::PromptIds::default().next());
     frame
 }
 

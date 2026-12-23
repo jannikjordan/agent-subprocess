@@ -11,6 +11,7 @@ mod adapter;
 mod answer;
 mod approvals;
 mod events;
+pub(crate) mod images;
 mod reviews;
 #[allow(
     dead_code,

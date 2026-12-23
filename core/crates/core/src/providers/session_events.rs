@@ -8,6 +8,36 @@ use std::hash::{BuildHasher, RandomState};
 
 pub(super) const TEXT: usize = 256 * 1024;
 pub(super) const DATA: usize = 1024 * 1024;
+
+/// Native UUIDs for the inputs that a provider can echo.
+pub(super) struct PromptIds {
+    scope: u64,
+    next: u64,
+}
+
+impl Default for PromptIds {
+    fn default() -> Self {
+        Self {
+            scope: RandomState::new().hash_one(()),
+            next: 0,
+        }
+    }
+}
+
+impl PromptIds {
+    /// Give each input its own native UUID for the provider's optional echo.
+    pub(super) fn next(&mut self) -> String {
+        self.next += 1;
+        format!(
+            "{:08x}-{:04x}-4{:03x}-8000-{:012x}",
+            self.scope >> 32,
+            (self.scope >> 16) & 0xffff,
+            self.scope & 0xfff,
+            self.next
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TextPrefix {
     pub(super) text: String,
