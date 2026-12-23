@@ -79,6 +79,7 @@ class ImageRows:
         ))
 
     async def run_stills(self, stills, mode="relay", **options):
+        print("sent", *(hashlib.sha256(still).hexdigest() for still in stills))
         started = time.monotonic()
         async with self.start(stills, mode, **options) as session:
             result = await session.wait()
@@ -223,8 +224,8 @@ class CodexImageInput(ImageRows, unittest.IsolatedAsyncioTestCase):
     provider, cli, options = "codex", CODEX, {"model": "gpt-6-luna", "effort": "low"}
     draw, words, large = staticmethod(squares), staticmethod(color_names), (360, 360)
     question = (
-        "Every attached image shows four colored squares in a row. The colors are red, green, blue, "
-        "yellow and white. Reply only with the colors of each image from left to right, in attachment order, "
+        "Every attached image shows four colored squares in a row. Reply only with one line per image, "
+        "in attachment order, including identical ones: its four colors from left to right, "
         "as lowercase words separated by single spaces."
     )
     expired = "did not confirm the images in time"
