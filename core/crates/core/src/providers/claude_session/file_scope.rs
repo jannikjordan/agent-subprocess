@@ -7,7 +7,7 @@ use crate::session::approval::{
 };
 use crate::user_cli::screen::Screen;
 use serde_json::Value;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 pub(super) struct Context<'a> {
     pub workspace: &'a Workspace,
@@ -62,14 +62,15 @@ pub(super) fn qualify(
         "Write" => FileUse::Write,
         _ => FileUse::Update,
     };
-    let path = context.workspace.file_target(native, usage, context.screen)?;
+    let screen = Arc::new(context.screen.clone());
+    let path = context.workspace.file_target(native, usage, &screen)?;
     let mut paths = Vec::new();
     for value in blocked {
         let blocked = context.workspace.resolve(Path::new(value.as_str()?)).ok()?;
         if blocked.resolved() != path.resolved() {
             return None;
         }
-        paths.push(blocked.excluding_screened(context.screen).ok()?);
+        paths.push(blocked.excluding_screened(&screen).ok()?);
     }
     paths.push(path);
     Some(Qualification {

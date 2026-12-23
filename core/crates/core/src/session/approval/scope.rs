@@ -131,7 +131,7 @@ impl Evidence {
 pub(super) fn evaluate(request: &Request) -> Option<&'static str> {
     let evidence = request.evidence.as_ref()?;
     let preview = &request.preview;
-    if evidence.paths.iter().any(|p| p.revalidate().is_err())
+    if PathEvidence::revalidate_all(&evidence.paths).is_err()
         || evidence.key != request.key
         || evidence.revision == 0
         || !matches!(evidence.action_revision, Proof::Proven(r) if r > 0)
