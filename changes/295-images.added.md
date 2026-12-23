@@ -1,1 +1,0 @@
-Restricted ephemeral Claude Haiku runs accept PNG and JPEG images on macOS, Linux and Windows. The prompt is sent only after Claude accepted every image unchanged. [Image input](docs/integration.md#attach-an-image)
