@@ -6,14 +6,15 @@ outside temporary storage across runs. The dev and test profiles keep
 debug line tables and disable incremental compilation to save disk space.
 
 Install the package in an isolated environment using the
-[README](../README.md#quick-start). In a checkout, build the debug core and
-set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the example tests that
-start a core are skipped. Then run the library, repository script and
-example suites:
+[README](../README.md#quick-start). In a checkout, build the debug core with
+its test fixtures and set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the
+example tests that start a core are skipped. The script needs `cargo` on
+`PATH` and copies the core to `core/target/fixtures`, where a plain
+`cargo build` does not replace it. Unset the variable before you rebuild.
+Then run the library, repository script and example suites:
 
 ```sh
-cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
-export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core"
+export AGENT_SUBPROCESS_CORE_PATH="$(python sdks/python/tests/_binaries.py debug-core)"
 python -m unittest discover -s sdks/python/tests
 python -m unittest discover -s tests
 python scripts/check_examples.py

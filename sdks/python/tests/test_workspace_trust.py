@@ -11,7 +11,7 @@ from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import fake_core, needs_debug_core, real_core
+from _binaries import fake_core, needs_debug_core, real_core, require_schema_fixtures
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
 from _repository import REPOSITORY
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
@@ -351,6 +351,10 @@ def make_trust_profile(path, *, extra_windows_ace="", admin_owner=False):
 
 class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     """Run trust maintenance through the actual Rust transaction and native adapters."""
+
+    @classmethod
+    def setUpClass(cls):
+        require_schema_fixtures()
 
     def setUp(self):
         temporary = workspace_directory()
