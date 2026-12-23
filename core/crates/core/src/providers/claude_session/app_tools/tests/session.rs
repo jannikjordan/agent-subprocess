@@ -3,11 +3,11 @@
 use super::*;
 
 /// Send each step's command once its event arrived. `touch` creates a file.
-async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
+pub(super) async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
     chat_with(fake, json!({}), steps).await
 }
 
-async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
+pub(super) async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
     process::start_test_spawner();
     let mut request = fake.request.clone();
     for key in [
@@ -128,7 +128,7 @@ fn poll() -> Value {
     expect("mcp_status")["expect"].clone()
 }
 
-fn prompt(text: &str) -> Value {
+pub(super) fn prompt(text: &str) -> Value {
     json!({"expect":{"type":"user", "message":{"content":text}}, "defer":[poll()]})
 }
 
@@ -142,12 +142,12 @@ fn settled(id: &str) -> Value {
         {"type":"tool_result", "tool_use_id":id, "content":"pong"}]}}})
 }
 
-fn send(text: &str) -> Value {
+pub(super) fn send(text: &str) -> Value {
     json!({"type":"send", "text":text})
 }
 
 /// Attest a session, then play the turns.
-fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
+pub(super) fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
     let mut script = starting();
     script.push(response(json!({"mcpServers":[server("connected")]})));
     let fake = Fake::new(script);
@@ -180,7 +180,7 @@ fn interrupted() -> Value {
         "capture":{"id":"/request_id"}, "defer":[poll()]})
 }
 
-fn session_result() -> Value {
+pub(super) fn session_result() -> Value {
     let mut frame = result();
     frame["send"]["uuid"] = json!(codec::PromptIds::default().next());
     frame
@@ -951,7 +951,7 @@ async fn app_tools_session_accepts_more_informational_records_than_a_run() {
 }
 
 /// Two servers expose ping. Claude deliberately uses the same RPC ID for both.
-fn named_servers(interactive: bool, lost: bool) -> Fake {
+pub(super) fn named_servers(interactive: bool, lost: bool) -> Fake {
     let second = "other-server";
     let mut script = starting();
     let mut handshake = script[1..7].to_vec();

@@ -630,7 +630,8 @@ def render_rust(data: dict) -> str:
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
     for registry in ("app_tools_routes", "app_tools_session_routes",
-                     "app_tools_multi_server_routes", "app_tools_multi_server_session_routes"):
+                     "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
+                     "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
         routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes(registry))
         lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")

@@ -32,6 +32,8 @@
   ],
   "app_tools_multi_server_routes": [],
   "app_tools_multi_server_session_routes": [],
+  "app_tools_system_prompt_routes": [],
+  "app_tools_system_prompt_session_routes": [],
   "macos_installer_routes": [
     {"provider": "claude", "receipt": "2026-12-22 macOS 26.6.1 arm64, candidate c4e1c5a3, fresh install 2.1.354, repeat installer_no_change, update 2.1.353 to 2.1.354, signed out in all rows"},
     {"provider": "codex", "receipt": "2026-12-22 macOS 26.6.1 arm64, candidate c4e1c5a3, fresh install 0.179.0, repeat installer_no_change, update 0.178.0 to 0.179.0, signed out and selected by a new login shell in all rows"}

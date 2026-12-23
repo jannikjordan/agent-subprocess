@@ -239,13 +239,40 @@ def validate_max_turns(value: object) -> None:
         raise RunSettingError("invalid_request", f"max_turns must be an integer from 1 to {_tables.MAX_TURNS}.")
 
 
+def _refuse_app_settings(request):
+    """Refuse settings of the app profile under any other one."""
+    from ._models import RunSettingError
+
+    if request.app_tools is not None:
+        raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+    if request.system_prompt is not None:
+        raise RunSettingError("unsupported_setting", 'system_prompt requires permissions="app_tools".')
+
+
+def _check_system_prompt(text):
+    """Check the app's replacement for Claude's default prompt without repeating it."""
+    from ._models import RunSettingError
+
+    try:
+        valid = text is None or (
+            type(text) is str and bool(text.strip()) and "\0" not in text
+            and len(text.encode()) <= MAX_SYSTEM_PROMPT_BYTES
+        )
+    except UnicodeEncodeError:
+        valid = False
+    if not valid:
+        raise RunSettingError(
+            "invalid_request",
+            "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
+        )
+
+
 def app_tools_config(request):
     """Validate the app profile before preparing its wire fields."""
     from ._models import RunSettingError
 
     if request.permissions != "app_tools":
-        if request.app_tools is not None:
-            raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+        _refuse_app_settings(request)
         return None
     if request.max_turns is not None:
         validate_max_turns(request.max_turns)
@@ -261,7 +288,9 @@ def app_tools_config(request):
             or request.approval_timeout_seconds is not None or request.output_schema is not None
             or request.reports is not None or request.answer_deltas is not False):
         raise RunSettingError("unsupported_setting", "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.")
-    return _app_tools_server_config(request.app_tools)
+    config = _app_tools_server_config(request.app_tools)
+    _check_system_prompt(request.system_prompt)
+    return config
 
 
 def session_launch_config(request):
@@ -269,8 +298,7 @@ def session_launch_config(request):
     from ._models import RunSettingError
 
     if request.permissions != "app_tools":
-        if request.app_tools is not None:
-            raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+        _refuse_app_settings(request)
         if request.permissions == "user_cli" and request.workspace_trusted is not True:
             raise RunSettingError(
                 "invalid_request",
@@ -292,10 +320,18 @@ def session_launch_config(request):
     fields = _app_tools_server_config(request.app_tools)
     if fields.pop("native_tools"):
         raise RunSettingError("unsupported_setting", "A Claude app_tools session offers only app tools. Omit native_tools.")
+    _check_system_prompt(request.system_prompt)
     return fields
 
 
 APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
+APP_TOOLS_SYSTEM_PROMPT = "app_tools_system_prompt"
+MAX_SYSTEM_PROMPT_BYTES = 16 * 1024
+# Parts of the app profile with live evidence of their own.
+_APP_TOOLS_PARTS = {
+    APP_TOOLS_MULTI_SERVER: 'Named app servers require permissions="app_tools".',
+    APP_TOOLS_SYSTEM_PROMPT: 'A system prompt requires permissions="app_tools".',
+}
 
 
 def app_server_name(name):
@@ -584,7 +620,7 @@ def freeze_facts(raw: dict) -> tuple:
                 raise ValueError()
             parsed.update(evidence=tuple(facts["evidence"]), minimum_version=facts.get("minimum_version"),
                           ephemeral_error=None if error is None else (error["code"], error["message"]))
-        for feature in ("app_tools", APP_TOOLS_MULTI_SERVER):
+        for feature in ("app_tools", *_APP_TOOLS_PARTS):
             app = facts.get(feature)
             if app is None:
                 continue
@@ -680,7 +716,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             reason = "unqualified_platform"
             if info.provider != "claude":
                 problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
-            elif retention != "ephemeral" or set(selected) - {APP_TOOLS_MULTI_SERVER} or native_tools or approval_mode != "ask":
+            elif retention != "ephemeral" or set(selected) - set(_APP_TOOLS_PARTS) or native_tools or approval_mode != "ask":
                 problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
             elif not all(item in hello for item in (*required, bit)):
                 problem, reason = f"Upgrade the SDK and bundled core together for {bit} support.", "worker"
@@ -696,7 +732,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
             )
 
-        return app_status("app_tools", base_bit), app_status(APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER)
+        prompt = (app_status(APP_TOOLS_SYSTEM_PROMPT, APP_TOOLS_SYSTEM_PROMPT),) if APP_TOOLS_SYSTEM_PROMPT in selected else ()
+        return (app_status("app_tools", base_bit), app_status(APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER), *prompt)
 
     def admission_status(name):
         combination = set(selected) | {name}
@@ -932,11 +969,11 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
-        if name == APP_TOOLS_MULTI_SERVER:
+        if name in _APP_TOOLS_PARTS:
             if name in selected:
                 checks.append(FeatureStatus(
                     name, False, "unsupported_setting",
-                    'Named app servers require permissions="app_tools".',
+                    _APP_TOOLS_PARTS[name],
                     reason="unsupported_route", live_verified=False,
                 ))
             continue

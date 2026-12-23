@@ -1006,6 +1006,29 @@ once per server and once per allowed tool. Set the native read allowlist on the 
 run. Leave each nested `native_tools` empty. The `app_tools_multi_server`
 feature status requires separate live evidence for each platform and operation.
 
+Set `system_prompt` on the request to give Claude the app's own instructions.
+It works with both server configurations and only with
+`permissions="app_tools"`; other profiles refuse it with
+`unsupported_setting`. Supply 1 byte to 16 KiB of UTF-8 text. Blank text and
+NUL characters return `invalid_request`.
+
+- The text replaces Claude's default system prompt. The CLI still adds a
+  line of its own that identifies the agent, and managed settings still apply.
+- The core writes the text to a private temporary file that only the worker
+  account can access and passes its path with `--system-prompt-file`. It
+  removes the file after Claude exits.
+- The text stays out of the process arguments, events, errors and `repr`.
+  The model reads it and can repeat it in an answer, so keep secrets out.
+- Claude Code treats a line containing only
+  `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` as a cache marker
+  ([CLI reference](https://code.claude.com/docs/en/cli-reference)).
+
+The prompt is guidance for the model. The tool allowlists and the app's own
+checks remain the permission boundary. Check availability with
+`feature_status(..., selected=("app_tools_system_prompt",))`. It requires
+separate live evidence for each platform and operation. A request with named
+servers and a system prompt needs both.
+
 The core guarantees this boundary:
 
 - The core forwards only allowlisted app tools.
@@ -1087,7 +1110,7 @@ Use `SessionRequest(permissions="app_tools", session="ephemeral", app_tools=...)
 with Claude and the same server configuration as the run profile. Omit workspace trust,
 approval, environment passthrough, title, resume and native tool settings.
 The session reports `approval_mode="ask"` and emits no approval requests.
-App servers live across turns. Check
+App servers live across turns, and a `system_prompt` applies to every turn. Check
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
 on the worker's Claude inventory before opening. The profile is available on
 macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own

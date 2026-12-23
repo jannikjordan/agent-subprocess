@@ -20,10 +20,11 @@ use crate::claims::Store;
 use crate::compat::{HelpCache, Installation};
 use crate::failure::{Failure, Result};
 use crate::platform;
+use crate::platform::schema_file::{PrivateFile, SYSTEM_PROMPT_FILE};
 use crate::process::{self, Spec, Stop};
 use crate::protocol::{ModelSelection, RunEvent, RunFrame, Writer};
 use crate::providers::{
-    CLAUDE_READ_TOOLS, Decoder, EventKind, Launch, Permission, Provider, Session,
+    CLAUDE_READ_TOOLS, Decoder, EventKind, FileOperand, Launch, Permission, Provider, Session,
 };
 use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
 use crate::tool_inventory::ToolInventory;
@@ -68,6 +69,8 @@ fn max_ignored() -> u32 {
 }
 const SERVER: &str = "app";
 pub(crate) const MULTI_SERVER: &str = "app_tools_multi_server";
+pub(crate) const SYSTEM_PROMPT: &str = "app_tools_system_prompt";
+const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 /// Bounds the app command line and the tool list in Claude's arguments.
 const MAX_LAUNCH_BYTES: usize = 8192;
 /// JSON can spell one byte with six. Any config within the launch limit fits.
@@ -89,6 +92,36 @@ pub(crate) struct Config {
     servers: Vec<(String, ServerConfig)>,
     native_tools: Vec<String>,
     named: bool,
+    system_prompt: Option<SystemPrompt>,
+}
+
+/// App text that replaces Claude's default prompt. It reaches Claude in a
+/// private file only.
+struct SystemPrompt(String);
+
+impl std::fmt::Debug for SystemPrompt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SystemPrompt")
+    }
+}
+
+impl SystemPrompt {
+    fn parse(value: &Value) -> std::result::Result<Self, Failure> {
+        value
+            .as_str()
+            .filter(|text| {
+                text.len() <= MAX_SYSTEM_PROMPT_BYTES
+                    && !text.contains('\0')
+                    && !text.chars().all(crate::operation::is_python_space)
+            })
+            .map(|text| Self(text.to_owned()))
+            .ok_or_else(|| {
+                Failure::new(
+                    "invalid_request",
+                    "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
+                )
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +166,15 @@ impl Config {
             native_tools: std::mem::take(&mut server.native_tools),
             servers: vec![(SERVER.into(), server)],
             named: false,
+            system_prompt: None,
+        }
+    }
+
+    fn needs(&self, route: Route) -> Needs {
+        Needs {
+            route,
+            named: self.named,
+            system_prompt: self.system_prompt.is_some(),
         }
     }
 
@@ -209,13 +251,7 @@ fn server_error(active: bool) -> Failure {
 
 pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<Config>, Failure> {
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
-        return if frame.contains_key("app_tools") {
-            Err(unsupported(
-                "app_tools config requires permissions=\"app_tools\".",
-            ))
-        } else {
-            Ok(None)
-        };
+        return outside_profile(frame);
     }
     if frame.contains_key(crate::turn_limit::FEATURE) {
         return Err(crate::turn_limit::unsupported(
@@ -263,13 +299,7 @@ pub(crate) fn session_config(
     frame: &Map<String, Value>,
 ) -> std::result::Result<Option<Config>, Failure> {
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
-        return if frame.contains_key("app_tools") {
-            Err(unsupported(
-                "app_tools config requires permissions=\"app_tools\".",
-            ))
-        } else {
-            Ok(None)
-        };
+        return outside_profile(frame);
     }
     require_claude(Some(provider))?;
     let incompatible = [
@@ -298,6 +328,21 @@ pub(crate) fn session_config(
         ));
     }
     Ok(Some(config))
+}
+
+/// Refuse settings of this profile under any other one.
+fn outside_profile(frame: &Map<String, Value>) -> std::result::Result<Option<Config>, Failure> {
+    if frame.contains_key("app_tools") {
+        return Err(unsupported(
+            "app_tools config requires permissions=\"app_tools\".",
+        ));
+    }
+    if frame.contains_key("system_prompt") {
+        return Err(unsupported(
+            "system_prompt requires permissions=\"app_tools\".",
+        ));
+    }
+    Ok(None)
 }
 
 fn require_claude(provider: Option<Provider>) -> std::result::Result<(), Failure> {
@@ -329,7 +374,7 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
         Single(ServerConfig),
         Named(NamedConfig),
     }
-    let config = match serde_json::from_str(raw).map_err(|_| bad_config())? {
+    let mut config = match serde_json::from_str(raw).map_err(|_| bad_config())? {
         Input::Single(server) => Config::single(server),
         Input::Named(NamedConfig {
             servers,
@@ -347,6 +392,7 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
                 servers,
                 native_tools,
                 named: true,
+                system_prompt: None,
             }
         }
     };
@@ -382,6 +428,10 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
     if launch_bytes > MAX_LAUNCH_BYTES {
         return Err(bad_config());
     }
+    config.system_prompt = frame
+        .get("system_prompt")
+        .map(SystemPrompt::parse)
+        .transpose()?;
     Ok(config)
 }
 
@@ -395,7 +445,12 @@ fn same_names(actual: &[String], expected: &[String]) -> bool {
         && distinct(actual)
 }
 
-fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch {
+/// Build the launch and the operand for the system prompt file, if one is needed.
+fn launch(
+    config: &Config,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> (Launch, Option<FileOperand>) {
     let base = crate::providers::claude_launch(
         Permission::PromptOnly,
         model,
@@ -436,7 +491,12 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
             _ => args.push(arg),
         }
     }
-    Launch::new(&[], args)
+    let mut launch = Launch::new(&[], args);
+    let prompt = config
+        .system_prompt
+        .is_some()
+        .then(|| launch.add_system_prompt_file());
+    (launch, prompt)
 }
 
 /// A run and a session qualify with their own live evidence.
@@ -446,43 +506,68 @@ pub(crate) enum Route {
     Session,
 }
 
+/// What a request uses of the profile. Every part needs its own live evidence.
+#[derive(Clone, Copy)]
+pub(crate) struct Needs {
+    pub(crate) route: Route,
+    pub(crate) named: bool,
+    pub(crate) system_prompt: bool,
+}
+
 fn minimum(
     provider: Provider,
     platform: platform::Platform,
     machine: &str,
-    route: Route,
-    named: bool,
+    needs: Needs,
 ) -> std::result::Result<[u32; 3], Failure> {
+    use crate::run_rules::table;
     require_claude(Some(provider))?;
-    crate::evidence::app_tools_minimum(platform, machine, route == Route::Session, named)
-        .ok_or_else(|| {
-            unsupported(match (route, named) {
-                (_, true) => "Claude app_tools_multi_server is pending live qualification on this worker platform.",
-                (Route::Run, false) => {
-                    "Claude app_tools is pending live qualification on this worker platform."
-                }
-                (Route::Session, false) => {
-                    "Claude app_tools sessions are pending live qualification on this worker platform."
-                }
-            })
-        })
+    let (base, named, system_prompt) = match needs.route {
+        Route::Run => (
+            table::APP_TOOLS_ROUTES,
+            table::APP_TOOLS_MULTI_SERVER_ROUTES,
+            table::APP_TOOLS_SYSTEM_PROMPT_ROUTES,
+        ),
+        Route::Session => (
+            table::APP_TOOLS_SESSION_ROUTES,
+            table::APP_TOOLS_MULTI_SERVER_SESSION_ROUTES,
+            table::APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES,
+        ),
+    };
+    let mut minimum = [0; 3];
+    for (needed, registry, pending) in [
+        (needs.named, named, "Claude app_tools_multi_server is pending live qualification on this worker platform."),
+        (needs.system_prompt, system_prompt, "Claude app_tools_system_prompt is pending live qualification on this worker platform."),
+        (true, base, match needs.route {
+            Route::Run => "Claude app_tools is pending live qualification on this worker platform.",
+            Route::Session => "Claude app_tools sessions are pending live qualification on this worker platform.",
+        }),
+    ] {
+        if needed {
+            let version = crate::evidence::app_tools_minimum(platform, machine, registry)
+                .ok_or_else(|| unsupported(pending))?;
+            minimum = minimum.max(version);
+        }
+    }
+    Ok(minimum)
 }
 
-pub(crate) fn requirements() -> Launch {
-    let example = Config::single(ServerConfig {
+fn requirements(needs: Needs) -> Launch {
+    let mut example = Config::single(ServerConfig {
         command: String::new(),
         args: Vec::new(),
         allowed_tools: vec!["ping".into()],
         native_tools: Vec::new(),
     });
-    launch(&example, Some("haiku"), Some("low"))
+    example.system_prompt = needs.system_prompt.then(|| SystemPrompt(String::new()));
+    launch(&example, Some("haiku"), Some("low")).0
 }
 
 /// Select a CLI that supports the whole launch and meets the minimum version.
 #[allow(clippy::too_many_arguments)]
 async fn installation<'a>(
     provider: Provider,
-    (route, named): (Route, bool),
+    needs: Needs,
     platform: platform::Platform,
     executable: Option<&[String]>,
     (run, inventory_help): (&Launch, Option<HelpCache>),
@@ -490,7 +575,7 @@ async fn installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let minimum = minimum(provider, platform, platform::machine(), route, named)?;
+    let minimum = minimum(provider, platform, platform::machine(), needs)?;
     let account = crate::auth::account_launch(provider, probe)?;
     let inventory = inventory_help.is_some();
     let installation = crate::operation::select_installation(
@@ -518,14 +603,14 @@ async fn installation<'a>(
 
 pub(crate) async fn discovery(
     provider: Provider,
-    (route, named): (Route, bool),
+    needs: Needs,
     platform: platform::Platform,
     executable: Option<&[String]>,
     help: HelpCache,
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
-    let minimum = minimum(provider, platform, platform::machine(), route, named);
+    let minimum = minimum(provider, platform, platform::machine(), needs);
     let probe = async {
         minimum.clone()?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
@@ -536,10 +621,10 @@ pub(crate) async fn discovery(
                     let probe = crate::operation::probe_directory(provider)?;
                     installation(
                         provider,
-                        (route, named),
+                        needs,
                         platform,
                         executable,
-                        (&requirements(), Some(help)),
+                        (&requirements(needs), Some(help)),
                         probe.path(),
                         stop,
                         deadline,
@@ -557,11 +642,12 @@ pub(crate) async fn discovery(
     })
 }
 
-/// A checked CLI, its bound store and the launch for one app process.
+/// The command of a checked CLI and its bound store for one app process.
 struct Prepared {
-    executable: Vec<OsString>,
+    command: Vec<OsString>,
     store: Store,
-    launch: Launch,
+    /// The command names this file. Keep it until Claude has exited.
+    system_prompt: Option<PrivateFile>,
 }
 
 /// Check the CLI, the store and the subscription before anything starts.
@@ -579,11 +665,11 @@ async fn prepare(
     let platform = crate::operation::check_platform()?;
     let (model, effort) = (selection.model.as_deref(), selection.effort.as_deref());
     crate::providers::validate_model_effort(provider, model, effort)?;
-    let launch = launch(config, model, effort);
+    let (launch, operand) = launch(config, model, effort);
     let probe = crate::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
         provider,
-        (route, config.named),
+        config.needs(route),
         platform,
         executable,
         (&launch, None),
@@ -612,10 +698,20 @@ async fn prepare(
         &store,
     )
     .await?;
+    let mut command = process::command(&installation.argv, launch.argv());
+    let system_prompt = match (&config.system_prompt, operand) {
+        (Some(prompt), Some(operand)) => {
+            let file = PrivateFile::new(&SYSTEM_PROMPT_FILE, cwd, prompt.0.as_bytes())?;
+            let path = file.path_for_launch()?.as_os_str();
+            operand.bind(&mut command[installation.argv.len()..], path);
+            Some(file)
+        }
+        _ => None,
+    };
     Ok(Prepared {
-        executable: installation.argv,
+        command,
         store,
-        launch,
+        system_prompt,
     })
 }
 
@@ -723,15 +819,16 @@ pub(crate) async fn run(
     request: &RunFrame,
     config: &Config,
     cwd: &Path,
-    decoder: &mut Decoder,
+    // The caller drops the file after it has settled every process of the run.
+    (decoder, private_file): (&mut Decoder, &mut Option<PrivateFile>),
     writer: &Writer,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
     let Prepared {
-        executable,
+        command,
         store,
-        launch,
+        system_prompt,
     } = prepare(
         request.provider,
         Route::Run,
@@ -743,11 +840,12 @@ pub(crate) async fn run(
         deadline,
     )
     .await?;
+    *private_file = system_prompt;
     let startup = deadline.min(Instant::now() + startup_budget());
     let fence = Fence::new(stop.clone(), deadline);
     // Whether the server was already lost when Claude's exchange ended.
     let lost = Cell::new(false);
-    let (executable, launch, store, fence, lost) = (&executable, &launch, &store, &fence, &lost);
+    let (command, store, fence, lost) = (&command, &store, &fence, &lost);
     let claude = |links| async move {
         let (relay, replies) = connect(config, fence, links, stop, startup).await?;
         verify_store(store, startup).await?;
@@ -771,7 +869,7 @@ pub(crate) async fn run(
             replies,
         };
         let spec = Spec {
-            argv: process::command(executable, launch.argv()),
+            argv: command.clone(),
             cwd: cwd.to_owned(),
             env: process::restricted_environment(),
             label: hook_label!("run"),

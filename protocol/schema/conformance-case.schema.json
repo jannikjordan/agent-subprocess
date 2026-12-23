@@ -725,6 +725,7 @@
         "images": {"$ref": "run.schema.json#/properties/images"},
         "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
         "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
+        "system_prompt": {"$ref": "run.schema.json#/properties/system_prompt"},
         "native_tools": {"type": "array", "items": {"type": "string"}},
         "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {
@@ -1271,6 +1272,7 @@
         "interactive_ephemeral",
         "interactive_app_tools",
         "app_tools_multi_server",
+        "app_tools_system_prompt",
         "output_schema",
         "reports",
         "answer_deltas",

@@ -1645,6 +1645,14 @@ Record passing receipts per OS and architecture under
 `app_tools_multi_server_routes` and `app_tools_multi_server_session_routes`.
 These registries start empty.
 
+An app system prompt qualifies separately too. The rows
+`test_run_system_prompt` and `test_session_system_prompt` put one codeword in
+the prompt and another in the workspace's `CLAUDE.md` and `AGENTS.md`. The
+answer has to name only the first, also on the second turn of a session, and
+the private file has to be gone afterwards. The run row repeats the check with
+named servers. Record passing receipts under `app_tools_system_prompt_routes`
+and `app_tools_system_prompt_session_routes`. These registries start empty.
+
 ## Claude app tool sessions
 
 Qualify sessions independently from one-shot runs. On each OS and architecture,

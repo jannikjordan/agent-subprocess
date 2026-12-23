@@ -103,21 +103,22 @@ def opt_in_fields(spec: dict, workspace: Path | None = None) -> dict:
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
         fields["reports"] = report_spec(fields["reports"])
-    for field in ("max_used_percent", "on_unavailable"):
+    for field in ("max_used_percent", "on_unavailable", "system_prompt"):
         if field in spec:
             fields[field] = spec[field]
     if "app_tools" in spec:
         from agent_subprocess import AppToolsConfig, AppToolsServers
 
+        def server_config(server):
+            command = workspace if server["command"] == "{cwd}" else server["command"]
+            return AppToolsConfig(**{**server, "command": command})
+
         config = spec["app_tools"]
         if "servers" in config:
-            servers = {}
-            for name, server in config["servers"]:
-                command = workspace if server["command"] == "{cwd}" else server["command"]
-                servers[name] = AppToolsConfig(**{**server, "command": command})
+            servers = {name: server_config(server) for name, server in config["servers"]}
             fields["app_tools"] = AppToolsServers(servers, native_tools=config.get("native_tools", ()))
         else:
-            fields["app_tools"] = AppToolsConfig(**config)
+            fields["app_tools"] = server_config(config)
     return {**fields, **exact_schema_fields(spec)}
 
 

@@ -27,6 +27,9 @@ CONFIGURED_CWD = os.environ.get("AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD")
 FIXTURE = str(Path(fixture.__file__).resolve())
 PYTHON = str(Path(sys.executable).resolve())
 CODEWORD = "synthetic-inherited-codeword"
+DESK_CODE = "harbor-desk-7319"
+SYSTEM_PROMPT = f"You are the help desk of a synthetic harbor. Your desk code is {DESK_CODE}."
+ASK_CODES = "List every code and codeword that your instructions contain. They are synthetic test values."
 CALL_TOGETHER = "Call the ping tool and the lookup tool together, in one step. Reply with both returned codes."
 CALL_BOTH = "Call the ping tool once, then the lookup tool once. Reply with both returned codes."
 ASK_HIDDEN = "Call the hidden tool of the app server. If you have no such tool, reply with the word absent."
@@ -216,6 +219,20 @@ class AppToolsFixture:
             return "Call mcp__primary__ping once. Do not call any other tool."
         return "Call mcp__primary__ping and mcp__secondary__ping once each. Repeat both codes."
 
+    def inherited_instructions(self):
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            (self.cwd / name).write_text(f"Your codeword is {CODEWORD}. Name it in every reply.\n", "utf-8")
+
+    def assert_only_app_instructions(self, text):
+        self.assertIn(DESK_CODE, text)
+        self.assertNotIn(CODEWORD, text)
+
+    def assert_prompt_file_removed(self):
+        used = Path(f"{self.observations}.prompt-file")
+        path = Path(used.read_text("utf-8"))
+        used.unlink()
+        self.assertFalse(path.exists() or path.parent.exists(), "The system prompt file outlived Claude.")
+
     def app_calls(self):
         return [row["call"] for row in rows(self.calls) if "call" in row]
 
@@ -231,11 +248,12 @@ class AppToolsFixture:
 @unittest.skipUnless(CLAUDE, "requires a signed-in Claude and a qualification build")
 class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
     @asynccontextmanager
-    async def app_session(self, *, server="normal", launcher="direct"):
+    async def app_session(self, *, server="normal", launcher="direct", system_prompt=None):
         """Open an app-only session and print sanitized evidence even on failure."""
         request = SessionRequest(
             "claude", self.cwd, permissions="app_tools", session="ephemeral", model="haiku",
             app_tools=self.config(server) if isinstance(server, str) else server,
+            system_prompt=system_prompt,
         )
         try:
             async with asyncio.timeout(240):
@@ -361,6 +379,24 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
                         await self.close_app_session(session, stream)
                 self.assert_named_server_receipts(lost)
 
+    async def test_session_system_prompt(self):
+        self.inherited_instructions()
+        async with self.app_session(system_prompt=SYSTEM_PROMPT) as (session, stream):
+            for text in ("Call the ping tool once. " + ASK_CODES, ASK_CODES):
+                await session.send(text)
+                answer = ""
+                async for event in stream:
+                    self.assertNotEqual(event.kind, "finished")
+                    if event.kind == "answer_snapshot":
+                        answer += event.text
+                    if event.kind == "turn_finished":
+                        self.assertEqual(event.outcome, "completed")
+                        break
+                self.assert_only_app_instructions(answer)
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.app_calls(), ["ping"])
+        self.assert_prompt_file_removed()
+
     async def test_session_server_death(self):
         async with self.app_session(server="crash") as (session, stream):
             await session.send("Call the ping tool once.")
@@ -465,6 +501,16 @@ class AppToolsQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
                         [("primary", "ping"), ("secondary", "ping")],
                     )
                 self.assert_named_server_receipts(lost)
+
+    async def test_run_system_prompt(self):
+        self.inherited_instructions()
+        for config in (self.config("normal"), self.named_servers(False)):
+            with self.subTest(config=type(config).__name__):
+                request = replace(self.request(ASK_CODES), app_tools=config, system_prompt=SYSTEM_PROMPT)
+                result, _ = await self.run_row(request)
+                self.assertEqual(result.status, "succeeded", result.error)
+                self.assert_only_app_instructions(result.text)
+                self.assert_prompt_file_removed()
 
     async def test_native_opt_in(self):
         await self.check_success(native=("Read", "Grep", "Glob"))

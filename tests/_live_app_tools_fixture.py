@@ -35,6 +35,7 @@ FIELDS = frozenset((
 ))
 TOOLS = ("ping", "lookup", "hidden")
 PROMPT_MARKER = "synthetic-wire-marker"
+PROMPT_FLAG = "--system-prompt-file"
 
 
 def shape(value):
@@ -257,6 +258,10 @@ def launch(observations, mode, command, arguments):
     if "--input-format" not in arguments:
         return subprocess.run([*command, *arguments], check=False).returncode
     append(observations, {"session": True})
+    if PROMPT_FLAG in arguments:
+        # The row checks later that this file is gone. The path is never printed.
+        with open(observations + ".prompt-file", "w", encoding="utf-8") as output:
+            output.write(arguments[arguments.index(PROMPT_FLAG) + 1])
     environment = dict(os.environ)
     if mode == "wire":
         sink = LocalSink(("127.0.0.1", 0), Sink)

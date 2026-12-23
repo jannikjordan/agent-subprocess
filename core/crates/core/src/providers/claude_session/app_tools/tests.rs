@@ -6,8 +6,14 @@ use std::path::PathBuf;
 
 mod relay;
 mod session;
+mod system_prompt;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
+const BASE_RUN: Needs = Needs {
+    route: Route::Run,
+    named: false,
+    system_prompt: false,
+};
 const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 
 struct Fake {
@@ -1002,7 +1008,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                 fake.environment(),
                 discovery(
                     Provider::Claude,
-                    (Route::Run, false),
+                    BASE_RUN,
                     platform::current().unwrap(),
                     Some(&argv),
                     HelpCache::default(),
@@ -1619,14 +1625,16 @@ fn unqualified_platforms_are_refused_for_runs_and_sessions() {
                 "Claude app_tools sessions are pending live qualification on this worker platform.",
             ),
         ] {
-            let failure = minimum(Provider::Claude, platform, machine, route, false).unwrap_err();
+            let needs = Needs { route, ..BASE_RUN };
+            let failure = minimum(Provider::Claude, platform, machine, needs).unwrap_err();
             assert_eq!(failure.code, "unsupported_setting");
             assert_eq!(failure.message, message);
         }
     }
     for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
         for route in [Route::Run, Route::Session] {
-            assert!(minimum(Provider::Claude, platform, machine, route, false).is_ok());
+            let needs = Needs { route, ..BASE_RUN };
+            assert!(minimum(Provider::Claude, platform, machine, needs).is_ok());
         }
     }
 }

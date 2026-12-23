@@ -281,6 +281,7 @@ class SessionOperation:
             ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
             app_tools=self.request.permissions == "app_tools",
             app_tools_multi_server=isinstance(self.request.app_tools, AppToolsServers),
+            app_tools_system_prompt=self.request.system_prompt is not None,
         )
 
     def failure(self, error: RunError) -> Finished:

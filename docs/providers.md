@@ -1234,8 +1234,9 @@ has no app tools route.
 | Request | Run inventory flag | Interactive inventory flag |
 | --- | --- | --- |
 | Named servers via `AppToolsServers` | `app_tools_multi_server`, pending live evidence | `app_tools_multi_server`, pending live evidence |
+| App system prompt via `system_prompt` | `app_tools_system_prompt`, pending live evidence | `app_tools_system_prompt`, pending live evidence |
 
-Named servers require separate live evidence for each OS, architecture and
+Each row requires separate live evidence for each OS, architecture and
 operation. Check the flag under `permissions="app_tools"` and
 `session="ephemeral"` before opening the route.
 
@@ -1247,6 +1248,11 @@ Managed (admin) settings, including managed hooks, apply as in the CLI and
 run outside the relay. If the CLI reports that a managed setting blocks its
 MCP launch, the run fails with `managed_mcp_conflict`,
 `mcp_sideload_disabled` or `mcp_server_filtered`.
+
+With `system_prompt`, the launch adds `--system-prompt-file` and the path of a
+private temporary file. The CLI documents the flag, but its help names it only
+in prose. The core therefore looks for the declared `--system-prompt` option.
+A CLI without the file flag exits on the unknown option.
 
 The prompt waits for a completed MCP handshake through the core and a
 connected `mcp_status` reply with the exact tool list for every server. The core also polls
@@ -1263,6 +1269,9 @@ core itself is killed, the operating system decides what remains:
 | macOS | Nothing is killed. The app server sees its stdin close. A server that ignores EOF remains, and so can its descendants. |
 
 Let the app server exit when stdin closes.
+
+A killed core also leaves the private system prompt file in the temporary
+directory. Only the worker account can read it.
 
 ## Run tool inventory
 

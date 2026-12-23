@@ -18,6 +18,8 @@ Options:
   -r, --resume [value]
   -n, --name <name>
       --restricted is mentioned in a wrapped description
+  --system-prompt <prompt>
+      --restricted is mentioned in a wrapped description
   --system-prompt-snapshot <on|off>
       --restricted is mentioned in a wrapped description
   --append-system-prompt <prompt>

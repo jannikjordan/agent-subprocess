@@ -221,6 +221,8 @@ class RunRequest(_ModelSelection, _RunInput):
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
     The app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.
+    It also accepts `system_prompt`, up to 16 KiB of text that replaces
+    Claude's default system prompt.
     An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -247,6 +249,7 @@ class RunRequest(_ModelSelection, _RunInput):
     max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
     model_literal: bool = field(default=False, kw_only=True)
+    system_prompt: str | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -270,6 +273,8 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
 
     The default user_cli profile requires workspace_trusted=True. A fresh
     ephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.
+    That profile also accepts `system_prompt`, up to 16 KiB of text that
+    replaces Claude's default system prompt for the whole session.
     """
 
     workspace_trusted: bool = False
@@ -288,6 +293,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     approval_policy: Literal["auto_approve", "auto_deny"] | None = None
     native_tools: tuple[str, ...] | list[str] = ()
     app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False)
+    system_prompt: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)

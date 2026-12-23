@@ -92,6 +92,8 @@ impl Adapter for AppSession {
             move |controls, events, stop| {
                 let run = async move {
                     let outcome = self.run(&settings, startup, controls, events, stop).await;
+                    // Claude has exited, so nothing reads the prompt file again.
+                    drop(self.prepared);
                     outcome.and(self.profiles.cleanup().map_err(Error::from))
                 };
                 // The worker is a task of its own.
@@ -140,7 +142,7 @@ impl AppSession {
                 activity: reported,
             };
             let spec = Spec {
-                argv: process::command(&self.prepared.executable, self.prepared.launch.argv()),
+                argv: self.prepared.command.clone(),
                 cwd: cwd.to_owned(),
                 env: settings.environment.clone(),
                 label: hook_label!("session"),

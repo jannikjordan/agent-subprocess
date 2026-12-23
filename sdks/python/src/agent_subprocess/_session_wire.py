@@ -7,7 +7,7 @@ from typing import Any
 
 from . import _protocol_tables as tables
 from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
-from ._run_rules import APP_TOOLS_MULTI_SERVER, app_server_name
+from ._run_rules import APP_TOOLS_MULTI_SERVER, APP_TOOLS_SYSTEM_PROMPT, app_server_name
 from ._wire import (
     CANCEL_FRAME as _CANCEL_FRAME,
     ByMember,
@@ -133,6 +133,8 @@ def encode_open_session(
         frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
     else:
         frame["app_tools"] = app_tools
+        if request.system_prompt is not None:
+            frame["system_prompt"] = request.system_prompt
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,
@@ -501,6 +503,7 @@ class SessionFrames:
         self, session_ref: str, provider: Provider, *, approval_mode: str = "ask",
         ephemeral: bool = False, policy: bool = False, configured_run: bool = False,
         app_tools: bool = False, app_tools_multi_server: bool = False,
+        app_tools_system_prompt: bool = False,
     ):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
@@ -508,6 +511,10 @@ class SessionFrames:
         self._policy = policy
         self._app_tools = app_tools
         self._app_tools_multi_server = app_tools_multi_server
+        self._app_tools_parts = (
+            (APP_TOOLS_MULTI_SERVER, app_tools_multi_server),
+            (APP_TOOLS_SYSTEM_PROMPT, app_tools_system_prompt),
+        )
         self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
         self._greeted = False
         self._finished = False
@@ -551,8 +558,9 @@ class SessionFrames:
                 raise WireError("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
             if self._app_tools and APP_TOOLS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support app_tools sessions.")
-            if self._app_tools_multi_server and APP_TOOLS_MULTI_SERVER not in hello.features:
-                raise WireError("unsupported_setting", "The core does not support app_tools_multi_server sessions.")
+            for name, needed in self._app_tools_parts:
+                if needed and name not in hello.features:
+                    raise WireError("unsupported_setting", f"The core does not support {name} sessions.")
             check_permission_modes(self._approval_mode, hello.features)
             if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")

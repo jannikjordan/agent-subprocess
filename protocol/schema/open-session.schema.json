@@ -26,7 +26,7 @@
   },
   "else": {
     "required": ["workspace_trusted", "approval_mode"],
-    "not": {"required": ["app_tools"]}
+    "not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["system_prompt"]}]}
   },
   "properties": {
     "app_tools": {
@@ -34,6 +34,7 @@
       "properties": {"native_tools": {"maxItems": 0}},
       "description": "App-owned stdio servers. Requires interactive_app_tools in hello.features."
     },
+    "system_prompt": {"$ref": "run.schema.json#/properties/system_prompt"},
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {
       "description": "Omit for manual approval. Interactive support requires a passing provider and OS evidence row for auto_deny in fresh ephemeral ask sessions.",
