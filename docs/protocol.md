@@ -261,7 +261,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.13.1","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.14.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -721,7 +721,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](#provider-inventory) |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.13.1","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.14.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1894,8 +1894,8 @@ the existing run lifecycle.
   `usage_headroom` and takes precedence over a missing window.
 - `images` is a nonempty ordered array of closed objects with a
   `data` string containing canonical padded base64. The SDK omits an
-  empty tuple. Duplicate members and invalid envelopes fail before
-  routing. The frame limit includes the newline, deadline slot and any
+  empty tuple. Both providers use the same frame. Duplicate members and
+  invalid envelopes fail before routing. The frame limit includes the newline, deadline slot and any
   negotiated extension.
 - `finished.result.image_cleanup_error` is a closed object containing
   `code: "image_cleanup_failed"` and either `reason: "process_unsettled"`

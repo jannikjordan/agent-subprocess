@@ -214,7 +214,7 @@ pub(crate) struct GuardedTurn {
 
 impl GuardedTurn {
     pub(crate) fn new(policy: Policy, prompt: &str) -> Self {
-        let id = super::codec::PromptIds::default().next();
+        let id = crate::providers::session_events::PromptIds::default().next();
         Self {
             policy,
             prompt: line(&user(&id, true, &json!([{"type":"text","text":prompt}]))),

@@ -14,16 +14,25 @@ their build identity manifest and prints one VARIABLE=path line per binary.
 --github-env exports those variables and AGENT_SUBPROCESS_FIXTURES_MANIFEST
 to later steps, which then run in required mode (docs/sdk-conformance.md
 S1).
+
+Built binaries are copied to `fixtures` next to cargo's `debug` directory:
+a plain `cargo build` or `cargo test` replaces the ones in `debug`, with a
+core that lacks the schema-fixtures feature.
 """
 
 import argparse
+import asyncio
+import filecmp
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from _repository import REPOSITORY
 
@@ -92,6 +101,59 @@ def real_core() -> Path:
             raise RuntimeError("The release smoke's installed package bundles no core.")
         return path
     return debug_core()
+
+
+def require_schema_fixtures() -> None:
+    """Fail with the build command if the debug core lacks the schema-fixtures feature.
+
+    A configured core can be any build. Only one with the feature accepts a
+    synthetic CLI for workspace trust, so a test class calls this once
+    instead of failing in every test. The release smoke deselects those tests.
+    """
+    if EXPECT_CORE:
+        return
+    core = debug_core()
+    if asyncio.run(_refuses_synthetic_cli(core)):
+        raise RuntimeError(
+            f"{core} was built without the schema-fixtures feature these tests need. "
+            "Run `python sdks/python/tests/_binaries.py fixtures` and set "
+            f"{DEBUG_CORE_VARIABLE} to the core it prints, or unset the variable."
+        )
+
+
+async def _refuses_synthetic_cli(core: Path) -> bool:
+    """True if `core` refuses a CLI with a script argument but accepts the same CLI alone.
+
+    The workspace is missing, so an accepted CLI ends in a path error before
+    anything is launched. The second request rules out a host on which the
+    core refuses every CLI.
+    """
+    from agent_subprocess import Client, WorkspaceTrustError
+
+    cli = str(Path(sys.executable).resolve())
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary).resolve()
+
+        async def reason(*argv: str) -> str | None:
+            client = Client(executables={"claude": argv})
+            client._core = core
+            try:
+                await client.inspect_workspace_trust("claude", root / "missing", maintenance_window=True)
+            except WorkspaceTrustError as error:
+                return error.result.reason
+            return None
+
+        with patch.dict(os.environ, {
+            "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(root),
+            "AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI": cli,
+            "HOME": str(root),
+            "USERPROFILE": str(root),
+        }):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            return (
+                await reason(cli, str(root / "cli.py")) == "workspace_trust_unqualified"
+                and await reason(cli) == "workspace_trust_path"
+            )
 
 
 def needs_debug_core(test):
@@ -184,7 +246,7 @@ def _build(cargo: str) -> Path:
         message = json.loads(line)
         if message.get("reason") == "compiler-artifact" and message.get("executable"):
             name = message["target"]["name"]
-            _built.setdefault(name, Path(message["executable"]).resolve())
+            _built[name] = _publish(Path(message["executable"]))
             profiles.setdefault(name, message["profile"])
     manifest = _built["agent-subprocess-core"].parent / "fixtures.json"
     manifest.write_text(json.dumps(identities(profiles), indent=2) + "\n", "utf-8")
@@ -192,6 +254,24 @@ def _build(cargo: str) -> Path:
         os.environ[DEBUG_CORE_VARIABLE] = str(_built["agent-subprocess-core"])
         os.environ.setdefault(MANIFEST_VARIABLE, str(manifest))
     return manifest
+
+
+def _publish(built: Path) -> Path:
+    """Copy a built binary to the `fixtures` directory next to its profile's; return the copy.
+
+    An unchanged copy stays in place, since other test processes may run it.
+    """
+    directory = built.resolve().parent.parent / "fixtures"
+    directory.mkdir(exist_ok=True)
+    fixture = directory / built.name
+    if not fixture.is_file() or not filecmp.cmp(built, fixture, shallow=False):
+        stage = directory / f"{built.name}.{os.getpid()}"
+        try:
+            shutil.copy2(built, stage)
+            stage.replace(fixture)
+        finally:
+            stage.unlink(missing_ok=True)
+    return fixture
 
 
 def identities(profiles: dict[str, dict]) -> dict[str, dict]:

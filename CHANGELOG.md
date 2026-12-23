@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects, unless an app relies on Codex images being refused with `unsupported_input`: these runs now start. To use them, pass the same `images` argument as for Claude, with a Codex model or none, and first check that the `image_input` entry of `feature_status(operation="run")` is available on the `ProviderInfo` from `list_providers(operation="run")`.
+- No changes needed in consuming projects, unless an app handles `app_server_lost`: a missing MCP status reply from Claude now has the reason `app_mcp_timeout`, with the same code `provider_error`.
+
+### Added
+
+- Codex accepts PNG and JPEG images on macOS, Linux and Windows with codex-cli 0.180.0 or newer, in fresh ephemeral restricted `prompt_only` runs. It gets the prompt only after it confirmed every image. (#276)
+
+### Fixed
+
+- Claude `app_tools` runs and sessions report a missing MCP status reply from Claude as `app_mcp_timeout`, no longer as `app_server_lost`. (#320)
+
 ## 0.13.1
 
 <!-- Generated from changes/ -->

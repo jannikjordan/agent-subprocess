@@ -4,30 +4,25 @@
 
 use crate::auth::guard::strict_record;
 use crate::failure::Failure;
-use crate::image_input::{Image, not_accepted, unsupported, validator::Media};
-use crate::process::{MAX_RECORD, Reply, Stop, StopHandle, check_deadline};
+use crate::image_input::{Image, refused, unsupported, validator::Media};
+use crate::process::{MAX_RECORD, Reply, Stop, check_deadline};
+use crate::providers::session_events::PromptIds;
 use crate::providers::{Launch, Permission, Session, claude_launch, recognized_error};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
 use tokio::time::Instant;
 
 /// Room for the fields the CLI adds around a replayed message.
 const ENVELOPE_BYTES: usize = 65_536;
-/// Time from launch until the CLI has to accept the images or report its usage.
-const ACCEPTANCE_LIMIT: Duration = Duration::from_secs(30);
 /// A compacted history can lose the images between acceptance and inference.
 pub(crate) const NO_COMPACTION: (&str, &str) = ("DISABLE_COMPACT", "1");
 #[cfg(test)]
 const HELD_ID: &str = "00000000-0000-4000-8000-000000000001";
 #[cfg(test)]
 const TRIGGER_ID: &str = "00000000-0000-4000-8000-000000000002";
-
-#[cfg(test)]
-tokio::task_local! { pub(crate) static TEST_ACCEPTANCE_LIMIT: Duration; }
 
 /// The restricted launch that also replays accepted user messages.
 pub(crate) fn launch(model: Option<&str>, effort: Option<&str>) -> Launch {
@@ -110,9 +105,14 @@ fn names_other(value: &Value, id: &str) -> bool {
 }
 
 fn too_late() -> Failure {
-    Failure::new(
-        "unsupported_input",
-        "Claude did not accept the images in time. The prompt was not sent.",
+    refused("Claude did not accept the images in time. The prompt was not sent.")
+}
+
+/// Claude replaced or converted an attachment before inference.
+fn not_accepted() -> Failure {
+    refused(
+        "Claude did not accept the images unchanged and the prompt was not sent. \
+         Attach valid PNG or JPEG images of at most 2,000 pixels per side and 500 KiB.",
     )
 }
 
@@ -127,7 +127,7 @@ impl HeldTurn {
         images: &[Image],
         media: &[Media],
     ) -> Self {
-        let mut ids = super::codec::PromptIds::default();
+        let mut ids = PromptIds::default();
         Self::with_ids(expected_model, prompt, images, media, ids.next(), ids.next())
     }
 
@@ -394,37 +394,6 @@ impl HeldTurn {
     }
 }
 
-/// Run a held turn under its own stop signal, so that a CLI that never gets to
-/// the prompt is stopped before the run deadline. `expire` gives up on a turn
-/// that is still held and returns whether it was.
-pub(crate) async fn within_acceptance<T>(
-    run: impl Future<Output = T>,
-    expire: impl Fn() -> bool,
-    hold: StopHandle,
-    stop: &Stop,
-) -> T {
-    #[cfg(test)]
-    let limit = TEST_ACCEPTANCE_LIMIT.try_with(|limit| *limit).unwrap_or(ACCEPTANCE_LIMIT);
-    #[cfg(not(test))]
-    let limit = ACCEPTANCE_LIMIT;
-    let watch = async {
-        let mut requested = tokio::time::timeout(limit, stop.wait()).await.is_ok();
-        if !requested {
-            requested = expire();
-        }
-        if !requested {
-            stop.wait().await;
-        }
-        hold.request(stop.reason().unwrap_or(crate::process::StopReason::Cancel));
-        std::future::pending::<std::convert::Infallible>().await
-    };
-    tokio::select! {
-        biased;
-        result = run => result,
-        never = watch => match never {},
-    }
-}
-
 /// Records as Claude Code reports a held turn and the turn it joins.
 #[cfg(test)]
 pub(crate) mod native {
@@ -464,8 +433,10 @@ pub(crate) mod native {
 mod tests {
     use super::native::{MODEL, SESSION, init, lifecycle, ready, replay, result};
     use super::*;
+    use crate::image_input::{TEST_ACCEPTANCE_LIMIT, within_acceptance};
     use crate::process::{Invocation, RecordMode, run_child, start_test_spawner, stop_channel};
     use std::path::PathBuf;
+    use std::time::Duration;
 
     const PROMPT: &str = "  Original prompt.\nKeep this punctuation: ?!  ";
     const DATA: [&str; 3] = ["AAAA", "AAAB", "AAAC"];

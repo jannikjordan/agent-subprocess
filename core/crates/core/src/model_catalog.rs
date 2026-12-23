@@ -96,11 +96,26 @@ pub(crate) struct CodexCatalog {
     rows: usize,
     cursors: HashSet<String>,
     models: Vec<Model>,
+    inputs: Vec<ModelInput>,
+}
+
+/// What an image run needs to know about a model. A hidden model can be
+/// selected by name, so it has a row here.
+pub(crate) struct ModelInput {
+    pub(crate) model: String,
+    pub(crate) images: bool,
+    pub(crate) default_effort: Option<String>,
+    is_default: bool,
 }
 
 impl CodexCatalog {
-    pub(crate) fn params(cursor: Option<&str>) -> Value {
-        json!({"limit": 50, "cursor": cursor, "includeHidden": false})
+    pub(crate) fn params(cursor: Option<&str>, include_hidden: bool) -> Value {
+        json!({"limit": 50, "cursor": cursor, "includeHidden": include_hidden})
+    }
+
+    /// The row of the selected model, or of the default one.
+    pub(crate) fn input(&self, model: Option<&str>) -> Option<&ModelInput> {
+        self.inputs.iter().find(|row| model.map_or(row.is_default, |model| row.model == model))
     }
 
     /// Append a validated page and return the opaque cursor for the next one.
@@ -119,6 +134,14 @@ impl CodexCatalog {
             let effort_levels = efforts(&row["supportedReasoningEfforts"], |entry| {
                 entry["reasoningEffort"].as_str()
             })?;
+            self.inputs.push(ModelInput {
+                model: model.into(),
+                images: row["inputModalities"]
+                    .as_array()
+                    .is_some_and(|modalities| modalities.iter().any(|kind| kind == "image")),
+                default_effort: token_field(row, "defaultReasoningEffort").ok().map(str::to_owned),
+                is_default: row["isDefault"] == true,
+            });
             if !hidden {
                 self.models.push(Model {
                     id: id.into(),

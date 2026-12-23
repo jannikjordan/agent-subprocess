@@ -1127,15 +1127,19 @@ does not change it.
 The app server has to run until Claude has finished, also after the final
 answer. If it exits, or sends a frame that is larger than 4 MiB or violates
 MCP, the run ends with `app_server_lost`. If Claude failed first, the run
-reports Claude's failure. The core does not restart the server. A tool result
-can contain `text`, `image`, `audio`, `resource_link` and `resource` blocks
-with their required fields. These are all types of MCP 2025-11-25, and the
-core accepts them for every supported revision. Any other type violates MCP.
-The core discards a reply whose valid ID matches no open call. The
-allowlisted tool definitions together can also take up to 4 MiB. At most 32
-calls can wait for one app server at a time, and at most 128 for all servers of
-a request together. The core refuses more. The run also
-fails if Claude reports success for a call the app did not complete.
+reports Claude's failure. If Claude does not answer a status request within 30
+seconds while the app servers still run, the run ends with `app_mcp_timeout`,
+even if its result has arrived. During a turn the core asks again 250
+milliseconds after each reply, but not after the result, so it can miss a
+server change since the last reply. The core does not restart the server. A
+tool result can contain `text`, `image`, `audio`, `resource_link` and
+`resource` blocks with their required fields. These are all types of MCP
+2025-11-25, and the core accepts them for every supported revision. Any other
+type violates MCP. The core discards a reply whose valid ID matches no open
+call. The allowlisted tool definitions together can also take up to 4 MiB. At
+most 32 calls can wait for one app server at a time, and at most 128 for all
+servers of a request together. The core refuses more. The run also fails if
+Claude reports success for a call the app did not complete.
 
 The core sets no time limit for a single call. The run deadline or the
 session's turn deadline ends it, or Claude's own
@@ -1195,12 +1199,13 @@ validates arguments and owns idempotency.
 
 `ToolCall` events carry the unqualified tool name in `tool`, an opaque
 `call_id`, category `mcp`, and status `started`, `completed`, `failed` or
-`declined`. Arguments and results are absent. A server that cannot start
-fails the session with `provider_error` and reason `app_server_startup`.
-Loss of any server ends the session with `app_server_lost` and stops the
-remaining servers. An MCP timeout can report `app_mcp_timeout`. The core
-never restarts a server during the session. The [provider guide](providers.md#app-tool-runs) describes what can
-remain if the core itself is killed.
+`declined`. Arguments and results are absent. A server that cannot start fails
+the session with `provider_error` and reason `app_server_startup`. Loss of any
+server ends the session with `app_server_lost` and stops the remaining
+servers. An MCP timeout or a missing status report from Claude ends it with
+`app_mcp_timeout`. The core never restarts a server during the session. The
+[provider guide](providers.md#app-tool-runs) describes what can remain if the
+core itself is killed.
 
 
 ### Tool inventory
@@ -1307,8 +1312,9 @@ The library makes no quota reservation.
 
 ## Image input
 
-Claude runs accept images on the hosts listed under
-[provider status](providers.md#image-input).
+Restricted runs accept images on the hosts listed under
+[provider status](providers.md#image-input). The rules for the attachments
+and for cleanup are the same for both providers.
 
 Attach an ordered sequence of `ImageInput` objects to a nonempty
 `Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies
@@ -1332,7 +1338,7 @@ before provider launch. A qualified route rejects malformed media as
 Claude requires explicit `model="haiku"`. The core verifies the resolved
 canonical model before sending any user content. An omitted or
 different explicit model, or a `haiku` alias that resolves to another
-model, returns `unsupported_input`. All Codex routes return that code.
+model, returns `unsupported_input`.
 Image input has separate qualification from native image generation.
 The usage guard and image input cannot be combined.
 
@@ -1352,6 +1358,55 @@ the request, and the provider can drop or refuse one. The core cannot see
 either.
 Compaction is turned off for these runs, and a compaction record fails the
 run.
+
+### Codex image runs
+
+Codex runs images through its App Server instead of `codex exec`, in an
+ephemeral thread without tools, MCP servers, environments or a workspace
+path. The core refuses the run before it sends an image if Codex does not
+confirm that isolation, or if Codex's model catalog does not list image
+input for the model. An omitted model or effort takes the catalog's default,
+not the value from `config.toml`.
+
+Codex records the images first, without a turn. The core sends the prompt
+only after Codex accepted them and reported one message with every image in
+its place. Codex may return an image in another encoding, so the core
+compares the number and kind of the parts and refuses one that carries the
+bytes of another attached image. It cannot detect a swap of images that Codex
+re-encoded. A missing image, or no confirmation within
+30 seconds of the launch, ends the run with `unsupported_input`, and the
+prompt is not sent.
+
+After that the 30 seconds no longer apply. A compaction fails the run with
+`protocol_error` and any tool use with `permission_denied`, both without an
+answer. If Codex switches to another model, `actual_model` names it, and a
+model not listed with image input fails the run with `protocol_error`. The
+answer arrives as one snapshot at the end.
+
+These runs differ from Codex text runs:
+
+- App Server loads `config.toml`. The core overrides three values that can
+  lose or inflate images: `features.unified_image_budget`,
+  `model_auto_compact_token_limit` and
+  `model_post_turn_compact_threshold_percent`. Settings such as
+  `model_verbosity`, `personality` and `model_context_window` can still
+  apply. A very small context window can force a compaction, which fails the
+  run.
+- The thread has short instructions of its own instead of Codex's.
+- Hooks from the user or a project do not run. Hooks that an administrator
+  manages do.
+- A managed policy can turn the image budget off. Codex then reports large
+  records, and the run fails with `protocol_error` above 8 MiB.
+- Codex can keep thread IDs and configuration rows in its own log and state
+  databases. The [live rows](verification.md#codex-images) found no image,
+  prompt, instructions or thread ID there.
+
+Codex marks the isolation and the image report as experimental. If a release
+drops one of them, image runs end with `unsupported_input` before the prompt
+and text runs are unaffected. The core cannot see what the provider does with an
+image after the request.
+
+### Cleanup
 
 An unsettled image process or verified private residue produces
 `image_cleanup_error`. If cleanup is the only failure,

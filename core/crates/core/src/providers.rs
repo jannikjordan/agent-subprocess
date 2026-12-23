@@ -8,6 +8,7 @@ use crate::platform::{self, Platform};
 use crate::run_usage::{self, ExecScope, RunUsage};
 use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
 pub use crate::user_cli::child_environment;
+use codex_app_server::images::TurnUpdate;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -345,6 +346,10 @@ const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "check_for_update_on_startup=false",
 ];
 const CODEX_SEARCH_DISABLED: &str = "web_search='disabled'";
+/// Codex refuses an isolated thread with this pin as soon as one managed hook exists
+/// (`validate_explicit_enablement` in
+/// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/registry.rs).
+const CODEX_HOOKS_DISABLED: &str = "features.hooks=false";
 const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     CODEX_SEARCH_DISABLED,
     "project_doc_max_bytes=0",
@@ -356,7 +361,7 @@ const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     "features.computer_use=false",
     "features.fast_mode=false",
     "features.goals=false",
-    "features.hooks=false",
+    CODEX_HOOKS_DISABLED,
     "features.image_generation=false",
     "features.memories=false",
     "features.multi_agent=false",
@@ -418,6 +423,14 @@ pub fn config_path(path: &Path) -> Result<&str, Failure> {
 
 /// Apply the same provider and credential routing to Codex subprocesses.
 pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
+    config_args(codex_config_settings(cwd, extra))
+}
+
+fn config_args(settings: impl IntoIterator<Item = String>) -> Vec<String> {
+    settings.into_iter().flat_map(|setting| ["--config".to_owned(), setting]).collect()
+}
+
+fn codex_config_settings(cwd: &str, extra: &[String]) -> impl Iterator<Item = String> {
     let project_key = json_string(cwd);
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
     ["approval_policy='never'"]
@@ -428,8 +441,6 @@ pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
         .map(|setting| (*setting).to_owned())
         .chain(Some(project))
         .chain(extra.iter().cloned())
-        .flat_map(|setting| ["--config".to_owned(), setting])
-        .collect()
 }
 
 /// Turns off API-key model discovery in the account probe. App Server
@@ -454,16 +465,16 @@ const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
 /// A `sqlite_home` in the user configuration applies here. A run that ignores
 /// that configuration uses the default directory instead.
 pub fn codex_account_launch(cwd: &str) -> Launch {
-    let directory = json_string(cwd);
-    let config = codex_config_options(
-        cwd,
-        &[
-            CODEX_PROBE_DISCOVERY.to_owned(),
-            "features.shell_tool=false".to_owned(),
-            format!("log_dir={directory}"),
-        ],
-    );
-    codex_app_server_stdio(config)
+    codex_app_server_stdio(codex_config_options(cwd, &codex_private_settings(cwd)))
+}
+
+/// An App Server in the private folder `cwd`, which also keeps its logs.
+fn codex_private_settings(cwd: &str) -> [String; 3] {
+    [
+        CODEX_PROBE_DISCOVERY.to_owned(),
+        "features.shell_tool=false".to_owned(),
+        format!("log_dir={}", json_string(cwd)),
+    ]
 }
 
 /// Auth uses the restricted stdio route and Codex's own diagnostic locations.
@@ -2612,6 +2623,31 @@ impl Decoder {
                 Ok(decoded)
             }
         }
+    }
+
+    /// Take over what the App Server turn of an image run reported.
+    pub(crate) fn codex_turn(&mut self, update: TurnUpdate) -> Result<Decoded, Failure> {
+        match update {
+            TurnUpdate::Thread { id, model } => {
+                self.start();
+                self.native_session_id = Some(id);
+                self.actual_model = Some(model);
+            }
+            TurnUpdate::Rerouted(model) => self.actual_model = model,
+            TurnUpdate::Started => return Ok(Some((EventKind::Activity, "turn_started".to_owned()))),
+            TurnUpdate::Usage(usage) if self.collect_usage => self.usage_summary = Some(usage),
+            TurnUpdate::Usage(_) => {}
+            TurnUpdate::Answered(text) => {
+                self.complete()?;
+                self.text = text.clone();
+                return Ok(text.map(|text| (EventKind::AnswerSnapshot, text)));
+            }
+            TurnUpdate::Failed(failure) => {
+                self.complete()?;
+                self.error = Some(failure);
+            }
+        }
+        Ok(None)
     }
 
     fn complete(&mut self) -> Result<(), Failure> {

@@ -35,8 +35,8 @@ providers on Linux, macOS and Windows.
 Claude can run with only the app's own MCP tools, in one-shot runs and in
 sessions, with an app supplied system prompt.
 [App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#app-tools)
-Chat turns report typed token usage, restricted Claude runs accept PNG and
-JPEG images, and a usage guard can refuse a run when the subscription limit
+Chat turns report typed token usage, restricted runs accept PNG and JPEG
+images, and a usage guard can refuse a run when the subscription limit
 is nearly used up.
 [Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/providers.md#feature-support)
 

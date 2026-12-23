@@ -52,12 +52,22 @@ const MAX_IGNORED: u32 = 65_536;
 tokio::task_local! {
     static TEST_STARTUP_BUDGET: Duration;
     static TEST_MAX_IGNORED: u32;
+    static TEST_STATUS_LIMIT: Duration;
 }
 
 fn startup_budget() -> Duration {
     #[cfg(test)]
     if let Ok(budget) = TEST_STARTUP_BUDGET.try_with(|budget| *budget) {
         return budget;
+    }
+    CONTROL_TIMEOUT
+}
+
+/// How long Claude may take to report its MCP servers once the prompt is out.
+fn status_limit() -> Duration {
+    #[cfg(test)]
+    if let Ok(limit) = TEST_STATUS_LIMIT.try_with(|limit| *limit) {
+        return limit;
     }
     CONTROL_TIMEOUT
 }
@@ -1011,15 +1021,17 @@ impl Control {
         frame
     }
 
+    fn overdue(&self) -> bool {
+        matches!(&self.outstanding, Some((_, _, by)) if Instant::now() >= *by)
+    }
+
     fn reply<'a>(&mut self, frame: &'a Value) -> Result<(&'static str, &'a Value)> {
-        let Some((id, subtype, by)) = self.outstanding.take() else {
+        let Some((id, subtype, _)) = self.outstanding.take() else {
             return Err(Failure::protocol("Claude sent an unsolicited control reply.").into());
         };
         let response = &frame["response"];
-        if response["request_id"] != id || Instant::now() >= by {
-            return Err(
-                Failure::protocol("Claude sent an uncorrelated or late control reply.").into(),
-            );
+        if response["request_id"] != id {
+            return Err(Failure::protocol("Claude sent an uncorrelated control reply.").into());
         }
         if response["subtype"] != "success" {
             let code = response["error_code"]
@@ -1070,7 +1082,7 @@ impl Turn<'_> {
         input.as_ref().unwrap().send(self.guard.begin())?;
         self.writer.event(RunEvent::Plain(EventKind::Started, None));
         let mut receipt: Option<transport::PromptReceipt> = None;
-        let prompt_id = codec::PromptIds::default().next();
+        let prompt_id = crate::providers::session_events::PromptIds::default().next();
         let mut answer_bytes = 0;
         let mut ignored = 0;
         let startup = self.startup;
@@ -1082,7 +1094,7 @@ impl Turn<'_> {
                 )
                 .into());
             }
-            if let Some(request) = self.guard.tick()? {
+            if let Some(request) = self.guard.tick(self.replies.is_closed())? {
                 input.as_ref().unwrap().send(request)?;
             }
             if self.guard.quiet()
@@ -1121,7 +1133,8 @@ impl Turn<'_> {
                         return self.stdout_closed();
                     };
                     let mut answers = Vec::new();
-                    let step = self.guard.receive(&frame, &mut answers);
+                    let lost = self.replies.is_closed();
+                    let step = self.guard.receive(&frame, &mut answers, lost);
                     observe_account(self.account, &frame, step.as_ref().ok());
                     let step = step?;
                     if frame["type"] == "result" && matches!(step, Step::Record) {

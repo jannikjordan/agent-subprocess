@@ -751,8 +751,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         pending = FeatureStatus(name, False, code, IMAGE_REFUSAL if name == "image_input" else
                                 "The usage guard is unavailable for this run.", live_verified=False)
         if (operation != "run" or permissions != "prompt_only" or retention != "ephemeral"
-                or native_tools or combination.difference(("text", *admission_names))
-                or name == "image_input" and info.provider != "claude"):
+                or native_tools or combination.difference(("text", *admission_names))):
             return pending
         if combined and host_os() == "win32":
             return replace(pending, message="Windows trigger delivery has no verified quota deadline bound.")
@@ -786,9 +785,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 "The usage guard has no live verification for this provider and system.",
             )
         if (name == "image_input" or combined) and not verified:
-            return pending
+            if combined or minimum is None:
+                return pending
+            return replace(pending, minimum_version=minimum,
+                           message=f"Image input requires {label} CLI {minimum} or newer.")
         deferred = (
-            ("model", "image_validation", "held_acceptance", "cleanup") if name == "image_input"
+            (*(("account",) if info.provider == "codex" else ()), "model", "image_validation", "held_acceptance", "cleanup") if name == "image_input"
             else ("account", "clock", "quota_probe", "thresholds")
         )
         windows = [row[5] for row in _tables.ADMISSION_ROUTES

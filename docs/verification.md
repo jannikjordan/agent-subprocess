@@ -6,14 +6,17 @@ outside temporary storage across runs. The dev and test profiles keep
 debug line tables and disable incremental compilation to save disk space.
 
 Install the package in an isolated environment using the
-[README](../README.md#quick-start). In a checkout, build the debug core and
-set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the example tests that
-start a core are skipped. Then run the library, repository script and
-example suites:
+[README](../README.md#quick-start). In a checkout, build the debug core with
+its test fixtures and set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the
+example tests that start a core are skipped. The script needs `cargo` on
+`PATH` and copies the core to `core/target/fixtures`, where a plain
+`cargo build` does not replace it. With the variable already set, the script
+builds nothing, so the recipe clears it first.
+Then run the library, repository script and example suites:
 
 ```sh
-cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
-export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core"
+unset AGENT_SUBPROCESS_CORE_PATH
+export AGENT_SUBPROCESS_CORE_PATH="$(python sdks/python/tests/_binaries.py debug-core)"
 python -m unittest discover -s sdks/python/tests
 python -m unittest discover -s tests
 python scripts/check_examples.py
@@ -1919,6 +1922,104 @@ returns the accepted messages and
 [`DISABLE_COMPACT`](https://code.claude.com/docs/en/env-vars) turns
 compaction off. The zero-turn result of a held message is observed behavior,
 so the core checks it on every run.
+
+### Codex images
+
+These rows run with `gpt-6-luna` at low effort. Set
+`AGENT_SUBPROCESS_LIVE_IMAGE_INPUT_CODEX` to the absolute path of a signed-in
+Codex CLI and use the command above. The hook canary and the pins row change
+`config.toml` and restore it. They run only with
+`AGENT_SUBPROCESS_LIVE_CODEX_CONFIG=1`, on lab hosts. The managed hook row
+needs `AGENT_SUBPROCESS_LIVE_MANAGED_HOOK`, the path of the file that the
+hook writes.
+
+| Row | What must happen | macOS | Linux | Windows |
+| --- | --- | --- | --- | --- |
+| Stills | One PNG, one JPEG, portrait, four with a repeated one, about 1.5 MiB of base64 and one over 2,048 pixels are answered in order. | Pass | Pass | Pass |
+| Refusals | A broken still, a cancel during the hold and a withheld confirmation send no prompt. | Pass | Pass | Pass |
+| Defaults | An omitted model and effort come from the catalog. | Pass | Pass | Pass |
+| Long turn | A turn over 60 seconds after the release still succeeds. | Pass | Pass | Pass |
+| Residue | No file under `CODEX_HOME` or the temporary folder holds the images, the prompt or the instructions, and `config.toml` is unchanged. | Pass | Pass | Pass |
+| MCP and `notify` canary | Neither runs in an isolated thread, and both run in the control. | Pass | Pass | Pass |
+| Hook canary | Trusted user hooks do not run in an isolated thread, and run in the control. | Not run | Pass | Pass |
+| Pins through the product | A user configuration that inflates or compacts images has no effect. | Not run | Pass | Not run |
+| Managed hook | It runs, and the image run is answered. | Not run | Pass | Not run |
+
+On December 23, 2026 the rows ran on macOS (arm64), on a lab Linux host
+(x86-64) and on a lab Windows 11 host (x64), with codex-cli 0.180.0 and
+release builds of `e5d510fd`. Codex confirmed the images 0.87 to 2.73 seconds
+after the launch and returned every still unchanged. The residue row searched
+the files changed since the start of the run for plain and base64 pieces, so
+it would not find a compressed copy. Both providers share the fixture, so
+the Claude rows ran again on all three systems that day and passed. On Linux
+the row with four stills needed a second try.
+
+The JPEG row and the row with four stills failed on Linux and Windows until
+the JPEG had 1024x512 pixels, as described below. The rows that had passed
+before were not repeated after that change, so the tests come from different
+commits:
+
+| Tests | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| `e5d510fd` | None | All other rows | All other rows |
+| Uncommitted, between `e5d510fd` and `1124e17a` | None | Hook canary, managed hook | None |
+| `1124e17a` | All other rows | None | Hook canary |
+| `00c2df83` | One JPEG, four stills, long turn | One JPEG, four stills, pins | One JPEG, four stills |
+
+The uncommitted versions differ from `e5d510fd` in the picture margin and the
+question. Both rows that used them send one PNG.
+
+Models other than `gpt-6-luna` are not live-tested. The refusal for models
+without image input is covered by fake App Server tests only.
+
+#### Misread stills
+
+Codex kept the stills unchanged and in order in every misread library run
+below. The first tries failed because the model misread the pictures:
+
+1. Dot matrix digits, as in the Claude rows: misread in 12 of 12 runs on
+   macOS. The stills show four colored squares since then.
+2. A JPEG of 512x128, then of 512x256 with a margin, with ordinary Huffman
+   tables and with a clearer question: the JPEG row and the row with four
+   stills failed all three tries, on Linux with both sizes and on Windows
+   with 512x256.
+3. The same picture at 1024x512, because the macOS runs in this table
+   showed that the model misreads 512x256 as a PNG and through `codex exec` too.
+
+| Squares | Route | macOS | Linux | Windows | Read right |
+| --- | --- | --- | --- | --- | --- |
+| JPEG 512x128 | Library | Not run | 1 of 6 | Not run | 1 of 6 |
+| JPEG 512x256 | Library | Not run | 0 of 9 | 0 of 6 | 0 of 15 |
+| JPEG 512x256 | Plain `codex exec --image` | 0 of 3 | Not run | Not run | 0 of 3 |
+| PNG 512x256 | Library | 0 of 2 | Not run | Not run | 0 of 2 |
+| PNG 512x256 | Plain `codex exec --image` | 0 of 1 | Not run | Not run | 0 of 1 |
+| JPEG 1024x512 | Library | 4 of 5 | 3 of 3 | 2 of 2 | 9 of 10 |
+
+The table counts the JPEG or the single PNG of a run, not the other stills
+beside it. In the one miss at 1024x512, the answer left out the line for the
+JPEG, and the second try passed. Both routes sent the image part in the same
+form: the right media type, the unchanged file bytes and no `detail`. These
+counts are small and do not show why the model misreads a still.
+
+#### Hooks on macOS
+
+There is no hook canary on macOS, because it would change the owner's Codex
+configuration. The evidence there is indirect: a spike with codex-cli 0.180.0,
+in which Codex reported no hook in the isolated thread and two runs of the
+trusted user hooks in the control, and the Codex source, which limits
+isolated threads to managed hooks.
+
+#### Configuration overrides
+
+On December 23, 2026 direct App Server runs on a lab Linux host with
+codex-cli 0.180.0 checked the three configuration overrides against a user
+configuration with the opposite values. Four stills with 112 KB of base64
+came back as a record of 49.5 MB without the overrides and unchanged with
+them. The user values compacted the thread before the prompt and after the
+answer, and the overrides prevented both. Codex still reported the
+compacted turns as completed, so the core stops on the compaction itself.
+
+### Image rows with other features
 
 Combining images with the usage guard stays closed. It needs proof that quota
 expiry prevents delivery while the prompt write is blocked, and on Windows

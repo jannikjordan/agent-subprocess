@@ -816,7 +816,7 @@ impl<'a> Connection<'a> {
         let mut catalog = CodexCatalog::default();
         let mut cursor = None;
         loop {
-            let page = self.call("model/list", CodexCatalog::params(cursor.as_deref()), deadline, None).await
+            let page = self.call("model/list", CodexCatalog::params(cursor.as_deref(), false), deadline, None).await
                 .map_err(|error| {
                     if matches!(error.code(), Some("cancelled" | "auth_required" | "subscription_required"))
                         || Instant::now() >= startup { error }
@@ -1817,7 +1817,7 @@ fn usage_turn_id(params: &Value) -> Option<&str> {
     params["turnId"].as_str().filter(|id| crate::protocol::is_wire_id(id))
 }
 
-fn turn_id(value: &Value) -> Result<&str> {
+pub(super) fn turn_id(value: &Value) -> Result<&str> {
     value["turn"]["id"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128)
@@ -1889,7 +1889,7 @@ impl ChatAccount {
 
 /// Configured runs keep the account `account/read` proved. Any other account
 /// report fails closed, through the same path as settings drift.
-fn account_drift(plan: &str, message: &Message) -> std::result::Result<(), Failure> {
+pub(super) fn account_drift(plan: &str, message: &Message) -> std::result::Result<(), Failure> {
     let Message::Notification { method, params } = message else {
         return Ok(());
     };
@@ -1907,12 +1907,16 @@ fn account_drift(plan: &str, message: &Message) -> std::result::Result<(), Failu
             "auth_required",
             "Codex signed out during this run. Sign in using the provider CLI and retry.",
         )),
-        "account/updated" | "account/login/completed" => Err(Failure::new(
-            "subscription_required",
-            "Codex reported a different account during this run.",
-        )),
+        "account/updated" | "account/login/completed" => Err(account_changed()),
         _ => Ok(()),
     }
+}
+
+pub(super) fn account_changed() -> Failure {
+    Failure::new(
+        "subscription_required",
+        "Codex reported a different account during this run.",
+    )
 }
 
 /// The connection checks a configured drain still applies after stdin closed.
@@ -1973,7 +1977,7 @@ async fn drain(
 
 /// Classify a native turn error by its structured kind, then by its message.
 /// Only fixed public messages leave; the provider's text stays private.
-fn turn_failure(error: &Value) -> Option<Failure> {
+pub(super) fn turn_failure(error: &Value) -> Option<Failure> {
     let info = &error["codexErrorInfo"];
     let status = info
         .as_object()
@@ -2000,7 +2004,7 @@ fn turn_failure(error: &Value) -> Option<Failure> {
         .and_then(super::super::recognized_error)
 }
 
-fn turn_outcome(params: &Value) -> Result<&'static str> {
+pub(super) fn turn_outcome(params: &Value) -> Result<&'static str> {
     match params["turn"]["status"].as_str() {
         Some("completed") => Ok("completed"),
         Some("interrupted") => Ok("interrupted"),
@@ -2060,7 +2064,7 @@ fn unexpected_control() -> Failure {
     )
 }
 
-fn unexpected_response() -> Failure {
+pub(super) fn unexpected_response() -> Failure {
     Failure::protocol("Codex returned an unexpected App Server response.")
 }
 
@@ -2092,7 +2096,7 @@ fn exchange_failure(stage: &'static str, error: ExchangeError) -> Failure {
     Failure::new(code, format!("Codex App Server {stage} {problem}."))
 }
 
-fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
+pub(super) fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
     if error.code == -32600
         && resume
             .is_some_and(|id| error.message == format!("thread {id} already has an active writer"))

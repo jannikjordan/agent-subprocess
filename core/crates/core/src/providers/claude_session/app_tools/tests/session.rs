@@ -38,7 +38,7 @@ pub(super) async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Valu
         let mut events = Vec::new();
         for (number, (awaited, command)) in steps.iter().enumerate() {
             if let Some(name) = awaited.strip_prefix("file:") {
-                tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::time::timeout(PATIENCE, async {
                     while !fake.directory.join(name).is_file() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -103,7 +103,7 @@ async fn wait_event(
     description: &str,
     matches: impl Fn(&Value) -> bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let Some(event) = writer.take_session_event() else {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -183,7 +183,7 @@ pub(super) fn interrupted() -> Value {
 
 pub(super) fn session_result() -> Value {
     let mut frame = result();
-    frame["send"]["uuid"] = json!(codec::PromptIds::default().next());
+    frame["send"]["uuid"] = json!(crate::providers::session_events::PromptIds::default().next());
     frame
 }
 
