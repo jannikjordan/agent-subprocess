@@ -946,9 +946,14 @@ async fn execute(
                 Ok(())
             }, |record| state.record(record))
         };
+        let limited = |held: &claude_session::images::HeldTurn, decoder: &Decoder, code: &str| {
+            let failed = code == "cancelled" && held.failed() && !stop.is_set();
+            held.expiry_behind(code)
+                .or_else(|| failed.then(|| decoder.error.clone().or_else(|| decoder.hint.clone()))?)
+        };
         let settle = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
             let turn = turn.lock().unwrap();
-            let expired = primary.and_then(|failure| turn.0.expiry_behind(failure.code));
+            let expired = primary.and_then(|failure| limited(&turn.0, &turn.1.decoder, failure.code));
             let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
             cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
         };
@@ -962,7 +967,7 @@ async fn execute(
         let (held, state) = turn.into_inner().unwrap();
         state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
         let exit = exit.map_err(|error| {
-            error.code().and_then(|code| held.expiry_behind(code)).map_or(error, Into::into)
+            error.code().and_then(|code| limited(&held, &state.decoder, code)).map_or(error, Into::into)
         })?;
         return image_run_result(&state.decoder, held.released(), &exit).map_err(Into::into);
     }

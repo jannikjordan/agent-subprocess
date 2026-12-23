@@ -181,14 +181,18 @@ impl HeldTurn {
         (self.stage == Stage::Expired && code == "cancelled").then(too_late)
     }
 
-    /// Give up on a turn that is still held and has no outcome yet. Returns
-    /// whether it did.
+    /// The run decoder has the failure that kept the prompt back.
+    pub(crate) fn failed(&self) -> bool {
+        self.stage == Stage::Failed
+    }
+
+    /// Give up on a turn that is still held. Returns whether the CLI has to
+    /// stop. A decoded failure stays the outcome.
     pub(crate) fn expire(&mut self) -> bool {
-        let held = !self.released() && self.stage != Stage::Failed;
-        if held {
+        if !self.released() && !self.failed() {
             self.stage = Stage::Expired;
         }
-        held
+        !self.released()
     }
 
     pub(crate) fn record(
@@ -726,8 +730,8 @@ mod tests {
         let image = Image { data: DATA[0].to_owned() };
         let mut held = held_turn(std::slice::from_ref(&image), &MEDIA[..1], PROMPT);
         assert!(matches!(refusal(&mut held), Ok(Reply::Close)));
-        assert!(!held.expire());
-        assert!(held.expiry_behind("cancelled").is_none());
+        assert!(held.expire());
+        assert!(held.failed() && held.expiry_behind("cancelled").is_none());
     }
 
     #[tokio::test]

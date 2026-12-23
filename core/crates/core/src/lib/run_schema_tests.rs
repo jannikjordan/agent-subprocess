@@ -1275,6 +1275,39 @@ async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_dea
     }
 }
 
+/// The limit still ends a CLI that reported a failure and then ignores EOF.
+#[tokio::test]
+async fn image_run_keeps_a_native_failure_when_the_limit_stops_the_cli() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::providers::claude_session::images::{TEST_ACCEPTANCE_LIMIT, native};
+    for (cancel, expected) in [(false, "auth_required"), (true, "cancelled")] {
+        let (fake, mut request) = image_fixture(false);
+        request.deadline_seconds = 25.0;
+        let root = fake.root.path();
+        let path = root.join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut refused = native::result(json!({"$var":"held"}), 1, "Please run /login");
+        refused["is_error"] = json!(true);
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.truncate(4);
+        script.extend([json!({"send":refused}), json!({"touch":"refused"}), json!({"wait_for_file":"never"})]);
+        fs::write(path, scenario.to_string()).unwrap();
+        // Long enough that the failure is read first on a loaded host.
+        let limit = Duration::from_secs(if cancel { 60 } else { 8 });
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
+            TEST_ACCEPTANCE_LIMIT.scope(limit, TEST_IMAGE_ROUTE.scope((),
+                drive(request, vec![], |sender, _| async move {
+                    if cancel {
+                        wait_fixture(&root.join("refused")).await;
+                        sender.send(Inbound::Cancel).await.unwrap();
+                    }
+                })))).await;
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        assert!(!fake.observations().iter().any(|row| row["received"]["shouldQuery"] == true));
+    }
+}
+
 /// What the CLI reports about itself during the hold decides the result.
 #[tokio::test]
 async fn image_run_reports_a_native_failure_before_the_release() {
