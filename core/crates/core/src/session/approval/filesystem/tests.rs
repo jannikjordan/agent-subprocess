@@ -314,3 +314,18 @@ fn metadata_components_match_below_the_root_in_any_unicode_case() {
         assert_eq!(ws.resolve(&nested.join(path)).unwrap().in_metadata(), expected, "{path}");
     }
 }
+
+#[test]
+fn metadata_aliases_match_by_name_on_every_os() {
+    for name in [
+        ".git", ".git.", ".git ", ".git. .", "GIT~1", "agents~2", "CODEX~1", "AWS~1", "CLAUDE~1",
+        ".g\u{200c}it", "\u{feff}.claude", ".agent\u{17f}",
+    ] {
+        assert!(names_metadata(name), "{name:?}");
+    }
+    for name in [
+        "GIT", "git~", "git~x", "git~1x", "GITIGN~1", ".gitignore", ".github", "a.git", "g\u{200c}it", "", "..",
+    ] {
+        assert!(!names_metadata(name), "{name:?}");
+    }
+}

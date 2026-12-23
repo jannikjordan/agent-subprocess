@@ -884,6 +884,8 @@ linked modification targets, Windows special path forms and unknown request or
 input fields are refused. Static exclusions are independent of concurrency.
 The refusal of changes below `.git`, `.agents`, `.codex`, `.aws` and `.claude`
 was added in 0.14.1 and rests on fake-CLI tests, not on a live row.
+Alias names of these folders (trailing dots and spaces, `GIT~1`) are matched by
+string tests; that Linux opens them on a Windows volume was not run.
 Identity observations and rechecks followed by native reopening are non-atomic
 and assume a caller-owned trusted stable workspace; they do not isolate
 concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).

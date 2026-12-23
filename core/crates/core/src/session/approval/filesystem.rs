@@ -160,11 +160,9 @@ impl PathEvidence {
         self.resolved
             .strip_prefix(&self.workspace.0)
             .is_ok_and(|below| {
-                below.components().any(|component| {
-                    // Not ASCII only: APFS opens `.agent` plus U+017F as `.agents`.
-                    let name = component.as_os_str().to_string_lossy().to_uppercase();
-                    METADATA.contains(&name.as_str())
-                })
+                below
+                    .components()
+                    .any(|component| names_metadata(&component.as_os_str().to_string_lossy()))
             })
     }
     /// Compare both screened paths and IDs. The source inventory remains owned by Screen.
@@ -203,6 +201,25 @@ impl PathEvidence {
         }
         Ok(())
     }
+}
+
+/// Whether a file system can open one of these folders under this component name.
+/// Linux keeps the given spelling of aliases on Windows volumes, so names decide.
+fn names_metadata(name: &str) -> bool {
+    // HFS+ ignores these characters in names.
+    let ignored = |c: char| {
+        matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+    };
+    // Not ASCII only: APFS opens `.agent` plus U+017F as `.agents`.
+    let name = name.replace(ignored, "").to_uppercase();
+    // FAT and NTFS drop trailing dots and spaces and add short names such as `GIT~1`.
+    let name = name.trim_end_matches(['.', ' ']);
+    let short = name
+        .split_once('~')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    METADATA
+        .iter()
+        .any(|m| name == *m || short.is_some_and(|(stem, _)| stem == &m[1..]))
 }
 
 fn observe(path: &Path) -> Result<Observation> {
