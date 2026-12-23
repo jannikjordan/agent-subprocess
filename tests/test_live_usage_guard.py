@@ -133,12 +133,10 @@ class UsageGuard(unittest.IsolatedAsyncioTestCase):
         while (age := cache_age()) < 95:
             await asyncio.sleep(95 - age)
         print("old cache age", age)
-        result, notes = await self.run_guarded("claude", {"weekly": 100}, stale=True)
-        self.assertEqual((result.error.code, notes), ("usage_unavailable", []))
-        self.assertGreater(cache_age(), 90)
-        result, notes = await self.run_guarded("claude", {"weekly": 100}, "allow", stale=True)
-        self.assertEqual((result.status, result.usage_readings), ("succeeded", ()))
-        self.assertIn("inference", notes)
+        for policy in ("refuse", "allow"):
+            result, notes = await self.run_guarded("claude", {"weekly": 100}, policy, stale=True)
+            self.assertEqual((result.error.code, notes), ("usage_unavailable", []))
+            self.assertGreater(cache_age(), 90)
         result, notes = await self.run_guarded("claude", {"weekly": 100})
         self.assertEqual(result.status, "succeeded")
         self.assertLess(cache_age(), 60)

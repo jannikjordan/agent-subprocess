@@ -140,7 +140,8 @@ fn codex_bucket(data: &Value) -> std::result::Result<Vec<Window>, Failure> {
         if row.is_null() {
             continue;
         }
-        if !row.is_object() {
+        // A window without a length can be a requested one.
+        if !row.is_object() || !row["windowDurationMins"].is_u64() {
             return Err(probe_failed());
         }
         if let Some(kind) = LimitKind::ALL
@@ -190,12 +191,18 @@ fn codex_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> {
     {
         return Err(probe_failed());
     }
+    if keyed.is_none() && result.get("rateLimits").is_some_and(|row| {
+        !row.is_null() && row["limitId"].as_str().is_none()
+    }) {
+        // A number without a name can be the requested one.
+        return Err(probe_failed());
+    }
     Ok(keyed.or(legacy).unwrap_or_default())
 }
 
 pub(crate) fn claude_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> {
     match result.get("rate_limits_available") {
-        None | Some(Value::Bool(false)) => return Ok(Vec::new()),
+        None | Some(Value::Bool(false)) if result["rate_limits"].is_null() => return Ok(Vec::new()),
         Some(Value::Bool(true)) => (),
         _ => return Err(probe_failed()),
     }
@@ -292,8 +299,10 @@ struct CodexProbe {
     retried_baseline: bool,
     retried_quota: bool,
     quota_sent: Option<Clock>,
-    /// The readings of the signed-in account, with the clocks around them.
+    /// The readings and the clocks around them.
     quota: Option<(Clock, Clock, Vec<Window>)>,
+    /// The quota reply named the signed-in account.
+    named: bool,
     /// The account and its routing were the same before and after the quota.
     bound: bool,
     step: CodexStep,
@@ -363,25 +372,25 @@ fn first_party_config(result: &Value) -> bool {
 /// Settings that select the login, its store or its network route. The probe
 /// loads the user configuration and `codex exec --ignore-user-config` does not.
 /// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/login/src/auth/manager.rs
-const LOGIN_SETTINGS: [&str; 8] = [
-    "features.secret_auth_storage",
-    "features.chatgpt_account_switching",
-    "features.respect_system_proxy",
-    "features.system_proxy_fallback",
-    "forced_login_method",
-    "forced_chatgpt_workspace_id",
-    "profile",
-    "profiles",
+const LOGIN_SETTINGS: [&str; 3] = ["forced_chatgpt_workspace_id", "profile", "profiles"];
+/// Parts of the names Codex gives such settings and features. A new one is
+/// refused by its name, at the cost of a few that do not matter here.
+const LOGIN_NAMES: [&str; 9] = [
+    "auth", "account", "login", "identity", "credential", "secret", "api_key", "agent_instances", "proxy",
 ];
+
+fn selects_login(key: &str) -> bool {
+    let name = key.strip_prefix("features.").unwrap_or(key).split('.').next().unwrap_or_default();
+    // MCP servers have their own sign-ins.
+    !name.starts_with("mcp_")
+        && (LOGIN_SETTINGS.contains(&name) || LOGIN_NAMES.iter().any(|part| name.contains(part)))
+}
 
 /// Managed and built-in layers apply to the probe and the run alike.
 fn same_login_as_exec(result: &Value) -> bool {
     result["origins"].as_object().is_some_and(|origins| {
         origins.iter().all(|(key, origin)| {
-            let selects_login = LOGIN_SETTINGS.iter().any(|setting| {
-                key.strip_prefix(setting).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-            });
-            !selects_login
+            !selects_login(key)
                 || matches!(
                     origin["name"]["type"].as_str(),
                     Some("packagedDefaults" | "mdm" | "system" | "enterpriseManaged" | "sessionFlags")
@@ -486,11 +495,13 @@ impl ControlProbe for CodexProbe {
                 let received = Clock::now();
                 let windows = codex_readings(result)?;
                 let sent = self.quota_sent.take().ok_or_else(probe_failed)?;
-                self.quota = (result["accountId"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-                    && result["accountId"] == self.routing["chatgptAccountId"])
-                    .then_some((sent, received, windows));
+                self.named = match result["accountId"].as_str() {
+                    None | Some("") => false,
+                    id if id == self.routing["chatgptAccountId"].as_str() => true,
+                    // The number belongs to another login than the run's.
+                    _ => return Err(unverified()),
+                };
+                self.quota = Some((sent, received, windows));
                 Ok(self.account(ConfirmAccount))
             }
             ConfirmAccount => {
@@ -557,15 +568,13 @@ pub(crate) async fn preflight(
         return Err(probe_failed().into());
     }
     if !probe.bound {
-        guard.admit(&[])?;
+        let now = Clock::now();
+        Snapshot::new(now, now, None, Vec::new(), route).admit(guard, &mut Vec::new())?;
         return Err(unverified().into());
     }
-    let Some((sent, received, windows)) = probe.quota else {
-        let now = Clock::now();
-        return Ok(Snapshot::new(now, now, None, Vec::new()));
-    };
-    let windows = route.qualified(guard, windows)?;
-    Ok(Snapshot::new(sent, received, Some(Sample::Requested), windows))
+    let (sent, received, windows) = probe.quota.ok_or_else(probe_failed)?;
+    let proof = probe.named.then_some(Sample::Requested);
+    Ok(Snapshot::new(sent, received, proof, windows, route))
 }
 
 /// Check the sign-in and its store before a guarded Claude run, and return the
@@ -686,7 +695,7 @@ mod tests {
     fn missing_account_and_routing_drift_discard_quota() {
         let mut probe = codex(account());
         probe.handle(br#"{"id":7,"result":{}}"#).unwrap();
-        assert!(probe.quota.is_none());
+        assert!(!probe.named);
         let mut next = account();
         next["workspaceRouting"]["chatgptAccountId"] = json!("different");
         assert_eq!(
@@ -741,13 +750,18 @@ mod tests {
         let view = json!({"limitId":"codex","primary":session});
         let mut result = json!({"rateLimits":view, "rateLimitsByLimitId":{"codex":view}});
         assert_eq!(codex_readings(&result).unwrap()[0].used_percent, 85.0);
-        result["rateLimits"]["secondary"] = session;
+        result["rateLimits"]["secondary"] = session.clone();
         assert!(codex_readings(&result).is_err());
         result["rateLimits"]["secondary"] = Value::Null;
         result["rateLimits"]["primary"]["usedPercent"] = json!(20);
         assert!(codex_readings(&result).is_err());
         result["rateLimitsByLimitId"]["codex"]["limitId"] = json!("other");
         assert!(codex_readings(&result).is_err());
+
+        let one = |row: Value| codex_readings(&json!({"rateLimits":row}));
+        assert!(one(json!({"limitId":"other","primary":session})).unwrap().is_empty());
+        assert!(one(json!({"limitId":null,"primary":session})).is_err());
+        assert!(one(json!({"limitId":"codex","primary":{"usedPercent":85}})).is_err());
     }
 
     #[test]
@@ -763,6 +777,9 @@ mod tests {
         assert_eq!(reading[0].used_percent, 84.5);
         result["rate_limits"]["limits"][0]["percent"] = json!(85.4);
         assert!(claude_readings(&result).is_err());
+        result["rate_limits_available"] = json!(false);
+        assert!(claude_readings(&result).is_err());
+        assert!(claude_readings(&json!({})).unwrap().is_empty());
         assert!(strict_record(br#"{"field":1,"field":2}"#, 100).is_err());
     }
 }

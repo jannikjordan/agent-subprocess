@@ -1622,8 +1622,14 @@ async fn guarded_codex_run_follows_the_account_and_its_quota() {
         ("over, allow", plain(), r#"{"weekly":39}"#, "allow", json!("usage_headroom"), false),
         ("no window", plain(), session, "refuse", json!("usage_unavailable"), false),
         ("no window, allow", plain(), session, "allow", Value::Null, true),
-        ("other account", edit(7, "/accountId", json!("other")), weekly, "refuse", json!("usage_unavailable"), false),
+        ("other account", edit(7, "/accountId", json!("other")), weekly, "refuse", json!("auth_check_failed"), false),
+        ("other account, allow", edit(7, "/accountId", json!("other")), weekly, "allow", json!("auth_check_failed"), false),
         ("no account", edit(7, "/accountId", Value::Null), weekly, "refuse", json!("usage_unavailable"), false),
+        ("no account, allow", edit(7, "/accountId", Value::Null), weekly, "allow", json!("usage_unavailable"), false),
+        ("agent identity", user_layer("features.use_agent_identity"), weekly, "allow", json!("auth_check_failed"), false),
+        ("agent instances", user_layer("features.runtime_agent_instances.enabled"), weekly, "allow", json!("auth_check_failed"), false),
+        ("unknown login feature", user_layer("features.future_login_flow"), weekly, "allow", json!("auth_check_failed"), false),
+        ("mcp sign-in", user_layer("mcp_oauth_credentials_store"), weekly, "refuse", Value::Null, true),
         ("drift", edit(8, "/workspaceRouting/chatgptAccountId", json!("other")), weekly, "allow", json!("auth_check_failed"), false),
         ("backend", edit(6, "/workspaceRouting/backendOrigin", json!("https://proxy.invalid")), weekly, "allow", json!("auth_check_failed"), false),
         ("provider", edit(5, "/config/model_provider", json!("custom")), weekly, "allow", json!("auth_check_failed"), false),
@@ -1650,15 +1656,35 @@ async fn guarded_codex_run_follows_the_account_and_its_quota() {
 }
 
 #[tokio::test]
-async fn expired_usage_stops_a_codex_run_before_it_starts() {
-    use crate::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
-    let (fake, mut request) = guarded_codex(&codex_quota_replies());
-    request.usage_guard = guard(r#"{"weekly":80}"#, "refuse");
-    let sample = Window {kind: LimitKind::Weekly, used_percent: 40.0, resets_at: Some("2030-01-01T00:00:00Z".into())};
-    let result = TEST_PROVEN_USAGE.scope((vec![sample], Duration::ZERO),
-        with_guard_route(drive(request, vec![], |_, _| ready(())))).await;
-    assert_eq!(result["error"]["code"], "usage_unavailable", "{result}");
-    assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
+async fn usage_that_expires_after_its_admission_stops_the_run() {
+    use crate::usage_headroom::TEST_READS_BEFORE_EXPIRY;
+    // The first read admits Codex, the second one is at the process start.
+    // Claude is read for its record, for its admission and at the delivery.
+    for (policy, provider, reads) in [
+        ("refuse", Provider::Codex, 1), ("allow", Provider::Codex, 1),
+        ("refuse", Provider::Claude, 2), ("allow", Provider::Claude, 2),
+    ] {
+        let (fake, mut request) = match provider {
+            Provider::Codex => guarded_codex(&codex_quota_replies()),
+            Provider::Claude => guarded_claude(|_| ()),
+        };
+        request.usage_guard = guard(r#"{"weekly":80}"#, policy);
+        write_claude_state(&fake, |_| ());
+        let started = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = started.clone();
+        let result = TEST_READS_BEFORE_EXPIRY.scope(reads,
+            drive_guarded_claude(&fake, request, Duration::ZERO, |_, writer| async move {
+                *seen.lock().unwrap() = Some(writer);
+            })).await;
+        assert_eq!(result["error"]["code"], "usage_unavailable", "{result}");
+        assert!(result.get("usage_readings").is_none());
+        assert_eq!(prompts(&fake), 0);
+        assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run" && provider == Provider::Codex));
+        let writer = started.lock().unwrap().take().unwrap();
+        let kinds: Vec<_> = std::iter::from_fn(|| writer.take_event_for_one_turn_test())
+            .map(|event| event["kind"].clone()).collect();
+        assert!(!kinds.contains(&json!("started")), "{provider:?}: {kinds:?}");
+    }
 }
 
 #[tokio::test]
@@ -1679,7 +1705,8 @@ fn write_claude_state(fake: &Fake, change: impl FnOnce(&mut Value)) {
     let mut state = json!({
         "projects":{"/synthetic":{"history":[]}},
         "oauthAccount":{"accountUuid":"synthetic-account","organizationUuid":"synthetic-organization",
-            "emailAddress":"user@example.test","organizationName":"Synthetic"},
+            "emailAddress":"user@example.test","organizationName":"Synthetic",
+            "profileFetchedAt":1_700_000_000_000_u64},
         "cachedUsageUtilization":{"accountUuid":"synthetic-account",
             "fetchedAtMs":u64::try_from(now.as_millis()).unwrap(),
             "utilization":{"five_hour":null,"seven_day":{"utilization":40,"resets_at":"2031-01-01T00:00:00Z"}}},
@@ -1706,7 +1733,8 @@ fn guarded_claude(change: impl FnOnce(&mut Vec<Value>)) -> (Fake, RunFrame) {
         json!({"expect":{"type":"control_request","request_id":"initialize","request":{"subtype":"initialize"}}}),
         json!({"send":{"type":"system","subtype":"ui_invalidate","event":"ui.render"}}),
         reply("initialize", json!({"account":{"email":"user@example.test","organization":"Synthetic",
-            "subscriptionType":"max","apiProvider":"firstParty"}})),
+            "subscriptionType":"max","apiProvider":"firstParty"},
+            "stored_login_organization_uuid":"synthetic-organization"})),
         json!({"expect":{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage"}}}),
         reply("usage", json!({"rate_limits_available":true,"rate_limits":{"five_hour":null,
             "seven_day":{"utilization":40,"resets_at":"2031-01-01T00:00:00Z"}}})),
@@ -1756,7 +1784,7 @@ async fn guarded_claude_run_follows_its_own_usage_record() {
     }
     type Change = fn(&mut Value);
     let (weekly, session) = (r#"{"weekly":80}"#, r#"{"session":80}"#);
-    let cases: [(&str, Change, &str, &str, Value); 15] = [
+    let cases: [(&str, Change, &str, &str, Value); 18] = [
         ("allowed", unchanged, weekly, "refuse", Value::Null),
         ("reused", |state| aged(state, |at| at - 60_000), weekly, "refuse", Value::Null),
         ("over", unchanged, r#"{"weekly":39}"#, "refuse", json!("usage_headroom")),
@@ -1764,7 +1792,13 @@ async fn guarded_claude_run_follows_its_own_usage_record() {
         ("no window", unchanged, session, "refuse", json!("usage_unavailable")),
         ("no window, allow", unchanged, session, "allow", Value::Null),
         ("stale", |state| aged(state, |at| at - 90_000), weekly, "refuse", json!("usage_unavailable")),
-        ("stale, allow", |state| aged(state, |at| at - 90_000), weekly, "allow", Value::Null),
+        ("stale, allow", |state| aged(state, |at| at - 90_000), weekly, "allow", json!("usage_unavailable")),
+        ("stale and over, allow", |state| aged(state, |at| at - 90_000), r#"{"weekly":39}"#, "allow", json!("usage_unavailable")),
+        ("renamed, allow", |state| {
+            state.as_object_mut().unwrap().remove("cachedUsageUtilization");
+        }, weekly, "allow", json!("usage_unavailable")),
+        ("before the profile", |state| set(state, "/oauthAccount/profileFetchedAt", json!(u64::MAX)),
+            weekly, "refuse", json!("usage_unavailable")),
         ("future", |state| aged(state, |at| at + 60_000), weekly, "refuse", json!("usage_unavailable")),
         ("renamed", |state| {
             state.as_object_mut().unwrap().remove("cachedUsageUtilization");

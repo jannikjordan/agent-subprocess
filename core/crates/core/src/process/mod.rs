@@ -169,9 +169,16 @@ impl Stop {
 /// What a record handler wants sent back to an interactive process.
 pub(crate) type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
 
-/// Decides whether to send, then returns the frame and its admission check.
-pub(crate) type Prepared =
-    Pin<Box<dyn Future<Output = Result<(Vec<u8>, InputGate)>> + Send>>;
+/// A frame that may be sent while `gate` agrees.
+pub(crate) struct Released {
+    pub(crate) data: Vec<u8>,
+    pub(crate) gate: InputGate,
+    /// Runs once the whole frame is written.
+    pub(crate) delivered: Box<dyn FnOnce() + Send>,
+}
+
+/// Decides whether to send a frame.
+pub(crate) type Prepared = Pin<Box<dyn Future<Output = Result<Released>> + Send>>;
 
 pub enum Reply {
     Nothing,
@@ -259,6 +266,8 @@ tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
     pub(crate) static CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+    /// Asked on the spawner thread, right before the next process starts.
+    pub(crate) static SPAWN_GATE: std::cell::Cell<Option<InputGate>>;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]
@@ -300,6 +309,7 @@ type SpawnRequest = (
     StdioMode,
     Stop,
     Instant,
+    Option<InputGate>,
     oneshot::Sender<Result<Child>>,
 );
 static SPAWNER: OnceLock<std::sync::Mutex<sync_mpsc::Sender<SpawnRequest>>> = OnceLock::new();
@@ -315,7 +325,7 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
         .name("spawner".to_owned())
         .spawn(move || {
             let _context = runtime.enter();
-            for (spec, mode, stop, deadline, reply) in receiver {
+            for (spec, mode, stop, deadline, gate, reply) in receiver {
                 #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
                 #[cfg(debug_assertions)]
@@ -326,6 +336,8 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
                     Err(Failure::cancelled().into())
                 } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
                     Err(Failure::timeout().into())
+                } else if let Some(Err(failure)) = gate.map(|mut gate| gate()) {
+                    Err(failure.into())
                 } else {
                     sys::spawn(&spec, mode)
                 };
@@ -373,13 +385,14 @@ fn request_spawn(
     deadline: Instant,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
+    let gate = SPAWN_GATE.try_with(std::cell::Cell::take).ok().flatten();
     let spawner = SPAWNER
         .get()
         .ok_or_else(|| io::Error::other("the spawner is not running"))?;
     spawner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .send((spec, mode, stop, deadline, reply))
+        .send((spec, mode, stop, deadline, gate, reply))
         .map_err(|_| io::Error::other("the spawner stopped"))?;
     Ok(receiver)
 }
@@ -1712,9 +1725,10 @@ async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedRec
                 delivered.store(true, std::sync::atomic::Ordering::Release);
             }
             Input::Prepared(prepared, delivered) => {
-                let (data, mut gate) = prepared.await?;
-                write_guarded(&mut stdin, &data, &mut gate).await?;
+                let mut frame = prepared.await?;
+                write_guarded(&mut stdin, &frame.data, &mut frame.gate).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
+                (frame.delivered)();
             }
             Input::Close => break,
         }

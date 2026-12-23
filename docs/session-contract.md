@@ -1231,11 +1231,12 @@ The default `on_unavailable="refuse"` returns `usage_unavailable` if a
 requested window is unavailable and no verified reading exceeds its
 threshold. A window counts as unavailable when the provider does not
 report it, its reading is too old or does not belong to the signed-in
-account, or the window has no live evidence. Explicit `"allow"` runs
-without the missing reading. It still requires a verified account and
-returns `auth_check_failed` without one. It returns `limit_unsupported`
-if the provider reports a requested window that has no live evidence, so
-that a reported number is never ignored.
+account, or the window has no live evidence. Explicit `"allow"` covers only
+a requested window that the provider does not report. If the provider
+reports it and the core cannot verify the reading, the run still returns
+`usage_unavailable`, so a reported number is never ignored. `"allow"` also
+still requires a verified account and returns `auth_check_failed` without
+one.
 
 A failed or unsettled probe without a specific diagnosis returns
 `usage_probe_failed`. A complete Claude auth status reply can report
@@ -1254,16 +1255,19 @@ What a Codex reading proves:
   quota request, with the same credential-store and routing settings.
   Codex does not report the account the run uses; a login change in
   between can go unnoticed.
+- A quota reading for another account returns `auth_check_failed`. The
+  core checks the age again directly before it starts the process.
 - The probe loads the user configuration and the run does not. The guard
   returns `auth_check_failed` if a user or project setting selects the
-  credential store, the login method or workspace, account switching, the
-  proxy route or a profile.
+  credential store, the login method or workspace, an account or identity
+  feature, the proxy route or a profile. It recognizes them by name, so a
+  new Codex setting whose name refers to a login also refuses.
 
 What a Claude reading proves:
 
 - Claude reports its sign-in and its usage in the process that then
-  receives the prompt. The `started` event marks the release of the
-  prompt. A refused run has no `started` event.
+  receives the prompt. The `started` event follows the delivery of the
+  whole prompt. A refused run has no `started` event.
 - Claude can reuse a reading for about a minute. The guard accepts a
   reading up to 90 seconds old. The reply carries no time. The age comes
   from `cachedUsageUtilization` in Claude's `.claude.json`, an
@@ -1271,7 +1275,13 @@ What a Claude reading proves:
   If a Claude version changes or drops the record, or its account or values
   differ from the reply, the reading is unavailable.
 - The account and the organization that the running CLI names must match
-  the ones in that file. Otherwise the run returns `auth_check_failed`.
+  the ones in that file, including the organization's ID. Otherwise the
+  run returns `auth_check_failed`.
+- The usage record names its account but not its organization. The guard
+  refuses a reading that is older than the account profile Claude last
+  stored. If someone switches between organizations of one account and
+  Claude does not store a new profile time, a reading of the previous
+  organization can pass for up to 90 seconds.
 - The account, the credential backend and the endpoint of the run are
   Claude's own statements. If Claude reports an API key as the source of
   the run, the core stops it. That report arrives after the prompt was

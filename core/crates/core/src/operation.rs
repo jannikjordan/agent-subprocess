@@ -904,8 +904,7 @@ async fn execute(
             request.provider, &argv, probe_directory.path(), &cwd, guard, &route, stop, deadline, cleanup,
         ).await?;
         state.auth_source = Some(AuthSource::Subscription);
-        state.usage_readings = admission.readings(guard, usage_headroom::Clock::now());
-        guard.admit(&state.usage_readings)?;
+        admission.admit(guard, &mut state.usage_readings)?;
         Some((guard.clone(), Arc::new(admission)))
     } else {
         None
@@ -942,9 +941,7 @@ async fn execute(
                 }
                 check_deadline(deadline)?;
                 if let Some((guard, admission)) = &guard {
-                    let mut readings = readings.lock().unwrap();
-                    *readings = admission.readings(guard, usage_headroom::Clock::now());
-                    guard.admit(&readings)?;
+                    admission.admit(guard, &mut readings.lock().unwrap())?;
                 }
                 Ok(())
             }, |record| state.record(record))
@@ -976,13 +973,15 @@ async fn execute(
             state.record(record)
         }
     };
-    if let Some((guard, admission)) = &guard {
+    let gate = guard.map(|(guard, admission)| -> crate::process::InputGate {
         // The readings must still hold when the process starts.
-        let mut readings = admitted_readings.lock().unwrap();
-        *readings = admission.readings(guard, usage_headroom::Clock::now());
-        guard.admit(&readings)?;
-    }
-    let exit = run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)).await;
+        let readings = Arc::clone(&admitted_readings);
+        Box::new(move || admission.admit(&guard, &mut readings.lock().unwrap()))
+    });
+    let exit = crate::process::SPAWN_GATE.scope(
+        gate.into(),
+        run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)),
+    ).await;
     state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
     let exit = exit?;
     let decoder = &state.decoder;
@@ -1025,7 +1024,7 @@ fn reads_own_usage(request: &RunFrame) -> bool {
 }
 
 /// Run a Claude prompt that its own process holds until the usage guard passes.
-/// The started event marks the release of the prompt, not the process start.
+/// The started event follows the delivery of the prompt, not the process start.
 async fn run_guarded_claude(
     policy: claude_session::guarded::Policy,
     argv: &[std::ffi::OsString],

@@ -16,6 +16,7 @@ use crate::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -53,6 +54,7 @@ pub(crate) fn environment(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, 
 struct Login {
     email: String,
     organization: String,
+    organization_id: String,
 }
 
 impl Login {
@@ -63,7 +65,12 @@ impl Login {
         };
         text("subscriptionType")?;
         (account["apiProvider"] == "firstParty")
-            .then_some(Self { email: text("email")?, organization: text("organization")? })
+            .then_some(Self {
+                email: text("email")?,
+                organization: text("organization")?,
+                organization_id: ready["stored_login_organization_uuid"]
+                    .as_str().filter(|id| !id.is_empty())?.to_owned(),
+            })
     }
 }
 
@@ -78,20 +85,27 @@ struct State {
 
 impl State {
     fn load(path: &std::path::Path) -> Self {
-        let small = std::fs::metadata(path)
-            .is_ok_and(|entry| entry.is_file() && entry.len() <= MAX_STATE_BYTES);
         // Claude can be replacing the file. The caller reads it again.
-        small
-            .then(|| std::fs::read(path).ok())
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        Self::read(path).unwrap_or_default()
+    }
+
+    fn read(path: &std::path::Path) -> Option<Self> {
+        // A pipe or device would block the open.
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn names(&self, login: &Login) -> bool {
         let present = |name: &str| self.account[name].as_str().is_some_and(|id| !id.is_empty());
         present("accountUuid")
-            && present("organizationUuid")
+            && self.account["organizationUuid"] == login.organization_id
             && self.account["emailAddress"] == login.email
             && self.account["organizationName"] == login.organization
     }
@@ -104,7 +118,13 @@ impl State {
         let recorded = claude_readings(&json!({
             "rate_limits_available": true, "rate_limits": self.usage["utilization"],
         })).ok()?;
-        let fetched = Duration::from_millis(self.usage["fetchedAtMs"].as_u64()?);
+        let fetched = self.usage["fetchedAtMs"].as_u64()?;
+        // The record names no organization. A reading from before Claude last
+        // stored the profile can belong to the organization of an earlier login.
+        if fetched < self.account["profileFetchedAt"].as_u64()? {
+            return None;
+        }
+        let fetched = Duration::from_millis(fetched);
         (recorded == reported).then_some(Sample::Recorded(UNIX_EPOCH.checked_add(fetched)?))
     }
 }
@@ -130,8 +150,9 @@ impl Policy {
         reported: Vec<Window>,
         verified: &AtomicBool,
     ) -> crate::failure::Result<Snapshot> {
-        let mut windows = self.route.qualified(&self.guard, reported.clone())?;
-        windows.retain(|window| self.guard.threshold(window.kind).is_some());
+        let wanted = reported.iter().any(|window| {
+            self.route.covers(window.kind) && self.guard.threshold(window.kind).is_some()
+        });
         #[cfg(test)]
         let wait = TEST_RECORD_WAIT.try_with(|wait| *wait).unwrap_or(RECORD_WAIT);
         #[cfg(not(test))]
@@ -148,8 +169,8 @@ impl Policy {
             let named = state.names(login);
             verified.store(named, Ordering::Release);
             let sample = state.fetched(&reported).filter(|_| named);
-            let snapshot = Snapshot::new(sent, now, sample, windows.clone());
-            let settled = windows.is_empty() || !snapshot.readings(&self.guard, now).is_empty();
+            let snapshot = Snapshot::new(sent, now, sample, reported.clone(), &self.route);
+            let settled = !wanted || !snapshot.readings(&self.guard, now).is_empty();
             if named && settled || Instant::now() >= until {
                 return if named { Ok(snapshot) } else { Err(unverified().into()) };
             }
@@ -162,9 +183,7 @@ impl Policy {
             return Err(Failure::cancelled());
         }
         check_deadline(self.deadline)?;
-        let mut readings = self.readings.lock().unwrap();
-        *readings = snapshot.readings(&self.guard, Clock::now());
-        self.guard.admit(&readings)
+        snapshot.admit(&self.guard, &mut self.readings.lock().unwrap())
     }
 }
 
@@ -212,8 +231,9 @@ impl GuardedTurn {
         line(&super::codec::control("initialize", "initialize"))
     }
 
+    /// The CLI has the whole prompt.
     pub(crate) fn released(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == RELEASED
+        self.delivered.load(Ordering::Acquire)
     }
 
     /// Claude's statements and its record named one subscription account.
@@ -230,11 +250,11 @@ impl GuardedTurn {
         self.phase.compare_exchange(HELD, EXPIRED, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    /// Handle one record. `released` runs when the prompt is about to be sent.
+    /// Handle one record. `on_delivery` runs once the whole prompt is sent.
     pub(crate) fn record(
         &mut self,
         record: &[u8],
-        released: impl FnOnce() + Send + 'static,
+        on_delivery: impl FnOnce() + Send + 'static,
         provider_record: impl FnOnce(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
         if self.delivered.load(Ordering::Acquire) {
@@ -262,7 +282,7 @@ impl GuardedTurn {
             (Stage::Usage, Some("usage")) => {
                 let reported = claude_readings(result)?;
                 self.stage = Stage::Admission;
-                Ok(Reply::Prepare(self.release(reported, released)?, Arc::clone(&self.delivered)))
+                Ok(Reply::Prepare(self.release(reported, on_delivery)?, Arc::clone(&self.delivered)))
             }
             _ => Err(probe_failed()),
         }
@@ -271,7 +291,7 @@ impl GuardedTurn {
     fn release(
         &mut self,
         reported: Vec<Window>,
-        released: impl FnOnce() + Send + 'static,
+        on_delivery: impl FnOnce() + Send + 'static,
     ) -> Result<Prepared, Failure> {
         let (login, sent) = self.login.take().zip(self.sent).ok_or_else(probe_failed)?;
         let policy = self.policy.clone();
@@ -282,9 +302,8 @@ impl GuardedTurn {
             policy.admit(&snapshot)?;
             phase.compare_exchange(HELD, RELEASED, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| probe_failed())?;
-            released();
             let gate: InputGate = Box::new(move || policy.admit(&snapshot));
-            Ok((prompt, gate))
+            Ok(crate::process::Released { data: prompt, gate, delivered: Box::new(on_delivery) })
         }))
     }
 
@@ -333,14 +352,19 @@ mod tests {
     fn state() -> Value {
         json!({
             "oauthAccount":{"accountUuid":"synthetic-account","organizationUuid":"synthetic-organization",
-                "emailAddress":"user@example.test","organizationName":"Synthetic"},
+                "emailAddress":"user@example.test","organizationName":"Synthetic",
+                "profileFetchedAt":1_700_000_000_000_u64},
             "cachedUsageUtilization":{"accountUuid":"synthetic-account","fetchedAtMs":1_800_000_000_000_u64,
                 "utilization":{"seven_day":{"utilization":5,"resets_at":RESET}}},
         })
     }
 
     fn login() -> Login {
-        Login { email: "user@example.test".into(), organization: "Synthetic".into() }
+        Login {
+            email: "user@example.test".into(),
+            organization: "Synthetic".into(),
+            organization_id: "synthetic-organization".into(),
+        }
     }
 
     fn parse(value: Value) -> State {
@@ -358,6 +382,7 @@ mod tests {
         for (field, value) in [
             ("accountUuid", Value::Null),
             ("organizationUuid", json!("")),
+            ("organizationUuid", json!("other-organization")),
             ("emailAddress", json!("other@example.test")),
             ("organizationName", json!("Other")),
             ("organizationName", Value::Null),
@@ -384,14 +409,23 @@ mod tests {
             state["cachedUsageUtilization"][field] = value;
             assert!(parse(state).fetched(&weekly(5.0)).is_none(), "{field}");
         }
+        for profile in [json!(1_800_000_000_001_u64), Value::Null] {
+            let mut state = state();
+            state["oauthAccount"]["profileFetchedAt"] = profile;
+            assert!(parse(state).fetched(&weekly(5.0)).is_none());
+        }
         assert!(State::default().fetched(&[]).is_none());
     }
 
     #[test]
     fn the_sign_in_must_be_a_complete_first_party_subscription() {
         let ready = json!({"account":{"email":"user@example.test","organization":"Synthetic",
-            "subscriptionType":"max","apiProvider":"firstParty"}});
+            "subscriptionType":"max","apiProvider":"firstParty"},
+            "stored_login_organization_uuid":"synthetic-organization"});
         assert!(Login::read(&ready).is_some());
+        let mut unnamed = ready.clone();
+        unnamed["stored_login_organization_uuid"] = Value::Null;
+        assert!(Login::read(&unnamed).is_none());
         for (field, value) in [
             ("apiProvider", json!("bedrock")), ("email", Value::Null),
             ("organization", json!("")), ("subscriptionType", Value::Null),
@@ -412,5 +446,18 @@ mod tests {
         assert_eq!(names, ["DO_NOT_TRACK", "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING",
             "DISABLE_AUTOUPDATER", "DISABLE_FEEDBACK_COMMAND"]);
         assert!(env.iter().all(|(_, value)| value == "1"));
+    }
+
+    #[test]
+    fn an_oversized_state_file_is_not_parsed() {
+        let root = crate::platform::TemporaryDirectory::for_test();
+        let path = root.path().join("state.json");
+        std::fs::write(&path, state().to_string()).unwrap();
+        assert!(State::load(&path).names(&login()));
+        // Trailing blanks keep the document valid.
+        let mut bytes = state().to_string().into_bytes();
+        bytes.resize(usize::try_from(MAX_STATE_BYTES).unwrap() + 1, b' ');
+        std::fs::write(&path, bytes).unwrap();
+        assert!(!State::load(&path).names(&login()));
     }
 }
