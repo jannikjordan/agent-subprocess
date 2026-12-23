@@ -65,9 +65,15 @@ class LiveImageInput(unittest.IsolatedAsyncioTestCase):
         self.assert_no_residue(rows)
 
     def assert_no_residue(self, rows):
-        store = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
-        for session in {row["session_id"] for row in rows if row["way"] == "out"}:
-            self.assertEqual(list(store.glob(f"projects/**/*{session}*")), [])
+        """No file or folder may carry the session ID. Only names are read."""
+        sessions = {row["session_id"] for row in rows if row["way"] == "out"} - {None}
+        roots = {Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")), Path(tempfile.gettempdir())}
+        if sys.platform != "win32":
+            roots.add(Path("/tmp"))
+        self.assertEqual([
+            os.path.join(folder, name) for root in roots for folder, folders, files in os.walk(root)
+            for name in (*folders, *files) if any(session in name for session in sessions)
+        ], [])
 
     async def assert_read(self, count, build, order=None):
         """Haiku can misread a digit, so an answer gets three tries with new

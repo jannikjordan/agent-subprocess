@@ -1239,12 +1239,17 @@ async fn image_run_entry_validates_then_releases_and_reports_private_residue() {
 }
 
 #[tokio::test]
-async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel() {
+async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_deadline() {
     use crate::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::operation::TEST_IMAGE_ROUTE;
     use crate::providers::claude_session::images::TEST_ACCEPTANCE_LIMIT;
-    for (limit, cancel, expected) in [(300, false, "unsupported_input"), (60_000, true, "cancelled")] {
-        let (fake, request) = image_fixture(false);
+    for (limit, deadline, cancel, expected) in [
+        (300, 18.0, false, "unsupported_input"),
+        (60_000, 18.0, true, "cancelled"),
+        (60_000, 6.0, false, "timeout"),
+    ] {
+        let (fake, mut request) = image_fixture(false);
+        request.deadline_seconds = deadline;
         let root = fake.root.path();
         let path = root.join("scenario.json");
         let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1263,6 +1268,49 @@ async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel() {
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert!(result.get("image_cleanup_error").is_none());
         assert!(!fake.observations().iter().any(|row| row["received"]["shouldQuery"] == true));
+    }
+}
+
+/// What the CLI reports about itself during the hold decides the result.
+#[tokio::test]
+async fn image_run_reports_a_native_failure_before_the_release() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::providers::claude_session::images::native;
+    let refused = |text: &str| {
+        let mut result = native::result(json!({"$var":"held"}), 1, text);
+        result["is_error"] = json!(true);
+        json!({"send":result})
+    };
+    let message = json!({"send":{"type":"assistant","session_id":native::SESSION,"error":"authentication_failed",
+        "message":{"model":"<synthetic>","content":[{"type":"text","text":"Please run /login"}]}}});
+    let start_error = json!({"send":{"type":"control_response","response":{"request_id":"image-initialize",
+        "subtype":"error","error":"Not logged in"}}});
+    // The number of scripted steps kept, the steps after them, and the exit code.
+    let cases = [
+        ("crash", 3, vec![], 7, "provider_error"),
+        ("crash after init", 4, vec![], 7, "provider_error"),
+        ("stderr", 3, vec![json!({"stderr":"Error: Not logged in\n"})], 1, "auth_required"),
+        ("early exit", 4, vec![], 0, "protocol_error"),
+        ("refused result", 4, vec![refused("Please run /login")], 1, "auth_required"),
+        ("refused message", 4, vec![message, refused("Please run /login")], 1, "auth_required"),
+        ("unknown refusal", 4, vec![refused("Synthetic failure.")], 1, "provider_error"),
+        ("refused start", 1, vec![start_error], 0, "auth_required"),
+    ];
+    for (name, kept, steps, code, expected) in cases {
+        let (fake, request) = image_fixture(false);
+        let root = fake.root.path();
+        let path = root.join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.truncate(kept);
+        script.extend(steps);
+        script.push(json!({"exit":code}));
+        fs::write(path, scenario.to_string()).unwrap();
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
+            TEST_IMAGE_ROUTE.scope((), drive(request, vec![], |_, _| ready(())))).await;
+        assert_eq!(result["error"]["code"], expected, "{name}: {result}");
+        assert!(!fake.observations().iter().any(|row| row["received"]["shouldQuery"] == true), "{name}");
     }
 }
 

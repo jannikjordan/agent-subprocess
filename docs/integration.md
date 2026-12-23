@@ -804,8 +804,10 @@ Image input works with Claude Haiku on the hosts listed under
 `unsupported_input`. Keep each image within 2,000 pixels per side and
 500 KiB. Claude converts larger ones, and the core then refuses the run
 before inference. The validated PNG or JPEG bytes go to the selected CLI,
-which may forward image metadata along with the image. Use a fresh,
-ephemeral restricted `prompt_only` request. Image combinations with
-schema, reports, deltas, native tools, turn limits and the subscription
-usage guard are excluded.
+which may forward image metadata along with the image. Claude Code could
+keep a copy of its own: the [live rows](verification.md#image-input-qualification)
+check only for files named after the session. Use a fresh, ephemeral
+restricted `prompt_only` request. Image combinations with schema, reports,
+deltas, native tools, turn limits and the subscription usage guard are
+excluded.
 [Image input contract](session-contract.md#image-input)

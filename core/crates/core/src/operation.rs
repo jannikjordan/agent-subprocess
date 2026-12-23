@@ -929,7 +929,7 @@ async fn execute(
         };
         let settle = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
             let turn = turn.lock().unwrap();
-            let expired = turn.0.expired();
+            let expired = primary.and_then(|failure| turn.0.expiry_behind(failure.code));
             let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
             cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
         };
@@ -942,10 +942,10 @@ async fn execute(
         ).await;
         let (held, state) = turn.into_inner().unwrap();
         state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
-        if let Some(failure) = held.expired() {
-            return Err(failure.into());
-        }
-        return image_run_result(&state.decoder, held.released(), &exit?).map_err(Into::into);
+        let exit = exit.map_err(|error| {
+            error.code().and_then(|code| held.expiry_behind(code)).map_or(error, Into::into)
+        })?;
+        return image_run_result(&state.decoder, held.released(), &exit).map_err(Into::into);
     }
     let mut on_record = |record: &[u8]| {
         if state.schema.is_some() {
@@ -992,13 +992,21 @@ async fn execute(
 }
 
 fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
-    if !released {
-        return Err(image_input::unsupported());
-    }
-    if let Some(failure) = exit.incomplete() {
+    let answer = if !released {
+        Err(exit.incomplete().unwrap_or_else(|| ended_before_release(exit.code)))
+    } else if let Some(failure) = exit.incomplete() {
         return Err(failure);
+    } else {
+        usable_run_answer(decoder)
+    };
+    settle_provider(decoder, exit, None, answer, FailureOrder::Plain)
+}
+
+fn ended_before_release(code: i32) -> Failure {
+    if code == 0 {
+        return missing_terminal();
     }
-    settle_provider(decoder, exit, None, usable_run_answer(decoder), FailureOrder::Plain)
+    Failure::new("provider_error", "The CLI failed before it accepted the images. The prompt was not sent.")
 }
 
 fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {

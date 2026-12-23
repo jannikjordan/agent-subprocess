@@ -1280,10 +1280,14 @@ with the same type and bytes. Otherwise the run ends with
 `unsupported_input` and no inference. Claude Code 2.1.357 converts images
 over 2,000 pixels on one side or over 500 KiB, although the validator
 accepts them, so scale them down first. The same code ends a run whose
-images were not accepted within 30 seconds of the launch.
+images were not accepted within 30 seconds of the launch. A failure that
+Claude reports itself before that, such as a missing sign-in or a crash,
+keeps its own code.
 
 The replay proves what Claude Code accepted, not what the model received.
-The provider can still drop or refuse an image after the prompt was sent.
+After the prompt was sent, Claude Code itself can still strip an image from
+the request, and the provider can drop or refuse one. The core cannot see
+either.
 Compaction is turned off for these runs, and a compaction record fails the
 run.
 

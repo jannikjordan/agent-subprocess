@@ -6,7 +6,7 @@ use crate::auth::guard::strict_record;
 use crate::failure::Failure;
 use crate::image_input::{Image, not_accepted, unsupported, validator::Media};
 use crate::process::{MAX_RECORD, Reply, Stop, StopHandle, check_deadline};
-use crate::providers::{Launch, Permission, Session, claude_launch};
+use crate::providers::{Launch, Permission, Session, claude_launch, recognized_error};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -48,6 +48,8 @@ enum Stage {
     AwaitInit,
     AwaitReplay,
     AwaitHeldResult,
+    /// Claude reported a failure of its own. Only its result is still read.
+    Refused,
     Released,
     Finished,
     Expired,
@@ -63,6 +65,8 @@ pub(crate) struct HeldTurn {
     /// The session of the held message, which every later record must name.
     session: Value,
     stage: Stage,
+    /// The turn after the release has reported its `init`.
+    initialized: bool,
     trigger_replayed: bool,
     record_limit: usize,
     delivered: Arc<AtomicBool>,
@@ -83,7 +87,18 @@ fn user(id: &str, query: bool, content: &Value) -> Value {
 
 fn is_compaction(value: &Value) -> bool {
     value["type"] == "system"
-        && (value["subtype"] == "compact_boundary" || value["status"] == "compacting")
+        && (value["status"] == "compacting"
+            || matches!(value["subtype"].as_str(), Some("compact_boundary" | "microcompact_boundary")))
+}
+
+/// Claude reports a rejected sign-in or request as a message with an error, a
+/// failed result, or both.
+fn is_native_failure(value: &Value) -> bool {
+    match value["type"].as_str() {
+        Some("assistant") => !value["error"].is_null(),
+        Some("result") => value["is_error"] == true,
+        _ => false,
+    }
 }
 
 /// A record may omit the message it belongs to, but may not name another one.
@@ -130,6 +145,7 @@ impl HeldTurn {
             trigger,
             session: Value::Null,
             stage: Stage::Initialize,
+            initialized: false,
             trigger_replayed: false,
             record_limit: largest + ENVELOPE_BYTES,
             delivered: Arc::new(AtomicBool::new(false)),
@@ -149,9 +165,11 @@ impl HeldTurn {
         matches!(self.stage, Stage::Released | Stage::Finished)
     }
 
-    /// The refusal of a turn whose images were not accepted in time.
-    pub(crate) fn expired(&self) -> Option<Failure> {
-        (self.stage == Stage::Expired).then(|| {
+    /// The refusal that explains a stop, if the images were not accepted in
+    /// time. The limit can also pass while an ended CLI is cleaned up, so every
+    /// other outcome keeps its own failure.
+    pub(crate) fn expiry_behind(&self, code: &str) -> Option<Failure> {
+        (self.stage == Stage::Expired && code == "cancelled").then(|| {
             Failure::new(
                 "unsupported_input",
                 "Claude did not accept the images in time. The prompt was not sent.",
@@ -174,7 +192,7 @@ impl HeldTurn {
         stop: &Stop,
         deadline: Instant,
         mut admit: impl FnMut() -> Result<(), Failure> + Send + 'static,
-        provider_record: impl FnMut(&[u8]) -> Result<Reply, Failure>,
+        mut provider_record: impl FnMut(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
         if stop.is_set() {
             return Err(Failure::cancelled());
@@ -189,6 +207,15 @@ impl HeldTurn {
         }
         if !super::codec::is_activity(&value) {
             return Ok(Reply::Nothing);
+        }
+        if self.stage == Stage::Refused || is_native_failure(&value) {
+            self.stage = Stage::Refused;
+            if value["type"] != "result" {
+                return Ok(Reply::Nothing);
+            }
+            // The run decoder classifies the failure. The prompt stays here.
+            provider_record(record)?;
+            return Ok(Reply::Close);
         }
         match self.stage {
             Stage::Initialize => {
@@ -219,13 +246,18 @@ impl HeldTurn {
                 ))
             }
             Stage::Expired => Err(unsupported()),
-            Stage::Released | Stage::Finished => unreachable!("checked above"),
+            Stage::Refused | Stage::Released | Stage::Finished => unreachable!("checked above"),
         }
     }
 
     /// The model the alias stands for is known before any content is sent.
     fn check_ready(&self, value: &Value) -> Result<(), Failure> {
         let response = &value["response"];
+        if value["type"] == "control_response" && response["subtype"] == "error" {
+            return Err(response["error"].as_str().and_then(recognized_error).unwrap_or_else(|| {
+                Failure::new("provider_error", "Claude refused to start. The images and the prompt were not sent.")
+            }));
+        }
         let resolved: Vec<_> = response["response"]["models"]
             .as_array()
             .into_iter()
@@ -328,11 +360,14 @@ impl HeldTurn {
         }
         if value["subtype"] == "init" {
             self.check_init(&value).map_err(|_| unordered())?;
+            self.initialized = true;
         }
         if value["type"] != "result" {
             return provider_record(record);
         }
-        let ran = value["num_turns"].as_u64().is_some_and(|turns| turns > 0);
+        let ran = self.initialized
+            && self.trigger_replayed
+            && value["num_turns"].as_u64().is_some_and(|turns| turns > 0);
         if names_other(&value, &self.trigger_id) || value["is_error"] == false && !ran {
             return Err(unordered());
         }
@@ -566,7 +601,7 @@ mod tests {
             edit(&mut records);
             start(records)
         };
-        let cases: [(&str, Vec<Value>); 17] = [
+        let cases: [(&str, Vec<Value>); 18] = [
             ("text instead of an image", changed(|r| r[2]["message"]["content"][1] =
                 json!({"type":"text","text":"[Image could not be processed]"}))),
             ("converted bytes", changed(|r| r[2]["message"]["content"][0]["source"]["data"] = json!("AAAD"))),
@@ -588,6 +623,8 @@ mod tests {
                 "message":{"model":MODEL,"content":[{"type":"text","text":"Early."}]}})))),
             ("compaction", changed(|r| r.insert(3, json!({"type":"system","subtype":"compact_boundary",
                 "session_id":SESSION})))),
+            ("partial compaction", changed(|r| r.insert(3, json!({"type":"system",
+                "subtype":"microcompact_boundary","session_id":SESSION})))),
         ];
         for (name, script) in cases {
             assert_eq!(witness(script, None).await, refused("unsupported_input", false), "{name}");
@@ -612,18 +649,45 @@ mod tests {
     #[tokio::test]
     async fn an_unordered_turn_after_the_release_fails() {
         let answer = || result(json!(TRIGGER_ID), 1, "Synthetic answer.");
-        let cases: [(&str, Vec<Value>); 7] = [
+        let started = |last: Vec<Value>| [vec![init(), replay(json!(TRIGGER_ID), prompt())], last].concat();
+        let cases: [(&str, Vec<Value>); 10] = [
+            ("no init", vec![replay(json!(TRIGGER_ID), prompt()), answer()]),
+            ("no prompt replay", vec![init(), answer()]),
+            ("partial compaction", started(vec![json!({"type":"system","subtype":"microcompact_boundary",
+                "session_id":SESSION}), answer()])),
             ("second prompt replay", vec![replay(json!(TRIGGER_ID), prompt()), replay(json!(TRIGGER_ID), prompt())]),
             ("changed prompt", vec![replay(json!(TRIGGER_ID), json!([{"type":"text","text":"Other."}]))]),
             ("late image replay", vec![replay(json!(HELD_ID), blocks())]),
-            ("held result as the answer", vec![result(json!(HELD_ID), 1, "Synthetic answer.")]),
-            ("success without a turn", vec![result(json!(TRIGGER_ID), 0, "Synthetic answer.")]),
+            ("held result as the answer", started(vec![result(json!(HELD_ID), 1, "Synthetic answer.")])),
+            ("success without a turn", started(vec![result(json!(TRIGGER_ID), 0, "Synthetic answer.")])),
             ("compaction", vec![json!({"type":"system","subtype":"status","status":"compacting","session_id":SESSION})]),
-            ("second result", vec![answer(), answer()]),
+            ("second result", started(vec![answer(), answer()])),
         ];
         for (name, records) in cases {
             let (outcome, released, _) = witness(turn(records), None).await;
             assert_eq!((outcome, released), (Err("protocol_error".to_owned()), true), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_passes_during_cleanup_keeps_the_first_outcome() {
+        let image = Image { data: DATA[0].to_owned() };
+        for (outcome, expected) in [("timeout", None), ("cancelled", Some("unsupported_input"))] {
+            let held = std::sync::Mutex::new(held_turn(std::slice::from_ref(&image), &MEDIA[..1], PROMPT));
+            let (hold, held_stop) = stop_channel();
+            let (_handle, stop) = stop_channel();
+            // The child has its outcome, and its cleanup lasts until the limit stops it.
+            let cleanup = async {
+                held_stop.wait().await;
+                outcome
+            };
+            let outcome = TEST_ACCEPTANCE_LIMIT
+                .scope(Duration::ZERO, within_acceptance(
+                    cleanup, |visit| visit(&mut held.lock().unwrap()), hold, &stop,
+                ))
+                .await;
+            let explained = held.lock().unwrap().expiry_behind(outcome);
+            assert_eq!(explained.map(|failure| failure.code), expected);
         }
     }
 
