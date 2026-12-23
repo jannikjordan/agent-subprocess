@@ -3,6 +3,7 @@
 use super::*;
 use crate::claims::Store;
 use crate::exact_json::Payload;
+use crate::providers::codex_app_server::rpc::experimental_initialize_request;
 use crate::process::{
     RecordMode, restricted_environment, run_child_with_settlement, settle_orphans,
 };
@@ -356,7 +357,7 @@ fn managed_auth(result: &Value) -> bool {
         && result.get("authToken").is_none_or(Value::is_null)
 }
 
-fn first_party_config(result: &Value) -> bool {
+pub(crate) fn first_party_config(result: &Value) -> bool {
     let config = &result["config"];
     config["model_provider"] == "openai"
         && config["chatgpt_base_url"] == "https://chatgpt.com/backend-api/"
@@ -409,9 +410,7 @@ fn first_party_routing(route: &Value) -> bool {
 
 impl ControlProbe for CodexProbe {
     fn initial(&self) -> Vec<u8> {
-        let mut initialize = initialize_request(1);
-        initialize["params"]["capabilities"] = json!({"experimentalApi":true});
-        rpc(&[initialize])
+        rpc(&[experimental_initialize_request(1)])
     }
 
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {

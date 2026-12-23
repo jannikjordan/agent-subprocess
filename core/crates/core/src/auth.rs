@@ -248,7 +248,7 @@ fn plan_supported(plan: &str, supported: &[&str]) -> bool {
     supported.contains(&plan.to_lowercase().as_str())
 }
 
-fn rpc(messages: &[Value]) -> Vec<u8> {
+pub(crate) fn rpc(messages: &[Value]) -> Vec<u8> {
     messages
         .iter()
         .flat_map(|message| {
@@ -620,7 +620,7 @@ impl ControlProbe for CatalogProbe {
             return Ok(Reply::Close);
         };
         self.request_id += 1;
-        frames.push(json!({"id": self.request_id, "method": "model/list", "params": CodexCatalog::params(cursor.as_deref())}));
+        frames.push(json!({"id": self.request_id, "method": "model/list", "params": CodexCatalog::params(cursor.as_deref(), false)}));
         Ok(Reply::Send(rpc(&frames)))
     }
 }

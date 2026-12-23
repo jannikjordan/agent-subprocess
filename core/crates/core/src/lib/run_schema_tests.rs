@@ -21,6 +21,8 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+mod codex_image_tests;
+
 const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"integer","enum":[9223372036854775807]}},"required":["n"],"additionalProperties":false}"#;
 const PROMPT: &str = "Synthetic prompt on stdin";
 const RESUME_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -1246,7 +1248,7 @@ async fn image_run_entry_validates_then_releases_and_reports_private_residue() {
 async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_deadline() {
     use crate::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::operation::TEST_IMAGE_ROUTE;
-    use crate::providers::claude_session::images::TEST_ACCEPTANCE_LIMIT;
+    use crate::image_input::TEST_ACCEPTANCE_LIMIT;
     for (limit, deadline, cancel, expected) in [
         (300, 18.0, false, "unsupported_input"),
         (60_000, 18.0, true, "cancelled"),
@@ -1280,7 +1282,8 @@ async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_dea
 async fn image_run_keeps_a_native_failure_when_the_limit_stops_the_cli() {
     use crate::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::operation::TEST_IMAGE_ROUTE;
-    use crate::providers::claude_session::images::{TEST_ACCEPTANCE_LIMIT, native};
+    use crate::image_input::TEST_ACCEPTANCE_LIMIT;
+    use crate::providers::claude_session::images::native;
     for (cancel, expected) in [(false, "auth_required"), (true, "cancelled")] {
         let (fake, mut request) = image_fixture(false);
         request.deadline_seconds = 25.0;
@@ -1971,7 +1974,7 @@ async fn guarded_claude_run_stops_on_records_that_break_the_admission() {
 
 #[tokio::test]
 async fn guarded_claude_run_ends_a_cli_that_never_reports_and_keeps_a_cancel() {
-    use crate::providers::claude_session::images::TEST_ACCEPTANCE_LIMIT;
+    use crate::image_input::TEST_ACCEPTANCE_LIMIT;
     for (limit, cancel, expected) in [(300, false, "usage_probe_failed"), (15_000, true, "cancelled")] {
         let (fake, mut request) = guarded_claude(|script| {
             script.insert(4, json!({"touch":"usage-asked"}));

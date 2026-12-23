@@ -20,7 +20,8 @@ use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Replacement, TitleControl, Transport, transport,
 };
-use codec::{Approval, PromptIds};
+use codec::Approval;
+use super::session_events::PromptIds;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

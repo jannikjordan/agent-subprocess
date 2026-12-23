@@ -541,6 +541,13 @@ fn validate_output(
 }
 
 impl RunState<'_> {
+    fn codex_turn(&mut self, update: codex_app_server::images::TurnUpdate) -> std::result::Result<(), Failure> {
+        let before = self.decoder.usage_summary;
+        let event = self.decoder.codex_turn(update)?;
+        self.publish_usage(before);
+        self.publish(event, true)
+    }
+
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
         let before = self.decoder.usage_summary;
         let had_inventory = self.decoder.tool_inventory.is_some();
@@ -774,8 +781,9 @@ async fn execute(
     } else {
         None
     };
+    let probe = probe_directory(request.provider)?;
     let mut run = if image_route.is_some() {
-        claude_session::images::launch(settings.model, settings.effort)
+        image_launch(request.provider, settings.model, settings.effort, probe.path())?
     } else if reads_own_usage(request) {
         claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
     } else {
@@ -805,9 +813,9 @@ async fn execute(
         }
         None => None,
     };
+    let mut plan = None;
     let argv = {
-        let check = probe_directory(request.provider)?;
-        let account = account_launch(request.provider, check.path())?;
+        let account = account_launch(request.provider, probe.path())?;
         let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
         let launches: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
         let installation = find_installation(
@@ -815,7 +823,7 @@ async fn execute(
             platform,
             request.executable.as_deref(),
             &launches,
-            check.path(),
+            probe.path(),
             stop,
             deadline,
         )
@@ -850,20 +858,20 @@ async fn execute(
             installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
         }
         if request.usage_guard.is_none() {
-            check_subscription(
+            let subscription = check_subscription(
                 request.provider,
                 &installation.argv,
-                check.path(),
+                probe.path(),
                 stop,
                 deadline,
                 false,
             )
             .await?;
+            plan = Some(subscription.plan);
             state.auth_source = Some(AuthSource::Subscription);
         }
-        (installation.argv, check)
+        installation.argv
     };
-    let (argv, probe_directory) = argv;
     if let Session::Resume(id) = session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
@@ -901,7 +909,7 @@ async fn execute(
     }
     let guard = if let Some((guard, route)) = guard {
         let admission = crate::auth::guard::preflight(
-            request.provider, &argv, probe_directory.path(), &cwd, guard, &route, stop, deadline, cleanup,
+            request.provider, &argv, probe.path(), &cwd, guard, &route, stop, deadline, cleanup,
         ).await?;
         state.auth_source = Some(AuthSource::Subscription);
         admission.admit(guard, &mut state.usage_readings)?;
@@ -913,12 +921,13 @@ async fn execute(
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let held = image_route.zip(media.as_deref()).map(|(route, media)| {
-        claude_session::images::HeldTurn::new(route.model, prompt, &request.images, media)
-    });
+        HeldTurn::new(route, plan, &settings, prompt, &request.images, media)
+    }).transpose()?;
     let invocation = Invocation {
         argv: &run_command,
-        cwd: &cwd,
-        input: if held.is_some() { claude_session::images::HeldTurn::start() } else { prompt.as_bytes().to_vec() },
+        // Codex learns no workspace path for images, only the private folder.
+        cwd: if matches!(held, Some(HeldTurn::Codex(_))) { probe.path() } else { &cwd },
+        input: held.as_ref().map_or_else(|| prompt.as_bytes().to_vec(), HeldTurn::start),
         interactive: held.is_some(),
         records: match &held {
             Some(held) => crate::process::RecordMode::LongJson(held.record_limit()),
@@ -944,9 +953,9 @@ async fn execute(
                     admission.admit(guard, &mut readings.lock().unwrap())?;
                 }
                 Ok(())
-            }, |record| state.record(record))
+            }, state)
         };
-        let limited = |held: &claude_session::images::HeldTurn, decoder: &Decoder, code: &str| {
+        let limited = |held: &HeldTurn, decoder: &Decoder, code: &str| {
             let failed = code == "cancelled" && held.failed() && !stop.is_set();
             held.expiry_behind(code)
                 .or_else(|| failed.then(|| decoder.error.clone().or_else(|| decoder.hint.clone()))?)
@@ -961,7 +970,7 @@ async fn execute(
         let child = Box::pin(crate::process::run_child_with_settlement(
             invocation, &mut on_record, &held_stop, deadline, Some(&mut started), &settle,
         ));
-        let exit = claude_session::images::within_acceptance(
+        let exit = image_input::within_acceptance(
             child, || turn.lock().unwrap().0.expire(), hold, stop,
         ).await;
         let (held, state) = turn.into_inner().unwrap();
@@ -1072,7 +1081,7 @@ async fn run_guarded_claude(
             invocation, &mut on_record, &held_stop, deadline, None, &settle,
         ),
     ));
-    let exit = claude_session::images::within_acceptance(
+    let exit = image_input::within_acceptance(
         child, || turn.lock().unwrap().0.expire(), hold, &stop,
     ).await;
     let (held, state) = turn.into_inner().unwrap();
@@ -1355,7 +1364,102 @@ pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(s
 #[derive(Clone, Copy)]
 struct ImageRoute {
     minimum: [u32; 3],
-    model: &'static str,
+    /// The model the live rows bind. Codex checks its own catalog instead.
+    model: Option<&'static str>,
+}
+
+fn image_launch(
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+    private: &Path,
+) -> std::result::Result<Launch, Failure> {
+    Ok(match provider {
+        Provider::Claude => claude_session::images::launch(model, effort),
+        Provider::Codex => codex_app_server::images::launch(config_path(private)?),
+    })
+}
+
+/// A turn whose prompt waits until the CLI has kept every image.
+enum HeldTurn {
+    Claude(claude_session::images::HeldTurn),
+    Codex(Box<codex_app_server::images::HeldTurn>),
+}
+
+impl HeldTurn {
+    fn new(
+        route: ImageRoute,
+        plan: Option<String>,
+        settings: &Settings<'_>,
+        prompt: &str,
+        images: &[image_input::Image],
+        media: &[validator::Media],
+    ) -> std::result::Result<Self, Failure> {
+        Ok(match settings.provider {
+            Provider::Claude => Self::Claude(claude_session::images::HeldTurn::new(
+                route.model.ok_or_else(image_input::unsupported)?, prompt, images, media,
+            )),
+            Provider::Codex => Self::Codex(Box::new(codex_app_server::images::HeldTurn::new(
+                plan.ok_or_else(image_input::unsupported)?,
+                (settings.model, settings.effort), prompt, images, media,
+            ))),
+        })
+    }
+
+    fn start(&self) -> Vec<u8> {
+        match self {
+            Self::Claude(_) => claude_session::images::HeldTurn::start(),
+            Self::Codex(_) => codex_app_server::images::HeldTurn::start(),
+        }
+    }
+
+    fn record_limit(&self) -> usize {
+        match self {
+            Self::Claude(held) => held.record_limit(),
+            Self::Codex(_) => codex_app_server::images::RECORD_LIMIT,
+        }
+    }
+
+    fn released(&self) -> bool {
+        match self {
+            Self::Claude(held) => held.released(),
+            Self::Codex(held) => held.released(),
+        }
+    }
+
+    fn expire(&mut self) -> bool {
+        match self {
+            Self::Claude(held) => held.expire(),
+            Self::Codex(held) => held.expire(),
+        }
+    }
+
+    fn expiry_behind(&self, code: &str) -> Option<Failure> {
+        match self {
+            Self::Claude(held) => held.expiry_behind(code),
+            Self::Codex(held) => held.expiry_behind(code),
+        }
+    }
+
+    /// The run decoder has the failure that kept the prompt back. Codex
+    /// failures during the hold end the run at once instead.
+    fn failed(&self) -> bool {
+        matches!(self, Self::Claude(held) if held.failed())
+    }
+
+    fn record(
+        &mut self,
+        record: &[u8],
+        stop: &Stop,
+        deadline: Instant,
+        admit: impl FnMut() -> std::result::Result<(), Failure> + Send + 'static,
+        state: &mut RunState<'_>,
+    ) -> std::result::Result<Reply, Failure> {
+        match self {
+            Self::Claude(held) => held.record(record, stop, deadline, admit, |record| state.record(record)),
+            Self::Codex(held) => held.record(record, stop, deadline, admit, |update| state.codex_turn(update)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1378,26 +1482,28 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     if request.selector_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
         return Err(Failure::invalid_frame().into());
     }
-    if request.provider != Provider::Claude || !Guard::eligible(request)
-        || request.selection.model.as_deref() != Some("haiku")
-        || (cfg!(windows) && request.usage_guard.is_some())
-    {
+    let selectable = match request.provider {
+        Provider::Claude => request.selection.model.as_deref() == Some("haiku")
+            && !(cfg!(windows) && request.usage_guard.is_some()),
+        Provider::Codex => request.usage_guard.is_none(),
+    };
+    if !selectable || !Guard::eligible(request) {
         return Err(image_input::unsupported().into());
     }
     #[cfg(test)]
     if TEST_IMAGE_ROUTE.try_with(|_| ()).is_ok() {
-        return Ok(Some(ImageRoute {
-            minimum: [2, 1, 0],
-            model: "claude-haiku-synthetic",
+        return Ok(Some(match request.provider {
+            Provider::Claude => ImageRoute { minimum: [2, 1, 0], model: Some("claude-haiku-synthetic") },
+            Provider::Codex => ImageRoute { minimum: [0, 180, 0], model: None },
         }));
     }
     let platform = platform::current().ok_or_else(image_input::unsupported)?;
-    let floor = crate::run_rules::admission_evidence(image_input::FEATURE, "claude", platform.name(), "")
-        .and_then(|(minimum, model)| Some((minimum, model?)))
+    let provider = request.provider.name();
+    let floor = crate::run_rules::admission_evidence(image_input::FEATURE, provider, platform.name(), "")
         .ok_or_else(image_input::unsupported)?;
     if let Some(guard) = &request.usage_guard {
         let combined = crate::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
-            .filter(|(_, model)| *model == Some(floor.1))
+            .filter(|(_, model)| *model == floor.1)
             .ok_or_else(image_input::unsupported)?;
         let mut minimum = floor.0.max(combined.0);
         for kind in crate::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
@@ -1678,18 +1784,17 @@ async fn probe_provider(
                 let usage_check: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
                 route_checks.insert("prompt_only/ephemeral/usage_headroom".to_owned(),
                     json!(installation.missing(&usage_check).await?));
-                if provider == Provider::Claude {
-                    let qualified = crate::run_rules::admission_evidence(
-                        image_input::FEATURE, "claude", platform.name(), "",
-                    ).is_some();
-                    let problem = if qualified {
-                        let image = claude_session::images::launch(Some("haiku"), None);
-                        installation.missing(&[&account, &image]).await?
-                    } else {
-                        Some(image_input::unsupported().message)
-                    };
-                    route_checks.insert("prompt_only/ephemeral/image_input".to_owned(), json!(problem));
-                }
+                let qualified = crate::run_rules::admission_evidence(
+                    image_input::FEATURE, provider.name(), platform.name(), "",
+                ).is_some();
+                let problem = if qualified {
+                    let model = (provider == Provider::Claude).then_some("haiku");
+                    let image = image_launch(provider, model, None, check.path())?;
+                    installation.missing(&[&account, &image]).await?
+                } else {
+                    Some(image_input::unsupported().message)
+                };
+                route_checks.insert("prompt_only/ephemeral/image_input".to_owned(), json!(problem));
 
                 for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
                     for (retention, session) in [
