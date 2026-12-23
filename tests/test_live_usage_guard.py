@@ -89,6 +89,8 @@ class UsageGuard(unittest.IsolatedAsyncioTestCase):
 
     async def check(self, provider):
         """Allowed, refused and a missing window, from one reading on."""
+        # A first run fills Claude's cache, which the inventory only reads.
+        await self.run_guarded(provider, {"weekly": 100})
         info = {entry.provider: entry for entry in await Client(
             executables={provider: CLIS[provider]}).list_providers(include_usage=True)}[provider]
         reported = {row.kind: row.used_percent for row in info.limits}
@@ -121,17 +123,22 @@ class UsageGuard(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(CLIS["claude"], "requires a signed-in Claude")
     async def test_claude_refuses_an_old_reading_and_fetches_a_new_one(self):
-        """Wait until the record is too old, first without and then with a refresh."""
+        """An old record is unavailable without a refresh, and replaced with one."""
         age = cache_age()
         print("cache age", age)
         if age is None:
             result, notes = await self.run_guarded("claude", {"weekly": 100})
             self.assertEqual((result.status, cache_age() < 60), ("succeeded", True))
-            age = cache_age()
-        await asyncio.sleep(max(0, 95 - age))
+        # Another Claude on this host can refresh the shared record meanwhile.
+        while (age := cache_age()) < 95:
+            await asyncio.sleep(95 - age)
+        print("old cache age", age)
         result, notes = await self.run_guarded("claude", {"weekly": 100}, stale=True)
         self.assertEqual((result.error.code, notes), ("usage_unavailable", []))
         self.assertGreater(cache_age(), 90)
+        result, notes = await self.run_guarded("claude", {"weekly": 100}, "allow", stale=True)
+        self.assertEqual((result.status, result.usage_readings), ("succeeded", ()))
+        self.assertIn("inference", notes)
         result, notes = await self.run_guarded("claude", {"weekly": 100})
         self.assertEqual(result.status, "succeeded")
         self.assertLess(cache_age(), 60)

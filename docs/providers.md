@@ -41,7 +41,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
-| [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
+| [Subscription usage guard](#subscription-usage-guard) [11] | S | S | S | S | S | S |
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | S | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
@@ -1272,16 +1272,24 @@ metadata. An observed empty inventory is represented by empty lists.
 
 ## Subscription usage guard
 
-[11] The subscription usage guard is unavailable in this release. Neither
-provider currently returns verified quota readings. On both Codex and
-Claude, a settled probe with unverified readings returns
-`usage_unavailable` under the default policy. Explicit
-`on_unavailable="allow"` returns `auth_check_failed` when the core cannot
-independently bind the inference account, credential backend and endpoint.
-Codex still needs an exec account binding. Claude still needs effective
-inference routing proof beyond status and directory checks. Configured,
-app-tools, persistent, resume and workspace-read routes are excluded.
-[Run usage](#run-usage) covers token accounting.
+[11] The guard is available on fresh ephemeral restricted `prompt_only`
+runs with Claude Code 2.1.357 or codex-cli 0.180.0 or newer. These windows
+have live evidence:
+
+| Provider | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Claude | weekly | session, weekly | session, weekly |
+| Codex | weekly | weekly | weekly |
+
+The tested account did not report the other windows. If a provider reports
+one, the guard does not use it.
+[Policy for missing readings](session-contract.md#subscription-usage-guard)
+
+Codex reads its quota in App Server just before `codex exec`. Claude reads
+it in the process of the run and depends on an undocumented Claude record.
+[What a reading proves](session-contract.md#subscription-usage-guard)
+Configured, app-tools, persistent, resume and workspace-read routes and
+image input are excluded. [Run usage](#run-usage) covers token accounting.
 [Live witnesses](verification.md#subscription-usage-guard)
 
 ## Image input
