@@ -1467,7 +1467,8 @@ session window, and no Claude windows. Every guarded Claude and Codex run
 returned `usage_probe_failed` within one second, before inference, with
 the route receipts enabled in a local build. The core also ends its
 preflight in `auth_check_failed` after a successful read, so no allowed
-run can pass on any system with this code. The guard stays unavailable.
+run could pass on any system with that code. The later usage guard rows
+replace this result.
 
 Image input: with a local route receipt for Claude Haiku on Windows, the
 core of that build still returned `unsupported_input` before launch,
