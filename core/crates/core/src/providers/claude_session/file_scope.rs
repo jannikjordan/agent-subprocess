@@ -2,7 +2,7 @@
 //! Schemas follow the Agent SDK TypeScript Tool Input Types reference.
 //! Native target equivalence and creation behavior still require OS live qualification.
 use crate::session::approval::{
-    Proof, Qualification,
+    Qualification,
     filesystem::{FileUse, Workspace},
 };
 use crate::user_cli::screen::Screen;
@@ -73,17 +73,14 @@ pub(super) fn qualify(
         paths.push(blocked.excluding_screened(&screen).ok()?);
     }
     paths.push(path);
-    Some(Qualification {
-        thread: Proof::Proven(context.thread.to_owned()),
-        native_turn: Proof::Proven(context.prompt.to_owned()),
-        mode: Proof::Proven(context.mode.to_owned()),
-        attestation: Proof::Proven(context.generation),
-        action_revision: Proof::Proven(context.turn),
-        closed_schema: Proof::Proven(true),
-        local_execution: Proof::Proven(true),
-        bounded_effects: Proof::Proven(true),
+    Some(Qualification::proven(
+        context.thread,
+        context.prompt,
+        context.mode,
+        context.generation,
+        context.turn,
         paths,
-    })
+    ))
 }
 
 #[cfg(test)]

@@ -237,7 +237,7 @@ fn nullable_string(value: &Value) -> bool {
     value.is_null() || value.is_string()
 }
 
-fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
+pub(super) fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
     value
         .as_object()
         .is_some_and(|fields| fields.iter().all(|(name, value)| valid(name, value)))
@@ -377,7 +377,7 @@ fn permission_reply(permissions: Value) -> Value {
     json!({"permissions":permissions,"scope":"turn"})
 }
 
-fn nonempty(value: &Value) -> bool {
+pub(super) fn nonempty(value: &Value) -> bool {
     value
         .as_str()
         .is_some_and(|text| !text.is_empty() && !text.contains('\0'))
@@ -459,19 +459,43 @@ fn approvable_changes(value: &Value) -> Option<Vec<Value>> {
     .then(|| changes(value))?
 }
 
+struct Patch {
+    item: String,
+    preview: Option<Value>,
+    /// Whether the frame that started the item passed the check for automatic grants.
+    closed: bool,
+}
+
 #[derive(Default)]
-pub(super) struct Patches(VecDeque<(String, Option<Value>)>);
+pub(super) struct Patches(VecDeque<Patch>);
 
 impl Patches {
+    fn find(&self, item: &str) -> Option<&Patch> {
+        self.0.iter().find(|patch| patch.item == item)
+    }
+
     pub fn get(&self, item: &str) -> Option<&Value> {
-        self.0
-            .iter()
-            .find(|(id, _)| id == item)
-            .and_then(|(_, patch)| patch.as_ref())
+        self.find(item)?.preview.as_ref()
+    }
+
+    /// The patch as Codex stored it when the item started, if a grant may cover it.
+    pub fn closed(&self, item: &str) -> Option<&Value> {
+        self.find(item)
+            .filter(|patch| patch.closed)?
+            .preview
+            .as_ref()
+    }
+
+    /// Codex runs the patch of `item/started`, whatever it reports for the item later.
+    pub fn start(&mut self, item: &str, changes: Option<&Value>, closed: bool) {
+        self.update(item, "item/started", changes);
+        if let Some(patch) = self.0.iter_mut().find(|patch| patch.item == item) {
+            patch.closed = closed;
+        }
     }
 
     pub fn update(&mut self, item: &str, method: &str, changes: Option<&Value>) {
-        let patch = changes
+        let preview = changes
             .and_then(approvable_changes)
             .map(Value::Array)
             .map(|patch| {
@@ -483,12 +507,13 @@ impl Patches {
             });
         if method == "item/fileChange/patchUpdated" {
             // Only changes are replaced. A refused started envelope cannot be repaired.
-            if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| id == item) {
-                *current = patch;
+            if let Some(patch) = self.0.iter_mut().find(|patch| patch.item == item) {
+                patch.preview = preview;
+                patch.closed = false;
             }
             return;
         }
-        self.0.retain(|(id, _)| id != item);
+        self.0.retain(|patch| patch.item != item);
         if changes.is_none() {
             return;
         }
@@ -497,7 +522,11 @@ impl Patches {
         if self.0.len() == 16 {
             self.0.pop_front();
         }
-        self.0.push_back((item.to_owned(), patch));
+        self.0.push_back(Patch {
+            item: item.to_owned(),
+            preview,
+            closed: false,
+        });
     }
 }
 

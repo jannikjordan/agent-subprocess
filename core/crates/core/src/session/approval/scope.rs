@@ -40,6 +40,30 @@ pub(crate) struct Qualification {
     pub paths: Vec<PathEvidence>,
 }
 
+impl Qualification {
+    /// Every obligation holds for one closed native request with these targets.
+    pub(crate) fn proven(
+        thread: &str,
+        native_turn: &str,
+        mode: &str,
+        generation: u64,
+        turn: u64,
+        paths: Vec<PathEvidence>,
+    ) -> Self {
+        Self {
+            thread: Proof::Proven(thread.to_owned()),
+            native_turn: Proof::Proven(native_turn.to_owned()),
+            mode: Proof::Proven(mode.to_owned()),
+            attestation: Proof::Proven(generation),
+            action_revision: Proof::Proven(turn),
+            closed_schema: Proof::Proven(true),
+            local_execution: Proof::Proven(true),
+            bounded_effects: Proof::Proven(true),
+            paths,
+        }
+    }
+}
+
 /// Immutable observations, not a policy verdict. Provider qualification must
 /// establish every proof before constructing a grantable record.
 #[derive(Clone, Debug, PartialEq)]
