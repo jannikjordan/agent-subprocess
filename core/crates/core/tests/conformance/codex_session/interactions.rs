@@ -936,6 +936,61 @@ fn file_approvals_accept_both_change_shapes_and_only_the_displayed_local_paths()
     }
 }
 
+/// The frames of a live 0.181.0-alpha.12 patch, with synthetic IDs, times and paths.
+#[test]
+fn file_approval_accepts_the_frames_recorded_from_codex_0181() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let updated = work.cwd.join("b.txt");
+    let added = work.cwd.join("new").join("dir").join("a.txt");
+    let diff = "@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n";
+    let changes = json!([
+        {"path":updated,"pathUri":codex_path_uri("local", &updated),
+            "kind":{"type":"update","move_path":null,"movePathUri":null},"diff":diff},
+        {"path":added,"pathUri":codex_path_uri("local", &added),"kind":{"type":"add"},"diff":"alpha\n"},
+    ]);
+    let mut started = note(
+        "item/started",
+        json!({"startedAtMs":1000,"item":{"type":"fileChange","id":"item-1","changes":changes,
+            "status":"inProgress","startedAtMs":1000,"completedAtMs":null}}),
+    );
+    started["send"]["emittedAtMs"] = json!(1000);
+    let mut finished = note(
+        "item/completed",
+        json!({"contentTokenCount":null,"completedAtMs":2000,"item":{"type":"fileChange","id":"item-1",
+            "changes":changes,"status":"completed","startedAtMs":1000,"completedAtMs":2000}}),
+    );
+    finished["send"]["emittedAtMs"] = json!(1000);
+    let mut core = start_turn(
+        &work,
+        vec![
+            start_response(),
+            started,
+            request(json!(0), FILE, json!({"startedAtMs":1000,"reason":null,"grantRoot":null})),
+            response(json!(0), json!({"decision":"accept"})),
+            finished,
+            completed(),
+        ],
+    );
+    let shown = json!([
+        {"path":updated,"kind":"update","diff":diff},
+        {"path":added,"kind":"add","diff":"alpha\n"},
+    ]);
+    let approval = event(&core, "approval_request");
+    assert_eq!(approval["data"]["preview_complete"], true);
+    assert_eq!(approval["data"]["action"]["changes"], shown);
+    reply(&mut core, &approval, "decision", "accept", None);
+    result(&core, "decision", None);
+    let done = read_until(&core, |frame| {
+        frame["kind"] == "tool_call" && frame["data"]["status"] == "completed"
+    });
+    assert_eq!(done["data"]["input"]["changes"], shown);
+    event(&core, "turn_finished");
+    close(core);
+}
+
 #[test]
 fn permission_and_question_replies_use_only_the_displayed_data() {
     if hooks_ignored() {

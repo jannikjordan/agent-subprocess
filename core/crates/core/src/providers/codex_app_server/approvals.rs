@@ -271,19 +271,20 @@ pub(super) fn patch_frame<'a>(
     match method {
         "item/started" if item["type"] == "fileChange" => {
             let complete =
-                item["status"] == "inProgress" && valid_envelope(params) && valid_envelope(item);
+                item["status"] == "inProgress" && valid_members(params) && valid_members(item);
             Some((&item["id"], complete.then_some(&item["changes"])))
         }
         "item/fileChange/patchUpdated" => Some((
             &params["itemId"],
-            valid_envelope(params).then_some(&params["changes"]),
+            valid_members(params).then_some(&params["changes"]),
         )),
         "item/completed" if item["type"] == "fileChange" => Some((&item["id"], None)),
         _ => None,
     }
 }
 
-fn valid_envelope(value: &Value) -> bool {
+/// Check the location and timestamps any part of a file change frame can state.
+fn valid_members(value: &Value) -> bool {
     members(value, |key, value| match key {
         "environmentId" => value.is_null() || value == "local",
         "startedAtMs" | "completedAtMs" => value.is_null() || value.is_i64(),
@@ -451,7 +452,8 @@ fn approvable_changes(value: &Value) -> Option<Vec<Value>> {
     };
     approval::array(value, |entry| {
         let kind = &entry["kind"];
-        located(&entry["pathUri"], &entry["path"])
+        valid_members(entry)
+            && located(&entry["pathUri"], &entry["path"])
             && located(&kind["movePathUri"], &kind["move_path"])
     })
     .then(|| changes(value))?
