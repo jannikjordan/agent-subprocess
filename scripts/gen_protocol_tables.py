@@ -50,6 +50,7 @@ ENUMS = (
     ("NATIVE_TOOL_ERROR_CODES", "common", "/$defs/run_error/then/properties/code"),
     ("NATIVE_TOOL_NAMES", "common", "/$defs/native_tools/items"),
     ("PROVIDERS", "common", "/$defs/provider"),
+    ("AUTH_SOURCES", "common", "/$defs/auth_source"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
     ("CONFIGURED_RUN_ONLY_ERROR_CODES", "common", "/$defs/configured_run_only_error_code"),
@@ -414,6 +415,7 @@ def render_python(data: dict) -> str:
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"APP_SERVER_RESERVED_NAMES = {app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
     app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
     app_codes = {
@@ -602,6 +604,11 @@ def policy_tables() -> tuple:
     return tuple(sorted(rows)), tuple(sorted(disabled))
 
 
+def app_server_reserved_names() -> tuple[str, ...]:
+    """The app server names that Claude Code keeps for itself."""
+    return tuple(load("common")["$defs"]["app_server_name"]["not"]["enum"])
+
+
 def rust_str(text: str) -> str:
     """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
     if not text.isascii():
@@ -627,9 +634,12 @@ def render_rust(data: dict) -> str:
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
     lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
+    lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
-    for registry in ("app_tools_routes", "app_tools_session_routes"):
+    for registry in ("app_tools_routes", "app_tools_session_routes",
+                     "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
+                     "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
         routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes(registry))
         lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")

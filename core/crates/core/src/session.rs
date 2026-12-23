@@ -286,6 +286,8 @@ pub(crate) enum ProviderEvent {
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
     RunUsage(crate::run_usage::UsageObservation),
+    TurnUsage(u64, Option<crate::run_usage::RunUsage>),
+    LateUsage(u64, Value),
     RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
@@ -332,6 +334,7 @@ struct ProviderState {
     draining: bool,
     input_closed: bool,
     graceful_close_deadline: Option<Instant>,
+    account: crate::auth::Evidence,
 }
 
 impl Default for ProviderState {
@@ -348,6 +351,7 @@ impl Default for ProviderState {
             draining: false,
             input_closed: false,
             graceful_close_deadline: None,
+            account: crate::auth::Evidence::default(),
         }
     }
 }
@@ -473,10 +477,19 @@ impl ProviderEvents {
         Ok(())
     }
 
+    /// Update the account evidence at once. A queued event could be lost
+    /// behind a cancel and leave a contradicted value in the result.
+    pub(crate) fn account(&self, update: impl FnOnce(&mut crate::auth::Evidence)) {
+        update(&mut self.gate.lock().unwrap().account);
+    }
+
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
-        if matches!(event, ProviderEvent::Failed(_)) {
+        if let ProviderEvent::Failed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);
+            if crate::auth::invalidates_source(error.code) {
+                self.account(crate::auth::Evidence::revoke);
+            }
         }
         // A report carrying a native ID is acknowledged only after the driver
         // owns that ID. A provider may otherwise write before the report is consumed.
@@ -1124,7 +1137,7 @@ async fn run_open(
         Ok(Some((adapter, request, startup, claim, modes)))
     }
     .await;
-    let (outcome, native_id) = match prepared {
+    let (outcome, native_id, auth_source) = match prepared {
         Ok(Some((adapter, request, startup, claim, modes))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState {
@@ -1229,10 +1242,11 @@ async fn run_open(
             let outcome = outcome.and(transport.admission_dir.as_deref().map_or(Ok(()), |dir| {
                 scripted::record_admitted(dir, &session.commands)
             }));
-            (outcome, session.native_id)
+            let auth_source = session.gate.lock().unwrap().account.source();
+            (outcome, session.native_id, auth_source)
         }
-        Ok(None) => (Ok(()), Value::Null),
-        Err(error) => (Err(error), Value::Null),
+        Ok(None) => (Ok(()), Value::Null, None),
+        Err(error) => (Err(error), Value::Null, None),
     };
     if one_turn::complete(outcome.as_ref().err()) {
         return;
@@ -1243,10 +1257,16 @@ async fn run_open(
         Some("cancelled") => "cancelled",
         Some(_) => "failed",
     };
-    writer.finish_session(json!({
+    let auth_source =
+        crate::auth::result_source(auth_source, outcome.as_ref().err().map(|error| error.code));
+    let mut result = json!({
         "session_ref": id.run_id, "provider": id.provider.name(), "status": status,
         "error": outcome.err().map(|error| error.to_json()), "native_session_id": native_id,
-    }));
+    });
+    if let Some(source) = auth_source {
+        result[crate::auth::AUTH_SOURCE] = json!(source);
+    }
+    writer.finish_session(result);
 }
 
 struct Command {
@@ -1309,6 +1329,7 @@ struct Turn {
     deadline: Option<Instant>,
     end: Option<(&'static str, Option<Failure>)>,
     provider_failure: Option<Failure>,
+    usage_summary: Option<crate::run_usage::RunUsage>,
     next_mode: Option<&'static str>,
 }
 
@@ -1846,6 +1867,7 @@ impl<'a> Session<'a> {
             deadline,
             end: None,
             provider_failure: None,
+            usage_summary: None,
             next_mode: None,
         });
     }
@@ -2191,7 +2213,16 @@ impl<'a> Session<'a> {
             ProviderEvent::RunUsage(summary) if one_turn::active() => {
                 one_turn::usage(self.writer, summary);
             }
+            ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
+                self.turn.as_mut().unwrap().usage_summary = usage;
+            }
+            ProviderEvent::LateUsage(id, data) if !self.closing && !one_turn::active() => {
+                self.emit("usage", Some(id), data, SessionCapacity::Event);
+            }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
+                if kind == "usage" && let Some(usage) = self.turn.as_ref().and_then(|turn| turn.usage_summary) {
+                    data["usage_summary"] = json!(usage);
+                }
                 if is_review_event(&kind) {
                     // Adapters correlate with an opaque key. Only the core assigns its wire namespace.
                     let Some(key) = data
@@ -2641,6 +2672,9 @@ impl<'a> Session<'a> {
                     self.pending_mode = Some((None, mode.to_owned()));
                 }
             }
+            if let Some(usage) = turn.usage_summary {
+                data["usage_summary"] = json!(usage);
+            }
             self.emit(
                 "turn_finished",
                 Some(turn.id),
@@ -2833,9 +2867,29 @@ mod tests {
             deadline: None,
             end: None,
             provider_failure: None,
+            usage_summary: None,
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn a_reported_sign_in_failure_revokes_the_source_before_it_is_consumed() {
+        for (code, expected) in [
+            ("provider_error", Some(crate::auth::AuthSource::Subscription)),
+            ("auth_required", None),
+            ("subscription_required", None),
+            ("auth_check_failed", None),
+        ] {
+            with_request_turn(None, None, |_, _, provider, _, _| {
+                provider.account(|account| account.confirm(None));
+                runtime()
+                    .block_on(provider.send(ProviderEvent::Failed(Failure::new(code, "Synthetic."))))
+                    .unwrap();
+                // A cancel can still end the session before it reads the failure.
+                assert_eq!(provider.gate.lock().unwrap().account.source(), expected, "{code}");
+            });
+        }
     }
 
     #[test]
@@ -2882,6 +2936,38 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn session_turn_usage_survives_a_discarded_update_under_backlog() {
+        with_turn(|mut session, _controls, _provider, _rx, _signal| {
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit("answer_snapshot", Some(1), json!({"text":"fixture"}), SessionCapacity::Event));
+            }
+            let summary = crate::run_usage::RunUsage {
+                input_tokens: Some(31),
+                cache_write_input_tokens: Some(7),
+                output_tokens: Some(9),
+                ..Default::default()
+            };
+            session.provider_event(ProviderEvent::TurnUsage(1, Some(summary)), None).unwrap();
+            session.provider_event(
+                ProviderEvent::Event(1, "usage".into(), json!({"usage":{"input_tokens":80}})), None,
+            ).unwrap();
+            assert!(session.backlog);
+            session.provider_event(ProviderEvent::Finished(1, "interrupted"), None).unwrap();
+            session.finish_turn().unwrap();
+            let mut terminal = None;
+            while let Some(event) = session.writer.take_session_event() {
+                assert_ne!(event["kind"], "usage");
+                if event["kind"] == "turn_finished" {
+                    terminal = Some(event);
+                }
+            }
+            let terminal = terminal.expect("reserved terminal reading");
+            assert_eq!(terminal["data"]["error"]["reason"], "event_backlog_full");
+            assert_eq!(terminal["data"]["usage_summary"], json!(summary));
+        });
     }
 
     #[test]

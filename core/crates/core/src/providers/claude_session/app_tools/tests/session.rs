@@ -3,11 +3,11 @@
 use super::*;
 
 /// Send each step's command once its event arrived. `touch` creates a file.
-async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
+pub(super) async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
     chat_with(fake, json!({}), steps).await
 }
 
-async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
+pub(super) async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
     process::start_test_spawner();
     let mut request = fake.request.clone();
     for key in [
@@ -120,7 +120,7 @@ async fn wait_event(
     .unwrap_or_else(|_| panic!("missing {description}, events: {events:?}"));
 }
 
-fn waiting_for(name: &str) -> Value {
+pub(super) fn waiting_for(name: &str) -> Value {
     json!({"wait_for_file":name, "timeout_ms":30_000})
 }
 
@@ -128,7 +128,7 @@ fn poll() -> Value {
     expect("mcp_status")["expect"].clone()
 }
 
-fn prompt(text: &str) -> Value {
+pub(super) fn prompt(text: &str) -> Value {
     json!({"expect":{"type":"user", "message":{"content":text}}, "defer":[poll()]})
 }
 
@@ -142,12 +142,12 @@ fn settled(id: &str) -> Value {
         {"type":"tool_result", "tool_use_id":id, "content":"pong"}]}}})
 }
 
-fn send(text: &str) -> Value {
+pub(super) fn send(text: &str) -> Value {
     json!({"type":"send", "text":text})
 }
 
 /// Attest a session, then play the turns.
-fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
+pub(super) fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
     let mut script = starting();
     script.push(response(json!({"mcpServers":[server("connected")]})));
     let fake = Fake::new(script);
@@ -175,18 +175,18 @@ fn serving_then(fake: &Fake, steps: Vec<Value>) {
     });
 }
 
-fn interrupted() -> Value {
+pub(super) fn interrupted() -> Value {
     json!({"expect":{"type":"control_request", "request":{"subtype":"interrupt"}},
         "capture":{"id":"/request_id"}, "defer":[poll()]})
 }
 
-fn session_result() -> Value {
+pub(super) fn session_result() -> Value {
     let mut frame = result();
     frame["send"]["uuid"] = json!(codec::PromptIds::default().next());
     frame
 }
 
-fn aborted() -> Value {
+pub(super) fn aborted() -> Value {
     let mut aborted = session_result();
     aborted["send"]["subtype"] = json!("error_during_execution");
     aborted["send"]["terminal_reason"] = json!("aborted_streaming");
@@ -194,11 +194,11 @@ fn aborted() -> Value {
     aborted
 }
 
-fn refused(control: &str) -> Value {
+pub(super) fn refused(control: &str) -> Value {
     answer(control, json!({"error":{}}))
 }
 
-fn outcomes(events: &[Value]) -> Vec<&str> {
+pub(super) fn outcomes(events: &[Value]) -> Vec<&str> {
     let ended = events
         .iter()
         .filter(|event| event["kind"] == "turn_finished");
@@ -948,4 +948,311 @@ async fn app_tools_session_accepts_more_informational_records_than_a_run() {
         "{finished} {events:?}"
     );
     assert_eq!(outcomes(&events), ["completed"; 2]);
+}
+
+/// Two servers expose ping. Claude deliberately uses the same RPC ID for both.
+pub(super) fn named_servers(interactive: bool, lost: bool) -> Fake {
+    let second = "other-server";
+    let mut script = starting();
+    let mut handshake = script[1..7].to_vec();
+    for step in &mut handshake {
+        if let Some(id) = step["send"]["request_id"].as_str() {
+            step["send"]["request_id"] = json!(format!("second-{id}"));
+            step["send"]["request"]["server_name"] = json!(second);
+        } else {
+            step["expect"]["response"]["request_id"] = json!(format!(
+                "second-{}",
+                step["expect"]["response"]["request_id"].as_str().unwrap()
+            ));
+        }
+    }
+    script.splice(7..7, handshake);
+    let status = response(json!({"mcpServers":[
+        server("connected"),
+        {"name":second,"status":"connected","source":"sdk","tools":[{"name":"ping"}]},
+    ]}));
+    script.extend([status.clone(), prompt(PROMPT)]);
+    let mut fake = Fake::new(script);
+    let first = fake.request["app_tools"].clone();
+    let mut other = first.clone();
+    other["args"][0] = json!(fake.directory.join("other.json"));
+    fake.request["app_tools"] = json!({"servers":[["app",first],[second,other]]});
+
+    let mut initialized = init(&fake, &[]);
+    initialized["send"]["tools"] = json!(["mcp__app__ping", "mcp__other-server__ping"]);
+    initialized["send"]["mcp_servers"][0]["name"] = json!("app");
+    let mut other_status = initialized["send"]["mcp_servers"][0].clone();
+    other_status["name"] = json!(second);
+    initialized["send"]["mcp_servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(other_status);
+    let mut announce_other = used("two");
+    announce_other["send"]["message"]["content"][0]["name"] = json!("mcp__other-server__ping");
+    let relay = |control: &str, id: &str, server: &str| {
+        let mut frame = call(control, id, "ping");
+        frame["send"]["request"]["server_name"] = json!(server);
+        frame["send"]["request"]["message"]["id"] = json!(7);
+        frame
+    };
+    let forwarded = |control: &str, code: &str| {
+        answer(
+            control,
+            json!({"id":7,"result":{"content":[{"type":"text","text":code}]}}),
+        )
+    };
+    update(&fake, |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        if !interactive {
+            script.push(expect("mcp_status"));
+        }
+        script.extend([
+            initialized,
+            used("one"),
+            relay("cross", "one", second),
+            answer("cross", json!({"id":7,"error":{"code":-32602}})),
+            relay("one", "one", "app"),
+            announce_other,
+            relay("two", "two", second),
+        ]);
+        if lost {
+            script.push(waiting_for("never"));
+        } else {
+            script.extend([
+                forwarded("two", "two"),
+                forwarded("one", "one"),
+                settled("one"),
+                settled("two"),
+            ]);
+            script.push(if interactive {
+                session_result()
+            } else {
+                result()
+            });
+            if !interactive {
+                script.push(status);
+            }
+        }
+        scenario["session"]["eof_timeout_ms"] = json!(60_000);
+    });
+    let application = |id, code, mut steps: Vec<Value>| {
+        let mut script = serving();
+        script.insert(0, json!({"write_pid":format!("{code}.pid")}));
+        script.push(json!({"expect":{"id":id,"method":"tools/call","params":{
+            "name":"ping","_meta":{"claudecode/toolUseId":code},
+        }}}));
+        script.append(&mut steps);
+        json!({"observe":format!("{code}.jsonl"),"session":{
+            "script":script, "eof_timeout_ms":60_000, "allow_unexpected":true,
+        }})
+    };
+    let reply = |id, code| json!({"send":{"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":code}]}}});
+    for (name, scenario) in [
+        (
+            "server.json",
+            application(
+                3,
+                "one",
+                vec![
+                    json!({"touch":"first-received"}),
+                    waiting_for("second-received"),
+                    reply(3, "one"),
+                ],
+            ),
+        ),
+        (
+            "other.json",
+            application(
+                4,
+                "two",
+                if lost {
+                    vec![waiting_for("first-received"), json!({"exit":1})]
+                } else {
+                    vec![reply(4, "two")]
+                },
+            ),
+        ),
+    ] {
+        fs::write(fake.directory.join(name), scenario.to_string()).unwrap();
+    }
+    // Claude releases the first reply only after receiving the second one.
+    if !lost {
+        update(&fake, |scenario| {
+            let script = scenario["session"]["script"].as_array_mut().unwrap();
+            let after_second = script
+                .iter()
+                .position(|step| step == &forwarded("two", "two"))
+                .unwrap()
+                + 1;
+            script.insert(after_second, json!({"touch":"second-received"}));
+        });
+    }
+    fake
+}
+
+/// Both servers started, and no process of either is left.
+pub(super) fn assert_named_servers_gone(fake: &Fake) {
+    for name in ["one", "two"] {
+        let pid = fs::read_to_string(fake.directory.join(format!("{name}.pid"))).unwrap();
+        assert!(!alive(pid.parse().unwrap()), "{name} is still running");
+    }
+}
+
+pub(super) fn assert_named_calls(fake: &Fake) {
+    for name in ["one", "two"] {
+        let log = fake.log(&format!("{name}.jsonl"));
+        let ids = log
+            .iter()
+            .filter(|row| row["received"]["method"] == "tools/call")
+            .map(|row| {
+                row["received"]["params"]["_meta"]["claudecode/toolUseId"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [name], "{log:?}");
+    }
+    assert_named_servers_gone(fake);
+}
+
+#[tokio::test]
+async fn app_tools_named_servers_run() {
+    for lost in [false, true] {
+        let fake = named_servers(false, lost);
+        let (result, events) = fake.run().await;
+        if lost {
+            assert_eq!(result["error"]["reason"], "app_server_lost", "{result}");
+        } else {
+            assert_eq!(
+                result["status"],
+                "succeeded",
+                "{result}, {:?}",
+                fake.observed()
+            );
+            let mut replies = events
+                .iter()
+                .filter_map(|event| {
+                    let call = &event["app_tool"];
+                    (call["phase"] == "result").then(|| {
+                        (
+                            call["server"].as_str().unwrap(),
+                            call["name"].as_str().unwrap(),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            replies.sort_unstable();
+            assert_eq!(replies, [("app", "ping"), ("other-server", "ping")]);
+            transcript(&fake);
+        }
+        assert_named_calls(&fake);
+    }
+}
+
+#[tokio::test]
+async fn app_tools_named_servers_session() {
+    for lost in [false, true] {
+        let fake = named_servers(true, lost);
+        let mut steps = vec![("\"kind\":\"session\"", send(PROMPT))];
+        if !lost {
+            steps.push(("\"kind\":\"turn_finished\"", json!({"type":"close"})));
+        }
+        let (finished, events) = chat(&fake, &steps).await;
+        if lost {
+            assert_eq!(
+                finished["session"]["error"]["reason"], "app_server_lost",
+                "{finished}"
+            );
+        } else {
+            assert_eq!(outcomes(&events), ["completed"], "{events:?}");
+            let mut replies = events
+                .iter()
+                .filter_map(|event| {
+                    let call = &event["data"];
+                    (event["kind"] == "tool_call" && call["status"] == "completed").then(|| {
+                        (
+                            call["server"].as_str().unwrap(),
+                            call["tool"].as_str().unwrap(),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            replies.sort_unstable();
+            assert_eq!(replies, [("app", "ping"), ("other-server", "ping")]);
+            transcript(&fake);
+        }
+        assert_named_calls(&fake);
+    }
+}
+
+#[tokio::test]
+async fn app_tools_named_servers_check_each_inventory_before_the_prompt() {
+    let fake = named_servers(false, false);
+    update(&fake, |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        let reply = script.iter().position(|step| {
+            step["send"]["response"]["response"]["mcpServers"].is_array()
+        }).unwrap();
+        script[reply]["send"]["response"]["response"]["mcpServers"][1]["tools"] =
+            json!([{"name":"unlisted"}]);
+        script.truncate(reply + 1);
+    });
+    let (result, _) = fake.run().await;
+    assert_eq!(result["error"]["code"], "permission_denied", "{result}");
+    assert!(
+        transcript(&fake)
+            .iter()
+            .all(|frame| frame["type"] != "user")
+    );
+}
+
+#[tokio::test]
+async fn session_turn_usage_claude_app_only() {
+    let fake = playing(|fake| {
+        let mut input = prompt("usage");
+        input["capture"] = json!({"prompt":"/uuid"});
+        let mut counted = session_result();
+        counted["send"]["user_message_uuid"] = json!({"$var":"prompt"});
+        counted["send"]["num_turns"] = json!(2);
+        counted["send"]["usage"] = json!({"input_tokens":3, "cache_read_input_tokens":20,
+            "cache_creation_input_tokens":10, "output_tokens":5});
+        vec![input, init(fake, &[]), waiting_for("usage-attested"), counted]
+    });
+    let (result, events) = chat(&fake, &[
+        ("awaiting_attestation", send("usage")),
+        (r#""state":"attested""#, json!({"touch":"usage-attested"})),
+        ("turn_finished", json!({"type":"close"})),
+    ]).await;
+    assert_eq!(result["session"]["status"], "closed", "{result}");
+    let expected = json!({"input_tokens":3, "cached_input_tokens":20, "cache_write_input_tokens":10,
+        "output_tokens":5, "turns":2, "reasoning_tokens":null, "tool_calls":null});
+    for kind in ["usage", "turn_finished"] {
+        let event = events.iter().find(|event| event["kind"] == kind).expect(kind);
+        assert_eq!(event["data"]["usage_summary"], expected, "{event}");
+    }
+}
+
+#[tokio::test]
+async fn session_turn_usage_claude_app_guard_checks_excluded_results() {
+    for replay in [false, true] {
+        let fake = playing(|fake| {
+            let mut rejected = session_result();
+            if replay {
+                rejected["send"]["isReplay"] = json!(true);
+                rejected["send"]["session_id"] = json!("foreign");
+            } else {
+                rejected["send"]["parent_tool_use_id"] = json!("nested-tool");
+            }
+            vec![prompt("usage"), init(fake, &[]), rejected]
+        });
+        let (finished, events) = chat(&fake, &[("awaiting_attestation", send("usage"))]).await;
+        let error = &finished["session"]["error"];
+        assert_eq!(error["code"], "permission_denied", "{finished}");
+        assert_eq!(error["message"], if replay {
+            "Claude reported a contradictory app_tools session ID."
+        } else {
+            "Claude reported an unexpected nested app_tools record."
+        });
+        assert!(!events.iter().any(|event| event["data"].get("usage_summary").is_some()));
+    }
 }

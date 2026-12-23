@@ -177,7 +177,7 @@ fn plan(plan: &Value) -> Option<Value> {
     )))
 }
 
-fn usage(total: &Value) -> Value {
+pub(super) fn usage(total: &Value) -> Value {
     let mut usage = serde_json::Map::new();
     for (native, wire) in [
         ("inputTokens", "input_tokens"),

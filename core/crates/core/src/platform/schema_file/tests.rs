@@ -35,12 +35,12 @@ impl Fixture {
         self.private(self.root.path(), name)
     }
 
-    fn schema(&self, base: &Path) -> SchemaFile {
-        SchemaFile::new_in([base.to_owned()], &self.workspace, SCHEMA).unwrap()
+    fn schema(&self, base: &Path) -> PrivateFile {
+        PrivateFile::new_in(&SCHEMA_FILE, [base.to_owned()], &self.workspace, SCHEMA).unwrap()
     }
 
     fn refuse(&self, base: &Path) {
-        let result = SchemaFile::new_in([base.to_owned()], &self.workspace, SCHEMA);
+        let result = PrivateFile::new_in(&SCHEMA_FILE, [base.to_owned()], &self.workspace, SCHEMA);
         let failure = result.err().unwrap();
         assert_eq!(failure.code, "provider_error");
         assert_eq!(
@@ -53,7 +53,7 @@ impl Fixture {
 #[test]
 fn private_unicode_path_is_readable_after_close_and_cleaned_up() {
     let fixture = Fixture::new();
-    drop(SchemaFile::new(&fixture.workspace, SCHEMA).unwrap());
+    drop(PrivateFile::new(&SCHEMA_FILE, &fixture.workspace, SCHEMA).unwrap());
     let base = fixture.base("schéma-測");
     let schema = fixture.schema(&base);
     let path = schema.path_for_launch().unwrap();
@@ -89,7 +89,7 @@ fn refuses_workspace_ancestors_of_the_destination() {
     fixture.refuse(&inside);
     assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
     let base = fixture.base("outside");
-    let schema = SchemaFile::new_in([inside, base.clone()], &fixture.workspace, SCHEMA).unwrap();
+    let schema = PrivateFile::new_in(&SCHEMA_FILE, [inside, base.clone()], &fixture.workspace, SCHEMA).unwrap();
     assert_base(schema.path_for_launch().unwrap().parent().unwrap(), &base);
 }
 
@@ -118,7 +118,8 @@ fn unsafe_grants_above_a_private_base_refuse_before_writing() {
     chmod(&ancestor, 0o777);
     #[cfg(windows)]
     change_dacl(&ancestor, &["/grant", "*S-1-1-0:F"]);
-    let result = SchemaFile::prepare(
+    let result = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [base.clone()],
         &fixture.workspace,
         |_| panic!("writing under an unsafe ancestor"),
@@ -274,7 +275,7 @@ fn replaced_file_blocks_launch_and_preserves_both_files() {
     let mut replacement = os::create(
         &fixture.security,
         &schema.directory.identity.handle,
-        OsStr::new(FILE_NAME),
+        OsStr::new(SCHEMA_FILE.file_name),
         Kind::File,
     )
     .unwrap();
@@ -283,13 +284,16 @@ fn replaced_file_blocks_launch_and_preserves_both_files() {
     assert!(
         os::remove(
             &schema.directory.identity.handle,
-            OsStr::new(FILE_NAME),
+            OsStr::new(SCHEMA_FILE.file_name),
             schema.file.as_ref().unwrap(),
             Kind::File,
         )
         .is_err()
     );
-    assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
+    assert_eq!(
+        schema.path_for_launch().unwrap_err().message,
+        "The core could not prepare a private schema file."
+    );
     drop(schema);
     assert_eq!(fs::read(path).unwrap(), b"replacement");
     assert_eq!(fs::read(moved).unwrap(), SCHEMA);
@@ -300,7 +304,7 @@ fn replaced_run_directory_blocks_launch_and_preserves_the_replacement() {
     let fixture = Fixture::new();
     // NTFS can refuse a directory rename while a descendant handle is open.
     let schema =
-        SchemaFile::reserve([fixture.base("sub")], &fixture.workspace, &Hooks::default()).unwrap();
+        PrivateFile::reserve(&SCHEMA_FILE, [fixture.base("sub")], &fixture.workspace, &Hooks::default()).unwrap();
     schema.verify_directory().unwrap();
     let directory = schema.directory.path.clone();
     let moved = directory.with_file_name("original");
@@ -330,7 +334,10 @@ fn refuses_a_final_hard_link_and_leaves_both_names() {
     let path = schema.path_for_launch().unwrap().to_owned();
     let link = path.with_file_name("hard-link");
     fs::hard_link(&path, &link).unwrap();
-    assert_eq!(schema.path_for_launch().unwrap_err(), schema_file_error());
+    assert_eq!(
+        schema.path_for_launch().unwrap_err().message,
+        "The core could not prepare a private schema file."
+    );
     drop(schema);
     assert_eq!(fs::read(path).unwrap(), SCHEMA);
     assert_eq!(fs::read(link).unwrap(), SCHEMA);
@@ -344,7 +351,8 @@ fn a_verified_base_cannot_be_renamed_before_creation() {
     let base = fixture.base("sub");
     let moved = base.with_file_name("original");
     let renamed = RefCell::new(None);
-    let schema = SchemaFile::prepare(
+    let schema = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [base.clone()],
         &fixture.workspace,
         |file| file.write_all(SCHEMA),
@@ -367,7 +375,8 @@ fn mkdir_after_base_replacement_targets_the_held_parent_and_refuses_handoff() {
     let fixture = Fixture::new();
     let base = fixture.base("sub");
     let moved = base.with_file_name("original");
-    let result = SchemaFile::prepare(
+    let result = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [base.clone()],
         &fixture.workspace,
         |_| panic!("detached base reached the writer"),
@@ -390,7 +399,8 @@ fn directory_and_file_creation_are_exclusive() {
     let fixture = Fixture::new();
     let base = fixture.base("sub");
     let collision = RefCell::new(None);
-    let schema = SchemaFile::prepare(
+    let schema = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [base],
         &fixture.workspace,
         |file| file.write_all(SCHEMA),
@@ -412,7 +422,7 @@ fn directory_and_file_creation_are_exclusive() {
     let error = os::create(
         &fixture.security,
         &schema.directory.identity.handle,
-        OsStr::new(FILE_NAME),
+        OsStr::new(SCHEMA_FILE.file_name),
         Kind::File,
     )
     .unwrap_err();
@@ -427,7 +437,8 @@ fn partial_write_and_sync_failures_remove_the_owned_entries() {
     let fixture = Fixture::new();
     let base = fixture.base("sub");
     for fail_write in [true, false] {
-        let result = SchemaFile::prepare(
+        let result = PrivateFile::prepare(
+        &SCHEMA_FILE,
             [base.clone()],
             &fixture.workspace,
             |file| {
@@ -459,7 +470,8 @@ fn unknown_acl_model_refuses_before_creating_a_directory() {
     let base = fixture.base("sub");
     let handle = os::open_root(&base).unwrap();
     let base_id = os::identity(&handle, Kind::Directory).unwrap();
-    let result = SchemaFile::prepare(
+    let result = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [base.clone()],
         &fixture.workspace,
         |_| panic!("wrote on an unverified filesystem"),
@@ -505,9 +517,9 @@ fn injected_linux_storage_facts_preserve_the_boundary() {
         } else {
             let error = overlay.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-            let failure = preparation_failure(error);
+            let failure = SCHEMA_FILE.preparation_failure(&error);
             assert_eq!(failure.code, "provider_error");
-            assert_eq!(failure.message, OVERLAY_STORAGE_MESSAGE);
+            assert_eq!(failure.message, SCHEMA_FILE.overlay_failure);
             assert!(failure.message.contains("mount a tmpfs for TMPDIR"));
             assert!(failure.message.contains("set TMPDIR to a native"));
         }
@@ -547,9 +559,9 @@ fn root_owned_sticky_tmp_on_overlay_reports_the_remedy() {
     .err()
     .unwrap();
     assert!(*visited.borrow() == [Access::Ancestor, Access::Base]);
-    let failure = preparation_failure(error);
+    let failure = SCHEMA_FILE.preparation_failure(&error);
     assert_eq!(failure.code, "provider_error");
-    assert_eq!(failure.message, OVERLAY_STORAGE_MESSAGE);
+    assert_eq!(failure.message, SCHEMA_FILE.overlay_failure);
     assert!(failure.message.contains("mount a tmpfs for TMPDIR"));
     assert!(failure.message.contains("set TMPDIR to a native"));
     assert_eq!(
@@ -575,7 +587,8 @@ fn overlay_refusal_survives_failed_candidates_but_allows_native_fallback() {
         }
     };
     let missing = fixture.root.path().join("missing");
-    let error = SchemaFile::prepare(
+    let error = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [overlay.clone(), missing],
         &fixture.workspace,
         |_| panic!("wrote on OverlayFS"),
@@ -587,10 +600,11 @@ fn overlay_refusal_survives_failed_candidates_but_allows_native_fallback() {
     )
     .err()
     .unwrap();
-    assert_eq!(preparation_failure(error).message, OVERLAY_STORAGE_MESSAGE);
+    assert_eq!(SCHEMA_FILE.preparation_failure(&error).message, SCHEMA_FILE.overlay_failure);
     assert_eq!(fs::read_dir(&overlay).unwrap().count(), 0);
 
-    let schema = SchemaFile::prepare(
+    let schema = PrivateFile::prepare(
+        &SCHEMA_FILE,
         [overlay.clone(), native.clone()],
         &fixture.workspace,
         |file| file.write_all(SCHEMA),
@@ -652,11 +666,11 @@ fn linux_real_overlay_base_refuses_without_residue() {
             .unwrap()
             .create_directory(&workspace)
             .unwrap();
-        let failure = SchemaFile::new_in([root.path().to_owned()], &workspace, SCHEMA)
+        let failure = PrivateFile::new_in(&SCHEMA_FILE, [root.path().to_owned()], &workspace, SCHEMA)
             .err()
             .unwrap();
         assert_eq!(failure.code, "provider_error");
-        assert_eq!(failure.message, OVERLAY_STORAGE_MESSAGE);
+        assert_eq!(failure.message, SCHEMA_FILE.overlay_failure);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }
@@ -673,7 +687,7 @@ fn search_only_ancestor_allows_preparation_and_cleanup() {
     let base = fixture.private(&ancestor, "private");
     chmod(&ancestor, 0o111);
     let listing = fs::read_dir(&ancestor);
-    let prepared = SchemaFile::new_in([base.clone()], &fixture.workspace, SCHEMA).map(drop);
+    let prepared = PrivateFile::new_in(&SCHEMA_FILE, [base.clone()], &fixture.workspace, SCHEMA).map(drop);
     let remaining = fs::read_dir(&base);
     chmod(&ancestor, 0o700);
     assert_eq!(
@@ -696,7 +710,7 @@ fn retained_handle_rejects_a_simulated_reused_id() {
         handle: os::create(
             &fixture.security,
             &schema.directory.identity.handle,
-            OsStr::new(FILE_NAME),
+            OsStr::new(SCHEMA_FILE.file_name),
             Kind::File,
         )
         .unwrap(),

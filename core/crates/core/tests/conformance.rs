@@ -32,6 +32,8 @@ mod fixture_allocation;
 mod policy_assertions;
 #[path = "conformance/run_producer_barrier.rs"]
 mod run_producer_barrier;
+#[path = "conformance/small_stack.rs"]
+mod small_stack;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{self, Environment, Platform};
@@ -84,7 +86,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 14] = [
+const OPT_IN_FIELDS: [&str; 15] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -99,6 +101,7 @@ const OPT_IN_FIELDS: [&str; 14] = [
     "images",
     "tool_inventory",
     "app_tools",
+    "system_prompt",
 ];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
@@ -842,7 +845,11 @@ impl Case<'_> {
         });
         for field in OPT_IN_FIELDS {
             if let Some(value) = request.get(field) {
-                frame[field] = value.clone();
+                frame[field] = if field == "app_tools" {
+                    substituted(value, &[("{cwd}", workspace.to_string_lossy().into_owned())])
+                } else {
+                    value.clone()
+                };
             }
         }
         let mut opted = opt_ins(request);

@@ -177,6 +177,27 @@ class AppToolsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AppToolsServers:
+    """Ordered mapping of app-owned stdio servers and a run-wide read allowlist."""
+
+    servers: Mapping[str, AppToolsConfig] = field(repr=False)
+    native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.servers, Mapping):
+            object.__setattr__(self, "servers", MappingProxyType(dict(self.servers)))
+        if type(self.native_tools) is list:
+            object.__setattr__(self, "native_tools", tuple(self.native_tools))
+
+    def __getstate__(self):
+        return [dict(self.servers), self.native_tools]
+
+    def __setstate__(self, state):
+        _restore_slots(self, state)
+        self.__post_init__()
+
+
+@dataclass(frozen=True, slots=True)
 class RunRequest(_ModelSelection, _RunInput):
     """Instructions and launch settings for one provider run.
 
@@ -199,7 +220,9 @@ class RunRequest(_ModelSelection, _RunInput):
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
-    The app_tools profile takes an AppToolsConfig naming one app MCP server.
+    The app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.
+    It also accepts `system_prompt`, up to 16 KiB of text that replaces
+    Claude's default system prompt.
     An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -221,11 +244,12 @@ class RunRequest(_ModelSelection, _RunInput):
     tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
     max_turns: int | None = field(default=None, kw_only=True)
 
-    app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
+    app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False, kw_only=True)
 
     max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
     model_literal: bool = field(default=False, kw_only=True)
+    system_prompt: str | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -248,7 +272,9 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     """Settings for opening or resuming an interactive session.
 
     The default user_cli profile requires workspace_trusted=True. A fresh
-    ephemeral Claude session can use app_tools and one AppToolsConfig.
+    ephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.
+    That profile also accepts `system_prompt`, up to 16 KiB of text that
+    replaces Claude's default system prompt for the whole session.
     """
 
     workspace_trusted: bool = False
@@ -266,7 +292,8 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     session: SessionMode = "persistent"
     approval_policy: Literal["auto_approve", "auto_deny"] | None = None
     native_tools: tuple[str, ...] | list[str] = ()
-    app_tools: AppToolsConfig | None = field(default=None, repr=False)
+    app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False)
+    system_prompt: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -480,6 +507,7 @@ class AppToolEvent:
     call_id: str
     phase: Literal["call", "result", "denied"]
     is_error: bool | None = None
+    server: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

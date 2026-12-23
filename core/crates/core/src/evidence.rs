@@ -145,12 +145,33 @@ impl Retention {
     }
 }
 
+// Provider, OS and turn_usage/<profile>/<retention>/<approval mode>.
+// Add a row only after the SDK live scenario passes on that route.
+// 2026-12-22, build of 4b5c6128, Haiku or gpt-6-luna low, SDK numbers equal to the native
+// counters: Claude Code 2.1.353 (macOS app sessions 2.1.354), Codex CLI 0.179.0.
+const TURN_USAGE_ROWS: &[(Provider, &str, &str)] = &[
+    (Provider::Claude, "darwin", "turn_usage/user_cli/persistent/ask"),
+    (Provider::Claude, "linux", "turn_usage/user_cli/persistent/ask"),
+    (Provider::Claude, "win32", "turn_usage/user_cli/persistent/ask"),
+    (Provider::Claude, "darwin", "turn_usage/app_tools/ephemeral/ask"),
+    (Provider::Claude, "linux", "turn_usage/app_tools/ephemeral/ask"),
+    (Provider::Claude, "win32", "turn_usage/app_tools/ephemeral/ask"),
+    (Provider::Codex, "darwin", "turn_usage/user_cli/persistent/ask"),
+    (Provider::Codex, "linux", "turn_usage/user_cli/persistent/ask"),
+];
+
 /// The interactive cells enabled on this worker, independent of installation.
 pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
     [INTERACTIVE]
         .into_iter()
         .chain(PERMISSION_MODES.iter().map(|(_, feature)| *feature))
         .filter(|feature| supports(provider, feature))
+        .chain(TURN_USAGE_ROWS.iter().filter_map(|&(candidate, os, route)| {
+            (candidate == provider
+                && crate::platform::current().is_some_and(|platform| platform.name() == os)
+                && !hooks::evidence_off(provider.name(), crate::run_usage::TURN_USAGE))
+                .then_some(route)
+        }))
         .collect()
 }
 
@@ -293,6 +314,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_usage_opens_only_where_the_live_rows_passed() {
+        let open = |provider, os, route| TURN_USAGE_ROWS.contains(&(provider, os, route));
+        for os in ["darwin", "linux", "win32"] {
+            assert!(open(Provider::Claude, os, "turn_usage/user_cli/persistent/ask"));
+            assert!(open(Provider::Claude, os, "turn_usage/app_tools/ephemeral/ask"));
+            assert!(!open(Provider::Codex, os, "turn_usage/app_tools/ephemeral/ask"));
+        }
+        assert!(open(Provider::Codex, "darwin", "turn_usage/user_cli/persistent/ask"));
+        assert!(open(Provider::Codex, "linux", "turn_usage/user_cli/persistent/ask"));
+        assert!(!open(Provider::Codex, "win32", "turn_usage/user_cli/persistent/ask"));
+        assert_eq!(TURN_USAGE_ROWS.len(), 8);
+    }
+
+    #[test]
     fn configured_live_evidence_matches_qualified_platforms() {
         for provider in Provider::ALL {
             for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
@@ -400,22 +435,18 @@ fn configured_delta_row(provider: Provider, platform: Platform) -> bool {
     ))
 }
 
-/// Minimum versions are added per OS and architecture after full live qualification.
+/// The minimum version in one app tools registry. Rows are added per OS and
+/// architecture after full live qualification.
 pub(crate) fn app_tools_minimum(
     platform: Platform,
     machine: &str,
-    session: bool,
+    registry: &[(&str, &str, [u32; 3])],
 ) -> Option<[u32; 3]> {
     #[cfg(test)]
     if let Ok(minimum) = APP_TOOLS_TEST_MINIMUM.try_with(|minimum| *minimum) {
         return Some(minimum);
     }
-    let routes = if session {
-        run_rules::table::APP_TOOLS_SESSION_ROUTES
-    } else {
-        run_rules::table::APP_TOOLS_ROUTES
-    };
-    routes.iter().find_map(|&(os, arch, version)| {
+    registry.iter().find_map(|&(os, arch, version)| {
         (os == platform.name() && arch == machine).then_some(version)
     })
 }

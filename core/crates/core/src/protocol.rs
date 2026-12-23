@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     "install_cli",
     "run_user_cli",
     RUN_USAGE,
+    crate::run_usage::TURN_USAGE,
     crate::turn_limit::FEATURE,
     crate::usage_headroom::FEATURE,
     crate::image_input::FEATURE,
@@ -40,6 +41,8 @@ pub const FEATURES: &[&str] = &[
     "interactive_permission_modes",
     "interactive_ephemeral",
     "interactive_app_tools",
+    crate::providers::claude_session::app_tools::MULTI_SERVER,
+    crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
     crate::evidence::ANSWER_DELTAS,
@@ -229,6 +232,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     }
     if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
         || frame.contains_key("app_tools")
+        || frame.contains_key("system_prompt")
     {
         return crate::providers::claude_session::app_tools::config(frame).err();
     }
@@ -371,6 +375,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     };
     let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
         || frame.contains_key("app_tools")
+        || frame.contains_key("system_prompt")
         || frame.contains_key(REMOVED_ATTESTATION)
         || frame.contains_key(crate::turn_limit::FEATURE)
         || frame
@@ -755,6 +760,7 @@ const OPEN_SESSION: &[Field] = &[
     consent("approval_policy"),
     payload("native_tools"),
     raw_payload("app_tools"),
+    consent("system_prompt"),
     payload(REMOVED_ATTESTATION),
     plain("executable"),
     plain("env_passthrough"),
@@ -875,6 +881,7 @@ const RUN: &[Field] = &[
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
+    consent("system_prompt"),
     payload(REMOVED_ATTESTATION),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
@@ -905,6 +912,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
         run_id,
         provider,
         scoped: presence.contains_key("app_tools")
+            || presence.contains_key("system_prompt")
             || presence.contains_key(REMOVED_ATTESTATION)
             || presence.contains_key("workspace_trusted")
             || presence.contains_key(crate::turn_limit::FEATURE)
@@ -1314,12 +1322,7 @@ impl Serialize for RunResult {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
-        // Authentication contradictions supersede any earlier route attestation.
-        if let Some(source) = self.auth_source
-            && !error_code.is_some_and(|code| {
-                code == "invalid_request" || crate::auth::invalidates_source(code)
-            })
-        {
+        if let Some(source) = crate::auth::result_source(self.auth_source, error_code) {
             result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
         }
         if let Some(model) = &self.resolved_model {

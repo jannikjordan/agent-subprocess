@@ -370,6 +370,7 @@ async fn writer_verification_orders_tool_use_and_results_and_discards_on_failure
                 interrupt: None,
                 interrupt_ack: false,
                 outcome: None,
+                pending_usage: None,
             });
             if existing_call {
                 connection.receive(tool_use(), false).await.unwrap();
@@ -612,6 +613,7 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
                 interrupt: None,
                 interrupt_ack: false,
                 outcome: None,
+                pending_usage: None,
             });
             connection.configured_turn.prompt = Some("prompt-1".into());
             let release = pending_verification(&mut connection);
@@ -722,5 +724,48 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
                 tokio::time::resume();
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn session_turn_usage_preserves_legacy_usage_before_writer_verification() {
+    for failed in [false, true] {
+        let mut settings = settings();
+        settings.configured = None;
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        let (input, _peer) = input_pipe();
+        let mut connection = Connection::new(
+            &settings, &events, &store, false, input,
+            Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+        );
+        connection.native_id = Some(ID.into());
+        connection.ready = true;
+        connection.turn = Some(Turn {
+            id: 1,
+            prompt_id: "prompt-1".into(),
+            interrupt: None,
+            interrupt_ack: false,
+            outcome: None,
+            pending_usage: None,
+        });
+        let release = pending_verification(&mut connection);
+        let usage = json!({"input_tokens":11, "cache_read_input_tokens":9, "output_tokens":2});
+        connection.receive(json!({
+            "type":"result", "session_id":ID, "uuid":"result", "user_message_uuid":"prompt-1",
+            "subtype":if failed { "error_during_execution" } else { "success" },
+            "is_error":failed, "usage":usage,
+        }), false).await.unwrap();
+        assert!(matches!(received.try_recv(), Ok(ProviderEvent::Event(1, kind, data))
+            if kind == "usage" && data == json!({"usage":usage})));
+        if failed {
+            assert!(matches!(received.try_recv(), Ok(ProviderEvent::Finished(1, "failed"))));
+        }
+        let failure = Failure::new("unsupported_setting", "Writer verification failed.");
+        release.send(Err(failure.into())).unwrap();
+        let error = checked(connection.verification.as_mut()).await.unwrap_err();
+        connection.verification = None;
+        connection.fail(error).await.unwrap();
+        assert!(matches!(received.try_recv(), Ok(ProviderEvent::Failed(_))));
     }
 }

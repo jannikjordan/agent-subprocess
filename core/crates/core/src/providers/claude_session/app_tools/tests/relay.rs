@@ -7,13 +7,17 @@ use super::super::server::{self, Catalog, Job, Outcome, Reply};
 use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-fn config() -> &'static Config {
-    Box::leak(Box::new(Config {
+fn server_config() -> ServerConfig {
+    ServerConfig {
         command: "/synthetic".into(),
         args: Vec::new(),
         allowed_tools: vec!["ping".into(), "lookup".into()],
         native_tools: Vec::new(),
-    }))
+    }
+}
+
+fn config() -> &'static Config {
+    Box::leak(Box::new(Config::single(server_config())))
 }
 
 fn fence() -> (process::StopHandle, &'static Fence) {
@@ -42,7 +46,7 @@ impl Rig {
             next_id: 3,
         };
         Self {
-            relay: Relay::new(config(), fence, catalog, sender),
+            relay: Relay::new(config(), fence, vec![(catalog, sender)]),
             calls: Calls::default(),
             jobs,
             events: Writer::new(),
@@ -126,12 +130,12 @@ fn app_tools_relay_binds_each_call_to_its_tool_turn_and_first_use() {
     };
     assert!(
         rig.relay
-            .reply(reply(), &mut rig.calls, &rig.events)
+            .reply((0, reply()), &mut rig.calls, &rig.events)
             .is_some()
     );
     assert!(
         rig.relay
-            .reply(reply(), &mut rig.calls, &rig.events)
+            .reply((0, reply()), &mut rig.calls, &rig.events)
             .is_none(),
         "stale reply"
     );
@@ -167,6 +171,80 @@ fn app_tools_relay_binds_each_call_to_its_tool_turn_and_first_use() {
 }
 
 #[test]
+fn app_tools_bounds_waiting_calls_per_server_and_in_total() {
+    let (_stop, fence) = fence();
+    let servers = 1 + server::MAX_PENDING_TOTAL / server::MAX_PENDING;
+    let names: Vec<String> = (0..servers).map(|number| format!("s{number}")).collect();
+    let mut config = Config::single(server_config());
+    config.named = true;
+    config.servers = names
+        .iter()
+        .map(|name| (name.clone(), server_config()))
+        .collect();
+    // Keep the queues open. Nobody takes a job, as with servers that hang.
+    let (links, _jobs): (Vec<_>, Vec<_>) = names
+        .iter()
+        .map(|_| {
+            let (sender, jobs) = mpsc::channel(3 * server::MAX_PENDING);
+            let catalog = Catalog {
+                greeting: json!({}),
+                tools: Vec::new(),
+                next_id: 3,
+            };
+            ((catalog, sender), jobs)
+        })
+        .unzip();
+    let (mut relay, mut calls, events) =
+        (Relay::new(&config, fence, links), Calls::default(), Writer::new());
+    let to = |name: &str, mut step: Value| {
+        step["send"]["request"]["server_name"] = json!(name);
+        step["send"].clone()
+    };
+    for name in &names {
+        for (id, rpc) in [
+            ("h1", greeting()),
+            ("h2", json!({"jsonrpc":"2.0", "method":"notifications/initialized"})),
+            ("h3", json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"})),
+        ] {
+            relay
+                .request(&to(name, message(id, rpc)), &mut calls, &events)
+                .unwrap();
+        }
+    }
+    relay.open_turn(&mut calls);
+    let mut accepts = |name: &str, number: usize| {
+        let id = format!("{name}-{number}");
+        let frame = json!({"type":"assistant", "message":{"content":[
+            {"type":"tool_use", "id":id, "name":format!("mcp__{name}__ping"), "input":{}}]}});
+        calls.observe(&frame, &config, &events).unwrap();
+        let replies = relay
+            .request(&to(name, call(&id, &id, "ping")), &mut calls, &events)
+            .unwrap();
+        if let [refusal] = &replies[..] {
+            assert_eq!(
+                refusal["response"]["response"]["mcp_response"]["error"]["message"],
+                "Too many tool calls are waiting for the app."
+            );
+        }
+        replies.is_empty()
+    };
+    let (last, full) = names.split_last().unwrap();
+    for name in full {
+        for number in 0..server::MAX_PENDING {
+            assert!(accepts(name, number), "{name} call {number}");
+        }
+        assert!(!accepts(name, server::MAX_PENDING), "{name} over its limit");
+    }
+    assert!(!accepts(last, 0), "over the total limit");
+    drop(accepts);
+    // Every accepted call can still be withdrawn.
+    assert_eq!(
+        relay.end_turn(&mut calls, &events).len(),
+        server::MAX_PENDING_TOTAL
+    );
+}
+
+#[test]
 fn app_tools_final_answer_withdraws_calls_and_ends_every_write() {
     let mut rig = Rig::new();
     rig.relay.open_turn(&mut rig.calls);
@@ -198,6 +276,7 @@ fn pending_call(control: &str, rpc: Value) -> relay::Call {
         control: control.into(),
         rpc,
         upstream: 3,
+        server: 0,
         tool_use: "toolu_1".into(),
         tool: "ping".into(),
     }
@@ -354,7 +433,9 @@ impl App {
         let events = Writer::new();
         let writer = events.clone();
         let task = tokio::spawn(async move {
-            let Err(error) = port.serve(stdin, stdout, fence, config(), &writer).await;
+            let Err(error) = port
+                .serve(stdin, stdout, fence, &config().servers[0].1, &writer)
+                .await;
             error.into_failure()
         });
         Self {
@@ -372,7 +453,7 @@ impl App {
         let line = server::encode(&json!({
             "jsonrpc":"2.0", "id":id, "method":"tools/call", "padding":"x".repeat(self.overflow),
         }));
-        let event = ToolEvent::handed_over("ping", &format!("toolu_{id}"));
+        let event = ToolEvent::handed_over(None, "ping", &format!("toolu_{id}"));
         Job::Call { id, line, event }
     }
 

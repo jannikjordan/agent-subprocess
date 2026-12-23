@@ -7,12 +7,14 @@ from typing import Any
 
 from . import _protocol_tables as tables
 from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
+from ._run_rules import APP_TOOLS_MULTI_SERVER, APP_TOOLS_SYSTEM_PROMPT, app_server_name
 from ._wire import (
     CANCEL_FRAME as _CANCEL_FRAME,
     ByMember,
     Field,
     Hello,
     WireError,
+    _AUTH_SOURCE,
     _argv,
     _bad_frame,
     _bad_request,
@@ -35,6 +37,7 @@ from ._wire import (
     _one_of,
     _provider,
     _RUN_ID,
+    _USAGE_SUMMARY,
     _validate,
     _whole,
     _working_directory,
@@ -132,6 +135,8 @@ def encode_open_session(
         frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
     else:
         frame["app_tools"] = app_tools
+        if request.system_prompt is not None:
+            frame["system_prompt"] = request.system_prompt
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,
@@ -186,6 +191,7 @@ _COMMANDS = {
             ),
             required=False,
         ),
+        "usage_summary": _USAGE_SUMMARY,
         "next_mode": Field(_IDENTIFIER, required=False),
     },
     "interrupt": {},
@@ -308,6 +314,7 @@ _DATA = {
     "tool_call": {
         "call_id": Field(_ID),
         "tool": Field(_is_str),
+        "server": Field(app_server_name, required=False),
         "category": Field(_one_of(*tables.TOOL_CATEGORIES)),
         "status": Field(_one_of(*tables.TOOL_STATUSES)),
         "input": _JSON,
@@ -344,7 +351,7 @@ _DATA = {
         },)),
         "truncated": _TRUNCATED,
     },
-    "usage": {"usage": _USAGE},
+    "usage": {"usage": _USAGE, "usage_summary": _USAGE_SUMMARY},
     "title": _TITLE,
     "notice": {
         "reason": Field(_one_of(*tables.NOTICE_REASONS)),
@@ -357,6 +364,7 @@ _DATA = {
     },
     "turn_finished": {
         "outcome": Field(_one_of(*tables.TURN_OUTCOMES)), "error": _ERROR,
+        "usage_summary": _USAGE_SUMMARY,
         "next_mode": Field(_one_of(*tables.PLAN_EXIT_MODES), required=False),
     },
 }
@@ -392,7 +400,7 @@ _EVENT = {
 _FINISHED = {
     "session": Field(_is_object, inner={
         **_IDENTITY, "status": Field(_one_of(*tables.SESSION_STATUSES)),
-        "error": _ERROR, "native_session_id": _NATIVE,
+        "error": _ERROR, "native_session_id": _NATIVE, "auth_source": _AUTH_SOURCE,
     }),
     "result": _FORBIDDEN,
     "providers": _FORBIDDEN,
@@ -498,13 +506,19 @@ class SessionFrames:
     def __init__(
         self, session_ref: str, provider: Provider, *, approval_mode: str = "ask",
         ephemeral: bool = False, policy: bool = False, configured_run: bool = False,
-        app_tools: bool = False,
+        app_tools: bool = False, app_tools_multi_server: bool = False,
+        app_tools_system_prompt: bool = False,
     ):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
         self._ephemeral = ephemeral
         self._policy = policy
         self._app_tools = app_tools
+        self._app_tools_multi_server = app_tools_multi_server
+        self._app_tools_parts = (
+            (APP_TOOLS_MULTI_SERVER, app_tools_multi_server),
+            (APP_TOOLS_SYSTEM_PROMPT, app_tools_system_prompt),
+        )
         self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
         self._greeted = False
         self._finished = False
@@ -548,11 +562,17 @@ class SessionFrames:
                 raise WireError("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
             if self._app_tools and APP_TOOLS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support app_tools sessions.")
+            for name, needed in self._app_tools_parts:
+                if needed and name not in hello.features:
+                    raise WireError("unsupported_setting", f"The core does not support {name} sessions.")
             check_permission_modes(self._approval_mode, hello.features)
             if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")
             self._greeted = True
             return hello
+        if (kind == "session_event" and frame["kind"] == "tool_call" and "server" in frame["data"]
+                and not self._app_tools_multi_server):
+            raise _bad_frame("The core sent an unsolicited app server name.")
         record = frame["session"] if kind == "finished" else frame
         if (record["session_ref"], record["provider"]) != self._identity:
             raise _bad_frame("The core sent a frame for a different session.")

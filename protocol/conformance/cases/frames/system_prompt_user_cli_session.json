@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Refuse a system prompt on a configured session before invoking the CLI.",
+  "requires": ["interactive", "app_tools_system_prompt"],
+  "operation": "frames",
+  "request": {"frames": [{"type": "open_session", "session_ref": "{session_ref}", "provider": "claude", "cwd": "{cwd}", "permissions": "user_cli", "workspace_trusted": true, "approval_mode": "ask", "system_prompt": "Synthetic app prompt."}]},
+  "fake": {"claude": {"version": "2.1.353 (Claude Code)"}},
+  "expect": {"finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "unsupported_setting", "message": "system_prompt requires permissions=\"app_tools\"."}}}, "observed": {"claude": {"invocations": []}}}
+}

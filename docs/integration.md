@@ -288,8 +288,10 @@ async def assistant_events(
 ```
 
 Append `answer_delta` and replace the current answer on `answer_snapshot`.
-Restricted Codex runs emit completed snapshots. Interactive Codex chat
-also emits deltas.
+Restricted Codex runs emit completed snapshots only. Interactive Codex chat
+also emits deltas, as do configured runs with `answer_deltas=True`. Use
+`event.run_id` to correlate each delta and snapshot with its run when several
+runs share one stream. [Streaming by route](session-contract.md#events-and-results)
 On `finished`, use the terminal result as the authoritative final answer and
 status. Feed `activity` into the progress UI. Some providers or
 runs produce no progress between start and completion. On disconnect, close

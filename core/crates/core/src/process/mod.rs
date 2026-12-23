@@ -876,8 +876,9 @@ where
     });
     let mut child_exit = None;
     let outcome = {
-        let exchange = exchange(input, output);
-        tokio::pin!(exchange);
+        // Every wrapper of this future embeds it, and unoptimized code copies
+        // it in each of their frames: too much for a 1 MiB main thread stack.
+        let mut exchange = Box::pin(exchange(input, output));
         loop {
             tokio::select! {
                 biased;
@@ -996,7 +997,7 @@ where
         spec,
         stop,
         deadline,
-        |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
+        |input, output| async move { before_stop(Box::pin(exchange(input, output)), stop, deadline).await? },
         |_| Some(deadline.min(Instant::now() + ONE_TURN_CLOSE)),
         None,
         classify,

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
-from ._models import Provider, _restore_slots
+from ._models import AuthSource, Provider, RunUsage, _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +58,9 @@ class SessionResult:
     status: str
     error: SessionFailure | None
     native_session_id: str | None = field(repr=False)
+    auth_source: AuthSource | None = None
+
+    __setstate__ = _restore_slots
 
 
 def _event_slots(event):
@@ -138,7 +141,7 @@ class ToolCall(SessionEvent):
     """Tool progress and any available action or execution details.
 
     The tool field holds the unqualified name for an app tool. Use call_id
-    to correlate events for the same call.
+    with server to correlate events from a named app server.
     """
 
     kind: Literal["tool_call"] = field(default="tool_call", init=False)
@@ -155,6 +158,7 @@ class ToolCall(SessionEvent):
     diff: str | None = field(default=None, repr=False)
     parent_call_id: str | None = field(default=None, repr=False)
     truncated: bool = False
+    server: str | None = None
 
 
 @_session_event
@@ -215,6 +219,7 @@ class UsageUpdate(SessionEvent):
 
     kind: Literal["usage"] = field(default="usage", init=False)
     usage: dict[str, int] | None = field(repr=False)
+    usage_summary: RunUsage | None = None
 
 
 @_session_event
@@ -257,6 +262,7 @@ class TurnFinished(SessionEvent):
     outcome: str
     error: SessionFailure | None
     next_mode: str | None = None
+    usage_summary: RunUsage | None = None
 
 
 @_session_event
@@ -282,6 +288,10 @@ def public_event(frame: dict[str, Any]) -> SessionEvent:
     data = frame["data"].copy()
     if data.get("error") is not None:
         data["error"] = SessionFailure(**data["error"])
+    if "usage_summary" in data:
+        from ._wire import _run_usage
+
+        data["usage_summary"] = _run_usage(data["usage_summary"])
     for key in ("paths", "decisions", "entries"):
         if key in data:
             data[key] = tuple(data[key])

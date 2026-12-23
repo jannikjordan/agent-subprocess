@@ -446,7 +446,11 @@ impl<'a> Installation<'a> {
                     .into_iter()
                     .filter(|&option| {
                         !(help.options.contains(option)
-                            || hidden_turn_limit && option == crate::turn_limit::FLAG)
+                            || hidden_turn_limit && option == crate::turn_limit::FLAG
+                            // The help names the file form in prose only. A CLI
+                            // without it exits with an unknown option error.
+                            || option == crate::providers::SYSTEM_PROMPT_FILE_FLAG
+                                && help.options.contains("--system-prompt"))
                     })
                     .map(|option| (option.to_owned(), scope.join(" "), feature)),
             );

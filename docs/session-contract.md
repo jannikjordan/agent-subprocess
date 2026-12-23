@@ -127,7 +127,7 @@ support. [Negotiation](protocol.md#versioning)
 | `cache_write_input_tokens` | Input tokens written to cache |
 | `output_tokens` | Output tokens as counted by the provider |
 | `reasoning_tokens` | Reasoning output tokens, when reported |
-| `turns` | Native turns attributable to the run |
+| `turns` | Native turns attributable to the run or submitted prompt |
 | `tool_calls` | Tool invocations on routes with complete accounting |
 
 A zero is a reading and `None` is unknown. Follow the
@@ -496,6 +496,26 @@ policy value, plus a qualified manual route. The SDK consumes policy receipts
 without an iterator and rejects competing manual run replies. See
 [configured run policies](configured-runs.md#optional-approval-policies) for
 request settings, bounds and mixed-version refusals.
+
+### Interactive turn usage
+
+`TurnFinished.usage_summary` and `UsageUpdate.usage_summary` carry the
+same optional `RunUsage` type as one-shot runs. Use `turn_id` to associate
+a reading with its turn and replace older readings when a new one arrives.
+The terminal summary is available independently of intermediate updates.
+A late Codex update can revise the reading for an already finished turn.
+The original `TurnFinished` remains immutable. Failed and interrupted
+turns may have partial counts. An absent summary means usage is unknown
+or the core predates `turn_usage`. The legacy `UsageUpdate.usage` dictionary
+still carries provider counters, which are cumulative for Codex.
+
+Check `list_providers(operation="interactive")` and
+`feature_status(operation="interactive", ...)` for the `turn_usage` status
+on the selected route. An unavailable status means the route has no passing
+live receipt. Events on that route can still carry a summary. For app-only
+sessions, pass `selected=("turn_usage",)`. The `turn_usage` entry then follows
+the profile's `app_tools` entry.
+[Provider accounting](providers.md#interactive-turn-usage)
 
 ### Turns and approvals
 
@@ -888,6 +908,25 @@ Each event has a run ID, a provider, a kind and a per-run sequence number.
 Sequence gives the order observed by the library. The event stream ends with
 one `finished` event carrying a `RunResult`, including when startup fails.
 
+`event.run_id` is the correlation ID of the run. It is the same on every
+event, including each answer delta and snapshot, and equals
+`Session.run_id` and `RunResult.run_id`. An application that merges several
+runs into one stream routes text by this ID. `sequence` orders events within
+one run only. Chat events carry a `turn_id` instead.
+
+Which runs stream text depends on the route:
+
+| Route | Live answer text |
+| --- | --- |
+| Restricted Codex run | Complete snapshots only, because `codex exec --json` reports finished messages |
+| Restricted or app-only Claude run | Deltas, then a snapshot |
+| Configured Codex run | Snapshots. With [`answer_deltas=True`](#answer-deltas), deltas and then a snapshot |
+| Configured Claude run | Snapshots. With `answer_deltas=True`, deltas and then a snapshot |
+| Codex or Claude [chat](#turns-and-approvals), and app-only sessions | Deltas, then a snapshot |
+
+To stream Codex text, use a [configured run](configured-runs.md) with
+`answer_deltas=True` or a chat. Restricted Codex runs refuse the selector.
+
 | Event | Meaning |
 | --- | --- |
 | `started` | The managed launch is active. Native session metadata can arrive later. |
@@ -898,7 +937,8 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `app_tool` | Call, result or denial of an app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
 
-`RunResult.auth_source` and `ProviderInfo.auth_source` have type
+`RunResult.auth_source`, `SessionResult.auth_source` and
+`ProviderInfo.auth_source` have type
 `AuthSource | None`. `AuthSource` is the literal union of
 `"subscription"` and `"api_key"`. Older cores and routes without
 verified evidence yield `None`. See [authentication source](providers.md#authentication-source)
@@ -983,9 +1023,9 @@ routes are currently closed.
 The Claude app tools profile is available on macOS arm64, Linux x86-64 and Windows x64.
 Other platforms refuse it until their [live rows](verification.md#claude-app-tools) pass.
 
-`permissions="app_tools"` selects a fresh ephemeral Claude run with one
-app-owned stdio MCP server. Supply an `AppToolsConfig`. The core assigns the
-server name `app`. Supply an absolute worker-local executable, literal argv
+`permissions="app_tools"` selects a fresh ephemeral Claude run with
+app-owned stdio MCP servers. An `AppToolsConfig` registers one server named
+`app`. Supply an absolute worker-local executable, literal argv
 and 1-32 unique app tool names matching `[a-z][a-z0-9_]{0,63}`. The config
 accepts at most 64 arguments and 8 KiB of UTF-8 across the command, arguments
 and tool names, measured before JSON escaping. The optional native allowlist
@@ -993,6 +1033,46 @@ accepts only distinct `Read`, `Grep` and `Glob`. These tools can read paths acce
 including absolute paths and symlink targets. Apply OS-level confinement
 where the app needs a filesystem boundary. The profile supports usage and
 SDK-local tags.
+
+Use `AppToolsServers({"catalog": catalog, "lookup": lookup})` to name
+1-8 servers, each configured with an `AppToolsConfig`. Names contain 1-32
+lowercase ASCII letters or digits, with optional single hyphens or
+underscores between them. Claude Code reserves `workspace`,
+`claude-in-chrome` and `computer-use`
+([MCP reference](https://code.claude.com/docs/en/mcp)), and `widgets` in cloud
+sessions and on self-hosted runners
+([changelog](https://code.claude.com/docs/en/changelog)). A request with one of
+these names returns `invalid_request`.
+The 8 KiB budget applies across all servers and counts the server name
+once per server and once per allowed tool. Set the native read allowlist on the wrapper for a
+run. Leave each nested `native_tools` empty. Named servers are
+available on macOS arm64, Linux x86-64 and Windows x64 with Claude Code 2.1.357
+or newer. Check them with
+`feature_status(..., selected=("app_tools_multi_server",))`, which returns this
+entry after the one for the profile.
+
+Set `system_prompt` on the request to give Claude the app's own instructions.
+It works with both server configurations and only with
+`permissions="app_tools"`; other profiles refuse it with
+`unsupported_setting`. Supply 1 byte to 16 KiB of UTF-8 text. Blank text and
+NUL characters return `invalid_request`.
+
+- The text replaces Claude's default system prompt. The CLI still adds a
+  line of its own that identifies the agent, and managed settings still apply.
+- The core writes the text to a private temporary file that only the worker
+  account can access and passes its path with `--system-prompt-file`. It
+  removes the file after Claude exits.
+- The text stays out of the process arguments, events, errors and `repr`.
+  The model reads it and can repeat it in an answer, so keep secrets out.
+- Claude Code treats a line containing only
+  `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` as a cache marker
+  ([CLI reference](https://code.claude.com/docs/en/cli-reference)).
+
+The prompt is guidance for the model. The tool allowlists and the app's own
+checks remain the permission boundary. Check availability with
+`feature_status(..., selected=("app_tools_system_prompt",))`. It is
+available on the same platforms and from the same version as named servers. A
+request with named servers and a system prompt needs both.
 
 The core guarantees this boundary:
 
@@ -1006,8 +1086,8 @@ The core guarantees this boundary:
 Two limits remain. A CLI that ignores its flags could act before the core
 detects it. An app action already handed over may finish after a cancel.
 
-The core starts the app server with the same restricted environment as other
-CLI launches, completes the MCP handshake and reads the tool list once. A
+The core starts each app server in the restricted environment used for CLI
+launches, completes its MCP handshake and reads its tool list once. A
 server that does not start or lacks an allowlisted tool ends the run with
 `app_server_startup` before Claude starts. Claude sees only the allowlisted
 definitions. The list stays fixed for the run: change notices are ignored,
@@ -1016,9 +1096,8 @@ and server requests such as sampling, roots and elicitation are refused.
 The core checks subscription authentication and the credential store before
 the launch, and the store again before the prompt. The prompt also waits
 until Claude has completed its MCP handshake with the core and `mcp_status`
-shows exactly the connected `app` server with exactly the requested tools.
-Until the startup deadline, an empty server list or a pending server means
-that Claude is not ready yet.
+shows every requested server connected with exactly its requested tools.
+An incomplete inventory can finish within the shared startup deadline.
 On `system/init`, the core checks the complete tool inventory, server,
 `dontAsk` mode, workspace, subscription authentication, model, session ID
 and any reported explicit effort. It also refuses loaded skills and slash
@@ -1054,7 +1133,8 @@ with their required fields. These are all types of MCP 2025-11-25, and the
 core accepts them for every supported revision. Any other type violates MCP.
 The core discards a reply whose valid ID matches no open call. The
 allowlisted tool definitions together can also take up to 4 MiB. At most 32
-calls can wait for the app at a time; the core refuses more. The run also
+calls can wait for one app server at a time, and at most 128 for all servers of
+a request together. The core refuses more. The run also
 fails if Claude reports success for a call the app did not complete.
 
 The app still authorizes each call for its user and validates the arguments.
@@ -1073,11 +1153,10 @@ The provider guide lists [what can remain after a core kill](providers.md#app-to
 #### App tools in interactive sessions
 
 Use `SessionRequest(permissions="app_tools", session="ephemeral", app_tools=...)`
-with Claude and one app-owned MCP server. The server config uses the same
-command, arguments and app allowlist as the run profile. Omit workspace trust,
+with Claude and the same server configuration as the run profile. Omit workspace trust,
 approval, environment passthrough, title, resume and native tool settings.
 The session reports `approval_mode="ask"` and emits no approval requests.
-The app server lives across turns. Check
+App servers live across turns, and a `system_prompt` applies to every turn. Check
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
 on the worker's Claude inventory before opening. The profile is available on
 macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own
@@ -1092,8 +1171,8 @@ in the CLI and run outside the relay.
 Before releasing the first prompt, the core checks the subscription and
 credential store, completes both MCP handshakes and checks the connected tool
 inventory. The inventory stays fixed for the session. A call needs an unused
-tool-use ID registered for that tool in the current turn after a valid
-`system/init`. A refusal returns an MCP error to Claude. The core drops late
+tool-use ID registered for that server and tool in the current turn after a
+valid `system/init`. A refusal returns an MCP error to Claude. The core drops late
 replies and refuses calls it can attribute to earlier turns.
 
 A delayed record that names no earlier prompt, message, call or result cannot be told apart from the open turn, so its call can reach the app once, for an allowlisted tool only.
@@ -1114,9 +1193,9 @@ validates arguments and owns idempotency.
 `call_id`, category `mcp`, and status `started`, `completed`, `failed` or
 `declined`. Arguments and results are absent. A server that cannot start
 fails the session with `provider_error` and reason `app_server_startup`.
-Loss of the server ends the session with `app_server_lost`. An MCP timeout
-can report `app_mcp_timeout`. The core never restarts the server during the
-session. The [provider guide](providers.md#app-tool-runs) describes what can
+Loss of any server ends the session with `app_server_lost` and stops the
+remaining servers. An MCP timeout can report `app_mcp_timeout`. The core
+never restarts a server during the session. The [provider guide](providers.md#app-tool-runs) describes what can
 remain if the core itself is killed.
 
 
