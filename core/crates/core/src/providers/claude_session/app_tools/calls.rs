@@ -158,6 +158,7 @@ impl Calls {
         record_id(frame)
             .into_iter()
             .chain(call_ids(frame))
+            .chain(heartbeat(frame))
             .any(|id| self.earlier(id))
             || frame["type"] == "stream_event"
                 && !self.stream_open
@@ -290,9 +291,13 @@ impl Calls {
         if let Some(id) = record_id(frame) {
             self.ids.remember(id, self.turn)?;
         }
-        if frame
-            .get("parent_tool_use_id")
-            .is_some_and(|id| !id.is_null())
+        // A heartbeat authorizes nothing and can cross the end of its call, so
+        // the call only has to belong to this turn.
+        let beating = heartbeat(frame).filter(|call| self.items.contains_key(*call));
+        if beating.is_none()
+            && frame
+                .get("parent_tool_use_id")
+                .is_some_and(|id| !id.is_null())
         {
             return Err(mismatch("Claude reported an unexpected nested app_tools record.").into());
         }
@@ -349,6 +354,7 @@ impl Calls {
                     let name = frame["tool_name"].as_str().ok_or_else(bad)?;
                     Self::tool(name, config)?;
                     let id = tool_inventory::label(&frame["tool_use_id"]).ok_or_else(bad)?;
+                    let id = beating.unwrap_or(id);
                     if self.items.get(id).is_none_or(|call| call.name != name) {
                         return Err(bad().into());
                     }
@@ -551,6 +557,20 @@ fn record_id(frame: &Value) -> Option<&str> {
         "assistant" | "user" => frame["message"]["id"].as_str(),
         _ => None,
     }
+}
+
+/// The call that a heartbeat belongs to. Claude sends them while a call stays
+/// open for long, with the call as parent and an ID derived from it.
+fn heartbeat(frame: &Value) -> Option<&str> {
+    if frame["type"] != "tool_progress" || frame["heartbeat"] != true {
+        return None;
+    }
+    let call = frame["parent_tool_use_id"].as_str()?;
+    let number = frame["tool_use_id"]
+        .as_str()?
+        .strip_prefix(call)?
+        .strip_prefix("-heartbeat-")?;
+    (!number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())).then_some(call)
 }
 
 fn blocks(frame: &Value) -> impl Iterator<Item = &Value> {

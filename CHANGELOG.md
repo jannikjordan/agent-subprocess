@@ -1,8 +1,30 @@
 # Changelog
 
+## 0.13.1
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects. An app that splits long `app_tools` calls only to stay below 30 seconds can stop doing so.
+
+### Fixed
+
+- Claude `app_tools` calls that take 30 seconds or longer no longer end the run or session with `permission_denied`. (#324)
+
+### Maintenance
+
+- Release notes open with upgrade notes for consuming projects, and a release cannot be cut without them.
+
 ## 0.13.0
 
 <!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- **App tools runs:** remove `host_policy_attested` from `RunRequest`. The argument no longer exists, and Python raises `TypeError` if you still pass it. A supervisor is no longer needed.
+- **Chats with `user_cli`:** nothing changes if you already pass `workspace_trusted=True`. Without it, `open_session` now raises `RunSettingError` right away instead of reporting the error on the event stream. If you handle that case, catch the error around `open_session`.
+- No other changes are needed in consuming projects.
 
 ### Added
 

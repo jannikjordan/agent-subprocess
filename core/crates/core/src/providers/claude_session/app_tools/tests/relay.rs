@@ -21,8 +21,12 @@ fn config() -> &'static Config {
 }
 
 fn fence() -> (process::StopHandle, &'static Fence) {
+    fence_for(Duration::from_millis(PATIENCE_MS))
+}
+
+fn fence_for(limit: Duration) -> (process::StopHandle, &'static Fence) {
     let (handle, stop) = process::stop_channel();
-    let fence = Fence::new(stop, Instant::now() + Duration::from_secs(20));
+    let fence = Fence::new(stop, Instant::now() + limit);
     (handle, Box::leak(Box::new(fence)))
 }
 
@@ -168,6 +172,81 @@ fn app_tools_relay_binds_each_call_to_its_tool_turn_and_first_use() {
         rig.relay.end_turn(&mut rig.calls, &rig.events).is_empty(),
         "answered a withdrawn request"
     );
+}
+
+/// Synthetic values in the shape that Claude Code sends.
+pub(super) fn heartbeat(call: &str, tool: &str, number: usize) -> Value {
+    json!({"type":"tool_progress", "tool_use_id":format!("{call}-heartbeat-{number}"),
+        "tool_name":format!("mcp__app__{tool}"), "parent_tool_use_id":call,
+        "elapsed_time_seconds":30 * (number + 1), "heartbeat":true})
+}
+
+#[test]
+fn app_tools_heartbeats_neither_open_nor_end_anything() {
+    let mut rig = Rig::new();
+    rig.relay.open_turn(&mut rig.calls);
+    for (id, tool) in [("one", "ping"), ("two", "lookup")] {
+        rig.announce(id, tool);
+        rig.send(&call(id, id, tool)).unwrap();
+        assert!(rig.jobs.try_recv().is_ok());
+    }
+    rig.announce("denied", "ping");
+    rig.calls.refused("denied", "mcp__app__ping", config(), &rig.events);
+    // Several per call, for parallel calls in any order and after a refusal.
+    for (id, tool, number) in [
+        ("one", "ping", 0),
+        ("two", "lookup", 0),
+        ("two", "lookup", 1),
+        ("one", "ping", 1),
+        ("denied", "ping", 0),
+    ] {
+        let beat = heartbeat(id, tool, number);
+        rig.calls.observe(&beat, config(), &rig.events).unwrap();
+    }
+    assert_eq!(phases(&rig.events), [("denied".to_owned(), "denied".to_owned())]);
+    // Its own ID was never announced.
+    rig.refuses("heartbeat ID", &call("c2", "one-heartbeat-0", "ping"));
+
+    // One that crosses the call's result does not end the turn.
+    let settled = json!({"type":"user", "message":{"content":[
+        {"type":"tool_result", "tool_use_id":"one", "is_error":true, "content":"Synthetic"}]}});
+    rig.calls.observe(&settled, config(), &rig.events).unwrap();
+    let beat = heartbeat("one", "ping", 2);
+    rig.calls.observe(&beat, config(), &rig.events).unwrap();
+
+    let nested = "Claude reported an unexpected nested app_tools record.";
+    for (key, value, message) in [
+        ("heartbeat", json!(false), nested),
+        ("parent_tool_use_id", json!("other"), nested),
+        ("parent_tool_use_id", json!(1), nested),
+        ("tool_use_id", json!("one"), nested),
+        ("tool_use_id", json!("one-heartbeat-"), nested),
+        ("tool_use_id", json!("one-heartbeat-0x"), nested),
+        ("tool_use_id", json!("two-heartbeat-0"), nested),
+        ("type", json!("assistant"), nested),
+        (
+            "tool_name",
+            json!("mcp__app__lookup"),
+            "Claude sent malformed app_tools call metadata.",
+        ),
+        (
+            "tool_name",
+            json!("Bash"),
+            "Claude attempted a tool outside the app_tools allowlists.",
+        ),
+    ] {
+        let mut changed = beat.clone();
+        changed[key] = value;
+        let refused = rig.calls.observe(&changed, config(), &rig.events);
+        let refused = refused.expect_err(&changed.to_string()).into_failure();
+        assert_eq!(refused.message, message, "{changed}");
+    }
+
+    // One of an earlier turn is late and does not concern the open turn.
+    assert!(!rig.calls.is_late(&beat, true));
+    rig.relay.end_turn(&mut rig.calls, &rig.events);
+    rig.relay.open_turn(&mut rig.calls);
+    assert!(rig.calls.is_late(&beat, true));
 }
 
 #[test]
@@ -366,6 +445,7 @@ type Output = Box<dyn AsyncRead + Send + Unpin>;
 
 /// The pipes of a server actor.
 struct App {
+    fence: &'static Fence,
     link: server::Link,
     lines: tokio::io::Lines<BufReader<Output>>,
     out: tokio::io::DuplexStream,
@@ -439,6 +519,7 @@ impl App {
             error.into_failure()
         });
         Self {
+            fence,
             link,
             lines: app_in.lines(),
             out,
@@ -483,7 +564,8 @@ impl App {
         ] {
             app.send(&frame).await;
         }
-        let catalog = (&mut app.link.catalog).await.unwrap().unwrap();
+        let catalog = before_end(fence, &mut app.link.catalog).await;
+        let catalog = catalog.unwrap().unwrap();
         assert_eq!(catalog.tools.len(), 2);
         assert_eq!(app.receive().await["error"]["code"], -32601);
         app
@@ -504,7 +586,8 @@ impl App {
     }
 
     async fn receive(&mut self) -> Value {
-        serde_json::from_str(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
+        let line = before_end(self.fence, self.lines.next_line()).await;
+        serde_json::from_str(&line.unwrap().unwrap()).unwrap()
     }
 
     /// See the start of a frame, then let the actor write until its pipe is full.
@@ -523,6 +606,26 @@ impl App {
 
     fn phases(&self) -> Vec<(String, String)> {
         phases(&self.events)
+    }
+}
+
+/// An ended fence stops every write but keeps the app's stdin open until the
+/// core drops the actor. Nobody does that here, so a test would wait forever.
+async fn before_end<T>(fence: &Fence, wait: impl Future<Output = T>) -> T {
+    tokio::select! {
+        biased;
+        value = wait => value,
+        () = fence.over() => panic!("the fence ended while the test waited for the core"),
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "the fence ended while the test waited for the core")]
+async fn app_tools_relay_rig_fails_when_its_fence_ends() {
+    let (_stop, fence) = fence_for(Duration::from_millis(50));
+    let mut app = App::start(fence, Pipe::Memory);
+    loop {
+        app.receive().await;
     }
 }
 
