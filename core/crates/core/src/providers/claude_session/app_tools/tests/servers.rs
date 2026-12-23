@@ -242,14 +242,7 @@ async fn app_tools_accepts_incomplete_metadata_of_a_pending_server() {
     pending["scope"] = Value::Null;
     script[first] = response(json!({"mcpServers":[pending]}));
     let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        let script = scenario["session"]["script"].as_array_mut().unwrap();
-        script.extend([
-            init(&fake, &[]),
-            response(json!({"mcpServers":[server("connected")]})),
-            result(),
-        ]);
-    });
+    play(&fake, [init(&fake, &[]), result()]);
     let (result, _) = fake.run().await;
     assert_eq!(result["status"], "succeeded", "{result}");
 }
