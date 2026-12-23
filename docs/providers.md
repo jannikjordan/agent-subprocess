@@ -1237,8 +1237,8 @@ has no app tools route.
 | App system prompt via `system_prompt` | `app_tools_system_prompt`, pending live evidence | `app_tools_system_prompt`, pending live evidence |
 
 Each row requires separate live evidence for each OS, architecture and
-operation. Check the flag under `permissions="app_tools"` and
-`session="ephemeral"` before opening the route.
+operation. Before opening the route, pass the flag in `selected` to
+`feature_status` with `permissions="app_tools"` and `session="ephemeral"`.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode

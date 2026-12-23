@@ -36,6 +36,7 @@ use std::ffi::OsString;
 use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -202,7 +203,7 @@ fn qualified(server: &str, tool: &str) -> String {
 
 fn server_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
-        && !matches!(name, "workspace" | "claude-in-chrome" | "computer-use" | "claude-ai" | "widgets")
+        && !crate::run_rules::table::APP_SERVER_RESERVED_NAMES.contains(&name)
         && name.split(['-', '_']).all(|word| {
             !word.is_empty()
                 && word
@@ -754,18 +755,18 @@ async fn beside_servers<T, Fut: Future<Output = Result<T>>>(
         for server in &mut servers {
             if let Some(worker) = server {
                 match worker.as_mut().poll(cx) {
-                    std::task::Poll::Ready(result) => {
+                    Poll::Ready(result) => {
                         outcome = std::mem::replace(&mut outcome, Ok(())).and(result);
                         *server = None;
                     }
-                    std::task::Poll::Pending => pending = true,
+                    Poll::Pending => pending = true,
                 }
             }
         }
         if pending {
-            std::task::Poll::Pending
+            Poll::Pending
         } else {
-            std::task::Poll::Ready(std::mem::replace(&mut outcome, Ok(())))
+            Poll::Ready(std::mem::replace(&mut outcome, Ok(())))
         }
     });
     let claude = async {
@@ -783,12 +784,36 @@ async fn connect<'a>(
     stop: &Stop,
     startup: Instant,
 ) -> Result<(Relay<'a>, server::Replies)> {
-    let mut peers = Vec::with_capacity(links.len());
+    let mut offers = Vec::with_capacity(links.len());
+    let mut jobs = Vec::with_capacity(links.len());
     let mut replies = Vec::with_capacity(links.len());
     for link in links {
-        peers.push((catalog(link.catalog, stop, startup).await?, link.jobs));
+        offers.push((Box::pin(catalog(link.catalog, stop, startup)), None));
+        jobs.push(link.jobs);
         replies.push(link.replies);
     }
+    // A failed server ends the shared fence, so its peers cannot finish their
+    // startup. Report its failure at once instead of their missing one.
+    poll_fn(|cx| {
+        for (offer, catalog) in &mut offers {
+            if catalog.is_none()
+                && let Poll::Ready(offered) = offer.as_mut().poll(cx)
+            {
+                match offered {
+                    Ok(offered) => *catalog = Some(offered),
+                    Err(failure) => return Poll::Ready(Err(failure)),
+                }
+            }
+        }
+        if offers.iter().all(|(_, catalog)| catalog.is_some()) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await?;
+    let catalogs = offers.into_iter().filter_map(|(_, catalog)| catalog);
+    let peers = catalogs.zip(jobs).collect();
     let replies = server::Replies(replies);
     if replies.is_closed() {
         return Err(server_error(false).into());

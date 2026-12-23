@@ -6,7 +6,7 @@
 use super::calls::Calls;
 use super::fence::Fence;
 use super::server::{
-    self, Catalog, Job, MAX_FRAME, MAX_PENDING, Outcome, PROTOCOL_VERSIONS, Reply,
+    self, Catalog, Job, MAX_FRAME, MAX_PENDING, MAX_PENDING_TOTAL, Outcome, PROTOCOL_VERSIONS, Reply,
 };
 use super::{Config, Events, ToolEvent, codec, qualified};
 use crate::failure::{Failure, Result};
@@ -56,6 +56,10 @@ impl Pending {
 
     pub(super) fn cancelled(&mut self, server: &str, rpc: &Value) -> Option<Call> {
         self.0.remove(&(server.to_owned(), rpc.to_string()))
+    }
+
+    fn of_server(&self, server: usize) -> usize {
+        self.0.values().filter(|call| call.server == server).count()
     }
 
     fn take(&mut self, wanted: impl Fn(&Call) -> bool) -> Option<Call> {
@@ -322,6 +326,7 @@ impl<'a> Relay<'a> {
         let (server, config) = &self.config.servers[index];
         let peer = &self.peers[index];
         let tool = qualified(server, name);
+        let waiting = self.pending.of_server(index);
         let upstream = self.next_id;
         let line = server::encode(&json!({
             "jsonrpc":"2.0", "id":upstream, "method":"tools/call",
@@ -341,9 +346,10 @@ impl<'a> Relay<'a> {
             Some("Tool arguments must be an object.")
         } else if line.len() > MAX_FRAME {
             Some("The tool call is too large.")
-        } else if self.pending.0.len() >= MAX_PENDING
-            // Keep a slot to cancel this and every other pending call.
-            || peer.jobs.capacity() < self.pending.0.len() + 2
+        } else if waiting >= MAX_PENDING
+            || self.pending.0.len() >= MAX_PENDING_TOTAL
+            // Keep a slot to cancel this and every other call of the server.
+            || peer.jobs.capacity() < waiting + 2
         {
             Some("Too many tool calls are waiting for the app.")
         } else if !tool_use.is_some_and(|id| calls.claim(id, &tool)) {

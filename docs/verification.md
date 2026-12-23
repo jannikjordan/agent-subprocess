@@ -1641,6 +1641,8 @@ test discovery skips all live rows and checks only the fixture.
 
 Named servers qualify separately for runs and sessions. The opt-in Haiku
 rows call two servers with the same tool name, then exercise server loss.
+Each server logs the tool-use ID of its call. The row matches it to the server
+and call ID of the event, so swapped servers fail.
 Record passing receipts per OS and architecture under
 `app_tools_multi_server_routes` and `app_tools_multi_server_session_routes`.
 These registries start empty.

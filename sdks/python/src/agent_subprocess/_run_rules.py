@@ -337,7 +337,7 @@ _APP_TOOLS_PARTS = {
 def app_server_name(name):
     """Match the server names used by the app tools wire contract."""
     return (type(name) is str and 1 <= len(name) <= 32
-            and name not in ("workspace", "claude-in-chrome", "computer-use", "claude-ai", "widgets")
+            and name not in _tables.APP_SERVER_RESERVED_NAMES
             and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
 
 
@@ -732,8 +732,9 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
             )
 
-        prompt = (app_status(APP_TOOLS_SYSTEM_PROMPT, APP_TOOLS_SYSTEM_PROMPT),) if APP_TOOLS_SYSTEM_PROMPT in selected else ()
-        return (app_status("app_tools", base_bit), app_status(APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER), *prompt)
+        # Applications unpack the profile's single entry, so a part appears on request.
+        parts = (app_status(name, name) for name in _APP_TOOLS_PARTS if name in selected)
+        return (app_status("app_tools", base_bit), *parts)
 
     def admission_status(name):
         combination = set(selected) | {name}

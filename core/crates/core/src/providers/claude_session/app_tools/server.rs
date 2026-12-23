@@ -15,8 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Leaves room for the control envelope below the provider's frame limit.
 pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
-/// Calls waiting for the app server at one time.
+/// Calls waiting for one app server at one time.
 pub(super) const MAX_PENDING: usize = 32;
+/// Calls waiting for all app servers together. One server cannot use it up.
+pub(super) const MAX_PENDING_TOTAL: usize = 4 * MAX_PENDING;
 const MAX_PAGES: u64 = 16;
 const MAX_LISTED: usize = 1024;
 /// MCP revisions whose `initialize` and tool methods the core relays, newest
@@ -71,6 +73,7 @@ impl Drop for Revoke<'_> {
     }
 }
 
+/// The replies of every server, in their configured order.
 pub(super) struct Replies(pub(super) Vec<mpsc::Receiver<Reply>>);
 
 impl Replies {
@@ -78,17 +81,23 @@ impl Replies {
         self.0.iter().any(mpsc::Receiver::is_closed)
     }
 
+    /// The next reply, or `None` once a server is lost and no reply is left.
     pub(super) async fn recv(&mut self) -> Option<(usize, Reply)> {
         poll_fn(|cx| {
-            if self.is_closed() {
-                return Poll::Ready(None);
-            }
+            let mut lost = false;
             for (index, replies) in self.0.iter_mut().enumerate() {
-                if let Poll::Ready(reply) = replies.poll_recv(cx) {
-                    return Poll::Ready(reply.map(|reply| (index, reply)));
+                match replies.poll_recv(cx) {
+                    Poll::Ready(Some(reply)) => return Poll::Ready(Some((index, reply))),
+                    // A server can answer and exit. Deliver what arrived first.
+                    Poll::Ready(None) => lost = true,
+                    Poll::Pending => {}
                 }
             }
-            Poll::Pending
+            if lost {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
         })
         .await
     }

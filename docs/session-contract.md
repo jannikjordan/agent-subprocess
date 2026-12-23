@@ -997,14 +997,18 @@ SDK-local tags.
 Use `AppToolsServers({"catalog": catalog, "lookup": lookup})` to name
 1-8 servers, each configured with an `AppToolsConfig`. Names contain 1-32
 lowercase ASCII letters or digits, with optional single hyphens or
-underscores between them. Reserved names include `workspace`,
-`claude-in-chrome`, `computer-use`, `claude-ai` and `widgets`.
-[Claude Code MCP reference](https://code.claude.com/docs/en/mcp)
-and [Claude Code changelog](https://code.claude.com/docs/en/changelog).
+underscores between them. Claude Code reserves `workspace`,
+`claude-in-chrome` and `computer-use`
+([MCP reference](https://code.claude.com/docs/en/mcp)), and `widgets` in cloud
+sessions and on self-hosted runners
+([changelog](https://code.claude.com/docs/en/changelog)). A request with one of
+these names returns `invalid_request`.
 The 8 KiB budget applies across all servers and counts the server name
 once per server and once per allowed tool. Set the native read allowlist on the wrapper for a
-run. Leave each nested `native_tools` empty. The `app_tools_multi_server`
-feature status requires separate live evidence for each platform and operation.
+run. Leave each nested `native_tools` empty. Named servers require separate
+live evidence for each platform and operation. Check them with
+`feature_status(..., selected=("app_tools_multi_server",))`, which returns this
+entry after the one for the profile.
 
 Set `system_prompt` on the request to give Claude the app's own instructions.
 It works with both server configurations and only with
@@ -1088,7 +1092,8 @@ with their required fields. These are all types of MCP 2025-11-25, and the
 core accepts them for every supported revision. Any other type violates MCP.
 The core discards a reply whose valid ID matches no open call. The
 allowlisted tool definitions together can also take up to 4 MiB. At most 32
-calls can wait for the app at a time; the core refuses more. The run also
+calls can wait for one app server at a time, and at most 128 for all servers of
+a request together. The core refuses more. The run also
 fails if Claude reports success for a call the app did not complete.
 
 The app still authorizes each call for its user and validates the arguments.

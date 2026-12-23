@@ -10,6 +10,7 @@ pub(crate) const RECEIPT_FRAMES: usize = 16385;
 pub(crate) const TITLE_PERMITS: usize = 256;
 pub(crate) const AUTH_PLANS: &[&str] = &["free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown"];
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
+pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = &["workspace", "claude-in-chrome", "computer-use", "widgets"];
 pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";

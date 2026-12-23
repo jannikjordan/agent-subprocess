@@ -205,14 +205,21 @@ class AppToolsFixture:
             for name, mode in (("primary", "crash" if lost else "named"), ("secondary", "named"))
         })
 
-    def assert_named_server_receipts(self, lost):
+    def assert_named_server_receipts(self, lost, reported):
+        """Match each call's reported (server, ID) to the server that logged the ID."""
+        received = []
         for name in ("primary", "secondary"):
             log = rows(self.root / name)
-            expected = [] if lost and name == "secondary" else ["ping"]
-            self.assertEqual([row["call"] for row in log if "call" in row], expected)
+            calls = [row for row in log if "call" in row]
+            self.assertEqual([row["call"] for row in calls], [] if lost and name == "secondary" else ["ping"])
+            received += [(name, row["id"]) for row in calls]
             pids = [row["pid"] for row in log if "pid" in row]
             self.assertEqual(len(pids), 1)
             self.assertFalse(alive(pids[0]))
+        self.assertTrue(all(type(call_id) is str and call_id for _, call_id in received))
+        self.assertEqual(len({call_id for _, call_id in received}), len(received))
+        # Compare without printing the IDs.
+        self.assertTrue(sorted(reported) == sorted(received), "A call was reported for another server.")
 
     def named_prompt(self, lost):
         if lost:
@@ -243,6 +250,20 @@ class AppToolsFixture:
 
     def observed(self, name):
         return [row[name] for row in rows(self.observations) if name in row]
+
+
+class NamedServerReceiptsTest(AppToolsFixture, unittest.TestCase):
+    def test_detects_a_call_reported_for_the_other_server(self):
+        self.named_servers(False)
+        for name in ("primary", "secondary"):
+            frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "ping", "_meta": {"claudecode/toolUseId": f"id-{name}"}}}
+            subprocess.run([PYTHON, FIXTURE, "server", str(self.root / name), "named"], capture_output=True,
+                           timeout=30, check=True, input=json.dumps(frame).encode() + b"\n")
+        self.assert_named_server_receipts(False, [("secondary", "id-secondary"), ("primary", "id-primary")])
+        for reported in ([("primary", "id-secondary"), ("secondary", "id-primary")], [("primary", "id-primary")]):
+            with self.assertRaises(AssertionError):
+                self.assert_named_server_receipts(False, reported)
 
 
 @unittest.skipUnless(CLAUDE, "requires a signed-in Claude and a qualification build")
@@ -367,7 +388,7 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
                 async with self.app_session(server=self.named_servers(lost)) as (session, stream):
                     await session.send(self.named_prompt(lost))
                     if lost:
-                        event, _ = await self.session_until(stream, "finished")
+                        event, calls = await self.session_until(stream, "finished")
                         self.assertEqual(event.result.error.reason, "app_server_lost")
                     else:
                         event, calls = await self.session_until(stream, "turn_finished")
@@ -377,7 +398,8 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
                             [("primary", "ping"), ("secondary", "ping")],
                         )
                         await self.close_app_session(session, stream)
-                self.assert_named_server_receipts(lost)
+                started = [(call.server, call.call_id) for call in calls if call.status == "started"]
+                self.assert_named_server_receipts(lost, started)
 
     async def test_session_system_prompt(self):
         self.inherited_instructions()
@@ -500,7 +522,9 @@ class AppToolsQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
                          if event.app_tool is not None and event.app_tool.phase == "result"],
                         [("primary", "ping"), ("secondary", "ping")],
                     )
-                self.assert_named_server_receipts(lost)
+                started = [(event.app_tool.server, event.app_tool.call_id) for event in events
+                           if event.app_tool is not None and event.app_tool.phase == "call"]
+                self.assert_named_server_receipts(lost, started)
 
     async def test_run_system_prompt(self):
         self.inherited_instructions()

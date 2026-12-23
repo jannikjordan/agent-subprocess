@@ -307,8 +307,9 @@
       }
     },
     "app_server_name": {
+      "description": "Claude Code reserves workspace, claude-in-chrome and computer-use for built-in servers, and widgets in cloud sessions and on self-hosted runners.",
       "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$",
-      "not": {"enum": ["workspace", "claude-in-chrome", "computer-use", "claude-ai", "widgets"]}
+      "not": {"enum": ["workspace", "claude-in-chrome", "computer-use", "widgets"]}
     },
     "app_tool_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
     "inventory_label": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"},

@@ -120,7 +120,7 @@ async fn wait_event(
     .unwrap_or_else(|_| panic!("missing {description}, events: {events:?}"));
 }
 
-fn waiting_for(name: &str) -> Value {
+pub(super) fn waiting_for(name: &str) -> Value {
     json!({"wait_for_file":name, "timeout_ms":30_000})
 }
 
@@ -175,7 +175,7 @@ fn serving_then(fake: &Fake, steps: Vec<Value>) {
     });
 }
 
-fn interrupted() -> Value {
+pub(super) fn interrupted() -> Value {
     json!({"expect":{"type":"control_request", "request":{"subtype":"interrupt"}},
         "capture":{"id":"/request_id"}, "defer":[poll()]})
 }
@@ -186,7 +186,7 @@ pub(super) fn session_result() -> Value {
     frame
 }
 
-fn aborted() -> Value {
+pub(super) fn aborted() -> Value {
     let mut aborted = session_result();
     aborted["send"]["subtype"] = json!("error_during_execution");
     aborted["send"]["terminal_reason"] = json!("aborted_streaming");
@@ -194,11 +194,11 @@ fn aborted() -> Value {
     aborted
 }
 
-fn refused(control: &str) -> Value {
+pub(super) fn refused(control: &str) -> Value {
     answer(control, json!({"error":{}}))
 }
 
-fn outcomes(events: &[Value]) -> Vec<&str> {
+pub(super) fn outcomes(events: &[Value]) -> Vec<&str> {
     let ended = events
         .iter()
         .filter(|event| event["kind"] == "turn_finished");
@@ -1037,6 +1037,7 @@ pub(super) fn named_servers(interactive: bool, lost: bool) -> Fake {
     });
     let application = |id, code, mut steps: Vec<Value>| {
         let mut script = serving();
+        script.insert(0, json!({"write_pid":format!("{code}.pid")}));
         script.push(json!({"expect":{"id":id,"method":"tools/call","params":{
             "name":"ping","_meta":{"claudecode/toolUseId":code},
         }}}));
@@ -1089,7 +1090,15 @@ pub(super) fn named_servers(interactive: bool, lost: bool) -> Fake {
     fake
 }
 
-fn assert_named_calls(fake: &Fake) {
+/// Both servers started, and no process of either is left.
+pub(super) fn assert_named_servers_gone(fake: &Fake) {
+    for name in ["one", "two"] {
+        let pid = fs::read_to_string(fake.directory.join(format!("{name}.pid"))).unwrap();
+        assert!(!alive(pid.parse().unwrap()), "{name} is still running");
+    }
+}
+
+pub(super) fn assert_named_calls(fake: &Fake) {
     for name in ["one", "two"] {
         let log = fake.log(&format!("{name}.jsonl"));
         let ids = log
@@ -1103,6 +1112,7 @@ fn assert_named_calls(fake: &Fake) {
             .collect::<Vec<_>>();
         assert_eq!(ids, [name], "{log:?}");
     }
+    assert_named_servers_gone(fake);
 }
 
 #[tokio::test]

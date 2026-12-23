@@ -82,7 +82,8 @@ def serve(log, mode):
                  "annotations": {"readOnlyHint": True}} for name in TOOLS
             ]}
         elif method == "tools/call":
-            append(log, {"call": frame["params"]["name"]})
+            tool_use = frame["params"].get("_meta", {}).get("claudecode/toolUseId")
+            append(log, {"call": frame["params"]["name"], "id": tool_use})
             if mode == "crash":
                 return 1
             if mode == "hang":

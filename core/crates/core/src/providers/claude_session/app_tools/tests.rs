@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod relay;
+mod servers;
 mod session;
 mod system_prompt;
 
@@ -1625,16 +1626,49 @@ fn unqualified_platforms_are_refused_for_runs_and_sessions() {
                 "Claude app_tools sessions are pending live qualification on this worker platform.",
             ),
         ] {
-            let needs = Needs { route, ..BASE_RUN };
-            let failure = minimum(Provider::Claude, platform, machine, needs).unwrap_err();
-            assert_eq!(failure.code, "unsupported_setting");
-            assert_eq!(failure.message, message);
+            let base = Needs { route, ..BASE_RUN };
+            let named = Needs { named: true, ..base };
+            let prompt = Needs { system_prompt: true, ..base };
+            for (needs, message) in [
+                (base, message),
+                (named, "Claude app_tools_multi_server is pending live qualification on this worker platform."),
+                (prompt, "Claude app_tools_system_prompt is pending live qualification on this worker platform."),
+            ] {
+                let failure = minimum(Provider::Claude, platform, machine, needs).unwrap_err();
+                assert_eq!(failure.code, "unsupported_setting");
+                assert_eq!(failure.message, message);
+            }
         }
     }
     for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
         for route in [Route::Run, Route::Session] {
             let needs = Needs { route, ..BASE_RUN };
             assert!(minimum(Provider::Claude, platform, machine, needs).is_ok());
+        }
+    }
+}
+
+/// The evidence of the profile, of the other part or of the other route opens nothing.
+#[test]
+fn each_part_of_a_route_opens_only_with_its_own_evidence() {
+    use platform::Platform::{Darwin, Linux, Win32};
+    let evidence: Value =
+        serde_json::from_str(include_str!("../../../../../../../protocol/run-evidence.json")).unwrap();
+    for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
+        for (registry, route, named, system_prompt) in [
+            ("app_tools_multi_server_routes", Route::Run, true, false),
+            ("app_tools_multi_server_session_routes", Route::Session, true, false),
+            ("app_tools_system_prompt_routes", Route::Run, false, true),
+            ("app_tools_system_prompt_session_routes", Route::Session, false, true),
+        ] {
+            let qualified = evidence[registry]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["os"] == platform.name() && row["arch"] == machine);
+            let needs = Needs { route, named, system_prompt };
+            let opened = minimum(Provider::Claude, platform, machine, needs).is_ok();
+            assert_eq!(opened, qualified, "{registry} {machine}");
         }
     }
 }

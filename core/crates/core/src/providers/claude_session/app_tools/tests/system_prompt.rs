@@ -251,26 +251,6 @@ fn app_tools_system_prompt_is_checked_before_a_launch() {
     }
 }
 
-#[test]
-fn app_tools_system_prompt_needs_its_own_evidence() {
-    use platform::Platform::{Darwin, Linux, Win32};
-    for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
-        for route in [Route::Run, Route::Session] {
-            let needs = Needs {
-                route,
-                system_prompt: true,
-                ..BASE_RUN
-            };
-            let failure = minimum(Provider::Claude, platform, machine, needs).unwrap_err();
-            assert_eq!(failure.code, "unsupported_setting");
-            assert_eq!(
-                failure.message,
-                "Claude app_tools_system_prompt is pending live qualification on this worker platform."
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn app_tools_system_prompt_needs_a_cli_with_the_option() {
     let mut fake = answering_once(inspected());

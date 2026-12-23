@@ -414,6 +414,7 @@ def render_python(data: dict) -> str:
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"APP_SERVER_RESERVED_NAMES = {app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
     app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
     app_codes = {
@@ -602,6 +603,11 @@ def policy_tables() -> tuple:
     return tuple(sorted(rows)), tuple(sorted(disabled))
 
 
+def app_server_reserved_names() -> tuple[str, ...]:
+    """The app server names that Claude Code keeps for itself."""
+    return tuple(load("common")["$defs"]["app_server_name"]["not"]["enum"])
+
+
 def rust_str(text: str) -> str:
     """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
     if not text.isascii():
@@ -627,6 +633,7 @@ def render_rust(data: dict) -> str:
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
     lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
+    lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
     for registry in ("app_tools_routes", "app_tools_session_routes",

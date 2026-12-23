@@ -109,7 +109,7 @@ class AppToolsTest(unittest.TestCase):
     def test_rejects_invalid_named_servers(self):
         server = replace(self.request.app_tools, native_tools=())
         for entries in ({}, {"a": self.request.app_tools}, {str(i): server for i in range(9)},
-                        *({name: server} for name in ("a__b", "A", "claude-ai", "widgets", "a" * 33))):
+                        *({name: server} for name in ("a__b", "A", "claude-in-chrome", "widgets", "a" * 33))):
             with self.subTest(entries=entries), self.assertRaises(RunSettingError) as caught:
                 preflight(replace(self.request, app_tools=AppToolsServers(entries)))
             self.assertEqual(caught.exception.code, "invalid_request")
@@ -225,27 +225,28 @@ class AppToolsTest(unittest.TestCase):
         info = ProviderInfo("claude")
         object.__setattr__(info, "_hello_features", ("app_tools",))
         object.__setattr__(info, "_feature_checks", (("run", (("app_tools", ("Awaiting qualification.", None)),)),))
-        status, multi = info.feature_status(operation="run", permissions="app_tools")
-        self.assertEqual((multi.name, multi.reason), ("app_tools_multi_server", "worker"))
+        status, = info.feature_status(operation="run", permissions="app_tools")
         self.assertFalse(status.available)
         self.assertEqual(status.reason, "unqualified_platform")
         self.assertEqual(status.eligible_native_tools, ())
 
-    def test_system_prompt_status_uses_its_own_facts(self):
+    def test_a_selected_part_reports_its_own_facts(self):
         info = ProviderInfo("claude")
-        object.__setattr__(info, "_hello_features", ("app_tools", "app_tools_system_prompt"))
-        for facts, available in ((("Awaiting qualification.", None), False), ((None, "2.1.353"), True)):
-            object.__setattr__(info, "_feature_checks", (("run", (
-                ("app_tools", (None, "2.1.353")), ("app_tools_system_prompt", facts),
-            )),))
-            statuses = info.feature_status(
-                operation="run", permissions="app_tools", selected=("app_tools_system_prompt",),
-            )
-            self.assertEqual({item.name: item.available for item in statuses if item.name != "app_tools_multi_server"},
-                             {"app_tools": True, "app_tools_system_prompt": available})
-        refused = next(item for item in info.feature_status(operation="run", selected=("app_tools_system_prompt",))
-                       if item.name == "app_tools_system_prompt")
-        self.assertEqual((refused.available, refused.reason), (False, "unsupported_route"))
+        parts = ("app_tools_multi_server", "app_tools_system_prompt")
+        object.__setattr__(info, "_hello_features", ("app_tools", *parts))
+        profile = ("app_tools", (None, "2.1.353"))
+        for part in parts:
+            for facts, available in ((("Awaiting qualification.", None), False), ((None, "2.1.353"), True)):
+                with self.subTest(part=part, available=available):
+                    object.__setattr__(info, "_feature_checks", (("run", (profile, (part, facts))),))
+                    statuses = info.feature_status(operation="run", permissions="app_tools", selected=(part,))
+                    self.assertEqual([(item.name, item.available) for item in statuses],
+                                     [("app_tools", True), (part, available)])
+            refused = next(item for item in info.feature_status(operation="run", selected=(part,)) if item.name == part)
+            self.assertEqual((refused.available, refused.reason), (False, "unsupported_route"))
+        object.__setattr__(info, "_hello_features", ("app_tools",))
+        _, worker = info.feature_status(operation="run", permissions="app_tools", selected=parts[:1])
+        self.assertEqual((worker.available, worker.reason), (False, "worker"))
 
 
 class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
@@ -337,11 +338,10 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(launches(self.root, "claude"), [])
             codex, claude = await client.list_providers(operation="interactive")
         selectors = dict(operation="interactive", permissions="app_tools", session="ephemeral")
-        app, multi = claude.feature_status(**selectors)
-        self.assertEqual((multi.available, multi.reason), (False, "unqualified_platform"))
+        app, = claude.feature_status(**selectors)
         self.assertEqual((app.available, app.reason, app.live_verified), (False, "unqualified_platform", False))
         self.assertIn("pending live qualification", app.message)
-        denied, _ = codex.feature_status(**selectors)
+        denied, = codex.feature_status(**selectors)
         self.assertEqual((denied.available, denied.reason), (False, "unsupported_route"))
 
 

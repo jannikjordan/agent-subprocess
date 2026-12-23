@@ -284,13 +284,12 @@ impl<'a> Guard<'a> {
             .ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
         let starting = self.phase == Phase::Starting;
         let connected = status_matches(&inventory, self.config, !starting)?;
-        for (record, server) in body["mcpServers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .zip(&inventory.mcp_servers)
-        {
-            check_provenance(record, &server.name)?;
+        // Claude can still omit or null the launch metadata of a pending server.
+        if connected {
+            let records = body["mcpServers"].as_array().into_iter().flatten();
+            for (record, server) in records.zip(&inventory.mcp_servers) {
+                check_provenance(record, &server.name)?;
+            }
         }
         // Claude's own report does not replace the observed handshake.
         if starting && !(connected && self.status_follows_handshake) {
