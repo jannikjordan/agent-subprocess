@@ -600,6 +600,14 @@ process. Show this scope alongside the patch before asking for `accept`.
 The core omits `accept_for_session` for this request. Permission grants,
 when offered, cover the displayed permissions for the current turn.
 
+Codex 0.181 adds `pathUri` and `movePathUri` to file changes. The core compares
+them with the displayed paths and does not forward them. If one names another
+environment or another file, only refusal is offered. A missing or null value
+means Codex does not state the location, and the patch can be accepted. The
+core ignores other new fields of a change, because path, kind and diff are still
+shown in full. An unknown field in the kind of a change or in the request itself
+leaves only refusal: it could add a target or widen what accepting grants.
+
 The core retains the normalized decision scope independently of the queued
 reply and checks it again at each native write attempt. Reusing an ID or
 changing a queued decision, reply fields or permission scope cannot authorize

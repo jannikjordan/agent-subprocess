@@ -922,6 +922,17 @@ as enabling this cell. Discovery and errors report the cell's qualification
 reason, "missing native patch-locality proof", in the shared disabled-cell
 wording.
 
+### Codex file change locations
+
+On December 23, 2026, the App Server protocol sources of `rust-v0.180.0` and
+`rust-v0.181.0-alpha.12` were compared. The newer one adds
+[`pathUri` and `movePathUri`](https://github.com/openai/codex/blob/rust-v0.181.0-alpha.12/codex-rs/app-server-protocol/src/protocol/v2/item.rs)
+to file changes, as null when unknown. The spelling follows its
+[path reference](https://github.com/openai/codex/blob/rust-v0.181.0-alpha.12/codex-rs/utils/path-uri/src/environment_path_uri.rs).
+Fake App Servers replay both shapes in a chat session and in a configured run.
+Unit tests cover the POSIX, drive and UNC spellings on every OS. No live run
+against a 0.181 build was made.
+
 ### Private Codex configured adapter checks
 
 The Codex configured adapter runs through the same fixtures with the scripted
