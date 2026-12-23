@@ -2541,7 +2541,7 @@ async fn configured_codex_policy_native_scope_matrix() {
             let granted = false; // Continuous scope qualification belongs to AA-X.
             let expected = if granted {
                 "accept"
-            } else if scope == "cancel" {
+            } else if scope == "cancel" && policy == "auto_deny" {
                 "cancel"
             } else {
                 "decline"
@@ -2552,7 +2552,7 @@ async fn configured_codex_policy_native_scope_matrix() {
             if granted {
                 traffic.push(json!({"touch":"effect"}));
             }
-            if scope == "cancel" {
+            if expected == "cancel" {
                 traffic.extend([json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),json!({"send":{"id":9,"result":{}}})]);
             }
             traffic.extend(answer("Answer"));
