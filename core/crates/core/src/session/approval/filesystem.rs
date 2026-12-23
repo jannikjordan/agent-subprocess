@@ -8,6 +8,7 @@ use crate::user_cli::{
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -123,7 +124,7 @@ impl Workspace {
         &self,
         native: &str,
         usage: FileUse,
-        screen: &Screen,
+        screen: &Arc<Screen>,
     ) -> Option<PathEvidence> {
         #[cfg(not(windows))]
         if native.contains(['\0', '\\', ':'])
@@ -158,7 +159,7 @@ impl Workspace {
 
 /// Retain the same screened inventory, not a second list of protected paths.
 #[derive(Clone)]
-struct Protection(std::sync::Arc<Screen>);
+struct Protection(Arc<Screen>);
 impl std::fmt::Debug for Protection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ScreenedSources")
@@ -166,7 +167,7 @@ impl std::fmt::Debug for Protection {
 }
 impl PartialEq for Protection {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 impl Eq for Protection {}
@@ -219,29 +220,38 @@ impl PathEvidence {
         screen.protects(self.resolved(), self.identity())
     }
     /// Attach the existing screened source inventory and reject protected aliases.
-    /// Retained source stability and protection are checked again by the evaluator.
-    pub(crate) fn excluding_screened(mut self, screen: &Screen) -> Result<Self> {
-        screen
-            .recheck_retained()
-            .map_err(|_| Unsupported::Changed)?;
+    /// The evaluator rechecks the sources themselves before every use of this evidence.
+    pub(crate) fn excluding_screened(mut self, screen: &Arc<Screen>) -> Result<Self> {
         if self.protected_by(screen) {
             return Err(Unsupported::ProtectedSource);
         }
-        self.protection = Some(Protection(std::sync::Arc::new(screen.clone())));
+        self.protection = Some(Protection(Arc::clone(screen)));
         Ok(self)
+    }
+    /// Recheck all targets of one request. Targets that share an inventory scan its
+    /// sources once, because a scan reads every screened file.
+    pub(crate) fn revalidate_all(paths: &[Self]) -> Result<()> {
+        let mut checked = None;
+        for path in paths {
+            if let Some(protection) = &path.protection {
+                if checked != Some(protection) {
+                    protection
+                        .0
+                        .recheck_retained()
+                        .map_err(|_| Unsupported::Changed)?;
+                    checked = Some(protection);
+                }
+                if path.protected_by(&protection.0) {
+                    return Err(Unsupported::ProtectedSource);
+                }
+            }
+            path.revalidate()?;
+        }
+        Ok(())
     }
     /// Re-resolve the original native spelling and compare target and ancestor observations.
     /// Native reopening remains non-atomic and requires a trusted stable workspace.
-    pub(crate) fn revalidate(&self) -> Result<()> {
-        if let Some(protection) = &self.protection {
-            protection
-                .0
-                .recheck_retained()
-                .map_err(|_| Unsupported::Changed)?;
-            if self.protected_by(&protection.0) {
-                return Err(Unsupported::ProtectedSource);
-            }
-        }
+    fn revalidate(&self) -> Result<()> {
         let mut expected = self.clone();
         expected.protection = None;
         let current = self.workspace.resolve(&self.native)?;

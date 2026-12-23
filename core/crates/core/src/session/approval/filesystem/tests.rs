@@ -68,7 +68,7 @@ fn hardlinks_share_identity_and_screened_sources_are_protected() {
     assert_eq!(alias.link_count(), Some(2));
     assert!(alias.protected_by(&screen));
     assert_eq!(
-        alias.clone().excluding_screened(&screen),
+        alias.clone().excluding_screened(&Arc::new(screen.clone())),
         Err(Unsupported::ProtectedSource)
     );
     assert!(original.protected_by(&screen));
@@ -147,11 +147,15 @@ fn retained_screen_revalidates_source_content_for_an_ordinary_target() {
     let before = ws
         .resolve(&path)
         .unwrap()
-        .excluding_screened(&screen)
+        .excluding_screened(&Arc::new(screen))
         .unwrap();
-    before.revalidate().unwrap();
+    let before = [before.clone(), before];
+    PathEvidence::revalidate_all(&before).unwrap();
     fs::write(&source, "changed").unwrap();
-    assert!(before.revalidate().is_err());
+    assert_eq!(
+        PathEvidence::revalidate_all(&before),
+        Err(Unsupported::Changed)
+    );
 }
 
 #[cfg(unix)]
