@@ -1387,8 +1387,9 @@ reported that it recorded every image. Limits:
 
 - Any model that Codex's own catalog lists with image input can be selected.
   Only `gpt-6-luna` is live-tested.
-- `gpt-6-luna` can misread small pictures, with `codex exec` as well. That
-  Codex kept the images is no proof of a right answer.
+- In the live rows `gpt-6-luna` misread stills of 512x256 pixels, with
+  `codex exec` as well. The cause is not known. That Codex kept the images is
+  no proof of a right answer.
 - Codex marks the two App Server features behind this route as experimental.
   If a release drops one, image runs are refused before the prompt is sent.
 - The usage guard, chat, persistent, resumed and `user_cli` runs do not

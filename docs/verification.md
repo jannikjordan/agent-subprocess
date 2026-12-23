@@ -1950,8 +1950,9 @@ On December 23, 2026 the rows ran on macOS (arm64), on a lab Linux host
 release builds of `e5d510fd`. Codex confirmed the images 0.87 to 2.73 seconds
 after the launch and returned every still unchanged. The residue row searched
 the files changed since the start of the run for plain and base64 pieces, so
-it would not find a compressed copy. The Claude rows passed again on all three
-systems that day, because both providers share the fixture.
+it would not find a compressed copy. Both providers share the fixture, so
+the Claude rows ran again on all three systems that day and passed. On Linux
+the row with four stills needed a second try.
 
 The JPEG row and the row with four stills failed on Linux and Windows until
 the JPEG had 1024x512 pixels, as described below. The rows that had passed
