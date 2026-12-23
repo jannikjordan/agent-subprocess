@@ -217,6 +217,11 @@ fn change_locations_must_name_the_displayed_paths_for_an_approval_only() {
         assert!(changes(&native).is_some(), "{native}");
         assert_eq!(approvable_changes(&native).is_some(), approvable, "{native}");
     }
+    for (environment, approvable) in [("build", false), ("local", true)] {
+        let native = json!([{"path":"/work/a","kind":{"type":"add"},"diff":"",
+            "environmentId":environment}]);
+        assert_eq!(approvable_changes(&native).is_some(), approvable, "{environment}");
+    }
     let mut add = json!([{"path":"/work/a","kind":{"type":"add","movePathUri":null},"diff":""}]);
     assert!(changes(&add).is_none(), "only an update can move");
     add[0]["kind"] = json!({"type":"add"});
