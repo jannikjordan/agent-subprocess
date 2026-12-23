@@ -58,15 +58,8 @@ async fn app_tools_run_reports_a_consistent_subscription() {
         ("no init", |_| vec![json!({"exit":1})], Some("protocol_error"), false),
     ];
     for (name, turn, code, expected) in cases {
-        let mut script = released();
-        // No status request is expected during these turns.
-        script.pop();
-        let fake = Fake::new(script);
-        let turn = turn(&fake);
-        update(&fake, |scenario| {
-            let script = scenario["session"]["script"].as_array_mut().unwrap();
-            script.extend(turn);
-        });
+        let fake = Fake::new(released());
+        play(&fake, turn(&fake));
         let (result, _) = fake.run().await;
         assert_eq!(result["error"]["code"], json!(code), "{name}: {result}");
         assert_eq!(

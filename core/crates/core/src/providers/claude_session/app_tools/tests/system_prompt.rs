@@ -61,14 +61,9 @@ fn assert_private(fake: &Fake, reported: &str) {
 
 fn answering_once(first: Value) -> Fake {
     let mut script = released();
-    script.truncate(script.len() - 1);
     script.insert(0, first);
     let mut fake = Fake::new(script);
-    let ending = [init(&fake, &[]), result()];
-    update(&fake, |scenario| {
-        let script = scenario["session"]["script"].as_array_mut().unwrap();
-        script.extend(ending);
-    });
+    play(&fake, [init(&fake, &[]), result()]);
     fake.request["system_prompt"] = json!(TEXT);
     fake
 }
@@ -96,7 +91,7 @@ async fn app_tools_system_prompt_file_lives_as_long_as_the_run() {
                 // Claude takes the prompt and never starts the turn.
                 update(&fake, |scenario| {
                     let script = scenario["session"]["script"].as_array_mut().unwrap();
-                    script.truncate(script.len() - 2);
+                    script.truncate(script.len() - 3);
                     script.push(never.clone());
                 });
                 fake.request["deadline_seconds"] = json!(4.0);
