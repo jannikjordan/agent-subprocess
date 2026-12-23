@@ -50,8 +50,9 @@ def digits(code: str) -> Drawing:
 
 
 def squares(code: str) -> Drawing:
-    """One colored square per digit, side by side, as large as the digits would be."""
-    return [[COLORS[digit][1] for digit in code for _ in range(8)]] * 8
+    """One colored square per digit, side by side, with a black margin above and below."""
+    blank = [bytes(3)] * (8 * len(code))
+    return [*[blank] * 4, *[[COLORS[digit][1] for digit in code for _ in range(8)]] * 8, *[blank] * 4]
 
 
 def color_names(code: str) -> list[str]:
@@ -87,10 +88,41 @@ def png(drawing: Drawing, width: int, height: int, level: int = 9, noise: int = 
             + chunk(b"IDAT", zlib.compress(bytes(raw), level)) + chunk(b"IEND", b""))
 
 
+# The Huffman tables of the JPEG specification (Annex K.3), which common encoders
+# write: DC and AC for luma, then for color. 16 counts by code length, then the values.
+HUFFMAN = [bytes.fromhex(table) for table in (
+    "00010501010101010100000000000000000102030405060708090a0b",
+    "0002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c1"
+    "1552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a53545556575859"
+    "5a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2"
+    "b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8"
+    "f9fa",
+    "00030101010101010101010000000000000102030405060708090a0b",
+    "00020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109"
+    "233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758"
+    "595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9"
+    "aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8"
+    "f9fa",
+)]
+
+
+def huffman_codes(table: bytes) -> dict[int, str]:
+    """The code of each value, as text of ones and zeros."""
+    result, code, values = {}, 0, iter(table[16:])
+    for length, count in enumerate(table[:16], 1):
+        for _ in range(count):
+            result[next(values)] = f"{code:0{length}b}"
+            code += 1
+        code <<= 1
+    return result
+
+
 def jpeg(drawing: Drawing, scale: int = 2) -> bytes:
     """A baseline JPEG. Every 8x8 block is flat, so only DC values exist."""
     blocks = [[cell for cell in row for _ in range(scale)] for row in drawing for _ in range(scale)]
-    channels = range(1, len(drawing[0][0]) + 1)
+    # The number of each channel and of its tables: luma has its own, both colors share theirs.
+    channels = [(channel, min(channel - 1, 1)) for channel in range(1, len(drawing[0][0]) + 1)]
+    kinds = sorted({kind for _, kind in channels})
 
     def segment(marker: int, data: bytes) -> bytes:
         return bytes((0xFF, marker)) + struct.pack(">H", len(data) + 2) + data
@@ -103,24 +135,27 @@ def jpeg(drawing: Drawing, scale: int = 2) -> bytes:
         luma = 0.299 * red + 0.587 * green + 0.114 * blue
         return [round(luma * 2 - 256), round((blue - luma) * 1.128), round((red - luma) * 1.426)]
 
-    # Ten DC codes of four bits, one per bit length of a change, and one AC code (0: end of block).
-    bits, previous = "", [0, 0, 0]
+    # A DC code gives the bit length of a change. The AC value 0 ends a block.
+    lengths = [huffman_codes(HUFFMAN[2 * kind]) for kind in kinds]
+    ends = [huffman_codes(HUFFMAN[2 * kind + 1])[0] for kind in kinds]
+    bits, previous = [], [0, 0, 0]
     for cell in (cell for row in blocks for cell in row):
-        for channel, level in enumerate(levels(cell)):
-            change = level - previous[channel]
-            previous[channel] = level
+        for (_, kind), index, level in zip(channels, itertools.count(), levels(cell)):
+            change = level - previous[index]
+            previous[index] = level
             length = abs(change).bit_length()
             value = change if change > 0 else change + (1 << length) - 1
-            bits += f"{length:04b}" + (f"{value:0{length}b}" if length else "") + "0"
-    bits += "1" * (-len(bits) % 8)
-    scan = int(bits, 2).to_bytes(len(bits) // 8, "big").replace(b"\xff", b"\xff\0")
+            bits += lengths[kind][length], f"{value:0{length}b}" if length else "", ends[kind]
+    stream = "".join(bits)
+    stream += "1" * (-len(stream) % 8)
+    scan = int(stream, 2).to_bytes(len(stream) // 8, "big").replace(b"\xff", b"\xff\0")
     height, width = len(blocks) * 8, len(blocks[0]) * 8
-    return (b"\xff\xd8" + segment(0xE0, b"JFIF\0\1\1\0\0\1\0\1\0\0") + segment(0xDB, b"\0" + b"\x04" * 64)
+    return (b"\xff\xd8" + segment(0xE0, b"JFIF\0\1\1\0\0\1\0\1\0\0")
+            + b"".join(segment(0xDB, bytes((kind,)) + b"\x04" * 64) for kind in kinds)
             + segment(0xC0, struct.pack(">BHHB", 8, height, width, len(channels))
-                      + b"".join(bytes((channel, 0x11, 0)) for channel in channels))
-            + segment(0xC4, b"\x00" + bytes((0, 0, 0, 10)) + bytes(12) + bytes(range(10)))
-            + segment(0xC4, b"\x10" + bytes((1,)) + bytes(15) + b"\x00")
-            + segment(0xDA, bytes((len(channels),)) + b"".join(bytes((channel, 0)) for channel in channels)
+                      + b"".join(bytes((channel, 0x11, kind)) for channel, kind in channels))
+            + b"".join(segment(0xC4, bytes((ac << 4 | kind,)) + HUFFMAN[2 * kind + ac]) for kind in kinds for ac in (0, 1))
+            + segment(0xDA, bytes((len(channels),)) + b"".join(bytes((channel, kind * 0x11)) for channel, kind in channels)
                       + b"\0\x3f\0") + scan + b"\xff\xd9")
 
 
