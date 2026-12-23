@@ -103,7 +103,8 @@ async fn app_tools_reports_the_server_that_failed_to_start_and_stops_its_peer() 
 
 #[tokio::test]
 async fn app_tools_stops_a_healthy_server_when_its_peer_never_starts() {
-    let fake = starting_with(serving(), hanging(), false);
+    let mut fake = starting_with(serving(), hanging(), false);
+    fake.startup = SHORT_STARTUP;
     let (result, _) = fake.run().await;
     assert_eq!(result["error"]["reason"], "app_server_startup", "{result}");
     assert_eq!(result["error"]["message"], NOT_STARTED);
