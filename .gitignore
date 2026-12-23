@@ -13,4 +13,5 @@ sdks/python/src/agent_subprocess/_core/
 # Local agent memory and worktrees (Orchestrator kit), never committed
 .orchestrator/
 .claude/worktrees/
+/.worktrees/
 .claude/settings.local.json
