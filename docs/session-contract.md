@@ -1015,8 +1015,8 @@ Malformed selections use `invalid_request`. Closed tool cells use
 
 An image selection requires `artifact_dir`. The result contract exposes
 `RunResult.artifacts`, a tuple of `RunArtifact` records with an absolute
-`path`, `media_type` and `byte_count` for each published file. All image
-routes are currently closed.
+`path`, `media_type` and `byte_count` for each published file. All
+`image_generation` routes are currently closed.
 
 ### App tools
 

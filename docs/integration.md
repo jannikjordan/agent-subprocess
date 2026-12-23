@@ -718,8 +718,9 @@ after the prompt.
 ## Open a session with app-owned tools
 
 Check the interactive inventory for the worker that will run the session.
-Use a fresh ephemeral Claude session and give it one stdio MCP server. The
-server's allowlist and grant apply for the whole session.
+Use a fresh ephemeral Claude session with one stdio MCP server, or several
+through `AppToolsServers`. The allowlists and grants apply for the whole
+session.
 
 ```python
 from agent_subprocess import AppToolsConfig, SessionRequest, ToolCall

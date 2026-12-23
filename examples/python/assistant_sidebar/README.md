@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the v0.12.0 platform wheel or follow the
+Install the v0.13.0 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 

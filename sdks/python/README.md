@@ -32,6 +32,14 @@ providers on Linux, macOS and Windows.
 [Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#host-authentication)
 [Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#workspace-trust-operations)
 
+Claude can run with only the app's own MCP tools, in one-shot runs and in
+sessions, with an app supplied system prompt.
+[App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#app-tools)
+Chat turns report typed token usage, restricted Claude runs accept PNG and
+JPEG images, and a usage guard can refuse a run when the subscription limit
+is nearly used up.
+[Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/providers.md#feature-support)
+
 Requests for structured output, task reports or explicit answer deltas can
 raise `RunSettingError` at operation entry, before a handle, event or core
 process exists. Catch around `await client.run(...)` or the

@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.13.0
+
+<!-- Generated from changes/ -->
+
+### Added
+
+- Fresh ephemeral `ask` chats can refuse every forwarded approval automatically with `auto_deny`, for Claude and Codex on macOS, Linux and Windows. [Session approval policies](docs/session-contract.md#optional-approval-policies)
+- Claude app-only sessions run a chat with only the tools of the app, on macOS arm64, Linux x86-64 and Windows x64, and report app calls as typed session events. [App-only sessions](docs/session-contract.md#app-tools-in-interactive-sessions)
+- Claude app-only runs and sessions accept several named app servers and an app supplied `system_prompt`, on macOS arm64, Linux x86-64 and Windows x64 with Claude Code 2.1.357 or newer. Call events name their server. [App tools](docs/session-contract.md#app-tools)
+- Provider inventory and the results of runs and sessions report `auth_source`: a subscription or an API key. Claude chat reports none. [Authentication source](docs/providers.md#authentication-source)
+- `TurnFinished` reports typed token usage for persistent `ask` chats, for Claude on macOS, Linux and Windows and for Codex on macOS and Linux, and for Claude app-only sessions. [Interactive turn usage](docs/session-contract.md#interactive-turn-usage)
+- Restricted ephemeral Claude Haiku runs accept PNG and JPEG images on macOS, Linux and Windows. The prompt is sent only after Claude accepted every image unchanged. [Image input](docs/integration.md#attach-an-image)
+- The SDK installs and updates the official Codex and Claude Code CLIs on macOS arm64. [CLI installation](docs/integration.md#install-the-provider-cli)
+- Configured ephemeral Claude runs report typed `run_usage` on macOS, Linux and Windows. [Run usage](docs/providers.md#run-usage)
+- The subscription usage guard (`max_used_percent`) works for restricted Codex and Claude runs. It refuses a run before inference when a limit is above your threshold or the reading cannot be trusted. [Usage guard](docs/integration.md#guard-a-subscription-run)
+
+### Fixed
+
+- Fix slow Codex account checks and inventory on hosts with many saved sessions. The check no longer makes Codex index them again. It now opens Codex's own databases, as a normal `codex` start does.
+
+### Changed
+
+- `SessionRequest.workspace_trusted` now defaults to `False`. `user_cli` sessions still need `workspace_trusted=True`; without it, `open_session` now raises `RunSettingError` before launch instead of ending the event stream with an error. (#277)
+- Claude `app_tools` runs no longer need a supervisor: the core starts the app server itself and forwards only allowed calls, on macOS arm64, Linux x86-64 and Windows x64. `RunRequest.host_policy_attested` is removed, so drop the argument. The core refuses requests from older SDKs that still send it. [App tool runs](docs/session-contract.md#app-tools)
+- Document `run_id` as the correlation ID of every run event, and which routes stream answer deltas or only snapshots.
+
+### Maintenance
+
+- Bot release pull requests get their required check as a commit status, and a release syncs to dev by fast-forward when its tree is already tested.
+- Debug builds of the core no longer overflow the 1 MiB main thread stack of Windows during configured runs.
+
 ## 0.12.0
 
 <!-- Generated from changes/ -->
