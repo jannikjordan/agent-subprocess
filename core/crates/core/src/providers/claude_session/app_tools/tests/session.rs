@@ -158,11 +158,6 @@ pub(super) fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
         *script = with_notices(script);
         // The core may close stdout right after the last result.
         script.pop_if(|step| step["send"]["type"] == "command_lifecycle");
-        scenario["session"]["eof_timeout_ms"] = json!(60_000);
-    });
-    // The fake server exits on its own when this time is over.
-    rewrite(&fake, "server.json", |scenario| {
-        scenario["session"]["eof_timeout_ms"] = json!(60_000);
     });
     fake
 }
@@ -172,6 +167,12 @@ fn serving_then(fake: &Fake, steps: Vec<Value>) {
     rewrite(fake, "server.json", |scenario| {
         let script = scenario["session"]["script"].as_array_mut().unwrap();
         script.extend(steps);
+        for step in script {
+            // A session has no deadline that ends it before this wait does.
+            if step.get("expect").is_some() && step.get("timeout_ms").is_none() {
+                step["timeout_ms"] = json!(PATIENCE_MS);
+            }
+        }
     });
 }
 
@@ -406,17 +407,15 @@ async fn app_tools_run_accepts_standalone_deltas_and_stream_notices() {
     let fake = Fake::new(released());
     update(&fake, |scenario| {
         let steps = scenario["session"]["script"].as_array_mut().unwrap();
-        let status = steps.pop().unwrap();
         steps.insert(0, stream(json!({"type":"ping"})));
-        steps.extend([
-            init(&fake, &[]),
-            text_delta("standalone"),
-            status,
-            response(json!({"mcpServers":[server("connected")]})),
-            result(),
-            stream(json!({"type":"future_notice"})),
-        ]);
     });
+    let turn = [
+        init(&fake, &[]),
+        text_delta("standalone"),
+        result(),
+        stream(json!({"type":"future_notice"})),
+    ];
+    play(&fake, turn);
     let (finished, _) = fake.run().await;
     assert_eq!(finished["status"], "succeeded", "{finished}");
 }
@@ -894,20 +893,8 @@ const FLOOD_LIMIT: u32 = 100;
 #[tokio::test]
 async fn app_tools_run_ends_at_its_limit_of_informational_records() {
     for (kind, status) in [("synthetic", "failed"), ("keep_alive", "succeeded")] {
-        let mut script = released();
-        script.push(response(json!({"mcpServers":[server("connected")]})));
-        let fake = Fake::new(script);
-        update(&fake, |scenario| {
-            let script = scenario["session"]["script"].as_array_mut().unwrap();
-            // Settle the held status request only after the flood.
-            let settled = script.pop().unwrap();
-            script.extend([
-                init(&fake, &[]),
-                flood(&json!({"type":kind})),
-                settled,
-                result(),
-            ]);
-        });
+        let fake = Fake::new(released());
+        play(&fake, [init(&fake, &[]), flood(&json!({"type":kind})), result()]);
         let (result, _) = TEST_MAX_IGNORED.scope(FLOOD_LIMIT, fake.run()).await;
         assert_eq!(result["status"], status, "{kind}: {result}");
         if status == "failed" {
@@ -1033,17 +1020,16 @@ pub(super) fn named_servers(interactive: bool, lost: bool) -> Fake {
                 script.push(status);
             }
         }
-        scenario["session"]["eof_timeout_ms"] = json!(60_000);
     });
     let application = |id, code, mut steps: Vec<Value>| {
         let mut script = serving();
         script.insert(0, json!({"write_pid":format!("{code}.pid")}));
         script.push(json!({"expect":{"id":id,"method":"tools/call","params":{
             "name":"ping","_meta":{"claudecode/toolUseId":code},
-        }}}));
+        }}, "timeout_ms":PATIENCE_MS}));
         script.append(&mut steps);
         json!({"observe":format!("{code}.jsonl"),"session":{
-            "script":script, "eof_timeout_ms":60_000, "allow_unexpected":true,
+            "script":script, "eof_timeout_ms":PATIENCE_MS, "allow_unexpected":true,
         }})
     };
     let reply = |id, code| json!({"send":{"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":code}]}}});

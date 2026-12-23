@@ -1,0 +1,1 @@
+Fresh ephemeral `ask` chats can refuse every forwarded approval automatically with `auto_deny`, for Claude and Codex on macOS, Linux and Windows. [Session approval policies](docs/session-contract.md#optional-approval-policies)
