@@ -22,7 +22,7 @@ fn config() -> &'static Config {
 
 fn fence() -> (process::StopHandle, &'static Fence) {
     let (handle, stop) = process::stop_channel();
-    let fence = Fence::new(stop, Instant::now() + Duration::from_secs(20));
+    let fence = Fence::new(stop, Instant::now() + Duration::from_millis(PATIENCE_MS));
     (handle, Box::leak(Box::new(fence)))
 }
 

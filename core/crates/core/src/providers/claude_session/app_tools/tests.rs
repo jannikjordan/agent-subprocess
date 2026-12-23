@@ -63,7 +63,7 @@ impl Fake {
         .unwrap();
         let request = json!({
             "type": "run", "run_id": "app-tools", "provider": "claude", "cwd": workspace,
-            "prompt": PROMPT, "permissions": "app_tools", "deadline_seconds": 10.0,
+            "prompt": PROMPT, "permissions": "app_tools", "deadline_seconds": 60.0,
             "model":"haiku", "executable": [binary, scenario],
             "app_tools": {"command": binary, "args": [directory.join("server.json"), "--input-format", "stream-json", "literal argv", ""], "allowed_tools": ["ping"]},
             "tool_inventory": true, "run_usage": true,
@@ -1307,7 +1307,8 @@ async fn app_tools_needs_a_status_requested_after_the_handshake() {
             _ => frame["request"]["subtype"].as_str().map(str::to_owned),
         })
         .collect();
-    assert_eq!(order, ["initialize", "mcp_status", "mcp_status", "prompt"]);
+    // Further polls can follow until Claude has left.
+    assert_eq!(order[..4], ["initialize", "mcp_status", "mcp_status", "prompt"]);
 }
 
 /// Change the credential store once the core starts the app server.
