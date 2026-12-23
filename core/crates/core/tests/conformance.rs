@@ -21,6 +21,8 @@
 //! an opt-in value only for a request that opted in. `frames` cases write
 //! raw frames, for the wire rules no SDK can produce through its public API.
 
+#[path = "conformance/app_tools_needs.rs"]
+mod app_tools_needs;
 #[path = "conformance/claude_session.rs"]
 mod claude_session;
 #[path = "conformance/codex_session.rs"]
