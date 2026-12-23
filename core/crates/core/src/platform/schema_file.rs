@@ -404,6 +404,7 @@ fn refused() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
+#[cfg(unix)]
 fn cleanup_diagnostic() {
     let _ = writeln!(
         io::stderr(),
