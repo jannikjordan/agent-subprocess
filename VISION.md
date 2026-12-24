@@ -145,7 +145,7 @@ selection, final text, live events and actionable errors.
 - Check that restricted runs deny writes and cannot activate inherited hooks or MCP servers.
 - Verify on macOS, Windows and Linux. Use Haiku for every live Claude Code test.
 
-The Rust core must pass the shared protocol conformance suite. Run offline fake-CLI
+The Rust core (shipped in 0.4.0) must pass the shared protocol conformance suite. Run offline fake-CLI
 tests on all three operating systems and record live provider checks separately.
 
 Provider support for interactive sessions is on only when its checks pass.
