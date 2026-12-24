@@ -46,6 +46,7 @@ REFERENCE = re.compile(
     rf"({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
     re.MULTILINE,
 )
+NOTE_LIMIT = 140
 # Skip punctuation inside inline Markdown when looking for sentence endings.
 NOTE_TOKENS = re.compile(
     r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
@@ -55,7 +56,7 @@ NOTE_TOKENS = re.compile(
 )
 # The account that creates releases with the workflow token.
 RELEASE_AUTHOR = "github-actions[bot]"
-RECOVERY = "See 'Recover a failed release' in docs/versioning.md."
+RECOVERY = "See 'Recover a failed release' in docs/maintain/release-recovery.md."
 
 
 def git(*args: str) -> str:
@@ -166,6 +167,15 @@ def grouped_bullets(groups: dict[str, list[str]]) -> str:
     )
 
 
+def visible_note_token(token: re.Match[str]) -> str:
+    """Count link labels and inline code without their Markdown delimiters."""
+    if token.group("ticks"):
+        return token[0][len(token["ticks"]):-len(token["ticks"])]
+    if token.group("label") and token.group("target"):
+        return token["label"][1:-1]
+    return token[0]
+
+
 def fragment_body(fragments: dict[str, str]) -> str:
     """Validate fragment names and contents, then render the pending changes."""
     groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS.values()}
@@ -182,6 +192,18 @@ def fragment_body(fragments: dict[str, str]) -> str:
         line = lines[0].strip()
         if BULLET.match(line):
             raise ValueError(f"{filename} must start with text, without a list marker.")
+        length = len(NOTE_TOKENS.sub(visible_note_token, line))
+        if length > NOTE_LIMIT:
+            raise ValueError(f"{filename} has {length} visible characters; limit is {NOTE_LIMIT}.")
+        ends = [token for token in NOTE_TOKENS.finditer(line) if token.group("end")]
+        if ends:
+            tail = line[ends[0].end():].strip()
+            # A details link or issue reference may follow the sentence.
+            tail = NOTE_TOKENS.sub(
+                lambda token: "" if token.group("target") else token[0], tail
+            )
+            if len(ends) > 1 or (tail.strip() and not re.fullmatch(r"\(#\d+\)", tail.strip())):
+                raise ValueError(f"{filename} must contain one sentence.")
         groups[group].append(line)
     return grouped_bullets(groups)
 

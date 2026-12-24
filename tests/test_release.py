@@ -192,6 +192,20 @@ class ChangelogTest(unittest.TestCase):
             cwd=self.root, capture_output=True, encoding="utf-8",
         )
 
+    def test_fragment_length_and_sentences(self):
+        name = "limit.fixed.md"
+        for note in ("a" * 139 + ".", "[" + "a" * 139 + "](https://example.com/long/path).",
+                     "Use version 0.15.0 and `code.names`."):
+            self.assertIn(note, release.fragment_body({name: note}))
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*141.*140"):
+            release.fragment_body({name: "a" * 140 + "."})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*one sentence"):
+            release.fragment_body({name: "First sentence. Second sentence."})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*one sentence"):
+            release.fragment_body({name: "First sentence. Second sentence"})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*141.*140"):
+            release.fragment_body({name: "[" + "a" * 140 + "](https://example.com/long/path)."})
+
     def test_collection_writes_utf8_even_with_a_cp1252_console(self):
         (self.fragments / "none.upgrade.md").write_text(NO_UPGRADE + "\n", encoding="utf-8")
         fragment = self.fragments / "encoding.fixed.md"
@@ -209,11 +223,11 @@ class ChangelogTest(unittest.TestCase):
             ("tool.added.md", "Add tools."),
             ("247.added.md", "Add sign-in. [#247](https://example.com/issues/247)"),
             ("auth.security.md", "Redact credentials."),
-            ("option.upgrade.md", "Remove `option`. Otherwise the call raises `TypeError`."),
+            ("option.upgrade.md", "Remove `option` to avoid `TypeError`."),
         ):
             (self.fragments / name).write_text(line + "\n", encoding="utf-8", newline="\n")
         added = "Add sign-in. [#247](https://example.com/issues/247)"
-        upgrade = "### Upgrade notes\n\n- Remove `option`. Otherwise the call raises `TypeError`.\n\n"
+        upgrade = "### Upgrade notes\n\n- Remove `option` to avoid `TypeError`.\n\n"
         body = f"{upgrade}### Added\n\n- {added}\n- Add tools.\n\n### Security\n\n- Redact credentials.\n"
         preview = self.run_changelog("--dry-run")
         self.assertEqual(preview.returncode, 0, preview.stderr)
@@ -601,7 +615,7 @@ class ReleaseTest(unittest.TestCase):
                 self.releases.clear()
                 self.existing(draft=True, body=release.draft_body(NOTES, BEFORE))
                 self.target = target
-                with self.assertRaisesRegex(ValueError, "Recover a failed release"):
+                with self.assertRaisesRegex(ValueError, r"Recover a failed release.*docs/maintain/release-recovery\.md"):
                     self.publish()
                 self.assertEqual(self.commands(), [])
         # Even this commit's draft is not resumed once its tag is gone.
