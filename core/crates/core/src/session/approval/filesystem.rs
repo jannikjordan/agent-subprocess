@@ -2,7 +2,7 @@
 #![allow(dead_code)] // Provider bundles consume this interface without enabling policy cells.
 
 use crate::user_cli::{
-    filesystem::{Identity, alias},
+    filesystem::{Identity, alias, folded_name},
     screen::Screen,
 };
 use std::{
@@ -283,14 +283,8 @@ fn same_spelling(native: &Path, resolved: &Path) -> bool {
 /// Whether a file system can open one of these folders under this component name.
 /// Linux keeps the given spelling of aliases on Windows volumes, so names decide.
 fn names_metadata(name: &str) -> bool {
-    // HFS+ ignores these characters in names.
-    let ignored = |c: char| {
-        matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
-    };
-    // Not ASCII only: APFS opens `.agent` plus U+017F as `.agents`.
-    let name = name.replace(ignored, "").to_uppercase();
-    // FAT and NTFS drop trailing dots and spaces and add short names such as `GIT~1`.
-    let name = name.trim_end_matches(['.', ' ']);
+    let name = folded_name(name);
+    // FAT and NTFS add short names such as `GIT~1`.
     let short = name
         .split_once('~')
         .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));

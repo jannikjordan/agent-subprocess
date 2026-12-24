@@ -6,7 +6,7 @@ use crate::claims::sha256 as digest;
 #[cfg(test)]
 mod tests;
 
-use super::filesystem::{Identity, alias, identity, open, resolve_nearest};
+use super::filesystem::{Identity, alias, folded_name, identity, open, resolve_nearest};
 use crate::{failure::Failure, platform::Environment, providers::Provider};
 use std::{
     collections::HashSet,
@@ -551,13 +551,25 @@ impl Screen {
     }
 
     /// Match screened source paths and identities, including absent sources and aliases.
-    /// Call recheck first so an old source inventory cannot qualify a new target.
+    /// The approval evaluator rechecks the sources before it uses this result, so an old
+    /// inventory cannot qualify a new target.
     pub(crate) fn protects(&self, path: &Path, id: Option<&Identity>) -> bool {
+        // An absent target has no identity to compare, but once created it can be opened
+        // under the name of an absent source.
+        let folded = |path: &Path| -> Vec<_> {
+            path.components()
+                .map(|part| folded_name(&part.as_os_str().to_string_lossy()))
+                .collect()
+        };
+        let absent = id.is_none().then(|| folded(path));
+        let same = |source: &Path| {
+            source == path || absent.as_ref().is_some_and(|name| *name == folded(source))
+        };
         self.witnesses.iter().filter(|w| !w.directory).any(|w| {
-            w.path == path
+            same(&w.path)
                 || resolve_nearest(&w.path)
                     .ok()
-                    .is_some_and(|r| r.target == path)
+                    .is_some_and(|r| same(&r.target))
                 || id.is_some_and(|id| w.stamp.as_ref().is_some_and(|s| &s.id == id))
         })
     }
