@@ -107,8 +107,8 @@ python examples/python/assistant_sidebar/sidebar.py run --live --cwd /path/to/wo
 
 Discovery prints unavailable features and their remedies, then exits if the
 selection cannot launch. It does not silently switch permissions. See
-[configured runs](../../../docs/guides/configured-runs.md) for the API, consent and
-qualification requirements. Automatic approval policies remain unset.
+[configured runs](../../../docs/guides/configured-runs.md) for the API and consent, and [configured run checks](../../../docs/maintain/configured-run-checks.md)
+for qualification requirements. Automatic approval policies remain unset.
 
 The configured console tests cover the offline command, exact approval input,
 empty input, EOF, no handler, both receipt displays and missing live consent.

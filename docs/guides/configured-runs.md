@@ -116,11 +116,13 @@ manages its tools through the user's configuration there.
 A nonempty selection fails before launch with `unsupported_setting` and the reason
 `configured`.
 
-## Approvals and results
+<a id="approvals-and-results"></a>
+
+## Use an approval policy
 
 Choose a policy only for a qualified route. It covers forwarded requests only.
 
-## Deny everything
+### Deny everything
 
 ```python
 request = RunRequest(
@@ -133,7 +135,7 @@ request = RunRequest(
 If a request offers only acceptance, the core denies it natively or interrupts it.
 It never grants it. The example works on qualified macOS, Linux and Windows workers.
 
-## Approve eligible file changes
+### Approve eligible file changes
 
 Check the feature first, and keep manual cards otherwise:
 
@@ -153,6 +155,8 @@ Without the policy, answer the cards with `events()` and `reply()`. An unanswere
 card is refused.
 
 See the [exact scope and policy rules](../reference/auto-approve-scope.md).
+
+## Continue
 
 - [Manual approvals and automatic policies](../reference/auto-approve-scope.md)
 - [Inherited allow rules, preferences, results and errors](../reference/configured-run-behavior.md)

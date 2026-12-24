@@ -1213,7 +1213,9 @@ Configured one-turn runs for Claude and Codex implement the public wire and manu
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
 new files and edits inside the workspace. See
-[configured runs](guides/configured-runs.md) for consent, discovery, receipts and refusal remedies.
+[configured runs](guides/configured-runs.md) for consent and discovery,
+[approvals](reference/auto-approve-scope.md#manual-approvals) for receipts and
+[refusals](reference/configured-run-behavior.md#compatibility-and-refusals) for remedies.
 
 ### Configured preference screening
 

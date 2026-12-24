@@ -313,7 +313,7 @@ Observed on 2026-12-18 with Codex 0.178.0 and Claude Code 2.1.351:
   via `diff.external` or `textconv`. Use the restricted `workspace_read`
   profile on macOS for Claude file reads without Bash.
 
-See [inherited tool and permission settings](guides/configured-runs.md)
+See [inherited tool and permission settings](reference/configured-run-behavior.md#check-your-own-allow-rules)
 for settings shared with configured runs.
 
 Version 0.5.0 supports the first three modes. For `auto_review` and
@@ -1036,7 +1036,9 @@ Configured one-turn runs for Claude and Codex implement the public wire and manu
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
 new files and edits inside the workspace. See
-[configured runs](guides/configured-runs.md) for consent, discovery, receipts and refusal remedies.
+[configured runs](guides/configured-runs.md) for consent and discovery,
+[approvals](reference/auto-approve-scope.md#manual-approvals) for receipts and
+[refusals](reference/configured-run-behavior.md#compatibility-and-refusals) for remedies.
 
 ### One-shot native tool selections
 

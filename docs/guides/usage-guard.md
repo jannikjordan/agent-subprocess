@@ -22,7 +22,7 @@ for reading in result.usage_readings:
 
 ## Check support
 
-- Check the provider and OS windows in [provider status](../providers.md#subscription-usage-guard).
+- The usage windows with live evidence depend on provider and OS. See [provider status](../providers.md#subscription-usage-guard).
 - Run inventory reports availability through `feature_status(operation="run")`.
 
 | Policy | Unavailable reading |

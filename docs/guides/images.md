@@ -29,7 +29,7 @@ Image input works on the hosts listed under
 
 ## Provider differences
 
-| | Claude | Codex |
+| Requirement | Claude | Codex |
 | --- | --- | --- |
 | CLI version | See [provider status](../providers.md#image-input) | 0.180.0 or newer |
 | Model | `model="haiku"` | Any model its catalog lists with image input |

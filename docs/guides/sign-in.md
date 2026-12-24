@@ -11,14 +11,14 @@ Use the [host authentication API](../session-contract.md#host-authentication) fo
 | Already signed out | Success |
 | Tested Linux profile without Secret Service keyring | Failure with fixed explanation for recognized provider reason |
 
-1. Call `list_providers(operation="auth")`.
+1. Before offering sign-in, call `list_providers(operation="auth")`.
 2. Read `auth_status` from `ProviderInfo.feature_status(operation="auth")`.
 
 | Result | What to do |
 | --- | --- |
 | `cli_missing` | Install official CLI |
 | `cli_too_old` | Show `ProviderInfo.version` and feature's `minimum_version` so user can choose installation to upgrade |
-| `auth_check_failed` | Worker could not verify installation or account status |
+| `auth_check_failed` | Show that worker could not verify installation or account status |
 
 ## Codex device sign-in from a GUI
 
@@ -94,7 +94,7 @@ without identifying expiry. Offer a retry with a new code.
 
 ## Claude Code sign-in
 
-1. On Linux, macOS and Windows, check `gui_sign_in` in `ProviderInfo.feature_status(operation="auth")`.
+1. Before offering sign-in on Linux, macOS and Windows, check `gui_sign_in` in `ProviderInfo.feature_status(operation="auth")`.
 2. Ensure the user can access the CLI host desktop, where Claude opens its browser.
 3. On macOS, run the app in the user's Aqua session.
 

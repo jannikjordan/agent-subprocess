@@ -105,11 +105,12 @@ See the [examples for both policies](../guides/configured-runs.md#deny-everythin
 | Shell command | ❌ | ❌ |
 | Network request | ❌ | ❌ |
 | Path outside the workspace | ❌ | ❌ |
-| Change in a [protected folder](auto-approve-scope.md#protected-folders) | ❌ | ❌ |
+| Change in a [protected folder](#protected-folders) | ❌ | ❌ |
 
 ### Protected folders
 
-`auto_approve` never changes a file below these folders:
+`auto_approve` refuses requests to change a file below these folders inside the workspace.
+Actions that run without a card fall outside this policy.
 
 ```text
 .git   .agents   .codex   .aws   .claude
@@ -178,7 +179,7 @@ Codex asks for a whole patch. The policy accepts it completely and once, or not 
   - deletes and moves
   - paths outside the workspace and links
   - files with several names and read-only files
-  - the [protected folders](auto-approve-scope.md#protected-folders)
+  - the [protected folders](#protected-folders)
   - configuration files the run was checked against
 
 A refusal does not end the run. The exception is a network request for which Codex
@@ -193,7 +194,7 @@ need a shell.
 
 - The policy sees only what Codex asks for. Commands that Codex or the user's rules
   allow, hooks and MCP servers act without a card.
-- The [folder name limits](auto-approve-scope.md#protected-folders) apply here too. Build scripts, CI files
+- The [folder name limits](#protected-folders) apply here too. Build scripts, CI files
   and Git directories with another name stay in scope.
 - If a write fails, Codex applies the whole patch again **without its own sandbox**,
   under the same `accept`. The core refuses read-only targets for that reason.

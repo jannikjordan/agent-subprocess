@@ -66,7 +66,7 @@ remedy. Slash patterns match keys/array entries: `*` one, `**` any depth, `|` al
 | --- | --- |
 | Hooks, plugins, statusLine, permissions, editor, compaction, UI | Compatible |
 | Non-sensitive sandbox/marketplace settings | Compatible |
-| Unknown routing/auth effects | `unverified_setting`, not malformed-file messages |
+| Unknown keys | Refused as `unverified_setting` because routing/auth effects are unverified. Never a malformed-file message |
 
 - Managed masking cannot excuse ordinary refusals.
 - Configured allowlist excludes ambient API credentials and `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`.
@@ -229,9 +229,11 @@ Strict validation applies only to settings used by library guarantees:
 
 [Noninteractive settings behavior](https://code.claude.com/docs/en/settings#broken-settings-in-a--p-run).
 
-### Effort caps
+<a id="effort-caps"></a>
 
-An explicit effort above an applicable ordinary cap refuses before launch.
+### Claude effort caps
+
+An explicit Claude effort above an applicable ordinary cap refuses before launch.
 The error names `maxEffortLevel` or `modelSettings.maxEffortLevel`.
 
 | Cap or selector | Rule |

@@ -152,6 +152,7 @@ consent. An unavailable live selection exits without starting the run and
 without retrying under another permission profile. Inventory can probe the
 installed CLI; it does not perform inference.
 
-See [configured runs](../../../docs/guides/configured-runs.md) for the trust boundary,
-qualification, manual approvals and typed errors. The example uses ordinary
+See [configured runs](../../../docs/guides/configured-runs.md) for the trust boundary, [configured run checks](../../../docs/maintain/configured-run-checks.md)
+for qualification, [manual approvals](../../../docs/reference/auto-approve-scope.md#manual-approvals)
+and [typed errors](../../../docs/reference/configured-run-behavior.md#compatibility-and-refusals). The example uses ordinary
 text with ephemeral retention and leaves automatic approval policies unset.

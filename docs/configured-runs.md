@@ -23,7 +23,7 @@ This page moved.
 | <a id="results"></a>Results | [Configured run behavior](reference/configured-run-behavior.md#results) |
 | <a id="timeouts-and-cancellation"></a>Timeouts and cancellation | [Auto approve scope](reference/auto-approve-scope.md#timeouts-and-cancellation) |
 | <a id="codex-command-cards"></a>Codex command cards | [Auto approve scope](reference/auto-approve-scope.md#codex-command-cards) |
-| <a id="deny-everything"></a>Deny everything | [Auto approve scope](guides/configured-runs.md#deny-everything) |
+| <a id="deny-everything"></a>Deny everything | [Configured runs](guides/configured-runs.md#deny-everything) |
 | <a id="approve-file-changes"></a>Approve file changes | [Auto approve scope](reference/auto-approve-scope.md#approve-file-changes) |
 | <a id="protected-folders"></a>Protected folders | [Auto approve scope](reference/auto-approve-scope.md#protected-folders) |
 | <a id="claude-scope"></a>Claude scope | [Auto approve scope](reference/auto-approve-scope.md#claude-scope) |

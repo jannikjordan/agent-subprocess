@@ -123,8 +123,11 @@ block.
 to omit `approval_policy` and answer approvals with `events()` and `reply()`. The manual
 route still needs its own qualification.
 
-**[4]** The SDK refuses before it writes the request. A missing policy feature gives the
-remedy `Upgrade the SDK and bundled core together.`
+**[4]** The SDK refuses before it writes the request. Upgrade the SDK and bundled core together.
+
+A missing policy feature gives the exact message:
+
+> The core does not support approval_policy. Upgrade the SDK and bundled core together.
 
 **[5]** This also applies when no schema, reports or deltas were requested.
 

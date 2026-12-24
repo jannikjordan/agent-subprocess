@@ -1,6 +1,6 @@
 # Answer chat approvals
 
-Show the requested action and send the user’s decision.
+Show the requested action and send the user's decision.
 
 ## Ask for approval
 
@@ -19,8 +19,9 @@ sequenceDiagram
         App->>Session: reply(request_id, decision)
         Session-->>App: CommandResult
     else Withdrawn or expired
-        Session-->>App: ApprovalResolved
+        Note over Session: request closed without a reply
     end
+    Session-->>App: ApprovalResolved
 ```
 
 Set `approval_timeout_seconds` to expire unanswered prompts. The core rejects late replies.

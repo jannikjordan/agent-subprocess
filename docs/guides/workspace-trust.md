@@ -17,7 +17,7 @@ Each configured run still needs `workspace_trusted`.
 
 Pass an existing, canonical, absolute path to the exact folder the provider will trust.
 
-| Refused paths | |
+| Refused path type | Examples |
 | --- | --- |
 | Roots | Home and filesystem roots |
 | Aliases | Workspace aliases, ambiguous keys, redirected subfolders |

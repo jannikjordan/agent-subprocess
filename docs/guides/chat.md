@@ -23,11 +23,10 @@ The app owns the UI, transcript and chat access. Try the
 
 ### Native trust
 
-| | Claude | Codex |
-| --- | --- | --- |
-| Startup | No trust dialog | Checks exact cwd before Git root |
-| Explicitly untrusted | | Refuses |
-| Undecided | | Refuses unless `trust_workspace=True` |
+- Claude starts without a workspace trust dialog, and the project's hooks and MCP servers run.
+  `workspace_trusted` is the only gate. `trust_workspace` writes nothing.
+- Codex checks the exact working directory, then the Git root.
+  It refuses an explicitly untrusted workspace, and an undecided one unless `trust_workspace=True`.
 
 Codex refusal is `unsupported_setting` with reason `workspace_untrusted`.
 
@@ -63,7 +62,7 @@ For each `full_access` request, obtain consent and pass `acknowledge_unrestricte
 sequenceDiagram
     participant App
     participant Session
-    Session-->>App: SessionState (ready)
+    Session-->>App: SessionState
     App->>Session: send(text)
     Session-->>App: TurnStarted
     Session-->>App: answer and tool events
@@ -77,7 +76,7 @@ Keep one `events()` iterator until `SessionFinished`, which carries the terminal
 | Startup event | What to do |
 | --- | --- |
 | Ready `SessionState` | Start accepting messages |
-| Claude `awaiting_attestation` | Can occur before first turn |
+| Claude `SessionState` with `awaiting_attestation` | Normal before the first turn. Send the first message; do not wait for `attested` |
 | `SessionFinished` without `SessionState` | Read `result.error` for startup refusal |
 
 ### Send a message

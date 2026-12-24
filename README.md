@@ -75,15 +75,15 @@ The wording of the answer varies.
 | --- | :---: | :---: |
 | [One-shot runs](docs/guides/one-shot.md#wait-for-a-one-shot-result) with typed events and stable error codes | ✅ | ✅ |
 | [Interactive chat](docs/guides/chat.md#embed-an-interactive-chat) with approvals | ✅ | ✅ |
-| [Continue a session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
-| [JSON output](docs/session-contract.md#structured-output) checked against your schema | ✅ | ✅ |
-| [Task reports](docs/session-contract.md#task-reports) with typed milestones | ⚠️ macOS | ✅ |
+| [Continue a persistent session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
+| [JSON output](docs/session-contract.md#structured-output) checked against your schema on `prompt_only` runs | ✅ | ✅ |
+| [Task reports](docs/session-contract.md#task-reports) with typed milestones on `prompt_only` runs | ⚠️ macOS only | ⚠️ fresh ephemeral `prompt_only` |
 | [Live answer text](docs/providers.md#answer-deltas) in default runs | ✅ | ❌ |
-| [Configured runs](docs/guides/configured-runs.md) with your own CLI setup | ✅ | ✅ |
-| [App tools](docs/guides/app-tools.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ✅ | ❌ |
-| [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ✅ | ✅ |
-| [Token usage](docs/providers.md#run-usage) for runs and chat turns | ✅ | ✅ |
-| [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): stop before the limit is used up | ✅ | ✅ |
+| [Configured runs](docs/guides/configured-runs.md) with your own CLI setup, ephemeral only | ✅ | ✅ |
+| [App tools](docs/guides/app-tools.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ⚠️ fresh ephemeral only | ❌ |
+| [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ⚠️ fresh ephemeral `prompt_only`, Haiku | ⚠️ fresh ephemeral `prompt_only` |
+| [Token usage](docs/providers.md#run-usage) for runs and qualified chat turns | ✅ | ⚠️ Windows chat excluded |
+| [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): check subscription thresholds before inference | ⚠️ fresh ephemeral `prompt_only` | ⚠️ fresh ephemeral `prompt_only` |
 | [Sign-in and sign-out](docs/session-contract.md#host-authentication) from Python | ✅ | ✅ |
 | [Browser sign-in for GUI apps](docs/guides/sign-in.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
 | [Workspace trust](docs/guides/workspace-trust.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
