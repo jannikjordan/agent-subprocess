@@ -4,20 +4,15 @@ Process ownership and cleanup guarantees by operating system.
 
 ## Process containment in the Rust core
 
-- The `agent-subprocess-core` binary in `core/crates/core` implements protocol version 1
-  and holds the adapters, compatibility checks and discovery.
-- The Python SDK runs every operation on it.
-- It cleans up every provider process on the paths it controls: completion,
-  cancellation, deadline, protocol errors, stdin EOF (the SDK host died) and a Rust
-  panic, which aborts after signalling every live provider group.
+The `agent-subprocess-core` binary in `core/crates/core` implements protocol version 1 and holds the adapters, compatibility checks and discovery. The Python SDK runs every operation on it.
 
-- The core writes `finished` only after it has confirmed that the process tree is gone.
-- After the grace period every check follows a forced stop of the whole tree, and a
-  failed stop or check is retried.
-- A provider process that cannot be ended therefore keeps the core running for as long
-  as it lives.
-- The SDK watchdog then reports `core_error`, but the core still owns the cleanup until
-  it ends.
+It cleans up every provider process on the paths it controls: completion, cancellation,
+deadline, protocol errors, stdin EOF (the SDK host died) and a Rust panic, which aborts
+after signalling every live provider group.
+
+The core writes `finished` only after it has confirmed that the process tree is gone. After the grace period every check follows a forced stop of the whole tree, and a failed stop or check is retried.
+
+A provider process that cannot be ended therefore keeps the core running for as long as it lives. The SDK watchdog then reports `core_error`, but the core still owns the cleanup until it ends.
 
 On macOS and Linux every invocation, including version and account probes,
 runs in its own process group:
@@ -84,52 +79,56 @@ runs in its own process group:
 
 ## If the core is killed
 
-- On Linux the direct CLI child also receives SIGKILL through `PR_SET_PDEATHSIG` when
-  the core dies.
-- If the core alone is killed with SIGKILL, for example by the OOM killer, the CLI's
-  descendants on Linux and the whole CLI group on macOS can outlive it.
-- Version 0.3 has the same exposure when its Python host is killed.
-- The fault tests assert this residual so a change in behavior is noticed.
+On Linux the direct CLI child also receives SIGKILL through `PR_SET_PDEATHSIG` when the core dies.
+
+If the core alone is killed with SIGKILL, for example by the OOM killer, the CLI's
+descendants on Linux and the whole CLI group on macOS can outlive it. Version 0.3 has the
+same exposure when its Python host is killed.
+
+The fault tests assert this residual so a change in behavior is noticed.
 
 ## Windows job containment
 
-- On Windows each invocation starts inside a non-inheritable Job Object with
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned at creation through
-  `PROC_THREAD_ATTRIBUTE_JOB_LIST`.
-- No provider process runs outside the job, also under a parent job.
-- When the core exits for any reason, Windows ends the provider tree.
-- If the job cannot be created or assigned, the operation fails with `provider_error`
-  and no provider starts.
-- When `CreateProcessW` fails for a reason other than the executable or its image, the
-  core starts its own executable suspended in the same job to tell the two apart; if
-  that probe is inconclusive the launch also fails with `provider_error`.
+On Windows each invocation starts inside a non-inheritable Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned at creation through `PROC_THREAD_ATTRIBUTE_JOB_LIST`. No provider process runs outside the job, also under a parent job.
+
+When the core exits for any reason, Windows ends the provider tree. If the job cannot be created or assigned, the operation fails with `provider_error` and no provider starts.
+
+When `CreateProcessW` fails for a reason other than the executable or its image, the core starts its own executable suspended in the same job to tell the two apart; if that probe is inconclusive the launch also fails with `provider_error`.
 
 ### Confirm termination
 
-- The job's active process count can reach zero before a process has terminated, so
-  cleanup does not rely on it alone.
-- The core keeps the CLI's process handle and, before every termination of the job (also
-  the one that frees output pipes a descendant holds after the CLI exited), opens a
-  handle to every process the job lists.
-- Requesting termination is separate from confirming it: after that best-effort pass the
-  job is always terminated at once.
-- A PID that could not be opened stays unresolved until a later attempt opens it or
-  shows that it no longer exists, and `finished` waits until then.
-- If that never succeeds, cleanup retries without limit, as on POSIX, and the SDK
-  watchdog reports `core_error`; the processes are already terminated.
+The job's active process count can reach zero before a process has terminated, so cleanup
+does not rely on it alone.
+
+The core keeps the CLI's process handle and, before every termination of the job (also the
+one that frees output pipes a descendant holds after the CLI exited), opens a handle to
+every process the job lists.
+
+Requesting termination is separate from confirming it: after that best-effort pass the job
+is always terminated at once.
+
+A PID that could not be opened stays unresolved until a later attempt opens it or shows that it no longer exists, and `finished` waits until then.
+
+If that never succeeds, cleanup retries without limit, as on POSIX, and the SDK watchdog reports `core_error`; the processes are already terminated.
+
 - If the job's process list could not be read, a member may have gone unseen, so
   confirmation then also sweeps the system's process list, which keeps a process until
   its object is deleted, and retains every process there that is in the job.
-- The sweep counts only a complete snapshot.
-- System and other users' processes routinely refuse to be opened. A refused process keeps cleanup unconfirmed if its parent chain reaches a retained job member, including one retained in the same sweep. Other refused processes are skipped.
-- A member whose parent ended before the core ever retained it breaks that chain, and is
-  then missed only if the core may not open it either, which needs a member that changed
-  its own security descriptor.
-- An unrelated refused process whose recorded parent ID a member reused keeps cleanup
-  retrying until it ends.
-- Confirmation holds only when every handle has signaled, the job reports no active
-  process and no process joined the job during the check.
-- A process that joins and leaves the job between two checks, before Windows signals its
-  handle, is not observed.
-- The checks run every 10 ms during cleanup, so this needs a member that is created and
-  killed within that window.
+
+The sweep counts only a complete snapshot.
+
+System and other users' processes routinely refuse to be opened. A refused process keeps
+cleanup unconfirmed if its parent chain reaches a retained job member, including one
+retained in the same sweep. Other refused processes are skipped.
+
+A member whose parent ended before the core ever retained it breaks that chain, and is then
+missed only if the core may not open it either, which needs a member that changed its own
+security descriptor.
+
+An unrelated refused process whose recorded parent ID a member reused keeps cleanup retrying
+until it ends. Confirmation holds only when every handle has signaled, the job reports no
+active process and no process joined the job during the check.
+
+A process that joins and leaves the job between two checks, before Windows signals its
+handle, is not observed. The checks run every 10 ms during cleanup, so this needs a member
+that is created and killed within that window.

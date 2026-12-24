@@ -126,10 +126,10 @@ The wording of the answer varies.
 | Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
 | Stream events and handle Ctrl-C | [Streaming example](examples/python/stream_run/README.md) |
 | Pin a release or report a bug | [Versions and issues](docs/guides/install-and-pin.md) |
-| Understand the core, protocol and SDK layout | [Architecture](docs/architecture.md) |
+| Understand the core, protocol and SDK layout | [Architecture](docs/architecture/README.md) |
 
 **Roadmap:** the C# SDK, then the Node.js SDK, then tool integrations.
-[Delivery plan](docs/architecture.md#delivery-order)
+[Delivery plan](docs/architecture/delivery-plan.md#delivery-order)
 
 ## Personal use and license
 

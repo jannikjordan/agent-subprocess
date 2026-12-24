@@ -44,6 +44,10 @@ docs/
 | Guide page | Under 900 words |
 | Reference page | Under 2,000 words |
 
+The paragraph, list item and table cell limits also apply to `README.md`,
+`VISION.md`, `examples/python/*/README.md` and `sdks/python/README.md`.
+The documentation style test checks these pages.
+
 Pages in `evidence/` have no length limit. Put a summary table on top: date,
 OS, CLI version and result.
 

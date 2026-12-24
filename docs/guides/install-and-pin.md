@@ -38,7 +38,7 @@ Check the file against `SHA256SUMS`, then set the bit:
 chmod +x agent-subprocess-core-X.Y.Z-aarch64-apple-darwin
 ```
 
-⚠️ Binaries carry no developer signature. See the [trust boundary](../architecture.md#trust-boundary).
+⚠️ Binaries carry no developer signature. See the [trust boundary](../architecture/trust.md#trust-boundary).
 
 | Platform | Possible block |
 | --- | --- |
