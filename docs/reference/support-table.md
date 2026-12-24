@@ -4,51 +4,54 @@ Check which features have live evidence for each provider and OS.
 
 ## Feature support
 
-- `S` = supported on the named live-verified route.
-- `S*` = supported with coverage or behavior limits in the linked reference or notes.
-- `R` = refused before provider launch.
-- `N` = pending live verification.
-- `P` = implemented behind a qualification gate, refused until the live rows pass.
-- `U` = provider inventory source unavailable.
+| Sign | Meaning |
+| --- | --- |
+| ✅ | Supported on the named live-verified route |
+| ⚠️ | Supported with coverage or behavior limits, see the linked reference or notes |
+| ❌ | Refused before provider launch |
+| Untested | Pending live verification |
+| Gated | Implemented behind a qualification gate, refused until the live rows pass |
+| No source | The provider offers no inventory source |
+
 - Static SDK refusals raise `RunSettingError` for runs and `SessionError` for sessions.
 - See the footnotes for coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | S* | S | N | N | N | N |
-| [Model catalog inventory](discovery-and-versions.md#model-catalog) | S | S | S | S | S | S |
-| [Codex family selectors in configured runs](discovery-and-versions.md#model-catalog) | R | S | R | S | R | S |
-| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | R | R | R | R | R | R |
-| [One-shot runs with live events](#provider-compatibility) [2] | S* | S | S* | S | S* | S |
-| [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | S* | S | R | R | R | R |
-| [Persistent interactive chat](chat-sessions.md#interactive-compatibility) | S | S | S | S | S | S |
-| [Run resume by session ID](codex.md#codex) [3] | S* | S | S* | S | S* | S |
-| [Interactive resume by session ID](chat-sessions.md#interactive-compatibility) | S | S | S | S | S | S |
-| [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | S* | S | S* | S | S* | S |
-| [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | S* | R | S* | R | S* | R |
-| [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | S* | S | S* | S | S* | S |
-| [Configured native answer deltas](../maintain/configured-run-checks.md#native-delta-qualification) [9] | S* | S | S* | S | S* | S |
-| [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | S* | S | S* | S | S* | S |
-| [Ephemeral interactive `ask` with `auto_deny`](../evidence/approvals.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
-| [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | S* | S | S* | S | S* | S |
-| [Authentication source](sign-in-status.md#authentication-source) [13] | S* | S | S* | S | S* | S |
-| [Typed run usage](usage.md#provider-run-accounting) | S* | S | S* | S | S* | S |
-| [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | S* | S | S* | S | S* | P |
-| [Interactive turn usage in Claude app tool sessions](../evidence/usage.md#interactive-turn-usage-qualification) | S* | R | S* | R | S* | R |
-| [Claude app tools](app-tool-support.md#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S* | R | S* | R | S* | R |
-| [Claude app tool sessions](app-tool-sessions.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S* | R | S* | R | S* | R |
-| [Typed run tool inventory](app-tool-support.md#run-tool-inventory), Linux on x86-64 | N | U | S* | U | N | U |
-| [Pre-terminal run usage](usage.md#provider-run-accounting) | N | S* | N | S* | N | S* |
-| [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | S* | S | S* | S | S* | S |
-| [Image input](images.md#provider-image-support) [12] | S* | S | S* | S | S* | S |
-| [Native run turn limit](usage.md#provider-turn-limit-support) | S* | R | R | R | R | R |
-| [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | S* | S | S* | S | S* | S |
-| [Structured output in persistent and resumed runs](structured-output.md#provider-schema-support) [6] | S* | S | S* | S | S* | S |
-| [Task reports](reports.md#provider-report-support) [6] | S* | S | R | S* | R | S* |
-| [SDK to native CLI and back](chat-sessions.md#interactive-compatibility) [7] | S* | S | S* | S | S* | S |
-| [Interactive `ask`, `accept_edits`, `plan`](chat-sessions.md#interactive-compatibility) | S | S | S | S | S | S |
-| [Interactive `auto_review`](chat-sessions.md#interactive-compatibility) [8] | S* | S | S* | S | S* | S |
-| [Interactive `full_access`](chat-sessions.md#interactive-compatibility) [8] | S* | S | S* | S | S* | S |
+| [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | ⚠️ | ✅ | Untested | Untested | Untested | Untested |
+| [Model catalog inventory](discovery-and-versions.md#model-catalog) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Codex family selectors in configured runs](discovery-and-versions.md#model-catalog) | ❌ | ✅ | ❌ | ✅ | ❌ | ✅ |
+| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| [One-shot runs with live events](#provider-compatibility) [2] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | ⚠️ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| [Persistent interactive chat](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Run resume by session ID](codex.md#codex) [3] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Interactive resume by session ID](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
+| [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Configured native answer deltas](../maintain/configured-run-checks.md#native-delta-qualification) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Ephemeral interactive `ask` with `auto_deny`](../evidence/approvals.md#interactive-approval-policy-qualification) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Authentication source](sign-in-status.md#authentication-source) [13] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Typed run usage](usage.md#provider-run-accounting) | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | Gated |
+| [Interactive turn usage in Claude app tool sessions](../evidence/usage.md#interactive-turn-usage-qualification) | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
+| [Claude app tools](app-tool-support.md#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
+| [Claude app tool sessions](app-tool-sessions.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
+| [Typed run tool inventory](app-tool-support.md#run-tool-inventory), Linux on x86-64 | Untested | No source | ⚠️ | No source | Untested | No source |
+| [Pre-terminal run usage](usage.md#provider-run-accounting) | Untested | ⚠️ | Untested | ⚠️ | Untested | ⚠️ |
+| [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Image input](images.md#provider-image-support) [12] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Native run turn limit](usage.md#provider-turn-limit-support) | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Structured output in persistent and resumed runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Task reports](reports.md#provider-report-support) [6] | ⚠️ | ✅ | ❌ | ⚠️ | ❌ | ⚠️ |
+| [SDK to native CLI and back](chat-sessions.md#interactive-compatibility) [7] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Interactive `ask`, `accept_edits`, `plan`](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Interactive `auto_review`](chat-sessions.md#interactive-compatibility) [8] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Interactive `full_access`](chat-sessions.md#interactive-compatibility) [8] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
 
 ## Coverage notes
 
