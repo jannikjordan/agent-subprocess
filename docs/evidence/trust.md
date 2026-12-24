@@ -2,7 +2,7 @@
 
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
-| 2026-12-18 | macOS, Linux, Windows | Codex 0.179.0 (Windows 0.178.0), Claude 2.1.352 | Codex cycles passed; Claude follow-ups passed, Windows configured run still unverified |
+| 2026-12-18 | macOS, Linux, Windows | Codex 0.179.0 (Windows 0.178.0), Claude 2.1.352 | Codex cycles passed; Claude follow-ups passed, Windows configured run still unverified; revoke-omission control open for all pairs. Initial macOS Claude configured run refused, Windows apply refused; follow-up trust cycles passed |
 
 ## Workspace trust qualification
 
@@ -112,4 +112,3 @@ refused a read-only store, and all calls left no staging or temporary
 files. Windows Claude workspace trust activation shipped in `b3f3a83`
 (#232). The library's Claude configured-run deny, allow, deny
 sequence on Windows remains unverified.
-

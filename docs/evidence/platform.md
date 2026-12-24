@@ -3,6 +3,7 @@
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
 | 2026-12-16 | macOS, Linux, Windows | Claude 2.1.348, Codex 0.178.0 | Configured ordinary, delta and auto-deny passed gate C; [file tools](approvals.md#claude-file-tool-auto-approve-qualification) recorded separately |
+| Not stated | Windows | Fake CLI fixtures | Two configured Codex close tests exceeded old budget under load; isolated reruns passed; loaded Windows verification remains separate |
 
 ## Private configured one-turn lifecycle
 
@@ -44,7 +45,7 @@ namespace keeps these checks independent of the worker account's claim store.
 
 Configured ordinary, delta and auto-deny routes for both providers passed live
 gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
-Claude auto-approve passed the bounded file-tool checks below with Claude Code
+Claude auto-approve passed the [bounded file-tool checks](approvals.md#claude-file-tool-auto-approve-qualification) with Claude Code
 2.1.351, Codex auto-approve the [file-change rows](approvals.md#codex-file-change-scope). See
 [policy qualification](../reference/auto-approve-scope.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](../reference/configured-adapters.md#private-claude-configured-adapter).
@@ -152,4 +153,3 @@ panic cleanup watchdog. A run can legitimately expire before its fixture
 reaches a marker under starvation. The standard Windows job runs the suites
 without that competing load. Loaded Windows verification remains a separate
 check.
-

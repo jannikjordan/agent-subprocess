@@ -84,7 +84,6 @@ responses.
 
 Release checks run the native IPC witness tests serially on macOS before the fixture suites.
 
-
 1. Each test starts a private NDJSON stream and waits to see a readiness beacon and the start witness before running the fixture.
 2. The reader waits for the end witness and every expected record from the fixture logger PID before stopping the stream.
 3. It drains both pipes and requires a counted NDJSON completion record and a clean exit.
@@ -95,14 +94,17 @@ Release checks run the native IPC witness tests serially on macOS before the fix
 Startup, capture, and cleanup share a 60-second deadline.
 Both tests must pass to establish the real-host coverage required by #107.
 
+Run the witness tests from a checkout on macOS:
+
+```sh
+PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py
+```
+
 ### Provider audits
 
 - Provider audits still query the log store within their 13-second query budget and campaign deadline.
 - They can filter on the provider PID, which may first arrive in the provider's account reply, and require the relevant auth diagnostics or a separate provider trace.
 - Moving those audits to a stream would require wider capture before the provider PID is known.
-
-To run them from a checkout on macOS,
-use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
 
 ### Release checks
 

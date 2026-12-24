@@ -49,21 +49,21 @@ The job can stop for different bytes, an unexpected asset, a draft it did not cr
 
 1. List releases.
 
-```sh
-gh api repos/jannikjordan/agent-subprocess/releases --jq '.[] | [.id, .draft, .tag_name, .author.login] | @tsv'
-```
+   ```sh
+   gh api repos/jannikjordan/agent-subprocess/releases --jq '.[] | [.id, .draft, .tag_name, .author.login] | @tsv'
+   ```
 
-2. Confirm the selected ID belongs to a draft (`true` in the second column) of the intended tag.
+2. Confirm that the ID belongs to a draft (`true` in the second column) of the intended tag. Run this command, then enter the ID:
 
-```sh
-read -r draft_id
-```
+   ```sh
+   read -r draft_id
+   ```
 
 3. Delete that draft and rerun.
 
-```sh
-gh api --method DELETE "repos/jannikjordan/agent-subprocess/releases/$draft_id"
-```
+   ```sh
+   gh api --method DELETE "repos/jannikjordan/agent-subprocess/releases/$draft_id"
+   ```
 
 ⚠️ Deleting a draft keeps the tag. Never move or delete the tag.
 

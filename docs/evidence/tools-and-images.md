@@ -3,8 +3,10 @@
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
 | 2026-12-22 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.353 (macOS 2.1.354) | App tools and sessions passed; configured inventory not run on macOS and Windows |
-| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357 | Named server and system prompt passed; Windows unlisted tool row passed on repeats |
-| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | Image rows passed with exclusions; Claude rerun passed |
+| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357 | Named server and system prompt passed; Windows unlisted tool session row failed once, then passed three repeats; configured inventory not run |
+| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | Claude image rows passed; Codex passed except rows not run: macOS hooks, pins and managed hook; Windows pins and managed hook |
+| 2026-12-23 | macOS, Linux, Windows | Codex 0.180.0 | Initial still misreads: macOS dot digits 12/12 failed. JPEG 512x128 library: Linux 1/6 correct, other hosts not run. JPEG 512x256 library: Linux 0/9, Windows 0/6, macOS not run. JPEG exec and PNG library/exec 512x256: macOS 0/3, 0/2, 0/1, other hosts not run. JPEG 1024x512: macOS 4/5, Linux 3/3, Windows 2/2; retry passed |
+| Not stated | All platforms | Not stated | Images with usage guard stay closed; quota expiry during blocked prompt and Windows overlapped pipe deadline need proof |
 
 ## Claude app tools
 

@@ -15,6 +15,8 @@ and packaged smoke tests for main, sync PRs and dev changes that require
 packaging. The base revision's classifier decides whether a dev change
 needs packaging.
 
+### When CI runs
+
 - Changing a PR's base dispatches CI for its new target.
 - Title and body edits leave the suite alone.
 - CI deduplicates runs for the same event, PR, head and base.
@@ -23,22 +25,27 @@ needs packaging.
 - Send `pr` and include `base` if that ref's workflow declares it.
 - If the workflow lacks a `pr` input, the router asks for a push so CI can start on the new base.
 
+### Bot PRs
+
 - GitHub requires approval for matching PR runs created by `GITHUB_TOKEN` on opening, synchronizing or reopening a PR.
 - The branch filters apply to the base, so the bot opens drafts against `ci/bot-pr-base` and retargets them before marking them ready.
 - The bot dispatches checks on the final head.
 - A maintainer push to an open release PR triggers normal PR checks.
 - The release approval workflow ignores legacy PR runs started by `github-actions[bot]`. [GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs), [Branch filters](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#using-filters-to-target-specific-branches-for-pull-request-events)
 
+### Commit status
+
 - A dispatched run for the bot's release PR into main posts the `ci-ok (main)` commit status on the head: `pending` at the start, then `success` or `failure`, also when the run cannot resolve its candidate.
 - A cancelled run leaves it pending.
 - A sync dispatch posts only a verified `ci-ok (dev)` success.
 - When the newest verdict comes from a dispatched run, **Release** also requires the successful status of that run and fails after its wait without it.
-- A verdict from a maintainer's PR event needs no status, but a pending or failed status left on the same head still blocks the merge.
-- Run **Open release PR** again for a fresh dispatch.
+- A verdict from a maintainer's PR event needs no status, but a pending or failed status left on the same head still blocks the merge. Run **Open release PR** again for a fresh dispatch.
 
 A Dependabot PR gets no status. If only dispatched runs verified its head,
 for example after a retarget to main, **Release** stops. Close and reopen
 the PR for a PR run, then approve again if needed.
+
+### Reruns
 
 - Only maintainers start reruns.
 - Release waits for active checks for the approved PR into main and reads the verdict from its latest eligible suite.
@@ -47,8 +54,7 @@ the PR for a PR run, then approve again if needed.
 
 - A cancelled first attempt without a verdict blocks approval.
 - A cancelled rerun without a replacement verdict can use an earlier verdict from the same run on the same SHA.
-- A dispatched bot release rerun that posts `pending` keeps blocking the merge.
-- Run **Open release PR** again.
+- A dispatched bot release rerun that posts `pending` keeps blocking the merge. Run **Open release PR** again.
 
 If the bot PR is open and its head has no check, dispatch **Release checks**
 from that release branch with the PR number and target branch.
@@ -72,7 +78,7 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
    | --- | --- |
    | `scripts/package.py stage` | Check core format, architecture, minimum macOS version, static linking, absence of test hook text and refusal of command line before `hello`. |
    | macOS and Linux | Hide fixed provider discovery roots. |
-   | Linux with PRoot | Verify fake `/usr/local/bin/codex` is visible in the control filesystem and absent in the filesystem running the core. |
+   | Linux (PRoot required) | Verify fake `/usr/local/bin/codex` is visible in the control filesystem and absent in the filesystem running the core. |
    | Linux fake CLI | Verify static linking and a normal `--version` invocation records itself in that filesystem before launching the core. |
 
    Linux runners verify SHA-256 before building the
@@ -178,9 +184,9 @@ After preparation, a job keyed to the sync PR recreates the expected child of th
 | Dispatch state | Observer action |
 | --- | --- |
 | Verified pass | Use passing dispatch |
-| Active for same PR and head | Wait, even if a newer dispatch was cancelled |
+| Active for same PR and head | Wait up to 95 minutes per attempt, even if a newer dispatch was cancelled |
 | Terminal failure or passing dispatch without status | Retry once |
-| Overdue | Wait up to 95 minutes per attempt; leave overdue runs active |
+| Overdue | Leave the run active |
 
 ### Scheduled recovery
 
@@ -203,4 +209,3 @@ After preparation, a job keyed to the sync PR recreates the expected child of th
 - The `OSV scan` workflow scans `core/Cargo.lock` and
   `scripts/build-requirements.txt` against osv.dev every day. A finding fails
   the run and appears under code scanning.
-

@@ -2,9 +2,10 @@
 
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
-| 2026-12-17 | macOS, Linux, Windows | Claude Code 2.1.351 | Configured file-tool qualification passed; some tools not exercised |
-| 2026-12-24 | macOS, Linux, Windows | Codex 0.180.0 | File-change rows passed; L10 only exercised on macOS |
+| 2026-12-17 | macOS, Linux, Windows | Claude Code 2.1.351 | Configured file-tool qualification passed; Read and NotebookEdit unexercised on all OSes; Bash/curl unexercised on macOS; protected aliases on Windows volume not run |
+| 2026-12-24 | macOS, Linux, Windows | Codex 0.180.0 | File-change rows passed after #338 fix; L10 unexercised on Linux and Windows; links, deletes, moves and outside paths fake-only; policy not run on 0.181 |
 | 2026-12-23 | macOS, Linux, Windows | Codex 0.180.0 | Raw probe: add/edit written; read-only second file caused first edit twice; shell declined |
+| 2026-12-23 | Linux x86-64 | Codex 0.181.0-alpha.12 and 0.180.0 | Change locations: core 0.14.0 failed on preview, fixed core passed; configured preview runs used a version shim. Unmodified 0.181 configured and 0.181 macOS/Windows not checked |
 
 ## Interactive approval policy qualification
 
@@ -216,4 +217,3 @@ Configured runs refuse a prerelease CLI, so their two preview rows used a shim t
 answers `--version` with `codex-cli 0.181.0`. Everything else was the real preview.
 Not checked: a configured run with an unmodified 0.181 CLI, and 0.181 on macOS and
 Windows.
-

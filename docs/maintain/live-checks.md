@@ -52,6 +52,7 @@ Follow the [stopped launch interlock](../evidence/interactive.md#stopped-launch-
 | Route | Procedure and evidence |
 | --- | --- |
 | Interactive approvals | [Policy qualification](../evidence/approvals.md#interactive-approval-policy-qualification) |
+| Codex file changes | [Live rows](../evidence/approvals.md#codex-file-change-scope) |
 | Elevated interactive modes | [Direct checks](../evidence/interactive.md#direct-elevated-checks) |
 | Sandboxed campaign | [Campaign](../evidence/interactive.md#sandboxed-campaign) |
 | Stopped launch | [Interlock](../evidence/interactive.md#stopped-launch-interlock) |
