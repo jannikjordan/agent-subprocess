@@ -16,13 +16,13 @@ def blocks(text):
     """Yield paragraphs, individual list items and table cells outside code."""
     text = re.sub(r"```.*?```", "\n\n", text, flags=re.S)
     text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"^#{1,6} .*$", "\n", text, flags=re.M)
+    # Isolate table rows even when they touch prose without a blank line.
+    text = re.sub(r"(?m)^([ \t]*\|.*)$", r"\n\1\n", text)
     for part in re.split(r"\n\s*\n", text):
-        if part.lstrip().startswith("#"):
-            continue
         if part.lstrip().startswith("|"):
-            for row in part.splitlines():
-                for cell in row.strip().strip("|").split("|"):
-                    yield "cell", cell
+            for cell in part.strip().strip("|").split("|"):
+                yield "cell", cell
         else:
             for item in re.split(r"\n(?=\s*(?:[-*]|\d+\.)\s)", part):
                 yield "text", item
@@ -55,10 +55,13 @@ class DocsStyleTests(unittest.TestCase):
     def test_dense_paragraph(self):
         with tempfile.TemporaryDirectory() as directory:
             page = Path(directory) / "dense.md"
-            page.write_text("# Example\n\n" + "word " * 46 + "\n", encoding="utf-8")
+            page.write_text("# Example\n" + "word " * 46 + "\n", encoding="utf-8")
             self.assertEqual(len(failures := dense_blocks(page)), 1)
             self.assertIn(f"{page}: 46 words", failures[0])
             self.assertIn("word word", failures[0])
+            page.write_text("Intro\n| " + "word " * 26 + "|\n", encoding="utf-8")
+            self.assertEqual(len(failures := dense_blocks(page)), 1)
+            self.assertIn(f"{page}: 26 words", failures[0])
 
 
 if __name__ == "__main__":
