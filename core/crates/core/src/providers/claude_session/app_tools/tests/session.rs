@@ -1079,8 +1079,8 @@ pub(super) fn named_servers(interactive: bool, lost: bool) -> Fake {
 /// Both servers started, and no process of either is left.
 pub(super) fn assert_named_servers_gone(fake: &Fake) {
     for name in ["one", "two"] {
-        let pid = fs::read_to_string(fake.directory.join(format!("{name}.pid"))).unwrap();
-        assert!(!alive(pid.parse().unwrap()), "{name} is still running");
+        let path = fake.directory.join(format!("{name}.pid"));
+        assert!(!recorded_process_alive(&path), "{name} is still running");
     }
 }
 
