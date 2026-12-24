@@ -364,6 +364,7 @@ pub(crate) fn discover(
     deadline: Instant,
 ) -> Result<Screen> {
     let mut screen = Screen::new(Provider::Codex, environment.clone(), deadline);
+    screen.sandbox_mount_points = cfg!(target_os = "linux");
     screen.directory(home)?;
     let (root, _) = screen.roots(cwd)?;
     let user = environment
