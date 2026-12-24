@@ -4,14 +4,9 @@ Check static and operation-specific eligibility before starting a provider.
 
 ## Static run feature checks
 
-- Use `ProviderInfo.feature_status()` for schema, task report and explicit delta eligibility by permission profile,
-  session mode and resume selection.
-- It shares the preflight rules and performs no CLI probes.
-- A positive result still defers installation, help, account, workspace and runtime
-  checks to launch.
-- Codex reports also defer the `developer_instructions` key check.
-- The flat `features` tuple continues to report only the inventory's positive capability
-  identifiers.
+Use `ProviderInfo.feature_status()` to check schemas, task reports and explicit deltas for a permission profile, session mode and resume selection. It shares preflight rules and performs no CLI probes.
+
+Installation, help, account, workspace and runtime checks remain deferred. Codex reports also defer the `developer_instructions` key check. The flat `features` tuple lists positive inventory capability identifiers.
 
 ## Operation-aware feature checks
 
@@ -25,42 +20,36 @@ for option in options:
         print(option.name, option.code, option.message)
 ```
 
-- Default `list_providers()` keeps the existing probe sequence and results.
-- Pass `operation="run"` or `operation="interactive"` to collect facts for that
-  operation.
-- This opt-in can launch extra help probes, or a version probe for a distinct chat
-  fallback.
-- Replies are cached per inventory and candidate: one version reply and one help reply
-  per needed surface.
-- No inference runs.
+Default `list_providers()` keeps its probe sequence and results. An explicit operation may need extra help probes or a version probe for a distinct chat fallback. No inference runs.
 
-- `feature_status()` stays synchronous and never starts a process.
-- An explicit query for an unprobed operation returns unavailable, explains that the
-  surface was not probed, and names `list_providers(operation=...)` as the remedy.
-- Omitting `operation` from `feature_status()` preserves the static schema, report and delta checks
-  described above.
-- Explicit queries return immutable records in stable order for text, permission
-  profiles, schemas, reports, explicit deltas, retention, approvals, timeout and interactive controls and modes.
-- Use `selected=("output_schema",)` to check each option together with that selection.
-- Run selectors default to `prompt_only` and fresh ephemeral; interactive queries
-  default to `user_cli`, fresh persistent and `ask`, matching `SessionRequest`.
-- Pass `session="ephemeral"` explicitly for ephemeral chat checks.
-- Those checks require the ephemeral hello bit and minimum CLI version.
-- `set_mode` and `set_title` require `session="persistent"`.
-- Profile and retention capability checks use the same launch requirements as execution.
+Replies are cached per inventory and candidate, with one version and help reply per needed surface. `feature_status()` is synchronous and starts no process.
 
-- `available=True` means eligible to request from that operation's recorded candidate.
-- Check `deferred_checks` for account, workspace, credentials and runtime requirements.
-- Chat also defers workspace trust and RPC checks.
-- Discovery does not grant trust or authorize execution.
-- Codex reports remain absent from the flat `features` tuple because their instruction
-  key is checked at launch; an eligible report record lists `developer_instructions` as
-  deferred.
+| Query | Default selectors |
+| --- | --- |
+| `operation="run"` | `prompt_only`, fresh ephemeral |
+| `operation="interactive"` | `user_cli`, fresh persistent, `ask` (as in `SessionRequest`) |
+| Omit `operation` | Static schema, report and delta checks |
+| `selected=("output_schema",)` | Check each option together with the selected feature |
 
-- Base fields describe the run candidate.
-- A chat fallback uses its own facts.
-- Execution rechecks its selected candidate.
-- Explicit executables never fall back.
+Explicit queries return immutable records in stable order for text, permission profiles, schemas, reports, explicit deltas, retention, approvals, timeout and interactive controls and modes.
+
+An unprobed operation returns unavailable and identifies `list_providers(operation=...)` as the remedy. Profile and retention checks match execution requirements.
+
+Pass `session="ephemeral"` explicitly for ephemeral chat checks. They require the ephemeral hello bit and minimum CLI version. `set_mode` and `set_title` require `session="persistent"`.
+
+### Interpret availability
+
+| Field or candidate | Meaning |
+| --- | --- |
+| `available=True` | Eligible to request from this operation's recorded candidate |
+| `deferred_checks` | Account, workspace, credentials and runtime checks still required |
+| Chat | Adds workspace trust and RPC checks |
+| Base fields | Describe the run candidate |
+| Chat fallback | Uses its own facts |
+
+Discovery grants no trust or execution authorization. Execution rechecks the selected candidate, and explicit executables never fall back.
+
+Codex reports remain absent from the flat `features` tuple. An eligible report record lists `developer_instructions` as deferred until launch.
 
 - Missing worker bits return `core_error`, for example: `Codex reports needs a worker
   advertising reports. Upgrade the SDK and bundled core together.` Missing installations
@@ -71,49 +60,16 @@ for option in options:
 - Older cores keep ordinary inventory and static checks.
 - Unknown optional facts are ignored; malformed known facts fail decoding.
 
-- Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
-  and `auto_deny` are enabled for both providers on macOS, Linux and Windows.
-- Claude configured `auto_approve` is enabled on those OS, qualified with Claude Code
-  2.1.351 and Haiku.
-- It grants one-use `Read`, `Write` and `Edit` for regular workspace files using
-  absolute native paths.
-- New files require `Write` and an existing workspace directory.
-- Other tools (including Bash, WebFetch, NotebookEdit and MCP), outside-workspace paths,
-  nonregular or protected targets, multiply linked modification targets, Windows special
-  path forms and unknown request or input fields are refused, as are changes below
-  `.git`, `.agents`, `.codex`, `.aws` or `.claude` in the workspace.
-- Fresh ephemeral interactive `ask` sessions qualify `auto_deny` separately.
-- See the [interactive qualification
-  procedure](../evidence/approvals.md#interactive-approval-policy-qualification).
+## Configured runs and policies
 
-- These checks assume a trusted stable workspace.
-- Static file-type and identity exclusions apply independently of concurrency;
-  rechecking identities before the CLI reopens a path provides no isolation against
-  concurrent filesystem changes.
-- Tools already allowed by the user's setup execute without a card and never reach the
-  policy.
-- See the [complete file-tool scope](auto-approve-scope.md#optional-approval-policies).
+Configured one-shot runs, native deltas and `auto_deny` are available on macOS, Linux and Windows for both providers. Claude and Codex configured `auto_approve` have separate file scopes.
 
-- Codex configured `auto_approve` accepts patches that only add files or edit existing
-  ones inside the workspace, once per request.
-- Requests for shell commands, deletes and moves are always refused, and many models
-  write files with shell commands: tell the model in the prompt to use `apply_patch`.
-- Commands that Codex or the user's own rules allow without asking run without a card
-  and never reach the policy.
-- See the [limits](auto-approve-scope.md#optional-approval-policies) and the [complete
-  scope](approval-policies.md#optional-approval-policies).
-- The `approval_policy` hello bit declares vocabulary only.
-- A cell needs its own operation, provider, OS, mode, retention and policy receipt; chat
-  evidence cannot qualify a run.
-- Run policies also need a configured manual route.
+- [Approval scope](auto-approve-scope.md) covers automatic decisions, protected targets and manual routes.
+- [Approval policies](approval-policies.md) describes separate qualification by operation, OS, mode, retention and policy.
+- [Configured adapters](configured-adapters.md) describes screening and adapter checks.
 
-The private [ordinary-source screening fixtures](configuration-screening.md)
-cover Claude settings. They do not qualify or enable configured runs.
+The typed Rust fixtures reuse the session driver for approvals, interruption and drain. They screen settings before adapter preparation and check configuration stability through cleanup.
 
-- The configured one-turn lifecycle is enabled on qualified routes and also exercised
-  through typed Rust test fixtures.
-- It reuses the session driver for approvals, interruption and drain, screens Claude and
-  Codex settings before adapter preparation, and checks configuration stability until
-  cleanup completes.
-- No provider, feature bit or evidence cell is enabled by these fixtures.
-- Public activation and qualification remain separate for each provider.
+The ordinary-source screening fixtures cover Claude settings. Neither fixture set enables a provider, feature bit or evidence cell. Public activation and qualification remain separate per provider.
+
+- [Interactive qualification](../evidence/approvals.md#interactive-approval-policy-qualification) covers fresh ephemeral `ask` with `auto_deny`.

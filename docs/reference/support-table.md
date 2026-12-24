@@ -18,40 +18,40 @@ Check which features have live evidence for each provider and OS.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | ⚠️ | ✅ | Untested | Untested | Untested | Untested |
+| [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | ⚠️ | ⚠️ | Untested | Untested | Untested | Untested |
 | [Model catalog inventory](discovery-and-versions.md#model-catalog) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Codex family selectors in configured runs](discovery-and-versions.md#model-catalog) | ❌ | ✅ | ❌ | ✅ | ❌ | ✅ |
 | [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| [One-shot runs with live events](#provider-compatibility) [2] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | ⚠️ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| [One-shot runs with live events](#provider-compatibility) [2] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | ⚠️ | ⚠️ | ❌ | ❌ | ❌ | ❌ |
 | [Persistent interactive chat](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Run resume by session ID](codex.md#codex) [3] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Run resume by session ID](codex.md#codex) [3] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Interactive resume by session ID](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
-| [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Configured native answer deltas](../maintain/configured-run-checks.md#native-delta-qualification) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Configured native answer deltas](../maintain/configured-run-checks.md#native-delta-qualification) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Ephemeral interactive `ask` with `auto_deny`](../evidence/approvals.md#interactive-approval-policy-qualification) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Authentication source](sign-in-status.md#authentication-source) [13] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Typed run usage](usage.md#provider-run-accounting) | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | Gated |
+| [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Authentication source](sign-in-status.md#authentication-source) [13] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Typed run usage](usage.md#provider-run-accounting) | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | Gated |
 | [Interactive turn usage in Claude app tool sessions](../evidence/usage.md#interactive-turn-usage-qualification) | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Claude app tools](app-tool-support.md#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Claude app tool sessions](app-tool-sessions.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Typed run tool inventory](app-tool-support.md#run-tool-inventory), Linux on x86-64 | Untested | No source | ⚠️ | No source | Untested | No source |
 | [Pre-terminal run usage](usage.md#provider-run-accounting) | Untested | ⚠️ | Untested | ⚠️ | Untested | ⚠️ |
-| [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Image input](images.md#provider-image-support) [12] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Image input](images.md#provider-image-support) [12] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Native run turn limit](usage.md#provider-turn-limit-support) | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Structured output in persistent and resumed runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Task reports](reports.md#provider-report-support) [6] | ⚠️ | ✅ | ❌ | ⚠️ | ❌ | ⚠️ |
-| [SDK to native CLI and back](chat-sessions.md#interactive-compatibility) [7] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Structured output in persistent and resumed runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Task reports](reports.md#provider-report-support) [6] | ⚠️ | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ |
+| [SDK to native CLI and back](chat-sessions.md#interactive-compatibility) [7] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Interactive `ask`, `accept_edits`, `plan`](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Interactive `auto_review`](chat-sessions.md#interactive-compatibility) [8] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
-| [Interactive `full_access`](chat-sessions.md#interactive-compatibility) [8] | ⚠️ | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
+| [Interactive `auto_review`](chat-sessions.md#interactive-compatibility) [8] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Interactive `full_access`](chat-sessions.md#interactive-compatibility) [8] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 
 ## Coverage notes
 

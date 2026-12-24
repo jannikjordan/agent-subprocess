@@ -139,7 +139,7 @@ image after the request.
 
 ## Provider image support
 
-- [12] Claude accepts images on fresh ephemeral restricted `prompt_only` runs with
+- Claude accepts images on fresh ephemeral restricted `prompt_only` runs with
   explicit `haiku`.
 - This works on macOS, Linux and Windows with Claude Code 2.1.357 or newer, while
   `haiku` resolves to `claude-haiku-5-5`.
@@ -153,7 +153,8 @@ image after the request.
 - The run uses a Codex App Server with an isolated ephemeral thread.
 - The core puts the images into the thread without a turn, and starts the turn with the
   prompt only after Codex reported that it recorded every image.
-- Limits:
+
+Codex limits:
 
 - Any model that Codex's own catalog lists with image input can be selected.
   Only `gpt-6-luna` is live-tested.

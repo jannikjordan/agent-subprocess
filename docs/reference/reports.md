@@ -46,50 +46,7 @@ Pass `reports` to `RunRequest`. A `report` event carries `TaskReport(name, field
   answer's completion.
 - These failures do not qualify any Claude report route, including resume.
 
-### Timing requirements
-
-- Use a local candidate build and the timing observer
-  (`sdks/python/tests/_report_timing.py`).
-- A public report must arrive before the core receives the final answer's completion.
-- Codex must also complete an intermediate message with a different item ID first.
-- Claude requires passing fresh ephemeral, fresh persistent and resume witnesses on the
-  same OS before enabling any of the three routes.
-- The debug fixture bypass (`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never counts as
-  live evidence.
-
-### Timing observer
-
-- The observer and public iterator share one run's sequence journal, protected by a
-  cross-process lock.
-- The proxy records completion before forwarding its native line.
-- At public delivery call `_report_timing.record_delivery(log)`.
-- After the run finishes, pass the journal and delivery observations to
-  `verdict(provider, log, reports)`.
-- For deltas, retain the associated native message ordinal and call `delta_verdict`.
-- Use `precedes` for order checks.
-- Diagnostic clock samples can tie, including across processes.
-- Deadlines still bound timeliness.
-- Raw timestamp-only evidence or observations from different runs give an inconclusive
-  verdict and cannot qualify a cell.
-- The legacy `read_log` clock samples remain available for diagnostic displays.
-
-### Provider message boundaries
-
-- For Claude, the observer associates deltas with the primary `message_start` ID and
-  records completion only at `stream_event.event.type=message_stop`.
-- An `assistant` record completes one content block.
-- Thinking, text and tool blocks can share a message ID, so none of those snapshots ends
-  the message.
-- Missing start/stop events cannot qualify that message.
-- Codex still completes at `item.completed`.
-- On resume, the observer binds Claude init to the requested session ID.
-- For every Claude report row, the final assistant snapshot's text must match the
-  primary invocation's successful result.
-- Its message ID must have a matching message start and stop before that result.
-- This uses the official [streaming message
-  flow](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
-- Checked December 16, 2026 with Claude Code 2.1.347, `claude --version` and `claude
-  --help` (`--output-format stream-json`, `--include-partial-messages`).
+See [report timing qualification](../maintain/live-checks.md#report-timing-qualification) for the maintainer procedure.
 
 ### Native instructions
 

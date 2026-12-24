@@ -80,7 +80,7 @@ cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subproce
 
 Source, Git and sdist installs have no core.
 Operations needing it return `core_error` until you provide one.
-Invalid requests keep their [documented errors](../reference/requests.md#request).
+Invalid requests keep their [documented errors](../reference/errors.md).
 
 For Git dependencies, revisions containing `sdks/python/pyproject.toml`
 need `#subdirectory=sdks/python`. Build the core from the same revision.

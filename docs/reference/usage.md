@@ -57,8 +57,8 @@ Read token usage, tags and native turn limits.
 - An ineligible request raises `RunSettingError` with code `limit_unsupported` and a
   remedy before creating a run handle.
 - An older core or an incompatible CLI settles the handle with the same code.
-- [Provider eligibility](#provider-turn-limit-support) Claude `app_tools` also
-  rejects `max_turns` with `limit_unsupported`.
+- Claude `app_tools` also rejects `max_turns` with `limit_unsupported`.
+- [Provider eligibility](#provider-turn-limit-support)
 
 ### Cutoff semantics
 
@@ -97,8 +97,7 @@ Read token usage, tags and native turn limits.
 
 ## Provider run accounting
 
-- `RunResult.usage_summary` and the run `usage` event use the fields in the [session
-  contract](#run-usage-and-tags).
+- `RunResult.usage_summary` and the run `usage` event use the fields in [Run usage and tags](#run-usage-and-tags).
 - Claude terminal usage is qualified for default `prompt_only` options on fresh
   ephemeral, fresh persistent and resumed runs on macOS, Linux and Windows, and for
   fresh ephemeral `workspace_read` runs on macOS.
