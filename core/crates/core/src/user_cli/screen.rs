@@ -6,7 +6,7 @@ use crate::claims::sha256 as digest;
 #[cfg(test)]
 mod tests;
 
-use super::filesystem::{Identity, alias, identity, open, resolve_nearest};
+use super::filesystem::{Identity, alias, folded_name, identity, open, resolve_nearest};
 use crate::{failure::Failure, platform::Environment, providers::Provider};
 use std::{
     collections::HashSet,
@@ -247,6 +247,32 @@ struct Witness {
     directory: bool,
 }
 
+/// Screened files, including absent ones, by path and by identity.
+#[derive(Default)]
+pub(crate) struct Sources {
+    paths: Vec<PathBuf>,
+    folded: Vec<Vec<String>>,
+    ids: Vec<Identity>,
+}
+impl Sources {
+    /// Whether the target is a source or an alias of one.
+    pub(crate) fn protect(&self, path: &Path, id: Option<&Identity>) -> bool {
+        self.paths.iter().any(|source| source == path)
+            || match id {
+                Some(id) => self.ids.contains(id),
+                // An absent target has no identity to compare, but once created it can be
+                // opened under the name of an absent source.
+                None => self.folded.contains(&folded(path)),
+            }
+    }
+}
+
+fn folded(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| folded_name(&part.as_os_str().to_string_lossy()))
+        .collect()
+}
+
 /// Own all source witnesses and budgets for one operation, reusable by adapters.
 #[derive(Clone)]
 pub(crate) struct Screen {
@@ -257,6 +283,9 @@ pub(crate) struct Screen {
     witnesses: Vec<Witness>,
     listings: Vec<(PathBuf, Vec<PathBuf>)>,
     empty_worktree_registry: Option<PathBuf>,
+    /// Codex's Linux sandbox creates empty folders for absent `.git` and `.codex`
+    /// paths while a command runs, and removes them afterwards.
+    sandbox_mount_points: bool,
     environment: Environment,
     slow_check: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -271,6 +300,7 @@ impl Screen {
             witnesses: vec![],
             listings: vec![],
             empty_worktree_registry: None,
+            sandbox_mount_points: false,
             environment,
             slow_check: None,
         }
@@ -490,6 +520,7 @@ impl Screen {
                     continue;
                 }
                 Ok(meta) if witness.handle.is_some() => meta,
+                Ok(meta) if self.is_sandbox_mount_point(witness, &meta) => continue,
                 _ => return Err(changed()),
             };
             if alias(&meta) || meta.is_dir() != witness.directory {
@@ -524,27 +555,39 @@ impl Screen {
             time()?;
         }
         if let Some(path) = &self.empty_worktree_registry
-            && !self.registry_is_empty(path)?
+            && !self.is_empty_or_absent(path)?
         {
             return Err(self.error(Refusal::Stability));
         }
         Ok(())
     }
+    /// An empty folder holds no setting, and Codex ignores a `.git` folder without
+    /// `HEAD`. The first entry in it is a change again.
+    fn is_sandbox_mount_point(&self, witness: &Witness, meta: &fs::Metadata) -> bool {
+        self.sandbox_mount_points
+            && (witness.directory || witness.path.ends_with(".git"))
+            && meta.is_dir()
+            && !alias(meta)
+            && self.is_empty_or_absent(&witness.path).unwrap_or(false)
+    }
+
     /// Revalidate the retained source inventory with its original launch environment.
     pub(crate) fn recheck_retained(&self) -> Result<()> {
         self.recheck(&self.environment)
     }
 
-    /// Match screened source paths and identities, including absent sources and aliases.
-    /// Call recheck first so an old source inventory cannot qualify a new target.
-    pub(crate) fn protects(&self, path: &Path, id: Option<&Identity>) -> bool {
-        self.witnesses.iter().filter(|w| !w.directory).any(|w| {
-            w.path == path
-                || resolve_nearest(&w.path)
-                    .ok()
-                    .is_some_and(|r| r.target == path)
-                || id.is_some_and(|id| w.stamp.as_ref().is_some_and(|s| &s.id == id))
-        })
+    /// The names and identities of the screened sources as the disk resolves them now.
+    /// The approval evaluator rechecks the sources before it uses this result, so an old
+    /// inventory cannot qualify a new target.
+    pub(crate) fn sources(&self) -> Sources {
+        let mut sources = Sources::default();
+        for witness in self.witnesses.iter().filter(|w| !w.directory) {
+            sources.paths.push(witness.path.clone());
+            sources.paths.extend(resolve_nearest(&witness.path).ok().map(|r| r.target));
+            sources.ids.extend(witness.stamp.as_ref().map(|s| s.id.clone()));
+        }
+        sources.folded = sources.paths.iter().map(|path| folded(path)).collect();
+        sources
     }
 
     /// Keep filesystem reads and hashing off the lifecycle executor.
@@ -574,14 +617,14 @@ impl Screen {
     /// Bind the membership of a worktree registry, including its absence.
     pub(crate) fn empty_registry(&mut self, path: &Path) -> Result<bool> {
         self.witness(path, true)?;
-        let empty = self.registry_is_empty(path)?;
+        let empty = self.is_empty_or_absent(path)?;
         if empty {
             self.empty_worktree_registry = Some(path.to_owned());
         }
         Ok(empty)
     }
 
-    fn registry_is_empty(&self, path: &Path) -> Result<bool> {
+    fn is_empty_or_absent(&self, path: &Path) -> Result<bool> {
         let unreadable = |_| self.error(Refusal::Unsafe);
         match fs::read_dir(path) {
             Ok(mut entries) => Ok(entries.next().transpose().map_err(unreadable)?.is_none()),

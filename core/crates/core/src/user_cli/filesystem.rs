@@ -88,6 +88,20 @@ pub(crate) struct Resolution {
     pub exists: bool,
 }
 
+/// One form for all names that some file system opens as the same file. Linux keeps the
+/// given spelling on case-insensitive volumes, so this does not depend on the OS.
+pub(crate) fn folded_name(name: &str) -> String {
+    // HFS+ ignores these characters in names.
+    let ignored = |c: char| {
+        matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+    };
+    // Not ASCII only: APFS opens U+017F as `s` and U+212A as `k`. Only the upper case
+    // unites the first pair, only the lower case the second.
+    let name = name.replace(ignored, "").to_lowercase().to_uppercase();
+    // FAT and NTFS drop trailing dots and spaces.
+    name.trim_end_matches(['.', ' ']).to_owned()
+}
+
 /// Resolve an absolute target, including an absent suffix, without opening it.
 /// Callers qualify native path syntax before using this filesystem observation.
 pub(crate) fn resolve_nearest(path: &Path) -> std::io::Result<Resolution> {
@@ -95,6 +109,8 @@ pub(crate) fn resolve_nearest(path: &Path) -> std::io::Result<Resolution> {
         fs,
         io::{Error, ErrorKind},
     };
+    #[cfg(test)]
+    work::note(work::Step::Resolve);
     if !path.is_absolute() {
         return Err(Error::from(ErrorKind::InvalidInput));
     }
@@ -128,4 +144,30 @@ pub(crate) fn resolve_nearest(path: &Path) -> std::io::Result<Resolution> {
         canonical_existing,
         exists: missing.is_empty(),
     })
+}
+
+/// Counts the file system work of this thread, so a test can bound it without a clock.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Step {
+        Resolve,
+        Observe,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        Prefix,
+    }
+    thread_local! {
+        static DONE: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+    pub(crate) fn note(step: Step) {
+        let mut done = DONE.get();
+        done[step as usize] += 1;
+        DONE.set(done);
+    }
+    /// The number of resolutions, observations and prefix checks since the last call.
+    pub(crate) fn take() -> [usize; 3] {
+        DONE.replace([0; 3])
+    }
 }

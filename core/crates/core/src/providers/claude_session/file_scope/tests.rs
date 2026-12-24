@@ -212,6 +212,34 @@ fn metadata_changes_are_refused_and_twins_that_differ_in_the_name_are_granted() 
     }
 }
 
+/// On a case-insensitive volume the new file would be opened as the absent source.
+#[test]
+fn a_new_file_must_not_be_an_alias_of_an_absent_screened_source() {
+    let mut f = Fixture::new();
+    f.screen.read(&f.root.join("hooks.json")).unwrap();
+    for (name, granted) in [
+        ("other.json", true),
+        ("hooks.jsonx", true),
+        ("hooks.json", false),
+        ("HOOKS.JSON", false),
+        ("hook\u{17f}.json", false),
+        ("hoo\u{212a}s.json", false),
+        ("hooks\u{200c}.json", false),
+        ("hooks.json.", false),
+    ] {
+        let mut input = f.input("Write");
+        input["file_path"] = json!(f.root.join(name));
+        assert_eq!(offered(f.approval("Write", input)), granted, "{name}");
+    }
+    // An existing file is told by its identity. Its own name decides nothing.
+    let mut f = Fixture::new();
+    f.screen.read(&f.root.join("absent.json")).unwrap();
+    fs::write(f.root.join("present.json"), "old").unwrap();
+    let mut input = f.input("Write");
+    input["file_path"] = json!(f.root.join("present.json"));
+    assert!(offered(f.approval("Write", input)));
+}
+
 #[test]
 fn a_workspace_below_a_metadata_folder_keeps_its_grants() {
     let mut f = Fixture::new();

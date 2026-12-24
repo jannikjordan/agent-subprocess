@@ -11,15 +11,13 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from _repository import REPOSITORY
+from _policy_cells import CODEX_OPEN, CODEX_REASON, close_codex, load_generator
 
 from agent_subprocess import _protocol_tables
 from agent_subprocess._session_wire import SessionFrames
 from agent_subprocess._wire import WireError
 
-SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "gen_protocol_tables.py")
-generator = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(generator)
+generator = load_generator()
 
 
 class ProtocolTablesTest(unittest.TestCase):
@@ -94,15 +92,14 @@ class ProtocolTablesTest(unittest.TestCase):
         data = generator.tables()
         exec(generator.render_python(data), namespace)
         rust = generator.render_rust(data)
-        self.assertEqual(len(rows), 3)
         self.assertEqual({row[:6] for row in rows}, {
             ('run', 'codex', os_name, 'ask', 'ephemeral', 'auto_approve')
-            for os_name in ('darwin', 'linux', 'win32')})
+            for os_name in ('darwin', 'linux', 'win32') if os_name not in CODEX_OPEN})
         self.assertEqual(namespace["POLICY_DISABLED"], _protocol_tables.POLICY_DISABLED)
         for row in rows:
             self.assertEqual(namespace["POLICY_DISABLED"][row[:6]], row[6])
             self.assertIn("(" + ", ".join(map(generator.rust_str, row)) + ")", rust)
-        original = json.loads(generator.RUN_EVIDENCE.read_text())
+        original = close_codex(json.loads(generator.RUN_EVIDENCE.read_text()))
         for mutation in ("missing", "unknown", "wrong_provider", "enabled", "duplicate"):
             changed = deepcopy(original)
             row = next(r for r in changed["policy_routes"] if r["policy"] == "auto_approve" and r["provider"] == "codex")
@@ -111,7 +108,7 @@ class ProtocolTablesTest(unittest.TestCase):
             elif mutation == "unknown":
                 row["qualified_reason"] = "unreviewed explanation"
             elif mutation == "wrong_provider":
-                row["qualified_reason"] = ("missing native patch-locality proof" if row["provider"] == "claude"
+                row["qualified_reason"] = (CODEX_REASON if row["provider"] == "claude"
                                            else "file-tool scope qualification incomplete")
             elif mutation == "enabled":
                 row.update(enabled=True, status="PASS")

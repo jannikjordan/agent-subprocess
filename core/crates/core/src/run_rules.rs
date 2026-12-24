@@ -845,12 +845,16 @@ mod tests {
     }
 }
 
+/// Where the Codex `auto_approve` cell is open. An OS joins with its own live rows.
+#[cfg(test)]
+pub(crate) const CODEX_AUTO_APPROVE_OS: &[&str] = &["darwin", "linux", "win32"];
+
 #[cfg(test)]
 mod policy_disabled_tests {
     #[test]
     fn disabled_policy_wording_matches_each_provider_and_os_cell() {
         for (provider, label, reason) in [
-            ("codex", "Codex", "missing native patch-locality proof"),
+            ("codex", "Codex", "file-change scope qualification incomplete"),
             (
                 "claude",
                 "Claude",
@@ -862,7 +866,7 @@ mod policy_disabled_tests {
                 ("linux", "Linux"),
                 ("win32", "Windows"),
             ] {
-                if provider == "codex" {
+                if provider == "codex" && !super::CODEX_AUTO_APPROVE_OS.contains(&os) {
                     let expected = format!(
                         "auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker."
                     );

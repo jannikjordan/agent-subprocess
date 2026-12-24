@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar
+from _policy_cells import CODEX_OPEN
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
@@ -43,7 +44,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                 for provider in ('claude', 'codex'):
                     for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
                         request = self.request(provider, **settings)
-                        enabled = provider == 'claude' or settings.get('approval_policy') != 'auto_approve'
+                        enabled = provider == 'claude' or system in CODEX_OPEN or settings.get('approval_policy') != 'auto_approve'
                         if enabled:
                             _run_rules.preflight(request)
                         else:

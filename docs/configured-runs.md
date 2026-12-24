@@ -15,12 +15,12 @@ malformed answers and contradictory completion records fail the run.
 Read the `finished` result for the final text when streaming.
 
 The enabled cells cover ordinary ephemeral configured runs, native answer deltas
-and `auto_deny`; Claude also enables bounded `auto_approve`:
+and `auto_deny`, and `auto_approve` for a bounded set of file changes:
 
 | Provider | macOS (`darwin`) | Linux | Windows (`win32`) | `auto_approve` |
 | --- | --- | --- | --- | --- |
 | Claude | Enabled | Enabled | Enabled | Enabled: bounded file tools |
-| Codex | Enabled | Enabled | Enabled | Disabled ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)) |
+| Codex | Enabled | Enabled | Enabled | Enabled: new files and edits |
 
 Request `permissions="user_cli"`, `workspace_trusted=True` and
 `session="ephemeral"` only after acknowledging the workspace and its CLI setup.
@@ -112,6 +112,19 @@ the same provider and OS. All six configured delta cells passed native timing
 and gate C checks. An ordinary snapshot qualification does not qualify deltas.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
+
+On Linux, Codex's sandbox creates empty `.git`, `.agents`, `.codex` and `.aws`
+folders in its writable folders while a command runs, where they are missing. That
+includes the workspace and, by default, `/tmp`. A configured Codex run accepts their
+appearance. Two limits remain:
+
+- A run that starts while another Codex command has these folders there can end with
+  `unsupported_setting` ("configuration changed") when they disappear. A configured
+  Claude run can end the same way when they appear or disappear. Do not run them at the
+  same time in one workspace, or in workspaces below a shared writable folder.
+- A cancelled, timed out or killed run can leave the empty folders behind. When no Codex
+  command is running there, `rmdir .git .agents .codex .aws` removes the empty ones and
+  refuses any folder with content.
 
 ## Reproducing mixed-version checks
 
@@ -253,7 +266,9 @@ paths to regular files inside the canonical workspace. `Write` may create a
 file only in an existing workspace directory. Relative paths, symlink targets,
 nonregular or protected targets, and multiply linked modification targets are
 refused. Windows namespaces, alternate data streams, reserved device names,
-trailing-dot/space aliases and other unqualified path forms are refused.
+trailing-dot/space aliases and other unqualified path forms are refused. So is a
+new file whose name some file system treats as the name of an absent screened
+configuration file, for example `CONFIG.TOML` for `config.toml`, on every OS.
 
 Since 0.14.1, `Write` and `Edit` are also refused when any path component below
 the workspace root is `.git`, `.agents`, `.codex`, `.aws` or `.claude`, in any
@@ -293,21 +308,54 @@ filesystem changes. Tools the user's own setup already allows run without an
 approval card and never reach this policy. Inherited hooks and plugins also
 remain outside this approval boundary.
 
-Codex `auto_approve` remains disabled on macOS, Linux and Windows because of
-missing native patch-locality proof. Installed 0.178.0 schemas omit environment
-identity on patch approvals; continuous locality is not established. Native
-request capture (X1) and the original shell-frame explanation (X2) require a
-signed-in live run. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173)
-remains open.
+Codex `auto_approve` is enabled on macOS, Linux and Windows, qualified with codex-cli
+0.180.0 on 2026-12-24 ([evidence](verification.md#codex-file-change-scope)). It accepts a
+patch only as a whole and once:
 
-For Codex, omit `approval_policy` and handle approvals with `events()` and
-`reply()`, or select `approval_policy="auto_deny"` on a qualified worker. No
-switch or CLI version is established as enabling automatic approval. Discovery
-and preflight report the cell's qualification reason ("missing native
-patch-locality proof") in the shared disabled-cell wording of the
-[session contract](session-contract.md); it describes the missing
-qualification, not an enabled route.
-See [the refusal evidence and remaining gaps](verification.md#codex-auto-approve-disabled-outcome).
+- **Granted**: new files, also in new folders, and edits of existing files inside the
+  workspace, up to 256 changes per patch.
+- **Refused**, when Codex asks: shell commands, deletes, moves, network requests, paths outside the
+  workspace, links, files with several names, read-only files, the folders named above,
+  and configuration files the run was checked against.
+
+The [session contract](session-contract.md#optional-approval-policies) lists every rule. A
+refusal does not end the run, except for a network request for which Codex offers
+only `cancel`.
+
+Check the feature before you offer the policy, and keep manual cards otherwise:
+
+```python
+providers = await client.list_providers(operation="run")
+codex = next(item for item in providers if item.provider == "codex")
+checks = codex.feature_status(operation="run", permissions="user_cli")
+auto_approve = next(item for item in checks if item.name == "auto_approve")
+request = RunRequest(
+    "codex", workspace, Prompt.text("Add a changelog entry. Change files with apply_patch only."),
+    permissions="user_cli", workspace_trusted=True, session="ephemeral",
+    approval_policy="auto_approve" if auto_approve.available else None,
+)
+```
+
+Without the policy, answer the cards with `events()` and `reply()`; an unanswered card
+is refused. Update the Python SDK and a separately installed core together. The check
+knows the SDK's own table, and an older core still refuses the run (`status == "failed"`,
+`unsupported_setting`). An older SDK refuses with `RunSettingError`, whatever the core
+supports.
+
+Know these limits:
+
+- The policy sees only what Codex asks for. Commands that Codex or the user's own
+  rules allow without asking, hooks and MCP servers act without a card.
+- Many Codex models write files with shell commands, and requests for them stay
+  refused. Tell the model in the prompt to use `apply_patch`, and keep the manual route for runs that
+  need a shell.
+- The limits of the folder names above apply to Codex too: build scripts, CI files
+  and Git directories under another name stay in scope.
+- When a write fails, Codex applies the whole patch again without its own sandbox,
+  under the same `accept`. The core refuses read-only targets for that reason. A write
+  that fails for another reason, such as a full disk, can still apply an edit twice.
+- Another process that changes the workspace between the last check and the write
+  is not detected. Keep the workspace trusted and stable.
 
 The core owns automatic action eligibility and retains native evidence through
 submission. Missing execution or file-effect proof removes positive choices.
@@ -339,9 +387,9 @@ manual runs independent of that bit.
 
 Automatic decisions use the same evaluator and native scope checks as chat.
 Claude auto-approve covers the bounded file-tool scope above, with an offered
-refusal for every eligible request. Codex auto-approve remains disabled pending
-locality proof. The policy controls forwarded requests; native allow rules can
-permit other actions without a card.
+refusal for every eligible request. Codex auto-approve covers new files and edits.
+The policy controls forwarded requests; native allow rules can permit other
+actions without a card.
 Auto-deny chooses an offered refusal. An accept-only request receives native denial or
 bounded interruption, never an automatic grant. Elevated modes remain rejected
 for configured runs.

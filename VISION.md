@@ -136,7 +136,8 @@ belong to the consuming orchestrator.
    deltas remain deferred. Version 0.7.0 added configured ephemeral runs,
    native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
    Version 0.8.0 adds configured Claude `auto_approve` for eligible workspace
-   file tools on those platforms. Codex auto-approve remains disabled.
+   file tools on those platforms. Codex follows with new files and edits inside
+   the workspace.
    Persistent Claude terminal handoff passed in both directions with a
    pre-trusted workspace.
    [evidence](docs/verification.md#claude-code-terminal-handoff).
@@ -160,6 +161,9 @@ belong to the consuming orchestrator.
    [App tools](docs/session-contract.md#app-tools)
    Version 0.14.0 adds Codex image input.
    [Image input](docs/providers.md#image-input)
+   Version 0.15.0 adds configured Codex `auto_approve` for new files and edits
+   inside the workspace.
+   [Approval policies](docs/configured-runs.md#optional-approval-policies)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
    on those routes on macOS, Linux x64 and Windows 11.

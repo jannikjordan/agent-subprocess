@@ -13,6 +13,7 @@ from agent_subprocess import Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_events import SessionError
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from _policy_cells import CODEX_OPEN, close_codex, load_generator
 from test_approval_policy import ScriptedTransport, card
 from test_configured_run import control
 from test_session_conformance import _BUDGET
@@ -79,23 +80,21 @@ class ConfiguredPolicyTest(unittest.TestCase):
                         'The core does not support approval_policy. Upgrade the SDK and bundled core together.'))
 
     def test_policy_evidence_retains_disabled_cells_and_requires_manual_pass(self):
-        import importlib.util
         import tempfile
-        root = Path(__file__).resolve().parents[3]
-        spec = importlib.util.spec_from_file_location('policy_generator', root / 'scripts/gen_protocol_tables.py')
-        generator = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(generator)
-        data = json.loads((root / 'protocol/run-evidence.json').read_text())
+        generator = load_generator()
+        data = json.loads(generator.RUN_EVIDENCE.read_text())
         rows = data['policy_routes']
         cells = (('run', 'auto_approve'), ('run', 'auto_deny'), ('interactive', 'auto_deny'))
         self.assertEqual(sorted((r['operation'], r['policy'], r['provider'], r['os']) for r in rows),
                          sorted((*cell, p, o) for cell in cells for p in ('claude', 'codex')
                                 for o in ('darwin', 'linux', 'win32')))
         for row in rows:
-            enabled = row['policy'] == 'auto_deny' or row['provider'] == 'claude'
+            enabled = row['policy'] == 'auto_deny' or row['provider'] == 'claude' or row['os'] in CODEX_OPEN
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             if row['policy'] == 'auto_approve':
                 self.assertIn('#173' if row['provider'] == 'codex' else 'live AA-C', row['receipt'])
+        data = close_codex(data)
+        rows = data['policy_routes']
         for row in (*data['configured_routes'], *rows):
             row.update(status='PROVISIONAL', enabled=False)
             if row.get('policy') == 'auto_approve' and row['provider'] == 'claude':
@@ -132,6 +131,12 @@ class ConfiguredPolicyTest(unittest.TestCase):
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
+
+
+    def test_an_open_cell_has_its_live_receipt(self):
+        # A cell may be opened to run its live rows, but not be merged without their result.
+        rows = json.loads(load_generator().RUN_EVIDENCE.read_text())['policy_routes']
+        self.assertEqual([row['os'] for row in rows if row['enabled'] and 'PENDING' in row['receipt']], [])
 
 
 class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):

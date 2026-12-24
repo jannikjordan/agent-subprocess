@@ -411,14 +411,14 @@ Code 2.1.351 and Haiku. Interactive `auto_deny` is enabled for
 both providers on these OS with `approval_mode="ask"` and `session="ephemeral"`. Interactive
 sessions have no `auto_approve` for either provider, so the file scope below
 applies to configured Claude runs only and manual cards are unaffected. Codex configured
-`auto_approve` remains disabled. Disabled-cell errors and
+`auto_approve` has its own scope at the end of this section. Disabled-cell errors and
 `ProviderInfo.feature_status()` use the same provider and OS cell:
 
 > auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
 
-OS labels are `macOS`, `Linux` and `Windows`. Codex configured auto-approve
-reports `missing native patch-locality proof`
-([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)).
+OS labels are `macOS`, `Linux` and `Windows`. A disabled Codex cell reports
+`file-change scope qualification incomplete`. The
+[feature table](providers.md#feature-support) shows the open cells per OS.
 A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
 with `unsupported_setting`, before transport allocation or provider launch.
 `approval_timeout_seconds=None` is also present on run requests, with positive
@@ -485,8 +485,34 @@ no isolation against concurrent filesystem changes. Policy controls apply only
 to forwarded requests and do not isolate inherited hooks, plugins, MCP servers
 or actions the CLI permits without asking.
 
-Codex commands and root-free patches still require qualified execution scope;
-Codex auto-approve cells remain disabled pending native patch-locality proof.
+Codex `auto_approve` in configured runs covers one-use `accept` for a patch that
+only adds files or edits existing ones. One other change, such as a delete or a move,
+refuses the whole patch, and so does each of these:
+
+- a request, item or change with an unknown field, a `reason` or a `grantRoot`;
+- a location that is null, given for some changes only, or not the shown path in
+  the `local` environment;
+- a patch that Codex reported again after it started the item;
+- more than 256 changes;
+- a path outside the canonical workspace, not in its exact canonical spelling,
+  through a link, or with a character Codex could not decode;
+- an added file that exists already (missing parent folders are fine), or whose
+  nearest existing folder is read-only (macOS and Linux);
+- an edited file that is missing, not regular, read-only or has several links;
+- a `.git`, `.agents`, `.codex`, `.aws` or `.claude` component below the workspace
+  root, or a configuration file the run was screened against, also under another
+  spelling that some file system treats as the same name.
+
+The paths are checked when the card is made, when the reply arrives and right
+before the native write. Codex repeats a failed patch without its own sandbox
+under the same `accept`, so these checks are the boundary, not that sandbox.
+
+A request for a command is never granted. Commands that Codex or the user's own rules
+allow without asking never reach the policy. Codex accepts `decline` for a command even when it
+offers only `accept` and `cancel`. Under `auto_approve` the core therefore adds
+`decline` to command cards, also when the command is too long to show, and one
+refused command does not end the run. Complete network requests, manual cards and
+`auto_deny` keep the choices Codex offers.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
 then `cancel`. Without an offered safe refusal, the core uses native denial or
@@ -1008,8 +1034,8 @@ interactive request validation, launch behavior or error handling.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
-remains disabled. See
+Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
+new files and edits inside the workspace. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ### One-shot native tool selections

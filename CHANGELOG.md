@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.15.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Update the Python SDK and a separately installed core together, and check the `auto_approve` feature before you offer it for Codex. Remove code that expects Codex `auto_approve` to raise `RunSettingError`. Requests for shell commands, deletes and moves are still refused, so keep the manual route for runs that need them.
+- No code changes needed for configured Codex runs on Linux. A stopped run can leave empty `.git`, `.codex`, `.agents` and `.aws` folders in the workspace. To clean up, wait until no Codex run is active there and use `rmdir`, which removes only empty folders; do not use `rm -r`. (#338)
+
+### Added
+
+- Codex configured runs support `approval_policy="auto_approve"` for new files and edits inside the workspace. Every other approval request is refused. A refused shell command or patch does not end the run. (#173)
+
+### Fixed
+
+- Claude `auto_approve` in configured runs no longer lets `Write` create a file whose name differs only in spelling, such as letter case, from an absent configuration file that the run was checked against. (#173)
+- Configured Codex runs on Linux no longer fail with "configuration changed" when Codex's own sandbox briefly creates empty `.git` and `.codex` folders in the workspace. Real configuration changes still stop the run. (#338)
+
+### Changed
+
+- For configured Codex runs, `feature_status()` now reports `auto_approve` as available on macOS, Linux and Windows. (#173)
+
 ## 0.14.1
 
 <!-- Generated from changes/ -->
