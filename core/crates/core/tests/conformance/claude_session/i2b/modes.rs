@@ -207,10 +207,27 @@ fn claude_startup_attestation_failure_flushes_refusals_before_eof() {
                     .unwrap_or_default()
             );
             let records = work.records();
-            assert!(
-                records.iter().any(|entry| entry["completed"] == true),
-                "{records:?}"
-            );
+            // A release core may stop the fake 250 ms after stdin closes.
+            // Its reader must log the refusal and EOF within that time;
+            // the final completion record may still be missing.
+            let input: Vec<_> = records
+                .iter()
+                .filter(|entry| {
+                    entry.get("received").is_some()
+                        || entry.get("received_invalid").is_some()
+                        || entry["stdin_eof"] == true
+                })
+                .collect();
+            assert_eq!(input.len(), 3, "{records:?}");
+            assert_eq!(input[0]["received"], initialize(None)[0]["expect"]);
+            assert_eq!(input[1]["received"], deny(TOOL)["expect"]);
+            assert_eq!(input[2]["stdin_eof"], true);
+            if !hooks_ignored() {
+                assert!(
+                    records.iter().any(|entry| entry["completed"] == true),
+                    "{records:?}"
+                );
+            }
             assert!(user_frames(&work).is_empty());
         }
     }
