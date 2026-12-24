@@ -11,11 +11,10 @@ Connect the library to your existing durable job system.
   checking its terminal status. For a machine-readable handoff, request
   `output_schema` on a supported route, then authorize the validated object
   in the app before taking an action.
-- Route cancellation to the worker that owns the live session.
-  Base retry decisions on the error and any side effects of the previous
-  attempt. On worker loss, use the queue's reconciliation and retry policy.
-  A native provider session ID identifies conversation history. The queue
-  supplies the state needed to recover a job.
+- Route cancellation to the worker owning the live session.
+- Base retries on the error and any side effects of the previous attempt.
+- On worker loss, follow the queue's reconciliation and retry policy.
+- Keep recovery state in the queue. A native provider session ID identifies conversation history.
 
 Use the app's transcript retention and access rules. Keep raw tool output and
 provider diagnostics out of browser responses. See the [integration checks](../verification.md#consuming-project-checks)
@@ -44,8 +43,8 @@ else:
     print(search.message)
 ```
 
-Pass a candidate list to `feature_status(native_tools=[...], operation="run")`
-to check it against the rest of the selection. Treat `live_verified=False`
-as a provisional route. Restricted Codex runs refuse `web_search` before launch.
-See the [provider tool table](../providers.md#native-tools)
-for tool reach and runtime limits.
+- Check combinations with `feature_status(native_tools=[...], operation="run")`.
+- Treat `live_verified=False` as provisional.
+- Restricted Codex runs refuse `web_search` before launch.
+
+[Provider tool table](../providers.md#native-tools) lists reach and runtime limits.

@@ -22,14 +22,29 @@ async def assistant_events(
             yield event
 ```
 
-Append `answer_delta` and replace the current answer on `answer_snapshot`.
-Restricted Codex runs emit completed snapshots only. Interactive Codex chat
-also emits deltas, as do configured runs with `answer_deltas=True`. Use
-`event.run_id` to correlate each delta and snapshot with its run when several
-runs share one stream. [Streaming by route](../session-contract.md#events-and-results)
-On `finished`, use the terminal result as the authoritative final answer and
-status. Feed `activity` into the progress UI. Some providers or
-runs produce no progress between start and completion. On disconnect, close
-the iterator so a request-scoped session can cancel and clean up. For work
-that should outlive the connection, run it in the app's worker and subscribe
-to the app's job events from the browser.
+## Render events
+
+| Event | UI action |
+| --- | --- |
+| `answer_delta` | Append |
+| `answer_snapshot` | Replace current answer |
+| `activity` | Show progress |
+| `finished` | Use terminal result as authoritative answer and status |
+
+Correlate deltas and snapshots by `event.run_id` when sharing a stream across runs.
+Some providers or runs emit no progress between start and completion.
+
+| Codex route | Text events |
+| --- | --- |
+| Restricted run | Completed snapshots only |
+| Interactive chat | Deltas too |
+| Configured run with `answer_deltas=True` | Deltas too |
+
+[Streaming by route](../session-contract.md#events-and-results)
+
+## Handle disconnects
+
+| Work | On browser disconnect |
+| --- | --- |
+| Request-scoped | Close iterator so session cancels and cleans up |
+| Must outlive connection | Run in app worker; subscribe to app job events from browser |

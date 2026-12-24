@@ -10,12 +10,11 @@ subscription-backed runs.
 
 ## Personal use
 
-The subscription-backed integration is for personal, non-commercial
-automation. Sign in to the installed CLI with your own account and use its
-documented interfaces for one-shot runs or interactive chat. Keep customer
-data out of both. The providers' account terms prohibit sharing your
-subscription or credentials, including routing other people's requests
-through your account.
+- Subscription-backed runs are for personal, non-commercial automation.
+- Use your own account and documented CLI interfaces for runs or chat.
+- ⚠️ Keep customer data out of both.
+- ⚠️ Provider terms prohibit sharing subscriptions or credentials, including routing others' requests through your account.
+
 [Codex CLI docs](https://learn.chatgpt.com/docs/non-interactive-mode) ·
 [Claude Code CLI docs](https://code.claude.com/docs/en/headless) ·
 [OpenAI terms](https://openai.com/policies/eu-terms-of-use/) ·
@@ -27,28 +26,30 @@ through your account.
    [platform wheel](../versioning.md#install-a-release-wheel), or a
    [source install](../versioning.md#install-from-source) with
    `AGENT_SUBPROCESS_CORE_PATH` set by your deployment.
-2. Use a supported host with the official provider CLI installed and
-   authorized for the intended workload. Check the [compatibility record](../providers.md)
-   for the OS and permission profile, and what the compatibility checks cover. On Windows, install
-   the native executable and run with Python's default Proactor event loop.
-3. Resolve the provider, model, effort, deadline and workspace from trusted
-   application settings. Validate model and provider choices against the
-   app's allowlist. Resolve workspace paths against the configured root for
-   the job.
-4. Choose the prompt source in the application. Use `Prompt.text(...)` for
-   inline instructions. Use `Prompt.from_file(...)` to load a trusted file
-   in Python and send its contents as the starting prompt. Use a text prompt
-   such as `Read task.md and follow its instructions.` with `workspace_read`
-   when the CLI itself should open a file relative to its working directory.
-   Python-side file loading uses the application's own permissions.
+2. Use a supported host with an official CLI authorized for the workload.
+3. Check OS, permission profile and scope of checks in the [compatibility record](../providers.md).
+4. On Windows, install the native executable and use Python's default Proactor event loop.
+5. Resolve provider, model, effort, deadline and workspace from trusted app settings.
+6. Validate model and provider against the app's allowlist and paths against the job's configured root.
+
+### Choose a prompt source
+
+| Task | API |
+| --- | --- |
+| Inline instructions | `Prompt.text(...)` |
+| Load trusted file in Python and send contents as starting prompt | `Prompt.from_file(...)` |
+| CLI opens file relative to cwd | `Prompt.text("Read task.md and follow its instructions.")` with `workspace_read` |
+
+Python-side file loading uses the application's own permissions.
 
 ## Install the provider CLI
 
-1. Call `list_providers(operation="auth")` and check `ProviderInfo.installer`
-   separately from CLI detection. A missing CLI can have an available installer.
-   An older core may omit installer availability.
-2. Show the provider and `installer.source` before asking for confirmation.
-3. After confirmation, call `await client.install_cli(provider)` on a supported host.
+1. Call `list_providers(operation="auth")`.
+2. Check `ProviderInfo.installer` separately from CLI detection. A missing CLI can have an available installer.
+3. Show provider and `installer.source` before asking for confirmation.
+4. After confirmation, call `await client.install_cli(provider)` on a supported host.
+
+Older cores may omit installer availability.
 
 | Host | Installation |
 | --- | --- |
@@ -61,12 +62,15 @@ overrides externally or change the path in the client.
 
 ### Installation errors
 
-On `installer_no_change`, the destination was absent or its binary content
-stayed the same. On `installer_selection_mismatch`, the installer changed
-and verified the destination but ordinary discovery would select a different
-CLI or no CLI. Use `result.destination.executable` as an explicit override
-if the user wants that installation. Recheck inventory after failures,
-timeouts or cancellation before retrying. [Installer details](../providers.md#official-cli-installers)
+| Error | What happened |
+| --- | --- |
+| `installer_no_change` | Destination absent or binary content unchanged |
+| `installer_selection_mismatch` | Destination changed and verified; discovery selects another CLI or none |
+
+For a mismatch, use `result.destination.executable` as an explicit override if the user wants that installation.
+Recheck inventory after failure, timeout or cancellation before retrying.
+
+[Installer details](../providers.md#official-cli-installers)
 
 ## Next steps
 

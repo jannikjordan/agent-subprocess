@@ -4,14 +4,26 @@ Show the requested action and send the user’s decision.
 
 ## Ask for approval
 
-Render the structured `ApprovalRequest.action` and its scope. Offer only
-decisions in `ApprovalRequest.decisions`. When `preview_complete` is
-false, show that the preview is incomplete and offer refusal only. Use
-`reply(request_id, decision, ...)` with the opaque ID of that exact
-request and check the returned command result. Let the event reader keep
-running while the user decides. Remove the prompt when `ApprovalResolved`
-arrives, including after withdrawal or expiry. The core rejects late
-replies. Set `approval_timeout_seconds` if an unanswered prompt should expire.
+1. Render structured `ApprovalRequest.action` and its scope.
+2. Offer only `ApprovalRequest.decisions`. If `preview_complete` is false, show the incomplete preview and offer refusal only.
+3. Keep the event reader running while the user decides.
+4. Call `reply(request_id, decision, ...)` with the exact opaque request ID. Check the returned command result.
+5. Remove the prompt on `ApprovalResolved`, including withdrawal or expiry.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Session
+    Session-->>App: ApprovalRequest
+    alt User answers before expiry
+        App->>Session: reply(request_id, decision)
+        Session-->>App: CommandResult
+    else Withdrawn or expired
+        Session-->>App: ApprovalResolved
+    end
+```
+
+Set `approval_timeout_seconds` to expire unanswered prompts. The core rejects late replies.
 
 | Request kind | Action and scope to show | Decisions when offered |
 | --- | --- | --- |
@@ -22,12 +34,16 @@ replies. Set `approval_timeout_seconds` if an unanswered prompt should expire.
 | Codex `file_change` | Authoritative patch, paths and any `grant_root` | `accept`, `accept_for_session`, `decline` or `cancel`. With a grant root, `accept` grants writes under that root for the native process and `accept_for_session` is omitted. |
 | Codex `permissions` | Requested filesystem and network permissions | `grant` for the exact displayed set for this turn, or `deny` |
 
-In a persistent Claude chat, accepting a plan exit ends the turn and
-reopens the session in the selected mode. In an ephemeral chat, offer only
-`deny` even if `decisions` includes `accept`. If `accept` is absent from
-`decisions`, the core rejects it first with `invalid_request` and reason
-`decision_not_offered`. An otherwise valid `accept` in an ephemeral chat
-returns `unsupported_operation`.
+### Claude plan exits
+
+| Condition | Result |
+| --- | --- |
+| Persistent, accepted | Ends turn and reopens in selected mode |
+| Ephemeral | Offer only `deny`, even if `accept` is offered |
+| `accept` absent from decisions | `invalid_request`, reason `decision_not_offered`, checked first |
+| Otherwise valid ephemeral `accept` | `unsupported_operation` |
+
+### Requests that expire
 
 The core declines unsupported native requests, such as Codex MCP
 elicitation, and emits a notice. A mode change reopens the provider

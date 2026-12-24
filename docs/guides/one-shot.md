@@ -35,12 +35,16 @@ async def analyze(
     )
 ```
 
-Check `result.status` before using `result.text`. Translate a failed result
-with `result.error.code` through the application's existing error handling.
-If the analysis also needs workspace files, grant the verified read profile
-and pass their paths in the instructions. A standalone script can call the
-coroutine with `asyncio.run(...)` at its entry point. Inside an async worker
-or web server, await it on the existing event loop.
+### Use the result
+
+- Check `result.status` before using `result.text`.
+- Translate failures using `result.error.code` and your app's error handling.
+- For workspace files, grant the verified read profile and pass paths in the instructions.
+
+| Caller | How to call the coroutine |
+| --- | --- |
+| Standalone script | `asyncio.run(...)` at entry point |
+| Async worker or web server | Await on existing event loop |
 
 ## Usage and job tags
 
@@ -52,12 +56,13 @@ application. [Run usage and tags](../session-contract.md#run-usage-and-tags)
 
 ## Limit turns
 
-Only fresh ephemeral Claude `workspace_read` runs on macOS accept a native
-turn limit. Check `max_turns` in
-`ProviderInfo.feature_status(operation="run", permissions="workspace_read")`.
-Catch `RunSettingError` at operation entry and handle `limit_unsupported`
-in the terminal result as well. A `limit_turns` result includes any
-available partial answer in `result.partial_text`.
+Only fresh ephemeral Claude `workspace_read` runs on macOS accept a native turn limit.
+
+1. Check `max_turns` in `ProviderInfo.feature_status(operation="run", permissions="workspace_read")`.
+2. Catch `RunSettingError` at operation entry.
+3. Handle `limit_unsupported` in the terminal result.
+
+A `limit_turns` result includes any available partial answer in `result.partial_text`.
 [Native turn limit](../session-contract.md#native-turn-limit)
 
 ## Save a session

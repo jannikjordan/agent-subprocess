@@ -31,10 +31,12 @@ Claude trust maintenance checks these sources:
 - macOS managed preferences or Windows registry policy, where applicable.
 - The profile's local server-managed settings cache.
 
-Run Claude once in this profile so the cache is current. Close it before opening
-the maintenance window. The library only sees server policy already delivered
-to that cache. The cache file can be absent when the profile receives no
-server-managed policy.
+1. Run Claude once in this profile to make the cache current.
+2. Close it before opening the maintenance window.
+
+The library sees only server policy already delivered to that cache.
+The cache may be absent when no server-managed policy is received.
+
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
 ### Codex profile
@@ -54,19 +56,28 @@ server-managed policy.
   bytes if no other edits intervene.
 - Trust edits preserve the order, whitespace and final newline of unrelated content.
 
-On Windows, the library uses Claude's forward-slash project key and preserves its case.
-It refuses paths whose Unicode spelling would change under Claude's NFC normalization.
-Inspect ignores legacy backslash trust entries. Revoke removes trust from the exact
-legacy backslash entry.
+### Windows project keys
+
+| Path or operation | Rule |
+| --- | --- |
+| Native key | Claude forward slashes; preserve case |
+| Unicode spelling changed by Claude NFC normalization | Refuse |
+| Inspect legacy backslash key | Ignore |
+| Revoke legacy backslash key | Remove trust from exact entry |
 
 ## Store access and replacement
 
-The process account needs OS access to read the store and acquire the
-sidecar lock. The CLI or adapter needs OS access to apply changes.
-The adapter follows profile and store symlinks and checks that they still
-resolve to the same target before writing. A missing store represents empty
-trust state. A confirmed change initializes it through the provider's
-writer. Preview and inspection leave the store file absent.
+| Actor | Required OS access |
+| --- | --- |
+| Process account | Read store and acquire sidecar lock |
+| CLI or adapter | Apply changes |
+
+The adapter follows profile and store symlinks. Before writing, it checks that the targets still resolve identically.
+
+| Missing store | Effect |
+| --- | --- |
+| Inspect or preview | Empty trust state; file stays absent |
+| Confirmed change | Initialize via provider writer |
 
 Claude replaces the store in three steps.
 
@@ -74,15 +85,22 @@ Claude replaces the store in three steps.
 2. Flush its contents.
 3. Rename it into place.
 
-On Unix, staging starts with the existing read, write and execute bits, subject to
-the umask, or `0600` for a new store. After writing, the adapter reapplies the full
-existing mode, including special bits. If `fchmod` returns `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`
-or `EPERM`, the replacement retains its creation permissions. Other mode
-errors stop the atomic write. The OS assigns ownership, ACLs and labels.
-Windows assigns the replacement's owner and permissions. Preview refuses
-read-only or delete-locked stores. Windows checks staging and rename access
-during apply. The adapter refuses alternate data streams because replacement
-would discard them.
+| Unix replacement step | Permissions |
+| --- | --- |
+| Stage existing store | Existing read, write and execute bits, subject to umask |
+| Stage new store | `0600` |
+| After writing | Reapply full existing mode, including special bits |
+| `fchmod`: `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, `EPERM` | Retain creation permissions |
+| Other mode errors | Stop atomic write |
+
+The OS assigns ownership, ACLs and labels.
+
+### Windows replacement
+
+- Windows assigns replacement owner and permissions.
+- Preview refuses read-only or delete-locked stores.
+- Apply checks staging and rename access.
+- The adapter refuses alternate data streams because replacement would discard them.
 
 ## Windows replacement evidence
 
@@ -101,9 +119,8 @@ proposes this split or a verified change completes it.
 
 ## Temporary directory
 
-The private directory for Claude's version check can be under the user's
-home, including the default Windows temporary directory. If the selected
-temporary directory is inside the workspace or Claude's settings
-directory, the operation refuses and identifies the overlap. The version
-check also refuses a temporary directory with checkout or Claude project
-configuration in its ancestry.
+| Claude version-check temporary directory | Result |
+| --- | --- |
+| Under user home, including default Windows temp | Can be used |
+| Inside workspace or Claude settings directory | Refuse and identify overlap |
+| Checkout or Claude project configuration in ancestry | Refuse |

@@ -35,10 +35,13 @@ Auth and interactive inventory ignore the flag.
 Use `feature_status(operation="run", permissions="user_cli")` to check
 eligibility for [configured runs](configured-runs.md). Each run checks its own catalog.
 
-In a configured Codex `RunRequest`, a bare lowercase word such as
-`model="luna"` selects the newest eligible ID for that family. Use
-`model_literal=True` to pass an alphabetic ID verbatim. Values with digits,
-dots or hyphens already pass through literally. Restricted runs accept literal IDs and refuse family selectors.
+| Selector in configured Codex `RunRequest` | Meaning |
+| --- | --- |
+| Bare lowercase word, e.g. `model="luna"` | Newest eligible family ID |
+| Alphabetic ID with `model_literal=True` | Literal |
+| ID with digits, dots or hyphens | Literal |
+
+Restricted runs accept literal IDs and refuse family selectors.
 
 These failures return a typed `RunResult.error` before sending the prompt:
 
@@ -49,8 +52,9 @@ These failures return a typed `RunResult.error` before sending the prompt:
 
 ## Result fields
 
-`RunResult.resolved_model` reports the concrete ID selected for a Codex
-family, including if the run later fails. For literal Codex IDs and Claude
-names such as `haiku`, it echoes the supplied selector. `actual_model`
-reports the provider's observed model when available. `resolved_model`
-is `None` when omitted, unresolved or returned by an older core.
+| Field | Value |
+| --- | --- |
+| `resolved_model`, Codex family | Concrete ID, even if run later fails |
+| `resolved_model`, literal Codex or Claude name (e.g. `haiku`) | Supplied selector |
+| `resolved_model`, omitted, unresolved or older core | `None` |
+| `actual_model` | Provider-observed model, when available |

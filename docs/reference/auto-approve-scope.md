@@ -153,9 +153,10 @@ Everything else is refused:
 - **Look-alike names:** a new file that some file system treats as an absent screened
   configuration file. Example: `CONFIG.TOML` for `config.toml`. This applies on every OS.
 
-Known outer metadata is ignored. A blocked path must resolve to the input's target.
-The reply returns the original input and grants one use. It never adds permission
-rules or forwards permission suggestions.
+- Known outer metadata is ignored.
+- A blocked path must resolve to the input's target.
+- The reply returns original input and grants one use.
+- It never adds permission rules or forwards permission suggestions.
 
 ⚠️ Keep the workspace trusted and stable:
 

@@ -4,9 +4,12 @@ Check which ordinary configuration sources and settings a configured run accepts
 
 ## What screening covers
 
-Configured runs are enabled on macOS, Linux and Windows. Private Rust fixtures
-exercise screening. Python never reads settings. Clean and interactive routes
-are unchanged.
+| Route or component | Screening |
+| --- | --- |
+| Configured runs | Enabled on macOS, Linux, Windows |
+| Clean and interactive | Unchanged |
+| Python | Never reads settings |
+| Tests | Private Rust fixtures |
 
 - ⚠️ Use only a trusted setup and workspace. Hooks, plugins and MCP processes
   are unconfined consented code.
@@ -59,11 +62,15 @@ remedy. Slash patterns match keys/array entries: `*` one, `**` any depth, `|` al
 - `mcpServers.*.auth`: endpoint URLs, headers, auth helpers, env and OAuth fields.
 - `ssh.*.routing`: SSH identity files, hosts and host-producing commands.
 
-Hooks, plugins, statusLine, permissions, editor, compaction, UI and non-sensitive
-sandbox/marketplace settings remain compatible. Unknown keys use `unverified_setting`
-for unverified routing/auth effects, never malformed-file messages. Managed masking
-cannot excuse ordinary refusals; the configured allowlist excludes ambient API
-credentials and `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`.
+| Ordinary settings | Screening behavior |
+| --- | --- |
+| Hooks, plugins, statusLine, permissions, editor, compaction, UI | Compatible |
+| Non-sensitive sandbox/marketplace settings | Compatible |
+| Unknown routing/auth effects | `unverified_setting`, not malformed-file messages |
+
+- Managed masking cannot excuse ordinary refusals.
+- Configured allowlist excludes ambient API credentials and `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`.
+
 [Reference](https://code.claude.com/docs/en/settings-reference), [precedence](https://code.claude.com/docs/en/settings)
 and [environment](https://code.claude.com/docs/en/env-vars) checked 2026-12-16, with no provider launches.
 
@@ -100,10 +107,13 @@ The first entry inside, a link or a file with that name still stops the run.
 Removing a folder that existed at startup also stops the run, even an empty one.
 See [configured runs](configured-run-behavior.md#codex-sandbox-folders-on-linux).
 
-Existing `unsupported_setting` results use closed labels and fixed remedies.
-They return no private paths, values, parser excerpts or credentials.
-Existing timeout or cancellation takes precedence. Codex reuses this substrate.
-Native cross-platform qualification remains separate from these private fixtures.
+### Failure results
+
+- `unsupported_setting` uses closed labels and fixed remedies.
+- No private paths, values, parser excerpts or credentials are returned.
+- Existing timeout or cancellation takes precedence.
+
+Codex reuses this screening substrate. Native cross-platform qualification remains separate from private fixtures.
 
 ## Codex sources
 
@@ -115,11 +125,13 @@ Codex screening reads ordinary sources in this order:
 3. Each ancestor `.codex/config.toml`, from the filesystem root to canonical cwd.
 4. Workspace `config.toml` and repository-root `.codex/config.toml`, deduplicated.
 
-Relative roots, aliases, ambiguous Git pointers and missing known-folder resolution
-refuse. The resolved store and environment remain bound through the shared witnesses.
-`managed_config.toml`, `requirements.toml`, MDM and enterprise cloud policy are
-native managed sources and are never opened, screened or rewritten here. Ordinary
-system `config.toml` is screened even when managed policy masks its values.
+- Refuse relative roots, aliases, ambiguous Git pointers and missing known-folder resolution.
+- Bind resolved store and environment through shared witnesses.
+
+| Source | Screening |
+| --- | --- |
+| `managed_config.toml`, `requirements.toml`, MDM, enterprise cloud policy | Native managed; never opened, screened or rewritten here |
+| Ordinary system `config.toml` | Screened even if managed policy masks values |
 
 ## Codex refused settings
 
@@ -131,37 +143,59 @@ Codex refuses the presence of these ordinary keys, even with false or empty valu
 | Catalog | `model_catalog_json` |
 | Authentication | `cli_auth_credentials_store`, `forced_login_method` |
 | Telemetry | `analytics`, `feedback`, `otel` |
- Nonempty legacy `profile`/`profiles`
-entries, includes and alternate loader selectors refuse without following them
-or enumerating home. Codex 0.179.0 rejects the legacy `profile` selector at
-startup. Its legacy `profiles` tables do not activate a profile. Current Codex
-profiles use a separate config file selected with `--profile`.
+
+### Profile and alias selectors
+
+| Source | Behavior |
+| --- | --- |
+| Nonempty legacy `profile`/`profiles`, includes, alternate loaders | Refuse without following or enumerating home |
+| Codex 0.179.0 legacy `profile` | Rejected at startup |
+| Legacy `profiles` tables | No profile activation |
+| Current Codex profiles | Separate config file selected with `--profile` |
+
 [Codex configuration reference](https://developers.openai.com/codex/config-reference/)
-String model and effort defaults are accepted; explicit caller selections override
-them and effective selections are checked. Non-string values refuse. Unused model aliases are
-allowed only when the caller explicitly selects a model absent from every alias
-map. Source-local defaults cannot establish this because another layer can replace
-them. Aliases affecting the caller's selection, nonempty maps without an explicit
-caller model, and malformed maps refuse because model/tier resolution is unqualified.
-Errors use fixed key labels and remedies, never the source text or parser diagnostic.
+
+### Model and effort settings
+
+- Accept string defaults. Explicit caller selections override defaults and effective selections are checked.
+- Refuse non-string values.
+- Accept unused aliases only when the caller explicitly selects a model absent from every alias map.
+- Source-local defaults cannot establish this because another layer can replace them.
+- Refuse aliases affecting caller selection, nonempty maps without an explicit model, and malformed maps. Model/tier resolution is unqualified.
+- Errors use fixed key labels and remedies, without source text or parser diagnostic.
 
 ## Codex parsing and launch
 
-The Rust `toml` parser uses only `std` and `parse`, without serde. Before parsing,
-a bounded lexical pass charges tokens and punctuation against 16,384 entries and
-limits structural nesting, including dotted paths and inherited arrays of tables.
-These conservative estimates may refuse otherwise valid large or deeply nested
-files. Decoded trees must also fit depth 32 and 16,384 keys/nodes. Invalid UTF-8,
-BOMs, duplicate decoded keys, repeated/conflicting tables and dotted/quoted aliases
-that redefine a key refuse. Parsing never uses recovery.
+The Rust `toml` parser uses only `std` and `parse`, without serde.
 
-Screening adds no CLI invocation and never invokes `--print-startup-config`. The
-configured adapter launches `app-server --listen stdio:// --strict-config`
-without `--profile`, binds the screened store and rechecks these sources right
-before the App Server starts. Its deprecated `-c` pins are the set qualified in
-stage A for Codex 0.178.0, so older installations are refused before launch;
-screening does not certify those pins. See [providers](../providers.md).
-[Tagged Codex loader](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs).
+| Phase | Limits |
+| --- | --- |
+| Bounded lexical pass | 16,384 tokens and punctuation entries; structural nesting including dotted paths and inherited arrays of tables |
+| Decoded tree | Depth 32; 16,384 keys/nodes |
+
+Conservative estimates may refuse otherwise valid large or deeply nested files.
+
+The parser refuses:
+
+- Invalid UTF-8 and BOMs
+- Duplicate decoded keys
+- Repeated or conflicting tables
+- Dotted or quoted aliases that redefine keys
+
+Parsing never uses recovery.
+
+### Launch
+
+Screening adds no CLI invocation, including `--print-startup-config`.
+
+1. Bind the screened store.
+2. Recheck sources immediately before App Server startup.
+3. Launch `app-server --listen stdio:// --strict-config` without `--profile`.
+
+Deprecated `-c` pins are the set qualified in stage A for Codex 0.178.0.
+Older installations are refused before launch. Screening does not certify these pins.
+
+[Providers](../providers.md) · [Tagged Codex loader](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs).
 
 ## Ordinary preferences and validation
 
@@ -172,33 +206,45 @@ including its absent state, without creating system files.
 
 ### Claude settings
 
-Claude retains the compatible-name registry and its ordinary nested freedom.
-Strict validation is limited to settings used by the library's guarantees:
-`env`, `model`, top-level and per-model `effortLevel`/`maxEffortLevel`,
-`permissions.defaultMode`, `switchModelsOnFlag` and the existing routing/auth
-refusals. `effortLevel` accepts `low`, `medium`, `high` and `xhigh`;
-`max` is accepted only for caps, where it means no cap.
+Claude retains the compatible-name registry and ordinary nested freedom.
+Strict validation applies only to settings used by library guarantees:
 
-Native permission rules are trusted as part of the opted-in CLI setup. The
-library does not parse or screen `permissions.allow`, `ask` or `deny` rule syntax.
-Claude skips malformed native rules, including malformed deny rules, as its
-normal noninteractive behavior. Such a skipped rule does not provide a
-restriction. Native rule omission is not a library guarantee. Hooks, UI settings,
-marketplaces and sandbox filesystem preferences keep their native interpretation
-and validation, including native omissions of malformed entries. See
-[noninteractive settings behavior](https://code.claude.com/docs/en/settings#broken-settings-in-a--p-run).
-Missing native effort remains unknown, never an attested requested value.
+| Setting | Validation |
+| --- | --- |
+| `env` | Exact allowlist below |
+| `model` | Model checks |
+| Top-level and per-model `effortLevel` | `low`, `medium`, `high`, `xhigh` |
+| Top-level and per-model `maxEffortLevel` | Also `max` (no cap) |
+| `permissions.defaultMode`, `switchModelsOnFlag` | Strict validation |
+| Routing/auth | Existing refusals |
 
-An explicit Claude effort above an applicable ordinary cap refuses before launch,
-naming `maxEffortLevel` or `modelSettings.maxEffortLevel`. A resolved per-model
-cap replaces that source's global cap, including a `max` exemption. Caps for a
-known distinct model family or version are ignored. Alias resolution is
-conservative only when the selected model or matching version is ambiguous.
-Canonical IDs, dated snapshots and the documented `[1m]` suffix are matched;
-a bare family alias cannot prove which version-specific exemption applies.
-Each source is checked independently, so an exemption in one source cannot
-mask another source's cap. Managed file caps are checked too. A missing native
-effort field cannot excuse a demonstrated cap conflict.
+### Native settings and permission rules
+
+- Native permission rules are trusted within the opted-in CLI setup.
+- Library does not parse or screen `permissions.allow`, `ask` or `deny` syntax.
+- ⚠️ Claude skips malformed rules, including malformed deny rules, during normal noninteractive use. A skipped rule provides no restriction.
+- Native rule omission is no library guarantee.
+- Hooks, UI settings, marketplaces and sandbox filesystem preferences keep native interpretation and validation, including omission of malformed entries.
+- Missing native effort stays unknown, never an attested requested value.
+
+[Noninteractive settings behavior](https://code.claude.com/docs/en/settings#broken-settings-in-a--p-run).
+
+### Effort caps
+
+An explicit effort above an applicable ordinary cap refuses before launch.
+The error names `maxEffortLevel` or `modelSettings.maxEffortLevel`.
+
+| Cap or selector | Rule |
+| --- | --- |
+| Resolved per-model cap | Replaces source's global cap, including `max` exemption |
+| Known distinct model family/version | Ignore cap |
+| Ambiguous selection/matching version | Resolve aliases conservatively |
+| Canonical IDs, dated snapshots, documented `[1m]` suffix | Match |
+| Bare family alias | Cannot prove version-specific exemption |
+
+- Check each source independently. An exemption cannot mask another source's cap.
+- Check managed file caps too.
+- Missing native effort cannot excuse a demonstrated cap conflict.
 
 ### Claude environment
 
@@ -213,25 +259,37 @@ Claude `env` accepts only string values for these exact names:
 | DISABLE_ERROR_REPORTING | Any nonempty string |
 | CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC | Any nonempty string |
 
-Boolean spellings are case-insensitive `1/0`, `true/false`, `yes/no`, `on/off`.
-Unknown env keys, including empty values, refuse with a bounded escaped key name
-and no value. Endpoint, credential, permission, sandbox, proxy, loader and other
-telemetry variables remain refused. `CLAUDE_CODE_EFFORT_LEVEL` refuses because
-it can outrank the explicit effort flag. See the [environment reference](https://code.claude.com/docs/en/env-vars).
+- Boolean spellings are case-insensitive: `1/0`, `true/false`, `yes/no`, `on/off`.
+- Unknown keys, even empty values, refuse with a bounded escaped key name and no value.
+- Endpoint, credential, permission, sandbox, proxy, loader and other telemetry variables remain refused.
+- `CLAUDE_CODE_EFFORT_LEVEL` refuses because it can outrank explicit effort.
 
-A core-owned Claude `--settings` overlay disables agent teams and automatic
-main-model switching for this operation. Init team tools refuse. This preserves
-main-run lifecycle and model checks without changing the user's settings files.
-Fully enabled agent teams require separate qualification. Ordinary permissions,
-hooks and native memory remain loaded. On Claude Code 2.1.348, the configured run received the overlay
-(agent teams off, model switching off) and exposed no team tools. [Settings precedence](https://code.claude.com/docs/en/settings),
-[agent teams](https://code.claude.com/docs/en/agent-teams).
+[Environment reference](https://code.claude.com/docs/en/env-vars).
+
+### Run overlay
+
+The core-owned Claude `--settings` overlay preserves main-run lifecycle and model checks without changing user settings files.
+
+| Feature | Behavior |
+| --- | --- |
+| Agent teams | Disabled; init team tools refuse |
+| Automatic main-model switching | Disabled |
+| Ordinary permissions, hooks, native memory | Remain loaded |
+
+Fully enabled agent teams require separate qualification.
+Claude Code 2.1.348 received both disabled settings and exposed no team tools.
+
+[Settings precedence](https://code.claude.com/docs/en/settings) · [Agent teams](https://code.claude.com/docs/en/agent-teams).
 
 ### Codex settings
 
-Codex accepts string `service_tier` preferences. Both thread/start and turn/start
-omit a tier override, and configured attestation accepts null or a bounded native
-tier string while still verifying the subscription provider. Fast/ultrafast
-capability flags are accepted as Booleans but pinned false for the run. Service
-tiers follow native account preferences and do not imply an included-only
-spending cap. [Configuration reference](https://developers.openai.com/codex/config-reference/).
+| Preference or check | Behavior |
+| --- | --- |
+| `service_tier` | Accept string; use native account preferences |
+| thread/start and turn/start | Omit tier override |
+| Configured attestation | Accept null or bounded native tier string, while verifying subscription provider |
+| Fast/ultrafast flags | Accept Booleans; pin false for run |
+
+⚠️ Service tiers do not imply an included-only spending cap.
+
+[Configuration reference](https://developers.openai.com/codex/config-reference/).

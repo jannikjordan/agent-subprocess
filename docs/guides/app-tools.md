@@ -4,18 +4,22 @@ Expose only the app tools you authorize to Claude Code.
 
 ## Run with app-owned tools
 
-Check the selected worker before opening a run or granting app authority.
-Await `Client.list_providers(operation="run")` and inspect the Claude
-entry's `feature_status(operation="run", permissions="app_tools")`. The
-profile is available on macOS arm64, Linux x86-64 and Windows x64. Other platforms refuse it until their
-[live rows](../verification.md#claude-app-tools) pass. The transport support in
-the core handshake is independent of route availability.
+1. Await `Client.list_providers(operation="run")` for the selected worker.
+2. Check Claude's `feature_status(operation="run", permissions="app_tools")` before opening a run or granting app authority.
 
-The core starts the app server and forwards only the tools you list. Give
-the server an executable that speaks MCP over stdio and exits when its stdin
-closes. The server runs with the worker's rights, so it must check for each
-call which user it acts for. Pass a reference to that authorization in argv,
-never a secret, because other local processes can read argv.
+| Platform | Availability |
+| --- | --- |
+| macOS arm64, Linux x86-64, Windows x64 | ✅ |
+| Other platforms | ❌ until [live checks](../verification.md#claude-app-tools) pass |
+
+Transport support in the core handshake is independent of route availability.
+
+### Server requirements
+
+- The core starts the app server and forwards only listed tools.
+- Supply an executable speaking MCP over stdio that exits when stdin closes.
+- ⚠️ The server runs with worker rights. Authorize the user on every call.
+- Pass an authorization reference in argv. Never pass a secret there, because other local processes can read argv.
 
 After a cancel, no new call reaches the server. An action it already started
 may still finish, so make actions idempotent. Managed (admin) Claude settings
@@ -52,17 +56,22 @@ if profile.available:
         await grants.revoke(grant)
 ```
 
-The example opts into `Read`. Use the default empty native list for an
-app-only inventory. The app server authorizes each lookup before effects.
-See the [app tools contract](../session-contract.md#app-tools) for the exact
-guarantee, its limits and the reach of native read tools.
+### Choose native tools
 
-For any run, check `result.tool_inventory` before displaying the loaded
-tools. A value of `None` means the provider did not supply a usable
-inventory. If streaming, update the display on each `tool_inventory` event.
-Claude `app_tools` runs report MCP inventory before the prompt. Other
-Claude runs use the inventory in `system/init` for reporting only, just
-after the prompt.
+- The example opts into `Read`. Use the default empty native list for an app-only inventory.
+- The app server authorizes each lookup before effects.
+
+[App tools contract](../session-contract.md#app-tools) covers exact guarantees, limits and native read-tool reach.
+
+### Show the loaded tools
+
+| Source | Meaning or action |
+| --- | --- |
+| `result.tool_inventory` | Check before display |
+| `None` | No usable provider inventory |
+| `tool_inventory` event | Update display |
+| Claude `app_tools` | MCP inventory before prompt |
+| Other Claude runs | `system/init` inventory after prompt, reporting only |
 
 ## Open a session with app-owned tools
 
@@ -102,7 +111,14 @@ if profile.available:
         await grants.revoke(grant)
 ```
 
-For multi-turn chat, send the next message after `turn_finished` and close
-when the user leaves. Invalid app tool settings raise `RunSettingError`
-before the SDK launches the core. The stream delivers worker and provider
-failures in `SessionFinished`. See the [app-only session contract](../session-contract.md#app-tools-in-interactive-sessions).
+### Continue or close
+
+- Send the next message after `turn_finished`.
+- Close when the user leaves.
+
+| Failure | Result |
+| --- | --- |
+| Invalid app tool settings | `RunSettingError` before core launch |
+| Worker or provider failure | `SessionFinished` on stream |
+
+[App-only session contract](../session-contract.md#app-tools-in-interactive-sessions).
