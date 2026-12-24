@@ -160,11 +160,10 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 | --- | --- | --- |
 | `send` | Ready, no active turn; pending during startup | Turn boundaries on acceptance; `turn_active` during turn |
 | `interrupt` | During turn, pending send or idle | Provider acknowledgement; idle accepted; pending send rejected before dispatch |
-| `set_mode` | Between turns | Reopen same native session; `turn_active` during turn |
+| `set_mode` | Between turns | Reopen same native session; `turn_active` during turn; `unsupported_operation` in ephemeral sessions and before a fresh Codex thread's first turn |
 | `set_title` | Provider supports official path | Otherwise `unsupported_operation` |
 | `approval_reply` | Pending request, offered decision | [Approval results](approvals.md#reply-and-resolution) |
 | `close` | Any time | Drain; further commands rejected with `session_closing` |
-
 
 - `command_id` is assigned by the SDK and unique within the session.
   - Every admitted command gets exactly one `command_result`, `accepted` or `rejected`

@@ -40,4 +40,3 @@ Core checks for provider store location, effective mode and workspace.
 - A startup hook or native tool may already have run by the time the core sees a
   mismatch.
 - A later `session` event reports attestation or reopen.
-

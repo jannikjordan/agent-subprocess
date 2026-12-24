@@ -92,7 +92,8 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `unsupported_setting` / `managed_mcp_conflict`, `mcp_sideload_disabled`, `mcp_server_filtered` | Managed settings block MCP activation | Check administrator-managed policy |
 | `invalid_request` / `invalid` | Invalid native tool selection | Use distinct registered tools |
 | `unsupported_setting` / `configured` | Native tool selection unavailable for configured runs | Omit `native_tools` |
-| `unsupported_setting` / `resume`, `unverified`, `deferred`, `unmapped` | Native tool unavailable on resume, on this route or for this provider | Follow `remedy`, or omit `native_tools` |
+| `unsupported_setting` / `resume`, `unverified`, `deferred`, `unmapped`, `capability_missing` | Native tool unavailable on resume, on this route or for this provider | Follow `remedy`, or omit `native_tools` |
+| `permission_denied` / `capability_mismatch`, `capability_missing`, `unexpected_tool` | Effective native tools differ from the request | Review the CLI's effective tools and permissions before retrying |
 
 ## Usage
 
