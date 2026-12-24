@@ -10,7 +10,7 @@ Expose only the app tools you authorize to Claude Code.
 | Platform | Availability |
 | --- | --- |
 | macOS arm64, Linux x86-64, Windows x64 | ✅ |
-| Other platforms | ❌ until [live checks](../verification.md#claude-app-tools) pass |
+| Other platforms | ❌ until [live checks](../evidence/tools-and-images.md#claude-app-tools) pass |
 
 Transport support in the core handshake is independent of route availability.
 

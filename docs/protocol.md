@@ -149,7 +149,7 @@ run members.
   `unsupported_setting` before launch or mode switch. The core adds no
   isolation in either elevated mode. Codex `auto_review` uses Codex's own
   `workspace-write` sandbox. Codex `full_access` disables Codex's sandbox.
-  [Verification](verification.md#interactive-release-evidence)
+  [Verification](evidence/interactive.md#interactive-release-evidence)
 - Version 0.5.1 adds `interactive_ephemeral` to `hello.features`. See
   [opening](#opening) for retention checks. The release does not implement
   `reports` or `output_schema`. Later cores list both; see
@@ -1904,4 +1904,4 @@ the existing run lifecycle.
   or malformed reading, guard error or cleanup field.
 
 See [the session contract](session-contract.md#subscription-usage-guard)
-and [qualification ledger](verification.md#subscription-usage-guard).
+and [qualification ledger](evidence/usage.md#subscription-usage-guard).

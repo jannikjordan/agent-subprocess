@@ -42,8 +42,8 @@ On `session_busy`, close the other writer before retrying.
 
 ⚠️ Claude's check is advisory. Codex also enforces its native writer lock.
 
-[macOS checks](../verification.md#interactive-release-evidence) ·
-[Linux and Windows checks](../verification.md#interactive-rows-on-linux-and-windows-2026-12-18) ·
+[macOS checks](../evidence/interactive.md#interactive-release-evidence) ·
+[Linux and Windows checks](../evidence/interactive.md#interactive-rows-on-linux-and-windows-2026-12-18) ·
 [Titles and handoff contract](../session-contract.md#closing-titles-and-resume)
 
 ### Linux writer claims

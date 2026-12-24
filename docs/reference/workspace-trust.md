@@ -11,7 +11,7 @@ Look up native trust qualification, store paths and file replacement rules.
 
 Windows checks covered elevated and filtered tokens. The native CLI confirmed that
 a linked checkout inherited and lost trust.
-[Trust verification](../verification.md#follow-up-trust-checks-2026-12-18)
+[Trust verification](../evidence/trust.md#follow-up-trust-checks-2026-12-18)
 
 ## Store paths
 

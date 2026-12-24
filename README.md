@@ -110,8 +110,8 @@ The wording of the answer varies.
 - Python 3.11 or newer. No Python runtime dependencies.
 - Each wheel includes the Rust core.
 - ❌ The package is not on PyPI. Use the GitHub release files.
-- [Platform notes](docs/versioning.md#install-a-release-wheel) list the OS limits.
-- A [source install](docs/versioning.md#install-from-source) also needs a Rust
+- [Platform notes](docs/guides/install-and-pin.md#install-a-release-wheel) list the OS limits.
+- A [source install](docs/guides/install-and-pin.md#install-from-source) also needs a Rust
   build of the core from the same revision.
 
 ## Where to go next
@@ -125,7 +125,7 @@ The wording of the answer varies.
 | Check features, permissions and sign-in per provider | [Provider guide](docs/providers.md) |
 | Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
 | Stream events and handle Ctrl-C | [Streaming example](examples/python/stream_run/README.md) |
-| Pin a release or report a bug | [Versions and issues](docs/versioning.md) |
+| Pin a release or report a bug | [Versions and issues](docs/guides/install-and-pin.md) |
 | Understand the core, protocol and SDK layout | [Architecture](docs/architecture.md) |
 
 **Roadmap:** the C# SDK, then the Node.js SDK, then tool integrations.

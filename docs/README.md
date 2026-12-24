@@ -20,7 +20,7 @@ $ python examples/python/analysis_job/minimal.py
 | --- | --- | --- |
 | [App developer](#app-developer): you use the library in your app | [Integration guide](guides/setup.md) | [Python session contract](session-contract.md) |
 | [SDK author](#sdk-author): you write an SDK in another language | [Core protocol](protocol.md) | [SDK runner contract](sdk-conformance.md) |
-| [Maintainer](#maintainer): you change this repository | [Architecture plan](architecture.md) | [Verification](verification.md) |
+| [Maintainer](#maintainer): you change this repository | [Architecture plan](architecture.md) | [Verification](maintain/testing.md) |
 | [Coding agent](#for-integration-agents): you add the library to a project | [Checklist](#for-integration-agents) | [Integration guide](guides/setup.md) |
 
 ## App developer
@@ -82,7 +82,7 @@ $ python examples/python/analysis_job/minimal.py
 | I want to ... | Page |
 | --- | --- |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
-| Pin a version or report a bug | [Versions and issues](versioning.md) |
+| Pin a version or report a bug | [Versions and issues](guides/install-and-pin.md) |
 
 ## SDK author
 
@@ -96,12 +96,28 @@ $ python examples/python/analysis_job/minimal.py
 
 | I want to ... | Page |
 | --- | --- |
-| Test a change or a project that uses the library | [Verification](verification.md) |
+| Test a change or a project that uses the library | [Verification](maintain/testing.md) |
 | Qualify configured runs | [Configured run checks](maintain/configured-run-checks.md) |
-| Prepare a release | [Versions and issues](versioning.md#release-notes) |
+| Prepare a release | [Versions and issues](maintain/release.md#release-notes) |
+| Recover a release | [Release recovery](maintain/release-recovery.md) |
+| Check CI, assets and dependency updates | [CI and dependencies](maintain/ci-and-dependencies.md) |
+| Qualify a live provider route | [Live checks](maintain/live-checks.md) |
 | Know the goals and boundaries | [Project vision](../VISION.md) |
 | Write or move a docs page | [Write docs](maintain/writing-docs.md) |
 | Follow the repository rules | [Maintenance instructions](../AGENTS.md) |
+
+## Live test evidence
+
+| Topic | Page |
+| --- | --- |
+| Accounts and installers | [Accounts](evidence/accounts.md) |
+| Approval policies and file changes | [Approvals](evidence/approvals.md) |
+| Interactive sessions | [Interactive](evidence/interactive.md) |
+| Catalog, structured output and reports | [Output](evidence/output.md) |
+| Lifecycle, adapters and Windows timing | [Platform](evidence/platform.md) |
+| Native workspace trust | [Trust](evidence/trust.md) |
+| Usage, limits and guard | [Usage](evidence/usage.md) |
+| App tools and images | [Tools and images](evidence/tools-and-images.md) |
 
 ## For integration agents
 

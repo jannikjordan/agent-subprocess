@@ -1,7 +1,7 @@
 # Weekly version updates go to dev. Minor and patch updates share one pull
 # request per ecosystem; a major update is its own pull request. Security
 # updates target the default branch (main) by GitHub design and need no
-# setting here. See docs/versioning.md, "Dependency updates".
+# setting here. See docs/maintain/ci-and-dependencies.md, "Dependency updates".
 version: 2
 updates:
   - package-ecosystem: cargo

@@ -90,7 +90,7 @@ without identifying expiry. Offer a retry with a new code.
 | Device on Windows | Unverified |
 | Dialog example | Offline tested |
 
-[Verification record](../verification.md#host-authentication-qualification)
+[Verification record](../evidence/accounts.md#host-authentication-qualification)
 
 ## Claude Code sign-in
 
