@@ -26,9 +26,9 @@ use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
 
 #[cfg(target_os = "linux")]
-const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = [".agent-subprocess", "claims"];
+pub(crate) const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = [".agent-subprocess", "claims"];
 #[cfg(not(target_os = "linux"))]
-const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
+pub(crate) const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
 
 #[derive(Debug)]
 pub(crate) struct LockedFile {
