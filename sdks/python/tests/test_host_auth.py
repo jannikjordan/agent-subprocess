@@ -1048,7 +1048,8 @@ asyncio.run(main())
                     await asyncio.wait_for(process.wait(), 25)
                 except TimeoutError:
                     diagnostics.seek(0)
-                    self.fail(f"terminal worker exceeded 25 seconds: {diagnostics.read(65536).decode(errors='replace')}")
+                    output = diagnostics.read(65536).decode(errors="replace")
+                    self.fail(f"terminal worker exceeded 25 seconds: {output}\n{_descendants(process.pid)}")
                 finally:
                     if process.returncode is None:
                         close_terminal()
@@ -1878,9 +1879,26 @@ def _windows_console_text():
         return output[:read.value]
 
 
+def _descendants(root):
+    """Describe the live processes below `root` by PID, parent, state and command name."""
+    if os.name == "nt":
+        return ""
+    listing = subprocess.run(
+        ["/bin/ps", "-A", "-o", "pid=,ppid=,stat=,ucomm="], capture_output=True, text=True, check=False, timeout=5,
+    )
+    rows = [line.split(None, 3) for line in listing.stdout.splitlines()]
+    family = {str(root)}
+    while found := {row[0] for row in rows if row[1] in family} - family:
+        family |= found
+    return "\n".join(" ".join(row) for row in rows if row[0] in family)
+
+
 def _terminal_test_worker(test, fd, background):
+    import faulthandler
     import unittest
 
+    # Say where a stuck worker waits before the parent's limit of 25 seconds.
+    faulthandler.dump_traceback_later(20)
     foreground_job = None
     if os.name == "nt":
         import ctypes
