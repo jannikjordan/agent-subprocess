@@ -4,7 +4,7 @@ Check account status and offer the native sign-in flow.
 
 ## Sign in to the provider CLI
 
-Use the [host authentication API](../session-contract.md#host-authentication) for account status and sign-out.
+Use the [host authentication API](../reference/host-auth.md#host-authentication) for account status and sign-out.
 
 | Codex sign-out case | Result |
 | --- | --- |
@@ -90,7 +90,7 @@ without identifying expiry. Offer a retry with a new code.
 | Device on Windows | Unverified |
 | Dialog example | Offline tested |
 
-[Verification record](../verification.md#host-authentication-qualification)
+[Verification record](../evidence/accounts.md#host-authentication-qualification)
 
 ## Claude Code sign-in
 
@@ -117,4 +117,4 @@ Show the result's error message on failure. For these cases, run `claude auth lo
 - `unqualified_platform`
 - Launched GUI attempt times out with signed-out or unknown account (SDK supplies same guidance).
 
-[Terminal sign-in API](../session-contract.md#host-authentication)
+[Terminal sign-in API](../reference/host-auth.md#host-authentication)

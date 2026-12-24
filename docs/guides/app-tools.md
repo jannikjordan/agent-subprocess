@@ -10,7 +10,7 @@ Expose only the app tools you authorize to Claude Code.
 | Platform | Availability |
 | --- | --- |
 | macOS arm64, Linux x86-64, Windows x64 | ✅ |
-| Other platforms | ❌ until [live checks](../verification.md#claude-app-tools) pass |
+| Other platforms | ❌ until [live checks](../evidence/tools-and-images.md#claude-app-tools) pass |
 
 Transport support in the core handshake is independent of route availability.
 
@@ -61,7 +61,7 @@ if profile.available:
 - The example opts into `Read`. Use the default empty native list for an app-only inventory.
 - The app server authorizes each lookup before effects.
 
-[App tools contract](../session-contract.md#app-tools) covers exact guarantees, limits and native read-tool reach.
+[App tools contract](../reference/app-tools.md#app-tools) covers exact guarantees, limits and native read-tool reach.
 
 ### Show the loaded tools
 
@@ -121,4 +121,4 @@ if profile.available:
 | Invalid app tool settings | `RunSettingError` before core launch |
 | Worker or provider failure | `SessionFinished` on stream |
 
-[App-only session contract](../session-contract.md#app-tools-in-interactive-sessions).
+[App-only session contract](../reference/app-tool-sessions.md#app-tools-in-interactive-sessions).

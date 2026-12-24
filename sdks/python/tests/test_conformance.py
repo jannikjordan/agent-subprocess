@@ -10,7 +10,7 @@ Before a case that leaves a provider to discovery, the runner proves once
 that the core confines discovery to the case: the core is this job's debug
 core by the build identity manifest, and its debug-only discovery probe
 keeps a candidate inside the case and drops one outside it. Otherwise such
-cases fail before launch (docs/sdk-conformance.md S4).
+cases fail before launch (docs/protocol/runners.md).
 """
 
 import errno
@@ -164,7 +164,7 @@ def exact_vectors() -> dict:
 
 
 def needs_hooks(case: dict, windows: bool = os.name == "nt") -> bool:
-    """The release rule of docs/protocol.md: a wire case that leaves a
+    """The release rule of docs/protocol/runners.md: a wire case that leaves a
     provider to discovery, sets a core test hook or requires a debug-only
     (test seam) feature."""
     setup = case.get("setup", {})

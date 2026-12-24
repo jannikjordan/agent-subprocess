@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/codec-vectors.schema.json",
   "title": "Codec vectors",
-  "description": "Common codec vectors every SDK's frame codec must reproduce (docs/sdk-conformance.md, S8). Inputs are raw text, so no runner's JSON parser can round a number before the codec sees it.",
+  "description": "Common codec vectors every SDK's frame codec must reproduce (docs/protocol/codec.md). Inputs are raw text, so no runner's JSON parser can round a number before the codec sees it.",
   "type": "object",
   "additionalProperties": false,
   "required": ["description", "vectors"],

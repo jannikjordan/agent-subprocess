@@ -13,10 +13,11 @@ import ci_changes  # noqa: E402
 NONE = {"node": False, "dotnet": False, "packaging": False}
 SDKS = {"node": True, "dotnet": True, "packaging": False}
 
-# One row per rule of docs/sdk-conformance.md S10: path, then the flags it sets.
+# One row per rule of scripts/ci_changes.py: path, then the flags it sets.
 TABLE = (
     ("README.md", NONE),
     ("docs/protocol.md", NONE),
+    ("docs/protocol/transport.md", NONE),
     ("sdks/python/src/agent_subprocess/_client.py", NONE),
     ("sdks/python/tests/test_wire.py", NONE),
     ("examples/python/run/main.py", NONE),

@@ -2,7 +2,7 @@
 
 Set AGENT_SUBPROCESS_LIVE_APP_TOOLS to the absolute native Claude executable
 and AGENT_SUBPROCESS_CORE_PATH to a qualification build. See
-docs/verification.md#claude-app-tools.
+docs/evidence/tools-and-images.md#claude-app-tools.
 """
 
 import asyncio

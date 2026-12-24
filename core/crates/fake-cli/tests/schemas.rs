@@ -1,5 +1,5 @@
 //! Validate the protocol schemas, every conformance case and the sample
-//! frames in docs/protocol.md.
+//! frames in docs/protocol/.
 
 mod common;
 
@@ -137,9 +137,10 @@ fn interrupt_schema_describes_pending_send_rejection() {
 fn protocol_doc_frames_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");
-    let markdown =
-        fs::read_to_string(repository().join("docs/protocol.md")).expect("docs/protocol.md");
-    let frames = sample_frames(&markdown);
+    let frames: Vec<_> = files(&repository().join("docs/protocol"), "md")
+        .into_iter()
+        .flat_map(|path| sample_frames(&fs::read_to_string(path).unwrap()))
+        .collect();
     let mut types = Vec::new();
     for frame in &frames {
         let value: Value =
@@ -163,19 +164,20 @@ fn protocol_doc_frames_match_the_schema() {
         "set_title",
         "close",
         "session_event",
+        "auth_keepalive",
+        "event_credit",
+        "commands_done",
     ] {
         assert!(
             types.iter().any(|seen| seen == kind),
-            "docs/protocol.md has no {kind} sample"
+            "docs/protocol/ has no {kind} sample"
         );
     }
 }
 
 #[test]
 fn protocol_error_reference_lists_session_reasons() {
-    let markdown = fs::read_to_string(repository().join("docs/protocol.md")).unwrap();
-    let reference = markdown.split_once("## Error codes").unwrap().1;
-    let reference = reference.split_once("\n## ").unwrap().0;
+    let reference = fs::read_to_string(repository().join("docs/protocol/errors.md")).unwrap();
     let schema = read_json(&repository().join("protocol/schema/common.schema.json"));
     for reason in schema["$defs"]["error_reason"]["enum"].as_array().unwrap() {
         let reason = reason.as_str().unwrap();

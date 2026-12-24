@@ -12,8 +12,7 @@ example tests in CI start the core the tests resolve.
 fixtures builds the debug core, fake-cli and fake-core with cargo, writes
 their build identity manifest and prints one VARIABLE=path line per binary.
 --github-env exports those variables and AGENT_SUBPROCESS_FIXTURES_MANIFEST
-to later steps, which then run in required mode (docs/sdk-conformance.md
-S1).
+to later steps, which then run in required mode (docs/protocol/runners.md).
 
 Built binaries are copied to `fixtures` next to cargo's `debug` directory:
 a plain `cargo build` or `cargo test` replaces the ones in `debug`, with a

@@ -5,9 +5,8 @@ protocol/run-evidence.json text eol=lf
 core/crates/fake-cli/src/templates.json text eol=lf
 
 # Rust tests embed these documents and compare multiline text.
-docs/protocol.md text eol=lf
-docs/providers.md text eol=lf
-docs/session-contract.md text eol=lf
+docs/protocol/*.md text eol=lf
+docs/reference/*.md text eol=lf
 
 # Packaging tests compare these copies byte for byte.
 LICENSE text eol=lf

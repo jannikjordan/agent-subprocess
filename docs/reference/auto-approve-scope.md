@@ -156,7 +156,7 @@ Everything else is refused:
 
 - Known outer metadata is ignored.
 - A blocked path must resolve to the input's target.
-- The reply returns original input and grants one use.
+- The reply returns original input and grants one use. Lasting grants receive refusal.
 - It never adds permission rules or forwards permission suggestions.
 
 ⚠️ Keep the workspace trusted and stable:
@@ -170,38 +170,43 @@ Everything else is refused:
 
 ### Codex scope
 
-Codex asks for a whole patch. The policy accepts it completely and once, or not at all.
+Codex `auto_approve` in configured runs covers one-use `accept` for a patch that
+only adds files or edits existing ones. One other change, such as a delete or a move,
+refuses the whole patch, and so does each of these:
 
-- ✅ **Granted:** new files, also in new folders, and edits of existing files inside the
-  workspace. At most 256 changes per patch.
-- ❌ **Refused**, when Codex asks:
-  - shell commands and network requests
-  - deletes and moves
-  - paths outside the workspace and links
-  - files with several names and read-only files
-  - the [protected folders](#protected-folders)
-  - configuration files the run was checked against
+- a request, item or change with an unknown field, a `reason` or a `grantRoot`;
+- a location that is null, given for some changes only, or not the shown path in
+  the `local` environment;
+- a patch that Codex reported again after it started the item;
+- more than 256 changes;
+- a path outside the canonical workspace, not in its exact canonical spelling,
+  through a link, or with a character Codex could not decode;
+- an added file that exists already (missing parent folders are fine), or whose
+  nearest existing folder is read-only (macOS and Linux);
+- an edited file that is missing, not regular, read-only or has several links;
+- a `.git`, `.agents`, `.codex`, `.aws` or `.claude` component below the workspace
+  root, or a configuration file the run was screened against, also under another
+  spelling that some file system treats as the same name.
 
-A refusal does not end the run. The exception is a network request for which Codex
-offers only `cancel`. The
-[session contract](../session-contract.md#optional-approval-policies) lists every rule.
+The paths are checked when the card is made, when the reply arrives and right before the native write.
 
-💡 Many Codex models write files with shell commands, and those requests stay refused.
-Tell the model in the prompt to use `apply_patch`. Keep manual approvals for runs that
-need a shell.
+- Codex repeats a failed patch without its own sandbox under the same `accept`. These scope checks define the boundary.
+- A write that fails for another reason, such as a full disk, can apply an edit twice.
+- Concurrent changes between the last check and the write are undetected. Keep the workspace trusted and stable.
+- The [folder name limits](#protected-folders) apply here too. Build scripts, CI files and Git directories with another name stay in scope.
+- A refusal does not end the run except a network request for which Codex offers only `cancel`.
+- Many Codex models write with shell commands. Tell the model to use `apply_patch`. Keep manual approvals for runs that need a shell.
+- Hooks and MCP servers act without a card and are outside the policy.
 
-⚠️ Limits:
+### Command refusals
 
-- The policy sees only what Codex asks for. Commands that Codex or the user's rules
-  allow, hooks and MCP servers act without a card.
-- The [folder name limits](#protected-folders) apply here too. Build scripts, CI files
-  and Git directories with another name stay in scope.
-- If a write fails, Codex applies the whole patch again **without its own sandbox**,
-  under the same `accept`. The core refuses read-only targets for that reason.
-- A write that fails for another reason, such as a full disk, can still apply an edit
-  twice.
-- A change by another process between the last check and the write is not detected. Keep
-  the workspace trusted and stable.
+- A request for a command or for network access is never granted.
+- Commands that Codex or the user's own rules allow without asking never reach the
+  policy.
+- Codex accepts `decline` for a command even when it offers only `accept` and `cancel`.
+- Under `auto_approve` the core therefore adds `decline` to command cards, also when the
+  command is too long to show, and one refused command does not end the run.
+- Complete network requests, manual cards and `auto_deny` keep the choices Codex offers.
 
 ### How the core decides
 

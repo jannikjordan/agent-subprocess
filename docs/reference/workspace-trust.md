@@ -11,7 +11,7 @@ Look up native trust qualification, store paths and file replacement rules.
 
 Windows checks covered elevated and filtered tokens. The native CLI confirmed that
 a linked checkout inherited and lost trust.
-[Trust verification](../verification.md#follow-up-trust-checks-2026-12-18)
+[Trust verification](../evidence/trust.md#follow-up-trust-checks-2026-12-18)
 
 ## Store paths
 
@@ -124,3 +124,23 @@ proposes this split or a verified change completes it.
 | Under user home, including default Windows temp | Can be used |
 | Inside workspace or Claude settings directory | Refuse and identify overlap |
 | Checkout or Claude project configuration in ancestry | Refuse |
+
+## Workspace trust operations
+
+- The Python client exposes `inspect_workspace_trust()`, `grant_workspace_trust()`, and
+  `revoke_workspace_trust()`.
+- Each takes a provider, an absolute folder, and `maintenance_window=True`.
+- The caller must enforce the maintenance window.
+- For a grant or revoke, request a preview with `dry_run=True`.
+- Applying the change requires explicit `consent=True` and the current preview token for
+  that action and folder.
+
+- A `WorkspaceTrustResult` reports the mutation state and helper state separately.
+- On failure, `WorkspaceTrustError.result` carries those states.
+- The core enables native trust operations for Codex and Claude Code on Linux, macOS and
+  Windows.
+- Preview reports can include `preview_note` with a limitation to show the user.
+- `splits_hard_links` is true when a preview proposes or a verified change completes a
+  replacement that leaves other hard links pointing at the old file.
+- The report omits internal staging details.
+- [Integration guide](../guides/workspace-trust.md#maintain-native-workspace-trust)

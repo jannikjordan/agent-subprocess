@@ -54,7 +54,7 @@ For each `full_access` request, obtain consent and pass `acknowledge_unrestricte
 - ⚠️ Codex `ask` and `accept_edits` allow ordinary workspace writes without prompting.
 - ⚠️ Claude's first prompt and hooks can run before the final startup check.
 
-[Workspace and mode contract](../session-contract.md#workspace-and-modes)
+[Workspace and mode contract](../reference/chat-modes.md#workspace-and-modes)
 
 ## Run turns and render events
 

@@ -192,6 +192,34 @@ class ChangelogTest(unittest.TestCase):
             cwd=self.root, capture_output=True, encoding="utf-8",
         )
 
+    def test_fragment_length_and_sentences(self):
+        name = "limit.fixed.md"
+        for note in ("a" * 139 + ".", "[" + "a" * 139 + "](https://example.com/long/path).",
+                     "Use version 0.15.0 and `code.names`.",
+                     "First sentence. Second sentence.", "First sentence. Second sentence",
+                     "**Images:** " + "a" * 131 + ".",
+                     "First sentence. Second sentence. [Guide](docs/guide.md)",
+                     "Works in GUIs, e.g. in VS Code. Browser sign-in stays off.",
+                     "Works in GUIs, etc. in VS Code. Browser sign-in stays off.",
+                     "Works in GUIs vs. Linux. Browser sign-in stays off.",
+                     "Fixes it. Restart. (#12).", "Fixes it. Restart. (#12, #13)",
+                     "Fixes it. Restart. #12", "Fixes it. Restart. [Guide](docs/g.md).",
+                     "Fixes it. Restart. [Guide](docs/g.md), [Details](docs/d.md).",
+                     "**Images**: " + "a" * 131 + ".",
+                     "Use **" + "a" * 135 + "**.",
+                     "[`" + "a" * 139 + "`](docs/g.md)."):
+            self.assertIn(note, release.fragment_body({name: note}))
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*141.*140"):
+            release.fragment_body({name: "a" * 140 + "."})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*at most two sentences"):
+            release.fragment_body({name: "First sentence. Second sentence. Third sentence."})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*at most two sentences"):
+            release.fragment_body({name: "First sentence. Second sentence. Third sentence"})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*at most two sentences"):
+            release.fragment_body({name: "First sentence. Second sentence. See [Guide](docs/g.md)."})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*141.*140"):
+            release.fragment_body({name: "[" + "a" * 140 + "](https://example.com/long/path)."})
+
     def test_collection_writes_utf8_even_with_a_cp1252_console(self):
         (self.fragments / "none.upgrade.md").write_text(NO_UPGRADE + "\n", encoding="utf-8")
         fragment = self.fragments / "encoding.fixed.md"
@@ -601,7 +629,7 @@ class ReleaseTest(unittest.TestCase):
                 self.releases.clear()
                 self.existing(draft=True, body=release.draft_body(NOTES, BEFORE))
                 self.target = target
-                with self.assertRaisesRegex(ValueError, "Recover a failed release"):
+                with self.assertRaisesRegex(ValueError, r"Recover a failed release.*docs/maintain/release-recovery\.md"):
                     self.publish()
                 self.assertEqual(self.commands(), [])
         # Even this commit's draft is not resumed once its tag is gone.

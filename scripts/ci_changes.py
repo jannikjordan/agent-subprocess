@@ -24,7 +24,7 @@ SDK_COMMON = (
     ".github/workflows/**",
 )
 # Each flag is true when any changed path matches one of its patterns.
-# `**` spans directories, `*` stays within one (docs/sdk-conformance.md S10).
+# `**` spans directories, `*` stays within one.
 FLAGS = {
     "node": (
         "sdks/node/**", *SDK_COMMON,

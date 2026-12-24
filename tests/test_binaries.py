@@ -199,7 +199,7 @@ class FixtureModeTest(unittest.TestCase):
 
 
 class OutcomesTest(unittest.TestCase):
-    """The exact accounting of docs/sdk-conformance.md S5."""
+    """The exact accounting of docs/protocol/runners.md."""
 
     def outcomes(self, passed=(), **skipped: set[str]) -> _case_outcomes.Outcomes:
         outcomes = _case_outcomes.Outcomes("test")

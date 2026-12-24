@@ -8,7 +8,7 @@ runs without a provider account or inference.
 ## Set up
 
 Create a virtual environment and install a
-[release wheel](../../../docs/versioning.md#install-a-release-wheel), which
+[release wheel](../../../docs/guides/install-and-pin.md#install-a-release-wheel), which
 includes the core, with that environment's Python. Use the file name of the
 wheel you downloaded. On macOS (Apple Silicon):
 
@@ -46,20 +46,24 @@ In Windows PowerShell, use the virtual environment's Python directly.
 .\.venv\Scripts\python.exe examples/python/stream_run/stream.py
 ```
 
-The output lists the events in order, ending with `finished`, and then the
-result.
+## Expected output
+
+The output lists events in order, ending with `finished`, followed by the result.
 
 ```text
 status: succeeded
 text: 18 tickets closed. Wednesday had the highest count with 9.
 ```
 
-Press Ctrl-C during a run to stop it. The library cancels the run, the
-script prints the result and exits with code 130. Normally that is
-`status: cancelled`, after the provider processes were cleaned up. If the core
-does not answer in time, the result is `core_error` and cleanup may still be
-running; see the
-[watchdog behavior](../../../docs/session-contract.md#run-and-cancellation).
+Press Ctrl-C to stop the run. The library cancels it, the script prints
+the result and exits with code 130.
+
+| Result | Meaning |
+| --- | --- |
+| `status: cancelled` | Normal cancellation, provider processes cleaned up |
+| `core_error` | Core did not answer in time, cleanup may still be running |
+
+[Watchdog behavior](../../../docs/reference/run-lifecycle.md#run-and-cancellation)
 
 ## Use an installed provider
 
@@ -78,11 +82,19 @@ python examples/python/stream_run/stream.py --live --model haiku
 
 ## Test
 
-Run `python scripts/check_examples.py --verbose` for the full example suite.
+Run the full example suite:
+
+```sh
+python scripts/check_examples.py --verbose
+```
+
 The runner resolves the schema validator through the SDK fixture helper,
 using `AGENT_SUBPROCESS_FAKE_CORE` or building the fixtures offline with Rust.
-For the standalone commands below, set `AGENT_SUBPROCESS_FAKE_CORE` to the
-built `fake-core` binary first. Missing schema validation fails the suite.
+
+For standalone tests:
+
+1. Set `AGENT_SUBPROCESS_FAKE_CORE` to the built `fake-core` binary.
+2. Run the command for your platform. Missing schema validation fails the suite.
 
 ```sh
 python -m unittest discover -s examples/python/stream_run
@@ -94,22 +106,31 @@ python -m unittest discover -s examples/python/stream_run
 
 Windows runs the streaming tests and skips the console interrupt test.
 
-If you add `output_schema` or `reports`, catch `RunSettingError` around the
-whole `client.start` block. An excluded selection raises at context entry,
-so no handle or event exists. Once started, inspect `result.error` for
-installation and runtime failures. `stream.py` catches the entry exception
-at its command boundary.
+If you add `output_schema` or `reports`, handle errors by phase:
+
+| Phase | Handling |
+| --- | --- |
+| Context entry | Catch `RunSettingError` around the whole `client.start` block. An excluded selection has no handle or event. |
+| After start | Inspect `result.error` for installation and runtime failures. |
+
+`stream.py` catches the entry exception at its command boundary.
 
 ## Handle answer updates and reports
 
-The displayed answer accumulates `answer_delta` text. Each
-`answer_snapshot` replaces that answer, including an empty snapshot.
-The final `result.text` remains authoritative.
+| Update | Display action |
+| --- | --- |
+| `answer_delta` | Append text |
+| `answer_snapshot` | Replace the answer, including an empty snapshot |
+| `result.text` | Use as the authoritative final answer |
 
-Add `--answer-deltas` to require native live text through
-`RunRequest.answer_deltas=True`. The default accepts snapshots too.
-A clean Codex run currently refuses the delta requirement; use the error's
-explanation to choose an eligible selection. Do not silently widen access.
+| Selection | Behavior |
+| --- | --- |
+| Default | Accept snapshots too |
+| `--answer-deltas` | Require native live text via `RunRequest.answer_deltas=True` |
+| Clean Codex with delta requirement | Refused |
+
+Use the error's explanation to choose an eligible selection.
+Do not silently widen access.
 
 When a caller supplies `RunRequest.reports`, each report is printed as
 `report (unverified)`. The example takes no action on reports, including
@@ -118,8 +139,7 @@ authorization policy before acting on it.
 
 Use `ProviderInfo.feature_status(selected=("reports",))` to check the static
 eligibility of that selection. Availability does not establish installation,
-authentication or runtime success. See the [session
-contract](../../../docs/session-contract.md) for report limits and excluded
+authentication or runtime success. See the [task report contract](../../../docs/reference/reports.md#task-reports) for report limits and excluded
 feature combinations.
 
 ## Try configured runs
@@ -146,11 +166,13 @@ python examples/python/stream_run/stream.py --configured --live --model haiku --
 
 With `--provider codex`, use a workspace Codex already trusts.
 
-The feature checks print the reason and enabling settings when a selection
-is unavailable, including `--answer-deltas`. Eligibility never grants workspace
-consent. An unavailable live selection exits without starting the run and
-without retrying under another permission profile. Inventory can probe the
-installed CLI; it does not perform inference.
+| Feature check | Behavior |
+| --- | --- |
+| Unavailable selection (including `--answer-deltas`) | Print reason and enabling settings |
+| Unavailable live selection | Exit before starting the run, without retrying under another permission profile |
+| Inventory | Can probe installed CLI without inference |
+
+Eligibility never grants workspace consent.
 
 See [configured runs](../../../docs/guides/configured-runs.md) for the trust boundary, [configured run checks](../../../docs/maintain/configured-run-checks.md)
 for qualification, [manual approvals](../../../docs/reference/auto-approve-scope.md#manual-approvals)

@@ -18,7 +18,7 @@ Git). Most checkouts do not have it; then follow the rest of this file.
 
 ## Project
 
-- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture.md](docs/architecture.md).
+- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture/](docs/architecture/README.md).
 - Repos or folders: this repository only (`sdks/`, `core/`, `protocol/`, `docs/`, `tests/`). The `.orchestrator/` memory stays local and is not committed.
 - Integration branch: `dev`. Release branch: `main` (owner only).
 
@@ -117,7 +117,7 @@ before adding them.
 - After integration, remove the merged work branch locally and on the remote.
   Confirm its head is reachable from the target and check active worktrees
   before deleting it. Preserve `dev`, `main` and branches with unmerged work.
-- Follow the [changelog fragment and release guide](docs/versioning.md#release-notes).
+- Follow the [changelog fragment and release guide](docs/maintain/release.md#release-notes).
 - The GitHub repository is public. Keep credentials, personal data and
   transcripts out of it. Use English in repository text. Keep rules in one place and update the affected docs
   when behavior changes.

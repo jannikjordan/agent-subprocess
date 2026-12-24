@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/session-case.schema.json",
   "title": "Interactive case parts",
-  "description": "The session and frames operations of conformance cases (docs/sdk-conformance.md, S14). conformance-case.schema.json applies these definitions.",
+  "description": "The session and frames operations of conformance cases (docs/protocol/session-cases.md). conformance-case.schema.json applies these definitions.",
   "$defs": {
     "alias": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
     "session_request": {
@@ -66,7 +66,7 @@
         "capture": {"description": "Binds the event's request_id, call_id or turn_id to this alias.", "$ref": "#/$defs/alias"},
         "await_command": {"description": "Awaits the result of a command sent with wait false.", "$ref": "#/$defs/alias"},
         "consume": {"description": "Stops or resumes reading the public event stream, for backpressure cases.", "enum": ["stop", "resume"]},
-        "cancel": {"description": "Cancels with the language's idiom (S12).", "const": {}},
+        "cancel": {"description": "Cancels with the language's idiom (docs/protocol/session-vectors.md#public-api-mapping).", "const": {}},
         "touch": {"description": "Creates a file relative to the case directory.", "type": "string"},
         "wait_for_file": {
           "description": "Waits until the file, relative to the case directory, exists.",
@@ -124,7 +124,7 @@
       }
     },
     "adapter": {
-      "description": "The scripted adapter of the debug seam (x_test_interactive), in place of a provider CLI. Handoff (S14): the runner writes {\"adapter\": ..., \"case_dir\": ...} to adapter.json in the case directory and names that file in AGENT_SUBPROCESS_CORE_TEST_ADAPTER for a debug core; a runner without that handoff fails the case.",
+      "description": "The scripted adapter of the debug seam (x_test_interactive), in place of a provider CLI. Handoff (docs/protocol/session-cases.md): the runner writes {\"adapter\": ..., \"case_dir\": ...} to adapter.json in the case directory and names that file in AGENT_SUBPROCESS_CORE_TEST_ADAPTER for a debug core; a runner without that handoff fails the case.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

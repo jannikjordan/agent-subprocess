@@ -4,7 +4,7 @@ Prepare the library, the provider CLI and trusted application settings.
 
 Run the [offline example](../../examples/python/analysis_job/README.md) to see a
 complete request before connecting your own script, local web app or job
-worker. These examples use the [public Python API](../session-contract.md).
+worker. These examples use the [public Python API](../reference/requests.md#request).
 Follow the [personal-use scope](#personal-use) for
 subscription-backed runs.
 
@@ -23,11 +23,11 @@ subscription-backed runs.
 ## Set up the worker
 
 1. Install the library with its core: the
-   [platform wheel](../versioning.md#install-a-release-wheel), or a
-   [source install](../versioning.md#install-from-source) with
+   [platform wheel](../guides/install-and-pin.md#install-a-release-wheel), or a
+   [source install](../guides/install-and-pin.md#install-from-source) with
    `AGENT_SUBPROCESS_CORE_PATH` set by your deployment.
 2. Use a supported host with an official CLI authorized for the workload.
-3. Check OS, permission profile and scope of checks in the [compatibility record](../providers.md).
+3. Check OS, permission profile and scope of checks in the [compatibility record](../reference/support-table.md#feature-support).
 4. On Windows, install the native executable and use Python's default Proactor event loop.
 5. Resolve provider, model, effort, deadline and workspace from trusted app settings.
 6. Validate model and provider against the app's allowlist and paths against the job's configured root.
@@ -70,7 +70,7 @@ overrides externally or change the path in the client.
 For a mismatch, use `result.destination.executable` as an explicit override if the user wants that installation.
 Recheck inventory after failure, timeout or cancellation before retrying.
 
-[Installer details](../providers.md#official-cli-installers)
+[Installer details](../reference/installers.md#official-cli-installers)
 
 ## Next steps
 

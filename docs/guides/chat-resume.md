@@ -10,7 +10,7 @@ Save the native session ID and hand off to the provider CLI.
 | Ephemeral | No native session history | ❌ |
 
 For ephemeral chat, pass `session="ephemeral"` in `SessionRequest` with a
-[supported CLI version](../session-contract.md#interactive-sessions). Choose the approval mode at open.
+[supported CLI version](../reference/chat-sessions.md#interactive-sessions). Choose the approval mode at open.
 The app manages its transcript in either case.
 
 ### Save and resume
@@ -42,9 +42,9 @@ On `session_busy`, close the other writer before retrying.
 
 ⚠️ Claude's check is advisory. Codex also enforces its native writer lock.
 
-[macOS checks](../verification.md#interactive-release-evidence) ·
-[Linux and Windows checks](../verification.md#interactive-rows-on-linux-and-windows-2026-12-18) ·
-[Titles and handoff contract](../session-contract.md#closing-titles-and-resume)
+[macOS checks](../evidence/interactive.md#interactive-release-evidence) ·
+[Linux and Windows checks](../evidence/interactive.md#interactive-rows-on-linux-and-windows-2026-12-18) ·
+[Titles and handoff contract](../reference/chat-sessions.md#closing-titles-and-resume)
 
 ### Linux writer claims
 
@@ -66,4 +66,4 @@ For upgrade or rollback from 0.5.0 or 0.5.1:
 No lock transfer is needed. Native IDs and provider stores remain unchanged.
 NFS homes require trusted administration and working `flock`, with no cross-host guarantee.
 
-[Claim validation and recovery](../protocol.md#session-writer-claims)
+[Claim validation and recovery](../protocol/claims.md#session-writer-claims)
