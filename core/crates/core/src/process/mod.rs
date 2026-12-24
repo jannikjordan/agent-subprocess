@@ -50,9 +50,10 @@ pub const MAX_RECORD: usize = 1_048_576;
 const STDERR_SAMPLE: usize = 65_536;
 /// Cleanup grace and the reader idle window between polite and forced stops.
 pub const GRACE: Duration = Duration::from_millis(250);
-/// Allow scheduling delay after an answer without spending the full session close
-/// grace. EOF, zero exit and descendant settlement must still finish in this bound.
+/// Allow Claude exit and settlement, or a failed Codex session close.
 pub(crate) const ONE_TURN_CLOSE: Duration = Duration::from_secs(2);
+/// Codex shares this allowance across stdout EOF, exit and settlement.
+pub(crate) const CODEX_ONE_TURN_CLOSE: Duration = Duration::from_secs(15);
 pub(crate) const CODEX_CLOSE_OBSERVATION: Duration = Duration::from_secs(60);
 
 /// Timing-only observation of the child the core already owns.

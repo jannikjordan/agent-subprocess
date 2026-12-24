@@ -10,8 +10,8 @@ use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
 use crate::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
 use crate::session::{
-    Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Transport, approval, transport,
+    Adapter, CLOSE_GRACE, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent,
+    ProviderEvents, Transport, approval, transport,
 };
 use approvals::{Kind, Pending};
 use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
@@ -286,7 +286,7 @@ impl AppServer {
                 }
                 if let Err(error) = verdict {
                     events
-                        .send(ProviderEvent::Failed(error.into_failure()))
+                        .send(ProviderEvent::RunCloseFailed(error.into_failure()))
                         .await?;
                 } else if clean {
                     events.confirm_run_close().await?;
@@ -1029,12 +1029,13 @@ impl<'a> Connection<'a> {
                             until,
                         );
                         match late.await {
-                            Ok(()) => {
+                            Ok(true) => {
                                 if let Some(trace) = diagnostic {
                                     trace.record("stdout_eof", None);
                                 }
                                 return Ok(Next::Drained);
                             }
+                            Ok(false) => {}
                             Err(error) => {
                                 self.events.send(ProviderEvent::Failed(error.into_failure())).await?;
                             }
@@ -1850,16 +1851,34 @@ pub(super) fn turn_id(value: &Value) -> Result<&str> {
 /// Configured runs settle within the one-turn close budget, so the exit and
 /// settlement verdict lands before the session's own drain deadline.
 fn one_turn_close(events: &ProviderEvents, diagnostic: Option<&process::CloseDiagnostic>) -> Instant {
-    let duration = if let Some(trace) = diagnostic {
+    if let Some(trace) = diagnostic {
         trace.record("close_started", None);
-        process::CODEX_CLOSE_OBSERVATION
-    } else {
-        process::ONE_TURN_CLOSE
+    }
+    close_deadline(Instant::now(), events.graceful_close_deadline(), diagnostic.is_some())
+}
+
+fn close_deadline(now: Instant, graceful: Option<Instant>, diagnostic: bool) -> Instant {
+    if diagnostic {
+        let budget = now + process::CODEX_CLOSE_OBSERVATION;
+        return graceful.map_or(budget, |until| until.min(budget));
+    }
+    let Some(until) = graceful else {
+        return now + process::ONE_TURN_CLOSE;
     };
-    let budget = Instant::now() + duration;
-    events
-        .graceful_close_deadline()
-        .map_or(budget, |until| until.min(budget))
+    // A late worker still needs time to clean up and publish its verdict.
+    (now + process::CODEX_ONE_TURN_CLOSE).min(until - CLOSE_GRACE / 2)
+}
+
+#[cfg(test)]
+#[test]
+fn configured_codex_close_deadline_reserves_verdict_time() {
+    let now = Instant::now();
+    let until = now + process::CODEX_ONE_TURN_CLOSE + CLOSE_GRACE;
+    assert_eq!(close_deadline(now, Some(until), false), now + process::CODEX_ONE_TURN_CLOSE);
+    assert_eq!(close_deadline(now + CLOSE_GRACE, Some(until), false), until - CLOSE_GRACE / 2);
+    assert_eq!(close_deadline(now, None, false), now + process::ONE_TURN_CLOSE);
+    assert_eq!(close_deadline(now, Some(until), true), until);
+    assert_eq!(close_deadline(now, None, true), now + process::CODEX_CLOSE_OBSERVATION);
 }
 
 /// What Codex tells a chat about its account, which the chat never asks for.
@@ -1952,25 +1971,26 @@ struct Late<'a> {
 /// Read stdout after a configured run closed stdin, through EOF before the close
 /// deadline. Account and settings reports keep their live checks; other reports
 /// must agree with the ended turn; a request can no longer be refused.
+/// Return true on EOF and false after reporting close budget expiry.
 async fn drain(
     reader: &mut rpc::Reader<BufReader<ChildOutput>>,
     late: Late<'_>,
     mut ended: Option<&mut Turn>,
     events: &ProviderEvents,
     until: Instant,
-) -> Result<()> {
+) -> Result<bool> {
     loop {
         let Ok(frame) = timeout_at(until, reader.next()).await else {
             // Unvalidated output, even an unfinished frame, cannot end in success.
-            return Err(Failure::protocol(
+            events.send(ProviderEvent::RunCloseFailed(Failure::protocol(
                 "Codex App Server output did not end within the close budget.",
-            )
-            .into());
+            ))).await?;
+            return Ok(false);
         };
         let message =
             frame.map_err(|error| exchange_failure("drain", ExchangeError::Read(error)))?;
         let Some(message) = message else {
-            return Ok(());
+            return Ok(true);
         };
         if let Some(plan) = late.plan {
             account_drift(plan, &message)?;
