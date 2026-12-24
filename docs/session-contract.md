@@ -500,7 +500,8 @@ refuses the whole patch, and so does each of these:
 - an added file that exists already (missing parent folders are fine);
 - an edited file that is missing, not regular, read-only or has several links;
 - a `.git`, `.agents`, `.codex`, `.aws` or `.claude` component below the workspace
-  root, or a configuration file the run was screened against.
+  root, or a configuration file the run was screened against, also under another
+  spelling that some file system treats as the same name.
 
 The paths are checked when the card is made, when the reply arrives and right
 before the native write. Codex repeats a failed patch without its own sandbox

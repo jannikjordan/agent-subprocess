@@ -85,6 +85,9 @@ async fn configured_codex_auto_approve_refuses_targets_it_cannot_prove() {
     patch("linked parent inside", inner, add("alias/new"), false).await;
     // The configuration this run was checked against, absent and present.
     patch("absent screened source", nothing, add("config.toml"), false).await;
+    for alias in ["CONFIG.TOML", "con\u{fb01}g.toml", "conf\u{200c}ig.toml"] {
+        patch("alias of an absent source", nothing, add(alias), false).await;
+    }
     let screened = |cwd: &Path| fs::write(cwd.join("config.toml"), "").unwrap();
     patch("screened source", screened, update("config.toml"), false).await;
     patch("unscreened twin", nothing, add("other.toml"), true).await;

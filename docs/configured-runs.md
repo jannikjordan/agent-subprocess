@@ -253,7 +253,9 @@ paths to regular files inside the canonical workspace. `Write` may create a
 file only in an existing workspace directory. Relative paths, symlink targets,
 nonregular or protected targets, and multiply linked modification targets are
 refused. Windows namespaces, alternate data streams, reserved device names,
-trailing-dot/space aliases and other unqualified path forms are refused.
+trailing-dot/space aliases and other unqualified path forms are refused. So is a
+new file whose name some file system treats as the name of an absent screened
+configuration file, for example `CONFIG.TOML` for `config.toml`, on every OS.
 
 Since 0.14.1, `Write` and `Edit` are also refused when any path component below
 the workspace root is `.git`, `.agents`, `.codex`, `.aws` or `.claude`, in any
