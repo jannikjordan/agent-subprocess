@@ -3,7 +3,7 @@
 Set AGENT_SUBPROCESS_LIVE_CODEX_AUTO_FILES to the absolute path of a signed-in
 Codex CLI, AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE to an empty scratch folder
 that Codex already trusts and AGENT_SUBPROCESS_CORE_PATH to a release build
-whose cell for this OS is open. See docs/verification.md#codex-file-change-scope.
+whose cell for this OS is open. See docs/evidence/approvals.md#codex-file-change-scope.
 
 Every turn is noted beside the workspace in <workspace>-turns.jsonl before it
 starts, so the hard stop counts across calls. A changed file that the row does

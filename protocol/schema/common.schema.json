@@ -735,7 +735,7 @@
       ]
     },
     "sdk_error_code": {
-      "description": "Reserved for the SDK, never sent by the core: an SDK whose control reserve filled before an awaited command_result arrived fails the await with it (docs/protocol.md, Interactive sessions).",
+      "description": "Reserved for the SDK, never sent by the core: an SDK whose control reserve filled before an awaited command_result arrived fails the await with it (docs/protocol/flow-control.md).",
       "const": "consumer_stalled"
     },
     "approval_mode": {

@@ -1,0 +1,93 @@
+# Run messages
+
+Encode one-shot run requests and interpret the terminal result.
+
+## Messages
+
+| Direction | Frame | Schema | Content |
+| --- | --- | --- | --- |
+| core to SDK, first | `hello` | [hello](../../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
+| SDK to core | `run` | [run](../../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
+| SDK to core | `list_providers` | [list-providers](../../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
+| SDK to core | `cancel` | [cancel](../../protocol/schema/cancel.schema.json) | No fields |
+| core to SDK | `event` | [event](../../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
+| core to SDK, last | `finished` | [finished](../../protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
+
+The frames of an [interactive session](sessions.md#interactive-sessions) are listed
+there.
+
+[`message.schema.json`](../../protocol/schema/message.schema.json) accepts any
+single frame. [`common.schema.json`](../../protocol/schema/common.schema.json)
+holds the shared types.
+
+### Run
+
+- The SDK assigns the run ID before it starts the core, so it can route events and
+  cancellation from the first moment.
+- The core echoes the ID in every event and in the result.
+- `prompt` is text: the SDK reads prompt files (a regular file, at most 1 MiB plus one
+  byte read, strict UTF-8) and the core never opens them.
+- `deadline_seconds` is the remaining budget when the SDK writes the frame; the core
+  counts it from its receipt of the complete request frame (see
+  [deadlines](deadlines.md#deadlines-and-cancellation)).
+- An SDK rejects a deadline that is not a finite number above zero with
+  `invalid_request` before it starts the core, because JSON cannot carry infinity or
+  NaN.
+
+The core validates the remaining request fields. Each failure produces a `finished` result, never a protocol error.
+
+| Field | Requirement |
+| --- | --- |
+| `cwd` | Existing working directory |
+| `model`, `effort` | Plain identifiers |
+| `prompt` | Nonempty UTF-8, at most 1 MiB, no NUL |
+| `permissions` | Profile supported on this host |
+
+## Retention and resume
+
+- `session` (opt-in feature `session`) is `ephemeral`, the default, or `persistent`.
+- An ephemeral run keeps no native session (Claude `--no-session-persistence`, Codex
+  `--ephemeral`).
+- A persistent run drops that flag so the CLI stores the session.
+- The result's `native_session_id` names it, also when the run failed or was cancelled
+  after the ID was observed.
+- Claude persistent runs also send `--system-prompt-snapshot off`, so each launch's own
+  restrictions apply.
+- `resume_session_id` continues such a session: it needs `persistent` and a lowercase
+  canonical UUID, otherwise `invalid_request` before any launch.
+- Claude gets `--resume <id>`; Codex gets every option of a fresh run, then `-C <cwd>`,
+  then `resume <id> -`, and each side is checked against its own help (`codex exec`,
+  `codex exec resume`, whose usage line must name that subcommand and its `SESSION_ID`).
+- A resumed run is held to its permission profile exactly like a fresh one.
+- The CLI looks the ID up in the selected provider's own session store.
+- When it reports at startup that it found no session with that ID, the run ends
+  `failed` with `session_not_found`; the same text later in a run, or naming another ID,
+  is an ordinary failure.
+- A UUID can exist in more than one store, so the core cannot tell whose ID it is:
+  callers bind each stored ID to the provider, account and workspace that created it and
+  resume only there.
+- A request that carries `resume_session_id` must send a string; `null` is
+  `invalid_request`.
+- A persistent Claude run reports the session ID from its first record, so a run refused
+  for its tools still returns it.
+- A provider without passing live evidence for sessions answers a persistent request
+  with `unsupported_setting` before any launch.
+
+## Example run
+
+```jsonl
+{"type":"hello","protocol":1,"core_version":"0.15.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
+{"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
+{"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
+{"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":3,"kind":"answer_delta","text":"Read","activity":null}
+{"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":4,"kind":"answer_snapshot","text":"Ready.","activity":null}
+{"type":"finished","result":{"run_id":"6f1c2a9e","provider":"claude","status":"succeeded","text":"Ready.","error":null,"native_session_id":"test-session","actual_model":"test-model","usage":{"output_tokens":2}}}
+```
+
+A cancelled run whose core writer queue overflowed:
+
+```jsonl
+{"type":"cancel"}
+{"type":"finished","result":{"run_id":"6f1c2a9e","provider":"codex","status":"cancelled","text":null,"error":{"code":"cancelled","message":"The run was cancelled."},"native_session_id":null,"actual_model":null,"usage":null},"truncated":true}
+```

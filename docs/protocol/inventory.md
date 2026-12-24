@@ -1,0 +1,70 @@
+# Provider inventory and model selection
+
+Discover providers, read their model catalogs and request CLI installation.
+
+## Model catalog extensions
+
+- A core advertising `model_catalog` accepts `include_models: true` on `list_providers`
+  for run inventory.
+- This defaults an omitted operation to `run`.
+- Auth and interactive inventory ignore the flag.
+- Each provider entry in a requested inventory carries either `models` (possibly empty)
+  or `model_catalog_error`.
+- Model entries include both picker `id` and launch selector `model`.
+
+- A core advertising `codex_model_aliases` accepts a Codex run with `"model_selector": {"family": "luna"}` in place of `model`.
+- The two fields are mutually exclusive.
+- Plain `model` always selects a literal.
+- Catalog refusal codes are carried in the terminal run error.
+- The optional `resolved_model` reports the selected family ID or the supplied literal.
+- An omitted field is valid for older cores and unresolved selections.
+
+## Provider inventory
+
+An inventory has no events. `finished.providers` always holds two entries,
+`codex` then `claude`, each with its own `error`, `limits` and
+`usage_status`. `resets_at` is an RFC 3339 UTC time or null.
+
+```jsonl
+{"type":"list_providers","include_usage":true,"deadline_seconds":15,"executables":{"codex":["/opt/tools/codex"]}}
+{"type":"finished","providers":[{"provider":"codex","executable":"/opt/tools/codex","version":"codex-cli 0.171.0","compatible":true,"auth_status":"signed_in","auth_source":"subscription","plan":"plus","limits":[{"kind":"session","used_percent":0.0,"resets_at":"2026-11-07T02:40:00+00:00","window_minutes":300}],"usage_status":"available","error":null},{"provider":"claude","executable":null,"version":null,"compatible":false,"auth_status":"unknown","plan":null,"limits":[],"usage_status":"unavailable","error":{"code":"cli_missing","message":"Install the requested official provider CLI."}}]}
+```
+
+- The `auth_source` hello feature advertises an optional `auth_source` member on
+  provider entries, one-shot run results and session results.
+- The only values are `"subscription"` and `"api_key"`.
+- Omission means there is no verified category.
+- Older SDKs ignore the member.
+- No request option is required.
+
+### Executable overrides
+
+- `run.executable` and `list_providers.executables` keep the semantics of the Python
+  `executables` option: an absolute executable path, optionally followed by fixed
+  launcher arguments, as a list.
+- The core passes the list directly to the OS, never through a shell, and appends the
+  provider arguments.
+- On Windows the executable must be a native `.exe`.
+- Without an override the core runs discovery on its own trusted environment.
+
+### Install CLI
+
+- A core that advertises `install_cli` in hello accepts one `install_cli` request with
+  `operation_id`, `provider`, `deadline_seconds` and optional `custom_executable`.
+- SDKs set `custom_executable` when the caller configured an override.
+- A request grants consent to execute the fixed installer recipe.
+- The SDK may send `cancel` while the operation runs.
+
+- The core returns one `finished.install_cli` result with the same identity.
+- An `installed` result includes the verified `destination` and the matching `selected`
+  path and version.
+- An `error` result includes a typed error.
+- `installer_selection_mismatch` carries a verified destination and, when one could be
+  selected, ordinary discovery's path and version.
+- `installer_unavailable` includes the official setup URL and a remedy.
+- The installer result carries no subprocess output.
+
+Negotiated auth inventory may include `operation_facts_v1.install_cli`
+with the bootstrap source, setup URL, unavailability reason and remedy.
+Installer availability is independent of the installed CLI's status.
+[Installer schema](../../protocol/schema/install-cli.schema.json)

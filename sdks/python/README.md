@@ -4,70 +4,138 @@ Run the installed Codex and Claude Code CLIs from Python with one
 asynchronous client. The package is the `agent_subprocess` import of the
 `agent-subprocess` distribution.
 
-Run one prompt, stream its output or open a multi-turn chat with tool
-activity and approvals. Interactive chat can use native session history
-or run as an ephemeral session.
+Run one prompt, stream its output or open a multi-turn chat with tool activity and approvals.
+Interactive chat can use native session history or run as an ephemeral session.
 
-Every operation runs on `agent-subprocess-core`, a program written in Rust.
-Install the platform wheel from a
-[GitHub release](https://github.com/jannikjordan/agent-subprocess/releases),
-which includes it. A source or Git install has no core, so operations that need it return
-`core_error`. Build one and set
-`AGENT_SUBPROCESS_CORE_PATH` to its absolute path, as the
-[install guide](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/versioning.md#install-from-source)
-describes. The [project README](https://github.com/jannikjordan/agent-subprocess#readme)
-has a quick start, and the
-[session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
-describes the API behavior.
+## Install and run
 
-Use the client to check account status and sign out. Codex supports device
-code sign-in. Claude Code supports browser sign-in on qualified Linux,
-macOS and Windows desktops. Check `gui_sign_in` with
-`ProviderInfo.feature_status(operation="auth")` before offering the Claude
-browser flow. Claude also supports terminal sign-in. On Linux x86-64 and
-macOS arm64, `Client.install_cli()` runs the official installer.
-[CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/integration.md#install-the-provider-cli)
-Native workspace trust inspection, grant and revoke are available for both
-providers on Linux, macOS and Windows.
-[Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#host-authentication)
-[Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#workspace-trust-operations)
+Python 3.11 or newer, no Python dependencies.
 
-Claude can run with only the app's own MCP tools, in one-shot runs and in
-sessions, with an app supplied system prompt.
-[App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#app-tools)
-Chat turns report typed token usage, restricted runs accept PNG and JPEG
-images, and a usage guard can refuse a run when the subscription limit
-is nearly used up.
-[Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/providers.md#feature-support)
+| Platform | Release wheels |
+| --- | --- |
+| macOS | Apple Silicon |
+| Linux | x64 and arm64 |
+| Windows | x64 and arm64 |
 
-Requests for structured output, task reports or explicit answer deltas can
-raise `RunSettingError` at operation entry, before a handle, event or core
-process exists. Catch around `await client.run(...)` or the
-`async with client.start(...)` block.
-The error names the feature, why it is excluded and the settings or build
-that enables it. `ProviderInfo.feature_status(...)` checks static schema,
-report and delta eligibility for a selected permission and session mode without a subprocess.
-Installation and runtime checks still happen when a run starts.
-`RunRequest.answer_deltas` defaults to `False`. Explicit `True` works for the
-Claude routes with live evidence (macOS `prompt_only` and `workspace_read`,
-Linux and Windows `prompt_only`) and is unavailable for clean Codex. Default Claude
-streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
+1. Install the matching wheel from a [GitHub release](https://github.com/jannikjordan/agent-subprocess/releases).
+   It bundles `agent-subprocess-core`, written in Rust, which runs every operation.
+   Example for macOS on Apple Silicon:
 
-See the [structured output](../../docs/session-contract.md#structured-output)
-and [task report](../../docs/session-contract.md#task-reports) contracts for
-combinations and limits. Claude task reports are available on macOS for
-fresh ephemeral, fresh persistent and resumed `prompt_only` runs. Codex
-reports are available on fresh ephemeral `prompt_only` runs. Check a
-selection with `feature_status()`.
+   ```sh
+   python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
+   ```
 
-Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
-(Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
-[MIT license](LICENSE) applies.
+2. [Install and sign in to a provider CLI](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/setup.md).
+3. Save this example as `hello_agent.py`:
+
+```python
+import asyncio
+from pathlib import Path
+from agent_subprocess import Client, Prompt, RunRequest
+
+request = RunRequest(
+    provider="codex",
+    cwd=Path.cwd(),
+    prompt=Prompt.text("Explain in one sentence what a job queue does."),
+    deadline_seconds=60,
+)
+result = asyncio.run(Client().run(request))
+if result.error:
+    raise SystemExit(f"{result.error.code}: {result.error.message}")
+print(result.text)
+```
+
+Run it from a trusted directory:
+
+```console
+$ python hello_agent.py
+A job queue holds tasks until a worker is ready to process them.
+```
+
+The answer wording varies.
+
+A source or Git install has no core. Operations that need it return `core_error`.
+
+1. Build the core.
+2. Set `AGENT_SUBPROCESS_CORE_PATH` to its absolute path.
+
+See the [install guide](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/install-and-pin.md#install-from-source).
+
+The [project README](https://github.com/jannikjordan/agent-subprocess#readme) has a quick start.
+The [request contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/requests.md#request) describes API behavior.
+
+## Account and host operations
+
+| Operation | Support |
+| --- | --- |
+| Account status and sign-out | Client operations |
+| Codex sign-in | Device code |
+| Claude Code sign-in | Terminal, or browser on qualified Linux, macOS and Windows desktops |
+| `Client.install_cli()` | Official installer on Linux x86-64 and macOS arm64 |
+| Native workspace trust inspection, grant and revoke | Both providers on Linux, macOS and Windows |
+
+Before offering Claude browser sign-in, check `gui_sign_in` with
+`ProviderInfo.feature_status(operation="auth")`.
+
+- [CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/setup.md#install-the-provider-cli)
+- [Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/host-auth.md#host-authentication)
+- [Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/workspace-trust.md#workspace-trust-operations)
+
+## Tools, usage and images
+
+| Feature | Behavior |
+| --- | --- |
+| [App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/app-tools.md#app-tools) | Claude one-shot runs and sessions with only the app's own MCP tools and an app-supplied system prompt |
+| Chat turns | Typed token usage |
+| Restricted runs | PNG and JPEG input |
+| Usage guard | Can refuse a run when the subscription limit is nearly used up |
+
+[Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/support-table.md#feature-support)
+
+## Output and reports
+
+Structured output, task reports and explicit answer deltas can raise
+`RunSettingError` at operation entry, before a handle, event or core process exists.
+
+1. Check static eligibility with `ProviderInfo.feature_status(...)` for the selected permission and session mode, without a subprocess.
+2. Catch `RunSettingError` around `await client.run(...)` or the whole `async with client.start(...)` block.
+
+At run start, installation and runtime checks still happen.
+
+The error names the feature, why it is excluded and the settings or build that enables it.
+
+| Selection | Support |
+| --- | --- |
+| `RunRequest.answer_deltas=False` (default) | Default Claude streaming is unchanged |
+| Explicit `True`, macOS Claude | Live evidence for `prompt_only` and `workspace_read` |
+| Explicit `True`, Linux and Windows Claude | Live evidence for `prompt_only` |
+| Explicit `True`, clean Codex | Unavailable |
+| Claude task reports | macOS, fresh ephemeral, fresh persistent and resumed `prompt_only` |
+| Codex task reports | Fresh ephemeral `prompt_only` |
+
+Check a selection with `feature_status()`. For combinations and limits:
+
+- [Delta contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/results-and-events.md#answer-deltas)
+- [Structured output](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/structured-output.md#structured-output)
+- [Task reports](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/reports.md#task-reports)
+
+The [MIT license](LICENSE) applies.
+
+## Configured runs
 
 Configured ephemeral runs support manual approvals, native answer deltas and
-`auto_deny` for Claude and Codex on macOS, Linux and Windows. Claude also
-supports `auto_approve` for eligible workspace file tools, Codex for new files and
-edits inside the workspace. Codex requires a workspace the CLI already trusts.
-Check eligibility with `list_providers(operation="run")` and
-`ProviderInfo.feature_status(operation="run", permissions="user_cli")`.
-[Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/configured-runs.md)
+`auto_deny` for both providers on macOS, Linux and Windows.
+
+⚠️ Every Codex configured run requires a workspace the CLI already trusts.
+
+| Provider | `auto_approve` scope |
+| --- | --- |
+| Claude | Eligible workspace file tools |
+| Codex | New files and edits inside the workspace. |
+
+Check eligibility:
+
+1. Call `list_providers(operation="run")`.
+2. Check `ProviderInfo.feature_status(operation="run", permissions="user_cli")`.
+
+[Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/configured-runs.md)

@@ -1,0 +1,59 @@
+# Claude
+
+How the core launches Claude Code and checks its permissions.
+
+## Claude Code
+
+Print mode takes text input, `--model` and `--effort`. Available effort levels depend on model and CLI version. Inspect the final `result` event alongside the process exit status.
+
+### Restricted profiles
+- In `prompt_only` and `workspace_read`, Claude starts in safe and restricted modes with
+  MCP and approval prompts disabled.
+- The adapter checks the capability report at session startup.
+- With Claude Code 2.1.351 (2026-12-18), `--restricted` also skipped `CLAUDE.md`.
+- When a clean run needs instructions from a trusted file, include them in the request
+  prompt.
+
+| Profile | Native tools |
+| --- | --- |
+| `prompt_only` | No built-in tools |
+| `workspace_read` | `Read`, `Glob`, `Grep` within the working directory |
+
+- The live fixture read returned only the approved workspace marker and a fixture
+  project hook did not run.
+- The live CLI reported `claude-haiku-5-5` for the `haiku` alias.
+
+### Interactive launch and events
+
+- Stream-json output can contain `keep_alive` lines, which both decoders
+  ignore.
+- Interactive `user_cli` sessions use `--print` with `stream-json` for both
+  input and output, `--include-partial-messages`, and the selected
+  `--permission-mode`. The core routes approvals over stdio with
+  `--permission-prompts host --permission-prompt-tool stdio`.
+  The CLI loads normal settings and workspace configuration.
+- In interactive sessions, Claude ends an interrupted turn with
+  `aborted_streaming` during text generation or `aborted_tools` during tool
+  execution. Both map to `interrupted`.
+  [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
+
+### Retention
+
+| Session | Native flags |
+| --- | --- |
+| Ephemeral | `--no-session-persistence` |
+| Persistent | Omit `--no-session-persistence`, add `--system-prompt-snapshot off` |
+| Resume | Add `--resume <id>` with the same restrictions |
+
+Each persistent turn uses the system prompt of its own launch.
+
+- Claude finds a session from any project directory and emits no record naming the
+  original directory before the prompt, so the library does not check the workspace of a
+  resumed session.
+- An unknown ID gives one `result` record with `No conversation found with session ID`.
+- Leave login with the official binary. For hosted use, check the intended
+  authentication and deployment model against Anthropic's terms.
+
+[Programmatic Claude Code](https://code.claude.com/docs/en/headless)
+[CLI reference](https://code.claude.com/docs/en/cli-reference)
+[Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)

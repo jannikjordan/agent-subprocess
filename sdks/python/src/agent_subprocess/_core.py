@@ -1,7 +1,7 @@
 """Run one operation on the core: locate it, start it and speak protocol 1.
 
 One `CoreTransport` runs one operation on one core process. Its parts
-follow docs/protocol.md: the resolver (`resolve_core`), the launch
+follow docs/protocol/transport.md and docs/protocol/deadlines.md: the resolver (`resolve_core`), the launch
 (`_spawn`), the single stdin writer (`_write`), the handshake (`_on_hello`),
 the stdout reader (`_read`) and the decision (`decide`), which alone turns
 the recorded facts into an outcome, watchdog included. Every path, internal
