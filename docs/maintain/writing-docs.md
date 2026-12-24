@@ -37,7 +37,9 @@ docs/
 | Rule | Limit |
 | --- | --- |
 | Sentence | One idea, under 20 words |
-| Paragraph | At most 3 sentences |
+| Paragraph or list item | At most 45 words |
+| Paragraph or list item | At most 3 sentences |
+| Table cell | At most 25 words |
 | Table cell | A few words, no paragraphs |
 | Guide page | Under 900 words |
 | Reference page | Under 2,000 words |
