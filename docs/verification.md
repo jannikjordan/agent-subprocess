@@ -909,6 +909,10 @@ L11 had failed on Linux: the run ended although the patch was right.
 
 Each row marked "Pass" ran once with the expected card. L3 passed five more times on Linux.
 
+The fix for #338 was also checked on Linux without a turn: during an open run, the
+Codex sandbox held its empty folders in the workspace for 2 seconds. The core of
+0.14.0 ended the run, the core with the fix did not.
+
 L10 tests the write that Codex repeats without its sandbox. It passed on macOS only:
 
 - On Linux, the row ran in a user namespace in which `/` and `/home` belong to
