@@ -72,6 +72,7 @@ fake-core read:
     s at most), so a core that outlives the bound fails the case instead of passing by
     expiry.
   - Every spawned handshake failure checks it.
+
 ### Settlement fields
 
 | `settle` member | Values or meaning |
@@ -83,17 +84,21 @@ fake-core read:
 | `once` | Settled exactly once |
 
 Match the arm to its cause's trace record. The kill can follow much later during pending launch.
+
 - `within_watchdog` checks result arrival within `watchdog_seconds` (or 30 s) plus runner scheduling slack of the arming event.
 - For a partly written request, measure from observed stdin abort. Settlement depending on drained stdin cannot hang until the test timeout.
-  - The runner checks the order trigger, arm, expiry, settlement: the arm is at its
-    trigger's instant (for the deadline, the deadline itself, even when its timer ran
-    late), and the expiry exactly one watchdog period after the arm.
-  - `late_reply: refused` follows a `wait_for_file` that precedes a late `finished`.
-  - On POSIX fake-core's `write_failed` record must show `BrokenPipe` for that emit; on
-    Windows the runner must have seen the SDK terminate the core before the release.
-  - Either way the operation does not settle a second time.
-  - A runner holds the processes at the barriers a scenario sets and fails a case whose
-    SDK settled at another point.
+- The runner checks the order trigger, arm, expiry, settlement: the arm is at its
+  trigger's instant (for the deadline, the deadline itself, even when its timer ran
+  late), and the expiry exactly one watchdog period after the arm.
+- `late_reply: refused` follows a `wait_for_file` that precedes a late `finished`.
+- On POSIX fake-core's `write_failed` record must show `BrokenPipe` for that emit; on
+  Windows the runner must have seen the SDK terminate the core before the release.
+- Either way the operation does not settle a second time.
+- A runner holds the processes at the barriers a scenario sets and fails a case whose
+  SDK settled at another point.
+
+### Other checks
+
 - `transport_events` lists the event kinds the transport layer handed to
   its sink, finished included. A frame after `finished` never shows.
 - `truncation` says how many live events the public stream kept before the
@@ -118,6 +123,7 @@ Match the arm to its cause's trace record. The kill can follow much later during
 | `touch_on_sdk_abort` | Create file after SDK aborts stdin, after cancel readiness file appears; scenario resumes reading only after abort. |
 | `watchdog_seconds` | Shorten 30 second watchdog. |
 | `consume` | Same as other cases. |
+
 - `hold_frame_until_exit` makes the runner keep draining the core's stdout and deliver
   `hello` and live events as usual, and hold only the complete terminal `finished` frame
   at the validation boundary.
@@ -135,7 +141,7 @@ Match the arm to its cause's trace record. The kill can follow much later during
   before `hello`.
 - The runner keeps the normal launch budget until the SDK has attached the core and the
   runner has observed the named file relative to the scenario.
-- It then replaces the operation deadline.
+- At that file observation, the runner replaces the operation deadline.
 - A case can specify only one of `deadline_after_started` and `deadline_after_file`.
 
 ## Coverage

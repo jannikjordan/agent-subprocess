@@ -4,8 +4,7 @@ Use the same feature and timing contract in each language SDK.
 
 - The Python SDK uses this runner contract.
 - The planned C# and Node.js runners will use it as well.
-- The protocol guide defines fixtures, routing, confinement, outcome accounting, run
-  lifecycle checks, CI triggers, size limits, API differences and prompt files.
+- See [conformance cases](conformance.md) for fixtures, [runners](runners.md) for confinement and outcome accounting, and [session vectors](session-vectors.md) for lifecycle checks and API differences.
 - [Protocol conformance suite](conformance.md#conformance-suite)
 
 ## Feature vocabulary
@@ -52,7 +51,7 @@ Use the same feature and timing contract in each language SDK.
 - Claude D's fake route uses the existing confined debug fixture hook, the producer
   barrier and calibrated timing observer.
 - The production evidence table enables only the verified Claude routes listed in the
-  [provider guide](../reference/results-and-events.md#provider-delta-support).
+  [provider delta support](../reference/results-and-events.md#provider-delta-support).
 - Clean Codex delta requests remain refused.
 - Claude report qualification is recorded in the [provider report support](../reference/reports.md#provider-report-support).
 

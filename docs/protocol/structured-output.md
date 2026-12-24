@@ -66,7 +66,7 @@ Other keywords, references and formats are outside the subset.
 ## Task reports
 
 - The SDK may send `reports` after a hello that lists that feature.
-- It declares 1-16 milestone types, each with 1-16 required fields typed `string`,
+- The `reports` field declares 1-16 milestone types, each with 1-16 required fields typed `string`,
   `number`, `integer` or `boolean`.
 - Names match `[A-Za-z][A-Za-z0-9_]{0,63}`.
 - A run selects at most one of `output_schema`, `reports` and `answer_deltas=true`.

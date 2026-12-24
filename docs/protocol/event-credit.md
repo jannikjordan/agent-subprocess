@@ -2,6 +2,18 @@
 
 Negotiate a bounded event window and validate the terminal command barrier.
 
+```mermaid
+sequenceDiagram
+    participant SDK
+    participant Core
+    SDK->>Core: open_session with event_window
+    Core-->>SDK: session_event
+    SDK->>Core: event_credit after consumption
+    Core-->>SDK: commands_done
+    Core-->>SDK: remaining events
+    Core-->>SDK: finished
+```
+
 ## Negotiated interactive event credit
 
 - A core lists `interactive_event_credit` in `hello.features`.
@@ -64,11 +76,11 @@ On public consumption the SDK sends credit through its sole stdin writer.
 - Iteration merges FIFO heads by wire sequence.
 - Oversized rejected receipts replace only `error.message` with `The command was rejected.` after final sequence assignment.
 - Identity, outcome, code and reason remain intact.
-- A remaining violation is a core framing failure.
+- A receipt still oversized after message replacement is a core framing failure.
 - SDKs reject oversized receipts before settling waiters.
 - Confirmed title writes use 256 independent permits, reserved before native dispatch
   and released after writing titles.
-- Saturation rejects the command with `cancelled/event_backlog_full`; command permits
+- Title permit saturation rejects the command with `cancelled/event_backlog_full`; command permits
   end after receipt writes.
 
 ## Terminal command barrier
@@ -81,13 +93,18 @@ flushes queued receipts, then emits exactly one priority barrier:
 {"type":"commands_done","session_ref":"s1","provider":"codex","last_sequence":18,"ordinary_count":2,"close_id":null,"status":"failed","error_code":"provider_error"}
 ```
 
-- All fields are required.
-- The barrier consumes no sequence.
-- `last_sequence` is the preceding event sequence, 0 through unsigned 64-bit maximum.
-- `ordinary_count` is the independently recorded admitted ordinary command prefix,
-  including a command-limit rejection, from 0 through 16,385.
-- `close_id` is the separately admitted priority close ID or null.
-- Status and error code use the session enums; error is null exactly for `closed`.
+All fields are required. The barrier consumes no sequence.
+
+| Field | Range | Meaning |
+| --- | --- | --- |
+| `type` | `commands_done` | Terminal receipt barrier |
+| `session_ref`, `provider` | Session identity | Match open operation |
+| `last_sequence` | 0 to unsigned 64-bit maximum | Preceding event sequence |
+| `ordinary_count` | 0-16,385 | Independently recorded admitted ordinary command prefix, including command-limit rejection |
+| `close_id` | Command ID or null | Separately admitted priority close |
+| `status` | Session enum | Terminal status |
+| `error_code` | Session error enum or null | Null exactly for `closed` |
+
 - The SDK checks identity, sequence, the exact receipt set for that prefix and priority
   close, and terminal consistency.
 - Unadmitted commands racing provider exit may remain unanswered; missing admitted

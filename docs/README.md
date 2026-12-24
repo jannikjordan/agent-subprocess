@@ -116,6 +116,7 @@ $ python examples/python/analysis_job/minimal.py
 | Deliver run events and usage | [Run events and ordering](protocol/events.md) |
 | Implement deadlines, cancellation and watchdog | [Deadlines and cancellation](protocol/deadlines.md) |
 | Open and drive interactive sessions | [Interactive sessions](protocol/sessions.md) |
+| Check store location and mode attestation | [Session attestation](protocol/session-attestation.md) |
 | Decode interactive event kinds | [Interactive events](protocol/session-events.md) |
 | Handle approval requests and replies | [Approval messages](protocol/approvals.md) |
 | Bound session queues and drain safely | [Session flow control](protocol/flow-control.md) |

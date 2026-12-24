@@ -47,6 +47,9 @@ Steps can:
 - Read and check stdin; emit JSON records whole, repeated or split into byte chunks; write raw stdout or stderr.
 - Sleep, ignore SIGTERM, close stdio, hold a file lock, write its PID to a file, start a new session.
 - End its main thread while another thread runs (Linux), wait for a file, record whether a file descriptor is open, spawn a grandchild sharing output pipes.
+
+Other scenario fields and records:
+
 - An `account` section can run `before` steps ahead of its answer, for example to start
   such a helper during a probe.
 - `expect_argv` checks the received arguments; in `equals`, `{cwd}` stands for the
@@ -77,7 +80,8 @@ The fake bounds work to fail mistaken scenarios before exhausting memory.
 | Generated string or raw write | 16 MiB |
 | Expanded text per emitted record | 64 MiB |
 | Repeated records per step | 100,000 |
-- It checks a size before allocating.
+
+- The fake checks a size before allocating.
 - A step over a limit is a failed assertion.
 - Paths a scenario names (`touch`, `wait_for_file`, `hold_lock`, `write_pid`, `observe`)
   must be relative and stay inside the scenario's directory, including after resolving

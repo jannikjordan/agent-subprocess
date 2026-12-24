@@ -2,11 +2,20 @@
 
 Send host authentication operations and interpret their progress and results.
 
+Example device sign-in with synthetic challenge data:
+
+```jsonl
+{"type":"auth","auth_id":"id","provider":"codex","action":"sign_in","method":"device","deadline_seconds":10}
+{"type":"auth_event","auth_id":"id","provider":"codex","action":"sign_in","sequence":1,"kind":"started","data":{}}
+{"type":"auth_event","auth_id":"id","provider":"codex","action":"sign_in","sequence":2,"kind":"device_challenge","data":{"url":"https://auth.openai.com/codex/device","code":"ABCD-1234"}}
+{"type":"finished","auth":{"auth_id":"id","provider":"codex","action":"sign_in","outcome":"succeeded","status":"signed_in_eligible","plan":"plus","error":null,"cancellation":null}}
+```
+
 - The SDK requires `auth` in `hello.features` before sending an auth request or an auth
   inventory.
 - The initial `auth` frame identifies its `auth_id`, `provider` and `action` (`status`,
   `sign_in` or `sign_out`).
-- It carries `deadline_seconds` and may override the executable.
+- The `auth` frame carries `deadline_seconds` and may override the executable.
 - Sign-in also requires `method` (`browser`, `device`, `gui` or `terminal`).
 - Authentication rejects executable argument prefixes.
 - The route check can refuse a method before starting a CLI.
@@ -23,7 +32,7 @@ Send host authentication operations and interpret their progress and results.
   `feature_checks.auth`.
 - A core advertising `claude_gui_auth` also includes `operation_facts_v1.gui_sign_in` on
   opt-in auth inventory.
-- It contains a nullable `reason`.
+- The GUI sign-in entry contains a nullable `reason`.
 - A null reason means the Claude candidate passed preflight, with browser and callback
   checks deferred.
 - On macOS, if the desktop access check fails, inventory reports `desktop_unavailable`
@@ -40,6 +49,7 @@ Send host authentication operations and interpret their progress and results.
 - Both Claude launch events carry an empty `data` object.
 - `gui_started` follows confirmed child launch.
 - The CLI's standard handles are separate from the protocol transport.
+
 The core can send a keepalive while waiting.
 
 ```jsonl
@@ -50,7 +60,7 @@ The core can send a keepalive while waiting.
   disconnected stdout reader.
 - The last line has type `finished` with an `auth` member, exclusive of the run,
   inventory, session and trust result members.
-- It repeats the auth identity and carries `outcome`, `status`, `plan`, `error` and
+- The terminal `auth` result repeats the auth identity and carries `outcome`, `status`, `plan`, `error` and
   `cancellation`.
 - See the [request and result schema](../../protocol/schema/auth.schema.json) and the
   [event schema](../../protocol/schema/auth-event.schema.json).
@@ -71,19 +81,18 @@ The core can send a keepalive while waiting.
 
 ## Claude GUI cleanup and verification
 
-- For Claude GUI sign-in, unsafe cleanup takes precedence over invalid input,
-  cancellation and deadlines.
-- The core returns `auth_cleanup_unsafe` with an unknown account and skips verification.
-- The core retains ownership and the store claim while it continues cleanup after
-  reporting that result.
-- With safe cleanup, invalid input wins over cancellation, which wins over the deadline.
-- After confirmed launch the core reads fresh status on a separate verification budget
-  even if the operation was interrupted.
-- It reports an ineligible account as `subscription_required`, unreadable status as
-  `auth_check_failed`, and a verified signed-out account as `auth_terminal_required`
-  when no interruption wins.
-- A fresh probe also runs if the Unix exec gate opened before the launch could be
-  confirmed.
-- Timeout results retain `timed_out` even if status verifies an eligible account.
-- A watchdog result always has unknown status.
-- Timeout guidance depends on whether the SDK validated `gui_started`.
+For Claude GUI sign-in, apply these outcomes in order:
+
+| Situation | Result |
+| --- | --- |
+| Unsafe cleanup | `auth_cleanup_unsafe`, unknown account, skip verification; core retains ownership and claim while continuing cleanup. |
+| Safe cleanup, invalid input | `invalid_request` |
+| Safe cleanup, cancellation | `cancelled` |
+| Safe cleanup, deadline | `timed_out` even if status verifies an eligible account |
+| No interruption wins, ineligible account | `subscription_required` |
+| No interruption wins, unreadable status | `auth_check_failed` |
+| No interruption wins, verified signed-out account | `auth_terminal_required` |
+
+After confirmed launch, read fresh status on a separate verification budget even if interrupted. A fresh probe also runs if the Unix exec gate opened before launch confirmation.
+
+A watchdog result always has unknown status. Timeout guidance depends on whether the SDK validated `gui_started`.

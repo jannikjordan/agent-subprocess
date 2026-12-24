@@ -42,7 +42,7 @@ authorizes something it could not show.
 - The core filters native decisions and omits policy amendments.
 - If the requirements or transport checks leave scope uncertain, or the request has
   missing, ambiguous or extra permission scope, the preview is incomplete.
-- The core offers `decline` and includes `cancel` if Codex offered it.
+  The core then offers only `decline`, and `cancel` if Codex offered it.
 - [CLI session flags](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/config/src/loader/mod.rs#L465-L470), [managed feature
   precedence](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/config/managed_features.rs#L193-L206), [transport
   filtering](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/transport.rs#L184-L205).

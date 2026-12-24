@@ -13,7 +13,7 @@ import ci_changes  # noqa: E402
 NONE = {"node": False, "dotnet": False, "packaging": False}
 SDKS = {"node": True, "dotnet": True, "packaging": False}
 
-# One row per rule of docs/protocol/runners.md: path, then the flags it sets.
+# One row per rule of scripts/ci_changes.py: path, then the flags it sets.
 TABLE = (
     ("README.md", NONE),
     ("docs/protocol.md", NONE),

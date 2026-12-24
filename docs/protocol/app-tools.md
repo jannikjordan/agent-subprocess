@@ -2,6 +2,18 @@
 
 Implement the app-owned MCP tool profile and tool inventory on the wire.
 
+```jsonl
+{"type":"run","run_id":"synthetic","provider":"claude","cwd":"/w","prompt":"Fixture","permissions":"app_tools","deadline_seconds":1,"app_tools":{"command":"/synthetic/server","allowed_tools":["ping"]}}
+```
+
+| Feature bit | Field | Limit or scope |
+| --- | --- | --- |
+| `app_tools` | `app_tools` | 64 KiB serialized; ephemeral Claude runs |
+| `app_tools_multi_server` | `app_tools.servers` | Ordered server configurations |
+| `app_tools_system_prompt` | `system_prompt` | 1 byte to 16 KiB UTF-8 |
+| `interactive_app_tools` | `open_session` with `app_tools` | Requires `interactive` and `interactive_ephemeral` |
+| `tool_inventory` | `tool_inventory: true` | Run event and optional result inventory |
+
 - A core that implements the app profile advertises `app_tools` in `hello.features`.
 - Require it before sending a run with `permissions: "app_tools"` and `app_tools: {command, args, allowed_tools, native_tools}`.
 - The latter two lists refer to the unqualified app MCP tool names and exact native tool
@@ -17,7 +29,7 @@ Implement the app-owned MCP tool profile and tool inventory on the wire.
 - The array preserves startup order.
 - The top-level native allowlist applies only to runs.
 - Each server config supplies its own command, args and tool allowlist.
-- Both inventory operations report a separate `app_tools_multi_server` eligibility
+- Run and interactive inventory report a separate `app_tools_multi_server` eligibility
   entry.
 
 ## System prompt
@@ -28,7 +40,7 @@ Implement the app-owned MCP tool profile and tool inventory on the wire.
 - A malformed value returns `invalid_request`.
 - Any other permission profile returns `unsupported_setting`.
 - The field replaces Claude's default system prompt, and no frame repeats it.
-- Both inventory operations report a separate `app_tools_system_prompt` eligibility
+- Run and interactive inventory report a separate `app_tools_system_prompt` eligibility
   entry.
 
 ## Tool events
@@ -65,7 +77,7 @@ Implement the app-owned MCP tool profile and tool inventory on the wire.
   `declined`.
 - Session state reports `approval_mode: "ask"`.
 - No approval frames are emitted.
-- Both event shapes include `server` for named configurations.
+- The run `app_tool` event and the session `tool_call` event include `server` for named configurations.
 - The single `AppToolsConfig` form omits it and registers its server as `app`.
 - An interactive provider inventory reports the eligibility of this profile in
   `feature_checks.interactive.app_tools` with `problem` and `minimum_version`.
@@ -84,4 +96,4 @@ Implement the app-owned MCP tool profile and tool inventory on the wire.
 - Claude `app_tools` runs report MCP inventory from `mcp_status` before the prompt.
 - Other Claude runs use the inventory in `system/init` for reporting only, just after
   the prompt.
-- Both event kinds use the ordinary run event sequence and truncation rules.
+- `app_tool` and `tool_inventory` events use the ordinary run event sequence and truncation rules.

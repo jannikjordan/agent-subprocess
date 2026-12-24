@@ -2,13 +2,45 @@
 
 Check wire compatibility and gate opt-in fields on the core feature list.
 
+| Feature | Request field | Opt-in core values | Rules |
+| --- | --- | --- | --- |
+| `reports` | `reports` | `report` event kind and member on any event | [Reports](structured-output.md#task-reports) |
+| `output_schema` | `output_schema` | `structured_output`, `output_invalid` | [Schema](structured-output.md) |
+| `session` | `resume_session_id` | `session_not_found`, `session_busy` | [Run retention](run.md#retention-and-resume) |
+| `run_usage` | `run_usage: true` | `usage` event, terminal `usage_summary` | [Usage](events.md#run-usage) |
+| `max_turns` | `max_turns` | `limit_unsupported`, `limit_turns`, `limits_hit`, `partial_text` | [Turn limit](run-limits.md#native-turn-limit) |
+| `answer_deltas` | `answer_deltas: true` | Existing answer delta events | [Deltas](#answer-deltas) |
+| `interactive` | `open_session` | Session frames, commands and interactive codes | [Sessions](sessions.md) |
+| `interactive_ephemeral` | `session: "ephemeral"` | Ephemeral session | [Retention](sessions.md#ephemeral-sessions) |
+| `interactive_permission_modes` | Elevated approval mode | Mode attestation | [Modes](#interactive-feature-bits) |
+| `turn_usage` | Interactive operation | Optional `usage_summary` | [Events](session-events.md) |
+| `auth` | `auth` or auth inventory | Auth progress and result | [Auth](auth.md) |
+| `claude_gui_auth` | `method: "gui"` | `gui_started`, GUI eligibility | [Auth](auth.md) |
+| `operation_facts_v1` | `operation_facts_v1: true` | Structured operation facts | [Auth inventory](auth.md#authentication-inventory) |
+| `install_cli` | `install_cli` | Installer result | [Installation](inventory.md#install-cli) |
+| `run_user_cli` | `permissions: "user_cli"` | Configured run support | [Configured runs](../reference/configured-run-behavior.md) |
+| `usage_headroom` | `max_used_percent` | `usage_readings`, guard errors | [Limits](run-limits.md) |
+| `image_input` | `images` | Image cleanup error | [Limits](run-limits.md) |
+| `interactive_event_credit` | `event_window` | Credit protocol and command barrier | [Credit](event-credit.md) |
+| `interactive_app_tools` | App-only `open_session` | App tool session events | [App tools](app-tools.md) |
+| `app_tools_multi_server` | `app_tools.servers` | Named server events | [App tools](app-tools.md) |
+| `app_tools_system_prompt` | `system_prompt` | App system prompt support | [App tools](app-tools.md) |
+| `workspace_trust` | `workspace_trust` | Trust result | [Trust](workspace-trust.md) |
+| `approval_policy` | `approval_policy` | Explicit policy support | [Approvals](approvals.md) |
+| `native_tools` | `native_tools`, `artifact_dir` | Native tool refusals, artifacts | [Native tools](native-tools.md) |
+| `tool_inventory` | `tool_inventory: true` | Tool inventory event and result | [App tools](app-tools.md#tool-inventory) |
+| `app_tools` | `permissions: "app_tools"` | App tool events | [App tools](app-tools.md) |
+| `auth_source` | No request option | Optional `auth_source` | [Inventory](inventory.md#provider-inventory) |
+| `model_catalog` | `include_models: true` | Models or catalog error | [Inventory](inventory.md) |
+| `codex_model_aliases` | `model_selector` | `resolved_model`, model errors | [Inventory](inventory.md) |
+
 ## Versioning
 
-- `hello.protocol` carries the protocol major version. This page and the
+- `hello.protocol` carries the protocol major version. These protocol pages and the
   schemas describe version 1. The schema IDs end in `/v1/`.
 - Within a major version, changes only add optional fields.
   - Readers ignore fields they do not know.
-  - Removing or retyping a field, or changing a rule on this page, needs a new major
+  - Removing or retyping a field, or changing a rule in the protocol pages (`docs/protocol/`), needs a new major
     version.
   - These rules apply from the first release of protocol version 1.
 - The core, the protocol and every SDK release together under one version number, and
@@ -20,44 +52,12 @@ Check wire compatibility and gate opt-in fields on the core feature list.
   - The core lists the request features it implements on the wire in `hello.features`.
   - The SDK sends an opt-in request field only if `hello.features` lists its feature. The core sends opt-in values only when the request carried its field.
 
-| Feature | Request field | Opt-in core values |
-| --- | --- | --- |
-| `reports` | `reports` | `report` event kind and member on any event |
-| `output_schema` | `output_schema` | `structured_output`, `output_invalid` |
-| `session` | `resume_session_id` | `session_not_found`, `session_busy` |
-
 - An SDK treats an unsolicited opt-in value as a frame error.
 - The core always sends `hello.features`.
 - Inventory `features` needs no request opt-in.
-- The core omits it when the entry has no verified features.
+- The core omits inventory `features` when the entry has no verified features.
 - Requests without opt-in fields see the same statuses, codes, events, result fields
   and provider arguments as before.
-
-## Run usage
-
-- The SDK adds `run_usage:true` to a run request when `hello.features` lists
-  `run_usage`.
-  - The core then may send `event.kind="usage"` and `finished.result.usage_summary`.
-  - The usage event requires `usage_summary` and omits `text`, `activity` and `report`.
-  - Other event kinds cannot carry the summary.
-  - Both payloads use the same seven nullable unsigned 64-bit counts.
-  - Requests without the opt-in receive legacy frames.
-
-## Native turn limit
-
-- A positive `max_turns` integer requires `max_turns` in hello.
-  - The core accepts exact integral JSON numbers such as `1.0`.
-  - The number token uses the [shared exact decimal limits](structured-output.md#structured-output), including a 64-byte limit on its spelling.
-  - Omit the field by default.
-  - An older core receives no request when a cap is set.
-  - A core that refuses the cap sends `limit_unsupported` with a remedy.
-  - A verified cutoff sends `failed` with `limit_turns`, `limits_hit` set to
-    `["max_turns"]` and `partial_text` set to the bounded answer earned before cutoff.
-  - Both fields are required for that outcome.
-  - The wire schema caps `partial_text` at 4,194,304 Unicode characters.
-  - The core enforces a 4 MiB UTF-8 answer budget when building the text.
-  - These codes and fields require the request opt-in and do not change protocol major
-    1.
 
 ## Answer deltas
 
@@ -92,8 +92,8 @@ Check wire compatibility and gate opt-in fields on the core feature list.
   - Codex `full_access` disables Codex's sandbox.
   - [Verification](../evidence/interactive.md#interactive-release-evidence)
 - Version 0.5.1 adds `interactive_ephemeral` to `hello.features`.
-  - See [opening](sessions.md#opening) for retention checks.
-  - The release does not implement `reports` or `output_schema`.
+  - See [ephemeral sessions](sessions.md#ephemeral-sessions) for retention checks.
+  - Version 0.5.1 does not implement `reports` or `output_schema`.
   - Later cores list both; see [structured output](structured-output.md#structured-output) and [task reports](structured-output.md#task-reports).
 - `turn_usage` advertises optional `usage_summary` on session `usage` and
   `turn_finished` event data.
@@ -101,17 +101,3 @@ Check wire compatibility and gate opt-in fields on the core feature list.
   - A missing summary indicates unknown usage.
   - The feature bit describes the wire fields, and interactive inventory carries route
     qualification.
-
-## Usage snapshots
-
-- A usage event replaces the previous reading.
-- An all-null observation clears it.
-- The core retains accepted accounting before trying to enqueue the event and omits the
-  terminal summary if every count is unknown.
-- A terminal result from the core is authoritative, including when it omits the summary.
-- If the SDK must synthesize a terminal result, it uses the latest validated reading.
-- The SDK keeps received usage events through ordinary queue overflow.
-- A full usage reserve coalesces its newest pending event into the latest snapshot.
-- The terminal frame bypasses this reserve.
-- Discovery rows for `run_usage` and `live_usage` use the existing `[feature, profile, retention]` shape and qualify default options.
-- Request tags are local to the SDK and have no wire representation.

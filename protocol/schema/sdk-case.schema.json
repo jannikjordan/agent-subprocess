@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/sdk-case.schema.json",
   "title": "SDK conformance case",
-  "description": "One scenario for an SDK's side of protocol 1, played against fake-core instead of the real core. See docs/protocol/conformance.md. The strings {run_id} in the scenario are replaced by the run ID the SDK assigned, so a scenario can echo it. Only an SDK that can fix the run ID before it starts the core can run these cases.",
+  "description": "One scenario for an SDK's side of protocol 1, played against fake-core instead of the real core. See docs/protocol/sdk-cases.md. The strings {run_id} in the scenario are replaced by the run ID the SDK assigned, so a scenario can echo it. Only an SDK that can fix the run ID before it starts the core can run these cases.",
   "type": "object",
   "additionalProperties": false,
   "required": ["description", "scope", "operation", "request", "core", "expect"],

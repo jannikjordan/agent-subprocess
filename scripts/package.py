@@ -776,7 +776,7 @@ def smoke(harness: Path, pre_feature: bool = False) -> None:
             "AGENT_SUBPROCESS_DESELECTED": str(deselected),
             "AGENT_SUBPROCESS_UNPASSED_CASES": str(unpassed),
         }
-        # The smoke scope (docs/protocol/runners.md): the packaged public
+        # The smoke scope (docs/maintain/ci-and-dependencies.md#release-assets): the packaged public
         # run of the wire cases; the unit and SDK suites ran in Release checks.
         command = [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests", "-p", "test_conformance.py"]
         print("+", " ".join(command[1:]), flush=True)
