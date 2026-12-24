@@ -192,18 +192,19 @@ def fragment_body(fragments: dict[str, str]) -> str:
         line = lines[0].strip()
         if BULLET.match(line):
             raise ValueError(f"{filename} must start with text, without a list marker.")
-        length = len(NOTE_TOKENS.sub(visible_note_token, line))
+        visible_line = re.sub(r"^\*\*([^*]+:)\*\*", r"\1", line)
+        length = len(NOTE_TOKENS.sub(visible_note_token, visible_line))
         if length > NOTE_LIMIT:
             raise ValueError(f"{filename} has {length} visible characters; limit is {NOTE_LIMIT}.")
         ends = [token for token in NOTE_TOKENS.finditer(line) if token.group("end")]
-        if ends:
-            tail = line[ends[0].end():].strip()
+        if len(ends) >= 2:
+            tail = line[ends[1].end():].strip()
             # A details link or issue reference may follow the sentence.
             tail = NOTE_TOKENS.sub(
                 lambda token: "" if token.group("target") else token[0], tail
             )
-            if len(ends) > 1 or (tail.strip() and not re.fullmatch(r"\(#\d+\)", tail.strip())):
-                raise ValueError(f"{filename} must contain one sentence.")
+            if len(ends) > 2 or (tail.strip() and not re.fullmatch(r"\(#\d+\)", tail.strip())):
+                raise ValueError(f"{filename} must contain at most two sentences.")
         groups[group].append(line)
     return grouped_bullets(groups)
 

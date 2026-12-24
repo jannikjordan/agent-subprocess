@@ -195,14 +195,17 @@ class ChangelogTest(unittest.TestCase):
     def test_fragment_length_and_sentences(self):
         name = "limit.fixed.md"
         for note in ("a" * 139 + ".", "[" + "a" * 139 + "](https://example.com/long/path).",
-                     "Use version 0.15.0 and `code.names`."):
+                     "Use version 0.15.0 and `code.names`.",
+                     "First sentence. Second sentence.", "First sentence. Second sentence",
+                     "**Images:** " + "a" * 131 + ".",
+                     "First sentence. Second sentence. [Guide](docs/guide.md)"):
             self.assertIn(note, release.fragment_body({name: note}))
         with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*141.*140"):
             release.fragment_body({name: "a" * 140 + "."})
-        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*one sentence"):
-            release.fragment_body({name: "First sentence. Second sentence."})
-        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*one sentence"):
-            release.fragment_body({name: "First sentence. Second sentence"})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*at most two sentences"):
+            release.fragment_body({name: "First sentence. Second sentence. Third sentence."})
+        with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*at most two sentences"):
+            release.fragment_body({name: "First sentence. Second sentence. Third sentence"})
         with self.assertRaisesRegex(ValueError, r"limit.fixed.md.*141.*140"):
             release.fragment_body({name: "[" + "a" * 140 + "](https://example.com/long/path)."})
 
@@ -223,11 +226,11 @@ class ChangelogTest(unittest.TestCase):
             ("tool.added.md", "Add tools."),
             ("247.added.md", "Add sign-in. [#247](https://example.com/issues/247)"),
             ("auth.security.md", "Redact credentials."),
-            ("option.upgrade.md", "Remove `option` to avoid `TypeError`."),
+            ("option.upgrade.md", "Remove `option`. Otherwise the call raises `TypeError`."),
         ):
             (self.fragments / name).write_text(line + "\n", encoding="utf-8", newline="\n")
         added = "Add sign-in. [#247](https://example.com/issues/247)"
-        upgrade = "### Upgrade notes\n\n- Remove `option` to avoid `TypeError`.\n\n"
+        upgrade = "### Upgrade notes\n\n- Remove `option`. Otherwise the call raises `TypeError`.\n\n"
         body = f"{upgrade}### Added\n\n- {added}\n- Add tools.\n\n### Security\n\n- Redact credentials.\n"
         preview = self.run_changelog("--dry-run")
         self.assertEqual(preview.returncode, 0, preview.stderr)
