@@ -125,7 +125,7 @@ The wording of the answer varies.
 | Check features, permissions and sign-in per provider | [Provider guide](docs/providers.md) |
 | Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
 | Stream events and handle Ctrl-C | [Streaming example](examples/python/stream_run/README.md) |
-| Pin a release or report a bug | [Versions and issues](docs/guides/install-and-pin.md) |
+| Pin a release or report a bug | [Install and pin](docs/guides/install-and-pin.md) |
 | Understand the core, protocol and SDK layout | [Architecture](docs/architecture.md) |
 
 **Roadmap:** the C# SDK, then the Node.js SDK, then tool integrations.

@@ -3,7 +3,9 @@
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
 | 2026-12-14 | macOS | Claude 2.1.346, Codex 0.177.4 | Four elevated rows passed |
-| 2026-12-18 | Linux x64, Windows 11 | Claude 2.1.352 / 2.1.351, Codex 0.179.0 / 0.178.0 | Interactive rows passed with notes |
+| 2026-12-18 | Linux x64, Windows 11 | Claude 2.1.352 / 2.1.351, Codex 0.179.0 / 0.178.0 | Linux Codex ask passed on retry; ephemeral mode switches refused before persistent success; Windows Codex handoff passed after two failed word-order checks. Untrusted workspace, Codex TUI, Windows Claude TUI and Claude hook/MCP isolation untested |
+| 2026-12-16 | macOS | Claude 2.1.348 | Terminal handoff passed in both directions |
+| Not stated | Not stated | Codex 0.175.0, 0.177.0 | TUI handoff passed on 0.175.0; 0.177.0 exec resume passed, TUI rerun inconclusive |
 
 ## Interactive release evidence
 
@@ -370,4 +372,3 @@ loader.exec_module(live_run)
   grant case or its repeat.
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
-

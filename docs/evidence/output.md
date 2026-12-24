@@ -2,7 +2,7 @@
 
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
-| 2026-12-21 | macOS arm64, Linux x64, Windows x64 | Codex 0.179.0 (Windows 0.178.0), Claude 2.1.353 | Catalog and persistent/resumed structured output passed |
+| 2026-12-21 | macOS arm64, Linux x64, Windows x64 | Codex 0.179.0 (Windows 0.178.0), Claude 2.1.353 | Catalog and persistent/resumed structured output passed; restricted Codex family selection refused pending isolation/attestation; Linux and Windows Codex follow-ups did not repeat unknown-ID/failure cases |
 | 2026-12-21 | macOS arm64 | Claude 2.1.353 | Fresh ephemeral, persistent and resumed task reports passed |
 
 ## Model catalog qualification
@@ -93,7 +93,7 @@ requests with schema `alpha`, then resumed the returned ID with a different
 schema `beta` and a different marker. Both providers returned the validated
 object for each turn, the resumed run kept the session ID, and each run
 emitted one usage event before `finished`. The Codex resumed run reported
-cumulative usage, as in the usage rows. An unknown resume ID with the schema
+cumulative usage, as in the [usage rows](usage.md#lab-linux-host-x86-64-2026-12-21). An unknown resume ID with the schema
 option returned `session_not_found` on both providers. An invalid Claude
 object (wrong type for the schema) returned `output_invalid`. No schema
 residue remained in the temporary folder after the runs. The Claude routes
@@ -165,4 +165,3 @@ persistent ID and matches the final assistant snapshot's text to that
 invocation's result. The snapshot's message ID must have its own
 `message_stop` paired with `message_start`.
 Enable all three routes together only after the full sequence passes.
-

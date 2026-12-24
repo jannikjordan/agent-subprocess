@@ -7,6 +7,15 @@
 | 2026-12-19 | macOS | Claude 2.1.353 | Auth status differed with explicit config directory |
 | 2026-12-21 | macOS arm64 | Claude 2.1.353, Codex 0.179.0 | Bootstrap passed; SDK installer still unqualified |
 | 2026-12-22 | macOS arm64 | Claude 2.1.354, Codex 0.179.0 | SDK installer passed fresh, repeat and update |
+| 2026-12-18 | Linux, macOS | Codex, version not stated | Device sign-in passed; sign-out passed on macOS, failed on Linux without a Secret Service keyring; Windows unverified |
+| 2026-12-18 | Linux | Claude, version not stated | Terminal sign-in, status and sign-out passed; macOS and Windows sign-in and logout unverified |
+| 2026-12-19 | Linux, Windows | Claude 2.1.353 | GUI sign-in and cancellation passed; headless login needed harness stop |
+| 2026-12-20 | macOS 26.6.1 arm64 | Claude 2.1.352 | GUI sign-in and cancellation passed; SSH refused before launch |
+| Not stated | Windows | Not stated | Installer scripts blocked; automated installation unavailable |
+| Not stated | Linux and Windows | Codex, version not stated | Linux sign-out with working keyring, live cancellation and effect of logout on other sessions unverified |
+| 2026-12-22 | macOS arm64 | Codex 0.179.0 | Two earlier fresh installs timed out; five stable-network attempts passed |
+| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | API-key accounts, account changes and late contradictions tested only with fake CLIs; Claude chat category absent |
+| Not stated | macOS | Claude, version not stated | Local sandbox denied /dev/tty; positive PTY cases require separate host |
 
 ## Authentication source qualification
 
@@ -247,4 +256,3 @@ On December 19, 2026, on macOS with Claude Code 2.1.353, `claude auth status
 therefore export `CLAUDE_CONFIG_DIR` only for a user-configured store and still
 verify the reported `configDirectory`. The fake CLI tests model this
 behavior with `result_if_env_set`.
-

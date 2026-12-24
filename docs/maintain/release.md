@@ -8,7 +8,7 @@ Collect changes, obtain owner approval and publish the next version.
 2. Name it `changes/<issue-or-slug>.<group>.md`. Use lowercase letters, digits and hyphens for the issue or slug.
 3. Write one fact per bullet in at most two short sentences, without a bullet marker in the fragment. Aim for under 90 visible characters, with a ceiling of 140.
 4. Start with the topic in bold, such as **Images:** or **Codex sign-in:**. Upgrade notes start with a verb instead.
-5. Link details in one issue, PR or docs page when needed. Links count by their label only.
+5. Link details in one issue, PR or docs page when needed. Write link paths from the repository root and count links by their label only.
 
 Leave build and test details in the relevant docs or PR checks. Name platforms only where support is partial.
 
@@ -21,13 +21,18 @@ Leave build and test details in the relevant docs or PR checks. Name platforms o
 | `security` | Security change |
 | `maintenance` | Maintenance change |
 
-Upgrade notes are required for removed or renamed public API, changed defaults, new errors and new minimum versions.
+Add an `upgrade` fragment in the same PR for every change a consuming project must make. This always includes removed or renamed public API, changed defaults, new errors and new minimum versions.
 
 Use one fragment with its own slug per change. Start with a verb and give one step. The second sentence can explain what happens otherwise or warn the reader.
 
+✅ Good fragment with a root-relative link:
+
+```markdown
+**Images:** Claude Haiku accepts PNG and JPEG in fresh `prompt_only` runs. [Guide](docs/guides/images.md)
+```
+
 | Example | Note |
 | --- | --- |
-| ✅ | **Images:** Claude Haiku accepts PNG and JPEG in fresh `prompt_only` runs. [Guide](../guides/images.md) |
 | ✅ | Remove `host_policy_attested` from `RunRequest`. Python raises `TypeError` otherwise. |
 | ❌ | Remove `host_policy_attested` from `RunRequest`, and Python raises `TypeError` and the core refuses older SDK requests carrying it. |
 
@@ -59,13 +64,18 @@ flowchart TD
    During `0.x`, use a minor version for new API behavior or breaking changes and a patch for compatible fixes.
 4. Update the lockfile because CI builds with `--locked`. Wheel builds stop if core and package versions differ.
 
-```sh
-cargo update --manifest-path core/Cargo.toml --workspace
-python scripts/release.py changelog
-```
+   ```sh
+   cargo update --manifest-path core/Cargo.toml --workspace
+   ```
 
-5. Commit the version bump, new [changelog](../../CHANGELOG.md) section and consumed fragment deletions.
-6. Check these files against the new entry and update stale content:
+5. From the repository root, collect the fragments. This writes the changelog section and deletes the fragments.
+
+   ```sh
+   python scripts/release.py changelog
+   ```
+
+6. Commit the version bump, new [changelog](../../CHANGELOG.md) section and consumed fragment deletions.
+7. Check these files against the new entry and update stale content:
    - `README.md` and `VISION.md` status sections
    - `docs/` and example READMEs
    - `sdks/python/README.md`
@@ -98,9 +108,9 @@ An existing ready release PR can be reused while it is absent.
 1. Run **Open release PR** from the existing release branch.
    If the branch predates staged PR opening, merge current dev into it or recut it from dev first.
 
-```sh
-gh workflow run open-release-pr.yml --ref release/X.Y.Z -f branch=release/X.Y.Z
-```
+   ```sh
+   gh workflow run open-release-pr.yml --ref release/X.Y.Z -f branch=release/X.Y.Z
+   ```
 
 2. The bot opens a draft against `ci/bot-pr-base`, changes its base to main and marks it ready.
 3. The bot dispatches **Release checks** for its head. GitHub requests the code owner when the PR is marked ready.

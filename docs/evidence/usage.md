@@ -2,11 +2,17 @@
 
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
-| 2026-12-21 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.353, Codex 0.179.0 (Windows 0.178.0) | Run usage: per-route passes, failures and open rows below |
-| 2026-12-21 | macOS arm64 | Claude 2.1.353 | Native turn limit qualified |
+| 2026-12-21 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.353, Codex 0.179.0 (Windows 0.178.0) | Run usage: see OS-specific limitations below |
+| 2026-12-21 | macOS arm64 | Claude 2.1.353 | Native turn limit qualified on macOS; Linux/Windows Claude and all Codex cutoff routes unqualified |
 | 2026-12-22 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.353 (macOS app 2.1.354), Codex 0.179.0 | Claude turn usage passed; Windows Codex open |
 | 2026-12-23 | Linux, Windows | Codex 0.180.0 | Linux turn usage passed; Windows failed |
-| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | Usage guard rows passed |
+| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | Usage guard passed; missing window not observed for Claude on Linux and Windows; session window not reported by macOS Claude or Codex on any OS; account correlation and unmodified Claude store not proven |
+| 2026-12-21 | macOS arm64 | Claude 2.1.353, Codex 0.179.0 | Claude tool counts unknown; Codex restricted launches blocked initially, fresh prompt retry passed, workspace read not repeated, resume follow-up unqualified; configured text/tool failed initially then passed pre-terminal usage. Direct App Server pre-completion only; late updates and reasoning inclusion unverified |
+| 2026-12-21 | Linux x64 | Claude 2.1.353, Codex 0.179.0 | Codex resume attribution failed; configured terminal counts unknown; late updates and reasoning inclusion unverified; direct App Server pre-completion only. Claude web search text mismatched, tool totals unknown, workspace read ineligible, configured failure not run; first close diagnostic hung (wrapper), repeat passed |
+| 2026-12-21 | Windows x64 | Claude 2.1.353, Codex 0.178.0 | Codex resume attribution failed; configured terminal counts unknown, tool turn over SSH timed out, late updates unqualified, caller pre-completion delivery unproven; Claude tool totals unknown and failure partial; debug stack overflow later fixed; close diagnostic refused |
+| 2026-12-21 | Windows x64 | Claude 2.1.353, Codex 0.178.0 | Installer unavailable; guard probes failed and preflight failed on successful read; image input refused. Later guard/image rows supersede these results |
+| 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357 | Configured failure with nonzero counts passed; max-budget cutoff on macOS yielded zero counts and cannot qualify the row |
+| 2026-12-23 | Windows x64 | Codex 0.180.0 | Turn usage failed on all three attempts; resume not reached. Ephemeral user_cli and other approval modes unrun on all platforms |
 
 ## Run usage qualification
 
@@ -409,4 +415,3 @@ declaration and generated schema.
 [Quota reader](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs#L1215)
 [Notification declaration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L703)
 [Generated notification schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/schema/json/v2/AccountUpdatedNotification.json)
-
