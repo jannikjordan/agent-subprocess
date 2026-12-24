@@ -62,7 +62,8 @@ One appearance is no change: configured Codex runs on Linux accept a `.git` or s
 folder such as `.codex` that was absent at the start and now exists as a real, empty
 folder. Codex's sandbox creates these as mount points while a command runs and
 removes them afterwards. The first entry inside, a link or a file with that name
-still stops the run.
+still stops the run. So does the removal of a folder that existed at the start, even
+an empty one. See [configured runs](configured-runs.md#compatibility-and-refusals).
 Existing `unsupported_setting` results use closed labels and fixed remedies;
 no private paths, values, parser excerpts or credentials are returned. Existing
 timeout/cancellation takes precedence. Codex reuses this substrate. Native cross-platform qualification remains
