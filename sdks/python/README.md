@@ -26,7 +26,7 @@ macOS and Windows desktops. Check `gui_sign_in` with
 `ProviderInfo.feature_status(operation="auth")` before offering the Claude
 browser flow. Claude also supports terminal sign-in. On Linux x86-64 and
 macOS arm64, `Client.install_cli()` runs the official installer.
-[CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/integration.md#install-the-provider-cli)
+[CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/setup.md#install-the-provider-cli)
 Native workspace trust inspection, grant and revoke are available for both
 providers on Linux, macOS and Windows.
 [Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#host-authentication)
@@ -70,4 +70,4 @@ supports `auto_approve` for eligible workspace file tools, Codex for new files a
 edits inside the workspace. Codex requires a workspace the CLI already trusts.
 Check eligibility with `list_providers(operation="run")` and
 `ProviderInfo.feature_status(operation="run", permissions="user_cli")`.
-[Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/configured-runs.md)
+[Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/configured-runs.md)

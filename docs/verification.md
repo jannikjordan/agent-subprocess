@@ -766,7 +766,7 @@ for those checks. Use a second session to check the scope of logout.
 
 ## Consuming project checks
 
-- For [Codex GUI sign-in](integration.md#codex-device-sign-in-from-a-gui), use
+- For [Codex GUI sign-in](guides/sign-in.md#codex-device-sign-in-from-a-gui), use
   fake provider events to exercise success and disabled device authorization
   (`auth_device_disabled`). Check that the challenge
   reaches only the originating user's dialog, that Open launches the
@@ -847,7 +847,7 @@ Configured ordinary, delta and auto-deny routes for both providers passed live
 gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
 Claude auto-approve passed the bounded file-tool checks below with Claude Code
 2.1.351, Codex auto-approve the [file-change rows](#codex-file-change-scope). See
-[policy qualification](configured-runs.md#optional-approval-policies). The managed-source
+[policy qualification](reference/auto-approve-scope.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
 
 ### Claude file-tool auto-approve qualification
@@ -888,7 +888,7 @@ Alias names of these folders (trailing dots and spaces, `GIT~1`) are matched by
 string tests; that Linux opens them on a Windows volume was not run.
 Identity observations and rechecks followed by native reopening are non-atomic
 and assume a caller-owned trusted stable workspace; they do not isolate
-concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).
+concurrent filesystem changes. See [the full scope](reference/auto-approve-scope.md#optional-approval-policies).
 
 ### Codex file-change scope
 
@@ -1068,7 +1068,7 @@ Configured one-turn runs for Claude and Codex implement the public wire and manu
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
 new files and edits inside the workspace. See
-[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+[configured runs](guides/configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 
 ## Windows teardown and loaded-host timing (#183)

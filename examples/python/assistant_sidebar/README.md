@@ -51,7 +51,7 @@ already trusts. This starts Codex with your configuration and the
 python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/workspace --workspace-trusted
 ```
 
-Use the [embedding guide](../../../docs/integration.md#embed-an-interactive-chat)
+Use the [embedding guide](../../../docs/guides/chat.md#embed-an-interactive-chat)
 to adapt the request and event loop to an app, including Claude Code. The
 [session contract](../../../docs/session-contract.md#interactive-sessions)
 describes the other permission modes and ephemeral chat in the Python SDK.
@@ -70,7 +70,7 @@ open. The POSIX Ctrl-C test checks for a native decline and provider exit.
 
 ## Drive a sign-in dialog
 
-The [Codex GUI sign-in guide](../../../docs/integration.md#codex-device-sign-in-from-a-gui)
+The [Codex GUI sign-in guide](../../../docs/guides/sign-in.md#codex-device-sign-in-from-a-gui)
 uses [device_sign_in.py](device_sign_in.py) for the dialog's async lifecycle.
 The example suite exercises it with fake events for success, disabled device
 authorization, timeout and dismissal. It needs no browser or provider account.
@@ -107,7 +107,7 @@ python examples/python/assistant_sidebar/sidebar.py run --live --cwd /path/to/wo
 
 Discovery prints unavailable features and their remedies, then exits if the
 selection cannot launch. It does not silently switch permissions. See
-[configured runs](../../../docs/configured-runs.md) for the API, consent and
+[configured runs](../../../docs/guides/configured-runs.md) for the API, consent and
 qualification requirements. Automatic approval policies remain unset.
 
 The configured console tests cover the offline command, exact approval input,

@@ -73,21 +73,21 @@ The wording of the answer varies.
 
 | Feature | Claude Code | Codex |
 | --- | :---: | :---: |
-| [One-shot runs](docs/integration.md#wait-for-a-one-shot-result) with typed events and stable error codes | ✅ | ✅ |
-| [Interactive chat](docs/integration.md#embed-an-interactive-chat) with approvals | ✅ | ✅ |
-| [Continue a session](docs/integration.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
+| [One-shot runs](docs/guides/one-shot.md#wait-for-a-one-shot-result) with typed events and stable error codes | ✅ | ✅ |
+| [Interactive chat](docs/guides/chat.md#embed-an-interactive-chat) with approvals | ✅ | ✅ |
+| [Continue a session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
 | [JSON output](docs/session-contract.md#structured-output) checked against your schema | ✅ | ✅ |
 | [Task reports](docs/session-contract.md#task-reports) with typed milestones | ⚠️ macOS | ✅ |
 | [Live answer text](docs/providers.md#answer-deltas) in default runs | ✅ | ❌ |
-| [Configured runs](docs/configured-runs.md) with your own CLI setup | ✅ | ✅ |
-| [App tools](docs/integration.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ✅ | ❌ |
-| [Image input](docs/integration.md#attach-an-image) (PNG, JPEG) | ✅ | ✅ |
+| [Configured runs](docs/guides/configured-runs.md) with your own CLI setup | ✅ | ✅ |
+| [App tools](docs/guides/app-tools.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ✅ | ❌ |
+| [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ✅ | ✅ |
 | [Token usage](docs/providers.md#run-usage) for runs and chat turns | ✅ | ✅ |
-| [Usage guard](docs/integration.md#guard-a-subscription-run): stop before the limit is used up | ✅ | ✅ |
+| [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): stop before the limit is used up | ✅ | ✅ |
 | [Sign-in and sign-out](docs/session-contract.md#host-authentication) from Python | ✅ | ✅ |
-| [Browser sign-in for GUI apps](docs/integration.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
-| [Workspace trust](docs/integration.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
-| [CLI installation](docs/integration.md#install-the-provider-cli) on Linux x86-64 and macOS arm64 | ✅ | ✅ |
+| [Browser sign-in for GUI apps](docs/guides/sign-in.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
+| [Workspace trust](docs/guides/workspace-trust.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
+| [CLI installation](docs/guides/setup.md#install-the-provider-cli) on Linux x86-64 and macOS arm64 | ✅ | ✅ |
 
 - ⚠️ Support depends on the platform and the run mode. The
   [full support table](docs/providers.md#feature-support) lists what was tested
@@ -97,7 +97,7 @@ The wording of the answer varies.
   CLIs on macOS, Linux and Windows.
 - `auto_approve` covers eligible workspace file tools in Claude. In Codex it
   covers new files and edits inside the workspace.
-  [Requirements](docs/configured-runs.md)
+  [Requirements](docs/guides/configured-runs.md)
 
 ## Install
 
@@ -119,7 +119,8 @@ The wording of the answer varies.
 | I want to ... | Page |
 | --- | --- |
 | Find the right page for a task | [Docs start page](docs/README.md) |
-| Use file prompts, streams or workers | [Integration guide](docs/integration.md) |
+| Set up a worker | [Setup](docs/guides/setup.md) |
+| Use file prompts, streams or workers | [One-shot runs](docs/guides/one-shot.md) · [Streaming](docs/guides/streaming.md) · [Job queue](docs/guides/job-queue.md) |
 | Look up requests, events, errors and checks before a run | [Python API](docs/session-contract.md) |
 | Check features, permissions and sign-in per provider | [Provider guide](docs/providers.md) |
 | Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
@@ -133,6 +134,6 @@ The wording of the answer varies.
 ## Personal use and license
 
 - ⚠️ Runs on your subscription are for personal use. Read the
-  [scope and provider terms](docs/integration.md#personal-use) first.
+  [scope and provider terms](docs/guides/setup.md#personal-use) first.
 - Each provider's terms govern access to its service.
 - [MIT](LICENSE) covers the code and documentation of this project.

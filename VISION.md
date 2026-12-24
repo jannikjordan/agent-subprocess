@@ -78,7 +78,7 @@ credentials with the official CLI. Make account or billing-mode changes
 explicit caller decisions. A local CLI still sends prompts and any selected
 context to its configured provider. The subscription-backed integration is
 for personal automation under your own account. See the
-[personal use note](docs/integration.md#personal-use) for the provider terms.
+[personal use note](docs/guides/setup.md#personal-use) for the provider terms.
 
 Default to the access needed for the prompt mode. Deny unattended approval
 requests and reject permission policies the adapter cannot enforce before
@@ -146,9 +146,9 @@ belong to the consuming orchestrator.
    [Verification](docs/verification.md#workspace-trust-qualification)
    Version 0.10.0 added opt-in Linux CLI installation, Claude GUI sign-in
    on Linux and Windows, and detailed authentication inventory.
-   [Provider setup](docs/integration.md#install-the-provider-cli)
+   [Provider setup](docs/guides/setup.md#install-the-provider-cli)
    Version 0.11.0 adds Claude GUI sign-in in macOS Aqua sessions.
-   [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+   [Claude Code sign-in](docs/guides/sign-in.md#claude-code-sign-in)
    Version 0.12.0 adds typed run usage, a native turn limit for Claude on
    macOS, the CLIs' model catalogs and Codex family selectors in configured
    runs. [Feature support](docs/providers.md#feature-support)
@@ -163,7 +163,7 @@ belong to the consuming orchestrator.
    [Image input](docs/providers.md#image-input)
    Version 0.15.0 adds configured Codex `auto_approve` for new files and edits
    inside the workspace.
-   [Approval policies](docs/configured-runs.md#optional-approval-policies)
+   [Approval policies](docs/reference/auto-approve-scope.md#optional-approval-policies)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
    on those routes on macOS, Linux x64 and Windows 11.

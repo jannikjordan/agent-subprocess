@@ -18,10 +18,10 @@ $ python examples/python/analysis_job/minimal.py
 
 | You are ... | Start with | Then |
 | --- | --- | --- |
-| [App developer](#app-developer): you use the library in your app | [Integration guide](integration.md) | [Python session contract](session-contract.md) |
+| [App developer](#app-developer): you use the library in your app | [Integration guide](guides/setup.md) | [Python session contract](session-contract.md) |
 | [SDK author](#sdk-author): you write an SDK in another language | [Core protocol](protocol.md) | [SDK runner contract](sdk-conformance.md) |
 | [Maintainer](#maintainer): you change this repository | [Architecture plan](architecture.md) | [Verification](verification.md) |
-| [Coding agent](#for-integration-agents): you add the library to a project | [Checklist](#for-integration-agents) | [Integration guide](integration.md) |
+| [Coding agent](#for-integration-agents): you add the library to a project | [Checklist](#for-integration-agents) | [Integration guide](guides/setup.md) |
 
 ## App developer
 
@@ -29,11 +29,14 @@ $ python examples/python/analysis_job/minimal.py
 
 | I want to ... | Page |
 | --- | --- |
-| Call the library from a script, assistant or job worker | [Integration guide](integration.md) |
-| Install or upgrade a provider CLI | [CLI installation](integration.md#install-the-provider-cli) |
-| Sign in, check the account or sign out | [Host authentication](session-contract.md#host-authentication) |
+| Call the library from a script, assistant or job worker | [Integration guide](guides/setup.md) |
+| Install or upgrade a provider CLI | [CLI installation](guides/setup.md#install-the-provider-cli) |
+| Sign in, check the account or sign out | [Sign-in guide](guides/sign-in.md) |
+| Look up authentication operations | [Host authentication](session-contract.md#host-authentication) |
+| Select a model or read the CLI catalog | [Model catalog](guides/model-catalog.md) |
 | See if a CLI uses a subscription or an API key | [Authentication source](providers.md#authentication-source) |
-| Learn how native workspace trust works | [Workspace trust guide](integration.md#maintain-native-workspace-trust) |
+| Learn how native workspace trust works | [Workspace trust guide](guides/workspace-trust.md#maintain-native-workspace-trust) |
+| Check native trust stores and limits | [Native trust stores](reference/workspace-trust.md) |
 | Inspect, grant or revoke trust from Python | [Trust operations](session-contract.md#workspace-trust-operations) |
 | Check CLI versions, install paths or permission modes | [Provider compatibility](providers.md) |
 
@@ -41,14 +44,19 @@ $ python examples/python/analysis_job/minimal.py
 
 | I want to ... | Page |
 | --- | --- |
+| Wait for a result | [One-shot guide](guides/one-shot.md) |
+| Stream a response | [Streaming guide](guides/streaming.md) |
+| Connect a durable job queue | [Job queue](guides/job-queue.md) |
 | Get a JSON object checked against my schema | [Structured output](session-contract.md#structured-output) |
 | Show milestones the model reports | [Task reports](session-contract.md#task-reports) |
 | Require live text while the model writes | [Answer deltas](session-contract.md#answer-deltas) |
-| Attach a PNG or JPEG | [Image input](integration.md#attach-an-image) |
-| Let Claude use only my app's tools, and see which loaded | [App-owned tools](integration.md#run-with-app-owned-tools) |
+| Attach a PNG or JPEG | [Image input](guides/images.md#attach-an-image) |
+| Let Claude use only my app's tools, and see which loaded | [App-owned tools](guides/app-tools.md#run-with-app-owned-tools) |
 | Check which built-in CLI tools a run may use | [Native tools](providers.md#native-tools) |
-| Use my own CLI setup, or an approval policy | [Configured runs](configured-runs.md) |
-| Know which CLI settings are checked first | [Configuration screening](configuration-screening.md) |
+| Use my own CLI setup, or an approval policy | [Configured runs](guides/configured-runs.md) |
+| Check configured approvals and file scope | [Approval policies](reference/auto-approve-scope.md) |
+| Look up configured results and refusals | [Configured run behavior](reference/configured-run-behavior.md) |
+| Know which CLI settings are checked first | [Configuration screening](reference/configuration-screening.md) |
 
 ### Control cost and limits
 
@@ -56,17 +64,18 @@ $ python examples/python/analysis_job/minimal.py
 | --- | --- |
 | Read token counts of a run, or attach job tags | [Run usage and tags](session-contract.md#run-usage-and-tags) |
 | Read token counts of a chat turn | [Interactive turn usage](session-contract.md#interactive-turn-usage) |
-| Stop before the subscription limit is used up | [Usage guard](integration.md#guard-a-subscription-run) |
+| Stop before the subscription limit is used up | [Usage guard](guides/usage-guard.md#guard-a-subscription-run) |
 | Limit the number of turns | [Native turn limit](session-contract.md#native-turn-limit) |
 
 ### Build a chat
 
 | I want to ... | Page |
 | --- | --- |
-| Put Claude Code or Codex into my app | [Embedding guide](integration.md#embed-an-interactive-chat) |
+| Put Claude Code or Codex into my app | [Embedding guide](guides/chat.md#embed-an-interactive-chat) |
 | Try a chat offline | [Console example](../examples/python/assistant_sidebar/README.md) |
 | Choose a permission mode, persistent or ephemeral chat | [Interactive sessions](session-contract.md#interactive-sessions) |
-| Continue the chat in the native CLI | [Handoff](session-contract.md#closing-titles-and-resume) |
+| Answer approval cards | [Chat approvals](guides/chat-approvals.md) |
+| Continue the chat in the native CLI | [Resume and handoff](guides/chat-resume.md) |
 
 ### Look something up
 
@@ -88,6 +97,7 @@ $ python examples/python/analysis_job/minimal.py
 | I want to ... | Page |
 | --- | --- |
 | Test a change or a project that uses the library | [Verification](verification.md) |
+| Qualify configured runs | [Configured run checks](maintain/configured-run-checks.md) |
 | Prepare a release | [Versions and issues](versioning.md#release-notes) |
 | Know the goals and boundaries | [Project vision](../VISION.md) |
 | Write or move a docs page | [Write docs](maintain/writing-docs.md) |
@@ -100,7 +110,7 @@ A checklist for coding agents that add this library to a project.
 **Before you write code**
 
 1. Read the host project's instructions.
-2. Check the [personal-use scope](integration.md#personal-use).
+2. Check the [personal-use scope](guides/setup.md#personal-use).
 3. Pin a reviewed revision. Import only from the public `agent_subprocess` package.
 4. Compare the provider executable with the
    [compatibility table](providers.md) before you write live checks.
@@ -122,7 +132,7 @@ A checklist for coding agents that add this library to a project.
 
 **Account setup**
 
-1. Use the [host authentication API](integration.md#sign-in-to-the-provider-cli).
+1. Use the [host authentication API](guides/sign-in.md#sign-in-to-the-provider-cli).
 2. Check which sign-in routes are available with an auth inventory.
 3. For Claude GUI sign-in on Linux, macOS and Windows desktops, check
    `gui_sign_in` with `ProviderInfo.feature_status(operation="auth")`.
