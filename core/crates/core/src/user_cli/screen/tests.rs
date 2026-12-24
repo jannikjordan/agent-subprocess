@@ -854,3 +854,19 @@ fn git_config_distinguishes_comment_backslashes_from_continuation() {
         b"[core]\n bare = \"false#still quoted\\\n[include]\n path = other\n"
     ));
 }
+
+/// Claude screens the settings of the Git root it found at the start, so an empty
+/// `.git` folder is a change there. Only Codex's Linux sandbox gets the exception.
+#[test]
+fn claude_empty_folders_that_appear_are_drift() {
+    for name in [".git", ".claude"] {
+        let fixture = Fixture::new();
+        let screen = fixture.discover().unwrap();
+        fs::create_dir(fixture.cwd.join(name)).unwrap();
+        assert_eq!(
+            screen.recheck(&fixture.env).unwrap_err(),
+            refusal(Provider::Claude, Refusal::Stability),
+            "{name}"
+        );
+    }
+}

@@ -113,6 +113,19 @@ and gate C checks. An ordinary snapshot qualification does not qualify deltas.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
 
+On Linux, Codex's sandbox creates empty `.git`, `.agents`, `.codex` and `.aws`
+folders in its writable folders while a command runs, where they are missing. That
+includes the workspace and, by default, `/tmp`. A configured Codex run accepts their
+appearance. Two limits remain:
+
+- A run that starts while another Codex command has these folders there can end with
+  `unsupported_setting` ("configuration changed") when they disappear. A configured
+  Claude run can end the same way when they appear or disappear. Do not run them at the
+  same time in one workspace, or in workspaces below a shared writable folder.
+- A cancelled, timed out or killed run can leave the empty folders behind. When no Codex
+  command is running there, `rmdir .git .agents .codex .aws` removes the empty ones and
+  refuses any folder with content.
+
 ## Reproducing mixed-version checks
 
 `sdks/python/tests/test_configured_versions.py` accepts external frozen artifacts:
