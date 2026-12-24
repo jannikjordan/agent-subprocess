@@ -182,6 +182,10 @@ the core already leads a process group or session, the call has no effect:
   does, leaves the core and its providers in the host's session with its
   terminal.
 
+Until the core has made this call it is still in the host's process group,
+so a terminal Ctrl-C can end it. The call is done before `hello`, and no
+provider has started by then.
+
 Terminal sign-in and the auth inventory need the caller's session. For
 these two operations an SDK that starts the core as a plain child sets
 `AGENT_SUBPROCESS_CORE_INHERIT_TERMINAL=1` in the core's environment. The

@@ -32,6 +32,25 @@ SIGNED_OUT = {"loggedIn": False, "authMethod": "none"}
 SIGNED_IN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}
 
 
+# Moves itself to its own group and back, so that only a helper is left in the group
+# named after its PID, then becomes the core. The helper ends with the launcher.
+STUCK_IN_THE_HOST_GROUP = """
+import os, sys
+host = os.getpgrp()
+end, hold = os.pipe()
+core = os.fork()
+if core == 0:
+    os.close(hold)
+    os.setpgid(0, 0)
+    if os.fork() == 0:
+        os.read(end, 1)
+        os._exit(0)
+    os.setpgid(0, host)
+    os.execv(sys.argv[1], sys.argv[1:])
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(core, 0)[1]))
+"""
+
+
 def plain_child(core, *, inherit_terminal=False):
     """Start the core in the host's own session and group, as an SDK for another language may."""
     environment = {key: value for key, value in os.environ.items() if key != INHERIT_TERMINAL}
@@ -198,6 +217,15 @@ class CoreTerminalTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 await self.run_codex()
                 self.assertTrue(await self.inventory_finds_a_terminal())
                 self.assert_records("claude", {"account"}, session=os.getsid(0), terminal=True)
+
+    async def test_a_core_that_cannot_leave_the_host_group_exits_before_hello(self):
+        # setsid also gives EPERM here, although the core leads nothing.
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", STUCK_IN_THE_HOST_GROUP, str(real_core()),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        output = await asyncio.wait_for(process.communicate(), 10)
+        self.assertEqual((process.returncode, *output), (70, b"", b""))
 
 
 if __name__ == "__main__":

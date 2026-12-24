@@ -117,7 +117,10 @@ pub fn lead_own_group() -> io::Result<()> {
             libc::setpgid(0, 0);
         } else if libc::setsid() < 0 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EPERM) {
+            // EPERM alone does not prove leadership: another process can hold a
+            // group with this PID while the core is still in the host's group.
+            let leads_group = libc::getpgrp() == libc::getpid();
+            if error.raw_os_error() != Some(libc::EPERM) || !leads_group {
                 return Err(error);
             }
         }
