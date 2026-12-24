@@ -21,6 +21,9 @@ pub(crate) enum Unsupported {
     Changed,
 }
 
+/// Folders with repository or CLI data that can run code later, in upper case.
+const METADATA: [&str; 5] = [".GIT", ".AGENTS", ".CODEX", ".AWS", ".CLAUDE"];
+
 type Result<T> = std::result::Result<T, Unsupported>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +154,17 @@ impl PathEvidence {
     pub(crate) fn identity(&self) -> Option<&Identity> {
         self.exists.then_some(&self.observations[0].id)
     }
+    /// Whether a component below the workspace root names repository or CLI metadata,
+    /// at any depth and existing or not. The root's own location does not count.
+    pub(crate) fn in_metadata(&self) -> bool {
+        self.resolved
+            .strip_prefix(&self.workspace.0)
+            .is_ok_and(|below| {
+                below
+                    .components()
+                    .any(|component| names_metadata(&component.as_os_str().to_string_lossy()))
+            })
+    }
     /// Compare both screened paths and IDs. The source inventory remains owned by Screen.
     pub(crate) fn protected_by(&self, screen: &Screen) -> bool {
         screen.protects(self.resolved(), self.identity())
@@ -187,6 +201,25 @@ impl PathEvidence {
         }
         Ok(())
     }
+}
+
+/// Whether a file system can open one of these folders under this component name.
+/// Linux keeps the given spelling of aliases on Windows volumes, so names decide.
+fn names_metadata(name: &str) -> bool {
+    // HFS+ ignores these characters in names.
+    let ignored = |c: char| {
+        matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+    };
+    // Not ASCII only: APFS opens `.agent` plus U+017F as `.agents`.
+    let name = name.replace(ignored, "").to_uppercase();
+    // FAT and NTFS drop trailing dots and spaces and add short names such as `GIT~1`.
+    let name = name.trim_end_matches(['.', ' ']);
+    let short = name
+        .split_once('~')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    METADATA
+        .iter()
+        .any(|m| name == *m || short.is_some_and(|(stem, _)| stem == &m[1..]))
 }
 
 fn observe(path: &Path) -> Result<Observation> {

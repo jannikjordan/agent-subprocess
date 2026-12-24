@@ -1,5 +1,7 @@
 use super::super::policy_assertions::{self, Settlement};
 use super::*;
+use fake_cli::session::codex_path_uri;
+use std::path::Path;
 
 #[path = "fidelity.rs"]
 mod fidelity;
@@ -749,6 +751,7 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
         "capped",
         "missing",
         "request_scope",
+        "item_environment",
         "item_scope",
         "entry_scope",
         "kind_scope",
@@ -776,7 +779,9 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
             }
             let mut item =
                 json!({"id":item,"type":"fileChange","changes":changes,"status":"inProgress"});
-            if case == "item_scope" {
+            if case == "item_environment" {
+                item["environmentId"] = json!("remote");
+            } else if case == "item_scope" {
                 item["otherScope"] = json!(true);
             }
             steps.push(note(
@@ -790,7 +795,7 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
                 json!({"itemId":"item-1","changes":moved,"otherScope":true}),
             ));
         }
-        if matches!(case, "patch_update" | "item_scope") {
+        if matches!(case, "patch_update" | "item_environment") {
             steps.push(note(
                 "item/fileChange/patchUpdated",
                 json!({"itemId":"item-1","changes":moved}),
@@ -799,7 +804,7 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
         let grant = json!((case == "grant_root").then_some(&work.root.path));
         let (decision, native, choices) = match case {
             "grant_root" => ("accept", "accept", json!(["accept", "decline", "cancel"])),
-            "patch_update" => (
+            "patch_update" | "item_scope" | "entry_scope" | "update_scope" => (
                 "accept_for_session",
                 "acceptForSession",
                 json!(["accept", "accept_for_session", "decline", "cancel"]),
@@ -839,7 +844,14 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
                 );
                 Some("accept_for_session")
             }
-            "patch_update" => {
+            "item_scope" | "entry_scope" => {
+                assert_eq!(
+                    preview["action"]["changes"],
+                    json!([{"path":target,"kind":"add","diff":"Complete content\n"}])
+                );
+                None
+            }
+            "patch_update" | "update_scope" => {
                 assert_eq!(
                     preview["action"]["changes"],
                     json!([{
@@ -857,6 +869,126 @@ fn file_approvals_require_the_current_item_patch_and_show_grant_root() {
         reply(&mut core, &approval, "decision", decision, None);
         verify_reply_and_close(core);
     }
+}
+
+#[test]
+fn file_approvals_accept_both_change_shapes_and_only_the_displayed_local_paths() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let source = work.cwd.join("notes é #1 100%.txt");
+    let target = work.cwd.join("moved file.txt");
+    let uri = |path: &Path| json!(codex_path_uri("local", path));
+    let foreign = |path: &Path| json!(codex_path_uri("build", path));
+    let add = json!({"type":"add"});
+    let delete = json!({"type":"delete"});
+    let update = json!({"type":"update","move_path":null,"movePathUri":null});
+    let moved = |uri: Value| json!({"type":"update","move_path":target,"movePathUri":uri});
+    // The shape before 0.181 has neither location.
+    let old = |kind: Value| json!({"path":source,"kind":kind,"diff":"Synthetic\n"});
+    let new = |kind: &Value, uri: Value| json!({"path":source,"pathUri":uri,"kind":kind,"diff":"Synthetic\n"});
+    for (case, change, shown) in [
+        ("old add", old(add.clone()), Some("add")),
+        ("old update", old(json!({"type":"update","move_path":null})), Some("update")),
+        ("old move", old(json!({"type":"update","move_path":target})), Some("move")),
+        ("old delete", old(delete.clone()), Some("delete")),
+        ("add", new(&add, uri(&source)), Some("add")),
+        ("update", new(&update, uri(&source)), Some("update")),
+        ("move", new(&moved(uri(&target)), uri(&source)), Some("move")),
+        ("delete", new(&delete, uri(&source)), Some("delete")),
+        ("unknown location", new(&add, Value::Null), Some("add")),
+        ("unknown target", new(&moved(Value::Null), Value::Null), Some("move")),
+        ("foreign environment", new(&add, foreign(&source)), None),
+        ("other path", new(&update, uri(&target)), None),
+        ("foreign target", new(&moved(foreign(&target)), uri(&source)), None),
+        ("other target", new(&moved(uri(&source)), uri(&source)), None),
+    ] {
+        let decision = if shown.is_some() { "accept" } else { "decline" };
+        let item = json!({"id":"item-1","type":"fileChange","changes":[change],"status":"inProgress",
+            "startedAtMs":1765300001000_u64,"completedAtMs":null});
+        let mut core = start_turn(
+            &work,
+            vec![
+                start_response(),
+                note("item/started", json!({"startedAtMs":1765300001000_u64,"item":item})),
+                request(json!(7), FILE, json!({"reason":null,"grantRoot":null})),
+                response(json!(7), json!({"decision":decision})),
+                completed(),
+            ],
+        );
+        let approval = event(&core, "approval_request");
+        let preview = &approval["data"];
+        assert_eq!(preview["preview_complete"], shown.is_some(), "{case}");
+        if let Some(kind) = shown {
+            let mut expected = json!({"path":source,"kind":kind,"diff":"Synthetic\n"});
+            if kind == "move" {
+                expected["move_path"] = json!(target);
+            }
+            assert_eq!(preview["action"]["changes"], json!([expected]), "{case}");
+        } else {
+            assert_eq!(preview["decisions"], json!(["decline", "cancel"]), "{case}");
+            reply(&mut core, &approval, "forbidden", "accept", None);
+            result(&core, "forbidden", Some("invalid_request"));
+        }
+        reply(&mut core, &approval, "decision", decision, None);
+        verify_reply_and_close(core);
+    }
+}
+
+/// The frames of a live 0.181.0-alpha.12 patch, with synthetic IDs, times and paths.
+#[test]
+fn file_approval_accepts_the_frames_recorded_from_codex_0181() {
+    if hooks_ignored() {
+        return;
+    }
+    let work = Workspace::new();
+    let updated = work.cwd.join("b.txt");
+    let added = work.cwd.join("new").join("dir").join("a.txt");
+    let diff = "@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n";
+    let changes = json!([
+        {"path":updated,"pathUri":codex_path_uri("local", &updated),
+            "kind":{"type":"update","move_path":null,"movePathUri":null},"diff":diff},
+        {"path":added,"pathUri":codex_path_uri("local", &added),"kind":{"type":"add"},"diff":"alpha\n"},
+    ]);
+    let mut started = note(
+        "item/started",
+        json!({"startedAtMs":1000,"item":{"type":"fileChange","id":"item-1","changes":changes,
+            "status":"inProgress","startedAtMs":1000,"completedAtMs":null}}),
+    );
+    started["send"]["emittedAtMs"] = json!(1000);
+    let mut finished = note(
+        "item/completed",
+        json!({"contentTokenCount":null,"completedAtMs":2000,"item":{"type":"fileChange","id":"item-1",
+            "changes":changes,"status":"completed","startedAtMs":1000,"completedAtMs":2000}}),
+    );
+    finished["send"]["emittedAtMs"] = json!(1000);
+    let mut core = start_turn(
+        &work,
+        vec![
+            start_response(),
+            started,
+            request(json!(0), FILE, json!({"startedAtMs":1000,"reason":null,"grantRoot":null})),
+            response(json!(0), json!({"decision":"accept"})),
+            finished,
+            completed(),
+        ],
+    );
+    let shown = json!([
+        {"path":updated,"kind":"update","diff":diff},
+        {"path":added,"kind":"add","diff":"alpha\n"},
+    ]);
+    let approval = event(&core, "approval_request");
+    assert_eq!(approval["data"]["preview_complete"], true);
+    assert_eq!(approval["data"]["action"]["changes"], shown);
+    reply(&mut core, &approval, "decision", "accept", None);
+    result(&core, "decision", None);
+    let done = read_until(&core, |frame| {
+        frame["kind"] == "tool_call" && frame["data"]["status"] == "completed"
+    });
+    assert_eq!(done["data"]["input"]["changes"], shown);
+    event(&core, "turn_finished");
+    close(core);
 }
 
 #[test]

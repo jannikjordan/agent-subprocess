@@ -167,6 +167,63 @@ fn ordinary_files_and_direct_creation_offer_one_use_original_input() {
     assert!(!offered(f.approval("Write", input)));
 }
 
+/// Whether each tool is offered a grant for a target whose parent exists.
+/// A fresh root per call keeps spellings apart that one volume treats as equal.
+fn offers(path: &str, exists: bool) -> [bool; 3] {
+    let f = Fixture::new();
+    // Join by component: the scope check needs the native separator on Windows.
+    let path = path.split('/').fold(f.root.clone(), |p, part| p.join(part));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if exists {
+        fs::write(&path, "old").unwrap();
+    }
+    ["Read", "Write", "Edit"].map(|tool| {
+        let mut input = f.input(tool);
+        input["file_path"] = json!(path);
+        offered(f.approval(tool, input))
+    })
+}
+
+#[test]
+fn metadata_changes_are_refused_and_twins_that_differ_in_the_name_are_granted() {
+    for (name, twin) in [
+        (".git", ".got"),
+        (".agents", ".agentz"),
+        (".codex", ".codez"),
+        (".aws", ".awz"),
+        (".claude", ".claudia"),
+        (".GIT", ".GOT"),
+        (".Claude", ".Claudia"),
+        (".agent\u{17f}", ".agent\u{17e}"),
+        (".git", ".gitignore"),
+        (".git", ".gitattributes"),
+        (".git", ".github"),
+    ] {
+        // The name as a file and as a folder, at the root and nested.
+        for place in ["{}", "vendor/library/{}", "{}/x", "{}/hooks/x", "vendor/{}/x"] {
+            let refused = place.replace("{}", name);
+            let granted = place.replace("{}", twin);
+            // Reads stay granted. A missing file has nothing to read or edit.
+            assert_eq!(offers(&refused, true), [true, false, false], "{refused}");
+            assert_eq!(offers(&granted, true), [true, true, true], "{granted}");
+            assert_eq!(offers(&refused, false), [false; 3], "{refused}/missing");
+            assert_eq!(offers(&granted, false), [false, true, false], "{granted}/missing");
+        }
+    }
+}
+
+#[test]
+fn a_workspace_below_a_metadata_folder_keeps_its_grants() {
+    let mut f = Fixture::new();
+    f.root = f.root.join(".claude").join("worktrees").join("x");
+    fs::create_dir_all(f.root.join(".claude")).unwrap();
+    f.workspace = Workspace::retain(&f.root).unwrap();
+    assert!(offered(f.approval("Write", f.input("Write"))));
+    let mut input = f.input("Write");
+    input["file_path"] = json!(f.root.join(".claude").join("file"));
+    assert!(!offered(f.approval("Write", input)));
+}
+
 #[cfg(unix)]
 #[test]
 fn static_exclusions_and_path_mutations_never_offer_grants() {

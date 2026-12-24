@@ -66,7 +66,7 @@ pub(super) fn qualify(
     if !same_spelling(Path::new(native), path.resolved()) {
         return None;
     }
-    if tool != "Read" && path.exists() && path.link_count() != Some(1) {
+    if tool != "Read" && (path.in_metadata() || path.exists() && path.link_count() != Some(1)) {
         return None;
     }
     if !path.exists()

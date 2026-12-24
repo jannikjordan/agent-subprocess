@@ -147,9 +147,10 @@ fn completed_patch_recovers_each_typed_change_after_ignoring_all_updates() {
     }
     let work = Workspace::new();
     let draft = json!([{"path":"draft.txt","kind":{"type":"add"},"diff":"draft"}]);
+    // Codex 0.181 resolves the relative path of a streamed change in its location.
     let changes = json!([
-        {"path":"new.txt","kind":{"type":"add"},"diff":"new content"},
-        {"path":"existing.txt","kind":{"type":"update"},"diff":"replacement"},
+        {"path":"new.txt","pathUri":"env://local/work/new.txt","kind":{"type":"add"},"diff":"new content"},
+        {"path":"existing.txt","pathUri":null,"kind":{"type":"update","move_path":null,"movePathUri":null},"diff":"replacement"},
         {"path":"old.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":"edit during move"},
         {"path":"removed.txt","kind":{"type":"delete"},"diff":"removed content"}
     ]);

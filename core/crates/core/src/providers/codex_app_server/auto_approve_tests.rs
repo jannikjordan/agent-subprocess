@@ -135,7 +135,7 @@ fn patch_root_changes_and_rename_destinations_do_not_supply_locality() {
 }
 
 #[test]
-fn patch_cache_replacement_completion_and_unknown_envelopes_retire_preview() {
+fn patch_cache_replacement_completion_and_foreign_envelopes_retire_preview() {
     let params = json!({"threadId":"t","turnId":"u","item":{
         "id":"i","type":"fileChange","status":"inProgress",
         "changes":[{"path":"notes.txt","kind":{"type":"add"},"diff":"synthetic"}]
@@ -145,11 +145,18 @@ fn patch_cache_replacement_completion_and_unknown_envelopes_retire_preview() {
     cache.update(id.as_str().unwrap(), "item/started", changes);
     assert!(cache.get("i").is_some());
     assert!(cache.get("other-item").is_none());
-    for field in ["environmentId", "unknownScope"] {
-        let mut unknown = params.clone();
-        unknown[field] = json!("remote");
-        let (_, changes) = patch_frame("item/started", &unknown).unwrap();
-        assert!(changes.is_none());
+    for envelope in ["", "/item"] {
+        for (field, value, kept) in [
+            ("environmentId", json!("remote"), false),
+            ("environmentId", json!("local"), true),
+            ("startedAtMs", json!("now"), false),
+            ("unknownScope", json!("remote"), true),
+        ] {
+            let mut changed = params.clone();
+            changed.pointer_mut(envelope).unwrap()[field] = value;
+            let (_, changes) = patch_frame("item/started", &changed).unwrap();
+            assert_eq!(changes.is_some(), kept, "{envelope} {field}");
+        }
     }
     cache.update("i", "item/fileChange/patchUpdated", Some(&json!([
         {"path":"notes.txt","kind":{"type":"update","move_path":"../outside.txt"},"diff":"replacement"}
@@ -169,17 +176,58 @@ fn patch_cache_replacement_completion_and_unknown_envelopes_retire_preview() {
 }
 
 #[test]
-fn patch_decoder_rejects_each_unknown_native_field() {
+fn patch_decoder_ignores_unknown_change_fields_but_no_unknown_kind_field() {
     let native =
         json!([{"path":"notes.txt","kind":{"type":"update","move_path":null},"diff":"synthetic"}]);
-    assert!(changes(&native).is_some());
-    for pointer in ["entry", "kind"] {
-        let mut mutated = native.clone();
-        if pointer == "entry" {
-            mutated[0]["unknownScope"] = json!(true);
-        } else {
-            mutated[0]["kind"]["unknownScope"] = json!(true);
-        }
-        assert!(changes(&mutated).is_none());
+    let shown = changes(&native).unwrap();
+    let mut entry = native.clone();
+    entry[0]["unknownScope"] = json!(true);
+    assert_eq!(changes(&entry).unwrap(), shown);
+    // The manual preview is complete, the automatic grant still refuses.
+    assert_refusal(request(
+        Kind::File,
+        fixture(Kind::File),
+        Some(&Value::Array(shown)),
+    ));
+    let mut kind = native;
+    kind[0]["kind"]["unknownScope"] = json!(true);
+    assert!(changes(&kind).is_none());
+}
+
+#[test]
+fn change_locations_must_name_the_displayed_paths_for_an_approval_only() {
+    let update = |uri: Value, move_path: Value, move_uri: Value| {
+        json!([{"path":"/work/a b","pathUri":uri,"diff":"synthetic",
+            "kind":{"type":"update","move_path":move_path,"movePathUri":move_uri}}])
+    };
+    let source = json!("env://local/work/a%20b");
+    let target = json!("/work/c");
+    for (native, approvable) in [
+        (update(Value::Null, Value::Null, Value::Null), true),
+        (update(source.clone(), Value::Null, Value::Null), true),
+        (update(source.clone(), target.clone(), Value::Null), true),
+        (update(source.clone(), target.clone(), json!("env://local/work/c")), true),
+        (update(json!("env://build/work/a%20b"), Value::Null, Value::Null), false),
+        (update(json!("env://local/work/other"), Value::Null, Value::Null), false),
+        (update(json!(true), Value::Null, Value::Null), false),
+        (update(source.clone(), target.clone(), json!("env://build/work/c")), false),
+        (update(source.clone(), target, json!("env://local/work/d")), false),
+        (update(source, Value::Null, json!("env://local/work/c")), false),
+    ] {
+        assert!(changes(&native).is_some(), "{native}");
+        assert_eq!(approvable_changes(&native).is_some(), approvable, "{native}");
     }
+    for (environment, approvable) in [("build", false), ("local", true)] {
+        let native = json!([{"path":"/work/a","kind":{"type":"add"},"diff":"",
+            "environmentId":environment}]);
+        assert_eq!(approvable_changes(&native).is_some(), approvable, "{environment}");
+    }
+    let mut add = json!([{"path":"/work/a","kind":{"type":"add","movePathUri":null},"diff":""}]);
+    assert!(changes(&add).is_none(), "only an update can move");
+    add[0]["kind"] = json!({"type":"add"});
+    assert!(approvable_changes(&add).is_some());
+    // Streamed previews name a file relative to the working directory.
+    let streamed = json!([{"path":"a","pathUri":"env://local/work/a","kind":{"type":"add"},"diff":""}]);
+    assert!(changes(&streamed).is_some());
+    assert!(approvable_changes(&streamed).is_none());
 }

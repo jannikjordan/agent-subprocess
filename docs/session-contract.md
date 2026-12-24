@@ -408,7 +408,9 @@ or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
 Claude configured `auto_approve` is enabled on these OS, qualified with Claude
 Code 2.1.351 and Haiku. Interactive `auto_deny` is enabled for
-both providers on these OS with `approval_mode="ask"` and `session="ephemeral"`. Codex configured
+both providers on these OS with `approval_mode="ask"` and `session="ephemeral"`. Interactive
+sessions have no `auto_approve` for either provider, so the file scope below
+applies to configured Claude runs only and manual cards are unaffected. Codex configured
 `auto_approve` remains disabled. Disabled-cell errors and
 `ProviderInfo.feature_status()` use the same provider and OS cell:
 
@@ -470,7 +472,9 @@ inputs. Only `Write` may create a file, and its workspace parent directory must
 already exist. Bash, WebFetch, NotebookEdit, MCP and all other tools are refused.
 Outside-workspace paths, symlink targets, nonregular or protected files, multiply
 linked modification targets, Windows special path forms and unknown request or
-input fields are refused. Known outer metadata is ignored; blocked paths must
+input fields are refused. So are `Write` and `Edit` below a `.git`, `.agents`,
+`.codex`, `.aws` or `.claude` component inside the workspace
+([rule and limits](configured-runs.md#optional-approval-policies)). Known outer metadata is ignored; blocked paths must
 resolve to the same target. Permission suggestions never become rules or native
 permission updates. Questions, plan exits and lasting grants receive refusal.
 
@@ -599,6 +603,14 @@ requests permission to write beneath that root for the rest of the native
 process. Show this scope alongside the patch before asking for `accept`.
 The core omits `accept_for_session` for this request. Permission grants,
 when offered, cover the displayed permissions for the current turn.
+
+Codex 0.181 adds `pathUri` and `movePathUri` to file changes. The core compares
+them with the displayed paths and does not forward them. If one names another
+environment or another file, only refusal is offered. A missing or null value
+means Codex does not state the location, and the patch can be accepted. The
+core ignores other new fields of a change, because path, kind and diff are still
+shown in full. An unknown field in the kind of a change or in the request itself
+leaves only refusal: it could add a target or widen what accepting grants.
 
 The core retains the normalized decision scope independently of the queued
 reply and checks it again at each native write attempt. Reusing an ID or

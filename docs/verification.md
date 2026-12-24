@@ -626,7 +626,8 @@ loader.exec_module(live_run)
   non-empty thread, turn and item IDs and a valid decision array when one
   is offered. The array must include the matcher's intended reply. A
   Codex file change also needs the in-progress `item/started` notification
-  for the same thread, turn and item.
+  for the same thread, turn and item. A `pathUri` or `movePathUri` has to be
+  null or name the displayed local path.
 - Claude keeps a directory change between Bash calls, so its session
   directory does not say where a command runs. A Claude row asks for the
   line `claude_bash(command)` returns, `cd <cwd> && <command>` with the
@@ -881,6 +882,10 @@ files with absolute native paths; new Write targets need an existing workspace
 directory. Other tools, outside or protected targets, nonregular files, multiply
 linked modification targets, Windows special path forms and unknown request or
 input fields are refused. Static exclusions are independent of concurrency.
+The refusal of changes below `.git`, `.agents`, `.codex`, `.aws` and `.claude`
+was added in 0.14.1 and rests on fake-CLI tests, not on a live row.
+Alias names of these folders (trailing dots and spaces, `GIT~1`) are matched by
+string tests; that Linux opens them on a Windows volume was not run.
 Identity observations and rechecks followed by native reopening are non-atomic
 and assume a caller-owned trusted stable workspace; they do not isolate
 concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).
@@ -921,6 +926,18 @@ use `auto_deny` on a qualified worker. No switch or CLI version is established
 as enabling this cell. Discovery and errors report the cell's qualification
 reason, "missing native patch-locality proof", in the shared disabled-cell
 wording.
+
+### Codex file change locations
+
+On December 23, 2026, the App Server protocol sources of `rust-v0.180.0` and
+`rust-v0.181.0-alpha.12` were compared. The newer one adds
+[`pathUri` and `movePathUri`](https://github.com/openai/codex/blob/rust-v0.181.0-alpha.12/codex-rs/app-server-protocol/src/protocol/v2/item.rs)
+to file changes, as null when unknown. The spelling follows its
+[path reference](https://github.com/openai/codex/blob/rust-v0.181.0-alpha.12/codex-rs/utils/path-uri/src/environment_path_uri.rs).
+Fake App Servers replay both shapes in a chat session and in a configured run.
+One replay has the shape of frames recorded from a live 0.181.0-alpha.12 turn
+on Linux, with synthetic IDs, times and paths. Unit tests cover the POSIX, drive
+and UNC spellings on every OS.
 
 ### Private Codex configured adapter checks
 

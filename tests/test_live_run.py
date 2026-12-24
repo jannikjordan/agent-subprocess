@@ -1211,6 +1211,75 @@ class MatcherTest(unittest.TestCase):
             matcher.decide(live_run.codex_request(FILE, FILE_PARAMS, plain)), "accept"
         )
 
+    def test_a_0181_patch_is_accepted_only_at_the_displayed_local_path(self):
+        uri = "env://local" + PATCH_PATH
+        for location, decision in (
+            (None, "accept"),
+            (uri, "accept"),
+            ("env://build" + PATCH_PATH, "decline"),
+            (uri + "0", "decline"),
+            (uri + "?", "decline"),
+            (PATCH_PATH, "decline"),
+            (True, "decline"),
+        ):
+            with self.subTest(location=location):
+                item = started(change() | {"pathUri": location}, startedAtMs=1, completedAtMs=None)
+                self.assertEqual(self.decide_file(item), decision)
+        for name, item in {
+            "unknown field": started(change() | {"pathUri": uri, "environmentId": "local"}),
+            "target of an add": started(change(movePathUri=None)),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.decide_file(item), "decline")
+
+    def test_a_0181_update_is_accepted_only_without_a_move(self):
+        uri = "env://local" + PATCH_PATH
+        for target, target_uri, decision in (
+            (None, None, "accept"),
+            (None, uri, "decline"),
+            ("/elsewhere", None, "decline"),
+            ("/elsewhere", "env://local/elsewhere", "decline"),
+            ("/elsewhere", "env://build/elsewhere", "decline"),
+        ):
+            with self.subTest(target=target, target_uri=target_uri):
+                matcher = live_run.Matcher(
+                    "codex",
+                    [live_run.Expected("edit", live_run.FileChange(PATCH_PATH, "update", "d"))],
+                )
+                update = change(kind="update", diff="d", move_path=target, movePathUri=target_uri)
+                request = live_run.codex_request(
+                    FILE, FILE_PARAMS, started(update | {"pathUri": uri})
+                )
+                self.assertEqual(matcher.decide(request), decision)
+
+    def test_codex_locations_follow_the_core_rules(self):
+        for uri, path, matches in (
+            ("env://local/work/a%20b%23%25", "/work/a b#%", True),
+            ("env://local/work/%C3%A9", "/work/\u00e9", True),
+            ("env://local/work/back%5Cslash", "/work/back\\slash", True),
+            ("env://local/work/a\"&'[b]", "/work/a\"&'[b]", True),
+            ("env://local/D:/repo/a.txt", "d:\\repo\\a.txt", True),
+            ("env://local//server/share/a", "\\\\SERVER\\share\\a", True),
+            ("env://local/work/A", "/work/a", False),
+            ("env://local/work/a%2Fb", "/work/a/b", False),
+            ("env://local/work/%2E%2E/a", "/work/../a", False),
+            ("env://local/work/a%zz", "/work/a%zz", False),
+            ("env://local/work/%FF", "/work/\ufffd", False),
+            ("env://local/work/a\\b", "/work/a\\b", False),
+            ("env://local/work/a#b", "/work/a#b", False),
+            ("env://local/work/a?b", "/work/a?b", False),
+            ("env://local/work/\u00e9", "/work/\u00e9", False),
+            ("env://local/work/a\n", "/work/a\n", False),
+            ("env://local/C:/work/a", "/C:/work/a", False),
+            ("env://local/D:/repo/A", "D:\\repo\\a", False),
+            ("env://local/D:/repo%5Ca", "D:\\repo\\a", False),
+            ("env://local//server/share/a", "//server/share/a", False),
+            ("env://local///share/a", "\\\\\\share\\a", False),
+            ("env://local/", "/", False),
+        ):
+            with self.subTest(uri=uri):
+                self.assertEqual(live_run._codex_location(uri, path), matches)
+
     def test_patch_mismatches_are_declined(self):
         cases = {
             "right path, wrong content": (FILE_PARAMS, started(change(diff="other\n"))),
