@@ -946,6 +946,8 @@ App Server in `session/one_turn/tests/codex.rs`. Expected argv, RPC requests and
 refusal messages are written as literals. Cases cover:
 
 - screening before any CLI invocation and its recheck before the App Server spawn;
+- the empty folders of Codex's Linux sandbox during a turn, and the same with a config
+  file inside or a file in place of a folder;
 - the version floor and the `--strict-config` declaration;
 - the `thread/start` reply: 22 attested fields by JSON pointer, each mutated,
   omitted, duplicated with a decoy a last-key parser would accept, and null where

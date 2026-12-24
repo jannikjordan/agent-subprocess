@@ -58,6 +58,11 @@ blocking workers, delayed missed ticks and explicit yields.
 Observed file/root/environment drift stops the tree, awaits cleanup and refuses
 without replay. This detects changes, not an atomic snapshot or isolation from a
 malicious concurrent writer. Cloud/MDM changes need separate qualification.
+One appearance is no change: configured Codex runs on Linux accept a `.git` or source
+folder such as `.codex` that was absent at the start and now exists as a real, empty
+folder. Codex's sandbox creates these as mount points while a command runs and
+removes them afterwards. The first entry inside, a link or a file with that name
+still stops the run.
 Existing `unsupported_setting` results use closed labels and fixed remedies;
 no private paths, values, parser excerpts or credentials are returned. Existing
 timeout/cancellation takes precedence. Codex reuses this substrate. Native cross-platform qualification remains

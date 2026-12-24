@@ -257,6 +257,9 @@ pub(crate) struct Screen {
     witnesses: Vec<Witness>,
     listings: Vec<(PathBuf, Vec<PathBuf>)>,
     empty_worktree_registry: Option<PathBuf>,
+    /// Codex's Linux sandbox creates empty folders for absent `.git` and `.codex`
+    /// paths while a command runs, and removes them afterwards.
+    sandbox_mount_points: bool,
     environment: Environment,
     slow_check: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -271,6 +274,7 @@ impl Screen {
             witnesses: vec![],
             listings: vec![],
             empty_worktree_registry: None,
+            sandbox_mount_points: false,
             environment,
             slow_check: None,
         }
@@ -490,6 +494,7 @@ impl Screen {
                     continue;
                 }
                 Ok(meta) if witness.handle.is_some() => meta,
+                Ok(meta) if self.is_sandbox_mount_point(witness, &meta) => continue,
                 _ => return Err(changed()),
             };
             if alias(&meta) || meta.is_dir() != witness.directory {
@@ -524,12 +529,22 @@ impl Screen {
             time()?;
         }
         if let Some(path) = &self.empty_worktree_registry
-            && !self.registry_is_empty(path)?
+            && !self.is_empty_or_absent(path)?
         {
             return Err(self.error(Refusal::Stability));
         }
         Ok(())
     }
+    /// An empty folder holds no setting, and Codex ignores a `.git` folder without
+    /// `HEAD`. The first entry in it is a change again.
+    fn is_sandbox_mount_point(&self, witness: &Witness, meta: &fs::Metadata) -> bool {
+        self.sandbox_mount_points
+            && (witness.directory || witness.path.ends_with(".git"))
+            && meta.is_dir()
+            && !alias(meta)
+            && self.is_empty_or_absent(&witness.path).unwrap_or(false)
+    }
+
     /// Revalidate the retained source inventory with its original launch environment.
     pub(crate) fn recheck_retained(&self) -> Result<()> {
         self.recheck(&self.environment)
@@ -574,14 +589,14 @@ impl Screen {
     /// Bind the membership of a worktree registry, including its absence.
     pub(crate) fn empty_registry(&mut self, path: &Path) -> Result<bool> {
         self.witness(path, true)?;
-        let empty = self.registry_is_empty(path)?;
+        let empty = self.is_empty_or_absent(path)?;
         if empty {
             self.empty_worktree_registry = Some(path.to_owned());
         }
         Ok(empty)
     }
 
-    fn registry_is_empty(&self, path: &Path) -> Result<bool> {
+    fn is_empty_or_absent(&self, path: &Path) -> Result<bool> {
         let unreadable = |_| self.error(Refusal::Unsafe);
         match fs::read_dir(path) {
             Ok(mut entries) => Ok(entries.next().transpose().map_err(unreadable)?.is_none()),

@@ -687,6 +687,47 @@ async fn configured_codex_rechecks_screening_immediately_before_the_app_server_s
     assert_eq!(codex.sessions(), 0);
 }
 
+/// Codex's Linux sandbox makes these folders while a command runs. They stay until
+/// the end here, so the final check sees them whatever the watch interval did.
+#[tokio::test]
+async fn configured_codex_survives_only_the_empty_folders_of_its_linux_sandbox() {
+    let folders = || {
+        [".git", ".agents", ".codex", ".aws"]
+            .map(|name| json!({"mkdir":format!("workspace/{name}")}))
+            .to_vec()
+    };
+    let with_config = [
+        folders(),
+        vec![json!({"touch":"workspace/.codex/config.toml"})],
+    ]
+    .concat();
+    for (changes, succeeds) in [
+        (folders(), cfg!(target_os = "linux")),
+        (with_config, false),
+        (vec![json!({"touch":"workspace/.codex"})], false),
+    ] {
+        let codex = Codex::new();
+        codex.script(codex.turn([changes.clone(), answer("Answer")].concat()));
+        let (result, _) = codex.run().await;
+        let result = &result["result"];
+        if succeeds {
+            assert_eq!(result["status"], "succeeded", "{result}");
+            assert_eq!(result["text"], "Answer");
+            codex.assert_no_failed_assertions();
+        } else {
+            assert_eq!(result["status"], "failed", "{changes:?}: {result}");
+            assert_eq!(result["error"]["code"], "unsupported_setting");
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Codex user configuration changed during this operation."),
+                "{result}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn configured_codex_requires_the_qualified_version_and_strict_config_flag() {
     for (version, help, message) in [
