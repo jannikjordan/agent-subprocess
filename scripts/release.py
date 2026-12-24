@@ -47,6 +47,7 @@ REFERENCE = re.compile(
     re.MULTILINE,
 )
 NOTE_LIMIT = 140
+NOTE_ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|etc|vs)|\.\.)\.$", re.IGNORECASE)
 # Skip punctuation inside inline Markdown when looking for sentence endings.
 NOTE_TOKENS = re.compile(
     r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
@@ -172,7 +173,7 @@ def visible_note_token(token: re.Match[str]) -> str:
     if token.group("ticks"):
         return token[0][len(token["ticks"]):-len(token["ticks"])]
     if token.group("label") and token.group("target"):
-        return token["label"][1:-1]
+        return token["label"][1:-1].replace("`", "")
     return token[0]
 
 
@@ -192,18 +193,20 @@ def fragment_body(fragments: dict[str, str]) -> str:
         line = lines[0].strip()
         if BULLET.match(line):
             raise ValueError(f"{filename} must start with text, without a list marker.")
-        visible_line = re.sub(r"^\*\*([^*]+:)\*\*", r"\1", line)
+        visible_line = re.sub(r"\*\*([^*]+)\*\*", r"\1", line)
         length = len(NOTE_TOKENS.sub(visible_note_token, visible_line))
         if length > NOTE_LIMIT:
             raise ValueError(f"{filename} has {length} visible characters; limit is {NOTE_LIMIT}.")
-        ends = [token for token in NOTE_TOKENS.finditer(line) if token.group("end")]
+        ends = [
+            token for token in NOTE_TOKENS.finditer(line)
+            if token.group("end") and not NOTE_ABBREVIATION.search(line[:token.end()])
+        ]
         if len(ends) >= 2:
-            tail = line[ends[1].end():].strip()
-            # A details link or issue reference may follow the sentence.
             tail = NOTE_TOKENS.sub(
-                lambda token: "" if token.group("target") else token[0], tail
+                lambda token: "" if token.group("target") else token[0], line[ends[1].end():]
             )
-            if len(ends) > 2 or (tail.strip() and not re.fullmatch(r"\(#\d+\)", tail.strip())):
+            # Links and issue references may follow the second sentence.
+            if re.sub(r"#\d+", "", tail).strip(" ,.()"):
                 raise ValueError(f"{filename} must contain at most two sentences.")
         groups[group].append(line)
     return grouped_bullets(groups)
