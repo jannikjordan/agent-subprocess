@@ -35,7 +35,7 @@ Read streamed events and the terminal result of a run.
 - A true selector needs `answer_deltas` in the core's hello; an eligible request to an
   older core fails with `core_error` before the SDK writes any request.
 - The bit describes wire vocabulary and does not establish a provider's live support.
-- [Negotiation](../protocol.md#versioning)
+- [Negotiation](../protocol/versioning.md#versioning)
 
 ## Events and results
 
@@ -115,7 +115,7 @@ Unsuccessful results carry a normalized `error` with `code` and `message`. See t
 - Empty locks need no transfer; provider stores and native IDs remain usable.
 - NFS homes require trusted administration and working `flock`; cross-host coordination
   is not guaranteed.
-- [Writer claim guarantees and recovery](../protocol.md#session-writer-claims)
+- [Writer claim guarantees and recovery](../protocol/claims.md#session-writer-claims)
 
 ### Success criteria
 

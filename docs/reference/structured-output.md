@@ -32,7 +32,7 @@ Set `RunRequest.output_schema` on a verified route.
 - Schemas accept finite `float` values via their shortest decimal spelling, as well as
   `int` and `Decimal` within the wire limits.
 - Request and result reprs omit both payloads.
-- [Schema subset and numeric limits](../protocol.md#structured-output)
+- [Schema subset and numeric limits](../protocol/structured-output.md#structured-output)
 
 ## Supported routes
 

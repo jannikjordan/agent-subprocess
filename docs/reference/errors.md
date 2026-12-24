@@ -51,4 +51,4 @@ For missing Codex home on a fresh operation, including ephemeral configured runs
 
 Configured runs retain store identity and SQLite locality checks. A missing store on resume remains `session_not_found`.
 
-See the [wire error codes and reasons](../protocol.md#error-codes) for detailed reason values. Error messages omit raw provider records, stderr, prompt text and account identity.
+See the [wire error codes and reasons](../protocol/errors.md#error-codes) for detailed reason values. Error messages omit raw provider records, stderr, prompt text and account identity.

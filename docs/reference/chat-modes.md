@@ -14,7 +14,7 @@ Check workspace consent, approval modes and runtime attestation.
 - Launches disable telemetry and forward a fixed environment allowlist.
 - Name any additional variables that hooks or servers need in `env_passthrough`, up to
   64 distinct names.
-- [Interactive launch environment](../protocol.md#opening)
+- [Interactive launch environment](../protocol/sessions.md#opening)
 
 | `approval_mode` | Claude behavior | Codex behavior |
 | --- | --- | --- |

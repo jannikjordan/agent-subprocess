@@ -25,7 +25,7 @@ pub mod workspace;
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
-/// The shared runner constants (docs/sdk-conformance.md, S7), read once.
+/// The shared runner constants (docs/protocol/runner-contract.md#runner-constants), read once.
 pub fn runner_constants() -> &'static Value {
     static CONSTANTS: OnceLock<Value> = OnceLock::new();
     CONSTANTS.get_or_init(|| read_json(&repository().join("protocol/conformance/runner.json")))

@@ -86,7 +86,7 @@ Rules:
   the core can attribute gets a failed `finished` before any provider
   starts, an unattributable one makes the core exit with status 2 (which
   the SDK reports as `core_error`), and a later frame stops the operation
-  with cleanup and a failed `finished`. [The protocol page](protocol.md#frame-errors)
+  with cleanup and a failed `finished`. [The protocol page](protocol/transport.md#frame-errors)
   has the full table.
 - `stream_truncated` is public exactly once. When the SDK queue first
   overflows at 128 pending events, the SDK drops further live updates.
@@ -109,7 +109,7 @@ off, gets `unsupported_setting` before any provider starts.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli` or `app_tools`). The `user_cli` profile takes workspace consent and an approval mode. The `app_tools` profile takes app server configurations and requires a fresh ephemeral Claude session. See [wire fields](protocol.md#interactive-sessions). |
+| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli` or `app_tools`). The `user_cli` profile takes workspace consent and an approval mode. The `app_tools` profile takes app server configurations and requires a fresh ephemeral Claude session. See [wire fields](protocol/sessions.md#interactive-sessions). |
 | SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
 | core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
 | core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |
@@ -343,7 +343,7 @@ each with conformance cases:
 | `hello` missing within the budget, malformed or incompatible | `core_error`. No provider process has started, so the SDK kills the core on every platform. |
 | Core exits without `finished` | The SDK synthesizes the terminal result described under deadlines and cancellation. Provider cleanup follows [process containment](#process-containment), including its residual risk. |
 | Oversized or unterminated frame from the core | `core_error`, then cleanup. |
-| Oversized or malformed frame from the SDK | `invalid_request` from the core, after cleanup when a provider was running. See [frame errors](protocol.md#frame-errors). |
+| Oversized or malformed frame from the SDK | `invalid_request` from the core, after cleanup when a provider was running. See [frame errors](protocol/transport.md#frame-errors). |
 | SDK host dies | stdin EOF reaches the core, which kills every provider group or closes its job, then exits. |
 | Consumer stops reading events | The SDK keeps draining core stdout and applies `stream_truncated`. |
 | Deadline | Enforced by the core, which confirms provider cleanup before `finished`. The SDK's 30 second ceiling catches a hung core. |
@@ -409,7 +409,7 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
 Each phase is one or more PRs into `dev` with independent review.
 
 1. **Protocol and conformance (done).** `protocol/schema`,
-   `docs/protocol.md` and conformance cases taken from the behavior of the
+   `docs/protocol/overview.md` and conformance cases taken from the behavior of the
    0.3 Python package.
 2. **Rust core at parity (done).** `agent-subprocess-core` and `fake-cli`
    pass the conformance cases and the fault tests on macOS, Windows and
@@ -455,7 +455,7 @@ Each phase is one or more PRs into `dev` with independent review.
    Version 0.10.0 adds a standalone installer operation, Claude GUI
    sign-in and negotiation of detailed authentication inventory. Version
    0.11.0 extends Claude GUI sign-in to macOS Aqua sessions.
-   [Protocol](protocol.md#host-authentication)
+   [Protocol](protocol/auth.md#host-authentication)
    Version 0.12.0 adds typed run usage, a native turn limit for Claude on
    macOS, the CLIs' model catalogs and Codex family selectors in configured
    runs. [Feature support](reference/support-table.md#feature-support)

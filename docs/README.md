@@ -19,7 +19,7 @@ $ python examples/python/analysis_job/minimal.py
 | You are ... | Start with | Then |
 | --- | --- | --- |
 | [App developer](#app-developer): you use the library in your app | [Integration guide](guides/setup.md) | [Requests](reference/requests.md) |
-| [SDK author](#sdk-author): you write an SDK in another language | [Core protocol](protocol.md) | [SDK runner contract](sdk-conformance.md) |
+| [SDK author](#sdk-author): you write an SDK in another language | [Core protocol](protocol/overview.md) | [SDK runner contract](protocol/runner-contract.md) |
 | [Maintainer](#maintainer): you change this repository | [Architecture plan](architecture.md) | [Verification](maintain/testing.md) |
 | [Coding agent](#for-integration-agents): you add the library to a project | [Checklist](#for-integration-agents) | [Integration guide](guides/setup.md) |
 
@@ -104,8 +104,36 @@ $ python examples/python/analysis_job/minimal.py
 
 | I want to ... | Page |
 | --- | --- |
-| Read the wire protocol or add a conformance case | [Core protocol](protocol.md) |
-| Write or extend a conformance runner | [SDK runner contract](sdk-conformance.md) |
+| Understand which process starts which operation | [Core protocol](protocol/overview.md) |
+| Discover providers, models and installers | [Provider inventory and model selection](protocol/inventory.md) |
+| Encode frames and validate the handshake | [Transport and handshake](protocol/transport.md) |
+| Check protocol versions and negotiate features | [Version negotiation](protocol/versioning.md) |
+| Send a run and parse its result | [Run messages](protocol/run.md) |
+| Validate structured output and reports | [Structured output and task reports](protocol/structured-output.md) |
+| Coordinate native session writers | [Session writer claims](protocol/claims.md) |
+| Implement host sign-in and status | [Host authentication](protocol/auth.md) |
+| Inspect and mutate workspace trust | [Workspace trust operations](protocol/workspace-trust.md) |
+| Deliver run events and usage | [Run events and ordering](protocol/events.md) |
+| Implement deadlines, cancellation and watchdog | [Deadlines and cancellation](protocol/deadlines.md) |
+| Open and drive interactive sessions | [Interactive sessions](protocol/sessions.md) |
+| Decode interactive event kinds | [Interactive events](protocol/session-events.md) |
+| Handle approval requests and replies | [Approval messages](protocol/approvals.md) |
+| Bound session queues and drain safely | [Session flow control](protocol/flow-control.md) |
+| Map error codes and reasons | [Error codes and reasons](protocol/errors.md) |
+| Find shared conformance cases | [Conformance cases](protocol/conformance.md) |
+| Script a fake provider | [Fake CLI](protocol/fake-cli.md) |
+| Script a fake core | [Fake core](protocol/fake-core.md) |
+| Run shared cases and account for skips | [Conformance runners](protocol/runners.md) |
+| Test the SDK transport and public API | [SDK cases](protocol/sdk-cases.md) |
+| Negotiate event credit and terminal barriers | [Negotiated event credit](protocol/event-credit.md) |
+| Select native CLI tools | [Native tool selections](protocol/native-tools.md) |
+| Relay app MCP tools and inventory | [App tools and tool inventory](protocol/app-tools.md) |
+| Enforce image and usage guard contracts | [Subscription headroom and image input](protocol/run-limits.md) |
+| Implement the SDK runner contract | [SDK runner contract](protocol/runner-contract.md) |
+| Run codec vectors | [Codec vectors](protocol/codec.md) |
+| Test session lifecycle and map APIs | [Session vectors and lifecycle checks](protocol/session-vectors.md) |
+| Implement scripted interactive cases | [Interactive case format](protocol/session-cases.md) |
+| Check SDK queue and reserve behavior | [SDK session queue rules](protocol/session-queue.md) |
 | Read the core design and the plan for more SDKs | [Architecture plan](architecture.md) |
 
 ## Maintainer

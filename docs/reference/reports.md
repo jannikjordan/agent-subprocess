@@ -28,7 +28,7 @@ Pass `reports` to `RunRequest`. A `report` event carries `TaskReport(name, field
 - Linux and Windows await live qualification.
 - [Provider evidence](#provider-report-support) and [inventory
   exception](discovery-and-versions.md#list-providers-and-usage).
-- [Wire rules](../protocol.md#task-reports)
+- [Wire rules](../protocol/structured-output.md#task-reports)
 
 ## Provider report support
 

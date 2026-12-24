@@ -2,7 +2,7 @@
 //!
 //! The harness acts as a minimal SDK: it starts the core, checks `hello`,
 //! sends the case's operation and turns frames into public events the way
-//! docs/protocol.md describes, including the SDK's 128-event queue for cases
+//! docs/protocol/overview.md describes, including the SDK's 128-event queue for cases
 //! that read only after the result. Discovery cases call the core's
 //! discovery function directly with a simulated host.
 //!
@@ -106,7 +106,7 @@ const OPT_IN_FIELDS: [&str; 15] = [
     "system_prompt",
 ];
 /// Values a core sends only for a request that carried the opt-in field
-/// named here (docs/protocol.md, Versioning): event kinds, result fields,
+/// named here (docs/protocol/versioning.md): event kinds, result fields,
 /// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
     ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
@@ -372,7 +372,7 @@ fn hooks_ignored() -> bool {
     release_core().is_some() || !cfg!(debug_assertions)
 }
 
-/// The release rule of docs/protocol.md: a wire case that leaves a provider
+/// The release rule of docs/protocol/runners.md: a wire case that leaves a provider
 /// to discovery needs the debug core's hooks to keep that search inside the
 /// case, and a case that requires a feature only debug builds list (the
 /// test seam) cannot run on a release build at all. Every other wire case

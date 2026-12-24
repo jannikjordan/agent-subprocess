@@ -66,4 +66,4 @@ For upgrade or rollback from 0.5.0 or 0.5.1:
 No lock transfer is needed. Native IDs and provider stores remain unchanged.
 NFS homes require trusted administration and working `flock`, with no cross-host guarantee.
 
-[Claim validation and recovery](../protocol.md#session-writer-claims)
+[Claim validation and recovery](../protocol/claims.md#session-writer-claims)

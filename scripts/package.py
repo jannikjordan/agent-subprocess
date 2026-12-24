@@ -71,10 +71,10 @@ CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"
 WIRE_CASES = ROOT / "protocol/conformance/cases"
-# The shared runner constants (docs/sdk-conformance.md S7).
+# The shared runner constants (docs/protocol/runner-contract.md#runner-constants).
 RUNNER_CONSTANTS = ROOT / "protocol/conformance/runner.json"
 CORE_FEATURES = ROOT / "protocol/conformance/core-features.json"
-# The reasons of a runner's unpassed-case manifest (docs/sdk-conformance.md S5).
+# The reasons of a runner's unpassed-case manifest (docs/protocol/runners.md).
 UNPASSED, FEATURE_SKIPPED = "unpassed", "feature_skipped"
 # The SDKs whose packaged smoke this script runs.
 SMOKE_SDKS = ("python",)
@@ -776,7 +776,7 @@ def smoke(harness: Path, pre_feature: bool = False) -> None:
             "AGENT_SUBPROCESS_DESELECTED": str(deselected),
             "AGENT_SUBPROCESS_UNPASSED_CASES": str(unpassed),
         }
-        # The smoke scope (docs/sdk-conformance.md S10): the packaged public
+        # The smoke scope (docs/protocol/runners.md): the packaged public
         # run of the wire cases; the unit and SDK suites ran in Release checks.
         command = [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests", "-p", "test_conformance.py"]
         print("+", " ".join(command[1:]), flush=True)

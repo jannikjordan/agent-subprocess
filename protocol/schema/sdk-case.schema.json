@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/sdk-case.schema.json",
   "title": "SDK conformance case",
-  "description": "One scenario for an SDK's side of protocol 1, played against fake-core instead of the real core. See docs/protocol.md#conformance-suite. The strings {run_id} in the scenario are replaced by the run ID the SDK assigned, so a scenario can echo it. Only an SDK that can fix the run ID before it starts the core can run these cases.",
+  "description": "One scenario for an SDK's side of protocol 1, played against fake-core instead of the real core. See docs/protocol/conformance.md. The strings {run_id} in the scenario are replaced by the run ID the SDK assigned, so a scenario can echo it. Only an SDK that can fix the run ID before it starts the core can run these cases.",
   "type": "object",
   "additionalProperties": false,
   "required": ["description", "scope", "operation", "request", "core", "expect"],
@@ -15,7 +15,7 @@
     },
     "operation": {"enum": ["run", "list_providers", "session"]},
     "requires": {
-      "description": "Opt-in features the case needs, as in conformance cases. A runner whose supported set lacks one skips the case and names it (S5).",
+      "description": "Opt-in features the case needs, as in conformance cases. A runner whose supported set lacks one skips the case and names it (docs/protocol/runner-contract.md#feature-vocabulary).",
       "type": "array",
       "uniqueItems": true,
       "items": {"$ref": "conformance-case.schema.json#/$defs/feature"}
@@ -210,7 +210,7 @@
           "minLength": 1
         },
         "watchdog_seconds": {
-          "description": "Shortens the 30 second watchdog of docs/protocol.md for this case.",
+          "description": "Shortens the 30 second watchdog of docs/protocol/deadlines.md for this case.",
           "type": "number",
           "exclusiveMinimum": 0,
           "maximum": 30
