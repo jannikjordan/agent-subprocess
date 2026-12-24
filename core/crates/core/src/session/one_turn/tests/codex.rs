@@ -2503,12 +2503,13 @@ fn writes(codex: &Codex, edits: &[Edit]) -> Vec<Value> {
 /// Every entry of the workspace, without following links or opening special files.
 /// The fixture keeps its claim store in there too.
 fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let claims = root.join(crate::claims::CLAIM_DIRECTORY_COMPONENTS[0]);
     let mut entries = std::collections::BTreeMap::new();
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {
         for entry in fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
-            if path == root.join("agent-subprocess") {
+            if path == claims {
                 continue;
             }
             let meta = fs::symlink_metadata(&path).unwrap();
