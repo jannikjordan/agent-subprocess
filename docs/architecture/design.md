@@ -9,11 +9,13 @@ How the core, SDKs and protocol divide the work.
 | One standalone Rust executable, `agent-subprocess-core` | One runtime for all SDKs. |
 | Bundle a platform core and start one process per operation | Hosts need no additional language runtime. |
 | Versioned JSON lines over stdio | Keep each SDK thin and idiomatic. |
-| Reject a Python core spawned by other SDKs | Requires Python on every host. C# and Node.js hosts often lack it. |
-| Reject a native implementation per language, even with shared data and tests | Three code bases to update for each CLI change. |
-| Reject a native implementation per language on Windows | Node.js needs a native addon to hold a per-run Job Object. |
-| Reject a linked Rust library (pyo3, napi-rs, P/Invoke) | Three binding layers and an async runtime bridged into each host. A core crash takes down the host. |
-| Reject a TypeScript core compiled to one executable | Large binaries, a maturing toolchain, and native code for Windows Job Objects. |
+
+| Rejected option | Why not |
+| --- | --- |
+| Python core spawned by other SDKs | Requires Python on every host. C# and Node.js hosts often lack it. |
+| Native implementation per language with shared data and tests | Three code bases to update for each CLI change. Node.js on Windows needs a native addon to hold a per-run Job Object. |
+| Linked Rust library (pyo3, napi-rs, P/Invoke) | Three binding layers and an async runtime bridged into each host. A core crash takes down the host. |
+| TypeScript core compiled to one executable | Large binaries, a maturing toolchain, and native code for Windows Job Objects. |
 
 An interactive `session` lives in the same core until the app closes it.
 Each open chat holds one provider process.
@@ -57,8 +59,6 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
 
 ## Owner decisions
 
-| Decision | Reason |
-| --- | --- |
-| GitHub Releases only | Owner decision |
-| No developer identity signature | Owner decision |
-| Keep the linker's ad hoc macOS arm64 signature | The OS needs it to run native code. |
+- Releases go to GitHub Releases only.
+- Binaries are never signed with a developer identity. The linker's ad hoc
+  signature on macOS arm64 stays, because the OS needs it to run them.

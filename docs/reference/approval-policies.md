@@ -18,8 +18,8 @@ Interactive `auto_deny` is enabled for both providers on these OS with `approval
 
 Configured runs use the provider-specific file scope in the [file approval reference](auto-approve-scope.md).
 
-- Disabled-cell errors and `ProviderInfo.feature_status()` use the same provider and OS
-  cell:
+Disabled-cell errors and `ProviderInfo.feature_status()` use the same provider and OS
+cell:
 
 > auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
 
@@ -29,9 +29,10 @@ OS labels are `macOS`, `Linux` and `Windows`. A disabled Codex cell reports `fil
 
 The [feature table](support-table.md#feature-support) shows the open cells per OS. A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry with `unsupported_setting`, before transport allocation or provider launch.
 
-- `approval_timeout_seconds=None` is also present on run requests, with positive finite
-  overrides for configured runs, with or without a policy.
-- The `approval_policy` hello bit declares vocabulary, not qualification or permission.
+`approval_timeout_seconds=None` is also present on run requests, with positive finite
+overrides for configured runs, with or without a policy.
+
+The `approval_policy` hello bit declares vocabulary, not qualification or permission.
 
 ### Qualification rules
 

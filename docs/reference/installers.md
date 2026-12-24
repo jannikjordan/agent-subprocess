@@ -6,7 +6,9 @@ Supported official CLI installation routes.
 
 The SDK installation recipes run on Linux x86-64 and macOS arm64. Claude Code uses Bash and starts from `https://claude.ai/install.sh` with redirects limited to `claude.ai` and `downloads.claude.ai`.
 
-Codex uses sh and starts from `https://chatgpt.com/codex/install.sh` with redirects limited to `chatgpt.com` and `releases.openai.com`. Each hop uses HTTPS certificate and hostname validation.
+Codex uses sh and starts from `https://chatgpt.com/codex/install.sh` with redirects limited to `chatgpt.com` and `releases.openai.com`.
+
+Each hop uses HTTPS certificate and hostname validation.
 
 The core downloads the complete bootstrap to a private directory under the verified account
 home. The core checks that the script still has the identity it had at download before
@@ -32,8 +34,9 @@ Windows and Intel macOS offer manual setup. Windows qualification found that pre
 Internet origin metadata and honoring the tested execution policies blocked unattended
 execution.
 
-The PowerShell bootstrap steps also failed to use the configured proxy. The macOS arm64
-backend bounds bootstrap writes through the system Bash.
+The PowerShell bootstrap steps also failed to use the configured proxy.
+
+The macOS arm64 backend bounds bootstrap writes through the system Bash.
 
 When auth discovery selects a package manager installation, inventory and installation report `package_managed_installation` with the `manual_install` remedy and setup URL. Detection recognizes Homebrew and npm layouts, known pnpm and Volta directories, and launchers under `PNPM_HOME` or `VOLTA_HOME/bin`.
 

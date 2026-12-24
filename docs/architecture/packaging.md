@@ -27,6 +27,8 @@ This covers framework-dependent and RID-specific publish. Tests will cover both 
 A package build target sets the Unix executable bit at build and publish time.
 Startup therefore works from read-only output.
 
+### Targets and releases
+
 The targets are macOS arm64, Linux x64 and arm64 (static musl), and Windows
 x64 and arm64. Each target gets a smoke test that installs the
 packaged artifact on a clean machine without Rust and runs a fake CLI.

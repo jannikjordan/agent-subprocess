@@ -3,7 +3,7 @@
 //!
 //! The SDK starts the core, reads `hello`, sends one `run` or
 //! `list_providers` frame and reads events until `finished`. See
-//! `docs/protocol/overview.md` for the wire protocol and `docs/architecture.md` for
+//! `docs/protocol/overview.md` for the wire protocol and `docs/architecture/design.md` for
 //! the design. The library target exists so tests can reach discovery
 //! directly; the binary is the supported interface.
 

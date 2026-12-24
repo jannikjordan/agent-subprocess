@@ -117,8 +117,7 @@ For `--provider-read` (`workspace_read`):
 | macOS | Compatible provider required |
 | Linux and Windows | Refused ("Workspace reads require macOS.") |
 
-Choose a prompt file under `--cwd`. Relative `--prompt-file` values
-resolve from that working directory.
+Choose a prompt file under `--cwd`. With `--provider-read`, a relative `--prompt-file` resolves from `--cwd`.
 
 ```sh
 python examples/python/analysis_job/analyze.py stream --provider claude --live --provider-read --model haiku --effort low

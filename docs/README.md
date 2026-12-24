@@ -19,7 +19,7 @@ $ python examples/python/analysis_job/minimal.py
 | You are ... | Start with | Then |
 | --- | --- | --- |
 | [App developer](#app-developer): you use the library in your app | [Set up](#set-up) | [Look something up](#look-something-up) |
-| [SDK author](#sdk-author): you write an SDK in another language | [Protocol and SDK pages](#sdk-author) | [Maintainer](#maintainer) |
+| [SDK author](#sdk-author): you write an SDK in another language | [Protocol and SDK pages](#sdk-author) | [Architecture](architecture/README.md) |
 | [Maintainer](#maintainer): you change this repository | [Architecture and testing](#maintainer) | [Live test evidence](#live-test-evidence) |
 | [Coding agent](#for-integration-agents): you add the library to a project | [Checklist](#for-integration-agents) | [Set up](#set-up) |
 
@@ -175,10 +175,10 @@ A checklist for coding agents that add this library to a project.
 **Before you write code**
 
 1. Read the host project's instructions.
-2. Check the personal-use scope in the [setup section](#set-up).
+2. Check the [personal-use scope](guides/setup.md#personal-use).
 3. Pin a reviewed revision. Import only from the public `agent_subprocess` package.
 4. Compare the provider executable with the
-   support table under [Set up](#set-up) before you write live checks.
+   [compatibility table](reference/support-table.md#feature-support) before you write live checks.
 
 **One-shot runs**
 
@@ -197,7 +197,7 @@ A checklist for coding agents that add this library to a project.
 
 **Account setup**
 
-1. Use the host authentication API in the [sign-in section](#set-up).
+1. Use the [host authentication API](guides/sign-in.md#sign-in-to-the-provider-cli).
 2. Check which sign-in routes are available with an auth inventory.
 3. For Claude GUI sign-in on Linux, macOS and Windows desktops, check
    `gui_sign_in` with `ProviderInfo.feature_status(operation="auth")`.

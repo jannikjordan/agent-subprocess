@@ -19,7 +19,13 @@ Python 3.11 or newer, no Python dependencies.
 
 1. Install the matching wheel from a [GitHub release](https://github.com/jannikjordan/agent-subprocess/releases).
    It bundles `agent-subprocess-core`, written in Rust, which runs every operation.
-2. Install and sign in to a provider CLI.
+   Example for macOS on Apple Silicon:
+
+   ```sh
+   python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
+   ```
+
+2. [Install and sign in to a provider CLI](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/setup.md).
 3. Save this example as `hello_agent.py`:
 
 ```python
@@ -93,7 +99,8 @@ Structured output, task reports and explicit answer deltas can raise
 
 1. Check static eligibility with `ProviderInfo.feature_status(...)` for the selected permission and session mode, without a subprocess.
 2. Catch `RunSettingError` around `await client.run(...)` or the whole `async with client.start(...)` block.
-3. At run start, installation and runtime checks still happen.
+
+At run start, installation and runtime checks still happen.
 
 The error names the feature, why it is excluded and the settings or build that enables it.
 
@@ -108,9 +115,9 @@ The error names the feature, why it is excluded and the settings or build that e
 
 Check a selection with `feature_status()`. For combinations and limits:
 
-- [Delta contract](../../docs/reference/results-and-events.md#answer-deltas)
-- [Structured output](../../docs/reference/structured-output.md#structured-output)
-- [Task reports](../../docs/reference/reports.md#task-reports)
+- [Delta contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/results-and-events.md#answer-deltas)
+- [Structured output](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/structured-output.md#structured-output)
+- [Task reports](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/reports.md#task-reports)
 
 The [MIT license](LICENSE) applies.
 
@@ -119,10 +126,12 @@ The [MIT license](LICENSE) applies.
 Configured ephemeral runs support manual approvals, native answer deltas and
 `auto_deny` for both providers on macOS, Linux and Windows.
 
+⚠️ Every Codex configured run requires a workspace the CLI already trusts.
+
 | Provider | `auto_approve` scope |
 | --- | --- |
 | Claude | Eligible workspace file tools |
-| Codex | New files and edits inside the workspace. Requires a workspace the CLI already trusts. |
+| Codex | New files and edits inside the workspace. |
 
 Check eligibility:
 

@@ -23,17 +23,15 @@ those groups and cleans each one up on every path it controls:
 On Linux the core also sets `PR_SET_PDEATHSIG` on each provider child, so
 the direct CLI process receives SIGKILL when the core dies.
 
-The child arms
-the signal, then compares `getppid()` with the core's PID and exits before
+The child arms the signal, then compares `getppid()` with the core's PID and exits before
 `exec` if the core already died.
 
-The SDK signals
-only the core process itself, never provider groups, so there are no stale
+The SDK signals only the core process itself, never provider groups, so there are no stale
 group IDs to reuse.
 
 ### Residual risk
 
- if the core alone is killed with SIGKILL (for example by the
+If the core alone is killed with SIGKILL (for example by the
 OOM killer), descendants of the CLI on Linux and the whole CLI group on
 macOS can outlive it.
 
@@ -60,11 +58,9 @@ If job creation or assignment fails,
 the run fails closed with `provider_error`, as today, and no provider
 starts.
 
-Nested jobs are supported on current Windows, including under a
-parent job that denies breakaway.
+Nested jobs are supported on current Windows, including under a parent job that denies breakaway.
 
-When
-the core exits for any reason, the last job handle closes and Windows ends
+When the core exits for any reason, the last job handle closes and Windows ends
 the provider tree. This replaces the Python bootstrap launcher in
 `_windows.py`.
 

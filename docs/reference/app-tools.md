@@ -26,9 +26,9 @@ Use `AppToolsServers({"catalog": catalog, "lookup": lookup})` to name 1-8 server
 Claude Code reserves `workspace`, `claude-in-chrome` and `computer-use` ([MCP reference](https://code.claude.com/docs/en/mcp)), and `widgets` in cloud sessions and on self-hosted runners ([changelog](https://code.claude.com/docs/en/changelog)). A request with one of these names returns `invalid_request`.
 
 The 8 KiB budget applies across all servers and counts the server name once per server and
-once per allowed tool. Set the native read allowlist on the wrapper for a run.
+once per allowed tool. Set the native read allowlist on the wrapper for a run. Leave each nested `native_tools` empty.
 
-Leave each nested `native_tools` empty. Named servers are available on macOS arm64, Linux x86-64 and Windows x64 with Claude Code 2.1.357 or newer.
+Named servers are available on macOS arm64, Linux x86-64 and Windows x64 with Claude Code 2.1.357 or newer.
 
 Check them with `feature_status(..., selected=("app_tools_multi_server",))`, which returns this entry after the one for the profile.
 
@@ -91,7 +91,7 @@ not know, and publishes nothing about them.
 An unknown control request, a background task or a record of any type that names a different
 permission mode still ends the run. More than 65,536 ignored records end it too.
 
-- `keep_alive` lines do not count toward that limit.
+`keep_alive` lines do not count toward that limit.
 
 ### Call authorization
 
@@ -103,11 +103,11 @@ Any other call gets an MCP error and the turn continues. The core checks this ag
 writes the first byte to the app server.
 
 From that byte on, the call counts as handed over. When Claude withdraws a call, the core
-drops it if the app has seen nothing of it.
+drops it if the app has seen nothing of it. Otherwise the core finishes writing it and sends `notifications/cancelled`.
 
-Otherwise the core finishes writing it and sends `notifications/cancelled`. Claude's final answer, cancellation, timeout and failure end all writes to the app.
+Claude's final answer, cancellation, timeout and failure end all writes to the app. They drop the waiting calls, and a partly written call is never completed.
 
-They drop the waiting calls, and a partly written call is never completed. On Windows one
+On Windows one
 exception remains: if the core already gave the last bytes of a call to the system, the call
 can still arrive.
 
@@ -128,9 +128,9 @@ A tool result can contain `text`, `image`, `audio`, `resource_link` and `resourc
 Any other type violates MCP. The core discards a reply whose valid ID matches no open call.
 
 The allowlisted tool definitions together can also take up to 4 MiB. At most 32 calls can
-wait for one app server at a time, and at most 128 for all servers of a request together.
+wait for one app server at a time, and at most 128 for all servers of a request together. The core refuses more.
 
-The core refuses more. The run also fails if Claude reports success for a call the app did not complete.
+The run also fails if Claude reports success for a call the app did not complete.
 
 The core sets no time limit for a single call. The run deadline or the
 session's turn deadline ends it, or Claude's own

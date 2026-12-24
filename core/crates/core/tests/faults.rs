@@ -1,4 +1,4 @@
-//! Fault tests from docs/architecture.md: core death, SDK host death,
+//! Fault tests from docs/architecture/containment.md: core death, SDK host death,
 //! panics, held spawns, stalled stdout, Windows job failures, and the
 //! handshake and frame-error rules from docs/protocol/transport.md.
 

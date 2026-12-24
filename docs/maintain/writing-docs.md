@@ -11,6 +11,7 @@ docs/
   guides/       do a task with the library
   reference/    look up fields, events, errors and support
   protocol/     write an SDK in another language
+  architecture/ design, trust boundary and delivery plan
   maintain/     change, test and release this repository
   evidence/     dated results of live tests
 ```
@@ -20,6 +21,7 @@ docs/
 | Does it show how to do something? | `guides/` |
 | Does it list rules or values? | `reference/` |
 | Is it only about the wire protocol? | `protocol/` |
+| Does it explain the design or the delivery plan? | `architecture/` |
 | Does only a maintainer need it? | `maintain/` |
 | Does it prove that something was tested? | `evidence/` |
 

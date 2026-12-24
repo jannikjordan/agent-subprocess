@@ -111,9 +111,9 @@ A PID that could not be opened stays unresolved until a later attempt opens it o
 
 If that never succeeds, cleanup retries without limit, as on POSIX, and the SDK watchdog reports `core_error`; the processes are already terminated.
 
-- If the job's process list could not be read, a member may have gone unseen, so
-  confirmation then also sweeps the system's process list, which keeps a process until
-  its object is deleted, and retains every process there that is in the job.
+If the job's process list could not be read, a member may have gone unseen, so
+confirmation then also sweeps the system's process list, which keeps a process until
+its object is deleted, and retains every process there that is in the job.
 
 The sweep counts only a complete snapshot.
 

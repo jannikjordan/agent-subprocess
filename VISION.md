@@ -6,12 +6,12 @@ C# and Node.js are planned, in that order.
 
 | Library does | Your app does |
 | --- | --- |
-| Run official installed CLIs on the worker host | Supply the installed binary, account setup and workspace |
+| Run official installed CLIs on the worker host | Host supplies the installed binary, account setup and workspace |
 | Build requests from supported settings and translate provider events | Select provider, model, effort, permissions, working directory and starting prompt |
 | Start one bundled core per operation | Wait for results or follow runs |
-| Manage subprocess startup, stdout and stderr draining, deadlines and cleanup | Manage scheduling, concurrency, retries and durable background execution |
-| Expose language-native types, async iteration and cancellation | Own the UI, chat history, transcript, rendering and approval decisions |
-| Show the exact action when a CLI requests a human decision | Answer approval requests and authorize users, workspaces and visible data |
+| Manage subprocess startup, stdout and stderr draining, deadlines and cleanup | Durable background execution belongs to the caller's worker system |
+| Expose language-native types, async iteration and cancellation | For chat, own history, transcript, rendering and approval decisions |
+| Show the exact action when a CLI requests a human decision | Answer approval requests, validate workspace paths, decide who can start jobs and filter what users can see |
 | Expose validated structured output and supported task reports | Verify reports that would trigger an action |
 
 ```mermaid
@@ -26,21 +26,24 @@ flowchart LR
 | Application | Example |
 | --- | --- |
 | Personal web app (Python today, Node.js when its SDK ships) | Send page context and the owner's question to an installed CLI, stream updates and own chat history and rendering |
-| Script | Ask the CLI to read and follow `task.md` or supply the prompt directly, then receive final text and a status |
-| Coding studio | Embed the real CLIs as a chat sidebar, with workspace edits, commands and approval requests |
+| Script | Ask the CLI to read and follow `task.md` or supply the prompt directly, then receive final text and a status it can handle in code |
+| Coding studio | Embed the real CLIs as a chat sidebar. Users talk to the CLI in a workspace. |
 | Future .NET service or background worker | Run data analysis in a specified workspace, forward progress and return text or a validated object for the next step |
 
-The coding studio owns the window, transcript and decision. The same session
-continues in the CLI's own terminal.
+The CLI edits files and runs commands in the workspace. The coding studio shows each requested approval and owns the window, transcript and decision. The same session continues in the CLI's own terminal.
+
+For the .NET service or background worker, the app owns scheduling, concurrency and retries.
 
 ## Goals and session contract
 
 - One Rust core with one process runner and a provider adapter for each CLI.
-  Thin, idiomatic SDKs share behavior across languages and provider changes happen in one place.
-- Each SDK exchanges versioned JSON lines with the core over stdio.
+  Thin, idiomatic SDKs behave the same in every language. A provider change is made in one place.
+- Each SDK starts the bundled core for one operation and exchanges versioned JSON lines over stdio.
   Hosts need no runtime beyond the one their application already uses.
 - Fail explicitly when a requested capability lacks a verified mapping.
   Model names and efforts are provider-specific.
+
+The caller gets the same session contract in every language.
 
 ### Prompt sources
 
@@ -55,7 +58,7 @@ continues in the CLI's own terminal.
 - Waiting and streaming observe the same run. Cancellation or a deadline ends it.
 - Emit started, available activity or tool status, user-visible answer updates, optional task reports and one terminal outcome, including on timeout or cancellation.
 - Advertise whether the provider emits text deltas or complete messages.
-- Return terminal status and final text on success. Include validated structured output when requested and available metadata such as native session ID, actual model and usage.
+- Return terminal status. On success, return final text. Include validated structured output when requested and available metadata such as native session ID, actual model and usage.
 - Success requires provider completion and a usable result. Keep diagnostic output distinct from answer text.
 - Distinguish missing CLIs, unsupported settings, login or quota failures, provider or protocol errors, timeouts and cancellation.
 
@@ -80,7 +83,7 @@ continues in the CLI's own terminal.
 
 - Keep credentials with the official CLI. Account or billing-mode changes require explicit caller decisions.
 - A local CLI still sends prompts and selected context to its configured provider. Subscription-backed integration is for personal automation under your own account.
-  [Personal use note](docs/guides/setup.md#personal-use)
+  See the [personal use note](docs/guides/setup.md#personal-use) for the provider terms.
 - Default to the access needed for the prompt mode. Deny unattended approval requests and reject permission policies the adapter cannot enforce before launch.
 - A `cwd` controls where the process starts, including data-only directories outside Git.
   File, shell, network and plugin access depend on provider settings and host isolation.
@@ -88,6 +91,8 @@ continues in the CLI's own terminal.
 - Pass subprocess arguments directly and keep raw output out of default logs.
   The caller validates workspace paths, decides which users can start jobs and filters what they can see.
 - Treat user input and model output as data at the application boundary.
+- Later, applications can expose approved web fetch and VM operations through provider-supported tool integrations. The app selects and authorizes those capabilities.
+- Queues, agent assignment, remote execution and VM management belong to the consuming orchestrator.
 
 ### Configured access
 
@@ -111,9 +116,6 @@ MCP servers and plugins.
 
 [Session contract](docs/reference/chat-modes.md#workspace-and-modes)
 
-- Later, applications can expose approved web fetch and VM operations through provider-supported tool integrations. The app selects and authorizes those capabilities.
-- Queues, agent assignment, remote execution and VM management belong to the consuming orchestrator.
-
 ## Status
 
 | Release | Delivered |
@@ -135,7 +137,7 @@ MCP servers and plugins.
 
 ### Verification goals and limits
 
-For headless jobs, run the same small read-only task with both providers in a
+For headless jobs (done in Python 0.3), run the same small read-only task with both providers in a
 temporary workspace. Use inline and file-backed prompts. Confirm model and effort
 selection, final text, live events and actionable errors.
 
@@ -170,7 +172,7 @@ For other release details, see [workspace trust verification](docs/evidence/trus
 
 1. Prove the same package can drive an app's streamed assistant and a background worker. Keep the web transport and rendering in the app.
 2. Add the C# SDK first because the first interactive consumer is a C# application.
-3. Add the Node.js SDK. Both inherit these features from the core.
+3. Add the Node.js SDK. Both SDKs inherit the released features from the core.
 4. Document how a consuming project can enable bounded tools and pass visible tool status or validated results through the session. Establish the permission boundary before adding examples that use a network service or VM.
 
 See the [architecture plan](docs/architecture/README.md) for design and order.

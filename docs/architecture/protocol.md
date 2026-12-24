@@ -101,8 +101,7 @@ See [wire fields](../protocol/sessions.md#interactive-sessions).
 Wire enums for modes, decision kinds, tool categories and event kinds are
 opaque to the SDKs. Only the core knows what a provider does.
 
-Tool output,
-approval actions and titles are content. In core-to-SDK output they appear
+Tool output, approval actions and titles are content. In core-to-SDK output they appear
 only in event payloads.
 
 Content in any message, including titles in requests
@@ -155,8 +154,7 @@ A stored thread workspace that differs on resume is `permission_denied`.
 Any other difference, an effective `cwd` mismatch included, is
 `unsupported_setting`. No turn starts and the provider closes.
 
-Codex
-`ask` and `accept_edits` both map to workspace-write with approval on
+Codex `ask` and `accept_edits` both map to workspace-write with approval on
 request and the user as reviewer, because workspace-write already edits
 inside the workspace without asking. `plan` is read-only.
 
@@ -188,8 +186,7 @@ never offered.
 
 Tool output and model text never appear as decision data.
 
-If the action
-to approve is cut off by a cap or was never observed (for example a patch
+If the action to approve is cut off by a cap or was never observed (for example a patch
 without its item data), the request is marked incomplete and only denial
 or cancellation is offered.
 
@@ -257,8 +254,7 @@ names the app lists, and it forces telemetry off.
 Both providers require `workspace_trusted: true`, the
 app's acknowledgement. For Codex the library never overrides trust.
 
-An
-explicitly untrusted workspace is refused with `unsupported_setting` and
+An explicitly untrusted workspace is refused with `unsupported_setting` and
 no app option changes that. An undecided workspace is refused unless the
 app also sets `trust_workspace`.
 
