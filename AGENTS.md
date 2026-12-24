@@ -18,7 +18,7 @@ Git). Most checkouts do not have it; then follow the rest of this file.
 
 ## Project
 
-- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture.md](docs/architecture.md).
+- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture/](docs/architecture/README.md).
 - Repos or folders: this repository only (`sdks/`, `core/`, `protocol/`, `docs/`, `tests/`). The `.orchestrator/` memory stays local and is not committed.
 - Integration branch: `dev`. Release branch: `main` (owner only).
 

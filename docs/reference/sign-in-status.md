@@ -2,6 +2,16 @@
 
 Provider account checks and native sign-in behavior.
 
+## Sign-in methods
+
+| Method | Provider | Host | Minimum CLI | Start event |
+| --- | --- | --- | --- | --- |
+| Device | Codex | Qualified routes | 0.178.0 | `AuthDeviceChallenge` |
+| GUI | Claude | Qualified Linux, macOS, Windows desktops | 2.1.351 | `AuthGuiStarted` |
+| Terminal | Claude | macOS, Linux with subreaper, Windows console | 2.1.351 | `AuthTerminalStarted` |
+
+See [authentication evidence](../evidence/accounts.md#authentication-route-observations).
+
 ## Subscription sign-in
 
 - The library checks the selected CLI account before sending prompt text.
@@ -20,36 +30,29 @@ changes still affect what the provider accepts when a job starts.
 
 ## Host authentication
 
-- Host auth checks candidates in discovery order and skips those that fail its version
-  floor or read-only compatibility checks.
-- Codex checks App Server help and initialization, then checks the account RPC used by
-  the operation.
-- Claude checks restricted status and requires a declared command before a mutation.
-- Explicit executable overrides are checked on their own.
-- Discovery can advance before a mutation starts.
-- Once a mutation starts, the operation stays bound to that executable and store.
+Host auth checks candidates in discovery order and skips those failing the version floor or read-only compatibility checks. Explicit overrides are checked individually.
+
+| Provider | Compatibility checks |
+| --- | --- |
+| Codex | App Server help, initialization and the account RPC used by the operation |
+| Claude | Restricted status and a declared command before mutation |
+
+Discovery can advance before mutation starts. Once a mutation starts, it stays bound to that executable and store.
 
 ### Codex device sign-in
 
 **Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
 Settings > Security (device code authorization). The library cannot enable it.
 
-- Codex host authentication uses a dedicated restricted App Server over stdio.
-- The core checks App Server help and requires Codex 0.178.0 or newer.
-- It validates account RPC responses at runtime.
-- `account/read` sets `refreshToken` to `false`.
-- Device sign-in starts `chatgptDeviceCode` and the user completes it in ChatGPT on any
-  device.
-- If Codex reports device code authorization is disabled, the library returns
-  `auth_device_disabled`.
-- See the [Python GUI flow](../guides/sign-in.md#codex-device-sign-in-from-a-gui).
-- Device sign-in passed live on Linux and macOS.
-- The Linux GUI checks covered success and timeout.
-- Sign-out passed on macOS.
-- Codex logout failed on the tested Linux profile without a Secret Service keyring.
-- The library returned a fixed explanation for the provider's recognized failure reason.
-- [Codex App Server
-  authentication](https://learn.chatgpt.com/docs/app-server#authentication)
+Codex host authentication uses a dedicated restricted App Server over stdio. The core checks App Server help, requires Codex 0.178.0 or newer, and validates account RPC responses at runtime.
+
+| Operation | Native behavior |
+| --- | --- |
+| Account status | `account/read` with `refreshToken=false` |
+| Device sign-in | `chatgptDeviceCode`; user completes it in ChatGPT on any device |
+| Device authorization disabled | `auth_device_disabled` |
+
+[Python GUI flow](../guides/sign-in.md#codex-device-sign-in-from-a-gui) · [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
 ### Codex method restrictions
 
@@ -141,13 +144,12 @@ Settings > Security (device code authorization). The library cannot enable it.
   read after the SDK watchdog expires.
 - Logout uses null handles.
 - A failed terminal restore makes sign-in fail.
-- Terminal sign-in, status and sign-out passed live on Linux.
 - [Claude authentication
   verification](../evidence/accounts.md#claude-host-authentication)
 
 ## Authentication source
 
-[13] Verified live on macOS arm64, Linux x86-64 and Windows x64:
+Verified live on macOS arm64, Linux x86-64 and Windows x64:
 `subscription` on inventory, restricted `prompt_only` runs, configured runs,
 Claude app-only runs, ephemeral Claude app-only sessions and ephemeral Codex
 chat. Claude chat reports `None`.

@@ -2,60 +2,33 @@
 
 Check subscription headroom before running inference.
 
-## Provider guard support
-
-[11] The guard is available on fresh ephemeral restricted `prompt_only`
-runs with Claude Code 2.1.357 or codex-cli 0.180.0 or newer. These windows
-have live evidence:
-
-| Provider | macOS | Linux | Windows |
-| --- | --- | --- | --- |
-| Claude | weekly | session, weekly | session, weekly |
-| Codex | weekly | weekly | weekly |
-
-The tested account did not report the other windows. If a provider reports
-one, a run that requests it is refused.
-[Policy for missing readings](#subscription-usage-guard)
-
-- Codex reads its quota in App Server just before `codex exec`.
-- Claude reads it in the process of the run and depends on an undocumented Claude
-  record.
-- [What a reading proves](#subscription-usage-guard) Configured, app-tools, persistent,
-  resume and workspace-read routes and image input are excluded.
-- [Run usage](usage.md#provider-run-accounting) covers token accounting.
-- [Live witnesses](../evidence/usage.md#subscription-usage-guard)
-
 ## Subscription usage guard
 
 ### Request and result
 
-- Pass `max_used_percent={"session": 80, "weekly": 90}` on a fresh ephemeral restricted
-  `prompt_only` run to check subscription headroom before inference.
-- A value strictly above its threshold returns `usage_headroom`.
-- Equality passes.
-- The five-hour and seven-day windows are account-wide.
-- The terminal `usage_readings` tuple includes only verified, requested windows, in
-  session then weekly order.
-- These snapshots measure quota utilization.
-- Token and tool counts remain in `usage_summary`.
+```python
+from agent_subprocess import RunRequest, Prompt
 
-The guard opens per provider and system, and each window needs its own
-live evidence. See [provider status](#provider-guard-support).
-Without evidence for the provider and system, the run returns
-`limit_unsupported` and starts no CLI.
+request = RunRequest(provider="codex", cwd=".", prompt=Prompt.text("Summarize this task."),
+                     max_used_percent={"weekly": 90})
+```
+
+The five-hour and seven-day windows are account-wide. The terminal `usage_readings` tuple includes only verified requested windows, in session then weekly order. Token and tool counts remain in `usage_summary`.
 
 ### Unavailable readings
 
-- The default `on_unavailable="refuse"` returns `usage_unavailable` if a requested
-  window is unavailable and no verified reading exceeds its threshold.
-- A window counts as unavailable when the provider does not report it, its reading is
-  too old or does not belong to the signed-in account, or the window has no live
-  evidence.
-- Explicit `"allow"` covers only a requested window that the provider does not report.
-- If the provider reports it and the core cannot verify the reading, the run still
-  returns `usage_unavailable`, so a reported number is never ignored.
-- `"allow"` also still requires a verified account and returns `auth_check_failed`
-  without one.
+| Requested reading | `on_unavailable="refuse"` (default) | `on_unavailable="allow"` |
+| --- | --- | --- |
+| Above threshold | `usage_headroom` | `usage_headroom` |
+| Equal to or below threshold | Pass | Pass |
+| Provider omits reading | `usage_unavailable` | Pass |
+| Reported but unverified | `usage_unavailable` | `usage_unavailable` |
+
+A reading is unverified if too old, tied to another account or missing live evidence. The specific account-mismatch refusals below return `auth_check_failed`.
+
+A verified reading above its threshold takes precedence over unavailable readings. Both policies require a verified account (`auth_check_failed` otherwise).
+
+Without provider and system evidence, the run returns `limit_unsupported` before CLI launch. See [provider status](#provider-guard-support).
 
 ### Probe failures
 
@@ -124,3 +97,26 @@ What a Claude reading proves:
 The worker owner must keep the executable, credential store and routing
 stable across admission. Two concurrent runs can act on the same reading.
 The library makes no quota reservation.
+
+## Provider guard support
+
+The guard is available on fresh ephemeral restricted `prompt_only`
+runs with Claude Code 2.1.357 or codex-cli 0.180.0 or newer. These windows
+have live evidence:
+
+| Provider | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Claude | weekly | session, weekly | session, weekly |
+| Codex | weekly | weekly | weekly |
+
+The tested account did not report the other windows. If a provider reports
+one, a run that requests it is refused.
+[Policy for missing readings](#subscription-usage-guard)
+
+- Codex reads its quota in App Server just before `codex exec`.
+- Claude reads it in the process of the run and depends on an undocumented Claude
+  record.
+- Excluded: configured, app-tools, persistent, resume and workspace-read routes, and image input.
+- [What a reading proves](#subscription-usage-guard)
+- [Run usage](usage.md#provider-run-accounting) covers token accounting.
+- [Live witnesses](../evidence/usage.md#subscription-usage-guard)

@@ -112,7 +112,7 @@ async def converse(trusted_workspace, prompts):
 - Use the same account, workspace and store on resume.
 - The application owns its transcript and any authorization to resume.
 - Codex sets names through App Server and reports the native thread name when available.
-- See the [resume policy above](requests.md#sessions).
+- See the [resume policy](requests.md#sessions).
 
 ### Writer ownership
 
@@ -137,7 +137,7 @@ async def converse(trusted_workspace, prompts):
 
 | Provider | Tested CLI version | Live coverage |
 | --- | --- | --- |
-| Claude Code | `2.1.340` | Multiple turns, mode reports, tool and question replies, interrupt and persistent resume with Haiku. |
+| Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
 | Claude Code | `2.1.348` | Bidirectional terminal UI handoff, [evidence and trust precondition](../evidence/interactive.md#claude-code-terminal-handoff) |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](../evidence/interactive.md#interactive-release-evidence) |
 | Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |

@@ -34,6 +34,7 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   | `await_interrupt` | `await_interrupt_request` then `ack_interrupt`; case can separate them. |
   | `await_core` | Seam barrier for command admission or queuing `turn_finished` or `command_result`. |
   | `assert_core_pending` | Fail if milestone already occurred. |
+
   - `startup_control` reports the start or reply of a startup control request.
   - `stop_reading` leaves the control input open, `close_control` closes only that
     input, and `exit` ends the provider.
@@ -41,7 +42,7 @@ Session cases live in `protocol/conformance/cases/session/` (operation
 
 ## Public API script
 
-- `script` lists runner steps in public API order:
+- `script` lists the runner's steps. They run in order through the public API:
   - `send`, `interrupt`, `set_mode`, `set_title`, `close`, `reply`: each named by `as`. `wait: false` sends without awaiting result; `await_command` waits later.
   - `await_event`: read until match; optionally `capture` request, call or turn ID under an alias.
   - `consume`: `stop` or `resume` public stream reading.

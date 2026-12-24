@@ -4,14 +4,13 @@ Send turns, read events and answer approval requests.
 
 ## Turns and approvals
 
-Use one `events()` iterator for the entire session. Wait for `TurnFinished` before sending the next message.
-
-Use `TurnStarted.command_id` and `turn_id` to associate updates with an accepted send. The answer can include deltas followed by a snapshot of the completed message.
-
-Tool, plan and usage updates depend on what the provider reports. Claude plan updates from
-TodoWrite and task tools have fake-CLI coverage only.
-
-Codex plan notifications have fake-CLI coverage and await live verification.
+- Use one `events()` iterator for the entire session.
+- Wait for `TurnFinished` before sending the next message.
+- Use `TurnStarted.command_id` and `turn_id` to associate updates with an accepted send.
+- The answer can include deltas followed by a snapshot of the completed message.
+- Tool, plan and usage updates depend on what the provider reports.
+- Claude plan updates from TodoWrite and task tools have fake-CLI coverage only.
+- Codex plan notifications have fake-CLI coverage and await live verification.
 
 ```mermaid
 sequenceDiagram
@@ -32,74 +31,91 @@ A pending approval can also resolve by withdrawal, expiry or cancellation.
 
 ### Command receipts
 
-Each command returns a `CommandResult`, also present in the event stream. Check `outcome` and `error` before proceeding.
-
-A command that fails locally or loses the core before it can receive a receipt raises `SessionError` with a `code` and possible `reason`. Opening the handle does not imply the provider is ready.
-
+- Each command returns a `CommandResult`, also present in the event stream.
+- Check `outcome` and `error` before proceeding.
+- A command that fails locally or loses the core before it can receive a receipt raises
+  `SessionError` with a `code` and possible `reason`.
+- Opening the handle does not imply the provider is ready.
 - `SessionState` reports readiness and attestation, and `SessionFinished.result` is the
   authoritative terminal outcome.
 - Handle `SessionError` around commands that may race startup or settlement.
 
 ### Command admission
 
-Python waits asynchronously for command admission, then registers each command before scheduling its write. A bounded dispatcher serializes writes and consumes receipts before putting them in `events()`.
-
-Admission waits are cancellable; close or terminal loss settles callers still waiting for admission. With a core advertising `interactive_event_credit`, Python negotiates an event window before opening the session.
-
-Awaiting `reply()` inside iteration can then settle even when lossless events fill the window. Receipts have their own bounded storage and are decoded continuously.
-
-Cancellation of a command waiter leaves its submitted command and public result in flight.
+- Python waits asynchronously for command admission, then registers each command before
+  scheduling its write.
+- A bounded dispatcher serializes writes and consumes receipts before putting them in
+  `events()`.
+- Admission waits are cancellable; close or terminal loss settles callers still waiting
+  for admission.
+- With a core advertising `interactive_event_credit`, Python negotiates an event window
+  before opening the session.
+- Awaiting `reply()` inside iteration can then settle even when lossless events fill the
+  window.
+- Receipts have their own bounded storage and are decoded continuously.
+- Cancellation of a command waiter leaves its submitted command and public result in
+  flight.
 
 ### Event credit and limits
 
-The negotiated FIFO holds at most 512 events and 34,603,008 encoded bytes, including each
-line feed. Every non-droppable event except a command receipt uses credit.
-
-Consuming an event returns its credit. Optional deltas and tool updates use unused capacity and may be evicted with one `stream_truncated` notice after the affected turn ends.
-
-Snapshots remain distinct finished messages and are never coalesced. Up to 16,385 public
-command receipts, each at most 2,048 encoded bytes, have independent storage.
-
-Public iteration merges receipts and events in wire sequence order.
+- The negotiated FIFO holds at most 512 events and 34,603,008 encoded bytes, including
+  each line feed.
+- Every non-droppable event except a command receipt uses credit.
+- Consuming an event returns its credit.
+- Optional deltas and tool updates use unused capacity and may be evicted with one
+  `stream_truncated` notice after the affected turn ends.
+- Snapshots remain distinct finished messages and are never coalesced.
+- Up to 16,385 public command receipts, each at most 2,048 encoded bytes, have
+  independent storage.
+- Public iteration merges receipts and events in wire sequence order.
 
 ### Terminal drain
 
-The core sends a `commands_done` barrier after cleanup and every admitted command's receipt. Python then settles unadmitted command waiters and stops submitting decisions.
-
-Remaining lossless events drain in order before the terminal result, with bounded reader backpressure. An abandoned consumer can still fail with `consumer_stalled` after 30 seconds without progress.
-
-Explicit close and cancellation use counted draining and report discarded events. Provider
-failures, withdrawn approvals and the core's event backlog bound still apply.
-
-Always check command outcomes and the terminal result, and clear pending approval cards on
-terminal loss. Automatic policies fail closed if credit pressure persists for 30 seconds;
-they never grant an action to free capacity.
+- The core sends a `commands_done` barrier after cleanup and every admitted command's
+  receipt.
+- Python then settles unadmitted command waiters and stops submitting decisions.
+- Remaining lossless events drain in order before the terminal result, with bounded
+  reader backpressure.
+- An abandoned consumer can still fail with `consumer_stalled` after 30 seconds without
+  progress.
+- Explicit close and cancellation use counted draining and report discarded events.
+- Provider failures, withdrawn approvals and the core's event backlog bound still apply.
+- Always check command outcomes and the terminal result, and clear pending approval
+  cards on terminal loss.
+- Automatic policies fail closed if credit pressure persists for 30 seconds; they never
+  grant an action to free capacity.
 
 ### Older cores
 
-Without feature advertisement or an event window, both peers use the legacy path and send no
-extension frames. The legacy SDK queue and control reserve are each bounded by 256 frames,
-and the reserve also has a byte cap.
-
-If an iterator awaits a reply behind a larger lossless burst, the reader cannot reach the receipt. After 30 seconds without progress it reports `consumer_stalled`.
-
-With an older peer, consume events concurrently with the reply, then inspect its result from a separate task.
+- Without feature advertisement or an event window, both peers use the legacy path and
+  send no extension frames.
+- The legacy SDK queue and control reserve are each bounded by 256 frames, and the
+  reserve also has a byte cap.
+- If an iterator awaits a reply behind a larger lossless burst, the reader cannot reach
+  the receipt.
+- After 30 seconds without progress it reports `consumer_stalled`.
+- With an older peer, consume events concurrently with the reply, then inspect its
+  result from a separate task.
 
 ### Manual approval cards
 
-Show the exact `ApprovalRequest.action` and the offered `decisions`. Send the user's choice through `reply` with that request's ID only while it is pending.
-
-Incomplete previews offer refusal decisions.
+- Show the exact `ApprovalRequest.action` and the offered `decisions`.
+- Send the user's choice through `reply` with that request's ID only while it is
+  pending.
+- Incomplete previews offer refusal decisions.
 
 #### Claude decisions
 
-Claude tool requests can offer `allow`, `deny` and `cancel`. For a question, send `answer` and the selected `answers` mapping, or `deny`.
-
-In a persistent Claude chat, accept a plan exit with `accept` and an offered `next_mode`. The core ends the plan turn as `plan_accepted` and reopens in the selected mode before the next turn.
-
-In an ephemeral chat, offer only `deny` even if `decisions` includes `accept`. If `accept` is absent from `decisions`, the core rejects it first with `invalid_request` and reason `decision_not_offered`.
-
-An otherwise valid `accept` in an ephemeral chat returns `unsupported_operation`.
+- Claude tool requests can offer `allow`, `deny` and `cancel`.
+- For a question, send `answer` and the selected `answers` mapping, or `deny`.
+- In a persistent Claude chat, accept a plan exit with `accept` and an offered
+  `next_mode`.
+- The core ends the plan turn as `plan_accepted` and reopens in the selected mode before
+  the next turn.
+- In an ephemeral chat, offer only `deny` even if `decisions` includes `accept`.
+- If `accept` is absent from `decisions`, the core rejects it first with
+  `invalid_request` and reason `decision_not_offered`.
+- An otherwise valid `accept` in an ephemeral chat returns `unsupported_operation`.
 
 #### Resolution
 
@@ -109,42 +125,47 @@ An otherwise valid `accept` in an ephemeral chat returns `unsupported_operation`
 
 #### Codex decisions
 
-Codex command approvals use the decisions offered on the request. A complete command preview may offer a single-use `accept`.
-
-When the core cannot verify that the request exposes all of its permission scope, it offers refusal decisions. Use `decline` when offered and `cancel` to interrupt the turn.
-
-File approvals include the authoritative patch. A non-null `grant_root` requests permission to write beneath that root for the rest of the native process.
-
-Show this scope alongside the patch before asking for `accept`. The core omits `accept_for_session` for this request.
-
-Permission grants, when offered, cover the displayed permissions for the current turn.
+- Codex command approvals use the decisions offered on the request.
+- A complete command preview may offer a single-use `accept`.
+- When the core cannot verify that the request exposes all of its permission scope, it
+  offers refusal decisions.
+- Use `decline` when offered and `cancel` to interrupt the turn.
+- File approvals include the authoritative patch.
+- A non-null `grant_root` requests permission to write beneath that root for the rest of
+  the native process.
+- Show this scope alongside the patch before asking for `accept`.
+- The core omits `accept_for_session` for this request.
+- Permission grants, when offered, cover the displayed permissions for the current turn.
 
 #### Patch locations
 
-Codex 0.181 adds `pathUri` and `movePathUri` to file changes. The core compares them with the displayed paths and does not forward them.
-
-If one names another environment or another file, only refusal is offered. A missing or null
-value means Codex does not state the location, and the patch can be accepted.
-
-The core ignores other new fields of a change, because path, kind and diff are still shown in full.
-
-An unknown field in the kind of a change or in the request itself leaves only refusal: it
-could add a target or widen what accepting grants.
+- Codex 0.181 adds `pathUri` and `movePathUri` to file changes.
+- The core compares them with the displayed paths and does not forward them.
+- If one names another environment or another file, only refusal is offered.
+- A missing or null value means Codex does not state the location, and the patch can be
+  accepted.
+- The core ignores other new fields of a change, because path, kind and diff are still
+  shown in full.
+- An unknown field in the kind of a change or in the request itself leaves only refusal:
+  it could add a target or widen what accepting grants.
 
 ### Decision scope
 
-The core retains the normalized decision scope independently of the queued reply and checks
-it again at each native write attempt. Reusing an ID or changing a queued decision, reply
-fields or permission scope cannot authorize a different action.
-
-Withdrawal, turn completion and cancellation invalidate pending grants before they reach provider stdin.
+- The core retains the normalized decision scope independently of the queued reply and
+  checks it again at each native write attempt.
+- Reusing an ID or changing a queued decision, reply fields or permission scope cannot
+  authorize a different action.
+- Withdrawal, turn completion and cancellation invalidate pending grants before they
+  reach provider stdin.
 
 ### Refusal deadlines
 
-A native refusal can be sent even when the displayed choices contain only acceptance or
-cancellation. This does not add a choice to the card or authorize an unoffered cancellation.
-
-Refusal writes have a 30-second control budget. If the write stalls, the core cancels it and
-closes the exchange within the five-second close grace period, then stops the provider.
-
-An expired approval retains its shorter, one-second refusal-write budget. These bounds apply even when `approval_timeout_seconds` is omitted; manual chat still waits for the caller's decision until another lifecycle limit ends the wait.
+- A native refusal can be sent even when the displayed choices contain only acceptance
+  or cancellation.
+- This does not add a choice to the card or authorize an unoffered cancellation.
+- Refusal writes have a 30-second control budget.
+- If the write stalls, the core cancels it and closes the exchange within the
+  five-second close grace period, then stops the provider.
+- An expired approval retains its shorter, one-second refusal-write budget.
+- These bounds apply even when `approval_timeout_seconds` is omitted; manual chat still
+  waits for the caller's decision until another lifecycle limit ends the wait.

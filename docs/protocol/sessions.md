@@ -2,7 +2,7 @@
 
 Open an interactive session, send commands and follow turn boundaries.
 
-- An interactive session is the third operation, opt-in feature `interactive`: one core
+- An interactive session is an operation behind the opt-in feature `interactive`: one core
   process per open chat, alive until the app closes it.
 - It carries frames in both directions after the operation frame.
 - A core that implements it lists `interactive` in `hello.features`; the provider
@@ -38,7 +38,7 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 | Identity | `session_ref`, `provider`, `cwd` |
 | Profile | `permissions` (`user_cli` or `app_tools`), `workspace_trusted`, `approval_mode` |
 | Optional model and history | `model`, `effort`, `session`, `resume_session_id`, `title` |
-| Bounds | Four [session bounds](flow-control.md#session-bounds) |
+| Optional bounds | `startup_timeout_seconds`, `turn_deadline_seconds`, `approval_timeout_seconds`, `idle_close_seconds` ([effects](flow-control.md#session-bounds)) |
 | Optional launch | `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
 
 [App-only sessions](app-tools.md#interactive-app-only-sessions) use their own shape.
@@ -80,7 +80,7 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
   directory or a reserved name in `env_passthrough` also returns `invalid_request`.
 - The core reserves its telemetry variables and
   `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`.
-- It excludes the latter from the child environment.
+- The core excludes `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` from the child environment.
 - Unknown or unavailable approval modes and a provider without interactive support
   return `unsupported_setting`.
 - Another library writer on the same native session returns `session_busy`.
@@ -91,7 +91,7 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 
 - The SDK sends `session: "ephemeral"` only when hello advertises
   `interactive_ephemeral`.
-- Otherwise the SDK returns `unsupported_setting` without writing the request.
+- Without `interactive_ephemeral`, the SDK returns `unsupported_setting` without writing the request.
 - Omission keeps the persistent default.
 - Combining an ephemeral open with `resume_session_id` or `title` returns
   `invalid_request`.
@@ -119,7 +119,7 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 
 ## Workspace trust for configured sessions
 
-Workspace trust for `user_cli`. `workspace_trusted: true` is the app's acknowledgement
+For `user_cli`, `workspace_trusted: true` is the app's acknowledgement
 that its user trusts the folder; without it nothing starts. The library
 never overrides a provider's own trust decision:
 
@@ -141,48 +141,11 @@ never overrides a provider's own trust decision:
   and MCP servers; `workspace_trusted` is the only gate, and
   `trust_workspace` writes nothing.
 
-## Codex store location
-
-- Codex session open requires the SQLite directory to resolve within the claimed
-  `CODEX_HOME`.
-- The core checks managed requirements, the effective `sqlite_home` setting and the
-  child environment before opening or resuming a thread.
-- An external or unverifiable directory returns `unsupported_setting`.
-- Keep the SQLite configuration stable while the App Server starts.
-- Codex opens its thread store at launch, and its configuration RPCs read the current
-  settings.
-
-## Mode attestation
-
-- The first `session` event reports the native session ID once known, the mode, model,
-  workspace and title.
-- `state` is `attested` once the core has checked the provider's mode and workspace.
-- Codex reports these in the thread response.
-- Claude sessions may start in `awaiting_attestation` until the first turn's
-  `system/init`.
-
-- The Claude adapter routes host prompts over stdio in both opt-in modes.
-- `auto_review` requires `auto` and `full_access` requires `bypassPermissions` in
-  `initialize.response.current_permission_mode` before the first user frame.
-- Every explicit resume and mode-change reopen requires a matching initialize mode,
-  including legacy modes.
-- Claude may omit this field only on a fresh legacy session.
-- The core checks mode, workspace and native ID in `system/init`.
-- A valid pre-prompt report pins the ID and acquires the writer claim before any user
-  frame.
-- For resumes, reopens and opt-in modes, the core waits for the first turn's
-  `system/init` before exposing approvals.
-- It also checks mode reports in later `system/status` messages.
-- On drift the core stops grants and turns, denies pending and arriving approvals while
-  writable, and interrupts and drains to `unsupported_setting`.
-- An active turn ends as `failed` with that error.
-- A startup hook or native tool may already have run by the time the core sees a
-  mismatch.
-- A later `session` event reports attestation or reopen.
+See [session attestation](session-attestation.md) for the core's store and mode checks.
 
 ## Mixed versions
 
-- Mixed versions: an SDK sends `open_session` only to a core that lists `interactive`.
+- An SDK sends `open_session` only to a core that lists `interactive`.
 - Against a core that does not, the SDK settles the session `failed` with
   `unsupported_setting` without writing a request and ends the core as after a failed
   handshake: the core works but does not offer the operation, so this is not
@@ -191,7 +154,16 @@ never overrides a provider's own trust decision:
   sends a `session_event`, a session result or an interactive error code or reason to a
   run or an inventory.
 
-### Commands and turns
+## Commands and turns
+
+| Command | When | Result or error |
+| --- | --- | --- |
+| `send` | Ready, no active turn; pending during startup | Turn boundaries on acceptance; `turn_active` during turn |
+| `interrupt` | During turn, pending send or idle | Provider acknowledgement; idle accepted; pending send rejected before dispatch |
+| `set_mode` | Between turns | Reopen same native session; `turn_active` during turn; `unsupported_operation` in ephemeral sessions and before a fresh Codex thread's first turn |
+| `set_title` | Provider supports official path | Otherwise `unsupported_operation` |
+| `approval_reply` | Pending request, offered decision | [Approval results](approvals.md#reply-and-resolution) |
+| `close` | Any time | Drain; further commands rejected with `session_closing` |
 
 - `command_id` is assigned by the SDK and unique within the session.
   - Every admitted command gets exactly one `command_result`, `accepted` or `rejected`
@@ -219,7 +191,7 @@ never overrides a provider's own trust decision:
   - Before dispatch, an interrupt rejects a pending send without turn boundaries.
   - An idle interrupt is accepted.
   - The core reads the acknowledgement even while the SDK reads no events.
-  - If it takes more than 30 s, the session drains with a provider failure.
+  - If the interrupt acknowledgement takes more than 30 s, the session drains with a provider failure.
 - `set_mode` is accepted only between turns (`turn_active` otherwise) and reopens the
   provider on the same native session in the new mode; the new mode is reported once
   attested.
@@ -232,7 +204,7 @@ never overrides a provider's own trust decision:
     turn](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1791-L1799).
   - Codex also returns `unsupported_operation` when its effective reasoning effort is
     unset and cannot be carried across a reopen.
-  - `set_title` uses the provider's official path, else `unsupported_operation`.
+- `set_title` uses the provider's official path, else `unsupported_operation`.
 - Precedence when commands meet: `close` over `interrupt` over `send`.
   After `close` or `cancel` the session is draining and rejects every
   further command with `session_closing`.

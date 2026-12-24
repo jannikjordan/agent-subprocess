@@ -22,6 +22,7 @@ Print mode takes text input, `--model` and `--effort`. Available effort levels d
 - The live fixture read returned only the approved workspace marker and a fixture
   project hook did not run.
 - The live CLI reported `claude-haiku-5-5` for the `haiku` alias.
+
 ### Interactive launch and events
 
 - Stream-json output can contain `keep_alive` lines, which both decoders
@@ -35,6 +36,7 @@ Print mode takes text input, `--model` and `--effort`. Available effort levels d
   `aborted_streaming` during text generation or `aborted_tools` during tool
   execution. Both map to `interrupted`.
   [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
+
 ### Retention
 
 | Session | Native flags |

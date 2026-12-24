@@ -12,56 +12,46 @@ Script protocol responses to test an SDK without launching a provider.
 The fake runs `steps` in order and then exits with code 0. It shares the
 fake CLI's `emit`, `stdout`, `stderr`, `sleep_ms`, `touch`, `wait_for_file` and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:
 
-| Step | Effect |
-| --- | --- |
-| `close_stdout` | Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output. |
+## Steps
 
-#### `stdout_hex`
+- `close_stdout`: Closes stdout while the process keeps running. Closing twice is harmless, and the descriptor stays occupied so later files cannot receive output.
 
-**Effect**
+- `stdout_hex`
 
-Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps.
+  Raw bytes from hex digits, for invalid UTF-8. A line without LF is a `stdout` step; a line longer than one step's 16 MiB limit is several `stdout` steps.
 
-#### `flood`
+- `flood`
 
-**Effect**
+  Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away).
 
-Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks while nobody drains stdout, then records `flood_done` (or `flood_stopped` when the reader went away).
+- `read_stdin`
 
-#### `read_stdin`
+  - With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many
+    bytes, waits until they are logged, fails when stdin ends first, and records
+    `prefix_read` with the bytes still pending in the pipe.
+  - With `lines` (same condition, at least 1): reads one byte at a time until that many
+    line feeds were read, so it ends right after the last one, and fails when stdin ends
+    first.
+  - Without either: reads to EOF.
 
-**Effect**
+- `check_frame`
 
-- With `bytes` (`"stdin": "on_demand"` only): lets the reader take exactly that many
-  bytes, waits until they are logged, fails when stdin ends first, and records
-  `prefix_read` with the bytes still pending in the pipe.
-- With `lines` (same condition, at least 1): reads one byte at a time until that many
-  line feeds were read, so it ends right after the last one, and fails when stdin ends
-  first.
-- Without either: reads to EOF.
+  - Validates the first complete line read (kept only in a scenario with this step, at
+    most 8 MiB) against the message schema and records `frame_checked` (`valid`,
+    `errors`).
+  - The registry and validator options come from `fake_cli::schemas`, which the Rust
+    schema tests use too, over the schema files built into the binary.
+  - Fails when no complete line was read.
 
-#### `check_frame`
+- `spawn`
 
-**Effect**
-
-- Validates the first complete line read (kept only in a scenario with this step, at
-  most 8 MiB) against the message schema and records `frame_checked` (`valid`,
-  `errors`).
-- The registry and validator options come from `fake_cli::schemas`, which the Rust
-  schema tests use too, over the schema files built into the binary.
-- Fails when no complete line was read.
-
-#### `spawn`
-
-**Effect**
-
-- Starts a child that inherits stdout and stderr and keeps them open until the `release`
-  file exists or `hold_ms` has passed, and creates the `ready` file once it holds them,
-  so stdout stays open after the fake exits.
-- With `acknowledge` it writes one line to that stdout after it saw the release file,
-  never after a timeout.
-- With `done` it then closes stdout and stderr and creates the `done` file, so a fixture
-  knows the pipes are free without watching the process.
+  - Starts a child that inherits stdout and stderr and keeps them open until the `release`
+    file exists or `hold_ms` has passed, and creates the `ready` file once it holds them,
+    so stdout stays open after the fake exits.
+  - With `acknowledge` it writes one line to that stdout after it saw the release file,
+    never after a timeout.
+  - With `done` it then closes stdout and stderr and creates the `done` file, so a fixture
+    knows the pipes are free without watching the process.
 
 ## Control number parsing
 
@@ -82,7 +72,7 @@ Whole copies of one frame until a byte count (at most 1 GiB) is out; blocks whil
 - The reader uses no buffer, so bytes beyond an allowed prefix stay in the pipe.
 - It takes input only when stdin has data or ended. Shutdown never waits on an open pipe: the fake stops the reader after the current read is logged.
 - On Windows, a console, socket or another device besides the null device gives no such signal. A console read waits for Enter.
-- The reader records `stdin_unsupported` and stops before its first read. Output-only runs continue; `read_stdin` fails at once.
+- For these devices the reader records `stdin_unsupported` and stops before its first read. Output-only runs continue; `read_stdin` fails at once.
 - A pipe that cannot be peeked fails the run.
 - Every inbound chunk is a `read` record with its bytes in `hex`.
 

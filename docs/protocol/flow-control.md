@@ -17,7 +17,7 @@ apply in both modes; the queue-and-reserve SDK rules describe the legacy path.
   each is written ahead of queued events, after the frame being written.
   - The core reserves a result slot before admitting each command and returns it after
     writing the result.
-  - It admits at most `session_queue_frames` ordinary commands ahead of their written
+  - The core admits at most `session_queue_frames` ordinary commands ahead of their written
     results.
   - The first `close` has its own admission and result slots.
   - The bounded stdin queue reserves a slot for an overflow marker.
@@ -30,8 +30,8 @@ apply in both modes; the queue-and-reserve SDK rules describe the legacy path.
 - The event lane holds every other `session_event` in the order the core produced it, so
   each turn's events stay in order and its `turn_finished` is never written ahead of
   them.
-  - It has `session_queue_frames` slots (`runner.json`) for ordinary events.
-  - It also reserves one `turn_finished`, one `session` event, a discard `notice`, and
+  - The event lane has `session_queue_frames` slots (`runner.json`) for ordinary events.
+  - The event lane also reserves one `turn_finished`, one `session` event, a discard `notice`, and
     one `approval_resolved` for each published approval.
   - The writer emits these frames in event order.
 
@@ -40,7 +40,7 @@ apply in both modes; the queue-and-reserve SDK rules describe the legacy path.
 When the event lane is full the core keeps reading and parsing provider
 output:
 
-- Droppable frames (`answer_delta`, `tool_call` `updated`) are discarded
+- Droppable frames (`answer_delta`, `tool_call` `updated`, `approval_review_started`) are discarded
   and counted. A completed tool call carries its full capped output, and
   the turn's `answer_snapshot` its full text, so nothing is lost but the
   progress.
@@ -119,7 +119,7 @@ Legacy SDK side, the same rules in every SDK:
   the queue nor the reserve is discarded and counted, while a protected
   frame that does not fit means the consumer has stalled (below).
 - After reading the `close` result, no result is pending. Discard and count all frames that fit neither queue nor reserve, including protected frames.
-- End stream with one `events_discarded` notice carrying core and SDK counts.
+  End stream with one `events_discarded` notice carrying core and SDK counts.
   - No stall handling applies after that point.
 - If a matching `command_result` settles the last pending command outside close draining
   and has nowhere to fit, the SDK holds that frame and applies backpressure before
@@ -137,18 +137,19 @@ Legacy SDK side, the same rules in every SDK:
 
 ## Session bounds
 
-- Bounds: no session deadline exists.
+No session deadline exists.
 
 | Bound | Effect |
 | --- | --- |
-| `startup_timeout_seconds` | Session start |
+| `startup_timeout_seconds` | Optional, default 120 s; bounds the session start |
+| `approval_timeout_seconds` | Optional; denies an unanswered approval request. No timeout without it. |
 | Provider control request | 30 s wall clock from start of write to reply, including blocked write; expiry is provider failure and drains. |
 | `turn_deadline_seconds` | Optional; interrupts turn. |
 | `idle_close_seconds` | Optional; closes idle session. |
 
 - The watchdog applies from `close`, `cancel` or stdin close as for a run.
 
-### Frame errors in a session
+## Frame errors in a session
 
 - The rules of [frame errors](transport.md#frame-errors) apply with the session as the
   operation.
@@ -159,7 +160,7 @@ Legacy SDK side, the same rules in every SDK:
   exits with status 2.
 - A command that repeats a recognized member receives a rejected `command_result` with
   `invalid_request` if its first `command_id` is valid and unused.
-- The core leaves the session open and sends nothing to the provider for that command.
+- For a repeated recognized member with a valid unused ID, the core leaves the session open and sends nothing to the provider for that command.
 - Unknown members are ignored.
 - A command value the schema accepts but the core does not offer receives a rejected
   `command_result`.

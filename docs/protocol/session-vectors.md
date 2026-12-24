@@ -11,7 +11,7 @@ test seam. The planned C# and Node.js runners will test the same behaviors.
 ### Interactive features
 
 - `interactive` gates every interactive case on a provider CLI.
-  - `x_test_interactive` is the seam feature of the session loop: a debug core
+- `x_test_interactive` is the seam feature of the session loop: a debug core
     advertises it, so provider-neutral session cases run against a scripted adapter
     instead of a provider CLI.
   - Seam cases require `x_test_interactive`.
@@ -34,6 +34,7 @@ test seam. The planned C# and Node.js runners will test the same behaviors.
 | SDK-only `consumer_stalled` and `stream_truncated` from core | Rejected |
 | `turn_id` | Wire identity rules |
 | `open_session` and every command | Outbound member order and bytes, open identifiers unchanged |
+
 - The same vectors cover the aggregate tool-data limit, deep structured JSON and
   mismatched error codes and reasons.
 
@@ -44,20 +45,20 @@ test seam. The planned C# and Node.js runners will test the same behaviors.
 - The runner is the observer that always survives: it starts the SDK host (for host
   death, as a child process it can kill) and reads the provider tree's records and the
   core's process ID that the host reports at start.
-- Every row takes the same observations, each measured from the row's trigger:
+- Every situation takes the same observations, each measured from the situation's trigger:
 
 - (a) settlement: the public result, read through the API, and when it
-  settled. In the host-death row no public result exists; the runner
+  settled. In the host-death situation no public result exists; the runner
   records the moment it killed the host instead.
 - (b) cleanup at settlement: at the moment (a) settles, every lock the case lists is
   released and no recorded provider process is alive.
   - The core confirms cleanup before it writes `finished`, so a result that settles
     while the core still owes cleanup fails, even when the tree ends later.
   - The one exception is settlement at watchdog expiry on POSIX, where the core stays
-    the owner of cleanup: that row checks (b) at (c) instead.
+    the owner of cleanup: that situation checks (b) at (c) instead.
 - (c) core exit: the core process exits, observed apart from stdout EOF,
   within `close_bound_seconds` plus `slack_seconds` of the trigger.
-- (d) transport: stdin closed by the SDK where the row says so, and
+- (d) transport: stdin closed by the SDK where the situation says so, and
   stdout drained to EOF, or abandoned once the SDK watchdog expires (no
   earlier than the watchdog less `epsilon_seconds`, no later than the
   watchdog plus `slack_seconds`); never killed on POSIX.

@@ -2,7 +2,7 @@
 //!
 //! The harness acts as a minimal SDK: it starts the core, checks `hello`,
 //! sends the case's operation and turns frames into public events the way
-//! docs/protocol/overview.md describes, including the SDK's 128-event queue for cases
+//! docs/protocol/events.md describes, including the SDK's 128-event queue for cases
 //! that read only after the result. Discovery cases call the core's
 //! discovery function directly with a simulated host.
 //!

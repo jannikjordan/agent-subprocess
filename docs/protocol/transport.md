@@ -46,7 +46,7 @@ Closing stdin requests cancellation and cleanup. The [watchdog](deadlines.md#wat
 | Deadline passed | `timed_out` |
 | Otherwise | `failed` with `core_error` |
 
-An SDK that follows this page never sends an invalid frame, so the core
+An SDK that follows the protocol pages never sends an invalid frame, so the core
 rows guard against SDK defects and protect the provider processes.
 
 - Run frames reject repeated recognized members before selector and mode validation.

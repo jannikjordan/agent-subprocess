@@ -38,7 +38,7 @@ jobs:
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       # The schemas every conformance case is validated against, before any
-      # runner uses the cases (docs/sdk-conformance.md S2).
+      # runner uses the cases (docs/protocol/runners.md#schema-validation).
       - name: Schema tests
         if: matrix.python == '3.11'
         working-directory: core

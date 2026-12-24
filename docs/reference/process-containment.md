@@ -48,8 +48,8 @@ runs in its own process group:
   - Linux checks that `/proc` belongs to its PID namespace: `/proc/self` names its PID. On Linux 4.1 and later, `NStgid` in `/proc/self/status` must list that PID alone when reported.
   - Without that it fails with `provider_error`.
   - On Linux, `getpgid` locates processes with unreadable status, including `hidepid=1`, `hidepid=2` and non-dumpable processes.
-  - Processes outside a provider group are skipped regardless of owner. Processes inside count as running, so cleanup retries.
-  - `waitid` without reaping can prove an exited child of the core, such as an adopted orphan. The orphan drain then reaps it.
+  - Processes outside a provider group are skipped regardless of owner. Processes inside count as running unless `waitid`, without reaping, shows an exited child of the core, such as an adopted orphan. Cleanup retries for running processes.
+  - The orphan drain reaps exited children.
   - With `hidepid=2` a process can be missing from `/proc` altogether, which the child
     subreaper below covers.
   - The leader's exit is proven by `waitid`, not by `/proc`, so a non-dumpable leader
@@ -69,8 +69,8 @@ runs in its own process group:
   - Every such child descends from one of the operation's provider trees, so the core
     owns it.
   - Once per operation, after every provider tree is confirmed and released and before `finished`, the core drains adopted children.
-  - Reap exited children with `waitid(P_ALL)`. Kill living children named in `/proc/self/task/*/children` (readable under `hidepid`) and their process groups.
-  - Repeat until `waitid` reports no child left.
+  - The core reaps exited children with `waitid(P_ALL)`. It kills living children named in `/proc/self/task/*/children` (readable under `hidepid`) and the process groups they lead.
+  - It repeats this until `waitid` reports no child left.
   - An orphan adopted while this runs, such as the child of a helper that was just
     killed, is caught by the next pass.
   - Without the child lists (a kernel built without `CONFIG_PROC_CHILDREN`) cleanup
