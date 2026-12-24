@@ -507,7 +507,8 @@ The paths are checked when the card is made, when the reply arrives and right
 before the native write. Codex repeats a failed patch without its own sandbox
 under the same `accept`, so these checks are the boundary, not that sandbox.
 
-Commands are never granted. Codex accepts `decline` for a command even when it
+A request for a command is never granted. Commands that Codex or the user's own rules
+allow without asking never reach the policy. Codex accepts `decline` for a command even when it
 offers only `accept` and `cancel`. Under `auto_approve` the core therefore adds
 `decline` to command cards, also when the command is too long to show, and one
 refused command does not end the run. Complete network requests, manual cards and

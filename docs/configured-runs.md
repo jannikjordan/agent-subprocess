@@ -314,7 +314,7 @@ patch only as a whole and once:
 
 - **Granted**: new files, also in new folders, and edits of existing files inside the
   workspace, up to 256 changes per patch.
-- **Refused**: shell commands, deletes, moves, network requests, paths outside the
+- **Refused**, when Codex asks: shell commands, deletes, moves, network requests, paths outside the
   workspace, links, files with several names, read-only files, the folders named above,
   and configuration files the run was checked against.
 
@@ -337,13 +337,17 @@ request = RunRequest(
 ```
 
 Without the policy, answer the cards with `events()` and `reply()`; an unanswered card
-is refused. Update the Python SDK and a separately installed core together: the check
-knows the SDK's own table, and an older core still refuses the run.
+is refused. Update the Python SDK and a separately installed core together. The check
+knows the SDK's own table, and an older core still refuses the run (`status == "failed"`,
+`unsupported_setting`). An older SDK refuses with `RunSettingError`, whatever the core
+supports.
 
 Know these limits:
 
-- Many Codex models write files with shell commands, which stay refused. Tell the
-  model in the prompt to use `apply_patch`, and keep the manual route for runs that
+- The policy sees only what Codex asks for. Commands that Codex or the user's own
+  rules allow without asking, hooks and MCP servers act without a card.
+- Many Codex models write files with shell commands, and requests for them stay
+  refused. Tell the model in the prompt to use `apply_patch`, and keep the manual route for runs that
   need a shell.
 - The limits of the folder names above apply to Codex too: build scripts, CI files
   and Git directories under another name stay in scope.
