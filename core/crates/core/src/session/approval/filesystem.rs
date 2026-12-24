@@ -3,9 +3,10 @@
 
 use crate::user_cli::{
     filesystem::{Identity, alias, folded_name},
-    screen::Screen,
+    screen::{Screen, Sources},
 };
 use std::{
+    collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -52,6 +53,39 @@ struct Observation {
     symlink: bool,
 }
 
+/// What one evaluation has seen on disk, so that many paths of one request do not look at
+/// the same sources and folders again. Every evaluation starts with an empty one.
+#[derive(Default)]
+pub(crate) struct Pass {
+    sources: Option<(Protection, Sources)>,
+    /// Files are not kept: each target is observed on its own.
+    folders: HashMap<PathBuf, Observation>,
+}
+impl Pass {
+    fn holds(&self, protection: &Protection) -> bool {
+        self.sources.as_ref().is_some_and(|(held, _)| held == protection)
+    }
+    fn sources(&mut self, protection: &Protection) -> &Sources {
+        if !self.holds(protection) {
+            self.sources = None;
+        }
+        &self
+            .sources
+            .get_or_insert_with(|| (protection.clone(), protection.0.sources()))
+            .1
+    }
+    fn observe(&mut self, path: &Path) -> Result<Observation> {
+        if let Some(seen) = self.folders.get(path) {
+            return Ok(seen.clone());
+        }
+        let observed = observe(path)?;
+        if observed.directory {
+            self.folders.insert(path.into(), observed.clone());
+        }
+        Ok(observed)
+    }
+}
+
 /// The core retains a canonical workspace instead of accepting a new base per request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Workspace(PathBuf);
@@ -67,7 +101,7 @@ impl Workspace {
 
     /// Resolve a native absolute path and retain every existing ancestor identity.
     /// Missing suffixes are observations only; native creation semantics need qualification.
-    pub(crate) fn resolve(&self, native: &Path) -> Result<PathEvidence> {
+    pub(crate) fn resolve_in(&self, native: &Path, pass: &mut Pass) -> Result<PathEvidence> {
         validate_native_path(native)?;
         #[cfg(windows)]
         {
@@ -78,6 +112,11 @@ impl Workspace {
                 if matches!(component, Component::Prefix(_)) {
                     continue;
                 }
+                if pass.folders.get(&prefix).is_some_and(|seen| !seen.symlink) {
+                    continue;
+                }
+                #[cfg(test)]
+                work::note(work::Step::Prefix);
                 match fs::symlink_metadata(&prefix) {
                     Ok(meta) if alias(&meta) => return Err(Unsupported::PathForm),
                     Ok(_) => (),
@@ -96,10 +135,12 @@ impl Workspace {
             return Err(Unsupported::OutsideWorkspace);
         }
         let mut observations = Vec::new();
-        // Observe both names used by native reopening and the resolved directory chain.
-        for path in existing.ancestors().chain(nearest.ancestors()) {
+        // Observe both names used by native reopening and the resolved directory chain. A
+        // chain that differs only in the Windows canonical prefix names the same objects.
+        let canonical = (!same_spelling(&existing, &nearest)).then(|| nearest.ancestors());
+        for path in existing.ancestors().chain(canonical.into_iter().flatten()) {
             if !observations.iter().any(|o: &Observation| o.path == path) {
-                observations.push(observe(path)?);
+                observations.push(pass.observe(path)?);
             }
         }
         let target = &observations[0];
@@ -120,6 +161,12 @@ impl Workspace {
         })
     }
 
+    /// Resolve one path on its own.
+    #[cfg(test)]
+    pub(crate) fn resolve(&self, native: &Path) -> Result<PathEvidence> {
+        self.resolve_in(native, &mut Pass::default())
+    }
+
     /// Resolve the native spelling of one file and apply every path rule of an automatic
     /// grant. A refused or unsupported target is absent.
     pub(crate) fn file_target(
@@ -127,6 +174,7 @@ impl Workspace {
         native: &str,
         usage: FileUse,
         screen: &Arc<Screen>,
+        pass: &mut Pass,
     ) -> Option<PathEvidence> {
         #[cfg(not(windows))]
         if native.contains(['\0', '\\', ':'])
@@ -135,7 +183,7 @@ impl Workspace {
         {
             return None;
         }
-        let path = self.resolve(Path::new(native)).ok()?;
+        let path = self.resolve_in(Path::new(native), pass).ok()?;
         // Exact spelling avoids native normalization and symlink interpretation assumptions.
         if !same_spelling(Path::new(native), path.resolved()) {
             return None;
@@ -157,7 +205,7 @@ impl Workspace {
         if !allowed {
             return None;
         }
-        path.excluding_screened(screen).ok()
+        path.excluding_screened(screen, pass).ok()
     }
 }
 
@@ -220,49 +268,60 @@ impl PathEvidence {
             })
     }
     /// Compare both screened paths and IDs. The source inventory remains owned by Screen.
-    pub(crate) fn protected_by(&self, screen: &Screen) -> bool {
-        screen.protects(self.resolved(), self.identity())
+    pub(crate) fn protected_by(&self, sources: &Sources) -> bool {
+        sources.protect(self.resolved(), self.identity())
     }
     /// Attach the existing screened source inventory and reject protected aliases.
     /// The evaluator rechecks the sources themselves before every use of this evidence.
-    pub(crate) fn excluding_screened(mut self, screen: &Arc<Screen>) -> Result<Self> {
-        if self.protected_by(screen) {
+    pub(crate) fn excluding_screened(
+        mut self,
+        screen: &Arc<Screen>,
+        pass: &mut Pass,
+    ) -> Result<Self> {
+        let protection = Protection(Arc::clone(screen));
+        if self.protected_by(pass.sources(&protection)) {
             return Err(Unsupported::ProtectedSource);
         }
-        self.protection = Some(Protection(Arc::clone(screen)));
+        self.protection = Some(protection);
         Ok(self)
     }
-    /// Recheck all targets of one request. Targets that share an inventory scan its
-    /// sources once, because a scan reads every screened file.
+    /// Recheck all targets of one request against the current disk. They share one look
+    /// at the screened sources and at their folders.
     pub(crate) fn revalidate_all(paths: &[Self]) -> Result<()> {
-        let mut checked = None;
+        let mut pass = Pass::default();
         for path in paths {
             if let Some(protection) = &path.protection {
-                if checked != Some(protection) {
+                if !pass.holds(protection) {
                     protection
                         .0
                         .recheck_retained()
                         .map_err(|_| Unsupported::Changed)?;
-                    checked = Some(protection);
                 }
-                if path.protected_by(&protection.0) {
+                if path.protected_by(pass.sources(protection)) {
                     return Err(Unsupported::ProtectedSource);
                 }
             }
-            path.revalidate()?;
+            path.revalidate_in(&mut pass)?;
         }
         Ok(())
     }
     /// Re-resolve the original native spelling and compare target and ancestor observations.
     /// Native reopening remains non-atomic and requires a trusted stable workspace.
-    fn revalidate(&self) -> Result<()> {
+    fn revalidate_in(&self, pass: &mut Pass) -> Result<()> {
         let mut expected = self.clone();
         expected.protection = None;
-        let current = self.workspace.resolve(&self.native)?;
+        let current = self.workspace.resolve_in(&self.native, pass)?;
         if current != expected {
             return Err(Unsupported::Changed);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl PathEvidence {
+    fn revalidate(&self) -> Result<()> {
+        self.revalidate_in(&mut Pass::default())
     }
 }
 
@@ -294,6 +353,8 @@ fn names_metadata(name: &str) -> bool {
 }
 
 fn observe(path: &Path) -> Result<Observation> {
+    #[cfg(test)]
+    work::note(work::Step::Observe);
     let lexical = fs::symlink_metadata(path).map_err(|_| Unsupported::Metadata)?;
     let resolved = fs::canonicalize(path).map_err(|_| Unsupported::Metadata)?;
     let meta = fs::metadata(&resolved).map_err(|_| Unsupported::Metadata)?;
@@ -392,6 +453,9 @@ pub(crate) fn validate_native_path(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+use crate::user_cli::filesystem::work;
 
 #[cfg(test)]
 mod tests;

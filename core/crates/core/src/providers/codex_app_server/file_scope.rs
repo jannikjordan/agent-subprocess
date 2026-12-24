@@ -7,7 +7,7 @@ use super::approvals::{file_request_is_complete, members, nonempty};
 use super::path_uri::names_local_path;
 use crate::session::approval::{
     Qualification,
-    filesystem::{FileUse, Workspace},
+    filesystem::{FileUse, Pass, Workspace},
 };
 use crate::user_cli::screen::Screen;
 use serde_json::Value;
@@ -43,6 +43,7 @@ impl FileScope {
         if wider || !file_request_is_complete(params) {
             return None;
         }
+        let mut pass = Pass::default();
         let paths = changes
             .iter()
             .map(|change| {
@@ -55,7 +56,7 @@ impl FileScope {
                 let native = change["path"]
                     .as_str()
                     .filter(|path| !path.contains('\u{fffd}'))?;
-                let target = self.workspace.file_target(native, usage, &self.screen)?;
+                let target = self.workspace.file_target(native, usage, &self.screen, &mut pass)?;
                 // Codex cannot write it, but repeats the whole patch after the failure,
                 // which can apply the other edits twice. A new file needs a writable
                 // folder. Windows ignores the attribute on directories.

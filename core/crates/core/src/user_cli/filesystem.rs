@@ -109,6 +109,8 @@ pub(crate) fn resolve_nearest(path: &Path) -> std::io::Result<Resolution> {
         fs,
         io::{Error, ErrorKind},
     };
+    #[cfg(test)]
+    work::note(work::Step::Resolve);
     if !path.is_absolute() {
         return Err(Error::from(ErrorKind::InvalidInput));
     }
@@ -142,4 +144,30 @@ pub(crate) fn resolve_nearest(path: &Path) -> std::io::Result<Resolution> {
         canonical_existing,
         exists: missing.is_empty(),
     })
+}
+
+/// Counts the file system work of this thread, so a test can bound it without a clock.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Step {
+        Resolve,
+        Observe,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        Prefix,
+    }
+    thread_local! {
+        static DONE: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+    pub(crate) fn note(step: Step) {
+        let mut done = DONE.get();
+        done[step as usize] += 1;
+        DONE.set(done);
+    }
+    /// The number of resolutions, observations and prefix checks since the last call.
+    pub(crate) fn take() -> [usize; 3] {
+        DONE.replace([0; 3])
+    }
 }
