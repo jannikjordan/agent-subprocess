@@ -80,8 +80,8 @@ routes, refusals and unverified combinations, and the
 
 Configured ephemeral runs support manual approvals, native answer deltas
 and `auto_deny` for both providers on macOS, Linux and Windows. Claude also
-supports `auto_approve` for eligible workspace file tools. Codex configured
-`auto_approve` remains disabled. [Configured run requirements](docs/configured-runs.md)
+supports `auto_approve` for eligible workspace file tools, Codex for new files
+and edits inside the workspace. [Configured run requirements](docs/configured-runs.md)
 
 ## Install
 

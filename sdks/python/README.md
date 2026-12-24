@@ -66,8 +66,8 @@ Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 
 Configured ephemeral runs support manual approvals, native answer deltas and
 `auto_deny` for Claude and Codex on macOS, Linux and Windows. Claude also
-supports `auto_approve` for eligible workspace file tools. Codex requires a
-workspace the CLI already trusts and supports manual approvals or `auto_deny`.
+supports `auto_approve` for eligible workspace file tools, Codex for new files and
+edits inside the workspace. Codex requires a workspace the CLI already trusts.
 Check eligibility with `list_providers(operation="run")` and
 `ProviderInfo.feature_status(operation="run", permissions="user_cli")`.
 [Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/configured-runs.md)

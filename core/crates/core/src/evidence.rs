@@ -344,7 +344,10 @@ mod tests {
                             "ephemeral",
                             policy
                         )),
-                        enabled && (policy == "auto_deny" || provider == Provider::Claude)
+                        enabled
+                            && (policy == "auto_deny"
+                                || provider == Provider::Claude
+                                || run_rules::CODEX_AUTO_APPROVE_OS.contains(&platform.name()))
                     );
                 }
             }

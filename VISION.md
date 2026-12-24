@@ -136,7 +136,8 @@ belong to the consuming orchestrator.
    deltas remain deferred. Version 0.7.0 added configured ephemeral runs,
    native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
    Version 0.8.0 adds configured Claude `auto_approve` for eligible workspace
-   file tools on those platforms. Codex auto-approve remains disabled.
+   file tools on those platforms. Codex follows with new files and edits inside
+   the workspace.
    Persistent Claude terminal handoff passed in both directions with a
    pre-trusted workspace.
    [evidence](docs/verification.md#claude-code-terminal-handoff).
