@@ -90,6 +90,7 @@ $ python examples/python/analysis_job/minimal.py
 | Test a change or a project that uses the library | [Verification](verification.md) |
 | Prepare a release | [Versions and issues](versioning.md#release-notes) |
 | Know the goals and boundaries | [Project vision](../VISION.md) |
+| Write or move a docs page | [Write docs](maintain/writing-docs.md) |
 | Follow the repository rules | [Maintenance instructions](../AGENTS.md) |
 
 ## For integration agents
