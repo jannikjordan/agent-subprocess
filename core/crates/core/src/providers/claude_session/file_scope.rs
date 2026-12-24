@@ -3,7 +3,7 @@
 //! Native target equivalence and creation behavior still require OS live qualification.
 use crate::session::approval::{
     Qualification,
-    filesystem::{FileUse, Workspace},
+    filesystem::{FileUse, Pass, Workspace},
 };
 use crate::user_cli::screen::Screen;
 use serde_json::Value;
@@ -63,14 +63,20 @@ pub(super) fn qualify(
         _ => FileUse::Update,
     };
     let screen = Arc::new(context.screen.clone());
-    let path = context.workspace.file_target(native, usage, &screen)?;
+    let mut pass = Pass::default();
+    let path = context
+        .workspace
+        .file_target(native, usage, &screen, &mut pass)?;
     let mut paths = Vec::new();
     for value in blocked {
-        let blocked = context.workspace.resolve(Path::new(value.as_str()?)).ok()?;
+        let blocked = context
+            .workspace
+            .resolve_in(Path::new(value.as_str()?), &mut pass)
+            .ok()?;
         if blocked.resolved() != path.resolved() {
             return None;
         }
-        paths.push(blocked.excluding_screened(&screen).ok()?);
+        paths.push(blocked.excluding_screened(&screen, &mut pass).ok()?);
     }
     paths.push(path);
     Some(Qualification::proven(

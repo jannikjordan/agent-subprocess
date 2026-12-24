@@ -4,7 +4,8 @@ use super::*;
 use crate::{
     platform::TemporaryDirectory,
     providers::{Provider, codex_app_server::approvals::Kind},
-    session::approval,
+    session::approval::{self, filesystem::PathEvidence},
+    user_cli::filesystem::work,
 };
 use serde_json::json;
 use std::{fs, path::PathBuf};
@@ -104,12 +105,64 @@ fn a_request_for_more_than_the_patch_has_no_proof() {
     }
 }
 
+/// Each evaluation stands between the provider and its answer, up to six times per card.
+/// Counted, because file system calls cost far more on Windows than here.
+#[test]
+fn more_changes_repeat_no_work_on_sources_and_folders() {
+    const SOURCES: usize = 3;
+    // Windows also looks at the last component of each path.
+    let prefix = usize::from(cfg!(windows));
+    for (kind, observed) in [("add", 0), ("update", 1)] {
+        let mut f = Fixture::new();
+        let screen = Arc::get_mut(&mut f.scope.screen).unwrap();
+        for absent in ["absent.json", "other/absent.json"] {
+            screen.read(&f.root.join(absent)).unwrap();
+        }
+        fs::create_dir(f.root.join("folder")).unwrap();
+        let request = json!({"threadId":"t","turnId":"u","itemId":"i","startedAtMs":1,
+            "reason":null,"grantRoot":null});
+        let mut proof = None;
+        let mut evaluate = |count: usize| {
+            let changes: Vec<_> = (0..count)
+                .map(|n| {
+                    let path = f.root.join("folder").join(format!("file-{n}"));
+                    if kind == "update" {
+                        fs::write(&path, "old").unwrap();
+                    }
+                    json!({"path":path,"kind":kind,"diff":"new\n"})
+                })
+                .collect();
+            work::take();
+            let paths = f.scope.qualify(&request, &json!(changes), 1, 1).unwrap().paths;
+            let qualified = work::take();
+            PathEvidence::revalidate_all(&paths).unwrap();
+            let evaluated = work::take();
+            proof = Some(paths);
+            assert_eq!(qualified[0], count + SOURCES, "{kind} {count}");
+            assert_eq!(evaluated, qualified, "{kind} {count}");
+            qualified
+        };
+        let (few, many) = (evaluate(2), evaluate(66));
+        assert_eq!(many[1] - few[1], 64 * observed, "{kind}");
+        assert_eq!(many[2] - few[2], 64 * prefix, "{kind}");
+        // The next evaluation looks at the shared folder again.
+        fs::rename(f.root.join("folder"), f.root.join("moved")).unwrap();
+        fs::create_dir(f.root.join("folder")).unwrap();
+        assert!(PathEvidence::revalidate_all(&proof.unwrap()).is_err());
+    }
+}
+
 #[test]
 fn a_removed_workspace_has_no_scope() {
     let f = Fixture::new();
     fs::remove_dir_all(&f.root).unwrap();
     // The screened source is gone too, so ask the path rule on its own first.
-    let target = f.scope.workspace.file_target(&f.native("new"), FileUse::Create, &f.scope.screen);
+    let target = f.scope.workspace.file_target(
+        &f.native("new"),
+        FileUse::Create,
+        &f.scope.screen,
+        &mut Pass::default(),
+    );
     assert!(target.is_none());
     assert!(!f.offers("add", &f.native("new")));
 }

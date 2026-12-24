@@ -247,6 +247,32 @@ struct Witness {
     directory: bool,
 }
 
+/// Screened files, including absent ones, by path and by identity.
+#[derive(Default)]
+pub(crate) struct Sources {
+    paths: Vec<PathBuf>,
+    folded: Vec<Vec<String>>,
+    ids: Vec<Identity>,
+}
+impl Sources {
+    /// Whether the target is a source or an alias of one.
+    pub(crate) fn protect(&self, path: &Path, id: Option<&Identity>) -> bool {
+        self.paths.iter().any(|source| source == path)
+            || match id {
+                Some(id) => self.ids.contains(id),
+                // An absent target has no identity to compare, but once created it can be
+                // opened under the name of an absent source.
+                None => self.folded.contains(&folded(path)),
+            }
+    }
+}
+
+fn folded(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| folded_name(&part.as_os_str().to_string_lossy()))
+        .collect()
+}
+
 /// Own all source witnesses and budgets for one operation, reusable by adapters.
 #[derive(Clone)]
 pub(crate) struct Screen {
@@ -550,28 +576,18 @@ impl Screen {
         self.recheck(&self.environment)
     }
 
-    /// Match screened source paths and identities, including absent sources and aliases.
+    /// The names and identities of the screened sources as the disk resolves them now.
     /// The approval evaluator rechecks the sources before it uses this result, so an old
     /// inventory cannot qualify a new target.
-    pub(crate) fn protects(&self, path: &Path, id: Option<&Identity>) -> bool {
-        // An absent target has no identity to compare, but once created it can be opened
-        // under the name of an absent source.
-        let folded = |path: &Path| -> Vec<_> {
-            path.components()
-                .map(|part| folded_name(&part.as_os_str().to_string_lossy()))
-                .collect()
-        };
-        let absent = id.is_none().then(|| folded(path));
-        let same = |source: &Path| {
-            source == path || absent.as_ref().is_some_and(|name| *name == folded(source))
-        };
-        self.witnesses.iter().filter(|w| !w.directory).any(|w| {
-            same(&w.path)
-                || resolve_nearest(&w.path)
-                    .ok()
-                    .is_some_and(|r| same(&r.target))
-                || id.is_some_and(|id| w.stamp.as_ref().is_some_and(|s| &s.id == id))
-        })
+    pub(crate) fn sources(&self) -> Sources {
+        let mut sources = Sources::default();
+        for witness in self.witnesses.iter().filter(|w| !w.directory) {
+            sources.paths.push(witness.path.clone());
+            sources.paths.extend(resolve_nearest(&witness.path).ok().map(|r| r.target));
+            sources.ids.extend(witness.stamp.as_ref().map(|s| s.id.clone()));
+        }
+        sources.folded = sources.paths.iter().map(|path| folded(path)).collect();
+        sources
     }
 
     /// Keep filesystem reads and hashing off the lifecycle executor.
