@@ -497,7 +497,8 @@ refuses the whole patch, and so does each of these:
 - more than 256 changes;
 - a path outside the canonical workspace, not in its exact canonical spelling,
   through a link, or with a character Codex could not decode;
-- an added file that exists already (missing parent folders are fine);
+- an added file that exists already (missing parent folders are fine), or whose
+  nearest existing folder is read-only (macOS and Linux);
 - an edited file that is missing, not regular, read-only or has several links;
 - a `.git`, `.agents`, `.codex`, `.aws` or `.claude` component below the workspace
   root, or a configuration file the run was screened against, also under another
@@ -509,8 +510,9 @@ under the same `accept`, so these checks are the boundary, not that sandbox.
 
 Commands are never granted. Codex accepts `decline` for a command even when it
 offers only `accept` and `cancel`. Under `auto_approve` the core therefore adds
-`decline` to command cards, and one refused command does not end the run. Network
-requests, manual cards and `auto_deny` keep the choices Codex offers.
+`decline` to command cards, also when the command is too long to show, and one
+refused command does not end the run. Complete network requests, manual cards and
+`auto_deny` keep the choices Codex offers.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
 then `cancel`. Without an offered safe refusal, the core uses native denial or

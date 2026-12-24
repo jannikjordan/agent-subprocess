@@ -57,9 +57,10 @@ impl FileScope {
                     .filter(|path| !path.contains('\u{fffd}'))?;
                 let target = self.workspace.file_target(native, usage, &self.screen)?;
                 // Codex cannot write it, but repeats the whole patch after the failure,
-                // which can apply the other edits twice.
-                let read_only = usage == FileUse::Update
-                    && std::fs::metadata(target.resolved())
+                // which can apply the other edits twice. A new file needs a writable
+                // folder. Windows ignores the attribute on directories.
+                let read_only = (usage == FileUse::Update || cfg!(unix))
+                    && std::fs::metadata(target.nearest_existing())
                         .ok()?
                         .permissions()
                         .readonly();

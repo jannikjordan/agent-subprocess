@@ -122,6 +122,25 @@ async fn configured_codex_auto_approve_refuses_a_patch_that_would_fail_halfway()
 
 #[cfg(unix)]
 #[tokio::test]
+async fn configured_codex_auto_approve_refuses_a_new_file_in_a_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, expected) in [(0o755, "accept"), (0o555, "decline")] {
+        for name in ["folder/b.txt", "folder/new/b.txt"] {
+            let codex = Codex::new();
+            old("a.txt")(&codex.case.cwd);
+            let folder = codex.case.cwd.join("folder");
+            fs::create_dir(&folder).unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+            let edits = [("a.txt", Some("old\n"), "new\n"), (name, None, "new\n")];
+            let frames = patch_frames(&changes(&codex.case.cwd, &edits)).into();
+            policy_turn(&codex, Some("auto_approve"), name, frames, expected, vec![]).await;
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn configured_codex_auto_approve_refuses_links_and_special_files() {
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     let link = |cwd: &Path| {

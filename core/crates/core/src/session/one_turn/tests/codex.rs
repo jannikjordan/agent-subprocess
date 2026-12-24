@@ -2651,6 +2651,7 @@ async fn command_scopes() {
     let choices = json!(["accept", "acceptForSession", "decline"]);
     let amendment = json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}});
     let network = json!({"host":"example.invalid","protocol":"https"});
+    let oversized = "x".repeat(256 * 1024 + 1);
     for (scope, members, approve, deny) in [
         ("single", json!({"availableDecisions":choices}), "decline", "decline"),
         ("network", json!({"availableDecisions":choices,"networkApprovalContext":network}), "decline", "decline"),
@@ -2663,6 +2664,7 @@ async fn command_scopes() {
         ("refusal_only", json!({"availableDecisions":["decline"]}), "decline", "decline"),
         ("cancel", json!({"availableDecisions":["cancel"]}), "decline", "cancel"),
         ("accept_cancel", json!({"availableDecisions":["accept","cancel"]}), "decline", "cancel"),
+        ("oversized_cancel", json!({"availableDecisions":["accept","cancel"],"command":oversized}), "decline", "cancel"),
         ("accept_amendment_cancel", json!({"availableDecisions":["accept",amendment,"cancel"],"proposedExecpolicyAmendment":["echo"]}), "decline", "cancel"),
         ("network_cancel", json!({"availableDecisions":["accept","cancel"],"networkApprovalContext":network,"command":null,"cwd":null,"commandActions":null}), "cancel", "cancel"),
     ] {
