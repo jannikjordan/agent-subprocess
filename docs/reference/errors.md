@@ -56,13 +56,13 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `auth_port_conflict` | Codex browser callback port is in use | Check the callback port |
 | `auth_flow_failed` | Authentication could not be verified | Check the CLI and try again |
 | `unqualified_platform` | Authentication route lacks platform qualification | Use terminal sign-in for Claude |
-| `installer_unavailable` | Installation route unavailable | Follow the official setup instructions |
+| `installer_unavailable` | Installation route unavailable | Check `reason`. For `package_managed_installation`, update with that package manager. Otherwise follow the official setup instructions |
 | `installer_download_failed` | Installer download failed | Check the installer result |
 | `installer_execution_failed` | Installer did not complete successfully | Check the installer result |
 | `installer_verification_failed` | Installed CLI could not be verified | Check the native executable and auth compatibility |
 | `installer_busy` | Another installer holds the account installation claim | Wait for that installation to finish |
 | `installer_no_change` | Installer left the qualified destination unchanged | Check the installer result |
-| `installer_selection_mismatch` | Installed executable differs from the selected destination | Check the executable selection |
+| `installer_selection_mismatch` | Installed executable differs from the selected destination | Use the verified destination as an explicit executable |
 
 ## Model
 
@@ -91,7 +91,8 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `provider_error` / `app_mcp_timeout` | MCP or status response timed out | Check server and provider response |
 | `unsupported_setting` / `managed_mcp_conflict`, `mcp_sideload_disabled`, `mcp_server_filtered` | Managed settings block MCP activation | Check administrator-managed policy |
 | `invalid_request` / `invalid` | Invalid native tool selection | Use distinct registered tools |
-| `unsupported_setting` / `configured` | Native tool selection unavailable for configured runs | Omit native_tools |
+| `unsupported_setting` / `configured` | Native tool selection unavailable for configured runs | Omit `native_tools` |
+| `unsupported_setting` / `resume`, `unverified`, `deferred`, `unmapped` | Native tool unavailable on resume, on this route or for this provider | Follow `remedy`, or omit `native_tools` |
 
 ## Usage
 

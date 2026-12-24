@@ -66,7 +66,7 @@ A delayed record that names no earlier prompt, message, call or result cannot be
   servers.
 - An MCP timeout or a missing status report from Claude ends it with `app_mcp_timeout`.
 - The core never restarts a server during the session.
-- The [App tool support](app-tool-support.md#app-tool-runs) describes what can remain if
+- [App tool support](app-tool-support.md#app-tool-runs) describes what can remain if
   the core itself is killed.
 
 ## Tool inventory

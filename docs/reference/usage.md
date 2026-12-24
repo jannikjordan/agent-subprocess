@@ -97,7 +97,7 @@ Read token usage, tags and native turn limits.
 
 ## Provider run accounting
 
-- `RunResult.usage_summary` and the run `usage` event use the fields in the [Run usage and tags](#run-usage-and-tags).
+- `RunResult.usage_summary` and the run `usage` event use the fields in [Run usage and tags](#run-usage-and-tags).
 - Claude terminal usage is qualified for default `prompt_only` options on fresh
   ephemeral, fresh persistent and resumed runs on macOS, Linux and Windows, and for
   fresh ephemeral `workspace_read` runs on macOS.

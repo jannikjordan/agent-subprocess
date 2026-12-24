@@ -248,7 +248,6 @@ therefore export `CLAUDE_CONFIG_DIR` only for a user-configured store and still
 verify the reported `configDirectory`. The fake CLI tests model this
 behavior with `result_if_env_set`.
 
-
 ## Authentication route observations
 
 - The recorded live checks cover Codex device sign-in on Linux and macOS, including
@@ -260,11 +259,3 @@ behavior with `result_if_env_set`.
 - An SSH caller on macOS received the terminal sign-in remedy before launch.
 - Codex logout failed on the tested Linux profile without a Secret Service keyring.
 - The library returned a fixed explanation for the provider's recognized failure reason.
-
-- Device sign-in passed live on Linux and macOS.
-- The Linux GUI checks covered success and timeout.
-- Sign-out passed on macOS.
-- Codex logout failed on the tested Linux profile without a Secret Service keyring.
-- The library returned a fixed explanation for the provider's recognized failure reason.
-
-- Terminal sign-in, status and sign-out passed live on Linux.

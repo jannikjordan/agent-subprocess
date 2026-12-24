@@ -171,4 +171,4 @@ idempotency before retrying.
 - Native read calls use ordinary activity events.
 - Events carry no tool arguments, results or provider diagnostics.
 
-[App tool support](app-tool-support.md#app-tool-runs).
+[App tool support](app-tool-support.md#app-tool-runs) lists what can remain after a core kill.
