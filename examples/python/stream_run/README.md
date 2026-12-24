@@ -118,8 +118,7 @@ authorization policy before acting on it.
 
 Use `ProviderInfo.feature_status(selected=("reports",))` to check the static
 eligibility of that selection. Availability does not establish installation,
-authentication or runtime success. See the [session
-contract](../../../docs/reference/requests.md#request) for report limits and excluded
+authentication or runtime success. See the [report contract](../../../docs/reference/reports.md#task-reports) for report limits and excluded
 feature combinations.
 
 ## Try configured runs

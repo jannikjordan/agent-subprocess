@@ -885,7 +885,7 @@ fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
     let contract = include_str!("../../../../../docs/reference/chat-events.md");
     let facts = contract.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(facts.contains("`grant_root` requests permission to write beneath that root for the rest of the native process"));
-    assert!(facts.contains("omits `accept_for_session`"));
+    assert!(facts.contains("The core omits `accept_for_session` for this request."));
     assert!(
         facts.contains(
             "Codex plan notifications have fake-CLI coverage and await live verification"
@@ -902,13 +902,14 @@ fn codex_docs_record_warning_cap_and_packaged_modes() {
     assert!(protocol.lines().any(|line| line.starts_with("| `notice` |")
         && line.contains("`message` for `guardian_warning`")));
     let codex = include_str!("../../../../../docs/reference/codex.md");
-    assert!(codex.contains("private `codex app-server --listen stdio://`"));
+    let codex = codex.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(codex.contains("start a private `codex app-server --listen stdio://`"));
     assert!(providers.lines().any(|line| {
         line.starts_with("| Codex | `0.177.4` |")
             && line.contains("`auto_review`")
             && line.contains("`full_access`")
     }));
-    assert!(providers.contains("`unsupported_setting` in 0.5.0"));
+    assert!(providers.contains("Both modes return `unsupported_setting` in 0.5.0."));
     assert!(providers.contains("The library adds no isolation"));
 }
 

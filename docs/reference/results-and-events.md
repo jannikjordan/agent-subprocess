@@ -4,10 +4,9 @@ Read streamed events and the terminal result of a run.
 
 ## Answer deltas
 
-- `RunRequest.answer_deltas=True` requests native live answer text on a verified route.
-- It does not choose a different transport or generate chunks from a completed snapshot.
-- Short answers may arrive in one delta.
-- Set at most one of `output_schema`, `reports` and `answer_deltas=True` in a run.
+`RunRequest.answer_deltas=True` requests native live answer text on a verified route. The transport stays unchanged and completed snapshots are never split into generated chunks. Short answers may arrive in one delta.
+
+Set at most one of `output_schema`, `reports` and `answer_deltas=True` in a run.
 
 ### Route eligibility
 
@@ -28,14 +27,15 @@ Read streamed events and the terminal result of a run.
 
 ### Wire feature
 
-- `False` preserves default streaming and is omitted on the wire.
-- Claude continues to emit native `answer_delta` events by default, including during
-  schema or report runs when available.
-- Codex retains its snapshots.
-- A true selector needs `answer_deltas` in the core's hello; an eligible request to an
-  older core fails with `core_error` before the SDK writes any request.
-- The bit describes wire vocabulary and does not establish a provider's live support.
-- [Negotiation](../protocol.md#versioning)
+| Selector | Behavior |
+| --- | --- |
+| `False` | Default streaming, omitted on the wire |
+| `True` | Requires `answer_deltas` in the core hello |
+| Eligible `True` with older core | `core_error` before the SDK writes any request |
+
+Claude continues native `answer_delta` events by default, including schema or report runs when available. Codex retains snapshots. The hello bit declares wire vocabulary; live support requires qualification.
+
+[Negotiation](../protocol.md#versioning)
 
 ## Events and results
 
@@ -165,16 +165,4 @@ interactive request validation, launch behavior or error handling.
   account probes.
 - No clean run uses App Server inference.
 
-- A future Claude cell qualifies separately for `prompt_only` on macOS, Linux and
-  Windows, or `workspace_read` on macOS, each with a fresh ephemeral run, a fresh
-  persistent run and a persistent resume.
-- Use an unpublished candidate with only the tested evidence row enabled and the
-  calibrated observer in `sdks/python/tests/_report_timing.py`.
-- Require public native text before forwarding completion of that same answer message,
-  matching authoritative text, timely success and a separate cancel after a delta.
-- Commentary alone, snapshots alone or missing causal observations leave the cell off.
-- Equal clock samples do not prevent qualification when journal order proves delivery.
-- Receipts record observed ordering only.
-- A fixture barrier proves the observer independently and does not qualify a live
-  provider.
-- [Public contract](#answer-deltas)
+See [delta timing qualification](../maintain/live-checks.md#delta-timing-qualification).

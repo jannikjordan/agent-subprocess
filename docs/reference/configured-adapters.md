@@ -14,8 +14,7 @@ Configured one-turn adapter startup and settlement checks.
   verification pass.
 - A mismatch interrupts the native turn and fails before publishing its answers.
 - The existing control deadline bounds this wait.
-- The session contract describes the [early-init prompt gate and its timing
-  limits](chat-modes.md#workspace-and-modes).
+- [Chat modes](chat-modes.md#workspace-and-modes) describes the early-init prompt gate and its timing limits.
 - The init must report the expected model, workspace, manual mode, session ID, tool and
   MCP arrays, and `apiKeySource="none"`.
 - Missing or contradictory startup data refuses the run.

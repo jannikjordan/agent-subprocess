@@ -131,5 +131,6 @@ for status in ProviderInfo("claude").feature_status(selected=("output_schema",))
 ```
 
 Installation, account and runtime checks still happen at start. See the
-[schema, report and delta contract](../../../docs/reference/requests.md#request) for
-combinations and limits.
+[schema preflight](../../../docs/reference/structured-output.md#preflight),
+[reports](../../../docs/reference/reports.md#task-reports) and
+[answer deltas](../../../docs/reference/results-and-events.md#answer-deltas) for combinations and limits.

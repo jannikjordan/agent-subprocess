@@ -103,6 +103,7 @@ A pending approval can also resolve by withdrawal, expiry or cancellation.
 - Send the user's choice through `reply` with that request's ID only while it is
   pending.
 - Incomplete previews offer refusal decisions.
+
 #### Claude decisions
 
 - Claude tool requests can offer `allow`, `deny` and `cancel`.
@@ -115,6 +116,7 @@ A pending approval can also resolve by withdrawal, expiry or cancellation.
 - If `accept` is absent from `decisions`, the core rejects it first with
   `invalid_request` and reason `decision_not_offered`.
 - An otherwise valid `accept` in an ephemeral chat returns `unsupported_operation`.
+
 #### Resolution
 
 - `ApprovalResolved` marks the request as no longer pending.

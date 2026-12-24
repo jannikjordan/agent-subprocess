@@ -4,13 +4,13 @@ Understand startup, deadlines, cancellation and process cleanup.
 
 ## Run and cancellation
 
-- Every operation runs on one `agent-subprocess-core` process: the core that the
-  platform wheel bundles, or the absolute path in `AGENT_SUBPROCESS_CORE_PATH`.
-- That variable is trusted deployment input, it takes precedence over the bundled core,
-  and the core is never searched on PATH.
-- An empty or relative value raises `ValueError` from `Client()` and from a directly
-  built `Session`; a core that is missing or cannot start gives `core_error` and starts
-  no provider.
+Each operation runs one `agent-subprocess-core` process from the platform wheel or `AGENT_SUBPROCESS_CORE_PATH`. This trusted deployment variable takes precedence over the bundled core. Core discovery never searches PATH.
+
+| Override or core failure | Result |
+| --- | --- |
+| Empty or relative override | `ValueError` from `Client()` or direct `Session` construction |
+| Missing core or failed launch | `core_error`; no provider starts |
+
 ```mermaid
 flowchart TD
     start[Start operation] --> check[Check request and launch requirements]
@@ -25,7 +25,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 ### Executable selection
 
 - `Client()` resolves the official CLI using PATH and the known locations in the
-  [provider guide](discovery-and-versions.md#binary-discovery).
+  [Discovery and versions](discovery-and-versions.md#binary-discovery).
 - The optional `executables` mapping selects a trusted absolute path or a tuple with the
   absolute executable path followed by fixed launcher arguments.
 - Choose executables in deployment configuration.
@@ -34,26 +34,25 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 - Each run checks that the CLI declares the options it needs and the subscription
   sign-in before sending the prompt.
 - See [compatibility checks](discovery-and-versions.md#compatibility-checks).
+
 ### Start a run
 
-- Use `await client.run(request)` to get a `RunResult` without a streaming consumer.
-- `async with client.start(request) as session` starts a run.
-- Use `session.events()` for one async event iterator, `await session.wait()` for the
-  result and `await session.cancel()` to request cancellation.
-- Events and `wait()` refer to the same run.
-- A directly built `Session` resolves a relative program against the host's working
-  directory.
-- The SDK captures it with one synchronous `os.getcwd()` call on the session's first
-  loop step, before another loop turn can change it.
-- The owner thread resolves paths, converts request path objects, checks the executable
-  and creates the core process.
-- Leaving the context requests cleanup of a still-active run.
-- Expected startup failures yield a session with a failed result and a `finished` event.
-- A request the wire cannot carry (an invalid deadline, prompt text or run ID, an
-  unknown provider, a permission profile that is not text) settles that way before the
-  core starts, so no process is launched for it.
-- A request rejection recorded by the owner before the watchdog expires takes priority
-  over expiry.
+| Call | Effect |
+| --- | --- |
+| `await client.run(request)` | Return a `RunResult` without a streaming consumer |
+| `async with client.start(request) as session` | Start a run; leaving the context requests cleanup if still active |
+| `session.events()` | One asynchronous event iterator |
+| `await session.wait()` | Result for the same run as the events |
+| `await session.cancel()` | Request cancellation |
+
+A directly built `Session` resolves a relative program against the host working directory. The SDK captures it with one synchronous `os.getcwd()` call on the session's first loop step, before another loop turn can change it.
+
+The owner thread resolves paths, converts request path objects, checks the executable and creates the core process.
+
+Expected startup failures yield a failed result and `finished` event. Invalid deadlines, prompt text, run IDs, unknown providers and non-text permission profiles settle before core startup: no process launches.
+
+A request rejection recorded by the owner before the watchdog expires takes priority over expiry.
+
 ### Startup bounds and ownership
 
 - Startup guarantees bounded caller waiting, finite SDK-controlled startup waits and
@@ -72,6 +71,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
   EOF.
 - If a paused loop has begun registering a pipe, the owner leaves that handle with the
   loop until it resumes or closes.
+
 ### Event loop shutdown
 
 - A valid `finished` from the core settles the run at once, even while the core is still
@@ -93,6 +93,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
+
 ### Windows pipe drain
 
 - For Windows probes and one-shot runs, a pending named-pipe read can be awaiting an
@@ -103,6 +104,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 - An idle grace period cannot prove that these pipes have no unread output.
 - A pipe that never completes its read reaches the deadline rather than a grace timeout.
 - Established interactive sessions use separate close and stderr-drain bounds.
+
 ### Configured run settlement
 
 - Configured one-turn close checks allow two seconds for provider scheduling after the
@@ -113,6 +115,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
   run deadline.
 - Exceeding the close bound is a `protocol_error`; cleanup must still confirm the
   provider tree has stopped before completion is reported.
+
 ### Event and answer bounds
 
 - The core continually drains provider stdout and stderr, and the SDK drains the core.
@@ -126,6 +129,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 - The runner caps native records at 1 MiB and total emitted answer text at 4 MiB.
 - Configured Claude runs apply a 4 MiB cumulative limit to answer previews and a
   separate 4 MiB limit to the reconciled final snapshot.
+
 ### Cancellation and provider cleanup
 
 - Cancellation and deadline handling stop the managed process group on POSIX or the
@@ -142,6 +146,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 - Process ownership is supported on Linux, macOS and Windows only; other POSIX systems
   fail with `provider_error` the same way.
 - An exit status above 255 counts by its low byte, as `waitpid` reports it.
+
 ### SDK watchdog
 
 - Watchdog exception: from the first of cancellation, the deadline, a broken protocol,

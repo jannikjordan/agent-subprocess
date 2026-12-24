@@ -200,7 +200,7 @@ The paths are checked when the card is made, when the reply arrives and right be
 
 ### Command refusals
 
-- A request for a command is never granted.
+- A request for a command or for network access is never granted.
 - Commands that Codex or the user's own rules allow without asking never reach the
   policy.
 - Codex accepts `decline` for a command even when it offers only `accept` and `cancel`.
