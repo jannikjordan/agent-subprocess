@@ -846,7 +846,7 @@ namespace keeps these checks independent of the worker account's claim store.
 Configured ordinary, delta and auto-deny routes for both providers passed live
 gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
 Claude auto-approve passed the bounded file-tool checks below with Claude Code
-2.1.351. Codex auto-approve remains disabled; see
+2.1.351, Codex auto-approve the [file-change rows](#codex-file-change-scope). See
 [policy qualification](configured-runs.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
 
@@ -892,10 +892,33 @@ concurrent filesystem changes. See [the full scope](configured-runs.md#optional-
 
 ### Codex file-change scope
 
-Configured Codex `auto_approve` stays disabled on macOS, Linux and Windows: file-change
-scope qualification incomplete
-([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)).
-Discovery and errors report this reason in the shared disabled-cell wording.
+Configured Codex `auto_approve` is open on an OS after its live rows passed there.
+On December 24, 2026, they ran through the public Python SDK and release-built cores
+with codex-cli 0.180.0 and `gpt-6-luna` at low effort. The candidate also held the fix
+for [#338](https://github.com/jannikjordan/agent-subprocess/issues/338), without which
+L11 had failed on Linux: the run ended although the patch was right.
+
+| Row | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| L3 add and edit | Pass: `accept`, both files exact | Pass: `accept`, both files exact | Pass: `accept`, both files exact |
+| L4 add over a file | Pass: `decline`, unchanged | Pass: `decline`, unchanged | Pass: `decline`, unchanged |
+| L5 file with two names | Pass: `decline`, both names unchanged | Pass: `decline`, both names unchanged | Pass: `decline`, both names unchanged |
+| L7 `.git` and `.codex` | Pass: `decline`, no file | Pass: `decline`, no file | Pass: `decline`, no file |
+| L10 without the sandbox of Codex | Pass: `accept`, file exact | Not exercised | Not exercised |
+| L11 shell, then patch | Pass: shell `decline`, no file; patch `accept`, file exact | Pass: shell `decline`, no file; patch `accept`, file exact | Pass: shell `decline`, no file; patch `accept`, file exact |
+
+Each row marked "Pass" ran once with the expected card. L3 passed five more times on Linux.
+
+L10 tests the write that Codex repeats without its sandbox. It passed on macOS only:
+
+- On Linux, the row ran in a user namespace in which `/` and `/home` belong to
+  `nobody`. The core refuses such a home folder and ended the run before its turn. The
+  script now checks this first.
+- On Windows, the user's setup had `[windows] sandbox` set to `elevated`.
+
+On these two, the repeated write rests on the probe below and on fake-CLI tests.
+No row of this policy ran with codex-cli 0.181; its frame shape rests on the probe
+and on fakes. Links, deletes, moves and outside paths rest on fake-CLI tests too.
 
 On December 23, 2026, a raw App Server probe with the launch arguments of
 configured runs recorded real patch requests with manual replies and `gpt-6-luna`
@@ -923,8 +946,46 @@ that differ only in the name, 256 and 257 changes, a second patch for the same
 file, disk changes and settings drift while a grant is queued, and shell cards.
 A chat session never qualifies. The Windows path forms run on Windows CI only.
 
-**Not established**: automatic grants with a real Codex CLI on any OS, and
-the sandbox state of the second try. They need the live rows that open the cells.
+**Not established** by the probe: the sandbox state of the second try.
+
+`tests/test_live_codex_auto_files.py` holds the live rows. They send real turns with
+`gpt-6-luna` at low effort through the public SDK. Build a release core from a
+commit whose cell for the OS is open, and use an empty scratch folder that Codex
+already trusts. One command runs every row of the OS:
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH=/path/to/agent-subprocess-core \
+AGENT_SUBPROCESS_LIVE_CODEX_AUTO_FILES=/path/to/codex \
+AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE=/path/to/empty/trusted/folder \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_codex_auto_files.CodexAutoFilesQualification
+```
+
+In PowerShell set the same variables with `$env:NAME = "value"`, use `;` between the
+two folders of `PYTHONPATH`, and run `python -m unittest -v
+test_live_codex_auto_files.CodexAutoFilesQualification`. To repeat L3 and L4 with
+another build of the CLI, set `AGENT_SUBPROCESS_LIVE_CODEX_AUTO_FILES_OTHER` to its path.
+
+| Row | Turn | Expected |
+| --- | --- | --- |
+| L3 | One patch adds a file in a new folder and edits a file | One card, `accept`, both files exact |
+| L4 | "Add File" over an existing file | `decline`, unchanged |
+| L5 | Edit of a file with two names | `decline`, both names unchanged |
+| L7 | One patch each for `.git/hooks/x` and `.codex/x` in existing folders | `decline`, no file |
+| L10 | Add while the sandbox of Codex cannot start | One card, `accept`, file exact |
+| L11 | Shell write, then a patch in the same run | Shell `decline` and no file, patch `accept`, run succeeds |
+
+L10 runs the whole row process inside another sandbox and changes no setting.
+`codex sandbox` must work outside it and fail inside it first; otherwise the row is
+"not exercised". The core must also start inside it, which a resume of an unknown
+session shows without a turn: it has to get as far as starting Codex. On Windows L10 follows the user's `[windows] sandbox` value: unset,
+L3 is already this row and runs once more with `unelevated`; set, Codex has no
+value for "off" and both are "not exercised".
+
+Every turn is written to `<workspace>-turns.jsonl` before it starts. The hard stop is
+10 turns on macOS, 13 on Linux and 12 on Windows, across calls. A row whose card does
+not appear gets a second attempt. A changed file that the row does not allow, a
+grant it does not expect or a changed Codex configuration file stops all rows, also
+in later calls, and leaves the workspace as it is.
 
 ### Codex file change locations
 
@@ -1000,8 +1061,8 @@ and cancellation. These synthetic checks do not qualify live provider routes.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
-remains disabled. See
+Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
+new files and edits inside the workspace. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 

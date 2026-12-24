@@ -34,7 +34,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
-| [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
+| [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Authentication source](#authentication-source) [13] | S | S | S | S | S | S |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Interactive turn usage](verification.md#interactive-turn-usage-qualification), persistent `ask` | S | S | S | S | S | P |
@@ -103,8 +103,9 @@ provider inventory source is unavailable.
 9. Configured runs use `permissions="user_cli"`, `session="ephemeral"` and
    explicit workspace consent. Codex requires existing native workspace trust.
    Claude auto-approve applies to eligible workspace `Read`, `Write` and
-   `Edit` requests, without changes below `.git`, `.agents`, `.codex`, `.aws`
-   or `.claude`.
+   `Edit` requests, Codex auto-approve to patches that only add or edit
+   workspace files. Neither changes files below `.git`, `.agents`, `.codex`,
+   `.aws` or `.claude`.
 
 ## Model catalog
 
@@ -1093,12 +1094,12 @@ CLI reopens a path provides no isolation against concurrent filesystem changes.
 Tools already allowed by the user's setup execute without a card and never
 reach the policy. See the [complete file-tool scope](configured-runs.md#optional-approval-policies).
 
-Codex configured `auto_approve` is unavailable on every OS because its
-file-change scope qualification is incomplete
-([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)). Omit
-`approval_policy` and handle approvals with `events()` and `reply()`, or use
-`auto_deny` on a qualified worker. See
-[policy qualification and reasons](configured-runs.md#optional-approval-policies).
+Codex configured `auto_approve` accepts patches that only add files or edit
+existing ones inside the workspace, once per request. Shell commands, deletes and
+moves are always refused, and many models write files with shell commands: tell
+the model in the prompt to use `apply_patch`. See the
+[limits](configured-runs.md#optional-approval-policies) and the
+[complete scope](session-contract.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
@@ -1208,8 +1209,8 @@ verdict. A nonzero exit within the bound reports `provider_error`.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
-remains disabled. See
+Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
+new files and edits inside the workspace. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ### Configured preference screening
