@@ -108,6 +108,9 @@ fn a_request_for_more_than_the_patch_has_no_proof() {
 fn a_removed_workspace_has_no_scope() {
     let f = Fixture::new();
     fs::remove_dir_all(&f.root).unwrap();
+    // The screened source is gone too, so ask the path rule on its own first.
+    let target = f.scope.workspace.file_target(&f.native("new"), FileUse::Create, &f.scope.screen);
+    assert!(target.is_none());
     assert!(!f.offers("add", &f.native("new")));
 }
 

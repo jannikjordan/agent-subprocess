@@ -679,7 +679,7 @@ impl Request {
             .flatten();
         let declinable = policy == "auto_approve"
             && self.preview["kind"] == "command"
-            && self.preview["action"]["command"].is_string();
+            && self.preview["action"]["network"].is_null();
         if let Some(choices) = self.preview["decisions"].as_array_mut() {
             choices.retain(|x| {
                 matches!(x.as_str(), Some("deny" | "decline" | "cancel")) || x.as_str() == eligible
