@@ -24,8 +24,7 @@ The SDK watchdog can settle a failed result before the core finishes cleanup. Im
 
 ### Executable selection
 
-- `Client()` resolves the official CLI using PATH and the known locations in the
-  [Discovery and versions](discovery-and-versions.md#binary-discovery).
+- `Client()` resolves the official CLI using PATH and the known locations in [Discovery and versions](discovery-and-versions.md#binary-discovery).
 - The optional `executables` mapping selects a trusted absolute path or a tuple with the
   absolute executable path followed by fixed launcher arguments.
 - Choose executables in deployment configuration.
