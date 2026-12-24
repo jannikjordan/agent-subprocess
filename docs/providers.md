@@ -1095,9 +1095,11 @@ Tools already allowed by the user's setup execute without a card and never
 reach the policy. See the [complete file-tool scope](configured-runs.md#optional-approval-policies).
 
 Codex configured `auto_approve` accepts patches that only add files or edit
-existing ones inside the workspace, once per request. Shell commands, deletes and
-moves are always refused, and many models write files with shell commands: tell
-the model in the prompt to use `apply_patch`. See the
+existing ones inside the workspace, once per request. Requests for shell commands,
+deletes and moves are always refused, and many models write files with shell
+commands: tell the model in the prompt to use `apply_patch`. Commands that Codex or
+the user's own rules allow without asking run without a card and never reach the
+policy. See the
 [limits](configured-runs.md#optional-approval-policies) and the
 [complete scope](session-contract.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.

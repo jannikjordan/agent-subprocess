@@ -913,7 +913,8 @@ L10 tests the write that Codex repeats without its sandbox. It passed on macOS o
 
 - On Linux, the row ran in a user namespace in which `/` and `/home` belong to
   `nobody`. The core refuses such a home folder and ended the run before its turn. The
-  script now checks this first.
+  script now checks this first. That check was tested on macOS and with a fake CLI,
+  not in this namespace.
 - On Windows, the user's setup had `[windows] sandbox` set to `elevated`.
 
 On these two, the repeated write rests on the probe below and on fake-CLI tests.
