@@ -124,17 +124,20 @@ starting later when the script reaches that step. The test requires the operatio
 to time out and checks that the prompt was sent once.
 
 Two configured Codex tests exceeded the former 250 ms post-answer close budget
-under Windows load and passed when rerun alone (#193). One-turn close checks now
-allow two seconds, independently of the 250 ms cleanup and reader-idle grace.
-This gives the provider eight times the scheduling allowance while staying below
+under Windows load and passed when rerun alone (#193). One-turn close checks then
+allowed two seconds, independently of the 250 ms cleanup and reader-idle grace.
+This gave the provider eight times the scheduling allowance while staying below
 the session's five-second close grace. Measuring from a provider close signal
 would not bound a provider that never sends that signal.
 
-Codex shares one deadline for stdout EOF, zero exit and descendant
-settlement, capped by the session close deadline. Claude uses the same two-second
-exit and settlement allowance after stdout drain, capped by the run deadline.
+Issue #354 increases the configured Codex close allowance to 15 seconds.
+Codex shares that deadline across stdout EOF, zero exit and descendant settlement.
+The session allows 20 seconds for close, reserving 2.5 seconds for the verdict.
+If a configured Codex run has already failed when closing starts, Codex gets two seconds.
+Claude keeps two seconds for exit and settlement after stdout drain.
+The run deadline and cancellation still apply.
 The Codex fixtures use stdin EOF to order late output and exit. One advances
-the test clock past the former 250 ms bound before releasing late output.
+the test clock past the former two-second bound before releasing late output.
 Unreleased-file waits exercise stdout that stays open, including an unfinished
 frame. The fixtures start the descendant that holds stdout before completing
 the turn.

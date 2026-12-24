@@ -114,8 +114,11 @@ Configured one-turn adapter startup and settlement checks.
 
 ### Close and settlement
 
-- Stdout must end within the shared two-second close deadline that also bounds the exit
-  and settlement check, capped by the session close deadline.
+- Codex has up to 15 seconds to reach stdout EOF, exit and settle descendants.
+  The session allows 20 seconds for close, including time to publish the verdict.
+  The run deadline and cancellation still apply.
+- If a configured Codex run has already failed when closing starts,
+  Codex gets two seconds.
 - A failed turn is classified from `codexErrorInfo`, a final `error` notification
   (retried ones are ignored) or its message, so limits report `quota_exceeded` without
   provider text.
@@ -126,7 +129,7 @@ Configured one-turn adapter startup and settlement checks.
 
 ### Claude close checks
 
-- Claude uses the same two-second exit and settlement allowance after its stdout drain,
+- Claude keeps a two-second exit and settlement allowance after its stdout drain,
   capped by the run deadline.
 - If stdout EOF arrives after a validated successful turn but before the close request,
   the run still waits for the exit verdict.
