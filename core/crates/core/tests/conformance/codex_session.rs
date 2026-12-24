@@ -882,14 +882,13 @@ fn drift(thread: &str) -> Value {
 
 #[test]
 fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
-    let contract = include_str!("../../../../../docs/session-contract.md").replace("\r\n", "\n");
-    assert!(contract.contains(
-        "requests permission to write beneath that root for the rest of the native\nprocess."
-    ));
-    assert!(contract.contains("The core omits `accept_for_session` for this request."));
+    let contract = include_str!("../../../../../docs/reference/chat-events.md");
+    let facts = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(facts.contains("`grant_root` requests permission to write beneath that root for the rest of the native process"));
+    assert!(facts.contains("omits `accept_for_session`"));
     assert!(
-        contract.contains(
-            "Codex plan notifications have fake-CLI coverage and await live verification."
+        facts.contains(
+            "Codex plan notifications have fake-CLI coverage and await live verification"
         )
     );
 }
@@ -897,17 +896,19 @@ fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
 #[test]
 fn codex_docs_record_warning_cap_and_packaged_modes() {
     let protocol = include_str!("../../../../../docs/protocol.md").replace("\r\n", "\n");
-    let providers = include_str!("../../../../../docs/providers.md").replace("\r\n", "\n");
+    let providers =
+        include_str!("../../../../../docs/reference/chat-sessions.md").replace("\r\n", "\n");
     assert!(protocol.contains("`guardian_warning` notice's `message` at 4096 UTF-8 bytes."));
     assert!(protocol.lines().any(|line| line.starts_with("| `notice` |")
         && line.contains("`message` for `guardian_warning`")));
-    assert!(providers.contains("start a private `codex app-server --listen stdio://`"));
+    let codex = include_str!("../../../../../docs/reference/codex.md");
+    assert!(codex.contains("private `codex app-server --listen stdio://`"));
     assert!(providers.lines().any(|line| {
         line.starts_with("| Codex | `0.177.4` |")
             && line.contains("`auto_review`")
             && line.contains("`full_access`")
     }));
-    assert!(providers.contains("Both modes return `unsupported_setting` in 0.5.0."));
+    assert!(providers.contains("`unsupported_setting` in 0.5.0"));
     assert!(providers.contains("The library adds no isolation"));
 }
 

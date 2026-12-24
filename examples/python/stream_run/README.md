@@ -59,7 +59,7 @@ script prints the result and exits with code 130. Normally that is
 `status: cancelled`, after the provider processes were cleaned up. If the core
 does not answer in time, the result is `core_error` and cleanup may still be
 running; see the
-[watchdog behavior](../../../docs/session-contract.md#run-and-cancellation).
+[watchdog behavior](../../../docs/reference/run-lifecycle.md#run-and-cancellation).
 
 ## Use an installed provider
 
@@ -119,7 +119,7 @@ authorization policy before acting on it.
 Use `ProviderInfo.feature_status(selected=("reports",))` to check the static
 eligibility of that selection. Availability does not establish installation,
 authentication or runtime success. See the [session
-contract](../../../docs/session-contract.md) for report limits and excluded
+contract](../../../docs/reference/requests.md#request) for report limits and excluded
 feature combinations.
 
 ## Try configured runs

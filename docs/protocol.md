@@ -131,7 +131,7 @@ run members.
   the core treats an explicit false as absent and rejects non-booleans.
   This bit adds a run selector, with no new event kind. Default Claude
   `answer_delta` events remain valid without it. Wire support does not
-  establish a verified provider route. [Delta contract](session-contract.md#answer-deltas)
+  establish a verified provider route. [Delta contract](reference/results-and-events.md#answer-deltas)
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
   result of `finished` and the codes `turn_active`, `session_closing` and
@@ -317,7 +317,7 @@ A resumed Claude launch preserves `session_not_found` when its startup
 diagnostic identifies the exact requested session. A structured result
 must come from the current primary invocation.
 A malformed or unsolicited structured result from the core gives
-`core_error`. [Provider handling](providers.md#structured-output)
+`core_error`. [Provider handling](reference/structured-output.md#provider-schema-support)
 
 #### Task reports
 
@@ -348,7 +348,7 @@ exact decimal value. Reports are provisional display data: a model can
 omit, repeat or invent them, and the writer drops them like activity under
 pressure. An SDK rejects a report of an undeclared type, a wrong field type,
 a `report` member on another kind and any report without the opt-in as a
-frame error. [Provider handling](providers.md#task-reports)
+frame error. [Provider handling](reference/reports.md#provider-report-support)
 
 #### Session writer claims
 
@@ -767,7 +767,7 @@ without writing the request. Omission keeps the persistent default.
 Combining an ephemeral open with `resume_session_id` or `title` returns
 `invalid_request`. An open ephemeral session rejects `set_title` and
 `set_mode` with `unsupported_operation`. Ephemeral sessions check the
-[CLI version and banner](session-contract.md#interactive-sessions).
+[CLI version and banner](reference/chat-sessions.md#interactive-sessions).
 Claude launch also requires `--no-session-persistence` in the CLI help.
 Codex receives `thread/start.ephemeral: true` and must report an ephemeral
 thread with no on-disk path. If an effort was requested, Codex must report that
@@ -1903,5 +1903,5 @@ the existing run lifecycle.
   timed-out or cancelled image request. The SDK rejects an unsolicited
   or malformed reading, guard error or cleanup field.
 
-See [the session contract](session-contract.md#subscription-usage-guard)
+See [the session contract](reference/usage-guard.md#subscription-usage-guard)
 and [qualification ledger](evidence/usage.md#subscription-usage-guard).

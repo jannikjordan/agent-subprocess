@@ -195,7 +195,7 @@ Screening adds no CLI invocation, including `--print-startup-config`.
 Deprecated `-c` pins are the set qualified in stage A for Codex 0.178.0.
 Older installations are refused before launch. Screening does not certify these pins.
 
-[Providers](../providers.md) · [Tagged Codex loader](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs).
+[Providers](support-table.md#feature-support) · [Tagged Codex loader](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs).
 
 ## Ordinary preferences and validation
 

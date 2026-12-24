@@ -2,8 +2,10 @@ use super::*;
 
 #[test]
 fn session_turn_usage_contract_explains_pending_discovery() {
-    let contract = include_str!("../../../../../../docs/session-contract.md");
-    assert!(contract.contains("the route has no passing\nlive receipt. Events on that route can still carry a summary."));
+    let contract = include_str!("../../../../../../docs/reference/usage.md");
+    let facts = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(facts.contains("the route has no passing live receipt"));
+    assert!(facts.contains("Events on that route can still carry a summary"));
 }
 
 fn sample(thread: &str, turn: &str, input: u64, cached: u64, output: u64) -> Value {

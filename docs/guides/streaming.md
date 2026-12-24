@@ -40,7 +40,7 @@ Some providers or runs emit no progress between start and completion.
 | Interactive chat | Deltas too |
 | Configured run with `answer_deltas=True` | Deltas too |
 
-[Streaming by route](../session-contract.md#events-and-results)
+[Streaming by route](../reference/results-and-events.md#events-and-results)
 
 ## Handle disconnects
 

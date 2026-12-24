@@ -1,0 +1,231 @@
+# Discovery and versions
+
+Binary discovery, model selection and compatibility probes.
+
+## Model catalog
+
+- Run inventory can ask the installed CLIs for their picker entries without a prompt.
+- Codex reports its picker ID and native launch selector separately.
+- Claude reports the CLI's resolved ID when supplied and the CLI's own selector
+  separately.
+- The current catalog replies omit numeric context windows.
+
+- Observed on macOS, Codex CLI `0.179.0` returned nine visible entries through App
+  Server's stdio `model/list`.
+- Claude Code `2.1.353` returned five entries from the `initialize` response of a
+  restricted ephemeral stream-JSON process started with Haiku and no prompt.
+- Inventory through the SDK and a configured `luna` run at low effort also passed on
+  macOS, Linux and Windows.
+- [Evidence](../evidence/output.md#model-catalog-qualification)
+
+### Family selectors
+
+- Configured Codex runs can select a family with a bare lowercase word such as `luna`.
+- The core reads the same App Server connection's catalog before opening the thread.
+- It checks the newest numeric version against the CLI's order, validates any explicit
+  effort, and verifies the effective thread model before sending the prompt.
+- Catalog contents depend on the worker's CLI and account.
+
+- Restricted Codex runs use `codex exec --json`, whose answer events are completed
+  snapshots.
+- Configured runs and [chat](chat-sessions.md#interactive-compatibility) can
+  stream deltas.
+- Restricted family selection requires a catalog read with the same config isolation as
+  `exec` and an effective model to attest.
+- Use a literal model ID with restricted runs while those checks are pending.
+- See [configured runs](../guides/configured-runs.md) and the [integration
+  guide](../guides/model-catalog.md#model-catalog-and-family-selectors).
+
+## Compatibility checks
+
+Before the account check and the prompt, each operation probes the binary:
+
+### Restricted runs
+
+- Restricted runs check CLI help.
+- Provider inventory reads `--version` after its other checks, for at most 5 seconds.
+- `ProviderInfo.version` is null when the probe times out or returns an unrecognized
+  banner.
+- Inventory accepts prerelease and build suffixes.
+- Required version checks for configured runs and ephemeral chat use the remaining
+  operation or startup deadline, including CLI startup.
+- A slow launch is not limited by the five-second inventory metadata budget.
+- Timeout, cancellation and launch errors retain their own error codes.
+- Unusable output and versions below the required floor remain `unsupported_setting`
+  refusals before any prompt.
+- Optional inventory evaluates configured floors from that same metadata reply,
+  including a missing reply, without starting another version probe.
+- Successful version output is shared by full command arguments within one operation.
+- A failed probe is not cached for later required checks.
+- Only the `max_turns` check reuses it, so inventory does not probe twice.
+- Ephemeral chat checks the CLI version before opening a session.
+  [Minimum versions and banner requirements](chat-sessions.md#interactive-sessions)
+- Every option the operation is about to pass must be declared in the `Options:`
+  block of the matching `--help` output. An option that is only mentioned in a
+  description does not count. Help is read from stdout, up to 256 KiB.
+- A candidate that fails returns `unsupported_setting`, naming the missing
+  options. Without an override, discovery tries the next candidate.
+- Results are not cached across operations.
+
+`ProviderInfo.compatible` means the account check and a `prompt_only` run can
+be launched. A run also checks the options of its own profile, model and
+effort. If only the usage read needs a missing option, usage is `unavailable`.
+
+## What this does not detect
+
+- Permissions are set through CLI flags and configuration that the installed CLI is
+  trusted to honour.
+- `codex exec` runs with `--strict-config`, which rejects unknown top-level and
+  `features.*` settings, not unknown nested settings such as those under
+  `permissions.*`.
+- A future CLI that silently ignores a renamed nested setting, or changes what a flag or
+  setting means, is not detected yet.
+- Claude Code ignores unknown `--settings` keys.
+- Administrator-managed configuration, including its hooks, is trusted and is the
+  administrator's responsibility.
+
+- The library refuses `workspace_read` on Windows and Linux before inference ("Workspace
+  reads require macOS.").
+- The `prompt_only` runner supports both.
+- Use `Prompt.from_file(...)` on either OS to send the contents of a trusted task file.
+- Live inference checks cover the [verified
+  routes](structured-output.md#provider-schema-support) on macOS, Linux x64 and Windows 11.
+- Separate fixture runs check OS-specific startup, pipes and process cleanup.
+
+## Model, permissions and metadata
+
+- The wrapper forwards model and effort.
+- `actual_model` is present when the provider reports it.
+- The tested Codex transport omitted it.
+- Missing login, exhausted usage and an unsupported model are separate outcomes when the
+  adapter can recognize them.
+- Account and extra-usage settings stay with the provider CLI and the account owner.
+
+- The child inherits a small set of process environment variables.
+- Use a dedicated trusted host with trusted system and administrator configuration.
+- Managed configuration can take precedence over CLI options.
+- For separate users or untrusted workloads, apply an independent OS or container
+  boundary and validate it before sharing the worker.
+
+## Binary discovery
+
+The default client searches absolute PATH entries first, then known
+locations for native installers and package managers. It uses the first
+compatible binary. Set an absolute `executables` override to select a specific
+installation.
+
+| OS | Known layouts |
+| --- | --- |
+| macOS (Apple Silicon) | Native user installs, Homebrew, standard npm prefixes, common binary directories, and known Codex desktop application bundles |
+| Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
+| Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
+
+From version 0.5.1, macOS cores and wheels cover Apple Silicon only. On
+Intel macOS, the core no longer discovers native Codex binaries from the
+npm package. With a source-built core, use an absolute `executables`
+override to select the binary.
+
+The full Codex CLI provides `codex app-server` for account probes and
+interactive sessions.
+[Interactive sessions](chat-sessions.md#interactive-sessions)
+
+[Codex installation](https://learn.chatgpt.com/docs/cli)
+[Claude Code installation](https://code.claude.com/docs/en/setup)
+
+## Windows setup
+
+- Use the native `codex.exe` or `claude.exe` from the provider.
+- If the CLI was installed using a command shim, point the client at the native
+  executable with the `executables` setting.
+- The process runner uses Win32 Job Objects for cancellation and cleanup, and requires
+  the default Python Proactor event loop.
+- Hosted or embedded applications using a Selector event loop can run the library in a
+  dedicated worker process.
+- If the Python host has no console, the SDK starts the core without opening one.
+
+- Codex's elevated Windows sandbox can fail to start shell commands when Codex runs
+  inside an SSH session: its command runner does not connect and the command times out.
+- `codex exec` and a direct App Server client fail the same way without this library.
+- Run tool turns from a signed-in desktop session.
+- [Evidence](../evidence/usage.md#run-usage-qualification)
+
+Restricted Claude runs can use a shared temporary base with grants to
+other accounts if those grants cannot replace entries or change permissions.
+
+[Codex release binaries](https://github.com/openai/codex/releases)
+[Claude Code setup on Windows](https://code.claude.com/docs/en/setup#setup-on-windows)
+[Python subprocess support](https://docs.python.org/3/library/asyncio-subprocess.html)
+
+The Corduno reference app has separate runtime evidence for older versions.
+[Corduno provider evidence](https://github.com/getcorduno/documentation/blob/59f041cd0061105c63e58772fa54e1b0d82bbb71/evidence/providers.md)
+
+## List providers and usage
+
+`await Client().list_providers()` returns one `ProviderInfo` per provider.
+Each entry describes the detected executable, its version, whether the
+CLI is compatible, sign-in status, and the plan when available.
+
+- `features` includes `output_schema` and, for Claude, `answer_deltas` when the
+  displayed executable has the required help for the verified fresh ephemeral
+  `prompt_only` route.
+- Claude also lists `reports` when the selected executable meets the help checks for the
+  verified macOS route.
+- Codex inventory omits `reports` because its instruction key requires inference to
+  verify.
+- Use `feature_status()` for static Codex report eligibility, then let launch perform
+  the deferred checks.
+- Interactive discovery can select another compatible installation.
+- A direct run checks the installation it selects.
+
+```python
+async def show_providers(client):
+    for provider in await client.list_providers(include_usage=True):
+        print(provider.provider, provider.version, provider.auth_status)
+        for window in provider.limits:
+            reset = window.resets_at.isoformat() if window.resets_at else None
+            print(window.kind, window.used_percent, reset)
+```
+
+- Usage is opt-in.
+- `limits` contains reported session or weekly windows, with usage as a percentage and a
+  UTC reset time when supplied.
+- A reported zero is a real reading.
+- Use `usage_status` to distinguish a skipped check from unavailable quota data.
+- A signed-in account can have unavailable limits.
+
+- Codex uses App Server's `account/rateLimits/read`.
+- Claude uses a read-only `get_usage` control request when supported.
+- These checks can contact provider status services.
+- They start no inference session and expose no account email, account ID or raw status
+  response.
+
+[Codex rate limits](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
+[Claude usage control](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03169)
+
+## Provider inventory
+
+- Use `await client.list_providers(include_usage=False, deadline_seconds=15)` to inspect
+  availability without a prompt.
+- The result contains `ProviderInfo` entries for both providers, including missing or
+  incompatible CLIs.
+- Inspect `auth_status` and `error` to decide what the user should do next.
+- Ask for usage explicitly to get `RateLimitWindow` entries where reported.
+- The `output_schema` feature describes the selected executable's verified fresh
+  ephemeral `prompt_only` run.
+- See [provider inventory](#list-providers-and-usage).
+
+- `info.feature_status(permissions="prompt_only", session="ephemeral", resume=False,
+  selected=())` returns an immutable tuple of `FeatureStatus` records for
+  `output_schema`, `reports` and `answer_deltas`, in that order.
+- Each record has `name`, `available`, `code`, `message`, `minimum_version` and
+  `deferred_checks`.
+- Each query checks one feature with any `selected` features against the same packaged
+  rules as preflight.
+- It starts no process.
+- Availability describes static eligibility in this build.
+- Installation, capability, account, workspace and runtime checks remain deferred to the
+  core.
+- This projection does not use or change the inventory's flat positive `features` tuple
+  and cannot authorize a run.
+- Codex reports defer the `developer_instructions` check until launch.
+- Interactive discovery and future run options are outside this projection.

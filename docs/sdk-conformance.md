@@ -48,7 +48,7 @@ negotiation without enabling production evidence. Exact error fixtures use
 including punctuation. Claude D's fake route uses the existing confined debug
 fixture hook, the producer barrier and calibrated timing observer. The
 production evidence table enables only the verified Claude routes listed
-in the [provider guide](providers.md#answer-deltas). Clean Codex delta
+in the [provider guide](reference/results-and-events.md#provider-delta-support). Clean Codex delta
 requests and all Claude report requests remain refused.
 
 Observer calibration uses one locked sequence journal for native forwarding

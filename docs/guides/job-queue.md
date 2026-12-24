@@ -47,4 +47,4 @@ else:
 - Treat `live_verified=False` as provisional.
 - Restricted Codex runs refuse `web_search` before launch.
 
-[Provider tool table](../providers.md#native-tools) lists reach and runtime limits.
+[Provider tool table](../reference/native-tools.md#native-tools) lists reach and runtime limits.

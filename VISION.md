@@ -105,7 +105,7 @@ the session on a mismatch. Version 0.5.0 shipped `ask`, `accept_edits` and
 The app supplies any independent isolation it needs. Codex `auto_review`
 uses Codex's own `workspace-write` sandbox. Codex `full_access` disables
 Codex's sandbox. Version 0.5.1 also adds ephemeral interactive sessions.
-[Session contract](docs/session-contract.md#workspace-and-modes)
+[Session contract](docs/reference/chat-modes.md#workspace-and-modes)
 
 Later, applications can expose approved web fetch and VM operations through
 provider-supported tool integrations. The app selects and authorizes those
@@ -131,7 +131,7 @@ belong to the consuming orchestrator.
    the elevated modes and ephemeral chat. Provider support for interactive
    sessions is on only when its checks pass. Version 0.6.0 added final JSON
    Schema output, opt-in Codex task reports and explicit Claude answer deltas
-   on [verified routes](docs/providers.md#structured-output). Claude task
+   on [verified routes](docs/reference/structured-output.md#provider-schema-support). Claude task
    reports were still unqualified in 0.6.0 (#142). Clean Codex
    deltas remain deferred. Version 0.7.0 added configured ephemeral runs,
    native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
@@ -151,23 +151,23 @@ belong to the consuming orchestrator.
    [Claude Code sign-in](docs/guides/sign-in.md#claude-code-sign-in)
    Version 0.12.0 adds typed run usage, a native turn limit for Claude on
    macOS, the CLIs' model catalogs and Codex family selectors in configured
-   runs. [Feature support](docs/providers.md#feature-support)
+   runs. [Feature support](docs/reference/support-table.md#feature-support)
    Version 0.13.0 adds app-only Claude runs and sessions, in which the core
    forwards only allowed calls to the app's own MCP servers, and an app system
    prompt.
    It also adds usage for each chat turn, the reported authentication source,
    Claude image input and the subscription usage guard, and installs the CLIs
    on macOS arm64.
-   [App tools](docs/session-contract.md#app-tools)
+   [App tools](docs/reference/app-tools.md#app-tools)
    Version 0.14.0 adds Codex image input.
-   [Image input](docs/providers.md#image-input)
+   [Image input](docs/reference/images.md#provider-image-support)
    Version 0.15.0 adds configured Codex `auto_approve` for new files and edits
    inside the workspace.
    [Approval policies](docs/reference/auto-approve-scope.md#optional-approval-policies)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
    on those routes on macOS, Linux x64 and Windows 11.
-   [Provider guide](docs/providers.md#structured-output)
+   [Provider guide](docs/reference/structured-output.md#provider-schema-support)
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first
@@ -192,6 +192,6 @@ contract and the checks needed before another project can rely on it.
 
 The Corduno documentation assistant is the reference for embedded chat. Its
 local bridge uses Codex App Server and Claude Code stream JSON to update the
-browser. The [provider compatibility guide](docs/providers.md) records CLI
+browser. The [provider compatibility guide](docs/reference/support-table.md#feature-support) records CLI
 references and separates the reference app's evidence from this library's
 verification. [Corduno documentation provider evidence](https://github.com/getcorduno/documentation/blob/59f041cd0061105c63e58772fa54e1b0d82bbb71/evidence/providers.md)

@@ -4,7 +4,7 @@ The Rust core and Python SDK support host authentication and native workspace
 trust maintenance. The core offers opt-in CLI installation on Linux x86-64
 and macOS arm64, detailed authentication inventory, and Claude GUI sign-in on
 qualified Linux, macOS and Windows desktops. The
-[provider guide](providers.md) records limits for configured runs, clean runs
+[provider guide](reference/support-table.md#feature-support) records limits for configured runs, clean runs
 and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.
 The [vision](../VISION.md) states the goals.
@@ -136,7 +136,7 @@ Rules:
   on the same native session and expires process-scoped grants.
 - **Retention.** Interactive chat is persistent by default. Version 0.5.1
   added ephemeral chat. See the
-  [CLI version requirements](session-contract.md#interactive-sessions).
+  [CLI version requirements](reference/chat-sessions.md#interactive-sessions).
   Ephemeral chats cannot resume, set a title or switch modes.
 - **Attestation.** The core compares what the provider reports with what
   was requested and fails closed on any difference.
@@ -436,7 +436,7 @@ Each phase is one or more PRs into `dev` with independent review.
    features from the core.
 7. **Bug fixes.** Fix known bugs in the released core and Python SDK.
 8. **Linux and Windows verification.** Live workflow checks are recorded
-   alongside macOS results in the [provider guide](providers.md). Evidence
+   alongside macOS results in the [provider guide](reference/support-table.md#feature-support). Evidence
    applies only to the tested routes.
 9. **Python workflow features (0.6.0).** Final JSON Schema output, opt-in
    Codex task reports and explicit Claude answer deltas on verified routes.
@@ -458,21 +458,21 @@ Each phase is one or more PRs into `dev` with independent review.
    [Protocol](protocol.md#host-authentication)
    Version 0.12.0 adds typed run usage, a native turn limit for Claude on
    macOS, the CLIs' model catalogs and Codex family selectors in configured
-   runs. [Feature support](providers.md#feature-support)
+   runs. [Feature support](reference/support-table.md#feature-support)
    Version 0.13.0 adds app-only Claude runs and sessions on the core's own relay, with
    several app servers and an app system prompt. It also adds usage for each
    chat turn, the reported authentication source, Claude image input and the
    subscription usage guard, and installs the CLIs on macOS arm64.
-   [App tools](session-contract.md#app-tools)
+   [App tools](reference/app-tools.md#app-tools)
    Version 0.14.0 adds Codex image input.
-   [Image input](providers.md#image-input)
+   [Image input](reference/images.md#provider-image-support)
    Version 0.15.0 adds configured Codex `auto_approve` for new files and edits
    inside the workspace.
    [Approval policies](reference/auto-approve-scope.md#optional-approval-policies)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
    on those routes on macOS, Linux x64 and Windows 11.
-   [Provider guide](providers.md#structured-output)
+   [Provider guide](reference/structured-output.md#provider-schema-support)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
     `ListProvidersAsync`, an interactive session type and the same inherited

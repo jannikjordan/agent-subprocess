@@ -18,7 +18,7 @@ $ python examples/python/analysis_job/minimal.py
 
 | You are ... | Start with | Then |
 | --- | --- | --- |
-| [App developer](#app-developer): you use the library in your app | [Integration guide](guides/setup.md) | [Python session contract](session-contract.md) |
+| [App developer](#app-developer): you use the library in your app | [Integration guide](guides/setup.md) | [Requests](reference/requests.md) |
 | [SDK author](#sdk-author): you write an SDK in another language | [Core protocol](protocol.md) | [SDK runner contract](sdk-conformance.md) |
 | [Maintainer](#maintainer): you change this repository | [Architecture plan](architecture.md) | [Verification](maintain/testing.md) |
 | [Coding agent](#for-integration-agents): you add the library to a project | [Checklist](#for-integration-agents) | [Integration guide](guides/setup.md) |
@@ -32,13 +32,16 @@ $ python examples/python/analysis_job/minimal.py
 | Call the library from a script, assistant or job worker | [Integration guide](guides/setup.md) |
 | Install or upgrade a provider CLI | [CLI installation](guides/setup.md#install-the-provider-cli) |
 | Sign in, check the account or sign out | [Sign-in guide](guides/sign-in.md) |
-| Look up authentication operations | [Host authentication](session-contract.md#host-authentication) |
+| Look up authentication operations | [Host authentication](reference/host-auth.md#host-authentication) |
 | Select a model or read the CLI catalog | [Model catalog](guides/model-catalog.md) |
-| See if a CLI uses a subscription or an API key | [Authentication source](providers.md#authentication-source) |
+| See if a CLI uses a subscription or an API key | [Authentication source](reference/sign-in-status.md#authentication-source) |
 | Learn how native workspace trust works | [Workspace trust guide](guides/workspace-trust.md#maintain-native-workspace-trust) |
 | Check native trust stores and limits | [Native trust stores](reference/workspace-trust.md) |
-| Inspect, grant or revoke trust from Python | [Trust operations](session-contract.md#workspace-trust-operations) |
-| Check CLI versions, install paths or permission modes | [Provider compatibility](providers.md) |
+| Inspect, grant or revoke trust from Python | [Trust operations](reference/workspace-trust.md#workspace-trust-operations) |
+| Check feature support by provider and OS | [Support table](reference/support-table.md) |
+| Check official installer requirements | [Installers](reference/installers.md) |
+| Check account status and authentication methods | [Sign-in status](reference/sign-in-status.md) |
+| Check CLI versions and discovery paths | [Discovery and versions](reference/discovery-and-versions.md) |
 
 ### Run one prompt
 
@@ -47,12 +50,14 @@ $ python examples/python/analysis_job/minimal.py
 | Wait for a result | [One-shot guide](guides/one-shot.md) |
 | Stream a response | [Streaming guide](guides/streaming.md) |
 | Connect a durable job queue | [Job queue](guides/job-queue.md) |
-| Get a JSON object checked against my schema | [Structured output](session-contract.md#structured-output) |
-| Show milestones the model reports | [Task reports](session-contract.md#task-reports) |
-| Require live text while the model writes | [Answer deltas](session-contract.md#answer-deltas) |
+| Get a JSON object checked against my schema | [Structured output](reference/structured-output.md#structured-output) |
+| Show milestones the model reports | [Task reports](reference/reports.md#task-reports) |
+| Require live text while the model writes | [Answer deltas](reference/results-and-events.md#answer-deltas) |
 | Attach a PNG or JPEG | [Image input](guides/images.md#attach-an-image) |
 | Let Claude use only my app's tools, and see which loaded | [App-owned tools](guides/app-tools.md#run-with-app-owned-tools) |
-| Check which built-in CLI tools a run may use | [Native tools](providers.md#native-tools) |
+| Check app tool server contracts | [App tools](reference/app-tools.md) · [Provider support](reference/app-tool-support.md) |
+| Check image validation and cleanup | [Images](reference/images.md) |
+| Check which built-in CLI tools a run may use | [Native tools](reference/native-tools.md#native-tools) |
 | Use my own CLI setup, or an approval policy | [Configured runs](guides/configured-runs.md) |
 | Check configured approvals and file scope | [Approval policies](reference/auto-approve-scope.md) |
 | Look up configured results and refusals | [Configured run behavior](reference/configured-run-behavior.md) |
@@ -62,10 +67,11 @@ $ python examples/python/analysis_job/minimal.py
 
 | I want to ... | Page |
 | --- | --- |
-| Read token counts of a run, or attach job tags | [Run usage and tags](session-contract.md#run-usage-and-tags) |
-| Read token counts of a chat turn | [Interactive turn usage](session-contract.md#interactive-turn-usage) |
+| Read token counts of a run, or attach job tags | [Run usage and tags](reference/usage.md#run-usage-and-tags) |
+| Read token counts of a chat turn | [Interactive turn usage](reference/usage.md#interactive-turn-usage) |
 | Stop before the subscription limit is used up | [Usage guard](guides/usage-guard.md#guard-a-subscription-run) |
-| Limit the number of turns | [Native turn limit](session-contract.md#native-turn-limit) |
+| Look up quota guard behavior | [Usage guard reference](reference/usage-guard.md) |
+| Limit the number of turns | [Native turn limit](reference/usage.md#native-turn-limit) |
 
 ### Build a chat
 
@@ -73,7 +79,11 @@ $ python examples/python/analysis_job/minimal.py
 | --- | --- |
 | Put Claude Code or Codex into my app | [Embedding guide](guides/chat.md#embed-an-interactive-chat) |
 | Try a chat offline | [Console example](../examples/python/assistant_sidebar/README.md) |
-| Choose a permission mode, persistent or ephemeral chat | [Interactive sessions](session-contract.md#interactive-sessions) |
+| Choose persistent or ephemeral chat | [Interactive sessions](reference/chat-sessions.md#interactive-sessions) |
+| Check mode and trust attestation | [Chat modes](reference/chat-modes.md) |
+| Check approval policy qualification | [Approval policies](reference/approval-policies.md) |
+| Look up chat events and receipts | [Chat events](reference/chat-events.md) |
+| Use app-owned tools in chat | [App tool sessions](reference/app-tool-sessions.md) |
 | Answer approval cards | [Chat approvals](guides/chat-approvals.md) |
 | Continue the chat in the native CLI | [Resume and handoff](guides/chat-resume.md) |
 
@@ -81,8 +91,14 @@ $ python examples/python/analysis_job/minimal.py
 
 | I want to ... | Page |
 | --- | --- |
-| Look up request fields, events and error codes | [Python session contract](session-contract.md) |
+| Look up request fields | [Requests](reference/requests.md) |
+| Look up events and results | [Results and events](reference/results-and-events.md) |
+| Check compatibility before a run | [Feature checks](reference/feature-checks.md) |
+| Look up provider adapter behavior | [Codex](reference/codex.md) · [Claude Code](reference/claude.md) |
+| Look up request cancellation and deadlines | [Run lifecycle](reference/run-lifecycle.md) |
+| Look up errors and remedies | [Errors](reference/errors.md) |
 | Pin a version or report a bug | [Versions and issues](guides/install-and-pin.md) |
+
 
 ## SDK author
 
@@ -97,6 +113,8 @@ $ python examples/python/analysis_job/minimal.py
 | I want to ... | Page |
 | --- | --- |
 | Test a change or a project that uses the library | [Verification](maintain/testing.md) |
+| Check process cleanup across operating systems | [Process containment](reference/process-containment.md) |
+| Inspect private configured adapter checks | [Configured adapters](reference/configured-adapters.md) |
 | Qualify configured runs | [Configured run checks](maintain/configured-run-checks.md) |
 | Prepare a release | [Versions and issues](maintain/release.md#release-notes) |
 | Recover a release | [Release recovery](maintain/release-recovery.md) |
@@ -129,7 +147,7 @@ A checklist for coding agents that add this library to a project.
 2. Check the [personal-use scope](guides/setup.md#personal-use).
 3. Pin a reviewed revision. Import only from the public `agent_subprocess` package.
 4. Compare the provider executable with the
-   [compatibility table](providers.md) before you write live checks.
+   [compatibility table](reference/support-table.md#feature-support) before you write live checks.
 
 **One-shot runs**
 

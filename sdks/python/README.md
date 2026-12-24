@@ -17,7 +17,7 @@ which includes it. A source or Git install has no core, so operations that need 
 [install guide](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/install-and-pin.md#install-from-source)
 describes. The [project README](https://github.com/jannikjordan/agent-subprocess#readme)
 has a quick start, and the
-[session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
+[session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/requests.md#request)
 describes the API behavior.
 
 Use the client to check account status and sign out. Codex supports device
@@ -29,16 +29,16 @@ macOS arm64, `Client.install_cli()` runs the official installer.
 [CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/guides/setup.md#install-the-provider-cli)
 Native workspace trust inspection, grant and revoke are available for both
 providers on Linux, macOS and Windows.
-[Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#host-authentication)
-[Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#workspace-trust-operations)
+[Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/host-auth.md#host-authentication)
+[Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/workspace-trust.md#workspace-trust-operations)
 
 Claude can run with only the app's own MCP tools, in one-shot runs and in
 sessions, with an app supplied system prompt.
-[App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#app-tools)
+[App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/app-tools.md#app-tools)
 Chat turns report typed token usage, restricted runs accept PNG and JPEG
 images, and a usage guard can refuse a run when the subscription limit
 is nearly used up.
-[Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/providers.md#feature-support)
+[Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/support-table.md#feature-support)
 
 Requests for structured output, task reports or explicit answer deltas can
 raise `RunSettingError` at operation entry, before a handle, event or core
@@ -51,10 +51,10 @@ Installation and runtime checks still happen when a run starts.
 `RunRequest.answer_deltas` defaults to `False`. Explicit `True` works for the
 Claude routes with live evidence (macOS `prompt_only` and `workspace_read`,
 Linux and Windows `prompt_only`) and is unavailable for clean Codex. Default Claude
-streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
+streaming is unchanged. [Delta contract](../../docs/reference/results-and-events.md#answer-deltas)
 
-See the [structured output](../../docs/session-contract.md#structured-output)
-and [task report](../../docs/session-contract.md#task-reports) contracts for
+See the [structured output](../../docs/reference/structured-output.md#structured-output)
+and [task report](../../docs/reference/reports.md#task-reports) contracts for
 combinations and limits. Claude task reports are available on macOS for
 fresh ephemeral, fresh persistent and resumed `prompt_only` runs. Codex
 reports are available on fresh ephemeral `prompt_only` runs. Check a

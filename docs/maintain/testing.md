@@ -28,7 +28,7 @@ when a case or the core is missing.
 - They need the Rust fake CLI: with `cargo` on `PATH` the suite builds it, otherwise set `AGENT_SUBPROCESS_FAKE_CLI` to a built binary or the process cases are skipped.
 - Run `cargo test` in `core/` to check the fake CLI, the protocol schemas and every case file.
 
-The [provider guide](../providers.md) records the versions exercised in live
+The [provider guide](../reference/support-table.md#feature-support) records the versions exercised in live
 smoke tests. The checks below describe the evidence a release needs.
 
 ## Library checks
@@ -60,7 +60,7 @@ result; failed verification and a missing result must still fail. Fake-process
 tests also check zero and nonzero exits after stdout closes.
 
 - Run opt-in smoke checks with the supported CLIs and an authorized account.
-- Live checks cover macOS, Linux x64 and Windows 11 for the routes recorded in the [provider guide](../providers.md).
+- Live checks cover macOS, Linux x64 and Windows 11 for the routes recorded in the [provider guide](../reference/support-table.md#feature-support).
 - Other platform and route combinations remain unverified.
 - Use synthetic data and select `--model haiku` explicitly for every live Claude Code test.
 - Run the same small analysis task with each provider, including a non-Git workspace, and verify the final answer and the advertised events.

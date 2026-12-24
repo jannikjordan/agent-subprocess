@@ -52,7 +52,7 @@ Read `result.usage_summary` for available per-run counters. When streaming,
 replace your current reading on each `usage` event, including fields that
 become unknown. Pass a job identifier in
 `RunRequest.tags` to correlate events, approvals and the result in your
-application. [Run usage and tags](../session-contract.md#run-usage-and-tags)
+application. [Run usage and tags](../reference/usage.md#run-usage-and-tags)
 
 ## Limit turns
 
@@ -63,14 +63,14 @@ Only fresh ephemeral Claude `workspace_read` runs on macOS accept a native turn 
 3. Handle `limit_unsupported` in the terminal result.
 
 A `limit_turns` result includes any available partial answer in `result.partial_text`.
-[Native turn limit](../session-contract.md#native-turn-limit)
+[Native turn limit](../reference/usage.md#native-turn-limit)
 
 ## Save a session
 
 Set `session="persistent"` in `RunRequest` to let the provider save the
 conversation. To continue it, pass the saved `native_session_id` as
 `resume_session_id` on a new persistent request. Follow the
-[resume authorization rules](../session-contract.md#sessions).
+[resume authorization rules](../reference/requests.md#sessions).
 
 ## Structured results and task reports
 
@@ -90,6 +90,6 @@ Supply the schema on every supported invocation that needs validation.
 Catch `RunSettingError` around operation entry for schema, report and
 explicit delta requests. Check `ProviderInfo.feature_status()` before
 offering a selection, including feature combinations. See the
-[structured output](../session-contract.md#structured-output),
-[task reports](../session-contract.md#task-reports) and
-[answer delta](../session-contract.md#answer-deltas) contracts for limits.
+[structured output](../reference/structured-output.md#structured-output),
+[task reports](../reference/reports.md#task-reports) and
+[answer delta](../reference/results-and-events.md#answer-deltas) contracts for limits.

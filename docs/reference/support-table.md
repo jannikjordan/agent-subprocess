@@ -1,0 +1,129 @@
+# Support table
+
+Check which features have live evidence for each provider and OS.
+
+## Feature support
+
+- `S` = supported on the named live-verified route.
+- `S*` = supported with coverage or behavior limits in the linked reference or notes.
+- `R` = refused before provider launch.
+- `N` = pending live verification.
+- `P` = implemented behind a qualification gate, refused until the live rows pass.
+- `U` = provider inventory source unavailable.
+- Static SDK refusals raise `RunSettingError` for runs and `SessionError` for sessions.
+- See the footnotes for coverage and limits.
+
+| Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | S* | S | N | N | N | N |
+| [Model catalog inventory](discovery-and-versions.md#model-catalog) | S | S | S | S | S | S |
+| [Codex family selectors in configured runs](discovery-and-versions.md#model-catalog) | R | S | R | S | R | S |
+| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | R | R | R | R | R | R |
+| [One-shot runs with live events](#provider-compatibility) [2] | S* | S | S* | S | S* | S |
+| [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | S* | S | R | R | R | R |
+| [Persistent interactive chat](chat-sessions.md#interactive-compatibility) | S | S | S | S | S | S |
+| [Run resume by session ID](codex.md#codex) [3] | S* | S | S* | S | S* | S |
+| [Interactive resume by session ID](chat-sessions.md#interactive-compatibility) | S | S | S | S | S | S |
+| [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | S* | S | S* | S | S* | S |
+| [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | S* | R | S* | R | S* | R |
+| [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | S* | S | S* | S | S* | S |
+| [Configured native answer deltas](../maintain/configured-run-checks.md#native-delta-qualification) [9] | S* | S | S* | S | S* | S |
+| [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | S* | S | S* | S | S* | S |
+| [Ephemeral interactive `ask` with `auto_deny`](../evidence/approvals.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
+| [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | S* | S | S* | S | S* | S |
+| [Authentication source](sign-in-status.md#authentication-source) [13] | S* | S | S* | S | S* | S |
+| [Typed run usage](usage.md#provider-run-accounting) | S* | S | S* | S | S* | S |
+| [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | S* | S | S* | S | S* | P |
+| [Interactive turn usage in Claude app tool sessions](../evidence/usage.md#interactive-turn-usage-qualification) | S* | R | S* | R | S* | R |
+| [Claude app tools](app-tool-support.md#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S* | R | S* | R | S* | R |
+| [Claude app tool sessions](app-tool-sessions.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S* | R | S* | R | S* | R |
+| [Typed run tool inventory](app-tool-support.md#run-tool-inventory), Linux on x86-64 | N | U | S* | U | N | U |
+| [Pre-terminal run usage](usage.md#provider-run-accounting) | N | S* | N | S* | N | S* |
+| [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | S* | S | S* | S | S* | S |
+| [Image input](images.md#provider-image-support) [12] | S* | S | S* | S | S* | S |
+| [Native run turn limit](usage.md#provider-turn-limit-support) | S* | R | R | R | R | R |
+| [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | S* | S | S* | S | S* | S |
+| [Structured output in persistent and resumed runs](structured-output.md#provider-schema-support) [6] | S* | S | S* | S | S* | S |
+| [Task reports](reports.md#provider-report-support) [6] | S* | S | R | S* | R | S* |
+| [SDK to native CLI and back](chat-sessions.md#interactive-compatibility) [7] | S* | S | S* | S | S* | S |
+| [Interactive `ask`, `accept_edits`, `plan`](chat-sessions.md#interactive-compatibility) | S | S | S | S | S | S |
+| [Interactive `auto_review`](chat-sessions.md#interactive-compatibility) [8] | S* | S | S* | S | S* | S |
+| [Interactive `full_access`](chat-sessions.md#interactive-compatibility) [8] | S* | S | S* | S | S* | S |
+
+## Coverage notes
+
+- **[1]** Discovery paths exist on all three platforms. These docs record live
+   discovery and account checks on macOS; Linux and Windows inference
+   receipts do not separately establish every discovery path or inventory check.
+- **[2]** The one-shot row covers restricted `prompt_only` runs.
+   - Both providers refuse `workspace_read` on Linux and Windows with
+     `unsupported_setting` ("Workspace reads require macOS.").
+   - Events may be complete answer snapshots.
+   - Linux live evidence is x64; Windows live evidence is Windows 11.
+   - See [schemas](structured-output.md#provider-schema-support),
+     [reports](reports.md#provider-report-support) and
+     [deltas](results-and-events.md#provider-delta-support) for those workflow checks.
+- **[3]** The [Claude adapter](claude.md#claude-code) and [Codex adapter](codex.md#codex)
+   describe restricted resume.
+   - Claude's Linux and Windows resume evidence is in [answer
+     deltas](results-and-events.md#provider-delta-support); Codex's is in the [schema
+     qualification](../evidence/output.md#persistent-and-resumed-structured-output),
+     which includes a plain `prompt_only` resume.
+   - Interactive resume is a separate row.
+- **[4]** Claude Code 2.1.346+ or Codex CLI 0.177.4+, stable versions only.
+- **[5]** Claude: fresh ephemeral, fresh persistent and resume with `prompt_only` on all three
+   OSes, plus `workspace_read` on macOS.
+   - Clean Codex runs provide snapshots and refuse this selector.
+   - Interactive Codex chat has its own delta events; the run selector does not govern
+     chat.
+- **[6]** Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
+   - Both providers also support schemas on fresh persistent and resumed `prompt_only`
+     runs on macOS, Linux x64 and Windows 11.
+   - Claude reports are supported on all three `prompt_only` routes on macOS and await
+     evidence on Linux and Windows.
+   - Schema, report and explicit delta selectors cannot be combined.
+   - Check mode eligibility with
+     [feature_status](feature-checks.md#static-run-feature-checks).
+- **[7]** On macOS, Claude TUI handoff passed with a pre-trusted workspace.
+   - The Codex `0.177.0` TUI rerun was inconclusive.
+   - Handoff via `codex exec resume` passed.
+   - Claude used the TUI on Linux, accepting the trust prompt before continuing.
+   - Windows Claude used print-mode resume (`claude -p --resume`), not the TUI.
+   - Linux and Windows Codex used `codex exec resume`, not the TUI.
+   - The Linux and Windows checks provide no untrusted-workspace evidence.
+   - Close one writer before opening the other, using the same account, workspace and
+     native store.
+   - [Linux and Windows
+     evidence](../evidence/interactive.md#interactive-rows-on-linux-and-windows-2026-12-18)
+     and [macOS evidence](../evidence/interactive.md#interactive-release-evidence)
+- **[8]** The library adds no isolation.
+   - Claude maps these modes to `auto` and `bypassPermissions`.
+   - Codex `auto_review` uses its `workspace-write` sandbox; `full_access` disables its
+     sandbox.
+   - [Mode evidence](../evidence/interactive.md#interactive-release-evidence)
+- **[9]** Configured runs use `permissions="user_cli"`, `session="ephemeral"` and explicit
+   workspace consent.
+   - Codex requires existing native workspace trust.
+   - Claude auto-approve applies to eligible workspace `Read`, `Write` and `Edit`
+     requests, Codex auto-approve to patches that only add or edit workspace files.
+   - Both policies refuse change requests below `.git`, `.agents`, `.codex`, `.aws` or
+     `.claude`.
+   - Actions allowed without a card fall outside the policy.
+
+- **[11]** Guarded runs require fresh ephemeral restricted `prompt_only`, with qualified quota windows. See [minimum versions and windows](usage-guard.md#provider-guard-support).
+- **[12]** Images require fresh ephemeral restricted `prompt_only`. Claude requires explicit `haiku`; Codex requires a model listed with image input. Image runs exclude the usage guard. [Provider limits](images.md#provider-image-support)
+- **[13]** Subscription evidence depends on the route. Claude chat reports `None`; API-key reporting has fake-CLI coverage only. [Authentication source coverage](sign-in-status.md#authentication-source)
+
+## Provider compatibility
+
+- The adapters use the official binaries installed on the worker.
+- This table records live restricted-run checks through the Python API and the core on
+  macOS 27.2 on 2026-12-08.
+- Both CLIs used their existing signed-in accounts and synthetic inputs.
+- See [interactive
+  compatibility](chat-sessions.md#interactive-compatibility) for chat.
+
+| Provider | Tested CLI version | Model and effort requested | Verified profiles | Answer events |
+| --- | --- | --- | --- | --- |
+| Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
+| Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |

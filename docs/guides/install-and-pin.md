@@ -52,8 +52,8 @@ The package version in `sdks/python/pyproject.toml` covers the Python API and co
 
 The library checks options against installed CLI help.
 Ephemeral chat also needs a stable CLI version at or above the
-[provider minimum](../session-contract.md#interactive-sessions).
-See the [compatibility checks](../providers.md#compatibility-checks).
+[provider minimum](../reference/chat-sessions.md#interactive-sessions).
+See the [compatibility checks](../reference/discovery-and-versions.md#compatibility-checks).
 
 To roll back, install `v0.3.0`. It is pure Python, needs no core and installs from its Git tag.
 It was the first release with distribution `agent-subprocess` and import `agent_subprocess`.
@@ -80,7 +80,7 @@ cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subproce
 
 Source, Git and sdist installs have no core.
 Operations needing it return `core_error` until you provide one.
-Invalid requests keep their [documented errors](../session-contract.md).
+Invalid requests keep their [documented errors](../reference/requests.md#request).
 
 For Git dependencies, revisions containing `sdks/python/pyproject.toml`
 need `#subdirectory=sdks/python`. Build the core from the same revision.

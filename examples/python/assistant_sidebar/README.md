@@ -45,7 +45,7 @@ history with the same account, workspace and store.
 For personal use, select an existing workspace you trust and that Codex
 already trusts. This starts Codex with your configuration and the
 `ask` mode, which permits ordinary writes in the workspace.
-[Workspace and mode contract](../../../docs/session-contract.md#workspace-and-modes)
+[Workspace and mode contract](../../../docs/reference/chat-modes.md#workspace-and-modes)
 
 ```sh
 python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/workspace --workspace-trusted
@@ -53,7 +53,7 @@ python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/w
 
 Use the [embedding guide](../../../docs/guides/chat.md#embed-an-interactive-chat)
 to adapt the request and event loop to an app, including Claude Code. The
-[session contract](../../../docs/session-contract.md#interactive-sessions)
+[session contract](../../../docs/reference/chat-sessions.md#interactive-sessions)
 describes the other permission modes and ephemeral chat in the Python SDK.
 
 ## Tests

@@ -104,8 +104,8 @@ is resolved from that working directory.
 python examples/python/analysis_job/analyze.py stream --provider claude --live --provider-read --model haiku --effort low
 ```
 
-See the [session contract](../../../docs/session-contract.md) and
-[provider guide](../../../docs/providers.md) for permission coverage.
+See the [session contract](../../../docs/reference/requests.md#request) and
+[provider guide](../../../docs/reference/support-table.md#feature-support) for permission coverage.
 
 ## Validate a summary object
 
@@ -131,5 +131,5 @@ for status in ProviderInfo("claude").feature_status(selected=("output_schema",))
 ```
 
 Installation, account and runtime checks still happen at start. See the
-[schema, report and delta contract](../../../docs/session-contract.md) for
+[schema, report and delta contract](../../../docs/reference/requests.md#request) for
 combinations and limits.

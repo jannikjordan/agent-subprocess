@@ -19,7 +19,7 @@ result = await Client().run(RunRequest(
 ## Check support first
 
 Image input works on the hosts listed under
-[provider status](../providers.md#image-input). Elsewhere the run returns
+[provider status](../reference/images.md#provider-image-support). Elsewhere the run returns
 `unsupported_input`.
 
 1. Call `list_providers(operation="run")`.
@@ -31,7 +31,7 @@ Image input works on the hosts listed under
 
 | Requirement | Claude | Codex |
 | --- | --- | --- |
-| CLI version | See [provider status](../providers.md#image-input) | 0.180.0 or newer |
+| CLI version | See [provider status](../reference/images.md#provider-image-support) | 0.180.0 or newer |
 | Model | `model="haiku"` | Any model its catalog lists with image input |
 | No model given | ❌ `haiku` is required | The catalog's default |
 | Size per image | Up to 2,000 pixels per side and 500 KiB | Codex scales large images itself |
@@ -56,4 +56,4 @@ together with:
   [live tests](../evidence/tools-and-images.md#image-input-qualification) check only for
   files named after the session.
 
-More: [Image input contract](../session-contract.md#image-input)
+More: [Image input contract](../reference/images.md#image-input)

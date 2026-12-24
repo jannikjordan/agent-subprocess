@@ -47,7 +47,7 @@ gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli
 Claude auto-approve passed the bounded file-tool checks below with Claude Code
 2.1.351, Codex auto-approve the [file-change rows](approvals.md#codex-file-change-scope). See
 [policy qualification](../reference/auto-approve-scope.md#optional-approval-policies). The managed-source
-limitations are recorded in [the provider guide](../providers.md#private-claude-configured-adapter).
+limitations are recorded in [the provider guide](../reference/configured-adapters.md#private-claude-configured-adapter).
 
 ### Private Codex configured adapter checks
 

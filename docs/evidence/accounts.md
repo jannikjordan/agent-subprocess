@@ -235,7 +235,7 @@ use the `manual_install` remedy. Explicit executable overrides use
 Live runs from Windows administrator accounts passed with a shared temporary
 base that granted write access to other accounts. The checks still reject
 grants that allow replacing entries or changing permissions.
-[Windows setup](../providers.md#windows-setup)
+[Windows setup](../reference/discovery-and-versions.md#windows-setup)
 
 
 ### Claude auth status and `CLAUDE_CONFIG_DIR`

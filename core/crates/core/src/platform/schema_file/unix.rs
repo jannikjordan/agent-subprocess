@@ -83,7 +83,7 @@ pub(super) fn verify_linux_filesystem(magic: impl Into<i128>, access: Access) ->
 pub(super) fn verify_linux_storage(native: bool, overlay: bool, access: Access) -> io::Result<()> {
     // Ancestor DAC checks protect traversal. Storage additionally needs stable
     // device/inode identity for launch binding and identity-checked cleanup.
-    // See docs/providers.md#linux-schema-file-storage for the OverlayFS analysis.
+    // See docs/reference/structured-output.md#linux-schema-file-storage for the OverlayFS analysis.
     if overlay && access != Access::Ancestor {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
