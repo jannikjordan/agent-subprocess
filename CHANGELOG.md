@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.14.1
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No code changes needed for Codex file changes. Update before you install codex-cli 0.181: with an older version of this library, its file changes can only be declined.
+- If a configured Claude run with `approval_policy="auto_approve"` must change files below `.git`, `.agents`, `.codex`, `.aws` or `.claude`, omit `approval_policy` and answer the cards with `events()` and `reply()`; the policy now refuses these changes and the run goes on without them.
+
+### Fixed
+
+- Codex file changes can be accepted again with codex-cli 0.181, which adds `pathUri` to every change and `movePathUri` to updates. Chat sessions show their tool events again. A location that names another environment or another file still offers only refusal. (#333)
+- Claude `auto_approve` in configured runs no longer grants `Write` and `Edit` below `.git`, `.agents`, `.codex`, `.aws` or `.claude` in the workspace. `Read` is unchanged. (#335)
+
 ## 0.14.0
 
 <!-- Generated from changes/ -->
