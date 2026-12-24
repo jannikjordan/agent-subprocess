@@ -902,6 +902,13 @@ runs in its own process group:
   without close-on-exec between the listing and the fork would still be
   inherited. The core's own code opens every descriptor close-on-exec, so
   only descriptors the SDK passed in at start-up need the listing.
+- **Terminal:** the core starts its own session, so no provider, probe or
+  installer can open the host's terminal. Terminal sign-in and the
+  sign-in inventory keep the caller's session. A core that already leads
+  a process group when it starts, for example as a job of an interactive
+  shell or under a launcher that sets the group, cannot start a session
+  and keeps the terminal. The Python SDK starts the core in a new session
+  itself.
 - **Visibility:** before the first provider starts, the core checks that it
   can list the members of its own process group (`/proc` on Linux,
   `proc_listpids` on macOS), and on Linux that `/proc` is its own PID

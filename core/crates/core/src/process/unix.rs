@@ -40,7 +40,7 @@
 //! leader, confirms nothing. The core checks once that it can see its own
 //! group before it starts any provider.
 
-use super::{Child, ChildInput, ChildOutput, Spec, StdioMode, poll_until};
+use super::{Child, ChildInput, ChildOutput, INHERIT_TERMINAL, Spec, StdioMode, poll_until};
 use crate::failure::Failure;
 use crate::hooks;
 use std::ffi::{CString, OsStr};
@@ -90,22 +90,37 @@ fn reserve() -> Option<usize> {
     })
 }
 
-/// Make the core the leader of its own process group and, on Linux, a
-/// child subreaper.
+/// Move the core out of its host's session and process group and, on Linux,
+/// make it a child subreaper.
 ///
 /// The core then never shares a group with its host, and signals the host
-/// sends to its own group do not depend on the core's descendants. A core
-/// that already leads a session cannot change groups, which is harmless.
+/// sends to its own group do not depend on the core's descendants. In its own
+/// session neither the core nor a provider can open the host's terminal. The
+/// core leads that session, so a provider, which leads only a group in it,
+/// cannot get a terminal by opening a pty either.
+///
+/// A host that already started the core as the leader of a group or session
+/// has decided this itself; the core then stays where it is. With
+/// [`INHERIT_TERMINAL`] the core only leaves the group. Any failure to leave
+/// the session other than that existing leadership is returned.
 ///
 /// As a subreaper the core inherits every orphaned descendant, also one
 /// that started its own session, so cleanup can wait for it without seeing
 /// it in `/proc`. That needs the per-thread `children` list in `/proc`;
 /// without it, or if the call fails, cleanup relies on the group scan.
-pub fn lead_own_group() {
-    // SAFETY: setpgid on the calling process has no memory effects.
+pub fn lead_own_group() -> io::Result<()> {
+    // SAFETY: these calls only read or change process, group and session IDs.
     unsafe {
         let _ = CALLER_GROUP.set(libc::getpgid(libc::getppid()));
-        libc::setpgid(0, 0);
+        if std::env::var_os(INHERIT_TERMINAL).is_some_and(|value| value == "1") {
+            // Fails only for a session leader, which leads its group already.
+            libc::setpgid(0, 0);
+        } else if libc::setsid() < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error);
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -123,6 +138,7 @@ pub fn lead_own_group() {
             ADOPTS_ORPHANS.store(true, Ordering::SeqCst);
         }
     }
+    Ok(())
 }
 
 /// The core's children, from the `children` list of each of its threads.
@@ -1856,7 +1872,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        super::lead_own_group();
+        super::lead_own_group().unwrap();
         assert!(super::ADOPTS_ORPHANS.load(std::sync::atomic::Ordering::SeqCst));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

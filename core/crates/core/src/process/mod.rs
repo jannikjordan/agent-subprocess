@@ -45,6 +45,10 @@ pub(crate) use windows::stdin_pipe_for_test;
 #[cfg(windows)]
 pub use windows::{install_panic_cleanup, lead_own_group};
 
+/// Set to `1` by an SDK that starts the core as a plain child and wants it to
+/// stay in the caller's session, so that terminal sign-in can use the terminal.
+pub(crate) const INHERIT_TERMINAL: &str = "AGENT_SUBPROCESS_CORE_INHERIT_TERMINAL";
+
 /// Longest native record, including its newline.
 pub const MAX_RECORD: usize = 1_048_576;
 const STDERR_SAMPLE: usize = 65_536;

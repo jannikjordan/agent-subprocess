@@ -5,6 +5,7 @@ pub(crate) mod screen;
 
 use crate::failure::Failure;
 use crate::platform::{self, Environment};
+use crate::process;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -54,8 +55,12 @@ const USER_CONFIG_KEYS: &[&str] = &[
 ];
 
 fn reserved_name(key: &OsStr) -> bool {
-    // This launch-only Claude setting weakens a prompt without changing the mode.
-    key == CLAUDE_SKIP_CRITICAL_PATH_PROMPT || NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
+    // The Claude setting weakens a prompt without changing the mode. The core's
+    // own variable is an instruction from the SDK, not a user setting.
+    [CLAUDE_SKIP_CRITICAL_PATH_PROMPT, process::INHERIT_TERMINAL]
+        .iter()
+        .any(|name| key == *name)
+        || NONESSENTIAL_ENV.iter().any(|(name, _)| key == *name)
 }
 
 /// Build a `user_cli` child environment from the platform-normalized host environment.
@@ -296,6 +301,21 @@ mod tests {
         assert!(launch_environment(&source, &names).is_ok());
         names.push("LAST".into());
         assert!(launch_environment(&source, &names).is_err());
+    }
+
+    #[test]
+    fn the_terminal_variable_never_reaches_a_provider() {
+        let name = process::INHERIT_TERMINAL;
+        let source: Environment = [(name.into(), "1".into())].into();
+        let failure = launch_environment(&source, &[name.into()]).unwrap_err();
+        assert_eq!(failure.code, "invalid_request");
+        // Even a filter that lets every other name through.
+        for env in [
+            launch_environment(&source, &[]).unwrap(),
+            build_child_environment(&source, |_| true),
+        ] {
+            assert!(env.iter().all(|(key, _)| key != name));
+        }
     }
 
     #[test]

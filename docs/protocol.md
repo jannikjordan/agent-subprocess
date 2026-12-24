@@ -171,6 +171,29 @@ Discovery rows for `run_usage` and `live_usage` use the existing
 `[feature, profile, retention]` shape and qualify default options.
 Request tags are local to the SDK and have no wire representation.
 
+## Starting the core
+
+On macOS and Linux the core calls `setsid` when it starts, so an SDK can
+start it as a plain child and no provider can open the host's terminal. If
+the core already leads a process group or session, the call has no effect:
+
+- An SDK that starts the core in a new session gets the same result.
+- An SDK that starts it in a new process group only, or a launcher that
+  does, leaves the core and its providers in the host's session with its
+  terminal.
+
+Terminal sign-in and the auth inventory need the caller's session. For
+these two operations an SDK that starts the core as a plain child sets
+`AGENT_SUBPROCESS_CORE_INHERIT_TERMINAL=1` in the core's environment. The
+core then leaves only the host's process group. For every other operation
+the SDK removes the variable from the core's environment, because a value
+set in the host would give providers the terminal. The variable is internal
+to SDKs: `env_passthrough` refuses it and no provider receives it. Windows
+ignores it.
+
+A core that cannot leave the host's session for any other reason exits
+before `hello`.
+
 ## Handshake
 
 The SDK sends nothing until it has read and checked `hello`. The handshake
@@ -753,8 +776,9 @@ answers a refused setting with a failed `finished`. With `user_cli`, missing
 or false `workspace_trusted` returns `invalid_request`. A `resume_session_id` that
 isn't a lowercase canonical UUID, a missing working directory or a reserved
 name in `env_passthrough` also returns `invalid_request`. The core reserves
-its telemetry variables and `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`.
-It excludes the latter from the child environment. Unknown or unavailable
+its telemetry variables, `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`
+and its own [terminal variable](#starting-the-core). It excludes the last two
+from the child environment. Unknown or unavailable
 approval modes and a provider without interactive support return
 `unsupported_setting`. Another library writer on the same native session
 returns `session_busy`.

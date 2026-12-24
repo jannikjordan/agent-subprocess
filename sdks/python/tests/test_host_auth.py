@@ -1,6 +1,7 @@
 """Exercise the public auth API through the real core and a synthetic App Server."""
 
 import asyncio
+import inspect
 import json
 import os
 import pickle
@@ -1038,7 +1039,7 @@ asyncio.run(main())
                     "from test_host_auth import _terminal_test_worker; "
                     "_terminal_test_worker(sys.argv[2], int(sys.argv[3]), sys.argv[4] == 'True')",
                     str(Path(__file__).parent),
-                    f"{Path(__file__).stem}.{type(self).__name__}.{self._testMethodName}",
+                    f"{Path(inspect.getfile(type(self))).stem}.{type(self).__name__}.{self._testMethodName}",
                     str(-1 if slave is None else slave), str(background),
                     env={**os.environ, "AGENT_SUBPROCESS_TEST_TERMINAL": "1"},
                     stdout=diagnostics, stderr=diagnostics, **options,

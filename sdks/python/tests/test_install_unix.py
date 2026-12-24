@@ -15,9 +15,11 @@ from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
+import test_core_terminal as core_terminal
+import test_host_auth as host_auth
 from _binaries import fake_cli, needs_debug_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, wait_for_path, wait_until, workspace_directory, write_scenario
-from agent_subprocess import Client
+from agent_subprocess import Client, _core
 from agent_subprocess._core import CoreTransport
 from agent_subprocess._install import InstallOperation
 from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, completed, read_account, start
@@ -59,6 +61,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     "Linux x86-64 or macOS arm64 installer required",
 )
 class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+    run_in_test_terminal = host_auth.HostAuthTest.run_in_test_terminal
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         real_core()
@@ -108,6 +112,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         self.wfile.write(body)
 
         self.port = self.enterContext(serve(Bootstrap, tls))
+        self.host_path = os.environ.get("PATH", os.defpath)
         self.enterContext(patch.dict(os.environ, {
             "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": str(self.port),
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
@@ -173,6 +178,24 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         async for _ in session.events():
                             pass
                         self.assertEqual((await session.wait()).outcome, "succeeded")
+
+    async def test_the_installer_of_a_plain_child_has_no_terminal(self):
+        # The worker repeats the setup, which needs the host's own tools.
+        with patch.dict(os.environ, {"PATH": self.host_path}):
+            if await self.run_in_test_terminal():
+                return
+        recorder = self.root / "recorder"
+        core_terminal.record_terminal(recorder, {"version": "synthetic"})
+        self.offer("codex", "codex-cli 0.179.0")
+        status, script, headers = self.reply
+        self.reply = (status, f"{shlex.quote(str(recorder))} --version\n".encode() + script, headers)
+        with patch.object(_core, "_spawn_core", core_terminal.plain_child):
+            self.assertEqual((await self.install()).outcome, "installed")
+        (record,) = core_terminal.terminal_records(recorder)
+        self.assertEqual((record["terminal"], record["terminal_after_pty"]), (False, False))
+        # The script's shell leads the group.
+        self.assertEqual(record["group"], record["parent"])
+        self.assertNotEqual(record["session"], os.getsid(0))
 
     async def test_claude_status_only_path_candidate_is_skipped(self):
         install_sidecar(self.cli, self.path / "claude",

@@ -77,7 +77,7 @@ const STARTUP_EXIT: i32 = 70;
 /// Run a harness-only Codex close diagnostic on stdio.
 #[cfg(all(debug_assertions, unix))]
 pub fn observe_codex_close(wrapped: bool) -> ! {
-    process::lead_own_group();
+    leave_host();
     #[cfg(target_os = "linux")]
     if !process::diagnostic_adoption_available() {
         eprintln!("The Codex close diagnostic requires Linux child subreaping and readable child lists.");
@@ -87,9 +87,16 @@ pub fn observe_codex_close(wrapped: bool) -> ! {
     serve_stdio()
 }
 
+/// Leave the host's group and terminal, or exit: a provider must not start there.
+fn leave_host() {
+    if process::lead_own_group().is_err() {
+        std::process::exit(STARTUP_EXIT);
+    }
+}
+
 /// Serve one operation on stdin and stdout, then exit.
 pub fn main_entry() -> ! {
-    process::lead_own_group();
+    leave_host();
     serve_stdio()
 }
 
