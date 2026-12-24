@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDERS = ("guides", "reference", "protocol", "maintain")
+FOLDERS = ("guides", "reference", "protocol", "architecture", "maintain")
 WORD_LIMIT = 45
 SENTENCE_LIMIT = 3
 CELL_LIMIT = 25
@@ -47,7 +47,13 @@ def dense_blocks(path):
 
 class DocsStyleTests(unittest.TestCase):
     def test_repository_density(self):
-        pages = [ROOT / "README.md", ROOT / "docs/README.md"]
+        pages = [
+            ROOT / "README.md",
+            ROOT / "VISION.md",
+            ROOT / "docs/README.md",
+            ROOT / "sdks/python/README.md",
+        ]
+        pages.extend((ROOT / "examples/python").glob("*/README.md"))
         for folder in FOLDERS:
             pages.extend((ROOT / "docs" / folder).rglob("*.md"))
         self.assertEqual([failure for page in sorted(pages) for failure in dense_blocks(page)], [])

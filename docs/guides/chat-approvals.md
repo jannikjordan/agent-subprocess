@@ -49,4 +49,4 @@ Set `approval_timeout_seconds` to expire unanswered prompts. The core rejects la
 The core declines unsupported native requests, such as Codex MCP
 elicitation, and emits a notice. A mode change reopens the provider
 process, expiring outstanding approval IDs and process-scoped grants.
-[Command and approval contract](../session-contract.md#turns-and-approvals)
+[Command and approval contract](../reference/chat-events.md#turns-and-approvals)

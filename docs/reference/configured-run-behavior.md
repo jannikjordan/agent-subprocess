@@ -76,8 +76,8 @@ Runs can deliver optional `RunUsage` readings next to answers and approvals.
 The SDK adds your request tags to approval cards, resolutions and receipts. That
 includes the value returned by `Session.reply()`.
 
-More: [provider routes](../providers.md#run-usage) ·
-[run tags](../session-contract.md#run-usage-and-tags)
+More: [provider routes](usage.md#provider-run-accounting) ·
+[run tags](usage.md#run-usage-and-tags)
 
 ## User preferences on configured runs
 

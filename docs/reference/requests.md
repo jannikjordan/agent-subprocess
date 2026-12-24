@@ -1,0 +1,87 @@
+# Requests
+
+Request fields and retention rules for one-shot runs.
+
+## Python session contract
+
+Import the public types from `agent_subprocess`. See the
+[compatibility record](support-table.md#feature-support) for supported runtime features.
+
+## Request
+
+| Field | Meaning |
+| --- | --- |
+| `provider` | `codex` or `claude`; other values return `unsupported_setting` |
+| `model`, `effort` | Provider-specific selectors; omission delegates the choice to the provider |
+| `cwd` | Existing host directory, `str` or `os.PathLike` with valid UTF-8 text |
+| `permissions` | `prompt_only` (default), or `workspace_read` on macOS |
+| `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8 |
+| `session` | `ephemeral` (default) or `persistent`; other values return `invalid_request` |
+| `resume_session_id` | Lowercase canonical UUID of an earlier persistent run, hidden from `repr` |
+| `output_schema` | Optional mapping for a [validated final object](structured-output.md) |
+| `answer_deltas` | Boolean, default `False`. Set `True` to require [verified native live text](results-and-events.md#answer-deltas) |
+| `reports` | Optional `ReportSpec` of `ReportType` [milestones](reports.md) |
+| `deadline_seconds` | Positive time limit including startup and core handshake |
+
+### Model selection
+
+- The wrapper forwards explicit model and effort values and surfaces provider errors.
+- A bare lowercase Codex run model selects a [family](../guides/model-catalog.md#model-catalog-and-family-selectors) unless `model_literal=True`.
+- Compare the reported actual model when the provider resolves an alias.
+
+### Workspace and prompt
+
+- Invalid UTF-8 in `cwd` returns `invalid_request`. A relative path resolves against the host working directory, which the core inherits.
+- The path is sent as given. An empty path means that directory. Relative paths in the task resolve from this workspace.
+- `prompt_only` disables host tools. `workspace_read` allows read-only task access inside the approved macOS workspace. See [Codex](codex.md) and [Claude](claude.md) for runtime filesystem exceptions.
+- Linux and Windows refuse `workspace_read` ("Workspace reads require macOS."). Unsupported profiles and non-text values fail before inference with `unsupported_setting`.
+- `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process.
+
+### Retention and deadlines
+
+- `ephemeral` keeps no provider session. `persistent` lets the CLI store it for a later run.
+- `resume_session_id` requires `session="persistent"` and the earlier run's `native_session_id`. Invalid pairs or IDs return `invalid_request` before provider launch.
+- The deadline aborts a request still being written to the core. The run times out.
+- A result the core produced within the deadline counts even when read later. Image runs can report unconfirmed cleanup while the core continues settlement.
+
+Pass an instruction like `Read task.md and follow its instructions.` as text
+when the provider should open the file itself. The application approves the
+workspace and the requested permission profile independently of prompt text.
+
+## Sessions
+
+- A persistent run returns the provider's session ID as `native_session_id` when the
+  core reports it in `finished`.
+- If the core dies before that, the SDK synthesizes the failed result without provider
+  metadata, so the ID is absent even if the provider had started the session.
+- Pass it as `resume_session_id` with `session="persistent"` to send a follow-up message
+  in the same conversation.
+- A failed or cancelled persistent run also returns the ID once the provider reported
+  it; whether that session can be resumed is up to the provider.
+
+The application is the authorization boundary for resumes:
+
+- Resume only an ID your application stored, bound to the user or
+  principal, the provider, the account or worker, the canonical workspace
+  and the history scope it belongs to. The library checks that the ID is a
+  UUID and never establishes who owns it.
+- The CLI looks the ID up in its own store.
+- Claude Code finds a session from any project directory, so a resume from another
+  workspace continues the stored history there.
+- An ID unknown to the selected provider ends `failed` with `session_not_found`.
+- A resume that conflicts with another library writer returns `failed` with
+  `session_busy`.
+- Each resumed run gets the request's permission profile again and is
+  checked like a fresh run. For Codex, this was verified for sessions the
+  library created. Whether the re-sent restrictions override a wider
+  sandbox saved by another client is not verified.
+- Serialize concurrent runs on one session yourself; the providers do not
+  define what two simultaneous resumes do.
+- The provider CLI stores persistent sessions in its own session history,
+  and the library never deletes them. Use `ephemeral` for anything that
+  should not be kept.
+
+A core without the `session` feature (added in 0.5.0) fails a
+persistent request, or one with a `resume_session_id`, with `core_error`
+before it starts a provider. An explicit `session="ephemeral"` is the
+default and is not sent, so it works with such a core.

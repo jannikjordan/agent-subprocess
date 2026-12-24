@@ -112,7 +112,7 @@ Read both result states, including `WorkspaceTrustError.result`.
 - ⚠️ A descendant can run after the operation ends, including one reparented before observation.
 - Helpers launched by `launchd` are outside the process tree.
 
-The [core protocol](../protocol.md#workspace-trust) describes the wire format.
+The [core protocol](../protocol/workspace-trust.md#workspace-trust) describes the wire format.
 The [2026-12-18 live checks](../evidence/trust.md#live-signed-in-checks-2026-12-18)
 record the tested CLI versions and results for each operating system.
 

@@ -11,6 +11,7 @@ docs/
   guides/       do a task with the library
   reference/    look up fields, events, errors and support
   protocol/     write an SDK in another language
+  architecture/ design, trust boundary and delivery plan
   maintain/     change, test and release this repository
   evidence/     dated results of live tests
 ```
@@ -20,6 +21,7 @@ docs/
 | Does it show how to do something? | `guides/` |
 | Does it list rules or values? | `reference/` |
 | Is it only about the wire protocol? | `protocol/` |
+| Does it explain the design or the delivery plan? | `architecture/` |
 | Does only a maintainer need it? | `maintain/` |
 | Does it prove that something was tested? | `evidence/` |
 
@@ -43,6 +45,10 @@ docs/
 | Table cell | A few words, no paragraphs |
 | Guide page | Under 900 words |
 | Reference page | Under 2,000 words |
+
+The paragraph, list item and table cell limits also apply to `README.md`,
+`VISION.md`, `examples/python/*/README.md` and `sdks/python/README.md`.
+The documentation style test checks these pages.
 
 Pages in `evidence/` have no length limit. Put a summary table on top: date,
 OS, CLI version and result.

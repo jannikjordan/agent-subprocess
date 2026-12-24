@@ -22,7 +22,7 @@ for reading in result.usage_readings:
 
 ## Check support
 
-- The usage windows with live evidence depend on provider and OS. See [provider status](../providers.md#subscription-usage-guard).
+- The usage windows with live evidence depend on provider and OS. See [provider status](../reference/usage-guard.md#provider-guard-support).
 - Run inventory reports availability through `feature_status(operation="run")`.
 
 | Policy | Unavailable reading |
@@ -30,4 +30,4 @@ for reading in result.usage_readings:
 | Default | Refuse run |
 | `on_unavailable="allow"` | Allow only if provider did not report window and account is verified |
 
-[Subscription usage guard](../session-contract.md#subscription-usage-guard)
+[Subscription usage guard](../reference/usage-guard.md#subscription-usage-guard)

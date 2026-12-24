@@ -24,7 +24,7 @@ The core starts the CLI with the permissions you asked for.
 ## Quick start
 
 **1. Install a provider CLI** and sign in through it with your own account.
-[Where the CLIs are found](docs/providers.md#binary-discovery)
+[Where the CLIs are found](docs/reference/discovery-and-versions.md#binary-discovery)
 
 **2. Install the SDK.** Download the wheel for your platform from
 [GitHub Releases](https://github.com/jannikjordan/agent-subprocess/releases)
@@ -76,21 +76,21 @@ The wording of the answer varies.
 | [One-shot runs](docs/guides/one-shot.md#wait-for-a-one-shot-result) with typed events and stable error codes | ✅ | ✅ |
 | [Interactive chat](docs/guides/chat.md#embed-an-interactive-chat) with approvals | ✅ | ✅ |
 | [Continue a persistent session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
-| [JSON output](docs/session-contract.md#structured-output) checked against your schema on `prompt_only` runs | ✅ | ✅ |
-| [Task reports](docs/session-contract.md#task-reports) with typed milestones on `prompt_only` runs | ⚠️ macOS only | ⚠️ fresh ephemeral `prompt_only` |
-| [Live answer text](docs/providers.md#answer-deltas) in default runs | ✅ | ❌ |
+| [JSON output](docs/reference/structured-output.md#structured-output) checked against your schema on `prompt_only` runs | ✅ | ✅ |
+| [Task reports](docs/reference/reports.md#task-reports) with typed milestones on `prompt_only` runs | ⚠️ macOS only | ⚠️ fresh ephemeral `prompt_only` |
+| [Live answer text](docs/reference/results-and-events.md#provider-delta-support) in default runs | ✅ | ❌ |
 | [Configured runs](docs/guides/configured-runs.md) with your own CLI setup, ephemeral only | ✅ | ✅ |
 | [App tools](docs/guides/app-tools.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ⚠️ fresh ephemeral only | ❌ |
 | [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ⚠️ fresh ephemeral `prompt_only`, Haiku | ⚠️ fresh ephemeral `prompt_only` |
-| [Token usage](docs/providers.md#run-usage) for runs and qualified chat turns | ✅ | ⚠️ Windows chat excluded |
+| [Token usage](docs/reference/usage.md#provider-run-accounting) for runs and qualified chat turns | ✅ | ⚠️ Windows chat excluded |
 | [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): check subscription thresholds before inference | ⚠️ fresh ephemeral `prompt_only` | ⚠️ fresh ephemeral `prompt_only` |
-| [Sign-in and sign-out](docs/session-contract.md#host-authentication) from Python | ✅ | ✅ |
+| [Sign-in and sign-out](docs/reference/host-auth.md#host-authentication) from Python | ✅ | ✅ |
 | [Browser sign-in for GUI apps](docs/guides/sign-in.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
 | [Workspace trust](docs/guides/workspace-trust.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
 | [CLI installation](docs/guides/setup.md#install-the-provider-cli) on Linux x86-64 and macOS arm64 | ✅ | ✅ |
 
 - ⚠️ Support depends on the platform and the run mode. The
-  [full support table](docs/providers.md#feature-support) lists what was tested
+  [full support table](docs/reference/support-table.md#feature-support) lists what was tested
   live, what is refused and what is unverified.
 - The core checks CLI compatibility before it sends a prompt.
 - Configured runs support manual approvals, live text and `auto_deny` for both
@@ -121,15 +121,15 @@ The wording of the answer varies.
 | Find the right page for a task | [Docs start page](docs/README.md) |
 | Set up a worker | [Setup](docs/guides/setup.md) |
 | Use file prompts, streams or workers | [One-shot runs](docs/guides/one-shot.md) · [Streaming](docs/guides/streaming.md) · [Job queue](docs/guides/job-queue.md) |
-| Look up requests, events, errors and checks before a run | [Python API](docs/session-contract.md) |
-| Check features, permissions and sign-in per provider | [Provider guide](docs/providers.md) |
+| Look up request fields, events and errors | [Requests](docs/reference/requests.md) · [Events](docs/reference/results-and-events.md) · [Errors](docs/reference/errors.md) |
+| Check features, permissions and sign-in per provider | [Provider guide](docs/reference/support-table.md#feature-support) |
 | Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
 | Stream events and handle Ctrl-C | [Streaming example](examples/python/stream_run/README.md) |
 | Pin a release or report a bug | [Install and pin](docs/guides/install-and-pin.md) |
-| Understand the core, protocol and SDK layout | [Architecture](docs/architecture.md) |
+| Understand the core, protocol and SDK layout | [Architecture](docs/architecture/README.md) |
 
 **Roadmap:** the C# SDK, then the Node.js SDK, then tool integrations.
-[Delivery plan](docs/architecture.md#delivery-order)
+[Delivery plan](docs/architecture/delivery-plan.md#delivery-order)
 
 ## Personal use and license
 

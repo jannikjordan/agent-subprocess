@@ -244,7 +244,7 @@ use the `manual_install` remedy. Explicit executable overrides use
 Live runs from Windows administrator accounts passed with a shared temporary
 base that granted write access to other accounts. The checks still reject
 grants that allow replacing entries or changing permissions.
-[Windows setup](../providers.md#windows-setup)
+[Windows setup](../reference/discovery-and-versions.md#windows-setup)
 
 
 ### Claude auth status and `CLAUDE_CONFIG_DIR`
@@ -256,3 +256,15 @@ On December 19, 2026, on macOS with Claude Code 2.1.353, `claude auth status
 therefore export `CLAUDE_CONFIG_DIR` only for a user-configured store and still
 verify the reported `configDirectory`. The fake CLI tests model this
 behavior with `result_if_env_set`.
+
+## Authentication route observations
+
+- The recorded live checks cover Codex device sign-in on Linux and macOS, including
+  success and timeout from a Linux GUI host.
+- Codex sign-out passed on macOS.
+- Claude terminal sign-in, status and sign-out passed on Linux.
+- Claude GUI sign-in and cancellation passed live on Linux and Windows and in a macOS
+  Aqua session.
+- An SSH caller on macOS received the terminal sign-in remedy before launch.
+- Codex logout failed on the tested Linux profile without a Secret Service keyring.
+- The library returned a fixed explanation for the provider's recognized failure reason.

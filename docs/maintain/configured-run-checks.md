@@ -17,7 +17,7 @@ Qualify configured runs and verify the wire behavior.
 - An ordinary snapshot qualification does not qualify deltas.
 - Synthetic evidence in tests does not qualify a real account or host.
 
-See [provider verification](../providers.md) and [the session contract](../session-contract.md).
+See [provider verification](../reference/support-table.md#feature-support) and [the session contract](../reference/requests.md#request).
 
 ## Native delta qualification
 
@@ -118,4 +118,4 @@ When the core refuses, `Client.run()` and `Session.wait()` return a `RunResult` 
 `status == "failed"` and `error.code == "unsupported_setting"`.
 
 Interactive sessions follow the same refusal rules. They are qualified separately per
-provider and OS. [Session approval policies](../session-contract.md#optional-approval-policies)
+provider and OS. [Session approval policies](../reference/approval-policies.md#optional-approval-policies)

@@ -35,7 +35,7 @@ App Server resumed the native thread ID. Its resume response included
 `environments`. The core verified the local workspace and exact runtime
 roots with a same-connection metadata read before the first turn,
 which completed. Fake CLI tests cover the fallback when the resume
-response omits `environments`. [Provider versions](../providers.md#interactive-compatibility)
+response omits `environments`. [Provider versions](../reference/chat-sessions.md#interactive-compatibility)
 
 Codex terminal UI handoff passed in both directions on CLI 0.175.0. The
 0.177.0 check verified handoff via `codex exec resume`. The terminal UI

@@ -13,9 +13,9 @@ HELP_DIR = REPOSITORY / "protocol" / "conformance" / "help"
 CASES = REPOSITORY / "protocol" / "conformance" / "cases"
 SDK_CASES = REPOSITORY / "protocol" / "conformance" / "sdk"
 PACKAGE_SCRIPT = REPOSITORY / "scripts" / "package.py"
-# The shared runner constants (docs/sdk-conformance.md S7): runners read them, never copy them.
+# The shared runner constants (docs/protocol/runner-contract.md#runner-constants): runners read them, never copy them.
 RUNNER = json.loads((REPOSITORY / "protocol" / "conformance" / "runner.json").read_text("utf-8"))
 # The features each core build must list in hello.features (S6).
 CORE_FEATURES = json.loads((REPOSITORY / "protocol" / "conformance" / "core-features.json").read_text("utf-8"))
-# The wire features this SDK supports in production (docs/sdk-conformance.md S6).
+# The wire features this SDK supports in production (docs/protocol/runner-contract.md#feature-vocabulary).
 SUPPORTED_FEATURES_FILE = REPOSITORY / "sdks" / "python" / "supported-features.json"
