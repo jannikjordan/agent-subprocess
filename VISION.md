@@ -140,10 +140,10 @@ belong to the consuming orchestrator.
    the workspace.
    Persistent Claude terminal handoff passed in both directions with a
    pre-trusted workspace.
-   [evidence](docs/verification.md#claude-code-terminal-handoff).
+   [evidence](docs/evidence/interactive.md#claude-code-terminal-handoff).
    Version 0.9.0 adds host authentication operations for both CLIs and
    native workspace trust maintenance on Linux, macOS and Windows.
-   [Verification](docs/verification.md#workspace-trust-qualification)
+   [Verification](docs/evidence/trust.md#workspace-trust-qualification)
    Version 0.10.0 added opt-in Linux CLI installation, Claude GUI sign-in
    on Linux and Windows, and detailed authentication inventory.
    [Provider setup](docs/guides/setup.md#install-the-provider-cli)

@@ -415,7 +415,7 @@ Each phase is one or more PRs into `dev` with independent review.
    pass the conformance cases and the fault tests on macOS, Windows and
    Linux.
 3. **Release pipeline (done).** Core builds and Python wheels for the
-   [release targets](versioning.md#release-assets). The wheels bundle the
+   [release targets](maintain/ci-and-dependencies.md#release-assets). The wheels bundle the
    core and undergo clean-install smoke tests. The first published release
    assets came with `0.4.0`.
 4. **Python cutover (shipped in 0.4.0).** The Python SDK runs on the
@@ -448,7 +448,7 @@ Each phase is one or more PRs into `dev` with independent review.
    workspace.
    Native Claude Code terminal handoff passed in both directions with a
    pre-trusted workspace.
-   [evidence](verification.md#claude-code-terminal-handoff).
+   [evidence](evidence/interactive.md#claude-code-terminal-handoff).
    Version 0.9.0 adds separate authentication and trust operations over
    stdio. The core leaves credentials with the CLI and requires the host
    to enforce a maintenance window for trust operations.

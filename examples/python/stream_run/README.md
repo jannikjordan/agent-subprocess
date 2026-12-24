@@ -8,7 +8,7 @@ runs without a provider account or inference.
 ## Set up
 
 Create a virtual environment and install a
-[release wheel](../../../docs/versioning.md#install-a-release-wheel), which
+[release wheel](../../../docs/guides/install-and-pin.md#install-a-release-wheel), which
 includes the core, with that environment's Python. Use the file name of the
 wheel you downloaded. On macOS (Apple Silicon):
 

@@ -102,7 +102,7 @@ PYTHONPATH=sdks/python/src:sdks/python/tests python3 -m unittest test_configured
 | --- | --- | --- |
 | `auto_deny` | Claude Code 2.1.348, codex-cli 0.178.0 | 2026-12-16 |
 | Claude `auto_approve` | Claude Code 2.1.351, Haiku | 2026-12-17 |
-| Codex `auto_approve` | codex-cli 0.180.0 ([evidence](../verification.md#codex-file-change-scope)) | 2026-12-24 |
+| Codex `auto_approve` | codex-cli 0.180.0 ([evidence](../evidence/approvals.md#codex-file-change-scope)) | 2026-12-24 |
 
 ⚠️ Update the Python SDK and a separately installed core together. The feature check
 knows only the SDK's own table.

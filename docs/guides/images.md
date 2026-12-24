@@ -53,7 +53,7 @@ together with:
 - The validated PNG or JPEG bytes go to the selected CLI.
 - ⚠️ The CLI may forward metadata inside the image.
 - ⚠️ Claude Code could keep its own copy. The
-  [live tests](../verification.md#image-input-qualification) check only for
+  [live tests](../evidence/tools-and-images.md#image-input-qualification) check only for
   files named after the session.
 
 More: [Image input contract](../session-contract.md#image-input)

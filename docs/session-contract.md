@@ -321,7 +321,7 @@ Version 0.5.0 supports the first three modes. For `auto_review` and
 `interactive_full_access`, respectively. The library adds no isolation in
 either elevated mode. Codex `auto_review` uses Codex's own `workspace-write`
 sandbox. Codex `full_access` disables Codex's sandbox. The app supplies
-any additional isolation it needs. [Live evidence](verification.md#interactive-release-evidence)
+any additional isolation it needs. [Live evidence](evidence/interactive.md#interactive-release-evidence)
 
 Claude runs without a workspace trust dialog. Codex also checks its own
 trust configuration, using the workspace entry before the repository root.
@@ -686,8 +686,8 @@ user. It checks for a native Claude writer at resume when `claude agents`
 is available. A native writer started later can still overlap, so close
 one app before opening the other. The verified handoff command varies by
 platform and provider.
-[macOS Claude steps](verification.md#claude-code-terminal-handoff)
-and [Linux and Windows results](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
+[macOS Claude steps](evidence/interactive.md#claude-code-terminal-handoff)
+and [Linux and Windows results](evidence/interactive.md#interactive-rows-on-linux-and-windows-2026-12-18)
 
 ## Run and cancellation
 
@@ -895,7 +895,7 @@ and Windows and in a macOS Aqua session. An SSH caller on macOS received the
 terminal sign-in remedy before launch. Codex logout failed on the tested
 Linux profile without a Secret Service keyring. The library returned a
 fixed explanation for the provider's recognized failure reason.
-[Authentication verification](verification.md#host-authentication-qualification)
+[Authentication verification](evidence/accounts.md#host-authentication-qualification)
 
 ## Workspace trust operations
 
@@ -1061,7 +1061,7 @@ An image selection requires `artifact_dir`. The result contract exposes
 ### App tools
 
 The Claude app tools profile is available on macOS arm64, Linux x86-64 and Windows x64.
-Other platforms refuse it until their [live rows](verification.md#claude-app-tools) pass.
+Other platforms refuse it until their [live rows](evidence/tools-and-images.md#claude-app-tools) pass.
 
 `permissions="app_tools"` selects a fresh ephemeral Claude run with
 app-owned stdio MCP servers. An `AppToolsConfig` registers one server named
@@ -1208,7 +1208,7 @@ App servers live across turns, and a `system_prompt` applies to every turn. Chec
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
 on the worker's Claude inventory before opening. The profile is available on
 macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own
-[passing live session checks](verification.md#claude-app-tool-sessions) first.
+[passing live session checks](evidence/tools-and-images.md#claude-app-tool-sessions) first.
 
 The core forwards only allowlisted app tools. Built-in tools are switched off
 by CLI flags and confirmed absent in `init`, just after each prompt. Any
@@ -1438,7 +1438,7 @@ These runs differ from Codex text runs:
 - A managed policy can turn the image budget off. Codex then reports large
   records, and the run fails with `protocol_error` above 8 MiB.
 - Codex can keep thread IDs and configuration rows in its own log and state
-  databases. The [live rows](verification.md#codex-images) found no image,
+  databases. The [live rows](evidence/tools-and-images.md#codex-images) found no image,
   prompt, instructions or thread ID there.
 
 Codex marks the isolation and the image report as experimental. If a release

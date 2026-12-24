@@ -17,7 +17,7 @@ Connect the library to your existing durable job system.
 - Keep recovery state in the queue. A native provider session ID identifies conversation history.
 
 Use the app's transcript retention and access rules. Keep raw tool output and
-provider diagnostics out of browser responses. See the [integration checks](../verification.md#consuming-project-checks)
+provider diagnostics out of browser responses. See the [integration checks](../maintain/testing.md#consuming-project-checks)
 before enabling a live entry point.
 
 ## Check native tools for a background run

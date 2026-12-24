@@ -113,7 +113,7 @@ Read both result states, including `WorkspaceTrustError.result`.
 - Helpers launched by `launchd` are outside the process tree.
 
 The [core protocol](../protocol.md#workspace-trust) describes the wire format.
-The [2026-12-18 live checks](../verification.md#live-signed-in-checks-2026-12-18)
+The [2026-12-18 live checks](../evidence/trust.md#live-signed-in-checks-2026-12-18)
 record the tested CLI versions and results for each operating system.
 
 See the [native trust stores](../reference/workspace-trust.md) for provider versions, qualification and store behavior.

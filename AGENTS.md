@@ -117,7 +117,7 @@ before adding them.
 - After integration, remove the merged work branch locally and on the remote.
   Confirm its head is reachable from the target and check active worktrees
   before deleting it. Preserve `dev`, `main` and branches with unmerged work.
-- Follow the [changelog fragment and release guide](docs/versioning.md#release-notes).
+- Follow the [changelog fragment and release guide](docs/maintain/release.md#release-notes).
 - The GitHub repository is public. Keep credentials, personal data and
   transcripts out of it. Use English in repository text. Keep rules in one place and update the affected docs
   when behavior changes.

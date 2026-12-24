@@ -7,7 +7,7 @@ example runs without a provider account or inference.
 ## Set up a checkout
 
 The example needs the library and a core. A released platform wheel has
-both: [install it](../../../docs/versioning.md#install-a-release-wheel) and
+both: [install it](../../../docs/guides/install-and-pin.md#install-a-release-wheel) and
 skip the build. From a checkout, install the package and build the core with
 a [Rust toolchain](https://rustup.rs/). Run these from the repository root
 on macOS or Linux.
