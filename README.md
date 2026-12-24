@@ -4,37 +4,38 @@
 
 # Agent Subprocess
 
-[Quick start](#quick-start) · [Example project](examples/python/analysis_job/README.md) ·
-[Docs](docs/README.md) · [Changelog](CHANGELOG.md) ·
-[MIT license](LICENSE)
+Run the Claude Code and Codex CLIs you already have installed and signed in,
+from your own Python code. No API keys.
 
-A Rust core that runs the Claude Code and Codex CLIs you already have
-installed and signed in, without API keys, with SDKs on top: Python today,
-C# and Node.js planned.
-Your app sends requests through an SDK; the core starts the CLI with the
-requested permissions.
+[Quick start](#quick-start) · [What works](#what-works) ·
+[Docs](docs/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
-## Why
+```mermaid
+flowchart LR
+    app["Your app"] --> sdk["Python SDK"]
+    sdk --> core["Rust core"]
+    core --> claude["Claude Code CLI"]
+    core --> codex["Codex CLI"]
+```
 
-- Use one API for Claude Code and Codex, with provider and model per request.
-- Consume typed events and handle stable error codes.
-- Get JSON output validated against your schema, and structured task
-  reports, on the [verified routes](docs/providers.md#feature-support).
-- Continue a saved session in the native CLI and back.
-- Run Claude with only [your app's own tools](docs/integration.md#run-with-app-owned-tools),
-  in one-shot runs or a chat. The core forwards only the app tools you allow.
-- Read token usage for runs and chat turns on verified routes, and
-  [stop a run before it starts](docs/integration.md#guard-a-subscription-run)
-  when the subscription limit is nearly used up.
-- Check CLI compatibility before sending a prompt and run
-  [official installers on Linux x86-64 and macOS arm64](docs/integration.md#install-the-provider-cli).
-- Offer [Claude GUI sign-in](docs/integration.md#claude-code-sign-in)
-  on qualified Linux, macOS and Windows desktops.
-- Manage [CLI sign-in and sign-out](docs/session-contract.md#host-authentication)
-  and [native workspace trust](docs/integration.md#maintain-native-workspace-trust)
-  from the Python SDK.
+One API covers both CLIs. You choose the provider and model per request.
+The core starts the CLI with the permissions you asked for.
 
-## Run a prompt with Python
+## Quick start
+
+**1. Install a provider CLI** and sign in through it with your own account.
+[Where the CLIs are found](docs/providers.md#binary-discovery)
+
+**2. Install the SDK.** Download the wheel for your platform from
+[GitHub Releases](https://github.com/jannikjordan/agent-subprocess/releases)
+and check it against `SHA256SUMS`. Then install it in a virtual environment.
+Example for macOS on Apple Silicon:
+
+```sh
+python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
+```
+
+**3. Save this as `hello_agent.py`:**
 
 ```python
 import asyncio
@@ -43,7 +44,7 @@ from pathlib import Path
 from agent_subprocess import Client, Prompt, RunRequest
 
 request = RunRequest(
-    provider="codex",
+    provider="codex",  # or "claude"
     cwd=Path.cwd(),
     prompt=Prompt.text("Explain in one sentence what a job queue does."),
     deadline_seconds=60,
@@ -54,18 +55,51 @@ if result.error:
 print(result.text)
 ```
 
-Example answer (wording varies):
+**4. Run it** from a directory you trust:
 
-```text
+```console
+$ python hello_agent.py
 A job queue holds tasks until a worker is ready to process them.
 ```
 
-## At a glance
+The wording of the answer varies.
 
-The Rust core is bundled with each Python platform wheel. The Python SDK
-requires Python 3.11+ and has no Python runtime dependencies.
+> 💡 No account at hand? The
+> [offline example](examples/python/analysis_job/README.md) uses a fake CLI.
 
-Claude Code and Codex on every platform; features differ per route.
+## What works
+
+✅ yes · ❌ no · ⚠️ with limits · 💡 tip
+
+| Feature | Claude Code | Codex |
+| --- | :---: | :---: |
+| [One-shot runs](docs/guides/one-shot.md#wait-for-a-one-shot-result) with typed events and stable error codes | ✅ | ✅ |
+| [Interactive chat](docs/guides/chat.md#embed-an-interactive-chat) with approvals | ✅ | ✅ |
+| [Continue a persistent session](docs/guides/chat-resume.md#resume-and-hand-off) in the native CLI and back | ✅ | ✅ |
+| [JSON output](docs/session-contract.md#structured-output) checked against your schema on `prompt_only` runs | ✅ | ✅ |
+| [Task reports](docs/session-contract.md#task-reports) with typed milestones on `prompt_only` runs | ⚠️ macOS only | ⚠️ fresh ephemeral `prompt_only` |
+| [Live answer text](docs/providers.md#answer-deltas) in default runs | ✅ | ❌ |
+| [Configured runs](docs/guides/configured-runs.md) with your own CLI setup, ephemeral only | ✅ | ✅ |
+| [App tools](docs/guides/app-tools.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ⚠️ fresh ephemeral only | ❌ |
+| [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ⚠️ fresh ephemeral `prompt_only`, Haiku | ⚠️ fresh ephemeral `prompt_only` |
+| [Token usage](docs/providers.md#run-usage) for runs and qualified chat turns | ✅ | ⚠️ Windows chat excluded |
+| [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): check subscription thresholds before inference | ⚠️ fresh ephemeral `prompt_only` | ⚠️ fresh ephemeral `prompt_only` |
+| [Sign-in and sign-out](docs/session-contract.md#host-authentication) from Python | ✅ | ✅ |
+| [Browser sign-in for GUI apps](docs/guides/sign-in.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
+| [Workspace trust](docs/guides/workspace-trust.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
+| [CLI installation](docs/guides/setup.md#install-the-provider-cli) on Linux x86-64 and macOS arm64 | ✅ | ✅ |
+
+- ⚠️ Support depends on the platform and the run mode. The
+  [full support table](docs/providers.md#feature-support) lists what was tested
+  live, what is refused and what is unverified.
+- The core checks CLI compatibility before it sends a prompt.
+- Configured runs support manual approvals, live text and `auto_deny` for both
+  CLIs on macOS, Linux and Windows.
+- `auto_approve` covers eligible workspace file tools in Claude. In Codex it
+  covers new files and edits inside the workspace.
+  [Requirements](docs/guides/configured-runs.md)
+
+## Install
 
 | Platform | Release wheels |
 | --- | --- |
@@ -73,61 +107,33 @@ Claude Code and Codex on every platform; features differ per route.
 | Linux | x64, arm64 |
 | Windows | x64, arm64 |
 
-Support varies by feature and run mode. See the
-[feature support table](docs/providers.md#feature-support) for live-verified
-routes, refusals and unverified combinations, and the
-[platform notes](docs/versioning.md#install-a-release-wheel) for OS limits.
+- Python 3.11 or newer. No Python runtime dependencies.
+- Each wheel includes the Rust core.
+- ❌ The package is not on PyPI. Use the GitHub release files.
+- [Platform notes](docs/versioning.md#install-a-release-wheel) list the OS limits.
+- A [source install](docs/versioning.md#install-from-source) also needs a Rust
+  build of the core from the same revision.
 
-Configured ephemeral runs support manual approvals, native answer deltas
-and `auto_deny` for both providers on macOS, Linux and Windows. Claude also
-supports `auto_approve` for eligible workspace file tools, Codex for new files
-and edits inside the workspace. [Configured run requirements](docs/configured-runs.md)
+## Where to go next
 
-## Install
+| I want to ... | Page |
+| --- | --- |
+| Find the right page for a task | [Docs start page](docs/README.md) |
+| Set up a worker | [Setup](docs/guides/setup.md) |
+| Use file prompts, streams or workers | [One-shot runs](docs/guides/one-shot.md) · [Streaming](docs/guides/streaming.md) · [Job queue](docs/guides/job-queue.md) |
+| Look up requests, events, errors and checks before a run | [Python API](docs/session-contract.md) |
+| Check features, permissions and sign-in per provider | [Provider guide](docs/providers.md) |
+| Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
+| Stream events and handle Ctrl-C | [Streaming example](examples/python/stream_run/README.md) |
+| Pin a release or report a bug | [Versions and issues](docs/versioning.md) |
+| Understand the core, protocol and SDK layout | [Architecture](docs/architecture.md) |
 
-The Python SDK is distributed through GitHub release assets. It is
-unavailable on PyPI. Download the wheel for your platform from
-[GitHub Releases](https://github.com/jannikjordan/agent-subprocess/releases),
-check it against the release's `SHA256SUMS`, then install it in a Python
-virtual environment. For example, on macOS Apple Silicon:
+**Roadmap:** the C# SDK, then the Node.js SDK, then tool integrations.
+[Delivery plan](docs/architecture.md#delivery-order)
 
-```sh
-python -m pip install ./agent_subprocess-X.Y.Z-py3-none-macosx_11_0_arm64.whl
-```
+## Personal use and license
 
-A [source install](docs/versioning.md#install-from-source) also needs a
-Rust build of the core from the same revision.
-
-## Quick start
-
-1. Install an official [provider CLI](docs/providers.md#binary-discovery)
-   and sign in through that CLI with your own account.
-2. Save the Python example above as `hello_agent.py`.
-3. Run `python hello_agent.py` from a trusted directory. Use
-   `provider="claude"` to select Claude Code instead.
-
-Follow the [personal-use scope](docs/integration.md#personal-use).
-For a check without provider access, try the
-[offline analysis example](examples/python/analysis_job/README.md).
-
-## Documentation
-
-- [Integration guide](docs/integration.md): file prompts, streams and workers.
-- [Python API](docs/session-contract.md): requests, events, errors and preflight.
-- [Provider guide](docs/providers.md): feature support, permissions and sign-in.
-- [Console chat](examples/python/assistant_sidebar/README.md): approvals and resume.
-- [Streaming example](examples/python/stream_run/README.md): events and Ctrl-C.
-- [Versions and issues](docs/versioning.md): install, release pins and bug reports.
-- [Architecture](docs/architecture.md): Rust core, protocol and SDK layout.
-
-## Roadmap
-
-1. Add the C# SDK.
-2. Add the Node.js SDK.
-3. Build tool integrations. See the [delivery plan](docs/architecture.md#delivery-order).
-
-## License
-
-[MIT](LICENSE) covers the project code and documentation.
-Each provider's terms govern access to its service:
-[personal use and terms](docs/integration.md#personal-use).
+- ⚠️ Runs on your subscription are for personal use. Read the
+  [scope and provider terms](docs/guides/setup.md#personal-use) first.
+- Each provider's terms govern access to its service.
+- [MIT](LICENSE) covers the code and documentation of this project.

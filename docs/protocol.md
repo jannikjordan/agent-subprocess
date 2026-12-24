@@ -1661,7 +1661,7 @@ on macOS, Linux and Windows. On those systems, Claude also supports configured
 `auto_approve` for eligible workspace `Read`, `Write` and `Edit` requests.
 Codex supports it for new files and edits inside the workspace. Interactive sessions support
 `auto_deny` only, in fresh ephemeral `ask` sessions.
-[Policy qualification](configured-runs.md#optional-approval-policies)
+[Policy qualification](reference/auto-approve-scope.md#optional-approval-policies)
 
 ## Negotiated interactive event credit
 
@@ -1803,7 +1803,7 @@ split its links. The result omits internal staging diagnostics. The
 error's `message` has a 256-character limit.
 Every terminal result carries independent states for mutation and helper
 teardown. Partial dispatch or loss of the terminal envelope may leave
-both states uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
+both states uncertain. See [the SDK workflow](guides/workspace-trust.md#maintain-native-workspace-trust)
 for admission and recovery.
 
 ## App tools and tool inventory

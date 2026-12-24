@@ -8,7 +8,7 @@ Import the public types from `agent_subprocess`. See the
 | Field | Meaning |
 | --- | --- |
 | `provider` | `codex` or `claude`; any other value is `unsupported_setting` |
-| `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors, except that a bare lowercase Codex run model selects a [family](integration.md#model-catalog-and-family-selectors) unless `model_literal=True`. Compare the reported actual model when the provider resolves an alias. |
+| `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors, except that a bare lowercase Codex run model selects a [family](guides/model-catalog.md#model-catalog-and-family-selectors) unless `model_literal=True`. Compare the reported actual model when the provider resolves an alias. |
 | `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
 | `permissions` | `prompt_only` is the default and disables host tools. On macOS, `workspace_read` permits read-only task access within the approved workspace. Consult the provider guide for runtime filesystem exceptions. Linux and Windows refuse `workspace_read` ("Workspace reads require macOS."). Unsupported profiles and non-text values fail before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
@@ -313,7 +313,7 @@ Observed on 2026-12-18 with Codex 0.178.0 and Claude Code 2.1.351:
   via `diff.external` or `textconv`. Use the restricted `workspace_read`
   profile on macOS for Claude file reads without Bash.
 
-See [inherited tool and permission settings](configured-runs.md#configured-one-turn-runs)
+See [inherited tool and permission settings](reference/configured-run-behavior.md#check-your-own-allow-rules)
 for settings shared with configured runs.
 
 Version 0.5.0 supports the first three modes. For `auto_review` and
@@ -474,7 +474,7 @@ Outside-workspace paths, symlink targets, nonregular or protected files, multipl
 linked modification targets, Windows special path forms and unknown request or
 input fields are refused. So are `Write` and `Edit` below a `.git`, `.agents`,
 `.codex`, `.aws` or `.claude` component inside the workspace
-([rule and limits](configured-runs.md#optional-approval-policies)). Known outer metadata is ignored; blocked paths must
+([rule and limits](reference/auto-approve-scope.md#optional-approval-policies)). Known outer metadata is ignored; blocked paths must
 resolve to the same target. Permission suggestions never become rules or native
 permission updates. Questions, plan exits and lasting grants receive refusal.
 
@@ -524,7 +524,7 @@ Configured ephemeral runs use the same policy evaluator and native scope checks.
 Their `ask` policy cells require separate qualification for each provider, OS and
 policy value, plus a qualified manual route. The SDK consumes policy receipts
 without an iterator and rejects competing manual run replies. See
-[configured run policies](configured-runs.md#optional-approval-policies) for
+[configured run policies](reference/auto-approve-scope.md#optional-approval-policies) for
 request settings, bounds and mixed-version refusals.
 
 ### Interactive turn usage
@@ -913,7 +913,7 @@ Linux, macOS and Windows. Preview reports can include `preview_note` with
 a limitation to show the user. `splits_hard_links` is true when a preview
 proposes or a verified change completes a replacement that leaves other
 hard links pointing at the old file. The report omits internal staging
-details. [Integration guide](integration.md#maintain-native-workspace-trust)
+details. [Integration guide](guides/workspace-trust.md#maintain-native-workspace-trust)
 
 ## Provider inventory
 
@@ -962,7 +962,7 @@ Which runs stream text depends on the route:
 | Configured Claude run | Snapshots. With `answer_deltas=True`, deltas and then a snapshot |
 | Codex or Claude [chat](#turns-and-approvals), and app-only sessions | Deltas, then a snapshot |
 
-To stream Codex text, use a [configured run](configured-runs.md) with
+To stream Codex text, use a [configured run](guides/configured-runs.md) with
 `answer_deltas=True` or a chat. Restricted Codex runs refuse the selector.
 
 | Event | Meaning |
@@ -1029,14 +1029,16 @@ stderr and provider event payloads out of default diagnostics. Use synthetic
 fixtures for parser examples and tests.
 
 Configured one-shot runs are enabled on macOS, Linux and Windows. Their private
-[screening fixtures](configuration-screening.md) do not change clean or
+[screening fixtures](reference/configuration-screening.md) do not change clean or
 interactive request validation, launch behavior or error handling.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
 new files and edits inside the workspace. See
-[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+[configured runs](guides/configured-runs.md) for consent and discovery,
+[approvals](reference/auto-approve-scope.md#manual-approvals) for receipts and
+[refusals](reference/configured-run-behavior.md#compatibility-and-refusals) for remedies.
 
 ### One-shot native tool selections
 

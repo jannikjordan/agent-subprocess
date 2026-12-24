@@ -30,11 +30,11 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Interactive resume by session ID](#interactive-compatibility) | S | S | S | S | S | S |
 | [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | S | S | S | S |
 | [Clean run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
-| [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
-| [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
-| [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
+| [Configured ephemeral run and manual approvals](guides/configured-runs.md) [9] | S | S | S | S | S | S |
+| [Configured native answer deltas](maintain/configured-run-checks.md#native-delta-qualification) [9] | S | S | S | S | S | S |
+| [Configured `auto_deny`](reference/auto-approve-scope.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
-| [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
+| [Configured `auto_approve`](reference/auto-approve-scope.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Authentication source](#authentication-source) [13] | S | S | S | S | S | S |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Interactive turn usage](verification.md#interactive-turn-usage-qualification), persistent `ask` | S | S | S | S | S | P |
@@ -132,7 +132,7 @@ snapshots. Configured runs and [chat](#interactive-compatibility) can stream
 deltas. Restricted family selection requires a catalog read with the same
 config isolation as `exec` and an effective model to attest. Use a literal
 model ID with restricted runs while those checks are pending. See
-[configured runs](configured-runs.md) and the [integration guide](integration.md#model-catalog-and-family-selectors).
+[configured runs](guides/configured-runs.md) and the [integration guide](guides/model-catalog.md#model-catalog-and-family-selectors).
 
 ## Compatibility checks
 
@@ -400,7 +400,7 @@ It validates account RPC responses at runtime. `account/read` sets
 `refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
 the user completes it in ChatGPT on any device. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
-See the [Python GUI flow](integration.md#codex-device-sign-in-from-a-gui).
+See the [Python GUI flow](guides/sign-in.md#codex-device-sign-in-from-a-gui).
 Device sign-in passed live on Linux and macOS. The Linux GUI checks covered
 success and timeout. Sign-out passed on macOS.
 Codex logout failed on the tested Linux profile without a Secret Service
@@ -559,7 +559,7 @@ Configured Claude and Codex native deltas are implemented through the shared
 one-turn driver. Their macOS, Linux and Windows rows are live-qualified and enabled.
 They require separate timing and gate C qualification in addition to the ordinary
 configured route. No new permission mode or isolation claim is introduced.
-See [configured runs](configured-runs.md#native-delta-qualification).
+See [configured runs](maintain/configured-run-checks.md#native-delta-qualification).
 
 On December 16, 2026, explicit `answer_deltas=True` passed for Claude
 Code with `haiku` on Apple Silicon macOS (Claude Code 2.1.347) for
@@ -1092,7 +1092,7 @@ These checks assume a trusted stable workspace. Static file-type and identity
 exclusions apply independently of concurrency; rechecking identities before the
 CLI reopens a path provides no isolation against concurrent filesystem changes.
 Tools already allowed by the user's setup execute without a card and never
-reach the policy. See the [complete file-tool scope](configured-runs.md#optional-approval-policies).
+reach the policy. See the [complete file-tool scope](reference/auto-approve-scope.md#optional-approval-policies).
 
 Codex configured `auto_approve` accepts patches that only add files or edit
 existing ones inside the workspace, once per request. Requests for shell commands,
@@ -1100,13 +1100,13 @@ deletes and moves are always refused, and many models write files with shell
 commands: tell the model in the prompt to use `apply_patch`. Commands that Codex or
 the user's own rules allow without asking run without a card and never reach the
 policy. See the
-[limits](configured-runs.md#optional-approval-policies) and the
+[limits](reference/auto-approve-scope.md#optional-approval-policies) and the
 [complete scope](session-contract.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
 
-The private [ordinary-source screening fixtures](configuration-screening.md)
+The private [ordinary-source screening fixtures](reference/configuration-screening.md)
 cover Claude settings. They do not qualify or enable configured runs.
 
 The configured one-turn lifecycle is enabled on qualified routes and also exercised through typed Rust test fixtures.
@@ -1213,11 +1213,13 @@ Configured one-turn runs for Claude and Codex implement the public wire and manu
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope, Codex auto-approve
 new files and edits inside the workspace. See
-[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+[configured runs](guides/configured-runs.md) for consent and discovery,
+[approvals](reference/auto-approve-scope.md#manual-approvals) for receipts and
+[refusals](reference/configured-run-behavior.md#compatibility-and-refusals) for remedies.
 
 ### Configured preference screening
 
-The [configuration screening contract](configuration-screening.md#ordinary-preferences-and-validation)
+The [configuration screening contract](reference/configuration-screening.md#ordinary-preferences-and-validation)
 records Darwin system paths, Claude structural validation, effort-cap refusals,
 run-time team/model-switch overrides and Codex native tier preferences.
 These mappings need installed-version live qualification before enabling an OS
