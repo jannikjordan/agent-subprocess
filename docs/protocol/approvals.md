@@ -66,6 +66,35 @@ authorizes something it could not show.
 - A provider request no decision covers is declined by the core and reported as a
   `notice` with reason `unsupported_request` and its `method`.
 
+## Sub-agent requests
+
+- A core that handles sub-agent requests lists `agent_approvals` in `hello.features`.
+- An SDK then sends `agent_approvals: true` in `open_session`. The app sets nothing.
+- `approval_request` and `approval_resolved` then carry `agent_id` for a sub-agent. The core assigns it; it is never a provider ID.
+- Without the field no frame carries `agent_id`. Claude requests behave as before. Codex sub-agent requests are refused and reported.
+
+### Lifetime
+
+- An agent exists once a start record of the main thread or a known agent names it.
+- A request belongs to one execution of its agent. `turn_id` is the user turn that execution serves.
+- Without `approval_policy`, a request stays answerable after `turn_finished`, until its execution ends.
+- The end of an execution, or a new one of the same agent, withdraws its requests (`provider_withdrawn`).
+- With `approval_policy`, a request belongs to the open user turn, as for the main agent.
+- A request waits up to 5 s for the start record of its execution.
+- Codex: an execution counts when its root turn spawned the agent or sent it a follow-up.
+- An ended execution never opens again.
+- Claude: a start waits up to 5 s for its tool call and parent. It then opens with what is known.
+- Codex: a request of a thread without a valid parent chain is then refused with a `notice`.
+- Claude: a request of an unrecorded agent is never refused for that. It reaches the app like a main request, without `agent_id`.
+
+### Stop
+
+- `interrupt` revokes the running turn and every sub-agent, then interrupts them, including agents reported meanwhile.
+- The command result waits until they ended. After 30 s the session drains with a provider failure.
+- The same limit covers a stopped sub-agent that the CLI reports later.
+- A mode change stops running sub-agents before the restart.
+- `idle_close_seconds` counts only while no agent runs.
+
 ## Plan exit
 
 An `accept` reply to Claude `plan_exit` must carry a `next_mode` from the request's `next_modes`.

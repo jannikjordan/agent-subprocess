@@ -95,6 +95,7 @@ Every `exec` launch passes `--ignore-rules`. User and project execpolicy `.rules
   the requested mode.
 - It checks effective permissions and locality before sending a turn.
 - Chat can stream answer deltas.
+- Chats follow sub-agent threads. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
 
 [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
