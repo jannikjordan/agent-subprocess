@@ -123,7 +123,7 @@ result = await client.run(RunRequest(
 - The model is told the exact number of templates to pass to the image tool.
 - We cannot prove that Codex used a template. It reports no proof for inline images.
 - The model decides the tool arguments, so a result can ignore a template.
-- There is no live test yet. `feature_status` reports `live_verified=False` for this combination.
+- [Live evidence](../evidence/tools-and-images.md#codex-template-images) covers one template on macOS, Linux and Windows.
 - Query it with `selected=("image_input",)` and `native_tools=["image_generation"]`.
 
 ### Run limits
