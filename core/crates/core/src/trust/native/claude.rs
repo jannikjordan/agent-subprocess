@@ -9,7 +9,7 @@ mod replace;
 pub(in crate::trust) mod replace;
 
 mod policy;
-pub(crate) use policy::{managed_sources, read_document};
+pub(crate) use policy::{Budget, managed_sources, read_document};
 #[cfg(test)]
 pub(crate) use policy::registry_text;
 

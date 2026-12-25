@@ -1,26 +1,15 @@
 //! The release channel the native Claude updater follows.
 
 use super::verify::bounded;
-#[cfg(target_os = "macos")]
-use super::verify::stage_failure;
 use crate::failure::Failure;
 use crate::process::Stop;
-use crate::trust::{managed_sources, read_document};
-use crate::user_cli::screen::MAX_TOTAL;
+use crate::trust::{Budget, managed_sources, read_document};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 const SETTING: &str = "autoUpdatesChannel";
 const CHANNELS: [&str; 2] = ["latest", "stable"];
-
-/// Every source that can set the channel, as bytes.
-struct Documents {
-    user: Option<Vec<u8>>,
-    managed: Vec<Vec<u8>>,
-    #[cfg(target_os = "macos")]
-    preferences: Vec<Vec<u8>>,
-}
 
 /// The effective channel of `profile`, or None when a source that could set it
 /// cannot be read. No source sets it: `latest`, the CLI's default.
@@ -30,100 +19,22 @@ pub(super) async fn read(
     deadline: Instant,
 ) -> Result<Option<&'static str>, Failure> {
     let profile = profile.to_owned();
-    let documents = bounded("update-channel", stop, deadline, move || {
+    bounded("update-channel", stop, deadline, move || {
         #[cfg(debug_assertions)]
         let fixture = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from);
         #[cfg(not(debug_assertions))]
         let fixture: Option<PathBuf> = None;
-        Ok(collect(&profile, fixture.as_deref()))
+        Ok(effective(&profile, fixture.as_deref()))
     })
-    .await?;
-    let Some(documents) = documents else {
-        return Ok(None);
-    };
-    #[cfg(target_os = "macos")]
-    let Some(documents) = converted(documents, stop, deadline).await? else {
-        return Ok(None);
-    };
-    Ok(choose(documents.user.as_deref(), &documents.managed))
+    .await
 }
 
-fn collect(profile: &Path, fixture: Option<&Path>) -> Option<Documents> {
-    let mut budget = MAX_TOTAL;
+/// Read every source under one budget, then decide.
+fn effective(profile: &Path, fixture: Option<&Path>) -> Option<&'static str> {
+    let mut budget = Budget::default();
     let user = read_document(&profile.join("settings.json"), &mut budget).ok()?;
-    let managed = managed_sources(profile, fixture).ok()?;
-    Some(Documents {
-        user,
-        managed: managed.documents,
-        #[cfg(target_os = "macos")]
-        preferences: managed.preferences,
-    })
-}
-
-/// Add the preference files to the managed documents, or None when one of them
-/// cannot be converted.
-#[cfg(target_os = "macos")]
-async fn converted(
-    mut documents: Documents,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<Option<Documents>, Failure> {
-    let unread = || Failure::new("core_error", "The preferences could not be read.");
-    for preferences in std::mem::take(&mut documents.preferences) {
-        match property_list(preferences, stop, deadline).await {
-            Ok(json) => documents.managed.push(json),
-            Err(error) => {
-                let error = stage_failure(error, unread());
-                return if error.code == "core_error" {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
-        }
-    }
-    Ok(Some(documents))
-}
-
-/// A property list as JSON, converted by the system tool in the contained tree.
-#[cfg(target_os = "macos")]
-async fn property_list(
-    input: Vec<u8>,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<Vec<u8>, Failure> {
-    use crate::process::{self, Invocation, RecordMode, Reply};
-
-    let argv = ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", "-"].map(Into::into);
-    let mut json = Vec::new();
-    let exit = process::run_child_in(
-        Invocation {
-            argv: &argv,
-            cwd: Path::new("/"),
-            input,
-            interactive: false,
-            records: RecordMode::Text,
-            label: hook_label!("channel-preferences"),
-        },
-        &mut |record: &[u8]| {
-            json.extend_from_slice(record);
-            Ok(Reply::Nothing)
-        },
-        stop,
-        deadline,
-        None::<&mut fn()>,
-        Vec::new(),
-        std::convert::identity,
-    )
-    .await;
-    process::settle_orphans(deadline).await?;
-    let exit = exit
-        .and_then(|exit| exit.complete())
-        .map_err(|error| error.into_failure())?;
-    if exit.code != 0 {
-        return Err(Failure::new("core_error", "The preferences could not be read."));
-    }
-    Ok(json)
+    let managed = managed_sources(profile, fixture, &mut budget).ok()?;
+    choose(user.as_deref(), &managed)
 }
 
 /// A managed value wins over the user's own, and managed values must agree.
@@ -171,10 +82,7 @@ mod tests {
         let managed = root.path().join("policy");
         fs::create_dir_all(managed.join("managed-settings.d")).unwrap();
         fs::create_dir_all(&profile).unwrap();
-        let channel = || {
-            let documents = collect(&profile, Some(root.path()))?;
-            choose(documents.user.as_deref(), &documents.managed)
-        };
+        let channel = || effective(&profile, Some(root.path()));
         let set = |path: PathBuf, text: &str| fs::write(path, text).unwrap();
         let user = profile.join("settings.json");
         let base = managed.join("managed-settings.json");
@@ -218,7 +126,7 @@ mod tests {
         let policy = root.path().join("policy");
         fs::create_dir_all(&profile).unwrap();
         fs::create_dir_all(&policy).unwrap();
-        let readable = || collect(&profile, Some(root.path())).is_some();
+        let readable = || effective(&profile, Some(root.path())).is_some();
         assert!(readable());
         for source in [profile.join("settings.json"), policy.join("managed-settings.json")] {
             fs::write(&source, "").unwrap();
@@ -245,7 +153,7 @@ mod tests {
         let root = TemporaryDirectory::new().unwrap();
         let fragments = root.path().join("policy/managed-settings.d");
         fs::create_dir_all(&fragments).unwrap();
-        let readable = || collect(root.path(), Some(root.path())).is_some();
+        let readable = || effective(root.path(), Some(root.path())).is_some();
         for index in 0..300 {
             fs::write(fragments.join(format!("{index}.json")), "{}").unwrap();
         }
@@ -271,16 +179,59 @@ mod tests {
         assert_eq!(crate::trust::registry_text(&[0xd800, 0]), None);
     }
 
+    #[test]
+    fn all_sources_share_one_budget() {
+        let root = TemporaryDirectory::new().unwrap();
+        let (profile, policy) = (root.path().join("profile"), root.path().join("policy"));
+        fs::create_dir_all(policy.join("managed-settings.d")).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        let readable = || effective(&profile, Some(root.path())).is_some();
+        let large = format!("{{}}{}", " ".repeat(1_000_000));
+        // Eight fragments fit alone, but not together with the user's own file.
+        for index in 0..8 {
+            fs::write(policy.join(format!("managed-settings.d/{index}.json")), &large).unwrap();
+        }
+        assert!(readable());
+        fs::write(profile.join("settings.json"), &large).unwrap();
+        assert!(!readable());
+        fs::remove_dir_all(policy.join("managed-settings.d")).unwrap();
+        fs::create_dir(policy.join("managed-settings.d")).unwrap();
+        // The entries count across sources as well.
+        for index in 0..256 {
+            fs::write(policy.join(format!("managed-settings.d/{index}.json")), "{}").unwrap();
+        }
+        assert!(!readable());
+        fs::remove_file(profile.join("settings.json")).unwrap();
+        assert!(readable());
+    }
+
     #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn a_preference_file_is_converted_in_the_contained_tree() {
-        crate::process::start_test_spawner();
-        let (_handle, stop) = crate::process::stop_channel();
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let list = br#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>autoUpdatesChannel</key><string>stable</string></dict></plist>"#;
-        let json = property_list(list.to_vec(), &stop, deadline).await.unwrap();
-        assert_eq!(setting(&json), Some(Some("stable")));
-        assert!(property_list(b"not a list {".to_vec(), &stop, deadline).await.is_err());
+    #[test]
+    fn preferences_are_converted_and_their_output_counts() {
+        let root = TemporaryDirectory::new().unwrap();
+        let preferences = root.path().join("managed-preferences");
+        fs::create_dir_all(&preferences).unwrap();
+        let list = preferences.join("com.anthropic.claudecode.plist");
+        let effective = || effective(root.path(), Some(root.path()));
+        let plist = |body: &str| {
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{body}</dict></plist>"#)
+        };
+        let stable = "<key>autoUpdatesChannel</key><string>stable</string>";
+        fs::write(&list, plist(stable)).unwrap();
+        assert_eq!(effective(), Some("stable"));
+        // The list and its JSON output both count against what is left.
+        let padding = "a".repeat(250_000);
+        fs::write(&list, plist(&format!("{stable}<key>a</key><string>{padding}</string>"))).unwrap();
+        assert_eq!(effective(), Some("stable"));
+        let fragments = root.path().join("policy/managed-settings.d");
+        fs::create_dir_all(&fragments).unwrap();
+        let large = format!("{{}}{}", " ".repeat(1_000_000));
+        for index in 0..8 {
+            fs::write(fragments.join(format!("{index}.json")), &large).unwrap();
+        }
+        assert_eq!(effective(), None);
+        fs::remove_dir_all(&fragments).unwrap();
+        fs::write(&list, "not a list {").unwrap();
+        assert_eq!(effective(), None);
     }
 }

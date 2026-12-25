@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_cli::screen::{MAX_FILE, MAX_TOTAL, claude::parse, json_entries};
+use crate::user_cli::screen::{MAX_FILE, MAX_PATHS, MAX_TOTAL, claude::parse, json_entries};
 use crate::providers::claude_session::configured::Sources;
 use std::io;
 
@@ -217,22 +217,38 @@ fn hides_windows_policy(fixture: Option<&Path>) -> bool {
     fixture.is_none() && crate::providers::codex_app_server::trust::detect_wsl(&[]) != Some(false)
 }
 
-/// The managed sources that apply to one profile, unjudged.
-pub(crate) struct ManagedSources {
-    /// JSON settings documents.
-    pub(crate) documents: Vec<Vec<u8>>,
-    /// Preference files, still in their property list form.
-    #[cfg(target_os = "macos")]
-    pub(crate) preferences: Vec<Vec<u8>>,
+/// What all sources of one read may take together: bytes and entries.
+pub(crate) struct Budget {
+    bytes: usize,
+    entries: usize,
 }
 
-/// Every managed settings source that applies to `profile`, read without the
-/// trust screen's judgment of its keys. An error means a source exists, or may
-/// exist, that could not be read.
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: MAX_TOTAL,
+            entries: MAX_PATHS,
+        }
+    }
+}
+
+impl Budget {
+    fn take(&mut self, bytes: usize) -> io::Result<()> {
+        let over = || io::Error::from(io::ErrorKind::InvalidData);
+        self.entries = self.entries.checked_sub(1).ok_or_else(over)?;
+        self.bytes = self.bytes.checked_sub(bytes).ok_or_else(over)?;
+        Ok(())
+    }
+}
+
+/// Every managed settings source that applies to `profile` as a JSON document,
+/// read without the trust screen's judgment of its keys. An error means a
+/// source exists, or may exist, that could not be read.
 pub(crate) fn managed_sources(
     profile: &Path,
     fixture: Option<&Path>,
-) -> io::Result<ManagedSources> {
+    budget: &mut Budget,
+) -> io::Result<Vec<Vec<u8>>> {
     let unread = || io::Error::from(io::ErrorKind::PermissionDenied);
     #[cfg(not(any(windows, target_os = "macos")))]
     if hides_windows_policy(fixture) {
@@ -251,38 +267,35 @@ pub(crate) fn managed_sources(
     if fragments.symlink_metadata().is_ok() && fragments.metadata().is_err() {
         return Err(unread());
     }
-    #[allow(unused_mut)]
-    let mut sources = ManagedSources {
-        documents: Vec::new(),
-        #[cfg(target_os = "macos")]
-        preferences: Vec::new(),
-    };
-    let mut budget = MAX_TOTAL;
+    let mut documents = Vec::new();
     for path in paths {
-        sources.documents.extend(read_document(&path, &mut budget)?);
+        documents.extend(read_document(&path, budget)?);
     }
     #[cfg(target_os = "macos")]
     for path in preference_paths(fixture).map_err(|_| unread())? {
-        sources.preferences.extend(read_document(&path, &mut budget)?);
+        if let Some(list) = read_document(&path, budget)? {
+            let json = plist_json(&list).map_err(|_| unread())?;
+            budget.take(json.len())?;
+            documents.push(json);
+        }
     }
     #[cfg(windows)]
     if fixture.is_none() {
         use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            sources.documents.extend(
-                registry_settings(hive)
-                    .map_err(|_| unread())?
-                    .map(String::into_bytes),
-            );
+            if let Some(text) = registry_settings(hive).map_err(|_| unread())? {
+                budget.take(text.len())?;
+                documents.push(text.into_bytes());
+            }
         }
     }
-    Ok(sources)
+    Ok(documents)
 }
 
 /// One bounded settings file as the CLI would read it, None when nothing is
 /// there. An empty file and a dangling link are errors. Links are followed;
 /// owner and mode are not judged.
-pub(crate) fn read_document(path: &Path, budget: &mut usize) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_document(path: &Path, budget: &mut Budget) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read;
 
     match path.symlink_metadata() {
@@ -290,16 +303,15 @@ pub(crate) fn read_document(path: &Path, budget: &mut usize) -> io::Result<Optio
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
-    let limit = MAX_FILE.min(*budget);
     let mut bytes = Vec::new();
     if std::fs::metadata(path)?.is_file() {
         std::fs::File::open(path)?
-            .take(limit as u64 + 1)
+            .take(MAX_FILE.min(budget.bytes) as u64 + 1)
             .read_to_end(&mut bytes)?;
     }
-    if bytes.is_empty() || bytes.len() > limit {
+    if bytes.is_empty() || bytes.len() > MAX_FILE {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    *budget -= bytes.len();
+    budget.take(bytes.len())?;
     Ok(Some(bytes))
 }

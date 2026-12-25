@@ -20,7 +20,7 @@ use tokio::time::{Duration, Instant};
 
 pub(crate) const MAX_FILE: usize = 1_048_576;
 pub(crate) const MAX_TOTAL: usize = 8 * MAX_FILE;
-const MAX_PATHS: usize = 256;
+pub(crate) const MAX_PATHS: usize = 256;
 const MAX_ANCESTORS: usize = 128;
 pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 type Result<T> = std::result::Result<T, Failure>;
