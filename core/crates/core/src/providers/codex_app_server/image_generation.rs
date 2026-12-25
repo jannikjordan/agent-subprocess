@@ -1,15 +1,21 @@
 //! Image generation on a thread without environments. User tools are switched
 //! off and Codex confirms that before the prompt goes out. The image bytes
-//! arrive in the item and are staged for the caller.
+//! arrive in the item and are staged for the caller. Template images go into
+//! the thread first, the way image input sends its images.
 
 use super::adapter::typed_turn_failure;
 use super::held::{Call, HeldTurn, Rejected, Route};
+use super::images::{IMAGE_PINS, Images};
 use super::rpc::RemoteError;
 use crate::artifacts::Staging;
 use crate::failure::Failure;
-use crate::image_input::validator::{OUTPUT, base64};
+use crate::image_input::Image;
+use crate::image_input::validator::{Media, OUTPUT, base64};
 use crate::providers::{Launch, codex_app_server_launch, codex_image_generation_settings};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
@@ -19,6 +25,10 @@ pub(crate) const TOOL: &str = "image_generation";
 pub(crate) const RECORD_LIMIT: usize = 48 * 1024 * 1024;
 const MAX_IMAGES: usize = 10;
 const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+/// Template images need Codex's raw events, and one of them can repeat every
+/// image the run made.
+const RAW_RECORD_LIMIT: usize = MAX_TOTAL_BYTES.div_ceil(3) * 4 + 16 * 1024 * 1024;
+const RAW_ITEM: &str = "rawResponseItem/completed";
 const MAX_STATUS_PAGES: usize = 20;
 const TOOL_ITEM: &str = "imageGeneration";
 /// The limits Codex names for images.
@@ -28,9 +38,14 @@ Create only what was asked. Use no other tool and ask nothing back.";
 
 const NOT_SENT: &str = "The prompt was not sent.";
 
-/// The App Server launch in the private folder `cwd`.
-pub(crate) fn launch(cwd: &str) -> Launch {
-    codex_app_server_launch(&codex_image_generation_settings(cwd))
+/// The App Server launch in the private folder `cwd`. Template images also
+/// need the values that keep image input intact.
+pub(crate) fn launch(cwd: &str, templates: bool) -> Launch {
+    let mut settings = codex_image_generation_settings(cwd);
+    if templates {
+        settings.extend(IMAGE_PINS.map(str::to_owned));
+    }
+    codex_app_server_launch(&settings)
 }
 
 /// The features that Codex has to report, taken from the launch itself, so
@@ -124,6 +139,8 @@ enum Step {
     Features,
     /// The cursors seen so far and the servers listed.
     Servers { cursors: HashSet<String>, listed: HashSet<(String, Option<String>)> },
+    /// The template images are on their way into the thread.
+    Templates,
     Ready,
 }
 
@@ -136,6 +153,7 @@ pub(crate) struct Generation {
     servers: Vec<String>,
     step: Step,
     thread: String,
+    templates: Option<Images>,
     destination: PathBuf,
     staging: Option<Staging>,
     total_bytes: usize,
@@ -155,6 +173,7 @@ pub(crate) fn held_turn(
     prompt: &str,
     private: &str,
     destination: &Path,
+    templates: Option<(&[Image], &[Media])>,
 ) -> HeldTurn<Generation> {
     let settings = codex_image_generation_settings(private);
     HeldTurn::new(plan, selection, prompt, Generation {
@@ -164,6 +183,7 @@ pub(crate) fn held_turn(
         servers: Vec::new(),
         step: Step::Features,
         thread: String::new(),
+        templates: templates.map(|(images, media)| Images::new(images, media)),
         destination: destination.to_owned(),
         staging: None,
         total_bytes: 0,
@@ -176,6 +196,10 @@ pub(crate) fn held_turn(
 }
 
 impl Generation {
+    pub(crate) fn record_limit(&self) -> usize {
+        if self.templates.is_some() { RAW_RECORD_LIMIT } else { RECORD_LIMIT }
+    }
+
     /// Whether a finished turn has images to publish.
     pub(crate) fn outcome(&mut self, staged: bool) -> Result<(), Failure> {
         if let Some(failure) = self.broken.take() {
@@ -338,7 +362,10 @@ impl Route for Generation {
     }
 
     fn too_late(&self) -> Failure {
-        missing_capability("Codex was not ready in time. The prompt was not sent.")
+        match &self.templates {
+            Some(templates) => templates.too_late(),
+            None => missing_capability("Codex was not ready in time. The prompt was not sent."),
+        }
     }
 
     fn rejected(&self, request: Rejected, _: &RemoteError) -> Failure {
@@ -371,7 +398,7 @@ impl Route for Generation {
         missing_capability("Codex returned an invalid model list. The prompt was not sent.")
     }
 
-    fn thread_settings(&mut self, params: &mut Value) -> &'static str {
+    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str> {
         params["config"]["tools"] = json!({
             "image_generation":{"storage":"workspace"},
             "experimental_request_user_input":{"enabled":false},
@@ -383,8 +410,15 @@ impl Route for Generation {
                 .map(|name| (name.clone(), json!({"enabled":false})))
                 .collect::<Map<_, _>>());
         }
+        let Some(templates) = &self.templates else {
+            self.asked = params.clone();
+            return INSTRUCTIONS.into();
+        };
+        params["experimentalRawEvents"] = json!(true);
         self.asked = params.clone();
-        INSTRUCTIONS
+        let count = templates.count();
+        format!("{INSTRUCTIONS} The conversation holds exactly {count} template images. \
+            Pass num_last_images_to_include={count} to the image generation tool.").into()
     }
 
     fn attest(&self, opened: &Value) -> Result<(), Failure> {
@@ -411,20 +445,37 @@ impl Route for Generation {
             self.step = Step::Servers { cursors: HashSet::new(), listed: HashSet::new() };
             return Ok(Some(self.server_page(None)));
         }
-        let next = self.check_servers(result)?;
-        if next.is_none() {
+        if matches!(self.step, Step::Templates) {
             self.step = Step::Ready;
+            return match &mut self.templates {
+                Some(templates) => templates.reply(result),
+                None => Ok(None),
+            };
         }
-        Ok(next)
+        let next = self.check_servers(result)?;
+        if next.is_some() {
+            return Ok(next);
+        }
+        // The images go only into a thread that passed every check.
+        match &mut self.templates {
+            Some(templates) => {
+                self.step = Step::Templates;
+                Ok(Some(templates.first_step(&self.thread)))
+            }
+            None => {
+                self.step = Step::Ready;
+                Ok(None)
+            }
+        }
     }
 
     fn ready(&self) -> bool {
-        matches!(self.step, Step::Ready)
+        matches!(self.step, Step::Ready) && self.templates.as_ref().is_none_or(Images::ready)
     }
 
     fn notification(
         &mut self,
-        _: &str,
+        thread: &str,
         method: &str,
         params: &Value,
         released: bool,
@@ -446,8 +497,25 @@ impl Route for Generation {
             }
             "turn/started" if !released => Err(not_isolated(
                 "Codex started a turn before the checks. The prompt was not sent.")),
-            _ => Ok(()),
+            _ => match &mut self.templates {
+                Some(templates) => templates.notification(thread, method, params, released),
+                None => Ok(()),
+            },
         }
+    }
+
+    /// Raw events repeat every tool result. They never carry an image of this
+    /// run, so their content is skipped.
+    fn unread(&self, record: &[u8]) -> bool {
+        #[derive(Deserialize)]
+        struct Head {
+            method: Option<String>,
+            id: Option<IgnoredAny>,
+        }
+        self.templates.is_some()
+            && serde_json::from_slice::<Head>(record).is_ok_and(|head| {
+                head.id.is_none() && head.method.as_deref() == Some(RAW_ITEM)
+            })
     }
 
     fn takes(&self, kind: Option<&str>) -> bool {
@@ -547,7 +615,7 @@ mod tests {
 
     fn route() -> Generation {
         let folder = std::path::Path::new("unused");
-        held_turn("plus".into(), (None, None), "", "/private", folder).route
+        held_turn("plus".into(), (None, None), "", "/private", folder, None).route
     }
 
     /// The configuration as Codex echoes it, built from the hand-written list.
@@ -606,7 +674,7 @@ mod tests {
     fn one_image_has_a_byte_limit() {
         let folder = crate::platform::TemporaryDirectory::for_test();
         for (bytes, accepted) in [(OUTPUT.max_bytes, true), (OUTPUT.max_bytes + 1, false)] {
-            let mut route = held_turn("plus".into(), (None, None), "", "/private", folder.path()).route;
+            let mut route = held_turn("plus".into(), (None, None), "", "/private", folder.path(), None).route;
             // Zero bytes, encoded.
             let mut data = "A".repeat(bytes / 3 * 4);
             data.push_str(["", "AA==", "AAA="][bytes % 3]);
@@ -618,7 +686,7 @@ mod tests {
     #[test]
     fn the_images_of_a_run_share_one_byte_limit() {
         let folder = crate::platform::TemporaryDirectory::for_test();
-        let mut route = held_turn("plus".into(), (None, None), "", "/private", folder.path()).route;
+        let mut route = held_turn("plus".into(), (None, None), "", "/private", folder.path(), None).route;
         route.total_bytes = MAX_TOTAL_BYTES - 3;
         let image = json!({"result":"AAAA"});
         assert!(route.stage(&image).is_ok());

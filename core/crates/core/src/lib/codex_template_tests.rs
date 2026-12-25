@@ -1,0 +1,99 @@
+//! Image generation with template images. They go into the thread before the
+//! prompt, and Codex's raw events are only used to confirm them.
+
+use super::*;
+use crate::providers::codex_app_server::held::Route;
+use crate::providers::codex_app_server::image_generation::{held_turn, launch};
+use std::path::Path;
+use crate::providers::{codex_app_server_launch, codex_image_generation_settings};
+
+/// The raw event of an image that a tool call returned.
+fn raw_result(result: Value) -> Value {
+    emitted(raw(THREAD, json!({"type":"image_generation_call", "id":"i1", "status":"completed", "result":result})))
+}
+
+fn templates(data: &[&'static str]) -> Gen {
+    Gen { templates: data.to_vec(), ..Gen::default() }
+}
+
+#[test]
+fn codex_generation_pins_image_input_only_for_templates() {
+    let args = |launch: crate::providers::Launch| launch.argv().cloned().collect::<Vec<_>>();
+    let plain = args(codex_app_server_launch(&codex_image_generation_settings("/private")));
+    assert_eq!(args(launch("/private", false)), plain);
+    let with = args(launch("/private", true));
+    assert!(with.iter().any(|arg| arg == IMAGE_PIN) && !plain.iter().any(|arg| arg == IMAGE_PIN));
+}
+
+/// Without this a tool output that repeats every image would be decoded.
+#[test]
+fn codex_generation_leaves_raw_events_unread_only_with_templates() {
+    let folder = Path::new("/synthetic");
+    let raw = br#"{"method":"rawResponseItem/completed","params":{"item":{}}}"#;
+    let request = br#"{"id":1,"method":"rawResponseItem/completed","params":{}}"#;
+    let other = br#"{"method":"item/completed","params":{}}"#;
+    let none = (&[] as &[_], &[] as &[_]);
+    let with = held_turn("plus".into(), (None, None), "", "/private", folder, Some(none)).route;
+    assert!(with.unread(raw) && !with.unread(request) && !with.unread(other));
+    let without = held_turn("plus".into(), (None, None), "", "/private", folder, None).route;
+    assert!(!without.unread(raw));
+}
+
+#[tokio::test]
+async fn codex_generation_sends_the_templates_before_the_prompt_in_order() {
+    for data in [&["AAAA"][..], &["AAAA", "AAAB", "AAAC"]] {
+        let outcome = templates(data).run().await;
+        outcome.published("templates", 1);
+        assert_eq!(outcome.sent("thread/inject_items"), 1);
+        assert_eq!(outcome.sent("turn/start"), 1);
+    }
+}
+
+#[tokio::test]
+async fn codex_generation_refuses_templates_that_codex_did_not_keep() {
+    let both = ["AAAA", "AAAB"];
+    let cases = [
+        ("swapped", vec![part("AAAB"), part("AAAA")]),
+        ("one dropped", vec![part("AAAA")]),
+        ("replaced by text", vec![part("AAAA"), placeholder()]),
+    ];
+    for (name, parts) in cases {
+        let server = Gen { recorded: Some(vec![kept(parts), respond(8, json!({}))]), ..templates(&both) };
+        let outcome = server.run().await;
+        outcome.failed(name, "unsupported_input", "");
+        assert_eq!(outcome.sent("turn/start"), 0, "{name}");
+    }
+
+    let silent = Gen { recorded: Some(vec![respond(8, json!({})), json!({"sleep_ms":20_000})]), ..templates(&both) };
+    let outcome = TEST_ACCEPTANCE_LIMIT.scope(Duration::from_secs(3), silent.run()).await;
+    outcome.failed("no record", "unsupported_input", "");
+    assert!(outcome.result["error"]["message"].as_str().unwrap().contains("did not confirm the images"));
+    assert_eq!(outcome.sent("turn/start"), 0);
+}
+
+#[tokio::test]
+async fn codex_generation_refuses_bad_templates_and_failed_checks_before_sending_them() {
+    let outcome = templates(&["AAAA"])
+        .run_with(|request, _| request, |_| vec![json!({"read_stdin":{}}), json!({"exit":3})], |_, _| ready(()))
+        .await;
+    outcome.failed("invalid template", "invalid_request", "");
+    // Only the media check ran, no Codex process.
+    assert!(outcome.observations.iter().all(|row| row["kind"] == "run"));
+
+    let mut server = templates(&["AAAA"]);
+    server.features["data"][0]["enabled"] = json!("false");
+    let outcome = server.run().await;
+    outcome.refused("feature check", "tools_not_isolated");
+    assert_eq!(outcome.sent("thread/inject_items"), 0);
+}
+
+#[tokio::test]
+async fn codex_generation_skips_raw_events_and_takes_no_image_from_them() {
+    let repeated = json!({"$repeat":"a", "count":13 * 1024 * 1024});
+    let large = raw_result(json!([repeated, repeated, repeated, repeated]));
+    let server = Gen { turn: turn(vec![large, image("i1", json!({}))]), ..templates(&["AAAA"]) };
+    server.run().await.published("raw record above the item limit", 1);
+
+    let only_raw = Gen { turn: turn(vec![raw_result(json!(DATA))]), ..templates(&["AAAA"]) };
+    only_raw.run().await.failed("no typed item", "image_generation_failed", "no_image");
+}

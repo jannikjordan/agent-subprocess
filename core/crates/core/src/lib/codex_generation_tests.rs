@@ -4,6 +4,9 @@
 use super::*;
 use crate::providers::codex_app_server::image_generation::{MANDATORY_CONFIG, MANDATORY_FEATURES};
 
+#[path = "codex_template_tests.rs"]
+mod templates;
+
 const PIN: &str = "features.image_generation=true";
 /// "AAAA" and "AAAB" are any bytes: the helper of these tests accepts them.
 const DATA: &str = "AAAA";
@@ -84,6 +87,10 @@ struct Gen {
     held: Vec<Value>,
     turn: Vec<Value>,
     exit_code: i32,
+    /// The template images of the request, and what Codex answers to them.
+    /// Without an answer of its own, Codex records them as sent.
+    templates: Vec<&'static str>,
+    recorded: Option<Vec<Value>>,
     /// A script a test changed itself.
     replaced: Option<Vec<Value>>,
 }
@@ -104,6 +111,8 @@ impl Default for Gen {
             held: Vec::new(),
             turn: turn(vec![started_image("i1"), image("i1", json!({}))]),
             exit_code: 0,
+            templates: Vec::new(),
+            recorded: None,
             replaced: None,
         }
     }
@@ -125,8 +134,21 @@ impl Gen {
     }
 
     fn script(&self) -> Vec<Value> {
-        let instructions = "Create the image the user asks for with the image generation tool. \
-            Create only what was asked. Use no other tool and ask nothing back.";
+        let mut instructions = "Create the image the user asks for with the image generation tool. \
+            Create only what was asked. Use no other tool and ask nothing back.".to_owned();
+        let count = self.templates.len();
+        if count > 0 {
+            instructions += &format!(" The conversation holds exactly {count} template images. \
+                Pass num_last_images_to_include={count} to the image generation tool.");
+        }
+        let mut thread = json!({
+            "ephemeral":true, "environments":[], "sandbox":"read-only", "approvalPolicy":"never",
+            "modelProvider":"openai", "model":"gpt-vision", "config":self.thread_config,
+            "baseInstructions":instructions, "developerInstructions":instructions,
+        });
+        if count > 0 {
+            thread["experimentalRawEvents"] = json!(true);
+        }
         let mut script = vec![
             json!({"expect":{"id":1, "method":"initialize"}}),
             respond(1, json!({})),
@@ -138,11 +160,7 @@ impl Gen {
             respond(3, self.config.clone()),
             expect(4, "model/list", json!({"limit":50, "cursor":null, "includeHidden":true})),
             respond(4, self.models.clone()),
-            expect(5, "thread/start", json!({
-                "ephemeral":true, "environments":[], "sandbox":"read-only", "approvalPolicy":"never",
-                "modelProvider":"openai", "model":"gpt-vision", "config":self.thread_config,
-                "baseInstructions":instructions, "developerInstructions":instructions,
-            })),
+            expect(5, "thread/start", thread),
             respond(5, self.opened.clone()),
             expect(6, "experimentalFeature/list", json!({"threadId":THREAD, "names":names(), "limit":100})),
             respond(6, self.features.clone()),
@@ -158,6 +176,18 @@ impl Gen {
             }
             script.push(respond(id, page.clone()));
             cursor = page["nextCursor"].clone();
+            id += 1;
+        }
+        if count > 0 {
+            let content: Vec<_> = self.templates.iter().map(|data| {
+                json!({"type":"input_image", "image_url":format!("data:image/png;base64,{data}")})
+            }).collect();
+            script.push(json!({"expect":{"id":id, "method":"thread/inject_items", "params":{"threadId":THREAD,
+                "items":[{"type":"message", "role":"user", "content":content}]}},
+                "capture":{"item":"/params/items/0/id"}}));
+            script.extend(self.recorded.clone().unwrap_or_else(|| {
+                vec![kept(self.templates.iter().map(|data| part(data)).collect()), respond(id, json!({}))]
+            }));
             id += 1;
         }
         script.push(expect(id, "turn/start", json!({"threadId":THREAD, "input":[{"type":"text", "text":PROMPT}]})));
@@ -184,11 +214,13 @@ impl Gen {
         let mut request = fake.request(None, Permission::PromptOnly);
         request.selection = ModelSelection { model: Some("gpt-vision".to_owned()), effort: Some("low".to_owned()) };
         request.artifact_dir = Some(artifacts.to_str().unwrap().to_owned());
+        request.images = self.templates.iter().map(|data| Image { data: (*data).to_owned() }).collect();
         (fake, request, artifacts)
     }
 
     async fn run(&self) -> Generated {
-        self.run_with(|request, _| request, |_| vec![json!({"read_stdin":{}}), json!({"emit":["image/png"]})],
+        let media = vec!["image/png"; self.templates.len().max(1)];
+        self.run_with(|request, _| request, |_| vec![json!({"read_stdin":{}}), json!({"emit":media})],
             |_, _| ready(())).await
     }
 

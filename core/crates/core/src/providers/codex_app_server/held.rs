@@ -17,6 +17,7 @@ use crate::process::{Reply, Stop, check_deadline};
 use crate::providers::CodexTurnAnswer;
 use crate::run_usage::{RunUsage, ThreadUsage, Totals};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, atomic::AtomicBool};
@@ -65,7 +66,7 @@ pub(crate) trait Route {
         Ok(())
     }
     /// The instructions and the settings of `thread/start` beyond the common ones.
-    fn thread_settings(&mut self, params: &mut Value) -> &'static str;
+    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str>;
     /// The route's own check of the opened thread, before the common one.
     fn attest(&self, _opened: &Value) -> Result<(), Failure> {
         Ok(())
@@ -86,6 +87,10 @@ pub(crate) trait Route {
         params: &Value,
         released: bool,
     ) -> Result<(), Failure>;
+    /// Whether a record of the released turn is dropped without reading it.
+    fn unread(&self, _record: &[u8]) -> bool {
+        false
+    }
     /// Whether the route handles this kind of item itself.
     fn takes(&self, _kind: Option<&str>) -> bool {
         false
@@ -213,6 +218,9 @@ impl<R: Route> HeldTurn<R> {
         check_deadline(deadline)?;
         if self.stage == Stage::Expired {
             return Err(self.route.too_late());
+        }
+        if self.released() && self.route.unread(record) {
+            return Ok(Reply::Nothing);
         }
         let message = Message::decode(record).ok_or_else(unexpected_response)?;
         account_drift(&self.plan, &message)?;

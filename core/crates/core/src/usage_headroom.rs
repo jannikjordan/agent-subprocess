@@ -70,11 +70,16 @@ impl Guard {
     }
 
     pub(crate) fn eligible(request: &RunFrame) -> bool {
+        Self::fresh_restricted(request) && !request.uses_native_tools()
+    }
+
+    /// A fresh ephemeral `prompt_only` run without other opt-ins, apart from
+    /// native tools.
+    pub(crate) fn fresh_restricted(request: &RunFrame) -> bool {
         request.permissions == "prompt_only"
             && !request.persistent
             && request.resume_session_id.is_none()
             && request.app_tools.is_none()
-            && !request.uses_native_tools()
             && request.max_turns.is_none()
             && request.output_schema.is_none()
             && request.reports.is_none()
