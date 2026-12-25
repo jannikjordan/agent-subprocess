@@ -1356,9 +1356,7 @@ impl<'a> Connection<'a> {
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
                 self.held.remove(id);
-                self.early.take_all(|_, held| {
-                    matches!(held, agents::Held::Request(request) if request["request_id"] == id)
-                });
+                self.discard_held_request(id);
                 for id in self
                     .events
                     .withdraw_requests(self.settings.generation, |request| request == id)
@@ -1814,8 +1812,10 @@ impl<'a> Connection<'a> {
             .events
             .replace_request(self.settings.generation, &id)
             .await?;
+        // One replacement covers a published, an unattested and a waiting request.
         self.held.remove(&id);
         self.pending.remove(&id);
+        self.discard_held_request(&id);
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
@@ -1829,10 +1829,13 @@ impl<'a> Connection<'a> {
             return self.refuse_unsupported(&id, &method).await;
         };
         let children = self.settings.child_requests;
-        let agent = data["agent_id"]
+        let tracked = data["agent_id"]
             .as_str()
-            .filter(|_| children != ChildRequests::AsBefore && self.tracks_agents())
+            .filter(|_| self.tracks_agents())
             .map(str::to_owned);
+        let agent = tracked
+            .clone()
+            .filter(|_| children != ChildRequests::AsBefore);
         // Only the main agent can leave plan mode.
         if agent.is_some() && tool == "ExitPlanMode" {
             return self.refuse_unsupported(&id, "can_use_tool").await;
@@ -1865,9 +1868,16 @@ impl<'a> Connection<'a> {
                         _ => return Ok(()),
                     }
                 }
+                // Only the unrecorded agent and, without a policy, an app that
+                // cannot tell them apart get the open turn for another's work.
+                let own = tracked
+                    .as_deref()
+                    .filter(|_| detached.is_some() || self.events.has_policy())
+                    .and_then(|agent| self.events.agents(|agents| agents.turn_of(agent)));
                 let Some(turn) = self.turn.as_ref().filter(|turn| {
                     turn.outcome.is_none()
                         && turn.interrupt.is_none()
+                        && own.is_none_or(|own| own == turn.id)
                         && !self.events.grants_stopped(turn.id)
                 }) else {
                     return self.send(codec::deny(&id, None, false));

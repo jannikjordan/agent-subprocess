@@ -351,9 +351,8 @@ struct ProviderState {
     next_instance: u64,
     /// The latest user turn sent to the CLI.
     turns: u64,
-    /// The last user turn that ended. One runs at a time, so it and every
-    /// earlier one grant nothing.
-    ended_turn: u64,
+    /// The user turns that can still grant something.
+    open: std::collections::BTreeSet<u64>,
     /// Nothing is granted any more.
     revoked: bool,
     /// Which CLI it is: a Codex cancel ends one sub-agent only.
@@ -376,7 +375,7 @@ impl Default for ProviderState {
             writing: None,
             next_instance: 0,
             turns: 0,
-            ended_turn: 0,
+            open: Default::default(),
             revoked: false,
             provider: None,
             agents: agents::Agents::default(),
@@ -396,13 +395,13 @@ impl ProviderState {
         if turn == u64::MAX {
             self.revoked = true;
         } else {
-            self.ended_turn = self.ended_turn.max(turn);
+            self.open.remove(&turn);
         }
         self.approvals_changed.send_replace(());
     }
 
     fn turn_closed(&self, turn: u64) -> bool {
-        self.revoked || turn != u64::MAX && turn <= self.ended_turn
+        self.revoked || turn != u64::MAX && !self.open.contains(&turn)
     }
 
     /// An ended user turn grants nothing. A sub-agent's own request lasts as
@@ -435,10 +434,17 @@ impl ProviderState {
     /// ends before another reply can be written.
     fn end_authority(&mut self, key: &approval::Key) {
         match &key.owner {
-            Some(owner) if cancels_one(self.provider, key) => self.agents.revoke(owner.serial),
-            _ => self.revoke_agents(),
+            Some(owner) if cancels_one(self.provider, key) => {
+                self.agents.revoke(owner.serial);
+                self.stop_turn_grants(key);
+            }
+            // The whole tree ends, so no open turn grants anything either.
+            _ => {
+                self.revoke_agents();
+                self.open.clear();
+                self.approvals_changed.send_replace(());
+            }
         }
-        self.stop_turn_grants(key);
     }
 
     fn check_replacement(&self, matches: impl Fn(&approval::Key) -> bool) -> Result<()> {
@@ -536,7 +542,11 @@ impl ProviderEvents {
             test_hold: None,
             claim: Arc::new(WriterClaim::new(store, None)),
             events,
-            gate: Arc::new(Mutex::new(ProviderState::default())),
+            // Adapter tests send turns without the driver that opens them.
+            gate: Arc::new(Mutex::new(ProviderState {
+                open: (1..=8).collect(),
+                ..ProviderState::default()
+            })),
             approvals: Arc::new(Semaphore::new(4)),
             stop: crate::process::stop_channel().1,
             close: watch::channel(None).1,
@@ -866,6 +876,18 @@ impl ProviderEvents {
     /// Change the agent registry under the same gate as approval writes.
     pub(crate) fn agents<T>(&self, change: impl FnOnce(&mut agents::Agents) -> T) -> T {
         change(&mut self.gate.lock().unwrap().agents)
+    }
+
+    /// Whether the driver set an automatic approval policy.
+    pub(crate) fn has_policy(&self) -> bool {
+        self.gate.lock().unwrap().policy.is_some()
+    }
+
+    /// The turn of an execution that a stop already covers: the one its record
+    /// names, or the latest when it names none.
+    pub(crate) fn stopped_turn(&self, named: Option<u64>) -> Option<u64> {
+        let state = self.gate.lock().unwrap();
+        Some(named.unwrap_or(state.turns)).filter(|turn| state.agents.stopped(*turn))
     }
 
     /// Report whether records wait that may still start an execution.
@@ -1995,6 +2017,7 @@ impl<'a> Session<'a> {
         };
         let id = self.turn_count + 1;
         state.turns = id;
+        state.open.insert(id);
         let deadline = self.request.turn.map(|seconds| deadline_after(seconds, Instant::now()));
         if self.request.app_tools.is_some() {
             state.app_turn_deadline = deadline.map(|by| (id, by));
@@ -3066,6 +3089,7 @@ mod tests {
             Instant::now(),
         );
         session.startup = None;
+        provider.gate.lock().unwrap().open.insert(1);
         session.turn = Some(Turn {
             id: 1,
             terminal: writer.turn_slot().unwrap(),
@@ -3579,6 +3603,35 @@ mod tests {
                     });
                 },
             );
+        }
+    }
+
+    #[test]
+    fn a_later_turn_never_closes_an_older_open_one() {
+        let (provider, _events) = ProviderEvents::for_test();
+        provider.stop_grants(2);
+        assert!(provider.grants_stopped(2) && !provider.grants_stopped(1));
+    }
+
+    #[test]
+    fn a_claude_cancel_of_a_child_ends_the_turn_grants_at_once() {
+        for (claude, closed) in [(true, true), (false, false)] {
+            let mut state = ProviderState {
+                provider: Some(if claude {
+                    Provider::Claude
+                } else {
+                    Provider::Codex
+                }),
+                ..ProviderState::default()
+            };
+            state.turns = 1;
+            state.open.insert(1);
+            let mut native = request("native");
+            assert!(state.agents.enter("child", agents::Parent::Main, 1));
+            state.agents.start("child", "one", 1);
+            native.key.owner = state.agents.owner("child", true);
+            state.end_authority(&native.key);
+            assert_eq!(state.turn_closed(1), closed, "claude: {claude}");
         }
     }
 

@@ -1114,7 +1114,7 @@ impl<'a> Connection<'a> {
                                     Some(Control::SetTitle(name)) => title = Some(name),
                                     // A sub-agent can still ask and be stopped.
                                     Some(Control::Approval(dispatch)) => self.reply(dispatch)?,
-                                    Some(Control::Interrupt(_)) => self.stop_agents()?,
+                                    Some(Control::Interrupt(_)) => self.interrupt_agents().await?,
                                     _ => return Err(unexpected_control().into()),
                                 },
                                 incoming = self.receive("before turn/start") => {
@@ -1158,10 +1158,10 @@ impl<'a> Connection<'a> {
                     Some(Control::Interrupt(id)) if self.drifted() && turn.is_none() => {
                         // Drift can stop a send before there is a native turn to interrupt.
                         self.events.send(ProviderEvent::Interrupted(id)).await?;
-                        self.stop_agents()?;
+                        self.interrupt_agents().await?;
                     }
                     // A stop with no running turn still covers the sub-agents.
-                    Some(Control::Interrupt(_)) => self.stop_agents()?,
+                    Some(Control::Interrupt(_)) => self.interrupt_agents().await?,
                     Some(Control::SetTitle(title)) => self.rename(title)?,
                     Some(Control::Approval(dispatch)) => self.reply(dispatch)?,
                     Some(Control::Close) | None => closing = true,
@@ -1204,7 +1204,7 @@ impl<'a> Connection<'a> {
                 }
             }
             // After the parent, so that a stop interrupts it first.
-            self.interrupt_agents()?;
+            self.interrupt_agents().await?;
             self.report_unresolved().await?;
         }
     }

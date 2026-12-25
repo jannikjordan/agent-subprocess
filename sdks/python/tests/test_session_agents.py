@@ -46,10 +46,24 @@ def task(subtype, **fields):
                      "session_id": CLAUDE_ID, "uuid": "00000000-0000-4000-8000-000000000077", **fields}}
 
 
-def claude_child_approval(request_id, **reply):
+def claude_child_approval(request_id, agent="task-1", **reply):
     steps = claude_approval(request_id, "Bash", BASH, **reply)
-    steps[0]["send"]["request"]["agent_id"] = "task-1"
+    steps[0]["send"]["request"]["agent_id"] = agent
     return steps
+
+
+def agent_call(call="toolu-1", **frame):
+    block = {"type": "tool_use", "id": call, "name": "Agent", "input": {}}
+    return native("claude.assistant", message={"content": [block]}, **frame)
+
+
+def started(call="toolu-1", **fields):
+    """The spawning call of the main agent and the start it names."""
+    return [agent_call(call), task("task_started", task_type="local_agent", tool_use_id=call, **fields)]
+
+
+ALLOW = {"behavior": "allow", "updatedInput": BASH}
+SECOND_RESULT = "00000000-0000-4000-8000-000000000009"
 
 
 class SubAgentSessionTest(sessions.NativeSessionCase):
@@ -134,7 +148,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     def claude_script(self, *steps):
         return claude_scenario(
             self.workspace, "manual", claude_input("First"), native("claude.system_init"),
-            task("task_started", task_type="local_agent"), native("claude.result"), *steps,
+            *started(), native("claude.result"), *steps,
         )
 
     @needs_debug_core
@@ -263,7 +277,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_policy_decides_child_requests_only_while_the_turn_is_open(self):
         script = claude_scenario(
             self.workspace, "manual", claude_input("First"), native("claude.system_init"),
-            task("task_started", task_type="local_agent"),
+            *started(),
             *claude_child_approval("during", **DENIAL), native("claude.result"),
             *claude_child_approval("after", **DENIAL), {"touch": "refused"},
             task("task_notification", status="completed"),
@@ -293,7 +307,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         unrecorded[0]["send"]["request"]["agent_id"] = "workflow-1"
         script = claude_scenario(
             self.workspace, "plan", claude_input("First"), native("claude.system_init"),
-            task("task_started", task_type="local_agent"), *plan, *unrecorded, native("claude.result"),
+            *started(), *plan, *unrecorded, native("claude.result"),
             task("task_notification", status="completed"), {"touch": "answered"},
         )
         async with self.client("claude", script) as client:
@@ -348,7 +362,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         def script():
             scenario = claude_scenario(
                 self.workspace, "manual", claude_input("First"), native("claude.system_init"),
-                task("task_started", task_type="local_agent"),
+                *started(),
                 *claude_child_approval("running", **DENIAL),
                 task("task_notification", status="completed"),
                 *claude_child_approval("ended", **DENIAL), native("claude.result"),
@@ -434,13 +448,12 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     @needs_debug_core
     async def test_claude_nested_agent_waits_for_its_parent(self):
-        nested = task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
-                      parent_task_id="task-1")
+        nested = started("toolu-2", task_id="task-2", run_id="run-2", parent_task_id="task-1")
         asks = claude_child_approval("nested", behavior="allow", updatedInput=BASH)
         asks[0]["send"]["request"]["agent_id"] = "task-2"
         script = claude_scenario(
             self.workspace, "manual", claude_input("First"), native("claude.system_init"),
-            nested, task("task_started", task_type="local_agent"), *asks,
+            *nested, *started(), *asks,
             task("task_notification", status="completed", task_id="task-2", run_id="run-2"),
             task("task_notification", status="completed"), native("claude.result"), {"touch": "answered"},
         )
@@ -455,6 +468,208 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 await self.written("answered")
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", error=None)
+
+    async def claude_session(self, client, **options):
+        session = await self.open(client, "claude", **options)
+        events = session.events()
+        await self.accepted(session.send("First"))
+        return session, events
+
+    async def ended(self, session, events):
+        await self.written("answered")
+        await self.accepted(session.close())
+        await self.terminal(events, "closed", error=None)
+
+    def claude_turns(self, *steps):
+        return claude_scenario(
+            self.workspace, "manual", claude_input("First"), native("claude.system_init"), *steps,
+            {"touch": "answered"},
+        )
+
+    @needs_debug_core
+    async def test_claude_start_without_a_recorded_call_serves_no_turn(self):
+        script = self.claude_turns(
+            task("task_started", task_type="local_agent"), *claude_child_approval("child", **ALLOW),
+            task("task_notification", status="completed"), native("claude.result"),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                request = await self.until(events, ApprovalRequest)
+                self.assertEqual((request.turn_id, request.agent_id is None), ("t0", False))
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_nested_start_keeps_the_turn_of_its_call(self):
+        nested_call = agent_call("toolu-2", agent_id="task-1", parent_tool_use_id="toolu-1")
+        script = self.claude_turns(
+            *started(), nested_call, native("claude.result"), claude_input("Second", CLAUDE_ID),
+            task("task_notification", status="completed"),
+            # The parent works for the second turn before the child's start arrives.
+            *started("toolu-3", run_id="run-3"),
+            task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
+                 tool_use_id="toolu-2", parent_task_id="task-1"),
+            *claude_child_approval("child", "task-2", **ALLOW),
+            native("claude.result", uuid=SECOND_RESULT),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                first = await self.until(events, TurnFinished, outcome="completed")
+                await self.accepted(session.send("Second"))
+                request = await self.until(events, ApprovalRequest)
+                self.assertEqual(request.turn_id, first.turn_id)
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_waiting_request_never_passes_as_unrecorded_once_its_start_arrived(self):
+        script = self.claude_turns(
+            task("task_started", task_type="local_agent", tool_use_id="missing"),
+            *claude_child_approval("child", **ALLOW)[:1], native("claude.result"),
+            *claude_child_approval("child", **ALLOW)[1:],
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                request = await self.until(events, ApprovalRequest)
+                self.assertEqual((request.turn_id, request.agent_id is None), ("t0", False))
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_agent_that_ends_before_it_is_placed_keeps_its_request(self):
+        script = self.claude_turns(
+            task("task_started", task_type="local_agent", tool_use_id="missing"),
+            claude_child_approval("child", behavior="deny")[0], task("task_notification", status="completed"),
+            native("claude.result"),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                request = await self.until(events, ApprovalRequest)
+                self.assertIsNotNone(request.agent_id)
+                await self.until(events, ApprovalResolved, reason="provider_withdrawn")
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_recycled_request_id_replaces_a_waiting_request(self):
+        later = claude_approval("same", "Bash", BASH, **ALLOW)
+        script = self.claude_turns(
+            claude_child_approval("same", behavior="deny")[0], *later, *started(),
+            task("task_notification", status="completed"), native("claude.result"),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                request = await self.until(events, ApprovalRequest)
+                self.assertIsNone(request.agent_id)
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.written("answered")
+                await self.accepted(session.close())
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
+
+    @needs_debug_core
+    async def test_claude_child_waits_for_a_parent_named_by_its_call(self):
+        nested_call = agent_call("toolu-2", parent_tool_use_id="toolu-1")
+        script = self.claude_turns(
+            agent_call(), nested_call,
+            task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
+                 tool_use_id="toolu-2"),
+            *claude_child_approval("child", "task-2", **ALLOW)[:1], {"wait_for_file": "parent"},
+            task("task_started", task_type="local_agent", tool_use_id="toolu-1"),
+            *claude_child_approval("child", "task-2", **ALLOW)[1:], native("claude.result"),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                asked = asyncio.ensure_future(self.until(events, ApprovalRequest))
+                done, _ = await asyncio.wait({asked}, timeout=1)
+                self.assertFalse(done)
+                (self.root / "parent").touch()
+                request = await asked
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_child_of_a_parent_that_never_appears_is_shown_after_the_wait(self):
+        script = self.claude_turns(
+            *started(parent_task_id="ghost"), *claude_child_approval("child", **ALLOW), native("claude.result"),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                request = await self.until(events, ApprovalRequest)
+                self.assertIsNotNone(request.agent_id)
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_policy_never_decides_for_a_child_of_an_ended_turn(self):
+        script = self.claude_turns(
+            *started(), native("claude.result"), claude_input("Second", CLAUDE_ID),
+            *claude_child_approval("old", **DENIAL), native("claude.result", uuid=SECOND_RESULT),
+        )
+        script["version"] = "2.1.347 (Claude Code)"
+        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
+        hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
+            async with self.client("claude", script, **hooks) as client:
+                session, events = await self.claude_session(
+                    client, effort=None, session="ephemeral", approval_policy="auto_deny")
+                async with session:
+                    await self.until(events, TurnFinished, outcome="completed")
+                    await self.accepted(session.send("Second"))
+                    async for event in events:
+                        self.assertNotIsInstance(event, ApprovalRequest)
+                        if isinstance(event, TurnFinished):
+                            break
+                    await self.ended(session, events)
+
+    async def stop_unplaced_child(self, *before, **after):
+        """A known agent whose start names no user turn, and a stop that it ignores."""
+        script = self.codex_script(child_spawned(), child_turn("started", root="unknown"), *before)
+        async with self.client("codex", script, **{CONTROL_TIMEOUT_HOOK: "7"}) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await after["ready"](events)
+                stopped = await session.interrupt()
+                self.assertEqual(stopped.outcome, "rejected")
+                await self.terminal(events, "failed")
+
+    @needs_debug_core
+    async def test_codex_idle_stop_supervises_an_unplaced_child(self):
+        await self.stop_unplaced_child(
+            codex_completed(), *interrupted(8, CHILD, CHILD_TURN),
+            ready=lambda events: self.until(events, TurnFinished))
+
+    @needs_debug_core
+    async def test_codex_turn_stop_supervises_an_unplaced_child(self):
+        await self.stop_unplaced_child(
+            {"touch": "held"}, *interrupted(8, CODEX_ID, CODEX_TURN), codex_completed("interrupted"),
+            *interrupted(9, CHILD, CHILD_TURN), ready=lambda events: self.written("held"))
+
+    @needs_debug_core
+    async def test_codex_stop_reaches_a_child_whose_start_record_expired(self):
+        script = self.codex_script(
+            child_spawned(), child_turn("started", root="unknown"), codex_completed(),
+            *interrupted(8, CHILD, CHILD_TURN), child_turn("completed", status="interrupted"),
+            {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, SessionNotice, reason="unsupported_request", method="turn/started")
+                await self.accepted(session.interrupt())
+                await self.ended(session, events)
 
     @needs_debug_core
     async def test_codex_collaboration_tool_call_spawns_a_child(self):

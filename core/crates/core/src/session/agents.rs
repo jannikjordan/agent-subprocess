@@ -112,16 +112,15 @@ impl Agents {
         if matches!(&parent, Parent::Agent(parent) if !self.knows(parent)) {
             return false;
         }
-        if !self.knows(native) {
-            self.count += 1;
-            let agent = Agent {
-                id: self.count,
-                ..Agent::default()
-            };
-            self.table.insert(native.to_owned(), agent);
-        }
         self.clock += 1;
-        let agent = self.table.get_mut(native).expect("entered agent");
+        let count = &mut self.count;
+        let agent = self.table.entry(native.to_owned()).or_insert_with(|| {
+            *count += 1;
+            Agent {
+                id: *count,
+                ..Agent::default()
+            }
+        });
         agent.used = self.clock;
         if agent.parent == Parent::Unknown {
             agent.parent = parent.into_owned();
@@ -133,32 +132,30 @@ impl Agents {
         true
     }
 
-    /// Forget the longest unused agents that nothing running hangs below.
+    /// Forget the longest unused agents without a running execution. Only an
+    /// agent that no retained one names as parent leaves.
     fn trim(&mut self, keep: &str) {
-        if self.table.len() <= IDLE {
-            return;
-        }
-        let mut needed = HashSet::from([keep]);
-        for (native, agent) in &self.table {
-            if agent.run.is_some() {
-                let mut native = native.as_str();
-                while needed.insert(native) {
-                    let Parent::Agent(parent) = &self.table[native].parent else {
-                        break;
-                    };
-                    native = parent;
-                }
-            }
-        }
-        let mut idle: Vec<_> = self
-            .table
-            .iter()
-            .filter(|(native, _)| !needed.contains(native.as_str()))
-            .map(|(native, agent)| (agent.used, native.clone()))
-            .collect();
-        idle.sort_unstable();
-        for (_, native) in idle.iter().take(self.table.len() - IDLE) {
-            self.table.remove(native);
+        while self.table.len() > IDLE {
+            let parents: HashSet<&str> = self
+                .table
+                .values()
+                .filter_map(|agent| match &agent.parent {
+                    Parent::Agent(parent) => Some(parent.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            let oldest = self
+                .table
+                .iter()
+                .filter(|(native, agent)| {
+                    agent.run.is_none() && *native != keep && !parents.contains(native.as_str())
+                })
+                .min_by_key(|(_, agent)| agent.used)
+                .map(|(native, _)| native.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.table.remove(&oldest);
         }
     }
 
@@ -252,13 +249,20 @@ impl Agents {
         }
     }
 
+    pub fn revoke_execution(&mut self, native: &str, execution: &str) {
+        let run = self.table.get_mut(native).and_then(|agent| agent.run.as_mut());
+        if let Some(run) = run.filter(|run| run.execution == execution) {
+            run.revoked = true;
+        }
+    }
+
     /// The running execution of an agent and its user turn.
     pub fn execution(&self, native: &str) -> Option<(&str, u64)> {
         let run = self.table.get(native)?.run.as_ref()?;
         Some((&run.execution, run.turn))
     }
 
-    /// The user turn an agent works, or last worked, for.
+    /// The user turn an agent works, or last worked, for. 0 is no known turn.
     pub fn turn_of(&self, native: &str) -> Option<u64> {
         let agent = self.table.get(native)?;
         let turn = agent.run.as_ref().map(|run| run.turn);
@@ -276,8 +280,9 @@ impl Agents {
         self.stopped_through = self.stopped_through.max(through);
     }
 
+    /// Turn 0 is an execution of no known turn: every stop covers it.
     pub fn stopped(&self, turn: u64) -> bool {
-        turn <= self.stopped_through
+        self.stopped_through > 0 && turn <= self.stopped_through
     }
 
     /// Whether a stopped execution has not ended yet.
@@ -288,10 +293,11 @@ impl Agents {
     /// Running executions that a stop covers and that were not interrupted yet.
     pub fn take_stops(&mut self) -> Vec<(String, String)> {
         let through = self.stopped_through;
+        let covered = |turn| through > 0 && turn <= through;
         self.table
             .iter_mut()
             .filter_map(|(native, agent)| Some((native, agent.run.as_mut()?)))
-            .filter(|(_, run)| !run.stop_sent && run.turn <= through)
+            .filter(|(_, run)| !run.stop_sent && covered(run.turn))
             .map(|(native, run)| {
                 run.stop_sent = true;
                 (native.clone(), run.execution.clone())

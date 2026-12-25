@@ -98,21 +98,36 @@ impl Connection<'_> {
             let Some(id) = block["id"].as_str() else {
                 continue;
             };
-            // A sub-agent's call counts for the turn of its execution.
-            let turn = match (&sender, self.spawns.agent(&sender)) {
-                (_, Some(agent)) => self.events.agents(|agents| agents.turn_of(agent)),
-                (Sender::Call(call), None) => self.spawns.get(call).map(|call| call.turn),
-                _ => None,
+            // A sub-agent's call counts for the turn of the execution that
+            // made it, else for that of the call which started the sub-agent.
+            let turn = match &sender {
+                Sender::Main => self.current_turn(),
+                _ => {
+                    let running = self.spawns.agent(&sender).and_then(|agent| {
+                        self.events
+                            .agents(|agents| agents.execution(agent).map(|(_, turn)| turn))
+                    });
+                    let started_by = frame["parent_tool_use_id"].as_str();
+                    let called = started_by.and_then(|call| self.spawns.get(call));
+                    running.or(called.map(|call| call.turn)).unwrap_or(0)
+                }
             };
             self.spawns.record(Call {
                 id: id.to_owned(),
-                turn: turn.unwrap_or_else(|| self.current_turn()),
+                turn,
                 sender: sender.clone(),
                 task: None,
             });
             self.replay_early(id).await?;
         }
         Ok(())
+    }
+
+    /// Drop a waiting request whose ID the CLI cancelled or used again.
+    pub(super) fn discard_held_request(&mut self, id: &str) {
+        self.early.take_all(
+            |_, held| matches!(held, Held::Request(request) if request["request_id"] == id),
+        );
     }
 
     /// Handle again what waited for this call or agent.
@@ -129,13 +144,31 @@ impl Connection<'_> {
         Ok(())
     }
 
-    /// Stop waiting: a request goes on like the main agent's, a start opens
-    /// with what is known.
+    /// Stop waiting: a start opens with what is known, and a request whose
+    /// start never arrived goes on like the main agent's.
     pub(super) async fn release(&mut self, held: Held) -> Result<()> {
         match held {
-            Held::Request(frame) => Box::pin(self.approval(frame, false, true)).await,
+            Held::Request(frame) => {
+                // A start that still waits opens first: its agent is not unrecorded.
+                let agent = &frame["request"]["agent_id"];
+                self.open_held_starts(|start| start["task_id"] == *agent)
+                    .await?;
+                Box::pin(self.approval(frame, false, true)).await
+            }
             Held::Start(frame) => Box::pin(self.start_agent(frame, true)).await,
         }
+    }
+
+    async fn open_held_starts(&mut self, wanted: impl Fn(&Value) -> bool) -> Result<()> {
+        let starts = self
+            .early
+            .take_all(|_, held| matches!(held, Held::Start(start) if wanted(start)));
+        for held in starts {
+            if let Held::Start(frame) = held {
+                Box::pin(self.start_agent(frame, true)).await?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn release_requests(&mut self) -> Result<()> {
@@ -171,10 +204,9 @@ impl Connection<'_> {
     }
 
     async fn end_agent(&mut self, task: &str, run: &str) -> Result<()> {
-        // A start that still waits ended before it could be placed.
-        self.early.take_all(
-            |_, held| matches!(held, Held::Start(start) if start["task_id"] == task && start["run_id"] == run),
-        );
+        // A start that still waits opens with what is known, then ends.
+        self.open_held_starts(|start| start["task_id"] == task && start["run_id"] == run)
+            .await?;
         for request in self
             .events
             .settle(self.settings.generation, |agents| agents.end(task, run))
@@ -185,36 +217,27 @@ impl Connection<'_> {
         Ok(())
     }
 
-    /// Where a start belongs, or the key of the record that will tell. After
-    /// the wait an unknown parent stays unknown.
+    /// Where a start belongs, or the key of the record that will tell. Only its
+    /// recorded call proves a turn. After the wait an unknown parent stays so.
     fn place(&self, frame: &Value, waited: bool) -> std::result::Result<Place, String> {
         let call = frame["tool_use_id"].as_str();
         let recorded = call.and_then(|call| self.spawns.get(call));
         if let (Some(call), None, false) = (call, recorded, waited) {
             return Err(call.to_owned());
         }
-        let turn = recorded.map_or_else(|| self.current_turn(), |call| call.turn);
-        let named = frame["parent_task_id"].as_str();
+        let turn = recorded.map_or(0, |call| call.turn);
         let sender = recorded.map(|call| &call.sender);
+        let named = frame["parent_task_id"].as_str();
         let parent = named.or_else(|| self.spawns.agent(sender?));
-        let parent = match parent {
-            Some(parent) => {
-                let turn_of = self.events.agents(|agents| agents.turn_of(parent));
-                if let Some(turn) = turn_of {
-                    return Ok(Place {
-                        turn,
-                        parent: Parent::Agent(parent.to_owned().into()),
-                    });
-                }
-                if !waited {
-                    return Err(parent.to_owned());
-                }
-                Parent::Unknown
+        let parent = match (parent, sender) {
+            (Some(parent), _) if self.events.agents(|agents| agents.knows(parent)) => {
+                Parent::Agent(parent.to_owned().into())
             }
-            // A call of a sub-agent whose own start is unknown.
-            None if matches!(sender, Some(Sender::Call(_))) => Parent::Unknown,
-            None if call.is_some() && recorded.is_none() => Parent::Unknown,
-            None => Parent::Main,
+            (Some(parent), _) if !waited => return Err(parent.to_owned()),
+            // The call which started the calling sub-agent is not placed yet.
+            (None, Some(Sender::Call(by))) if !waited => return Err(by.clone()),
+            (None, Some(Sender::Main)) => Parent::Main,
+            _ => Parent::Unknown,
         };
         Ok(Place { turn, parent })
     }
@@ -235,7 +258,8 @@ impl Connection<'_> {
                 };
             }
         };
-        if let Some(call) = frame["tool_use_id"].as_str() {
+        let call = frame["tool_use_id"].as_str().map(str::to_owned);
+        if let Some(call) = &call {
             self.spawns.started(call, &task);
         }
         for request in self
@@ -252,7 +276,12 @@ impl Connection<'_> {
             self.pending.remove(&request);
         }
         self.stop_agents()?;
-        self.replay_early(&task).await
+        self.replay_early(&task).await?;
+        // A child that only names this call waits under it.
+        if let Some(call) = call {
+            self.replay_early(&call).await?;
+        }
+        Ok(())
     }
 
     /// Interrupt once for sub-agents that a stop covers and no turn does.

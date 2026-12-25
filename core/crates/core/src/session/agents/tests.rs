@@ -79,6 +79,30 @@ fn many_agents_keep_memory_bounded_and_running_chains() {
 }
 
 #[test]
+fn trimming_never_evicts_an_ancestor_of_a_kept_agent() {
+    let mut agents = Agents::default();
+    run(&mut agents, "parent", Parent::Main, "p", 1);
+    run(&mut agents, "child", Parent::Agent("parent".into()), "c", 1);
+    agents.end("parent", "p");
+    agents.end("child", "c");
+    let idle = |agents: &mut Agents, native: &str| {
+        run(agents, native, Parent::Main, "run", 1);
+        agents.end(native, "run");
+    };
+    for number in 0..IDLE - 2 {
+        idle(&mut agents, &format!("agent-{number}"));
+    }
+    // Now the parent is the longest unused agent and its child a recent one.
+    assert!(agents.enter("child", Parent::Main, 2));
+    idle(&mut agents, "over");
+    assert!(agents.knows("child") && agents.knows("parent"));
+    // Resuming the child walks up to its ancestor.
+    run(&mut agents, "child", Parent::Main, "again", 2);
+    idle(&mut agents, "over-again");
+    assert!(agents.knows("parent"));
+}
+
+#[test]
 fn a_stop_revokes_and_covers_late_executions_of_stopped_turns_once() {
     let mut agents = Agents::default();
     run(&mut agents, "one", Parent::Main, "a", 1);

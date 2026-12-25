@@ -94,8 +94,8 @@ fn spawned(item: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The thread and execution of a held `turn/started`.
-fn held_start(held: &Held) -> Option<(&str, &str)> {
+/// The thread, execution and root turn of a held `turn/started`.
+fn held_start(held: &Held) -> Option<(&str, &str, &Value)> {
     let Held::Record(Message::Notification {
         method,
         params: Some(params),
@@ -103,9 +103,11 @@ fn held_start(held: &Held) -> Option<(&str, &str)> {
     else {
         return None;
     };
-    (method == "turn/started")
-        .then(|| params["threadId"].as_str().zip(turn_id(params).ok()))
-        .flatten()
+    if method != "turn/started" {
+        return None;
+    }
+    let thread = params["threadId"].as_str()?;
+    Some((thread, turn_id(params).ok()?, &params["turn"]["rootTurnId"]))
 }
 
 impl Connection<'_> {
@@ -220,7 +222,8 @@ impl Connection<'_> {
         if method == "turn/completed" {
             let execution = turn_id(&params)?;
             self.agents.early.take_all(|_, held| {
-                held_start(held) == Some((thread.as_str(), execution))
+                held_start(held)
+                    .is_some_and(|(of, run, _)| of == thread && run == execution)
             });
             for request in self
                 .events
@@ -252,12 +255,13 @@ impl Connection<'_> {
 
     /// Open an execution once a record named its agent for its root turn.
     async fn child_started(&mut self, thread: &str, params: Value) -> Result<()> {
-        let turn = self.agents.user_turn(&params["turn"]["rootTurnId"]);
         let execution = turn_id(&params)?.to_owned();
-        let turn = turn.filter(|turn| {
-            self.events
-                .agents(|agents| agents.expects(thread, *turn))
-        });
+        let named = self.agents.user_turn(&params["turn"]["rootTurnId"]);
+        let known = self.events.agents(|agents| agents.knows(thread));
+        let turn = named
+            .filter(|turn| self.events.agents(|agents| agents.expects(thread, *turn)))
+            // A stopped execution needs no proof: it is only interrupted.
+            .or_else(|| self.events.stopped_turn(named).filter(|_| known));
         let Some(turn) = turn else {
             let message = Message::Notification {
                 method: "turn/started".into(),
@@ -265,18 +269,23 @@ impl Connection<'_> {
             };
             return self.hold(thread, message).await;
         };
+        self.open_execution(thread, &execution, turn).await?;
+        // A child of a stopped turn is stopped as soon as it appears.
+        Box::pin(self.interrupt_agents()).await?;
+        self.replay_early(thread).await
+    }
+
+    async fn open_execution(&mut self, thread: &str, execution: &str, turn: u64) -> Result<()> {
         for request in self
             .events
             .settle(self.generation, |agents| {
-                agents.start(thread, &execution, turn).flatten()
+                agents.start(thread, execution, turn).flatten()
             })
             .await?
         {
             self.pending.remove(&request);
         }
-        // A child of a stopped turn is stopped as soon as it appears.
-        self.interrupt_agents()?;
-        self.replay_early(thread).await
+        Ok(())
     }
 
     /// Withdraw a request, published or still waiting. A request ID is only
@@ -308,26 +317,31 @@ impl Connection<'_> {
         Ok(())
     }
 
-    /// Interrupt each running sub-agent that a stop covers.
-    pub(super) fn interrupt_agents(&mut self) -> Result<()> {
-        for (thread, turn) in self.events.agents(|agents| agents.take_stops()) {
-            self.interrupt_thread(&thread, &turn)?;
-        }
-        Ok(())
-    }
-
-    /// A stop also reaches a known agent whose execution has no user turn yet.
-    pub(super) fn stop_agents(&mut self) -> Result<()> {
-        self.interrupt_agents()?;
-        let unplaced: Vec<(String, String)> = self
+    /// Interrupt each sub-agent that a stop covers. A known one whose start
+    /// names no user turn is taken into the registry first, so that its end is
+    /// awaited like any other.
+    pub(super) async fn interrupt_agents(&mut self) -> Result<()> {
+        let covered: Vec<(String, String, u64)> = self
             .agents
             .early
             .records()
-            .filter_map(|(_, held)| held_start(held))
-            .filter(|(thread, _)| self.events.agents(|agents| agents.knows(thread)))
-            .map(|(thread, turn)| (thread.to_owned(), turn.to_owned()))
+            .filter_map(|(_, held)| {
+                let (thread, execution, root) = held_start(held)?;
+                if !self.events.agents(|agents| agents.knows(thread)) {
+                    return None;
+                }
+                let turn = self.events.stopped_turn(self.agents.user_turn(root))?;
+                Some((thread.to_owned(), execution.to_owned(), turn))
+            })
             .collect();
-        for (thread, turn) in unplaced {
+        for (thread, execution, turn) in covered {
+            self.agents.early.take_all(|_, held| {
+                held_start(held).is_some_and(|(of, run, _)| of == thread && run == execution)
+            });
+            self.open_execution(&thread, &execution, turn).await?;
+            Box::pin(self.replay_early(&thread)).await?;
+        }
+        for (thread, turn) in self.events.agents(|agents| agents.take_stops()) {
             self.interrupt_thread(&thread, &turn)?;
         }
         Ok(())
@@ -357,11 +371,12 @@ impl Connection<'_> {
         let execution = params["turnId"].as_str().unwrap_or_default().to_owned();
         let (phase, user_turn, owner) = self.events.agents(|agents| {
             let phase = agents.phase(&thread, &execution);
+            let owner = agents.owner(&thread, true);
             let user_turn = agents
                 .execution(&thread)
-                .filter(|(_, turn)| !agents.stopped(*turn))
+                .filter(|_| owner.as_ref().is_some_and(|owner| agents.authorizes(owner.serial)))
                 .map(|(_, turn)| turn);
-            (phase, user_turn, agents.owner(&thread, true))
+            (phase, user_turn, owner)
         });
         if answered && phase == Phase::Unproven && !expired {
             let message = Message::Request {
@@ -411,7 +426,15 @@ impl Connection<'_> {
     }
 
     /// A record that no execution ever claimed: refuse a request, report it.
+    /// A known agent's start opens without any authority, so that a stop still
+    /// reaches it.
     async fn drop_early(&mut self, held: Held) -> Result<()> {
+        if let Some((thread, execution, _)) = held_start(&held)
+            && self.events.agents(|agents| agents.knows(thread))
+        {
+            self.open_execution(thread, execution, 0).await?;
+            self.events.agents(|agents| agents.revoke_execution(thread, execution));
+        }
         match held {
             Held::Record(Message::Request { id, method, params }) => {
                 let params = params.unwrap_or_default();
