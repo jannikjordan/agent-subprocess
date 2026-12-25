@@ -761,17 +761,25 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 and name in ("image_input", "image_generation") and (name == "image_input" or "image_input" in selected))
 
     def templated_status(name):
-        """Both parts have to be open. The combination has its own evidence."""
+        """Both parts have to be open. A live receipt of the combination adds its floor."""
         generation = native_status("image_generation", tuple(x for x in selected if x != "image_input"), tools)
         images = admission_status("image_input", generating=True)
         for part in (generation, images):
             if not part.available:
                 return replace(part, name=name)
-        live = generation.live_verified and images.live_verified and any(
-            row[:3] == ("image_generation_with_images", info.provider, host_os()) and row[6] is not None
-            for row in _tables.ADMISSION_ROUTES)
+        floor = next((row[6] for row in _tables.ADMISSION_ROUTES
+                      if row[:3] == ("image_generation_with_images", info.provider, host_os())), None)
+        minimum = max(filter(None, (floor, _version_numbers(generation.minimum_version),
+                                    _version_numbers(images.minimum_version))), default=None)
+        text = ".".join(map(str, minimum)) if minimum else None
+        if floor and _version_numbers(facts.get("version")) < floor:
+            return replace(
+                images, name=name, available=False, code="unsupported_input", live_verified=False,
+                minimum_version=text, message=f"Template images require {label} CLI {text} or newer.",
+            )
+        live = floor is not None and generation.live_verified and images.live_verified
         return replace(
-            generation, name=name, live_verified=bool(live),
+            generation, name=name, live_verified=bool(live), minimum_version=text,
             message=None if live else "Requestable. Templates with image generation have no live test.",
             deferred_checks=tuple(dict.fromkeys((*generation.deferred_checks, *images.deferred_checks))),
         )

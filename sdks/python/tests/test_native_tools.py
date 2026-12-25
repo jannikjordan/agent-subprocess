@@ -217,6 +217,29 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
                        {"selected": ("image_input", "usage_headroom")}):
             self.assertFalse(rows(**closed)["image_input"].available, closed)
 
+    def test_a_receipt_of_the_combination_adds_its_floor_and_the_live_claim(self):
+        from agent_subprocess import _protocol_tables as tables
+        from agent_subprocess._run_rules import host_os
+        from test_operation_discovery import BITS, entry
+
+        def images(minimum, version):
+            rows = tuple(row if row[0] != "image_generation_with_images" or row[2] != host_os()
+                         else (*row[:6], minimum) for row in tables.ADMISSION_ROUTES)
+            info = entry("codex", bits=(*BITS, "native_tools", "image_generation", "image_input"))
+            checks = dict(dict(info._feature_checks)["run"])
+            checks["version"] = version
+            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None),
+                                      ("prompt_only/ephemeral/image_input", None))
+            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            with patch.object(tables, "ADMISSION_ROUTES", rows):
+                return {row.name: row for row in info.feature_status(
+                    operation="run", native_tools=["image_generation"])}["image_input"]
+
+        found = images((0, 181, 0), "codex-cli 0.181.0")
+        self.assertEqual((found.available, found.live_verified, found.minimum_version), (True, True, "0.181.0"))
+        old = images((0, 181, 0), "codex-cli 0.180.0")
+        self.assertEqual((old.available, old.live_verified, old.minimum_version), (False, False, "0.181.0"))
+
     def test_empty_list_keeps_the_legacy_request_bytes(self):
         legacy = RunRequest("codex", ".", Prompt.text("Synthetic."))
         explicit = RunRequest("codex", ".", Prompt.text("Synthetic."), native_tools=[])
