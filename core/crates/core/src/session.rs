@@ -797,6 +797,10 @@ impl ProviderEvents {
                                 // The reopen still requires the completed write receipt.
                                 state.end_authority(&reply.key);
                             }
+                            if next_mode.is_some() {
+                                // An accepted plan replaces the CLI process.
+                                state.ledger.process_ended();
+                            }
                             if let Some(mode) = next_mode {
                                 Outcome::PlanAccepted(mode)
                             } else {
@@ -2406,6 +2410,14 @@ impl<'a> Session<'a> {
             {
                 self.staged_provider_event = Some(event);
                 break;
+            }
+            // A sub-agent's card that the adapter sent after the end of a turn
+            // follows the report of that end.
+            if !self.closing
+                && self.interrupt.is_none()
+                && matches!(&event, ProviderEvent::Approval(request) if request.key.detached())
+            {
+                outcome = outcome.and(self.finish_turn());
             }
             outcome = outcome.and(self.provider_event(event, stop));
             if outcome.is_err() && !self.closing {

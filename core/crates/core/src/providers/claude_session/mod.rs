@@ -936,6 +936,9 @@ impl<'a> Connection<'a> {
                         self.queue_input(Input::Turn(turn, text), hook_label!("claude-first-prompt-store"), hook_label!("claude-attestation"));
                     }
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
+                        // Also a run reported since an accepted plan.
+                        self.events.ledger(|ledger| ledger.process_ended());
+                        self.sweep().await?;
                         let id = self.native_id.ok_or_else(codec::invalid)?;
                         let selection = ModelSelection { model: self.model, effort: self.effort };
                         self.prompt = None;
@@ -1430,6 +1433,7 @@ impl<'a> Connection<'a> {
                     .ledger(|ledger| ledger.turn_ending(id, Instant::now()));
                 self.sweep().await?;
                 self.events.stop_grants(id);
+                self.events.ledger(|ledger| ledger.turn_reporting());
                 let turn = self.turn.as_mut().unwrap();
                 turn.outcome = Some(outcome);
                 let summary = if self.settings.configured.is_none()
@@ -1577,6 +1581,8 @@ impl<'a> Connection<'a> {
             };
             self.turn = None;
             self.events.send(event).await?;
+            // The next sweep shows what arrived after the result.
+            self.events.ledger(|ledger| ledger.turn_reported());
         }
         Ok(())
     }

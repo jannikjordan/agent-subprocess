@@ -580,3 +580,16 @@ fn a_forced_placement_at_the_turn_end_has_the_notice() {
     ledger.turn_ending(1, now);
     assert_eq!(refusals(&ledger.sweep(now, false)), [("q", true)]);
 }
+
+#[test]
+fn a_request_after_a_result_waits_for_the_end_of_its_turn() {
+    let now = Instant::now();
+    let mut ledger = person();
+    start(&mut ledger, "A", "r1", "c1", now);
+    ledger.turn_closed(1);
+    ledger.turn_reporting();
+    assert!(ask(&mut ledger, "q", "A", now).is_empty());
+    assert!(ledger.sweep(now + PLACE_WAIT, false).is_empty());
+    ledger.turn_reported();
+    assert_eq!(card_of(&ledger.sweep(now, false)).0, 1);
+}

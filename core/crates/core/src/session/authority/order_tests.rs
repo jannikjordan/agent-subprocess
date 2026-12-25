@@ -40,6 +40,8 @@ enum E {
     Init,
     Verified,
     Close,
+    /// The CLI process is given up.
+    Gone,
     /// Call ID, calling agent, call of the calling agent.
     Call(Name, Option<Name>, Option<Name>),
     Start(Name, Name, From),
@@ -135,6 +137,7 @@ impl Run {
             E::Init => self.ledger.verifying(),
             E::Verified => self.ledger.verified(),
             E::Close => self.ledger.close(),
+            E::Gone => self.ledger.process_ended(),
             E::Call(id, agent, by) => self.ledger.call(id, by, agent),
             E::Named(agent, by) => {
                 let sender = match by {
@@ -297,6 +300,18 @@ impl<'a> Past<'a> {
         self.h.iter().position(|record| *record == wanted)
     }
 
+    /// The record that ended a run: its end, or the loss of the process that
+    /// had started it.
+    fn first_end(&self, agent: Name, run: Name) -> Option<usize> {
+        let gone = self.h.iter().enumerate().position(|(g, record)| {
+            *record == E::Gone
+                && self.h[..g]
+                    .iter()
+                    .any(|r| matches!(*r, E::Start(a, x, _) if (a, x) == (agent, run)))
+        });
+        self.first(E::End(agent, run)).into_iter().chain(gone).min()
+    }
+
     /// Was user turn `t` open right after record number `at`?
     fn turn_open(&self, t: u64, at: usize) -> bool {
         0 < t
@@ -323,7 +338,7 @@ impl<'a> Past<'a> {
             if let E::Start(a, run, _) = *record
                 && a == agent
                 && !starts.iter().any(|(r, _)| *r == run)
-                && self.first(E::End(a, run)).is_none_or(|end| end > i)
+                && self.first_end(a, run).is_none_or(|end| end > i)
             {
                 starts.push((run, i));
             }
@@ -337,7 +352,7 @@ impl<'a> Past<'a> {
                     .iter()
                     .map(|&(_, j)| j)
                     .filter(|&j| j > opened)
-                    .chain(self.first(E::End(agent, run)))
+                    .chain(self.first_end(agent, run))
                     .min(),
             })
             .collect();
@@ -366,7 +381,7 @@ impl<'a> Past<'a> {
         out.extend(
             life.iter()
                 .filter_map(|l| l.closed)
-                .filter(|&c| matches!(self.h[c], E::Start(..))),
+                .filter(|&c| matches!(self.h[c], E::Start(..) | E::Gone)),
         );
         out.sort_unstable();
         out
@@ -495,7 +510,7 @@ impl<'a> Past<'a> {
         if at == now && twin && self.mode == Mode::Codex {
             return refused;
         }
-        if h.contains(&E::Close) || last == E::Stop && agent.is_some() {
+        if h.contains(&E::Close) || last == E::Gone || last == E::Stop && agent.is_some() {
             return refused;
         }
         let seen = if self.turn_open(self.turns[at], at) {
@@ -718,7 +733,7 @@ const S1_LATE_ROOT: E = E::Start("A", "r1", From::Root(1));
 const ASK1: E = E::Ask("q", Some("A"), Some("r1"));
 const ASK2: E = E::Ask("p", Some("A"), Some("r2"));
 
-const CLAUDE: [&[E]; 17] = [
+const CLAUDE: [&[E]; 18] = [
     // one child
     &[O, C1, R1, ASK, END1, X, E::Ask("p", Some("A"), None)],
     // end before start, ask after end
@@ -780,6 +795,8 @@ const CLAUDE: [&[E]; 17] = [
     &[O, C1, R1, ASK, E::Ask("m", None, None), X, CLOSED],
     // stop before the first turn
     &[ASK, X, O, C1, R1, T],
+    // the process is replaced under a running child
+    &[O, C1, R1, ASK, E::Ask("m", None, None), X, E::Gone, R1],
 ];
 
 const CODEX: [&[E]; 6] = [
@@ -874,7 +891,10 @@ fn every_order(mode: Mode, script: &[E]) {
 fn the_scripts_have_the_number_of_orders_of_the_model() {
     let claude: u64 = CLAUDE.iter().map(|script| 2 * orders_of(script)).sum();
     let codex: u64 = CODEX.iter().map(|script| orders_of(script)).sum();
-    assert_eq!(claude + codex, 1_149_120 + 2 * (5040 + 720) + 20_160);
+    assert_eq!(
+        claude + codex,
+        1_149_120 + 2 * (5040 + 720) + 20_160 + 2 * 20_160
+    );
 }
 
 macro_rules! claude_orders {
@@ -913,6 +933,7 @@ claude_orders!(
     verified_again_main = 14,
     stop_and_close_apart = 15,
     stop_before_the_first_turn = 16,
+    process_replaced = 17,
 );
 
 macro_rules! codex_orders {
