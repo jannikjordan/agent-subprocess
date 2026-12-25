@@ -14,17 +14,20 @@ pub(super) type Converted = Vec<(Vec<u8>, Vec<u8>)>;
 #[cfg(target_os = "macos")]
 pub(super) async fn convert_preferences(
     fixture: Option<&Path>,
-    stop: &Stop,
     deadline: Instant,
 ) -> Result<Converted> {
+    // The caller's cancel must not end the readback after a commit, so the
+    // conversion is bounded by its deadline alone. The transaction checks for
+    // a cancel before it dispatches.
+    let (_handle, stop) = crate::process::stop_channel();
     let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
     let mut converted = Converted::new();
     for path in preference_paths(fixture)? {
         if let Some(list) = screen.read_bytes(&path).map_err(|_| MANAGED)? {
-            match plist_json(list.clone(), stop, deadline).await {
+            match plist_json(list.clone(), &stop, deadline).await {
                 Ok(json) => converted.push((list, json)),
                 Err(_) => {
-                    stopped(stop, deadline)?;
+                    stopped(&stop, deadline)?;
                     return Err(MANAGED);
                 }
             }

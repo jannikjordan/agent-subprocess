@@ -352,7 +352,7 @@ impl Adapter for Claude<'_> {
         #[cfg(target_os = "macos")]
         {
             let fixture = self.fixture.as_deref();
-            self.preferences = policy::convert_preferences(fixture, self.stop, deadline).await?;
+            self.preferences = policy::convert_preferences(fixture, deadline).await?;
         }
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
@@ -428,6 +428,51 @@ impl Adapter for Claude<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_cancel_after_dispatch_leaves_the_readback_its_managed_preferences() {
+        use std::fs;
+
+        process::start_test_spawner();
+        let root = crate::platform::TemporaryDirectory::new().unwrap();
+        let base = crate::platform::resolve(root.path()).unwrap();
+        let (workspace, profile) = (base.join("workspace"), base.join("profile"));
+        for directory in [&workspace, &profile, &base.join("managed-preferences")] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::write(profile.join(".claude.json"), "{}").unwrap();
+        fs::write(
+            base.join("managed-preferences/com.anthropic.claudecode.plist"),
+            r#"<plist version="1.0"><dict><key>showTurnDuration</key><true/></dict></plist>"#,
+        )
+        .unwrap();
+        let launch = Launch {
+            // Any ordinary file stands for the installed CLI, which is not run.
+            argv: vec![base.join("managed-preferences/com.anthropic.claudecode.plist").into()],
+            env: Vec::new(),
+            neutral: crate::platform::TemporaryDirectory::new().unwrap(),
+            banner: b"probed".to_vec(),
+        };
+        let paths = Paths::new(&workspace, &base, profile.clone(), ".claude.json").unwrap();
+        let (cancel, stop) = process::stop_channel();
+        let mut adapter = Claude::new(launch, Some(base.clone()), &stop);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let bytes = fs::read(&paths.store).unwrap();
+        let before = adapter.read(&paths, &bytes, deadline).await.ok().unwrap();
+        let edit = adapter.edit(&paths, &before, &bytes, Action::Grant).ok().unwrap();
+        adapter
+            .commit(&paths, &before, &edit, deadline, &mut |_, check| {
+                cancel.request(process::StopReason::Cancel);
+                check()
+            })
+            .await
+            .ok()
+            .unwrap();
+        let bytes = fs::read(&paths.store).unwrap();
+        let after = adapter.read(&paths, &bytes, deadline).await.ok().unwrap();
+        assert!(after.state == edit.state);
+    }
 
     #[cfg(windows)]
     #[test]
