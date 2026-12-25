@@ -1,8 +1,7 @@
 //! Report and run the CLI's own update for the two official layouts.
 
-use super::verify::{self, Context, Destination, destination_failure, failure};
-use super::{channel, offer_manual_route, report_error, settled, transport};
-use crate::claims::LockedFile;
+use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
+use super::{channel, claim, offer_manual_route, report_error, settled, transport};
 use crate::compat::{self, HelpCache, Installation};
 use crate::discovery;
 use crate::failure::Failure;
@@ -13,7 +12,7 @@ use crate::{operation, protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsString;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -62,15 +61,16 @@ pub(crate) async fn run(
     start: Instant,
 ) -> Value {
     let mut result = json!({"operation_id": id.run_id, "provider": id.provider.name()});
-    if let Some(request) = &request {
-        result["action"] = json!(request.action.name());
-    }
+    // A request the core cannot read ran no stage and names no action.
+    let Some(request) = request else {
+        report_error(&mut result, id.provider, &Failure::invalid_frame());
+        return result;
+    };
+    result["action"] = json!(request.action.name());
     let outcome = async {
-        let request = request
-            .filter(|request| {
-                request.deadline_seconds.is_finite() && request.deadline_seconds > 0.0
-            })
-            .ok_or_else(Failure::invalid_frame)?;
+        if !(request.deadline_seconds.is_finite() && request.deadline_seconds > 0.0) {
+            return Err(Failure::invalid_frame());
+        }
         let deadline = operation::deadline_after(request.deadline_seconds, start);
         process::check_deadline(deadline)?;
         if request.custom_executable {
@@ -114,13 +114,12 @@ fn refusal(reason: &'static str) -> Failure {
 struct Selected {
     launcher: PathBuf,
     binary: PathBuf,
-    executable: String,
     version: String,
 }
 
 impl Selected {
     fn artifact(&self) -> Value {
-        json!({"executable": self.executable, "version": self.version})
+        json!({"executable": self.binary.to_string_lossy(), "version": self.version})
     }
 }
 
@@ -130,12 +129,19 @@ struct Operation<'a> {
     deadline: Instant,
 }
 
+/// The account home and the CLI's effective configuration folder, both absolute.
+struct Account {
+    home: PathBuf,
+    store: PathBuf,
+}
+
 impl Operation<'_> {
     async fn check(&self, result: &mut Value) -> Result<(), Failure> {
-        let selected = self.select().await?;
+        let account = self.account().await?;
+        let selected = self.select("update-discovery").await?;
         result["installed"] = selected.artifact();
         result["outcome"] = json!("checked");
-        if self.official_root(&selected).is_none() {
+        if self.official_root(&account, &selected).await?.is_none() {
             let reason = "package_managed_installation";
             result["reason"] = json!(reason);
             offer_manual_route(result, self.provider, reason);
@@ -144,9 +150,7 @@ impl Operation<'_> {
         let source = match self.provider {
             Provider::Codex => CODEX_LATEST.to_owned(),
             Provider::Claude => {
-                let channel = channel::read(platform::environment(), self.stop, self.deadline)
-                    .await
-                    .map_err(|error| error.into_failure())?;
+                let channel = channel::read(&account.store, self.stop, self.deadline).await?;
                 let Some(channel) = channel else {
                     result["reason"] = json!("update_channel_unknown");
                     return Ok(());
@@ -154,7 +158,7 @@ impl Operation<'_> {
                 format!("{CLAUDE_RELEASES}/{channel}")
             }
         };
-        let available = self.available_version(&source).await?;
+        let available = self.available_version(&account.home, &source).await?;
         let newer = compat::is_newer_release(self.provider, &available, &selected.version)
             .ok_or_else(check_failed)?;
         result["available_version"] = json!(available);
@@ -163,62 +167,111 @@ impl Operation<'_> {
     }
 
     async fn update(&self, result: &mut Value) -> Result<(), Failure> {
-        let home = platform::home_directory()
-            .and_then(|path| platform::resolve(&path).ok())
-            .ok_or_else(destination_failure)?;
-        let _claim = claim(&home)?;
-        let selected = self.select().await?;
+        let account = self.account().await?;
+        let home = account.home.clone();
+        let _claim = self.bounded("update-claim", move || claim(&home)).await?;
+        let selected = self.select("update-discovery").await?;
+        // The launcher and the root are bound here for the whole operation.
         let destination = Destination {
             launcher: selected.launcher.clone(),
             root: self
-                .official_root(&selected)
+                .official_root(&account, &selected)
+                .await?
                 .ok_or_else(|| refusal("package_managed_installation"))?,
         };
         let scratch = TemporaryDirectory::new().map_err(|_| destination_failure())?;
         let ctx = Context {
             cwd: scratch.path(),
-            env: verify::environment(&home),
+            env: verify::environment(&account.home),
             stop: self.stop,
             deadline: self.deadline,
         };
-        destination
-            .fingerprint(&ctx)
+        let bound = destination
+            .fingerprint("update-bind", &ctx)
             .await?
             .ok_or_else(destination_failure)?;
+        let before = self
+            .version(&bound.binary)
+            .await?
+            .ok_or_else(destination_failure)?;
+        result["before"] = artifact(&bound.binary, &before)?;
 
-        result["before"] = selected.artifact();
-        self.launch(&destination.launcher, scratch.path()).await?;
+        // Nothing runs unless the launcher still reaches the bound binary.
+        match destination.fingerprint("update-revalidate", &ctx).await {
+            Ok(Some(current)) if current == bound => {}
+            other => {
+                let changed = Failure::new(
+                    "installer_selection_mismatch",
+                    "The CLI changed before the update. Nothing was run.",
+                );
+                return Err(match other {
+                    Err(error) => stage_failure(error, changed),
+                    Ok(_) => changed,
+                });
+            }
+        }
+        self.launch(&account, &destination.launcher, scratch.path())
+            .await?;
 
         let after = destination
-            .fingerprint(&ctx)
+            .fingerprint("update-verify", &ctx)
             .await?
             .ok_or_else(destination_failure)?;
         let version = self
             .version(&after.binary)
-            .await?
+            .await
+            .map_err(|error| stage_failure(error, destination_failure()))?
             .ok_or_else(destination_failure)?;
-        let selection = self.select().await;
-        if destination.fingerprint(&ctx).await?.as_ref() != Some(&after) {
+        let selection = match self.select("update-reselect").await {
+            Ok(selection) => Some(selection),
+            Err(error) if error.code == "cli_missing" => None,
+            Err(error) => return Err(stage_failure(error, destination_failure())),
+        };
+        if destination.fingerprint("update-recheck", &ctx).await?.as_ref() != Some(&after) {
             return Err(destination_failure());
         }
-        let executable = after.binary.to_str().ok_or_else(destination_failure)?;
-        result["after"] = json!({"executable": executable, "version": version});
-        let matches = selection.as_ref().is_ok_and(|selection| {
+        result["after"] = artifact(&after.binary, &version)?;
+        let matches = selection.as_ref().is_some_and(|selection| {
             selection.binary == after.binary && selection.version == version
         });
         if !matches {
-            if let Ok(selection) = selection {
+            if let Some(selection) = selection {
                 result["selected"] = selection.artifact();
             }
             result["remedy"] = json!("use_verified_executable");
             return Err(failure("installer_selection_mismatch"));
         }
-        result["outcome"] = json!(if version == selected.version {
+        result["outcome"] = json!(if version == before {
             "unchanged"
         } else {
             "updated"
         });
         Ok(())
+    }
+
+    async fn bounded<T: Send + 'static>(
+        &self,
+        stage: &'static str,
+        work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        verify::bounded(stage, self.stop, self.deadline, work).await
+    }
+
+    async fn account(&self) -> Result<Account, Failure> {
+        let provider = self.provider;
+        self.bounded("update-home", move || {
+            let home = platform::home_directory()
+                .and_then(|path| platform::resolve(&path).ok())
+                .ok_or_else(destination_failure)?;
+            let variables: Vec<(OsString, OsString)> =
+                platform::environment().into_iter().collect();
+            // A relative setting counts from the home, for every stage alike.
+            let store = provider
+                .store(&variables, &home)
+                .ok_or_else(destination_failure)?;
+            Ok(Account { home, store })
+        })
+        .await
     }
 
     fn check_running(&self) -> Result<(), Failure> {
@@ -249,15 +302,20 @@ impl Operation<'_> {
         version
     }
 
-    async fn select(&self) -> Result<Selected, Failure> {
+    /// The CLI discovery offers first that reports a version.
+    async fn select(&self, stage: &'static str) -> Result<Selected, Failure> {
         let platform = operation::check_platform()?;
-        for (launcher, binary) in discovery::host_launchers(self.provider, platform) {
+        let provider = self.provider;
+        let candidates = self
+            .bounded(stage, move || {
+                Ok(discovery::host_launchers(provider, platform))
+            })
+            .await?;
+        for (launcher, binary) in candidates {
             if let Some(version) = self.version(&binary).await? {
-                let executable = binary.to_str().ok_or_else(destination_failure)?.to_owned();
                 return Ok(Selected {
                     launcher,
                     binary,
-                    executable,
                     version,
                 });
             }
@@ -268,30 +326,30 @@ impl Operation<'_> {
     }
 
     /// The official installer's root, when the selected file lies inside it.
-    fn official_root(&self, selected: &Selected) -> Option<PathBuf> {
-        let variables: Vec<(OsString, OsString)> = platform::environment().into_iter().collect();
-        let home = platform::home_directory()?;
-        let codex_home = Provider::Codex.store(&variables, &home)?;
-        let root = verify::official_root(self.provider, &home, &codex_home);
-        platform::resolve(&root)
-            .ok()
-            .filter(|root| selected.binary.starts_with(root))
+    async fn official_root(
+        &self,
+        account: &Account,
+        selected: &Selected,
+    ) -> Result<Option<PathBuf>, Failure> {
+        let single_file = self.provider == Provider::Claude && cfg!(windows);
+        let root = verify::official_root(self.provider, &account.home, &account.store);
+        let binary = selected.binary.clone();
+        self.bounded("update-root", move || {
+            Ok(verify::resolved_root(&root, single_file).filter(|root| binary.starts_with(root)))
+        })
+        .await
     }
 
     /// Ask the vendor's release host which version it offers.
-    async fn available_version(&self, source: &str) -> Result<String, Failure> {
-        let home = platform::home_directory().ok_or_else(check_failed)?;
+    async fn available_version(&self, home: &Path, source: &str) -> Result<String, Failure> {
         let scratch = TemporaryDirectory::new().map_err(|_| check_failed())?;
         let ctx = Context {
             cwd: scratch.path(),
-            env: verify::environment(&home),
+            env: verify::environment(home),
             stop: self.stop,
             deadline: self.deadline,
         };
-        let keep_interruption = |error: Failure| match error.code {
-            "cancelled" | "timeout" => error,
-            _ => check_failed(),
-        };
+        let keep_interruption = |error| stage_failure(error, check_failed());
         #[cfg(any(target_os = "linux", windows))]
         ctx.require_bounded_curl(check_failed())
             .await
@@ -308,17 +366,16 @@ impl Operation<'_> {
         if response != "200 " || body.len() as u64 > transport::MAX_BYTES {
             return Err(check_failed());
         }
-        let text = std::str::from_utf8(&body).map_err(|_| check_failed())?;
         match self.provider {
-            Provider::Claude => claude_version(text),
-            Provider::Codex => codex_version(text),
+            Provider::Claude => std::str::from_utf8(&body).ok().and_then(claude_version),
+            Provider::Codex => codex_version(&body),
         }
         .ok_or_else(check_failed)
     }
 
-    async fn launch(&self, launcher: &Path, cwd: &Path) -> Result<(), Failure> {
+    async fn launch(&self, account: &Account, launcher: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
-        let env = update_environment(self.provider, platform::environment());
+        let env = update_environment(self.provider, platform::environment(), &account.store);
         let spec = Spec {
             argv: vec![launcher.as_os_str().into(), "update".into()],
             cwd: cwd.into(),
@@ -329,8 +386,23 @@ impl Operation<'_> {
     }
 }
 
+fn artifact(binary: &Path, version: &str) -> Result<Value, Failure> {
+    let executable = binary.to_str().ok_or_else(destination_failure)?;
+    Ok(json!({"executable": executable, "version": version}))
+}
+
 /// The core's environment, with the settings that apply to an update only.
-fn update_environment(provider: Provider, mut env: Environment) -> Vec<(OsString, OsString)> {
+fn update_environment(
+    provider: Provider,
+    mut env: Environment,
+    store: &Path,
+) -> Vec<(OsString, OsString)> {
+    // The updater runs in a private folder, where a relative setting would
+    // name another store.
+    let variable = OsString::from(provider.store_variable());
+    if env.contains_key(&variable) {
+        env.insert(variable, store.into());
+    }
     let mut set = |name: &str, value: &str| env.insert(name.into(), value.into());
     set("DO_NOT_TRACK", "1");
     if provider == Provider::Codex {
@@ -338,22 +410,6 @@ fn update_environment(provider: Provider, mut env: Environment) -> Vec<(OsString
         set(SKIP_SERVER_RESTART.0, SKIP_SERVER_RESTART.1);
     }
     env.into_iter().collect()
-}
-
-/// Serialize this library's installs and updates for one account. The vendor's
-/// own updaters do not take this claim.
-fn claim(home: &Path) -> Result<LockedFile, Failure> {
-    #[cfg(unix)]
-    let file = File::open(home);
-    #[cfg(windows)]
-    let file = {
-        let _ = home;
-        crate::claims::open_claim("installer.lock")
-    };
-    LockedFile::try_lock(file.map_err(|_| destination_failure())?).map_err(|error| match error {
-        TryLockError::WouldBlock => failure("installer_busy"),
-        TryLockError::Error(_) => destination_failure(),
-    })
 }
 
 fn check_failed() -> Failure {
@@ -369,17 +425,9 @@ fn claude_version(text: &str) -> Option<String> {
 }
 
 /// The Codex channel names one release tag, `rust-vX.Y.Z`.
-fn codex_version(text: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Latest {
-        tag_name: String,
-    }
-    // A derived struct would also accept an array.
-    if !text.trim_start().starts_with('{') {
-        return None;
-    }
-    let latest: Latest = serde_json::from_str(text).ok()?;
-    let version = latest.tag_name.strip_prefix("rust-v")?;
+fn codex_version(body: &[u8]) -> Option<String> {
+    let latest = crate::user_cli::screen::claude::parse(body).ok()?;
+    let version = latest.get("tag_name")?.as_str()?.strip_prefix("rust-v")?;
     compat::is_release(version).then(|| version.to_owned())
 }
 

@@ -1,9 +1,14 @@
 //! Explicit installation from the qualified official bootstrap recipes.
+use crate::claims::LockedFile;
 use crate::failure::Failure;
 use crate::providers::Provider;
 use crate::{operation, process, protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::TryLockError;
+use std::path::Path;
 use tokio::time::Instant;
 
 #[derive(Debug, Deserialize)]
@@ -221,6 +226,24 @@ fn report_error(result: &mut Value, provider: Provider, error: &Failure) {
 fn offer_manual_route(result: &mut Value, provider: Provider, reason: &str) {
     result["setup_url"] = json!(recipe(provider).setup);
     result["remedy"] = json!(remedy(reason));
+}
+
+/// Serialize this library's installs and updates for one account. The vendor's
+/// own updaters do not take this claim.
+fn claim(home: &Path) -> Result<LockedFile, Failure> {
+    #[cfg(unix)]
+    let file = File::open(home);
+    #[cfg(windows)]
+    let file = {
+        let _ = home;
+        crate::claims::open_claim("installer.lock")
+    };
+    LockedFile::try_lock(file.map_err(|_| verify::destination_failure())?).map_err(|error| {
+        match error {
+            TryLockError::WouldBlock => verify::failure("installer_busy"),
+            TryLockError::Error(_) => verify::destination_failure(),
+        }
+    })
 }
 
 mod transport {

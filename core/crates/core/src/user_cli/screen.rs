@@ -19,7 +19,7 @@ use std::{
 use tokio::time::{Duration, Instant};
 
 pub(crate) const MAX_FILE: usize = 1_048_576;
-const MAX_TOTAL: usize = 8 * MAX_FILE;
+pub(crate) const MAX_TOTAL: usize = 8 * MAX_FILE;
 const MAX_PATHS: usize = 256;
 const MAX_ANCESTORS: usize = 128;
 pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -273,6 +273,31 @@ fn folded(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The settings fragments of one folder in name order, none when it is absent.
+/// Bounded in entries, and stopped when `alive` turns false.
+pub(crate) fn json_entries(path: &Path, alive: impl Fn() -> bool) -> std::io::Result<Vec<PathBuf>> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if !alive() || index >= MAX_PATHS {
+            return Err(invalid());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(invalid)?;
+        if !name.starts_with('.') && name.ends_with(".json") {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 /// Own all source witnesses and budgets for one operation, reusable by adapters.
 #[derive(Clone)]
 pub(crate) struct Screen {
@@ -346,25 +371,11 @@ impl Screen {
         Ok(paths)
     }
     fn list_json(&self, path: &Path) -> Result<Vec<PathBuf>> {
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(_) => return Err(self.error(Refusal::Unsafe)),
-        };
-        let mut paths = Vec::new();
-        for (index, entry) in entries.enumerate() {
-            self.time()?;
-            if index >= MAX_PATHS {
-                return Err(self.error(Refusal::Unsafe));
-            }
-            let entry = entry.map_err(|_| self.error(Refusal::Unsafe))?;
-            let name = entry.file_name();
-            let name = name.to_str().ok_or_else(|| self.error(Refusal::Unsafe))?;
-            if !name.starts_with('.') && name.ends_with(".json") {
-                paths.push(entry.path());
-            }
-        }
-        paths.sort();
+        let paths = json_entries(path, || self.time().is_ok()).map_err(|_| {
+            self.time()
+                .err()
+                .unwrap_or_else(|| self.error(Refusal::Unsafe))
+        })?;
         Ok(paths)
     }
     fn witness(&mut self, path: &Path, directory: bool) -> Result<()> {

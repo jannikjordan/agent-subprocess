@@ -7,7 +7,6 @@ use super::verify::macos_file_limit;
 #[cfg(test)]
 use super::verify::curl_can_bound_streams;
 use super::{Recipe, transport};
-use crate::claims::LockedFile;
 use crate::failure::Failure;
 use crate::platform::{self, TemporaryDirectory};
 use crate::process::{self, Spec, Stop};
@@ -15,7 +14,7 @@ use crate::providers::Provider;
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -398,11 +397,7 @@ pub(super) async fn install(
     let home = &account.home;
     // Lock the account directory itself so aliases and separate core processes
     // share one claim, without creating a mutable lock file.
-    let file = File::open(home).map_err(|_| destination_failure())?;
-    let _claim = LockedFile::try_lock(file).map_err(|error| match error {
-        TryLockError::WouldBlock => failure("installer_busy"),
-        TryLockError::Error(_) => destination_failure(),
-    })?;
+    let _claim = super::claim(home)?;
     let destination = Destination::new(home, provider);
     #[cfg(target_os = "macos")]
     destination
@@ -436,7 +431,7 @@ pub(super) async fn install(
     };
     #[cfg(target_os = "linux")]
     destination.check_roots(home)?;
-    let before = destination.fingerprint(&ctx).await?;
+    let before = destination.fingerprint("destination-inspect", &ctx).await?;
 
     transport::download(&recipe, async |url| ctx.fetch(&script, url).await).await?;
     #[cfg(debug_assertions)]
@@ -454,7 +449,7 @@ pub(super) async fn install(
     ctx.execute(&recipe, &script.path).await?;
     destination.check_roots(home)?;
 
-    let after = changed(before.as_ref(), destination.fingerprint(&ctx).await?)?;
+    let after = changed(before.as_ref(), destination.fingerprint("destination-inspect", &ctx).await?)?;
     let argv = [after
         .binary
         .to_str()
@@ -462,7 +457,7 @@ pub(super) async fn install(
         .to_owned()];
     let exact = operation_probe(provider, Some(&argv), stop, deadline).await?;
     let selected = operation_probe(provider, None, stop, deadline).await;
-    if destination.fingerprint(&ctx).await?.as_ref() != Some(&after) {
+    if destination.fingerprint("destination-inspect", &ctx).await?.as_ref() != Some(&after) {
         return Err(destination_failure());
     }
     let mismatch = selected.as_ref().ok() != Some(&exact);
@@ -512,6 +507,8 @@ async fn operation_probe(
 
 #[cfg(test)]
 mod tests {
+    use crate::claims::LockedFile;
+    use std::fs::TryLockError;
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -538,7 +535,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(8),
         };
         let destination = Destination::new(home.path(), Provider::Claude);
-        let empty = destination.fingerprint(&ctx).await.unwrap();
+        let empty = destination.fingerprint("destination-inspect", &ctx).await.unwrap();
         assert_eq!(
             changed(None, empty).unwrap_err().code,
             "installer_no_change"
@@ -554,20 +551,20 @@ mod tests {
         fs::write(&binary, [magic.as_slice(), b"before"].concat()).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         symlink(&binary, &destination.launcher).unwrap();
-        let before = changed(None, destination.fingerprint(&ctx).await.unwrap()).unwrap();
+        let before = changed(None, destination.fingerprint("destination-inspect", &ctx).await.unwrap()).unwrap();
         assert_eq!(before.binary, binary);
         assert_eq!(
-            changed(Some(&before), destination.fingerprint(&ctx).await.unwrap())
+            changed(Some(&before), destination.fingerprint("destination-inspect", &ctx).await.unwrap())
                 .unwrap_err()
                 .code,
             "installer_no_change"
         );
 
         fs::write(&binary, [magic.as_slice(), b"after"].concat()).unwrap();
-        assert!(changed(Some(&before), destination.fingerprint(&ctx).await.unwrap()).is_ok());
+        assert!(changed(Some(&before), destination.fingerprint("destination-inspect", &ctx).await.unwrap()).is_ok());
         fs::remove_file(&destination.launcher).unwrap();
         symlink("/usr/bin/sh", &destination.launcher).unwrap();
-        assert!(destination.fingerprint(&ctx).await.is_err());
+        assert!(destination.fingerprint("destination-inspect", &ctx).await.is_err());
         drop(handle);
     }
 

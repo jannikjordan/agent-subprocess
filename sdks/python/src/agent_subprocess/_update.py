@@ -17,10 +17,11 @@ _EARLY = (
     "provider_error", "installer_verification_failed",
 )
 _STARTED = (
-    "cancelled", "timeout", "core_error", "installer_execution_failed", "installer_verification_failed",
+    "invalid_request", "cancelled", "timeout", "core_error", "installer_selection_mismatch",
+    "installer_execution_failed", "installer_verification_failed",
 )
 _PACKAGE = {"reason": "package_managed_installation", "remedy": "manual_install"}
-_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_VERSION = re.compile(r"(?=.{1,32}\Z)[0-9]+\.[0-9]+\.[0-9]+")
 
 
 def _case(action, outcome, *members, codes=(), error_reason=None, fixed=None, optional=()):
@@ -125,6 +126,13 @@ def _matches(case, action, data, setup_url):
     )
 
 
+def _versions_agree(data):
+    """`updated` names two different versions, `unchanged` the same one twice."""
+    if data["outcome"] not in ("updated", "unchanged"):
+        return True
+    return (data["before"]["version"] != data["after"]["version"]) == (data["outcome"] == "updated")
+
+
 @dataclass(slots=True)
 class UpdateOperation:
     provider: Provider
@@ -151,10 +159,12 @@ class UpdateOperation:
         error = data.get("error")
         # A request the core could not read has no action to echo.
         unread = "action" not in data and data.keys() == {"operation_id", "provider", "outcome", "error"} \
-            and data["outcome"] == "error" and error.get("code") == "invalid_request"
+            and data["outcome"] == "error" and error.get("code") == "invalid_request" \
+            and error.get("reason") is None
         setup = _SOURCES[self.provider][1]
         if not unread and not (data.get("action") == self.action
-                               and any(_matches(case, self.action, data, setup) for case in _CASES)):
+                               and any(_matches(case, self.action, data, setup) for case in _CASES)
+                               and _versions_agree(data)):
             raise _bad_frame("Invalid update outcome.")
         self.terminal = True
         return Finished(self._result(data["outcome"], data, RunError(**error) if error else None))

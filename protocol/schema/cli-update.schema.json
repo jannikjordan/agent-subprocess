@@ -27,7 +27,7 @@
         "before": {"$ref": "install-cli.schema.json#/$defs/artifact"},
         "after": {"$ref": "install-cli.schema.json#/$defs/artifact"},
         "selected": {"$ref": "install-cli.schema.json#/$defs/artifact"},
-        "available_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 256},
+        "available_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 32},
         "update_available": {"type": "boolean"},
         "reason": {"enum": ["update_channel_unknown", "package_managed_installation"]},
         "setup_url": {"$ref": "install-cli.schema.json#/$defs/setup_url"},
@@ -43,6 +43,16 @@
           }
         }
       },
+      "allOf": [
+        {
+          "if": {"properties": {"provider": {"const": "codex"}}},
+          "then": {"properties": {"setup_url": {"const": "https://developers.openai.com/codex/cli/"}}}
+        },
+        {
+          "if": {"properties": {"provider": {"const": "claude"}}},
+          "then": {"properties": {"setup_url": {"const": "https://code.claude.com/docs/en/setup"}}}
+        }
+      ],
       "oneOf": [
         {
           "properties": {"action": {"const": "check"}, "outcome": {"const": "checked"}},
@@ -166,6 +176,8 @@
               "properties": {
                 "code": {
                   "enum": [
+                    "invalid_request",
+                    "installer_selection_mismatch",
                     "cancelled",
                     "timeout",
                     "core_error",
@@ -210,7 +222,10 @@
           "maxProperties": 7
         },
         {
-          "properties": {"outcome": {"const": "error"}, "error": {"properties": {"code": {"const": "invalid_request"}}}},
+          "properties": {
+            "outcome": {"const": "error"},
+            "error": {"properties": {"code": {"const": "invalid_request"}}, "not": {"required": ["reason"]}}
+          },
           "required": ["error"],
           "not": {"required": ["action"]},
           "maxProperties": 4

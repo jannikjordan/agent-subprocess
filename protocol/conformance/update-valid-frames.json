@@ -17,5 +17,8 @@
   {"action": "update", "outcome": "error", "error": {"code": "cli_missing", "message": "Outcome."}},
   {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "installer_execution_failed", "message": "Outcome."}},
   {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "installer_verification_failed", "message": "Outcome."}},
-  {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "timeout", "message": "Outcome."}}
+  {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "timeout", "message": "Outcome."}},
+  {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "installer_selection_mismatch", "message": "Outcome."}},
+  {"action": "update", "outcome": "error", "before": {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}, "error": {"code": "invalid_request", "message": "Outcome."}},
+  {"action": "update", "outcome": "error", "error": {"code": "invalid_request", "message": "Outcome."}}
 ]

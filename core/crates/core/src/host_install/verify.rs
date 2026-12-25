@@ -101,10 +101,35 @@ pub(super) fn destination_failure() -> Failure {
 }
 
 pub(super) fn safe_error(error: Error, fallback: Failure) -> Failure {
-    match error.code() {
-        Some("cancelled" | "timeout") => error.into_failure(),
+    stage_failure(error.into_failure(), fallback)
+}
+
+/// The one precedence rule of a stage: a cancel, a timeout and an unsafe
+/// cleanup keep their code, every other error becomes `fallback`.
+pub(super) fn stage_failure(error: Failure, fallback: Failure) -> Failure {
+    match error.code {
+        "cancelled" | "timeout" | "auth_cleanup_unsafe" => error,
         _ => fallback,
     }
+}
+
+/// Filesystem work of one stage, off the runtime, that a cancel or the
+/// deadline leaves behind.
+pub(super) async fn bounded<T: Send + 'static>(
+    stage: &'static str,
+    stop: &Stop,
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    let task = process::bounded_fs(
+        stage,
+        deadline,
+        "The install destination lookup did not finish.",
+        work,
+    );
+    process::before_stop(task, stop, deadline)
+        .await?
+        .map_err(Error::into_failure)
 }
 
 /// Run a vendor installer or updater with null stdio in the contained tree.
@@ -120,13 +145,7 @@ pub(super) async fn vendor_command(
     let progress = process::AuthProgress::Quiet;
     process::run_auth_command(spec, stop, deadline, progress)
         .await
-        .map_err(|error| {
-            if error.code() == Some("auth_cleanup_unsafe") {
-                error.into_failure()
-            } else {
-                safe_error(error, failure("installer_execution_failed"))
-            }
-        })
+        .map_err(|error| safe_error(error, failure("installer_execution_failed")))
 }
 
 // Debug fixtures use an isolated account and the real downloader, with every
@@ -145,6 +164,16 @@ pub(super) fn fixture() -> Option<(PathBuf, u16)> {
     }
     #[cfg(not(debug_assertions))]
     None
+}
+
+/// HTTPS only. A debug fixture can ask for plain HTTP, because the Windows
+/// downloader does not trust a certificate made for one test.
+fn transport_of(url: &str) -> (String, &'static str) {
+    #[cfg(debug_assertions)]
+    if fixture().is_some() && crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN").is_some() {
+        return (url.replacen("https://", "http://", 1), "=http");
+    }
+    (url.to_owned(), "=https")
 }
 
 fn fixture_curl_args() -> Vec<OsString> {
@@ -246,7 +275,7 @@ impl Context<'_> {
         .await;
         process::settle_orphans(self.deadline)
             .await
-            .map_err(|_| fallback.clone())?;
+            .map_err(|error| stage_failure(error, fallback.clone()))?;
         let exit = output
             .and_then(|exit| exit.complete())
             .map_err(|error| safe_error(error, fallback.clone()))?;
@@ -257,6 +286,7 @@ impl Context<'_> {
     /// curl's status record. The caller checks the bytes it wrote.
     pub(super) async fn request(&self, url: &str, output: &Path) -> Result<String, Failure> {
         let limit = transport::MAX_BYTES.to_string();
+        let (url, protocol) = transport_of(url);
         let argv = process::command(
             &[
                 curl(),
@@ -265,7 +295,7 @@ impl Context<'_> {
                 "--fail".into(),
                 "--globoff".into(),
                 "--proto".into(),
-                "=https".into(),
+                protocol.into(),
                 "--max-redirs".into(),
                 "0".into(),
                 "--connect-timeout".into(),
@@ -365,6 +395,16 @@ pub(super) struct Destination {
     pub(super) root: PathBuf,
 }
 
+/// `root` with its folders resolved. A single-file root keeps its own name, so
+/// a link in its place never qualifies what it points to.
+pub(super) fn resolved_root(root: &Path, single_file: bool) -> Option<PathBuf> {
+    if single_file {
+        Some(platform::resolve(root.parent()?).ok()?.join(root.file_name()?))
+    } else {
+        platform::resolve(root).ok()
+    }
+}
+
 /// Where the official installer of `provider` keeps its binaries.
 pub(super) fn official_root(provider: Provider, home: &Path, codex_home: &Path) -> PathBuf {
     match provider {
@@ -384,10 +424,23 @@ impl Destination {
         }
     }
 
+    /// `stage` names the lookup in the debug harness.
     pub(super) async fn fingerprint(
         &self,
+        stage: &'static str,
         ctx: &Context<'_>,
     ) -> Result<Option<Artifact>, Failure> {
+        let destination = self.clone();
+        let found = bounded(stage, ctx.stop, ctx.deadline, move || destination.binary()).await?;
+        let Some(binary) = found else {
+            return Ok(None);
+        };
+        let digest = ctx.digest(&binary).await?;
+        Ok(Some(Artifact { binary, digest }))
+    }
+
+    /// The native binary the launcher reaches inside the root.
+    fn binary(&self) -> Result<Option<PathBuf>, Failure> {
         match fs::symlink_metadata(&self.launcher) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(destination_failure()),
@@ -408,8 +461,7 @@ impl Destination {
         if !native_magic(magic) {
             return Err(destination_failure());
         }
-        let digest = ctx.digest(&binary).await?;
-        Ok(Some(Artifact { binary, digest }))
+        Ok(Some(binary))
     }
 }
 
@@ -458,6 +510,33 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_a_single_file_root_does_not_qualify_its_target() {
+        let home = platform::TemporaryDirectory::new().unwrap();
+        let home = platform::resolve(home.path()).unwrap();
+        let (package, launcher) = (home.join("package"), home.join("claude.exe"));
+        fs::write(&package, b"MZ").unwrap();
+        std::os::unix::fs::symlink(&package, &launcher).unwrap();
+        let root = resolved_root(&launcher, true).unwrap();
+        assert!(!platform::resolve(&launcher).unwrap().starts_with(&root));
+        fs::remove_file(&launcher).unwrap();
+        fs::write(&launcher, b"MZ").unwrap();
+        assert!(platform::resolve(&launcher).unwrap().starts_with(&root));
+    }
+
+    #[test]
+    fn only_interruption_and_unsafe_cleanup_outrank_a_stage_error() {
+        for code in ["cancelled", "timeout", "auth_cleanup_unsafe", "core_error"] {
+            let kept = stage_failure(Failure::new(code, "stage"), destination_failure()).code;
+            let expected = match code {
+                "core_error" => "installer_verification_failed",
+                code => code,
+            };
+            assert_eq!(kept, expected);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_windows_claude_launcher_is_its_own_official_root() {
@@ -468,7 +547,7 @@ mod tests {
             fs::write(bin.join(name), b"MZ").unwrap();
         }
         let root = official_root(Provider::Claude, home.path(), &home.path().join(".codex"));
-        let root = platform::resolve(&root).unwrap();
+        let root = resolved_root(&root, true).unwrap();
         let resolved = |name: &str| platform::resolve(&bin.join(name)).unwrap();
         assert!(resolved("claude.exe").starts_with(&root));
         assert!(!resolved("other.exe").starts_with(&root));

@@ -1,5 +1,6 @@
 use super::*;
-use crate::{providers::claude_session::configured::Sources, user_cli::screen::claude::parse};
+use crate::user_cli::screen::{MAX_FILE, MAX_TOTAL, claude::parse, json_entries};
+use crate::providers::claude_session::configured::Sources;
 use std::io;
 
 // https://code.claude.com/docs/en/managed-settings
@@ -106,7 +107,6 @@ fn os_policy(screen: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
 
 #[cfg(target_os = "macos")]
 fn plist_json(bytes: &[u8]) -> Result<Vec<u8>> {
-    use crate::user_cli::screen::MAX_FILE;
     use std::{
         io::{Read, Write},
         process::{Command, Stdio},
@@ -156,7 +156,6 @@ fn os_policy(_: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
 
 #[cfg(windows)]
 fn registry_settings(hive: windows_sys::Win32::System::Registry::HKEY) -> Result<Option<String>> {
-    use crate::user_cli::screen::MAX_FILE;
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
         System::Registry::{RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW},
@@ -184,13 +183,15 @@ fn registry_settings(hive: windows_sys::Win32::System::Registry::HKEY) -> Result
         ERROR_SUCCESS if size >= 2 && size as usize <= MAX_FILE && size % 2 == 0 => {}
         _ => return Err(MANAGED),
     }
-    let text = String::from_utf16(
-        bytes[..size as usize / 2]
-            .strip_suffix(&[0])
-            .ok_or(MANAGED)?,
-    )
-    .map_err(|_| MANAGED)?;
-    Ok(Some(text))
+    registry_text(&bytes[..size as usize / 2])
+        .map(Some)
+        .ok_or(MANAGED)
+}
+
+/// The text of a NUL-terminated registry string value.
+#[cfg(any(windows, test))]
+pub(crate) fn registry_text(value: &[u16]) -> Option<String> {
+    String::from_utf16(value.strip_suffix(&[0])?).ok()
 }
 
 #[cfg(windows)]
@@ -216,13 +217,22 @@ fn hides_windows_policy(fixture: Option<&Path>) -> bool {
     fixture.is_none() && crate::providers::codex_app_server::trust::detect_wsl(&[]) != Some(false)
 }
 
-/// Every managed settings document that applies to `profile`, read without the
+/// The managed sources that apply to one profile, unjudged.
+pub(crate) struct ManagedSources {
+    /// JSON settings documents.
+    pub(crate) documents: Vec<Vec<u8>>,
+    /// Preference files, still in their property list form.
+    #[cfg(target_os = "macos")]
+    pub(crate) preferences: Vec<Vec<u8>>,
+}
+
+/// Every managed settings source that applies to `profile`, read without the
 /// trust screen's judgment of its keys. An error means a source exists, or may
 /// exist, that could not be read.
-pub(crate) fn managed_documents(
+pub(crate) fn managed_sources(
     profile: &Path,
     fixture: Option<&Path>,
-) -> io::Result<Vec<Vec<u8>>> {
+) -> io::Result<ManagedSources> {
     let unread = || io::Error::from(io::ErrorKind::PermissionDenied);
     #[cfg(not(any(windows, target_os = "macos")))]
     if hides_windows_policy(fixture) {
@@ -235,64 +245,61 @@ pub(crate) fn managed_documents(
         root.join("managed-settings.json"),
         profile.join("remote-settings.json"),
     ];
-    match std::fs::read_dir(root.join("managed-settings.d")) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                let hidden = path
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
-                if !hidden && path.extension().is_some_and(|extension| extension == "json") {
-                    paths.push(path);
-                }
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    let fragments = root.join("managed-settings.d");
+    paths.extend(json_entries(&fragments, || true)?);
+    // A dangling link lists like an absent folder.
+    if fragments.symlink_metadata().is_ok() && fragments.metadata().is_err() {
+        return Err(unread());
     }
-    let mut documents = Vec::new();
+    #[allow(unused_mut)]
+    let mut sources = ManagedSources {
+        documents: Vec::new(),
+        #[cfg(target_os = "macos")]
+        preferences: Vec::new(),
+    };
+    let mut budget = MAX_TOTAL;
     for path in paths {
-        documents.extend(read_document(&path)?);
+        sources.documents.extend(read_document(&path, &mut budget)?);
     }
     #[cfg(target_os = "macos")]
     for path in preference_paths(fixture).map_err(|_| unread())? {
-        if let Some(bytes) = read_document(&path)? {
-            documents.push(plist_json(&bytes).map_err(|_| unread())?);
-        }
+        sources.preferences.extend(read_document(&path, &mut budget)?);
     }
     #[cfg(windows)]
     if fixture.is_none() {
         use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            documents.extend(
+            sources.documents.extend(
                 registry_settings(hive)
                     .map_err(|_| unread())?
                     .map(String::into_bytes),
             );
         }
     }
-    Ok(documents)
+    Ok(sources)
 }
 
-/// One bounded settings file as the CLI would read it, None when it is absent
-/// or empty. Links are followed; owner and mode are not judged.
-pub(crate) fn read_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    use crate::user_cli::screen::MAX_FILE;
+/// One bounded settings file as the CLI would read it, None when nothing is
+/// there. An empty file and a dangling link are errors. Links are followed;
+/// owner and mode are not judged.
+pub(crate) fn read_document(path: &Path, budget: &mut usize) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read;
 
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    match path.symlink_metadata() {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
-    };
+    }
+    let limit = MAX_FILE.min(*budget);
     let mut bytes = Vec::new();
-    if metadata.is_file() {
+    if std::fs::metadata(path)?.is_file() {
         std::fs::File::open(path)?
-            .take(MAX_FILE as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)?;
     }
-    if !metadata.is_file() || bytes.len() > MAX_FILE {
+    if bytes.is_empty() || bytes.len() > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok((!bytes.is_empty()).then_some(bytes))
+    *budget -= bytes.len();
+    Ok(Some(bytes))
 }

@@ -31,6 +31,10 @@ async fn custom_executables_and_invalid_requests_stop_before_any_work() {
         assert_eq!(answer(fields).await["error"]["code"], "invalid_request");
     }
     handle.request(process::StopReason::Cancel);
+    // A request that cannot be read ran nothing, so the cancel has nothing to outrank.
+    let unread = answer("").await;
+    assert_eq!(unread["error"]["code"], "invalid_request");
+    assert!(unread.get("action").is_none());
     let report = answer(r#","action":"update""#).await;
     assert_eq!(report["error"]["code"], "cancelled");
     assert!(report.get("before").is_none());
@@ -69,18 +73,20 @@ fn version_sources_accept_one_exact_release() {
         assert_eq!(claude_version(text), None, "{text:?}");
     }
     assert_eq!(
-        codex_version(r#"{"tag_name":"rust-v1.2.3","assets":[]}"#).as_deref(),
+        codex_version(br#"{"tag_name":"rust-v1.2.3","assets":[]}"#).as_deref(),
         Some("1.2.3")
     );
     for text in [
         r#"{"tag_name":"v1.2.3"}"#,
         r#"{"tag_name":"rust-v1.2.3-alpha.1"}"#,
         r#"{"tag_name":"rust-v1.2.3","tag_name":"rust-v9.9.9"}"#,
+        r#"{"tag_name":"rust-v1.2.3","other":{"a":1,"a":2}}"#,
+        r#"{"tag_name":"rust-v000000000000000000000000000000001.2.3"}"#,
         r#"["rust-v1.2.3"]"#,
         r#"{"assets":[]}"#,
         "<html></html>",
     ] {
-        assert_eq!(codex_version(text), None, "{text}");
+        assert_eq!(codex_version(text.as_bytes()), None, "{text}");
     }
 }
 
@@ -104,17 +110,25 @@ fn newer_compares_numbers_and_counts_a_prerelease_as_older() {
 
 #[test]
 fn only_the_codex_update_process_skips_the_server_restart() {
-    let names = |provider| -> Vec<OsString> {
-        update_environment(provider, [("PATH".into(), "/bin".into())].into())
+    let update = |provider: Provider, environment: &[(&str, &str)]| -> Environment {
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        update_environment(provider, environment, Path::new("/home/store"))
             .into_iter()
-            .map(|(name, _)| name)
             .collect()
     };
-    for name in ["CODEX_NON_INTERACTIVE", "CODEX_EXEC_SERVER_URL"] {
-        assert!(names(Provider::Codex).contains(&name.into()));
-        assert!(!names(Provider::Claude).contains(&name.into()));
+    let value = |env: &Environment, name: &str| env.get(std::ffi::OsStr::new(name)).cloned();
+    let codex = update(Provider::Codex, &[("CODEX_HOME", "relative")]);
+    assert_eq!(value(&codex, "CODEX_EXEC_SERVER_URL"), Some("none".into()));
+    assert_eq!(value(&codex, "CODEX_NON_INTERACTIVE"), Some("1".into()));
+    assert_eq!(value(&codex, "CODEX_HOME"), Some("/home/store".into()));
+    let claude = update(Provider::Claude, &[]);
+    assert_eq!(value(&claude, "DO_NOT_TRACK"), Some("1".into()));
+    for name in ["CODEX_EXEC_SERVER_URL", "CODEX_NON_INTERACTIVE", "CLAUDE_CONFIG_DIR"] {
+        assert_eq!(value(&claude, name), None, "{name}");
     }
-    assert!(names(Provider::Claude).contains(&"DO_NOT_TRACK".into()));
 }
 
 #[test]

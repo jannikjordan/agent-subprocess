@@ -8,7 +8,9 @@ use crate::{
 use std::ffi::OsString;
 
 pub(super) mod claude;
-pub(crate) use claude::{managed_documents, read_document};
+pub(crate) use claude::{managed_sources, read_document};
+#[cfg(test)]
+pub(crate) use claude::registry_text;
 mod codex;
 
 struct Launch {

@@ -127,9 +127,12 @@ fn release_numbers(core: &str) -> Option<([u32; 3], usize, bool)> {
         .then_some((numbers, max_component_digits, has_leading_zero))
 }
 
+const MAX_RELEASE: usize = 32;
+
 /// Whether `text` is exactly `X.Y.Z`.
 pub(crate) fn is_release(text: &str) -> bool {
-    release_numbers(text).is_some()
+    // Zero padding would otherwise make a version of any length.
+    text.len() <= MAX_RELEASE && release_numbers(text).is_some()
 }
 
 /// Whether `available` is a newer release than the installed banner names, or
