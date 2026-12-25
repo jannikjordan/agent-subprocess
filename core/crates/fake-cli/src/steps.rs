@@ -122,6 +122,8 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
         None
     } else if let Some(names) = step.get("rename") {
         rename(base, names)?
+    } else if let Some(names) = step.get("copy") {
+        copy(base, names)?
     } else if let Some(name) = step.get("wait_for_file").and_then(Value::as_str) {
         let limit = count(step, "timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
         wait_for_file(base, name, Duration::from_millis(limit))?
@@ -193,6 +195,16 @@ fn rename(base: &Path, names: &Value) -> StepResult {
             .ok_or("rename requires two file names")
     };
     std::fs::rename(plain(0)?, plain(1)?).map_err(|error| format!("rename {names}: {error}"))?;
+    Ok(None)
+}
+
+/// Copy `[from, to]` below the scenario directory, as an installer places files.
+fn copy(base: &Path, names: &Value) -> StepResult {
+    let path = |index: usize| {
+        let name = names[index].as_str().ok_or("copy requires two paths")?;
+        resolve(base, name)
+    };
+    std::fs::copy(path(0)?, path(1)?).map_err(|error| format!("copy {names}: {error}"))?;
     Ok(None)
 }
 

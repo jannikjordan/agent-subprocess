@@ -107,7 +107,7 @@ fn installer_frames_use_distinct_schema_envelopes() {
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     let request = json!({
         "type":"install_cli", "operation_id":"r1", "provider":"codex",
-        "deadline_seconds":10.0, "custom_executable":true
+        "deadline_seconds":10.0, "custom_executable":true, "windows_install":true
     });
     let outcome = json!({
         "type":"finished", "install_cli":{

@@ -46,7 +46,7 @@ from ._models import AppToolsServers, Prompt, ProviderInfo, RunError, RunEvent, 
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
-from ._install import InstallOperation
+from ._install import WINDOWS_INSTALL, InstallOperation
 from ._update import UpdateOperation
 from ._wire import (
     CANCEL_FRAME,
@@ -1776,27 +1776,25 @@ class CoreTransport:
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = tuple(hello.features)
             if self._operation.operation == "auth" and "operation_facts_v1" in hello.features:
-                assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
-                extension = b',"operation_facts_v1":true}\n'
-                if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-                    self._frame_error(WireError("invalid_request", "The inventory request is too large."))
+                assert isinstance(self._inbound, InboundFrames)
+                opt_ins = [name for name in ("operation_facts_v1", WINDOWS_INSTALL) if name in hello.features]
+                if not self._opt_in(opt_ins, "inventory"):
                     return
-                self._request.data[-2:] = extension
                 self._inbound.select_operation_facts()
+        if (isinstance(self._operation, InstallOperation) and WINDOWS_INSTALL in hello.features
+                and not self._opt_in([WINDOWS_INSTALL], "installer")):
+            return
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
         if isinstance(self._operation, RunOperation):
-            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+            assert isinstance(self._inbound, InboundFrames)
             for feature, select in (("run_usage", self._inbound.select_run_usage),
                                     ("tool_inventory", self._inbound.select_tool_inventory)):
                 if feature in hello.features:
-                    extension = f',"{feature}":true}}\n'.encode()
-                    if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-                        self._frame_error(WireError("invalid_request", "The run request is too large."))
+                    if not self._opt_in([feature], "run"):
                         return
-                    self._request.data[-2:] = extension
                     select()
         if isinstance(self._operation, RunOperation) and self._operation.configured:
             enabled = "interactive_event_credit" in hello.features
@@ -1830,6 +1828,16 @@ class CoreTransport:
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
+
+    def _opt_in(self, names: list[str], request: str) -> bool:
+        """Add the members the core's hello allows to the waiting request frame."""
+        assert isinstance(self._request, RequestFrame)
+        extension = "".join(f',"{name}":true' for name in names).encode() + b"}\n"
+        if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+            self._frame_error(WireError("invalid_request", f"The {request} request is too large."))
+            return False
+        self._request.data[-2:] = extension
+        return True
 
     def _log_hello(self, hello: Hello) -> None:
         assert self._process is not None

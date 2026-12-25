@@ -10,10 +10,15 @@ from ._wire import (
     _decode_hello, _encode, _is_object, _one_of, _provider, _validate, parse_frame,
 )
 
+# The script of the Unix recipe, the script of the Windows one, and the setup page.
 _SOURCES = {
-    "claude": ("https://claude.ai/install.sh", "https://code.claude.com/docs/en/setup"),
-    "codex": ("https://chatgpt.com/codex/install.sh", "https://developers.openai.com/codex/cli/"),
+    "claude": (("https://claude.ai/install.sh", "https://claude.ai/install.cmd"),
+               "https://code.claude.com/docs/en/setup"),
+    "codex": (("https://chatgpt.com/codex/install.sh", "https://chatgpt.com/codex/install.ps1"),
+              "https://developers.openai.com/codex/cli/"),
 }
+# The core offers Windows recipes only to a request that names this feature.
+WINDOWS_INSTALL = "windows_install"
 _REASONS = (
     "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite",
     "unsafe_home", "prerequisite_check_failed", "package_managed_installation",
@@ -65,12 +70,12 @@ class InstallResult:
 
 
 def availability(provider, data) -> InstallerAvailability:
-    source, setup = _SOURCES[provider]
+    sources, setup = _SOURCES[provider]
     if type(data) is dict and data.keys() == {"source", "setup_url", "reason", "remedy"}:
         reason = data["reason"]
         expected = "update_override" if reason == "custom_executable" else "manual_install"
         if data["setup_url"] == setup and (
-            reason is None and data["source"] == source and data["remedy"] is None
+            reason is None and data["source"] in sources and data["remedy"] is None
             or reason in _REASONS and data["source"] is None and data["remedy"] == expected
         ):
             return InstallerAvailability(**data)

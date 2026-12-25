@@ -1,7 +1,8 @@
 use super::verify::{
-    self, Artifact, Context, Destination, SHA256SUM, destination_failure, environment,
-    failure, fixture,
+    self, Context, Destination, SHA256SUM, destination_failure, environment, fixture,
 };
+#[cfg(test)]
+use super::install::changed;
 #[cfg(all(test, target_os = "macos"))]
 use super::verify::macos_file_limit;
 #[cfg(test)]
@@ -11,10 +12,9 @@ use crate::failure::Failure;
 use crate::platform::{self, TemporaryDirectory};
 use crate::process::{self, Spec, Stop};
 use crate::providers::Provider;
-use serde_json::{Value, json};
-#[cfg(target_os = "macos")]
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
+#[cfg(any(target_os = "macos", test))]
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -72,17 +72,57 @@ fn unwritable_destination() -> Failure {
     )
 }
 
-/// The installer's script download and execution.
-impl Context<'_> {
-    async fn fetch(&self, script: &Script, url: &str) -> Result<(String, u64), Failure> {
-        script.check()?;
-        script.file.set_len(0).map_err(|_| transport::failed())?;
-        let response = self.request(url, &script.path).await?;
-        let length = script.check()?;
-        Ok((response, length))
-    }
+pub(super) fn destination(provider: Provider, account: &Account) -> Destination {
+    Destination::new(&account.home, provider)
+}
 
-    async fn execute(&self, recipe: &Recipe, script: &Path) -> Result<(), Failure> {
+pub(super) fn installer_environment(
+    _provider: Provider,
+    account: &Account,
+) -> Vec<(OsString, OsString)> {
+    let env = environment(&account.home);
+    #[cfg(target_os = "macos")]
+    let env = env
+        .into_iter()
+        .chain([("SHELL".into(), account.shell.clone())])
+        .collect();
+    env
+}
+
+pub(super) fn scratch(account: &Account) -> Result<TemporaryDirectory, Failure> {
+    TemporaryDirectory::under_trusted_parent(&account.home).map_err(|_error| {
+        #[cfg(target_os = "macos")]
+        return match _error.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                unwritable_destination()
+            }
+            _ => destination_failure(),
+        };
+        #[cfg(target_os = "linux")]
+        transport::failed()
+    })
+}
+
+pub(super) async fn preflight(
+    destination: &Destination,
+    provider: Provider,
+    account: &Account,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    #[cfg(target_os = "macos")]
+    return destination
+        .check_macos_preflight(provider, account, stop, deadline)
+        .await;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (provider, stop, deadline);
+        destination.check_roots(account)
+    }
+}
+
+impl Context<'_> {
+    pub(super) async fn execute(&self, recipe: &Recipe, script: &Path) -> Result<(), Failure> {
         verify::vendor_command(
             Spec {
                 argv: vec![
@@ -101,21 +141,10 @@ impl Context<'_> {
 }
 
 impl Destination {
-    fn check_roots(&self, home: &Path) -> Result<(), Failure> {
-        for root in [
-            &self.root,
-            self.launcher.parent().ok_or_else(destination_failure)?,
-        ] {
-            let relative = root.strip_prefix(home).map_err(|_| destination_failure())?;
-            let mut path = home.to_path_buf();
-            for component in relative.components() {
-                path.push(component);
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_dir() => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                    _ => return Err(destination_failure()),
-                }
-            }
+    pub(super) fn check_roots(&self, account: &Account) -> Result<(), Failure> {
+        let launcher = self.launcher.parent().ok_or_else(destination_failure)?;
+        for root in [self.root.as_path(), launcher] {
+            verify::plain_folders(&account.home, root)?;
         }
         Ok(())
     }
@@ -124,10 +153,11 @@ impl Destination {
     async fn check_macos_preflight(
         &self,
         provider: Provider,
-        home: &Path,
+        account: &Account,
         stop: &Stop,
         deadline: Instant,
     ) -> Result<(), Failure> {
+        let home = &account.home;
         let packages = macos_packages(provider, home, stop, deadline).await?;
         if !packages.is_empty() {
             let info = crate::operation::provider_info_for(
@@ -149,22 +179,12 @@ impl Destination {
             }
         }
         let destination = self.clone();
-        let home = home.to_path_buf();
-        process::before_stop(
-            process::bounded_fs(
-                "installer-destination",
-                deadline,
-                "The installer destination check did not finish.",
-                move || {
-                    destination.check_roots(&home)?;
-                    destination.check_writable()
-                },
-            ),
-            stop,
-            deadline,
-        )
-        .await?
-        .map_err(|error| error.into_failure())
+        let account = account.clone();
+        verify::bounded("installer-destination", stop, deadline, move || {
+            destination.check_roots(&account)?;
+            destination.check_writable()
+        })
+        .await
     }
 
     #[cfg(target_os = "macos")]
@@ -187,13 +207,13 @@ impl Destination {
     }
 }
 
-struct Script {
-    path: PathBuf,
+pub(super) struct Script {
+    pub(super) path: PathBuf,
     file: File,
 }
 
 impl Script {
-    fn new(path: PathBuf) -> Result<Self, Failure> {
+    pub(super) fn new(path: PathBuf) -> Result<Self, Failure> {
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -203,7 +223,11 @@ impl Script {
         Ok(Self { path, file })
     }
 
-    fn check(&self) -> Result<u64, Failure> {
+    pub(super) fn truncate(&self) -> Result<(), Failure> {
+        self.file.set_len(0).map_err(|_| transport::failed())
+    }
+
+    pub(super) fn check(&self) -> Result<u64, Failure> {
         let open = self.file.metadata().map_err(|_| transport::failed())?;
         let entry = fs::symlink_metadata(&self.path).map_err(|_| transport::failed())?;
         if !entry.is_file()
@@ -274,6 +298,7 @@ fn home() -> Result<PathBuf, Failure> {
     Ok(resolved)
 }
 
+#[derive(Clone)]
 pub(super) struct Account {
     pub(super) home: PathBuf,
     #[cfg(target_os = "macos")]
@@ -355,7 +380,11 @@ pub(super) async fn check_selected_package(
     )
 }
 
-pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<Account, Failure> {
+pub(super) async fn prerequisites(
+    _provider: Provider,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Account, Failure> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let account = process::before_stop(
         process::bounded_fs(
@@ -384,125 +413,6 @@ pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<Acco
         .await?;
     }
     Ok(account)
-}
-
-pub(super) async fn install(
-    provider: Provider,
-    account: &Account,
-    result: &mut Value,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<(), Failure> {
-    let recipe = super::recipe(provider);
-    let home = &account.home;
-    // Lock the account directory itself so aliases and separate core processes
-    // share one claim, without creating a mutable lock file.
-    let _claim = super::claim(home)?;
-    let destination = Destination::new(home, provider);
-    #[cfg(target_os = "macos")]
-    destination
-        .check_macos_preflight(provider, home, stop, deadline)
-        .await?;
-    let scratch = TemporaryDirectory::under_trusted_parent(home).map_err(|_error| {
-        #[cfg(target_os = "macos")]
-        return match _error.kind() {
-            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                unwritable_destination()
-            }
-            _ => destination_failure(),
-        };
-        #[cfg(target_os = "linux")]
-        transport::failed()
-    })?;
-    let script = Script::new(scratch.path().join("install.sh"))?;
-    let ctx = Context {
-        cwd: scratch.path(),
-        env: {
-            let env = environment(home);
-            #[cfg(target_os = "macos")]
-            let env = env
-                .into_iter()
-                .chain([("SHELL".into(), account.shell.clone())])
-                .collect();
-            env
-        },
-        stop,
-        deadline,
-    };
-    #[cfg(target_os = "linux")]
-    destination.check_roots(home)?;
-    let before = destination.fingerprint("destination-inspect", &ctx).await?;
-
-    transport::download(&recipe, async |url| ctx.fetch(&script, url).await).await?;
-    #[cfg(debug_assertions)]
-    process::before_stop(
-        crate::hooks::pause_at("installer-downloaded"),
-        stop,
-        deadline,
-    )
-    .await?;
-    #[cfg(target_os = "macos")]
-    destination
-        .check_macos_preflight(provider, home, stop, deadline)
-        .await?;
-    script.check()?;
-    ctx.execute(&recipe, &script.path).await?;
-    destination.check_roots(home)?;
-
-    let after = changed(before.as_ref(), destination.fingerprint("destination-inspect", &ctx).await?)?;
-    let argv = [after
-        .binary
-        .to_str()
-        .ok_or_else(destination_failure)?
-        .to_owned()];
-    let exact = operation_probe(provider, Some(&argv), stop, deadline).await?;
-    let selected = operation_probe(provider, None, stop, deadline).await;
-    if destination.fingerprint("destination-inspect", &ctx).await?.as_ref() != Some(&after) {
-        return Err(destination_failure());
-    }
-    let mismatch = selected.as_ref().ok() != Some(&exact);
-    result["destination"] = json!({"executable": exact.0, "version": exact.1});
-    if let Ok((path, version)) = selected {
-        result["selected"] = json!({"executable": path, "version": version});
-    }
-    if mismatch {
-        result["remedy"] = json!("use_verified_executable");
-        return Err(failure("installer_selection_mismatch"));
-    }
-    Ok(())
-}
-
-fn changed(before: Option<&Artifact>, after: Option<Artifact>) -> Result<Artifact, Failure> {
-    if before.is_some() && after.is_none() {
-        return Err(destination_failure());
-    }
-    after
-        .filter(|after| before.is_none_or(|before| before.digest != after.digest))
-        .ok_or_else(|| failure("installer_no_change"))
-}
-
-async fn operation_probe(
-    provider: Provider,
-    executable: Option<&[String]>,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<(String, String), Failure> {
-    let info = crate::operation::provider_info_for(
-        provider,
-        executable,
-        false,
-        Some("auth_sign_in_probe"),
-        stop,
-        deadline,
-    )
-    .await;
-    process::settle_orphans(deadline).await?;
-    if !info.compatible {
-        return Err(destination_failure());
-    }
-    info.executable
-        .zip(info.version)
-        .ok_or_else(destination_failure)
 }
 
 #[cfg(test)]

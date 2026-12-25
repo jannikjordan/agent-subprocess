@@ -813,7 +813,7 @@
         },
         "install_cli": {
           "kind": "coroutine",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 120) -> agent_subprocess.InstallResult",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 600) -> agent_subprocess.InstallResult",
           "doc": "Run the official installer after the user has opted in."
         },
         "list_providers": {

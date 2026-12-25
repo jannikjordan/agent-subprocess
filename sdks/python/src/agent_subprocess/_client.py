@@ -459,7 +459,7 @@ class Client:
         """Sign out through the installed CLI and verify the resulting snapshot."""
         return await self._auth_once(provider, "sign_out", deadline_seconds)
 
-    async def install_cli(self, provider: Provider, *, deadline_seconds: float = 120) -> InstallResult:
+    async def install_cli(self, provider: Provider, *, deadline_seconds: float = 600) -> InstallResult:
         """Run the official installer after the user has opted in."""
         return await self._maintain(InstallOperation(provider, deadline_seconds, provider in self._executables))
 

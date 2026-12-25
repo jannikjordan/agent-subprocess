@@ -10,7 +10,8 @@
     "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
     "provider": {"$ref": "common.schema.json#/$defs/provider"},
     "deadline_seconds": {"type": "number", "exclusiveMinimum": 0},
-    "custom_executable": {"type": "boolean"}
+    "custom_executable": {"type": "boolean"},
+    "windows_install": {"type": "boolean"}
   },
   "$defs": {
     "reason": {
@@ -25,7 +26,10 @@
       "required": ["reason", "source", "setup_url", "remedy"],
       "properties": {
         "reason": {"anyOf": [{"$ref": "#/$defs/reason"}, {"type": "null"}]},
-        "source": {"enum": [null, "https://claude.ai/install.sh", "https://chatgpt.com/codex/install.sh"]},
+        "source": {"enum": [
+          null, "https://claude.ai/install.sh", "https://chatgpt.com/codex/install.sh",
+          "https://claude.ai/install.cmd", "https://chatgpt.com/codex/install.ps1"
+        ]},
         "setup_url": {"$ref": "#/$defs/setup_url"},
         "remedy": {"enum": [null, "manual_install", "update_override"]}
       }
