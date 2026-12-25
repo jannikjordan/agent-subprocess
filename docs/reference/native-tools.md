@@ -100,7 +100,29 @@ for artifact in result.artifacts:
 - The model must be listed with image input.
 - [Live evidence](../evidence/tools-and-images.md#codex-image-generation) covers one image on macOS, Linux and Windows.
 
-Limits of one run:
+### Template images
+
+Add up to four images to the prompt as templates for the new image.
+
+```python
+result = await client.run(RunRequest(
+    "codex",
+    workspace,
+    Prompt.text("Recolor this icon in green.", images=[ImageInput.from_path(icon)]),
+    native_tools=["image_generation"],
+    artifact_dir=output_directory,
+))
+```
+
+- Templates follow the [image input limits and checks](images.md#provider-image-support).
+- Codex has to confirm every template, unchanged, before the prompt goes out.
+- The model is told the exact number of templates to pass to the image tool.
+- We cannot prove that Codex used a template. It reports no proof for inline images.
+- The model decides the tool arguments, so a result can ignore a template.
+- There is no live test yet. `feature_status` reports `live_verified=False` for this combination.
+- Query it with `selected=("image_input",)` and `native_tools=["image_generation"]`.
+
+### Run limits
 
 | What | Limit |
 | --- | --- |

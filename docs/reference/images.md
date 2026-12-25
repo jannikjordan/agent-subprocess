@@ -149,6 +149,7 @@ image after the request.
   prompt only after Claude replayed every image unchanged.
 - Images cannot be combined with the subscription usage guard.
 - To create images, see [Codex image generation](native-tools.md#codex-image-generation).
+- Codex also takes images as [templates](native-tools.md#template-images) for a new image.
 
 - Codex accepts images on the same kind of run.
 - This works on macOS, Linux and Windows with codex-cli 0.180.0 or newer.

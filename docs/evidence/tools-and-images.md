@@ -342,5 +342,5 @@ in the Codex home.
 | Linux x86-64, lab host | 20 s | Added MCP server that leaves a marker when started | Pass, no marker |
 | Windows 11 x64, lab host | 24 s | Added MCP server that leaves a marker when started | Pass, no marker |
 
-Not tested live: the image limit, a content refusal, several images in one run
-and cancellation.
+Not tested live: the image limit, a content refusal, several images in one run,
+cancellation and template images.
