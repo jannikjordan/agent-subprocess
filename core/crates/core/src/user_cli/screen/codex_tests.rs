@@ -329,6 +329,79 @@ fn codex_all_layer_replacements_and_deletions_invalidate_witnesses() {
     }
 }
 
+/// Codex's Linux sandbox creates and removes empty folders in the workspace.
+fn sandboxed(f: &Fixture) -> Screen {
+    let mut screen = discover(f, &f.home.join("system")).unwrap();
+    assert_eq!(screen.sandbox_mount_points, cfg!(target_os = "linux"));
+    screen.sandbox_mount_points = true;
+    screen
+}
+
+#[test]
+fn codex_empty_mount_point_folders_come_and_go_without_drift() {
+    let f = Fixture::new();
+    let mut screen = sandboxed(&f);
+    // A writable root above the workspace gets the same folders.
+    let folders = [&f.cwd, f.cwd.parent().unwrap()]
+        .map(|root| [".git", ".codex"].map(|name| root.join(name)))
+        .concat();
+    for folder in &folders {
+        fs::create_dir(folder).unwrap();
+        screen.recheck(&f.env).unwrap();
+    }
+    screen.sandbox_mount_points = false;
+    assert_eq!(
+        screen.recheck(&f.env).unwrap_err(),
+        refusal(Provider::Codex, Refusal::Stability)
+    );
+    screen.sandbox_mount_points = true;
+    for folder in &folders {
+        fs::remove_dir(folder).unwrap();
+        screen.recheck(&f.env).unwrap();
+    }
+}
+
+#[test]
+fn codex_mount_points_excuse_only_absent_paths_that_become_empty_folders() {
+    type Change = fn(&Fixture);
+    let changes: &[(&str, Change)] = &[
+        ("config file", |f| {
+            f.write(f.cwd.join(".codex/config.toml"), "")
+        }),
+        ("unscreened file", |f| {
+            f.write(f.cwd.join(".codex/hooks.json"), "{}")
+        }),
+        ("repository", |f| {
+            f.write(f.cwd.join(".git/HEAD"), "ref: refs/heads/main\n")
+        }),
+        ("folder as a file", |f| f.write(f.cwd.join(".codex"), "")),
+        ("marker as a file", |f| f.write(f.cwd.join(".git"), "")),
+        ("source file as a folder", |f| {
+            fs::create_dir(f.cwd.join("config.toml")).unwrap()
+        }),
+        ("folder from before the run", |f| {
+            fs::remove_dir(f.home.join(".codex")).unwrap()
+        }),
+        #[cfg(unix)]
+        ("link to an empty folder", |f| {
+            let target = f.home.join("empty");
+            fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(target, f.cwd.join(".codex")).unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let f = Fixture::new();
+        fs::create_dir(f.home.join(".codex")).unwrap();
+        let screen = sandboxed(&f);
+        change(&f);
+        assert_eq!(
+            screen.recheck(&f.env).unwrap_err(),
+            refusal(Provider::Codex, Refusal::Stability),
+            "{name}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn codex_ordinary_symlinks_are_refused() {

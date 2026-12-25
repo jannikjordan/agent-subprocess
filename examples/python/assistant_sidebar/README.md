@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the v0.14.0 platform wheel or follow the
+Install the v0.15.1 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 
@@ -15,20 +15,28 @@ From the repository root, run:
 python examples/python/assistant_sidebar/sidebar.py chat --title "Review notes"
 ```
 
-At `You>`, enter a message such as `Suggest a notes update`. The fake
-streams an answer, shows a plan and asks about a synthetic patch. The
-approval preview includes the exact path and diff. This request also
-includes a grant root, so accepting would allow writes under that path
-for this provider process. Type `accept` to approve the displayed scope,
-or press Enter to decline. The fake records the decision without applying
-the patch. The console offers plain `accept` for complete action
-previews and declines questions, permission grants and incomplete previews.
+## What you see
 
-Send another message, type `/quit` to close, or press Ctrl-C to exit with
-code 130. The async context settles the session on Ctrl-C and the core
-declines pending approvals before ending the provider process.
-The console still reads provider events while it waits for input. If an
-approval expires or is withdrawn, press Enter to clear the old prompt.
+At `You>`, enter a message such as `Suggest a notes update`.
+The fake streams an answer, shows a plan and asks about a synthetic patch.
+The approval preview includes the exact path and diff.
+
+⚠️ This request includes a grant root. Accepting would allow writes under that path for this provider process.
+The fake records your decision without applying the patch.
+
+| Input | Effect |
+| --- | --- |
+| `accept` | Approve the displayed scope for complete action previews. |
+| Enter | Decline or clear an expired or withdrawn approval prompt. |
+| Another message | Send the next turn. |
+| `/quit` | Close the session. |
+| Ctrl-C | Exit with code 130. |
+
+The console declines questions, permission grants and incomplete previews.
+It reads provider events while waiting for input.
+On Ctrl-C the async context settles the session and the core declines pending approvals before ending the provider process.
+
+## Resume
 
 After a turn completes, copy the printed session UUID into `--resume`:
 
@@ -45,15 +53,15 @@ history with the same account, workspace and store.
 For personal use, select an existing workspace you trust and that Codex
 already trusts. This starts Codex with your configuration and the
 `ask` mode, which permits ordinary writes in the workspace.
-[Workspace and mode contract](../../../docs/session-contract.md#workspace-and-modes)
+[Workspace and mode contract](../../../docs/reference/chat-modes.md#workspace-and-modes)
 
 ```sh
 python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/workspace --workspace-trusted
 ```
 
-Use the [embedding guide](../../../docs/integration.md#embed-an-interactive-chat)
+Use the [embedding guide](../../../docs/guides/chat.md#embed-an-interactive-chat)
 to adapt the request and event loop to an app, including Claude Code. The
-[session contract](../../../docs/session-contract.md#interactive-sessions)
+[session contract](../../../docs/reference/chat-sessions.md#interactive-sessions)
 describes the other permission modes and ephemeral chat in the Python SDK.
 
 ## Tests
@@ -70,7 +78,7 @@ open. The POSIX Ctrl-C test checks for a native decline and provider exit.
 
 ## Drive a sign-in dialog
 
-The [Codex GUI sign-in guide](../../../docs/integration.md#codex-device-sign-in-from-a-gui)
+The [Codex GUI sign-in guide](../../../docs/guides/sign-in.md#codex-device-sign-in-from-a-gui)
 uses [device_sign_in.py](device_sign_in.py) for the dialog's async lifecycle.
 The example suite exercises it with fake events for success, disabled device
 authorization, timeout and dismissal. It needs no browser or provider account.
@@ -88,15 +96,22 @@ Both commands print actual static feature eligibility and use a labelled
 in-memory fixture for the cards and receipts. The fixture runs without a CLI
 or the SDK transport and leaves the previewed file untouched.
 
-Without a handler the card is denied immediately. With `--handle-approvals`,
-type the displayed positive decision exactly to approve that action. Enter,
-EOF or no answer within 30 seconds means deny. Incomplete previews, questions
-and cards with lasting grant roots are refused. A card without a refusal
-choice cancels the run.
+| Input or card | Behavior |
+| --- | --- |
+| No handler | Deny immediately |
+| `--handle-approvals` | Type the displayed positive decision exactly to approve that action |
+| Enter, EOF or no answer within 30 seconds | Deny |
+| Incomplete preview, question or lasting grant root | Refuse |
+| No refusal choice | Cancel the run |
 
-The console distinguishes the approval resolution from the reply receipt.
-A receipt saying `accepted` means the reply command was accepted. The same
-receipt also appears on the stream. A rejected reply cancels the run.
+The console distinguishes approval resolutions from reply receipts.
+
+| Receipt | Meaning |
+| --- | --- |
+| `accepted` | Reply command accepted |
+| Rejected | Cancel the run |
+
+The same receipt appears on the stream.
 
 To request a real configured turn, choose a workspace Codex already trusts
 and acknowledge its CLI setup:
@@ -105,10 +120,12 @@ and acknowledge its CLI setup:
 python examples/python/assistant_sidebar/sidebar.py run --live --cwd /path/to/workspace --workspace-trusted --handle-approvals --prompt "Suggest a notes update"
 ```
 
-Discovery prints unavailable features and their remedies, then exits if the
-selection cannot launch. It does not silently switch permissions. See
-[configured runs](../../../docs/configured-runs.md) for the API, consent and
-qualification requirements. Automatic approval policies remain unset.
+Discovery prints unavailable features and remedies, then exits if the selection
+cannot launch. It does not silently switch permissions.
+Automatic approval policies remain unset.
+
+- [Configured runs](../../../docs/guides/configured-runs.md) covers API and consent.
+- [Configured run checks](../../../docs/maintain/configured-run-checks.md) covers qualification.
 
 The configured console tests cover the offline command, exact approval input,
 empty input, EOF, no handler, both receipt displays and missing live consent.

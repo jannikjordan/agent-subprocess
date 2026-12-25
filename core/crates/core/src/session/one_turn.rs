@@ -68,8 +68,14 @@ pub(super) fn close_confirmed() -> bool {
     STATE.with(|state| state.borrow().close_confirmed)
 }
 
-pub(super) fn diagnostic_drain_deadline(now: Instant) -> Option<Instant> {
-    close_diagnostic()?;
+pub(super) fn codex_drain_deadline(now: Instant) -> Option<Instant> {
+    if !configured_codex() {
+        return None;
+    }
+    if close_diagnostic().is_none() {
+        // Leave the run deadline to the enclosing cancellation guard.
+        return Some(now + crate::process::CODEX_ONE_TURN_CLOSE + CLOSE_GRACE);
+    }
     // Let the worker publish its verdict before the session's drain ends.
     Some(STATE.with(|state| {
         (now + crate::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE)

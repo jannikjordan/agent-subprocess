@@ -1432,19 +1432,65 @@ fn alive(pid: i32) -> bool {
 
 #[cfg(windows)]
 fn alive(pid: i32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    windows_process_alive(pid, None)
+}
+
+#[cfg(windows)]
+fn windows_process_alive(pid: i32, latest_creation: Option<u64>) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
     };
     // SAFETY: the handle is checked, polled without waiting and closed here.
     unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32);
+        let access = if latest_creation.is_some() {
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        } else {
+            PROCESS_SYNCHRONIZE
+        };
+        let process = OpenProcess(access, 0, pid as u32);
         if process.is_null() {
-            return false;
+            return latest_creation.is_some() && GetLastError() != ERROR_INVALID_PARAMETER;
         }
-        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        let wait = WaitForSingleObject(process, 0);
+        let mut running = if latest_creation.is_some() {
+            wait != WAIT_OBJECT_0
+        } else {
+            wait == WAIT_TIMEOUT
+        };
+        if running && let Some(latest) = latest_creation {
+            let (mut creation, mut exit, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            if GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                let created = (u64::from(creation.dwHighDateTime) << 32)
+                    | u64::from(creation.dwLowDateTime);
+                running = created <= latest;
+            }
+        }
         CloseHandle(process);
         running
+    }
+}
+
+/// Check the recorded process immediately, accounting for PID reuse on Windows.
+fn recorded_process_alive(path: &std::path::Path) -> bool {
+    let pid = fs::read_to_string(path).unwrap().parse().unwrap();
+    #[cfg(unix)]
+    return alive(pid);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Both timestamps use 100 ns units since 1601. The server is created
+        // before writing its own PID file; 50 ms covers coarse system clock ticks.
+        let written = fs::metadata(path).unwrap().last_write_time();
+        windows_process_alive(pid, Some(written.saturating_add(500_000)))
     }
 }
 
@@ -1487,7 +1533,7 @@ async fn app_tools_cancel_reaps_a_server_that_ignores_eof_and_its_descendant() {
         .await;
     assert_eq!(result["status"], "cancelled", "{result:?}");
     for path in paths {
-        assert!(!alive(pid(path.clone()).await), "{}", path.display());
+        assert!(!recorded_process_alive(&path), "{}", path.display());
     }
     assert_eq!(fake.app_methods().last().unwrap(), "tools/call");
 }
@@ -1581,7 +1627,7 @@ async fn end_a_waiting_run(case: &str, deadline: Option<f64>, expected: &str) {
     let (result, _) = ended.unwrap_or_else(|_| panic!("{case} outlived its run"));
     assert!(waiting.exists(), "{case} ended before the relay waited");
     assert_eq!(result["status"], expected, "{case}: {result}");
-    assert!(!alive(pid(fake.directory.join("server.pid")).await), "{case}");
+    assert!(!recorded_process_alive(&fake.directory.join("server.pid")), "{case}");
     let calls = fake.app_methods();
     let calls = calls.iter().filter(|method| *method == "tools/call");
     assert!(calls.count() < 2, "{case}: the second call was not blocked");

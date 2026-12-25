@@ -1,6 +1,6 @@
 """The public client: every operation runs on one core process through `_core`.
 
-The SDK keeps what docs/architecture.md assigns to it: the public types, the
+The SDK keeps what docs/architecture/design.md assigns to it: the public types, the
 caller's event queue with its 128-event bound and the merged
 `stream_truncated` activity, cancellation and the operation's lifetime.
 Providers, discovery, validation of prompts and workspaces, and process

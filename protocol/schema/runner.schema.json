@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/runner.schema.json",
   "title": "Runner constants",
-  "description": "Timing, identity and session bounds every SDK runner reads from protocol/conformance/runner.json (docs/sdk-conformance.md, S7). Runners copy no value.",
+  "description": "Timing, identity and session bounds every SDK runner reads from protocol/conformance/runner.json (docs/protocol/runner-contract.md#runner-constants). Runners copy no value.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -59,7 +59,7 @@
       "exclusiveMinimum": 0
     },
     "discovery_roots": {
-      "description": "Environment variables a runner points into the case directory (S4).",
+      "description": "Environment variables a runner points into the case directory (docs/protocol/runners.md).",
       "type": "array",
       "uniqueItems": true,
       "items": {
@@ -68,7 +68,7 @@
       }
     },
     "trace_names": {
-      "description": "The runner trace vocabulary (S7).",
+      "description": "The runner trace vocabulary (docs/protocol/runner-contract.md#runner-constants).",
       "type": "array",
       "uniqueItems": true,
       "items": {
@@ -87,7 +87,7 @@
       "minimum": 34603008
     },
     "session_queue_frames": {
-      "description": "Interactive: the ordinary slots of the core's event lane, past which it keeps reading provider output and drops, discards or ends the turn (docs/protocol.md, Backpressure); the commands the core reads ahead of their written results; and the frame bound of the SDK's reserve.",
+      "description": "Interactive: the ordinary slots of the core's event lane, past which it keeps reading provider output and drops, discards or ends the turn (docs/protocol/flow-control.md); the commands the core reads ahead of their written results; and the frame bound of the SDK's reserve.",
       "type": "integer",
       "minimum": 1
     },

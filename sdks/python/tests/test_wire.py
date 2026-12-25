@@ -41,7 +41,7 @@ from agent_subprocess._wire import (
 )
 
 
-# The protocol limits as docs/protocol.md states them, independent of the
+# The protocol limits as docs/protocol/transport.md states them, independent of the
 # constants under test. A bytearray over-allocates by one eighth of its size.
 OUTBOUND_CAP = 8 * 1024 * 1024
 CAP = 32 * 1024 * 1024

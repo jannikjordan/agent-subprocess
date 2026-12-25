@@ -2,7 +2,10 @@
 //! with a scripted App Server. Expected wire literals are written independently here.
 
 use super::*;
+use crate::process::CODEX_ONE_TURN_CLOSE;
 use fake_cli::session::codex_path_uri;
+
+mod files;
 
 const ID: &str = "00000000-0000-7000-8000-00000000c0de";
 const OTHER: &str = "00000000-0000-7000-8000-00000000c0df";
@@ -685,6 +688,47 @@ async fn configured_codex_rechecks_screening_immediately_before_the_app_server_s
         "{result}"
     );
     assert_eq!(codex.sessions(), 0);
+}
+
+/// Codex's Linux sandbox makes these folders while a command runs. They stay until
+/// the end here, so the final check sees them whatever the watch interval did.
+#[tokio::test]
+async fn configured_codex_survives_only_the_empty_folders_of_its_linux_sandbox() {
+    let folders = || {
+        [".git", ".agents", ".codex", ".aws"]
+            .map(|name| json!({"mkdir":format!("workspace/{name}")}))
+            .to_vec()
+    };
+    let with_config = [
+        folders(),
+        vec![json!({"touch":"workspace/.codex/config.toml"})],
+    ]
+    .concat();
+    for (changes, succeeds) in [
+        (folders(), cfg!(target_os = "linux")),
+        (with_config, false),
+        (vec![json!({"touch":"workspace/.codex"})], false),
+    ] {
+        let codex = Codex::new();
+        codex.script(codex.turn([changes.clone(), answer("Answer")].concat()));
+        let (result, _) = codex.run().await;
+        let result = &result["result"];
+        if succeeds {
+            assert_eq!(result["status"], "succeeded", "{result}");
+            assert_eq!(result["text"], "Answer");
+            codex.assert_no_failed_assertions();
+        } else {
+            assert_eq!(result["status"], "failed", "{changes:?}: {result}");
+            assert_eq!(result["error"]["code"], "unsupported_setting");
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Codex user configuration changed during this operation."),
+                "{result}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1494,7 +1538,7 @@ async fn configured_codex_failure_verdicts_survive_slow_startup() {
             }
             _ => {
                 steps.extend(codex.turn(answer("Answer")));
-                steps.push(json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis() as u64}));
+                steps.extend([json!({"touch":"close-blocked"}), json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis()})]);
                 "Codex App Server output did not end within the close budget."
             }
         };
@@ -1515,6 +1559,12 @@ async fn configured_codex_failure_verdicts_survive_slow_startup() {
                     tokio::time::advance(Duration::from_secs(11)).await;
                     tokio::time::resume();
                     fs::write(codex.base.join("startup-release"), []).unwrap();
+                    if kind == "open stdout" {
+                        wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                        tokio::time::pause();
+                        tokio::time::advance(CODEX_ONE_TURN_CLOSE + Duration::from_millis(100)).await;
+                        tokio::time::resume();
+                    }
                 },
             )
             .await;
@@ -1545,14 +1595,16 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
         ),
         (
             "stalled with open stdout",
-            vec![json!({"wait_for_file":"never-released"})],
+            vec![json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()})],
             open,
         ),
         (
             "stalled after closing stdout",
             vec![
+                json!({"touch":"before-stdout-close"}),
+                json!({"wait_for_file":"release-stdout","timeout_ms":FIXTURE_BUDGET.as_millis()}),
                 json!({"close_stdout":true}),
-                json!({"wait_for_file":"never-released"}),
+                json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
             ],
             unsettled,
         ),
@@ -1569,15 +1621,51 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
             // Inherit stdout before the answer starts the close deadline.
             traffic.insert(
                 0,
-                json!({"spawn":{"steps":[{"wait_for_file":"never-released"}]}}),
+                json!({"spawn":{"steps":[{"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}]}}),
             );
         }
         let mut steps = codex.turn(traffic);
+        let mut tail = tail;
+        let marker = json!({"touch":"close-blocked"});
+        if name == "stalled after closing stdout" {
+            tail.insert(3, marker);
+        } else {
+            tail.insert(0, marker);
+        }
         steps.extend(tail);
         codex.script(steps);
-        let (result, _) = codex.run().await;
+        let hold = (name == "stalled after closing stdout")
+            .then(|| crate::process::test_cleanup::Scope::new(&codex.case.cwd));
+        let (result, _) = codex.case.run_controlled(
+            codex.request(), codex.case.fixture(), vec![],
+            |_, _, _| async {
+                if name == "stalled after closing stdout" {
+                    wait_file(&codex.base.join("before-stdout-close")).await.unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                    tokio::time::resume();
+                    fs::write(codex.base.join("release-stdout"), []).unwrap();
+                    wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(CODEX_ONE_TURN_CLOSE - Duration::from_secs(6) + Duration::from_millis(100)).await;
+                    // Cleanup must start at the shared deadline, even though stdout ended later.
+                    let gate = &hold.as_ref().unwrap().gate;
+                    tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())
+                        .await
+                        .expect("settlement used the remaining close budget");
+                    gate.release.notify_one();
+                    tokio::time::resume();
+                } else if name != "nonzero exit" {
+                    wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(CODEX_ONE_TURN_CLOSE + Duration::from_millis(100)).await;
+                    tokio::time::resume();
+                }
+            },
+        ).await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
         assert_eq!(result["result"]["error"]["message"], message, "{name}");
+        drop(hold);
         codex.script(codex.turn(answer("Again")));
         let (again, _) = codex.run().await;
         assert_eq!(again["result"]["text"], "Again", "{name}: {again}");
@@ -1594,7 +1682,7 @@ async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
         |_, _, _| async {
             hold.gate.entered.notified().await;
             tokio::time::pause();
-            tokio::time::advance(CLOSE_GRACE + Duration::from_millis(100)).await;
+            tokio::time::advance(CODEX_ONE_TURN_CLOSE + CLOSE_GRACE + Duration::from_millis(100)).await;
             tokio::time::resume();
             hold.gate.release.notify_one();
         },
@@ -1608,18 +1696,19 @@ async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
 async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
     for (case, expected) in [
         ("clean", "protocol_error"), ("cancel", "cancelled"), ("production cancel", "cancelled"),
+        ("production deadline", "timeout"),
         ("drop", "cancelled"), ("deadline", "timeout"), ("expired", "protocol_error"),
     ] {
         let codex = Codex::new();
         let mut steps = codex.turn(answer("Answer"));
         steps.extend([
             json!({"touch":"stdin-was-closed"}),
-            json!({"wait_for_file":"finish-close","timeout_ms":15000}),
+            json!({"wait_for_file":"finish-close","timeout_ms":FIXTURE_BUDGET.as_millis()}),
             json!({"exit":0}),
         ]);
         codex.script(steps);
         let mut request = codex.request();
-        if case == "deadline" {
+        if matches!(case, "deadline" | "production deadline") {
             request.deadline_seconds = 8.0;
         }
         let base = codex.base.clone();
@@ -1638,7 +1727,7 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
                 tokio::time::pause();
                 tokio::time::advance(match case {
                     "clean" => CLOSE_GRACE + Duration::from_millis(100),
-                    "deadline" => Duration::from_secs(8),
+                    "deadline" | "production deadline" => Duration::from_secs(8),
                     _ => crate::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
                 }).await;
                 tokio::time::resume();
@@ -1648,7 +1737,7 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
                 }
             },
         );
-        let (result, _) = if case == "production cancel" {
+        let (result, _) = if matches!(case, "production cancel" | "production deadline") {
             run.await
         } else {
             TEST_CLOSE_DIAGNOSTIC.scope(false, run).await
@@ -1662,6 +1751,118 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
         let (again, _) = codex.run().await;
         assert_eq!(again["result"]["text"], "Again", "{case}: {again}");
     }
+}
+
+// A blocking observer keeps the virtual clock still while the native fixture runs.
+fn wait_native_marker(path: &Path) {
+    let limit = std::time::Instant::now() + FIXTURE_BUDGET;
+    while !path.exists() {
+        assert!(std::time::Instant::now() < limit, "native marker: {path:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_drive_error_keeps_short_close_and_releases_store() {
+    let codex = Codex::new();
+    codex.script(codex.turn(vec![
+        json!({"spawn":{"steps":[
+            {"hold_lock":"child.lock"}, {"touch":"running"},
+            {"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}
+        ]}}),
+        json!({"wait_for_file":"running","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+        json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),
+        json!({"touch":"interrupted"}),
+        json!({"expect_eof":true}),
+        json!({"touch":"close-blocked"}),
+        json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+    ]));
+    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let base = &codex.base;
+    let gate = &hold.gate;
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |writer, _, inbound| async move {
+            wait_file(&base.join("running")).await.unwrap();
+            let lock = fs::OpenOptions::new().read(true).write(true).open(base.join("child.lock")).unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let (interrupted, interrupt_seen) = tokio::sync::oneshot::channel();
+            let native_base = base.clone();
+            let native = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                wait_native_marker(&native_base.join("interrupted"));
+                interrupted.send(()).unwrap();
+                wait_native_marker(&native_base.join("close-blocked"));
+            });
+            waiting.await.unwrap();
+            tokio::time::pause();
+            inbound.send(Inbound::SessionOverflow).await.unwrap();
+            interrupt_seen.await.unwrap();
+            tokio::time::advance(CLOSE_GRACE / 2 + Duration::from_millis(10)).await;
+            native.await.unwrap();
+            tokio::time::advance(crate::process::ONE_TURN_CLOSE + Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_millis(100), gate.entered.notified())
+                .await
+                .expect("short close must reach cleanup before the outer drain expires");
+            assert!(writer.take_finished_for_test().is_none());
+            gate.release.notify_one();
+            tokio::time::resume();
+        },
+    ).await;
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    assert_eq!(result["result"]["error"]["code"], "core_error", "{result}");
+    assert_eq!(result["result"]["error"]["message"], "The SDK command queue overflowed.");
+    assert!(!hold.gate.expired.load(std::sync::atomic::Ordering::SeqCst));
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join("child.lock")).unwrap();
+    lock.try_lock().expect("descendant released its lock before finished");
+    drop(hold);
+    codex.script(codex.turn(answer("Again")));
+    let (again, _) = codex.run().await;
+    assert_eq!(again["result"]["text"], "Again", "{again}");
+}
+
+#[tokio::test]
+async fn configured_codex_close_with_little_run_time_left_times_out() {
+    let codex = Codex::new();
+    let mut traffic = vec![
+        json!({"touch":"before-answer"}),
+        json!({"wait_for_file":"release-answer","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+    ];
+    traffic.extend(answer("Answer"));
+    let mut steps = codex.turn(traffic);
+    steps.extend([
+        json!({"touch":"stdin-was-closed"}),
+        json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+    ]);
+    codex.script(steps);
+    let started = Instant::now();
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |_, _, _| async {
+            wait_file(&codex.base.join("before-answer")).await.unwrap();
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let (release, proceed) = tokio::sync::oneshot::channel();
+            let base = codex.base.clone();
+            let native = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                proceed.blocking_recv().unwrap();
+                fs::write(base.join("release-answer"), []).unwrap();
+                wait_native_marker(&base.join("stdin-was-closed"));
+            });
+            waiting.await.unwrap();
+            // The blocking observer prevents auto-advance while the native child closes.
+            tokio::time::pause();
+            tokio::time::advance(FIXTURE_BUDGET - started.elapsed() - Duration::from_secs(2)).await;
+            release.send(()).unwrap();
+            native.await.unwrap();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
+        },
+    ).await;
+    assert_eq!(result["result"]["status"], "timed_out", "{result}");
+    assert_eq!(result["result"]["error"]["code"], "timeout", "{result}");
+    assert!(result["result"]["text"].is_null());
 }
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -1703,7 +1904,7 @@ async fn configured_codex_diagnostic_contains_detached_linux_children() {
         let mut traffic = vec![
             json!({"spawn":{"steps":[
                 {"setsid":true}, {"close_stdio":true}, {"write_pid":"detached.pid"},
-                {"wait_for_file":"release-detached","timeout_ms":15000}, {"touch":"detached-exited"}
+                {"wait_for_file":"release-detached","timeout_ms":FIXTURE_BUDGET.as_millis()}, {"touch":"detached-exited"}
             ]}}),
             json!({"wait_for_file":"detached.pid"}),
         ];
@@ -1951,8 +2152,19 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         "params":{"threadId":ID,"turnId":TURN,"itemId":"q1","questions":[]}}});
     let unfinished = "Codex App Server output did not end within the close budget.";
     // Keep stdout open beyond the close bound without relying on scheduling.
-    let slow = json!({"wait_for_file":"never-released", "timeout_ms":15000});
+    let slow = json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis()});
     let cases = [
+        (
+            "unchanged reports",
+            vec![
+                json!({"touch":"waiting-for-late-reports"}),
+                json!({"wait_for_file":"release-late-reports","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+                completed("completed"),
+                settings("on-request"),
+                account_updated(json!("chatgpt"), json!("plus")),
+            ],
+            None,
+        ),
         (
             "conflicting outcome",
             vec![completed("failed")],
@@ -1991,19 +2203,8 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         ("never closes", vec![slow.clone()], Some(unfinished)),
         (
             "unfinished frame",
-            vec![json!({"stdout":"{\"method\":"}), slow],
+            vec![json!({"stdout":"{\"method\":"}), json!({"touch":"close-blocked"}), slow],
             Some(unfinished),
-        ),
-        (
-            "unchanged reports",
-            vec![
-                json!({"touch":"waiting-for-late-reports"}),
-                json!({"wait_for_file":"release-late-reports"}),
-                completed("completed"),
-                settings("on-request"),
-                account_updated(json!("chatgpt"), json!("plus")),
-            ],
-            None,
         ),
     ];
     for (name, late, message) in cases {
@@ -2013,6 +2214,12 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         let late = Value::Array(late)
             .to_string()
             .replace("\"CWD\"", &json!(codex.cwd()).to_string());
+        if matches!(name, "never closes" | "late request") {
+            steps.push(json!({"touch":"close-blocked"}));
+        }
+        if name == "late request" {
+            steps.push(json!({"wait_for_file":"release-late-reports","timeout_ms":FIXTURE_BUDGET.as_millis()}));
+        }
         steps.extend(serde_json::from_str::<Vec<Value>>(&late).unwrap());
         steps.push(json!({"exit":0}));
         codex.script(steps);
@@ -2023,14 +2230,20 @@ async fn configured_codex_validates_stdout_after_closing_input() {
                 codex.case.fixture(),
                 vec![],
                 |_, _, _| async {
-                    if name == "unchanged reports" {
-                        wait_file(&codex.base.join("waiting-for-late-reports"))
+                    if matches!(name, "never closes" | "unfinished frame") {
+                        wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                        tokio::time::pause();
+                        tokio::time::advance(CODEX_ONE_TURN_CLOSE + Duration::from_millis(100)).await;
+                        tokio::time::resume();
+                    } else if matches!(name, "unchanged reports" | "late request") {
+                        let marker = if name == "unchanged reports" { "waiting-for-late-reports" } else { "close-blocked" };
+                        wait_file(&codex.base.join(marker))
                             .await
                             .unwrap();
                         // The adapter arms its deadline before the fake can observe stdin EOF.
-                        // Exercise that deadline beyond the former 250 ms allowance.
+                        // Exercise that deadline beyond the former two-second allowance.
                         tokio::time::pause();
-                        tokio::time::advance(Duration::from_millis(600)).await;
+                        tokio::time::advance(Duration::from_secs(6)).await;
                         tokio::time::resume();
                         fs::write(codex.base.join("release-late-reports"), []).unwrap();
                     }
@@ -2436,125 +2649,336 @@ async fn configured_codex_network_effect_fixture_manual_grant_releases_both_obse
     assert!(codex.records().iter().any(|r| r["completed"] == true));
 }
 
+/// The frames Codex sends for one patch, with the members seen in live runs.
+fn patch_frames(changes: &Value) -> [Value; 2] {
+    [
+        json!({"send":{"method":"item/started","params":{
+            "item":{"type":"fileChange","id":"file-1","changes":changes,"status":"inProgress",
+                "startedAtMs":1000,"completedAtMs":null},
+            "threadId":ID,"turnId":TURN,"startedAtMs":1000},"emittedAtMs":1000}}),
+        json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{
+            "threadId":ID,"turnId":TURN,"itemId":"file-1","startedAtMs":1000,"reason":null,"grantRoot":null}}}),
+    ]
+}
+
+/// One changed file: its path below the workspace, the old text if any, and the new text.
+type Edit<'a> = (&'a str, Option<&'a str>, &'a str);
+
+/// The change set Codex 0.180 shows for the edits. Paths join by component for Windows.
+fn changes(cwd: &Path, edits: &[Edit]) -> Value {
+    edits
+        .iter()
+        .map(|(name, old, new)| {
+            let path = name.split('/').fold(cwd.to_owned(), |path, part| path.join(part));
+            match old {
+                None => json!({"path":path,"kind":{"type":"add"},"diff":new}),
+                Some(old) => json!({"path":path,"kind":{"type":"update","move_path":null},
+                    "diff":format!("@@ -1 +1 @@\n-{old}+{new}")}),
+            }
+        })
+        .collect()
+}
+
+/// The same change set as Codex 0.181 shows it.
+fn located(mut changes: Value) -> Value {
+    for change in changes.as_array_mut().unwrap() {
+        let path = PathBuf::from(change["path"].as_str().unwrap());
+        change["pathUri"] = json!(codex_path_uri("local", &path));
+        if change["kind"]["type"] == "update" {
+            change["kind"]["movePathUri"] = Value::Null;
+        }
+    }
+    changes
+}
+
+/// Let the fake write the edits as Codex does, creating missing parent directories.
+fn writes(codex: &Codex, edits: &[Edit]) -> Vec<Value> {
+    let mut steps = Vec::new();
+    let mut created = std::collections::HashSet::new();
+    for (name, old, new) in edits {
+        for (end, _) in name.match_indices('/') {
+            let parent = &name[..end];
+            if !codex.case.cwd.join(parent).exists() && created.insert(parent) {
+                steps.push(json!({"mkdir":format!("workspace/{parent}")}));
+            }
+        }
+        let path = format!("workspace/{name}");
+        if old.is_none() {
+            steps.push(json!({"touch":path}));
+        }
+        steps.push(json!({"check_file":{"path":path,"contents":old.unwrap_or(""),"replace":new}}));
+    }
+    steps
+}
+
+/// Every entry of the workspace, without following links or opening special files.
+/// The fixture keeps its claim store in there too.
+fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let claims = root.join(crate::claims::CLAIM_DIRECTORY_COMPONENTS[0]);
+    let mut entries = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path == claims {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let shown = if meta.is_dir() {
+                pending.push(path.clone());
+                "directory".into()
+            } else if meta.is_file() {
+                format!("file {}", fs::read_to_string(&path).unwrap())
+            } else {
+                format!("{:?}", meta.file_type())
+            };
+            entries.insert(path, shown);
+        }
+    }
+    entries
+}
+
+/// Run a turn whose frames end in the request `srv-1`, reply as the policy or a person who
+/// accepts, and check the native reply. Only an `accept` lets the fake run the effects.
+async fn policy_turn(
+    codex: &Codex,
+    policy: Option<&str>,
+    label: &str,
+    frames: Vec<Value>,
+    expected: &str,
+    effects: Vec<Value>,
+) {
+    let label = format!("{label}/{policy:?}");
+    let granted = expected == "accept";
+    let before = tree(&codex.case.cwd);
+    let mut traffic = frames;
+    traffic.push(json!({"expect":{"id":"srv-1","result":{"decision":expected}},"exact":true}));
+    if granted {
+        traffic.extend(effects);
+        traffic.push(json!({"touch":"effect"}));
+    }
+    if expected == "cancel" {
+        traffic.extend([json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),json!({"send":{"id":9,"result":{}}})]);
+    }
+    traffic.extend(answer("Answer"));
+    codex.script(codex.turn(traffic));
+    let mut request = codex.request();
+    request.approval_policy = policy.map(str::to_owned);
+    let work = codex.case.run_controlled(
+        request,
+        codex.case.fixture(),
+        vec![],
+        |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
+    );
+    let (result, events) = with_network_effect_observers(codex, work).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{label}: {result}");
+    assert_policy_settlement(&events);
+    policy_assertions::native_reply(
+        &codex.records(),
+        |x| x["id"] == "srv-1",
+        json!({"id":"srv-1","result":{"decision":expected}}),
+    );
+    for effect in ["effect", "observer-1-effect", "observer-2-effect"] {
+        assert_eq!(codex.base.join(effect).exists(), granted, "{label} {effect}");
+    }
+    if !granted {
+        assert_eq!(tree(&codex.case.cwd), before, "{label}");
+    }
+    let forged: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "command_result"
+                && e["data"]["command_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("forged"))
+        })
+        .collect();
+    assert_eq!(forged.len(), usize::from(!granted), "{label}");
+    assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
+    codex.assert_no_failed_assertions();
+}
+
 #[tokio::test]
 async fn configured_codex_policy_native_scope_matrix() {
-    for policy in ["auto_approve", "auto_deny"] {
-        for scope in [
-            "single",
-            "patch",
-            "network",
-            "permissions",
-            "amendment",
-            "network_amendment",
-            "choice",
-            "root",
-            "missing_root",
-            "unknown",
-            "missing_environment",
-            "cancel",
-            "refusal_only",
-        ] {
-            let codex = Codex::new();
+    command_scopes().await;
+    patch_scopes().await;
+    patch_members().await;
+}
+
+/// Commands are never granted. Codex accepts `decline` for a command without offering it,
+/// while `cancel` would end the run, so `auto_approve` declines. A network request keeps
+/// the offered refusal.
+async fn command_scopes() {
+    let command = |members: Value| {
+        move |codex: &Codex| {
             let mut native = command_request(&codex.cwd());
             native["send"]["params"]["environmentId"] = json!("local");
-            native["send"]["params"]["availableDecisions"] =
-                json!(["accept", "acceptForSession", "decline"]);
-            let mut traffic = vec![];
-            match scope {
-                "network" => {
-                    native["send"]["params"]["networkApprovalContext"] =
-                        json!({"host":"example.invalid","protocol":"https"})
-                }
-                "permissions" => {
-                    native["send"]["params"]["additionalPermissions"] = json!({"network":{}})
-                }
-                "amendment" => {
-                    native["send"]["params"]["proposedExecpolicyAmendment"] = json!(["echo"])
-                }
-                "network_amendment" => {
-                    native["send"]["params"]["proposedNetworkPolicyAmendments"] =
-                        json!([{"host":"example.invalid","action":"allow"}])
-                }
-                "choice" => {
-                    native["send"]["params"]["availableDecisions"] = json!(["accept","decline",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}}])
-                }
-                "unknown" => native["send"]["params"]["unverifiedScope"] = json!({}),
-                "missing_environment" => native["send"]["params"]["environmentId"] = Value::Null,
-                "cancel" => native["send"]["params"]["availableDecisions"] = json!(["cancel"]),
-                "refusal_only" => {
-                    native["send"]["params"]["availableDecisions"] = json!(["decline"])
-                }
-                "patch" | "root" | "missing_root" => {
-                    traffic.push(notify("item/started",json!({"threadId":ID,"turnId":TURN,"item":{"id":"file-1","type":"fileChange","changes":[{"path":codex.case.cwd.join("notes.txt"),"kind":{"type":"add"},"diff":"Synthetic"}],"status":"inProgress"}})));
-                    native = json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{"threadId":ID,"turnId":TURN,"itemId":"file-1","environmentId":"local"}}});
-                    if scope != "missing_root" {
-                        native["send"]["params"]["grantRoot"] = if scope == "root" {
-                            json!(codex.cwd())
-                        } else {
-                            Value::Null
-                        };
+            for (key, value) in members.as_object().unwrap() {
+                native["send"]["params"][key] = value.clone();
+            }
+            vec![native]
+        }
+    };
+    let choices = json!(["accept", "acceptForSession", "decline"]);
+    let amendment = json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}});
+    let network = json!({"host":"example.invalid","protocol":"https"});
+    let oversized = "x".repeat(256 * 1024 + 1);
+    for (scope, members, approve, deny) in [
+        ("single", json!({"availableDecisions":choices}), "decline", "decline"),
+        ("network", json!({"availableDecisions":choices,"networkApprovalContext":network}), "decline", "decline"),
+        ("permissions", json!({"availableDecisions":choices,"additionalPermissions":{"network":{}}}), "decline", "decline"),
+        ("amendment", json!({"availableDecisions":choices,"proposedExecpolicyAmendment":["echo"]}), "decline", "decline"),
+        ("network_amendment", json!({"availableDecisions":choices,"proposedNetworkPolicyAmendments":[{"host":"example.invalid","action":"allow"}]}), "decline", "decline"),
+        ("choice", json!({"availableDecisions":["accept","decline",amendment]}), "decline", "decline"),
+        ("unknown", json!({"availableDecisions":choices,"unverifiedScope":{}}), "decline", "decline"),
+        ("missing_environment", json!({"availableDecisions":choices,"environmentId":null}), "decline", "decline"),
+        ("refusal_only", json!({"availableDecisions":["decline"]}), "decline", "decline"),
+        ("cancel", json!({"availableDecisions":["cancel"]}), "decline", "cancel"),
+        ("accept_cancel", json!({"availableDecisions":["accept","cancel"]}), "decline", "cancel"),
+        ("oversized_cancel", json!({"availableDecisions":["accept","cancel"],"command":oversized}), "decline", "cancel"),
+        ("accept_amendment_cancel", json!({"availableDecisions":["accept",amendment,"cancel"],"proposedExecpolicyAmendment":["echo"]}), "decline", "cancel"),
+        ("network_cancel", json!({"availableDecisions":["accept","cancel"],"networkApprovalContext":network,"command":null,"cwd":null,"commandActions":null}), "cancel", "cancel"),
+    ] {
+        let frames = command(members);
+        for (policy, expected) in [("auto_approve", approve), ("auto_deny", deny)] {
+            let codex = Codex::new();
+            policy_turn(&codex, Some(policy), scope, frames(&codex), expected, vec![]).await;
+        }
+    }
+}
+
+/// New files and edits in the workspace, in the shape of both Codex versions.
+async fn patch_scopes() {
+    let update: Edit = ("b.txt", Some("old\n"), "new\n");
+    let nested: Edit = ("new/dir/a.txt", None, "alpha\n");
+    for (scope, edits) in [
+        ("patch", vec![("notes.txt", None, "Synthetic")]),
+        ("patch_nested", vec![nested]),
+        ("patch_update", vec![update]),
+        ("patch_mixed", vec![update, ("notes.txt", None, "Synthetic"), nested, ("new/dir/b.txt", None, "beta\n")]),
+    ] {
+        for shape in [|changes| changes, located] {
+            for (policy, expected) in
+                [(Some("auto_approve"), "accept"), (Some("auto_deny"), "decline"), (None, "accept")]
+            {
+                let codex = Codex::new();
+                fs::write(codex.case.cwd.join("b.txt"), "old\n").unwrap();
+                let frames = patch_frames(&shape(changes(&codex.case.cwd, &edits)));
+                let effects = writes(&codex, &edits);
+                policy_turn(&codex, policy, scope, frames.into(), expected, effects).await;
+                if expected == "accept" {
+                    for (name, _, new) in &edits {
+                        let written = fs::read_to_string(codex.case.cwd.join(name)).unwrap();
+                        assert_eq!(written, *new, "{scope} {name}");
                     }
                 }
-                _ => {}
             }
-            let granted = false; // Continuous scope qualification belongs to AA-X.
-            let expected = if granted {
-                "accept"
-            } else if scope == "cancel" {
-                "cancel"
-            } else {
-                "decline"
-            };
-            traffic.push(native);
-            traffic
-                .push(json!({"expect":{"id":"srv-1","result":{"decision":expected}},"exact":true}));
-            if granted {
-                traffic.push(json!({"touch":"effect"}));
-            }
-            if scope == "cancel" {
-                traffic.extend([json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),json!({"send":{"id":9,"result":{}}})]);
-            }
-            traffic.extend(answer("Answer"));
-            codex.script(codex.turn(traffic));
-            let mut request = codex.request();
-            request.approval_policy = Some(policy.into());
-            let work = codex.case.run_controlled(
-                request,
-                codex.case.fixture(),
-                vec![],
-                |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
-            );
-            let (result, events) = if scope == "network" {
-                with_network_effect_observers(&codex, work).await
-            } else {
-                work.await
-            };
-            assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
-            assert_policy_settlement(&events);
-            assert_eq!(codex.base.join("effect").exists(), granted, "{scope}");
-            policy_assertions::native_reply(
-                &codex.records(),
-                |x| x["id"] == "srv-1",
-                json!({"id":"srv-1","result":{"decision":expected}}),
-            );
-            if scope == "network" {
-                for i in 1..=2 {
-                    assert!(!codex.base.join(format!("observer-{i}-effect")).exists());
-                }
-            }
-            let forged: Vec<_> = events
-                .iter()
-                .filter(|e| {
-                    e["kind"] == "command_result"
-                        && e["data"]["command_id"]
-                            .as_str()
-                            .is_some_and(|id| id.starts_with("forged"))
-                })
-                .collect();
-            assert_eq!(forged.len(), usize::from(!granted));
-            assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
-            codex.assert_no_failed_assertions();
         }
+    }
+}
+
+/// Set or, without a value, remove one member of a frame.
+fn mutate(frame: &mut Value, pointer: &str, value: Option<Value>) {
+    let (parent, member) = pointer.rsplit_once('/').unwrap();
+    let parent = frame
+        .pointer_mut(parent)
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    match value {
+        Some(value) => parent.insert(member.into(), value),
+        None => parent.remove(member),
+    };
+}
+
+/// Which grants survive one changed member of the recorded frames: the automatic one, and
+/// the one of a person who accepts the card.
+async fn patch_members() {
+    const STARTED: usize = 0;
+    const REQUEST: usize = 1;
+    const CHANGE: &str = "/send/params/item/changes/0";
+    let member = |name: &str| format!("/send/params/{name}");
+    let item = |name: &str| format!("/send/params/item/{name}");
+    let change = |name: &str| format!("{CHANGE}/{name}");
+    let null = || Some(Value::Null);
+    let some = |value: &str| Some(json!(value));
+    for (frame, pointer, value, automatic, manual) in [
+        (REQUEST, member("grantRoot"), None, true, true),
+        (REQUEST, member("reason"), None, true, true),
+        (REQUEST, member("environmentId"), some("local"), true, true),
+        (REQUEST, member("reason"), some("retry without sandbox"), false, true),
+        (REQUEST, member("grantRoot"), some(if cfg!(windows) { "C:\\" } else { "/" }), false, false),
+        (REQUEST, member("environmentId"), null(), false, false),
+        (REQUEST, member("environmentId"), some("build"), false, false),
+        (REQUEST, member("startedAtMs"), some("now"), false, false),
+        (REQUEST, member("unknown"), Some(json!(true)), false, false),
+        (STARTED, member("environmentId"), some("local"), true, true),
+        (STARTED, member("environmentId"), null(), false, true),
+        (STARTED, member("environmentId"), some("build"), false, false),
+        (STARTED, member("startedAtMs"), null(), false, true),
+        (STARTED, member("unknown"), Some(json!(true)), false, true),
+        (STARTED, item("environmentId"), some("local"), true, true),
+        (STARTED, item("environmentId"), null(), false, true),
+        (STARTED, item("environmentId"), some("build"), false, false),
+        (STARTED, item("completedAtMs"), Some(json!(2000)), true, true),
+        (STARTED, item("startedAtMs"), some("now"), false, false),
+        (STARTED, item("status"), some("completed"), false, false),
+        (STARTED, item("unknown"), Some(json!(true)), false, true),
+        // A location on one of two changes, on none, or not a known one.
+        (STARTED, change("pathUri"), None, false, true),
+        (STARTED, change("pathUri"), null(), false, true),
+        (STARTED, change("pathUri"), some("env://build/work/b.txt"), false, false),
+        (STARTED, change("pathUri"), some("env://local/work/b.txt"), false, false),
+        (STARTED, change("environmentId"), some("local"), false, true),
+        (STARTED, change("unknown"), Some(json!(true)), false, true),
+        (STARTED, change("diff"), null(), false, false),
+        (STARTED, change("kind/unknown"), Some(json!(true)), false, false),
+        (STARTED, change("kind/movePathUri"), None, true, true),
+        (STARTED, change("kind/movePathUri"), some("env://local/work/c.txt"), false, false),
+        // Another operation refuses the whole patch, with its good second change.
+        (STARTED, change("kind"), Some(json!({"type":"delete"})), false, true),
+        (STARTED, change("kind"), Some(json!({"type":"update","move_path":"c.txt"})), false, true),
+        (STARTED, change("kind"), Some(json!({"type":"copy"})), false, false),
+    ] {
+        let label = format!("{pointer}={value:?}");
+        patch_case(&label, automatic, manual, |changes| {
+            let mut frames = patch_frames(&changes);
+            mutate(&mut frames[frame], &pointer, value.clone());
+            frames.into()
+        })
+        .await;
+    }
+    // Null on every change is an unknown location, not the shape of 0.180.
+    patch_case("null locations", false, true, |mut changes| {
+        for change in changes.as_array_mut().unwrap() {
+            change["pathUri"] = Value::Null;
+        }
+        patch_frames(&changes).into()
+    })
+    .await;
+    // Codex runs the patch it started with, so a later report could show another one.
+    patch_case("updated patch", false, true, |changes| {
+        let [started, request] = patch_frames(&changes);
+        let update = json!({"threadId":ID,"turnId":TURN,"itemId":"file-1","changes":changes});
+        vec![started, notify("item/fileChange/patchUpdated", update), request]
+    })
+    .await;
+}
+
+/// Run one edit beside one new file, once under `auto_approve` and once with a person.
+async fn patch_case(
+    label: &str,
+    automatic: bool,
+    manual: bool,
+    frames: impl Fn(Value) -> Vec<Value>,
+) {
+    for (policy, granted) in [(Some("auto_approve"), automatic), (None, manual)] {
+        let codex = Codex::new();
+        fs::write(codex.case.cwd.join("b.txt"), "old\n").unwrap();
+        let edits = [("b.txt", Some("old\n"), "new\n"), ("a.txt", None, "alpha\n")];
+        let frames = frames(located(changes(&codex.case.cwd, &edits)));
+        let expected = if granted { "accept" } else { "decline" };
+        policy_turn(&codex, policy, label, frames, expected, writes(&codex, &edits)).await;
     }
 }
 

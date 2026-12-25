@@ -1,10 +1,13 @@
 //! File-tool observations for forwarded requests, not host filesystem isolation.
 //! Schemas follow the Agent SDK TypeScript Tool Input Types reference.
 //! Native target equivalence and creation behavior still require OS live qualification.
-use crate::session::approval::{Proof, Qualification, filesystem::Workspace};
+use crate::session::approval::{
+    Qualification,
+    filesystem::{FileUse, Pass, Workspace},
+};
 use crate::user_cli::screen::Screen;
 use serde_json::Value;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 pub(super) struct Context<'a> {
     pub workspace: &'a Workspace,
@@ -54,61 +57,36 @@ pub(super) fn qualify(
     blocked: &[Value],
 ) -> Option<Qualification> {
     let native = target(tool, input)?;
-    #[cfg(not(windows))]
-    if native.contains(['\0', '\\', ':'])
-        || native.starts_with("//")
-        || native.split('/').any(|part| matches!(part, "." | ".."))
-    {
-        return None;
-    }
-    let path = context.workspace.resolve(Path::new(native)).ok()?;
-    // Exact spelling avoids native normalization and symlink interpretation assumptions.
-    if !same_spelling(Path::new(native), path.resolved()) {
-        return None;
-    }
-    if tool != "Read" && (path.in_metadata() || path.exists() && path.link_count() != Some(1)) {
-        return None;
-    }
-    if !path.exists()
-        && (tool != "Write" || !same_spelling(Path::new(native).parent()?, path.nearest_existing()))
-    {
-        return None;
-    }
-    let path = path.excluding_screened(context.screen).ok()?;
+    let usage = match tool {
+        "Read" => FileUse::Read,
+        "Write" => FileUse::Write,
+        _ => FileUse::Update,
+    };
+    let screen = Arc::new(context.screen.clone());
+    let mut pass = Pass::default();
+    let path = context
+        .workspace
+        .file_target(native, usage, &screen, &mut pass)?;
     let mut paths = Vec::new();
     for value in blocked {
-        let blocked = context.workspace.resolve(Path::new(value.as_str()?)).ok()?;
+        let blocked = context
+            .workspace
+            .resolve_in(Path::new(value.as_str()?), &mut pass)
+            .ok()?;
         if blocked.resolved() != path.resolved() {
             return None;
         }
-        paths.push(blocked.excluding_screened(context.screen).ok()?);
+        paths.push(blocked.excluding_screened(&screen, &mut pass).ok()?);
     }
     paths.push(path);
-    Some(Qualification {
-        thread: Proof::Proven(context.thread.to_owned()),
-        native_turn: Proof::Proven(context.prompt.to_owned()),
-        mode: Proof::Proven(context.mode.to_owned()),
-        attestation: Proof::Proven(context.generation),
-        action_revision: Proof::Proven(context.turn),
-        closed_schema: Proof::Proven(true),
-        local_execution: Proof::Proven(true),
-        bounded_effects: Proof::Proven(true),
+    Some(Qualification::proven(
+        context.thread,
+        context.prompt,
+        context.mode,
+        context.generation,
+        context.turn,
         paths,
-    })
-}
-
-/// Compare ordinary native names with canonical names without admitting namespaces.
-fn same_spelling(native: &Path, resolved: &Path) -> bool {
-    #[cfg(not(windows))]
-    {
-        native.as_os_str() == resolved.as_os_str()
-    }
-    #[cfg(windows)]
-    {
-        let resolved = crate::platform::simplify(resolved.to_path_buf());
-        // Preserve component case rather than assuming Unicode case folding matches Windows.
-        native.components().eq(resolved.components())
-    }
+    ))
 }
 
 #[cfg(test)]

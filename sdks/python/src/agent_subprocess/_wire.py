@@ -121,7 +121,7 @@ def _reject(_value: object) -> bool:
 
 
 # Values a core sends only for a request that carried the opt-in field named
-# here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
+# here (docs/protocol/versioning.md). Unsolicited, each is a frame error.
 _OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
 _OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
 _OPT_IN_ERROR_CODES = {
@@ -150,7 +150,7 @@ _OPT_IN_RESULT_FIELDS = {
 }
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
-# How the core derives a status from the error code (docs/protocol.md).
+# How the core derives a status from the error code (docs/protocol/errors.md).
 _STATUS_OF_CODE = {"timeout": "timed_out", "cancelled": "cancelled"}
 _AUTH_STATUSES = ("signed_in", "signed_out", "subscription_required", "unknown")
 _USAGE_STATUSES = ("not_requested", "available", "unavailable")

@@ -489,7 +489,7 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
     if hooks_ignored() {
         return;
     }
-    let doc = include_str!("../../../../../docs/protocol.md");
+    let doc = include_str!("../../../../../docs/protocol/errors.md");
     assert!(
         doc.lines().any(
             |line| line.starts_with("| `session_busy`") && line.contains("native Codex client")
@@ -882,26 +882,29 @@ fn drift(thread: &str) -> Value {
 
 #[test]
 fn codex_contract_states_the_write_grant_scope_and_plan_evidence() {
-    let contract = include_str!("../../../../../docs/session-contract.md").replace("\r\n", "\n");
-    assert!(contract.contains(
-        "requests permission to write beneath that root for the rest of the native\nprocess."
-    ));
-    assert!(contract.contains("The core omits `accept_for_session` for this request."));
+    let contract = include_str!("../../../../../docs/reference/chat-events.md");
+    let facts = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(facts.contains("`grant_root` requests permission to write beneath that root for the rest of the native process"));
+    assert!(facts.contains("The core omits `accept_for_session` for this request."));
     assert!(
-        contract.contains(
-            "Codex plan notifications have fake-CLI coverage and await live verification."
+        facts.contains(
+            "Codex plan notifications have fake-CLI coverage and await live verification"
         )
     );
 }
 
 #[test]
 fn codex_docs_record_warning_cap_and_packaged_modes() {
-    let protocol = include_str!("../../../../../docs/protocol.md").replace("\r\n", "\n");
-    let providers = include_str!("../../../../../docs/providers.md").replace("\r\n", "\n");
-    assert!(protocol.contains("`guardian_warning` notice's `message` at 4096 UTF-8 bytes."));
+    let protocol = include_str!("../../../../../docs/protocol/session-events.md");
+    let providers =
+        include_str!("../../../../../docs/reference/chat-sessions.md").replace("\r\n", "\n");
+    let facts = protocol.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(facts.contains("`guardian_warning` notice's `message` at 4096 UTF-8 bytes"));
     assert!(protocol.lines().any(|line| line.starts_with("| `notice` |")
         && line.contains("`message` for `guardian_warning`")));
-    assert!(providers.contains("start a private `codex app-server --listen stdio://`"));
+    let codex = include_str!("../../../../../docs/reference/codex.md");
+    let codex = codex.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(codex.contains("start a private `codex app-server --listen stdio://`"));
     assert!(providers.lines().any(|line| {
         line.starts_with("| Codex | `0.177.4` |")
             && line.contains("`auto_review`")
@@ -1084,8 +1087,9 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
     if hooks_ignored() {
         return;
     }
-    let doc = include_str!("../../../../../docs/protocol.md");
-    assert!(doc.contains("The turn outcome can still be `completed`"));
+    let doc = include_str!("../../../../../docs/protocol/sessions.md");
+    let facts = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(facts.contains("The turn outcome can still be `completed` if the turn finished as the interrupt arrived"));
     for case in ["model", "effort", "attestation", "identity"] {
         let mut work = Workspace::new();
         let alias = work.root.path.join("home-alias");

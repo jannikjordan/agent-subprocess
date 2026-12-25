@@ -166,6 +166,8 @@ tokio::task_local! {
 pub(crate) struct ApprovalHold {
     pub entered: tokio::sync::Notify,
     pub resume: tokio::sync::Notify,
+    /// Grants were closed, for example after drift, while the write is still held.
+    pub stopped: tokio::sync::Notify,
 }
 
 impl Writer {

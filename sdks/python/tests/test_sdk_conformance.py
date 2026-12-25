@@ -3,7 +3,7 @@
 Each case starts fake-core (core/crates/fake-cli) as the core. A `transport`
 case drives one `CoreTransport`; a `public` case runs through `Client` with
 fake-core as the deployment's core. The runner asserts every obligation the
-case declares, as docs/protocol.md "SDK cases" defines them, from the
+case declares, as docs/protocol/sdk-cases.md defines them, from the
 transport's private trace, the stdin pipe's own `write` and `abort` calls,
 the sink's values, the public events and fake-core's observations, and fails
 on an obligation it does not know. The complete discovered set is checked

@@ -300,6 +300,7 @@ pub(crate) enum ProviderEvent {
     Interrupted(u64),
     InputClosed,
     RunCloseConfirmed(Instant),
+    RunCloseFailed(Failure),
     Failed(Failure),
 }
 
@@ -484,7 +485,7 @@ impl ProviderEvents {
     }
 
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
-        if let ProviderEvent::Failed(error) = &event {
+        if let ProviderEvent::Failed(error) | ProviderEvent::RunCloseFailed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);
             if crate::auth::invalidates_source(error.code) {
@@ -884,6 +885,10 @@ impl ProviderEvents {
     /// Once the native turn is ending, queued replies can only refuse.
     pub(crate) fn stop_grants(&self, turn: u64) {
         self.gate.lock().unwrap().stop_grants(turn);
+        #[cfg(test)]
+        if let Some(hold) = &self.test_hold {
+            hold.stopped.notify_one();
+        }
     }
 
     pub(crate) fn grants_stopped(&self, turn: u64) -> bool {
@@ -1180,7 +1185,7 @@ async fn run_open(
                 .await;
             let now = Instant::now();
             let drain_deadline = if outcome.is_ok() && !stop.is_set() {
-                one_turn::diagnostic_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
+                one_turn::codex_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
             } else {
                 now + CLOSE_GRACE
             };
@@ -1572,6 +1577,9 @@ impl<'a> Session<'a> {
                 } else {
                     error
                 });
+            }
+            if self.closing && one_turn::configured_codex() {
+                break;
             }
             #[cfg(debug_assertions)]
             if self.staged_provider_event.is_some() {
@@ -2092,6 +2100,8 @@ impl<'a> Session<'a> {
                 }
                 interrupt.sent = true;
             } else if self.closing
+                // Configured Codex needs the drain's verdict deadline before Close.
+                && (!one_turn::configured_codex() || state.draining)
                 && (eof || self.turn.is_none() || self.interrupt_ack)
                 && !self.input_closing
             {
@@ -2348,6 +2358,8 @@ impl<'a> Session<'a> {
             }
             ProviderEvent::InputClosed => self.input_closed = true,
             ProviderEvent::RunCloseConfirmed(at) => one_turn::record_close_verdict(at),
+            // Drain keeps its earlier error when shutdown itself fails.
+            ProviderEvent::RunCloseFailed(error) => return Err(error),
             ProviderEvent::Failed(error) => {
                 one_turn::complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.

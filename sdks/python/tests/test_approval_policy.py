@@ -17,6 +17,7 @@ from agent_subprocess._session_events import SessionError
 from agent_subprocess._session_api import _CLOSING
 from agent_subprocess._session_wire import SessionFrames, encode_open_session
 from agent_subprocess._wire import WireError
+from _policy_cells import CODEX_REASON, codex_closed
 from test_session_conformance import _BUDGET
 
 
@@ -32,9 +33,10 @@ def card(kind="command", **overrides):
 
 
 class PolicyTest(unittest.TestCase):
+    @codex_closed()
     def test_disabled_run_messages_match_discovery_and_typed_errors_per_cell(self):
         from agent_subprocess import ProviderInfo
-        for provider, label, reason in (("codex", "Codex", "missing native patch-locality proof"),):
+        for provider, label, reason in (("codex", "Codex", CODEX_REASON),):
             for os_name, os_label in (("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")):
                 expected = (f"auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. "
                             'Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.')

@@ -60,24 +60,25 @@ fn hardlinks_share_identity_and_screened_sources_are_protected() {
     screen.read(&source).unwrap();
     let absent = root.join("absent.json");
     screen.read(&absent).unwrap();
+    let sources = screen.sources();
     let link = root.join("alias");
     fs::hard_link(&source, &link).unwrap();
     let original = ws.resolve(&source).unwrap();
     let alias = ws.resolve(&link).unwrap();
     assert_eq!(original.identity(), alias.identity());
     assert_eq!(alias.link_count(), Some(2));
-    assert!(alias.protected_by(&screen));
+    assert!(alias.protected_by(&sources));
     assert_eq!(
-        alias.clone().excluding_screened(&screen),
+        alias.clone().excluding_screened(&Arc::new(screen.clone()), &mut Pass::default()),
         Err(Unsupported::ProtectedSource)
     );
-    assert!(original.protected_by(&screen));
-    assert!(ws.resolve(&absent).unwrap().protected_by(&screen));
+    assert!(original.protected_by(&sources));
+    assert!(ws.resolve(&absent).unwrap().protected_by(&sources));
     fs::write(root.join("ordinary"), "data").unwrap();
     assert!(
         !ws.resolve(&root.join("ordinary"))
             .unwrap()
-            .protected_by(&screen)
+            .protected_by(&sources)
     );
 }
 
@@ -147,11 +148,15 @@ fn retained_screen_revalidates_source_content_for_an_ordinary_target() {
     let before = ws
         .resolve(&path)
         .unwrap()
-        .excluding_screened(&screen)
+        .excluding_screened(&Arc::new(screen), &mut Pass::default())
         .unwrap();
-    before.revalidate().unwrap();
+    let before = [before.clone(), before];
+    PathEvidence::revalidate_all(&before).unwrap();
     fs::write(&source, "changed").unwrap();
-    assert!(before.revalidate().is_err());
+    assert_eq!(
+        PathEvidence::revalidate_all(&before),
+        Err(Unsupported::Changed)
+    );
 }
 
 #[cfg(unix)]
