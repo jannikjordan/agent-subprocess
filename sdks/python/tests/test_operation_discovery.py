@@ -175,7 +175,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         facts["run"] = tuple(run.items())
         object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
         def usage(*windows):
-            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor, None)
+            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor)
                          for window, floor in zip(("session", "weekly"), windows))
             with patch.object(_run_rules._tables, "ADMISSION_ROUTES", rows):
                 return statuses(candidate)["usage_headroom"]
@@ -204,7 +204,7 @@ class OperationDiscoveryTest(unittest.TestCase):
             run["route_checks"] = (("prompt_only/ephemeral/image_input", problem),)
             facts["run"] = tuple(run.items())
             object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-            row = ("image_input", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", "", floor, None)
+            row = ("image_input", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", "", floor)
             with patch.object(_run_rules._tables, "ADMISSION_ROUTES", (row,)):
                 return statuses(candidate)["image_input"]
 
@@ -232,7 +232,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         ))
         facts['run'] = tuple(run.items())
         object.__setattr__(candidate, '_feature_checks', tuple(facts.items()))
-        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0), 'haiku')
+        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0))
                      for name, window in [('usage_headroom', 'session'), ('usage_headroom', 'weekly'),
                                           ('image_input', ''), ('usage_headroom_with_images', '')])
         with patch.object(_run_rules, 'host_os', return_value='win32'), patch.object(_run_rules._tables, 'ADMISSION_ROUTES', rows):

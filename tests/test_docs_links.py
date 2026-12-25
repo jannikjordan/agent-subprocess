@@ -52,6 +52,8 @@ def broken_links(root, files):
     """Return missing paths and Markdown fragments."""
     failures = []
     for path in files:
+        # Release fragments write their links from the repository root (docs/maintain/release.md).
+        base = root if path.parent == root / "changes" else path.parent
         for line in prose(path):
             for match in LINK.finditer(line):
                 link = next(value for value in match.groups() if value is not None)
@@ -65,12 +67,12 @@ def broken_links(root, files):
                 elif url.path.startswith("/"):
                     target = root / unquote(url.path[1:])
                 else:
-                    target = path.parent / unquote(url.path)
+                    target = base / unquote(url.path)
                 if not target.exists():
-                    failures.append(f"{path.relative_to(root)}: missing file {link}")
+                    failures.append(f"{path.relative_to(root).as_posix()}: missing file {link}")
                 elif url.fragment and target.suffix == ".md":
                     if unquote(url.fragment) not in anchors(target):
-                        failures.append(f"{path.relative_to(root)}: missing anchor {link}")
+                        failures.append(f"{path.relative_to(root).as_posix()}: missing anchor {link}")
     return failures
 
 
@@ -94,6 +96,15 @@ class DocsLinksTests(unittest.TestCase):
                 "page.md: missing file missing.md",
                 "page.md: missing anchor #missing",
             ])
+
+    def test_fragment_links_start_at_the_repository_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "changes").mkdir()
+            (root / "page.md").write_text("# A heading\n", encoding="utf-8")
+            fragment = root / "changes" / "1.added.md"
+            fragment.write_text("[valid](page.md#a-heading) [bad](../page.md)\n", encoding="utf-8")
+            self.assertEqual(broken_links(root, [fragment]), ["changes/1.added.md: missing file ../page.md"])
 
 
 if __name__ == "__main__":

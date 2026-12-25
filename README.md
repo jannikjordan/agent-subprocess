@@ -81,7 +81,7 @@ The wording of the answer varies.
 | [Live answer text](docs/reference/results-and-events.md#provider-delta-support) in default runs | ✅ | ❌ |
 | [Configured runs](docs/guides/configured-runs.md) with your own CLI setup, ephemeral only | ✅ | ✅ |
 | [App tools](docs/guides/app-tools.md#run-with-app-owned-tools) in runs and chats: only the tools your app allows | ⚠️ fresh ephemeral only | ❌ |
-| [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ⚠️ fresh ephemeral `prompt_only`, Haiku | ⚠️ fresh ephemeral `prompt_only` |
+| [Image input](docs/guides/images.md#attach-an-image) (PNG, JPEG) | ⚠️ fresh ephemeral `prompt_only` | ⚠️ fresh ephemeral `prompt_only` |
 | [Token usage](docs/reference/usage.md#provider-run-accounting) for runs and qualified chat turns | ✅ | ⚠️ Windows chat excluded |
 | [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): check subscription thresholds before inference | ⚠️ fresh ephemeral `prompt_only` | ⚠️ fresh ephemeral `prompt_only` |
 | [Sign-in and sign-out](docs/reference/host-auth.md#host-authentication) from Python | ✅ | ✅ |

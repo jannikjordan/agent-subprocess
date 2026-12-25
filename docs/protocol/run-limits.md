@@ -22,6 +22,8 @@ Negotiate usage thresholds and image input for one-shot runs.
   canonical padded base64.
   - The SDK omits an empty tuple.
   - Both providers use the same frame.
+  - Claude accepts the same model selectors as text runs. Its held and released
+    turn initializations must name the same nonempty model.
   - Duplicate members and invalid envelopes fail before routing.
   - The frame limit includes the newline, deadline slot and any negotiated extension.
 - `finished.result.image_cleanup_error` is a closed object containing
