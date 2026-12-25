@@ -161,7 +161,7 @@ The SDK route requires a passing macOS receipt for each provider.
 - The library does not see the Codex script. What the command downloads after its first request is OpenAI's responsibility.
 - Claude needs a non-elevated user, `curl.exe` 8.4 or newer, `cmd.exe` and `certutil.exe`. Codex needs PowerShell and `certutil.exe`.
 - An elevated process gets `elevated_context`.
-- The downloaded `install.cmd` is held until it has run, so nothing can change or replace it.
+- The downloaded `install.cmd` must still be the file the core created. It is held until it has run, so nothing can change or replace it.
 - PowerShell gets `PSModulePath` set to the system modules folder, so it adds no module folder of the user.
 - A temporary folder on a network share is replaced by one under `%LOCALAPPDATA%`.
 - Folders on the way must be plain folders. Only Codex's own `bin` and `current` junctions are accepted, and only into its releases.
