@@ -130,7 +130,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual(reply.remedy, "update_override")
         self.assertEqual(reply.setup_url, "https://code.claude.com/docs/en/setup")
 
-    @skipIf(sys.platform.startswith("linux"), "the Linux installer can execute")
+    @skipIf(sys.platform.startswith("linux") or os.name == "nt", "the Linux and Windows installers can execute")
     async def test_platform_or_home_refusal_exposes_manual_setup(self):
         real_core()
         # A regular macOS arm64 build reaches the home check without an installer fixture.
