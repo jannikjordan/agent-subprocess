@@ -44,6 +44,7 @@ Check which features have live evidence for each provider and OS.
 | [Pre-terminal run usage](usage.md#provider-run-accounting) | Untested | ⚠️ | Untested | ⚠️ | Untested | ⚠️ |
 | [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Image input](images.md#provider-image-support) [12] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Codex image generation](native-tools.md#codex-image-generation) [14] | ❌ | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ |
 | [CLI update check and update](installers.md#check-and-update-a-cli), official installs ([library runs](../evidence/accounts.md#library-runs)) | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Native run turn limit](usage.md#provider-turn-limit-support) | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
@@ -117,6 +118,7 @@ Check which features have live evidence for each provider and OS.
 - **[11]** Guarded runs require fresh ephemeral restricted `prompt_only`, with qualified quota windows. See [minimum versions and windows](usage-guard.md#provider-guard-support).
 - **[12]** Images require fresh ephemeral restricted `prompt_only` without the usage guard. Claude accepts CLI model selectors. Codex requires a model listed with image input. [Provider limits](images.md#provider-image-support)
 - **[13]** Subscription evidence depends on the route. Claude chat reports `None`; API-key reporting has fake-CLI coverage only. [Authentication source coverage](sign-in-status.md#authentication-source)
+- **[14]** Generation requires a fresh ephemeral restricted `prompt_only` run and codex-cli 0.180.0 or newer. [Limits and evidence](native-tools.md#codex-image-generation)
 
 ## Provider compatibility
 

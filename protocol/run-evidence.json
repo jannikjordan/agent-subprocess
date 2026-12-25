@@ -87,9 +87,9 @@
     {"tool": "web_search", "provider": "claude", "os": "linux", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral"},
     {"tool": "web_search", "provider": "claude", "os": "win32", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral"},
     {"tool": "web_search", "provider": "claude", "os": "darwin", "operation": "run", "permissions": "workspace_read", "retention": "ephemeral"},
-    {"tool": "image_generation", "provider": "codex", "os": "darwin", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "minimum": "0.180.0"},
-    {"tool": "image_generation", "provider": "codex", "os": "linux", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "minimum": "0.180.0"},
-    {"tool": "image_generation", "provider": "codex", "os": "win32", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "minimum": "0.180.0"}
+    {"tool": "image_generation", "provider": "codex", "os": "darwin", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "minimum": "0.180.0", "receipt": "2026-12-25 macOS 27.2 arm64, codex-cli 0.180.0, default model, build of 5ba7bc7a, one text prompt returned one 1254x1254 PNG and left no copy in the Codex home, user config with MCP servers and plugins unchanged"},
+    {"tool": "image_generation", "provider": "codex", "os": "linux", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "minimum": "0.180.0", "receipt": "2026-12-25 lab Linux host x64, codex-cli 0.180.0, default model, build of 5ba7bc7a, one text prompt returned one 1254x1254 PNG and left no copy in the Codex home, an added configured MCP server did not start"},
+    {"tool": "image_generation", "provider": "codex", "os": "win32", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "minimum": "0.180.0", "receipt": "2026-12-25 lab Windows host x64, codex-cli 0.180.0, default model, build of 5ba7bc7a, one text prompt returned one 1254x1254 PNG and left no copy in the Codex home, an added configured MCP server did not start"}
   ],
   "routes": [
     {"feature": "output_schema", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-15 macOS live receipt, Claude Code 2.1.347"},

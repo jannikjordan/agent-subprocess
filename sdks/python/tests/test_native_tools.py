@@ -178,7 +178,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             old_core = status("codex-cli 0.180.0", bits=("native_tools",))
         self.assertEqual((old_core.available, old_core.reason), (False, "worker"))
         self.assertTrue(found.available and newer.available)
-        self.assertIs(found.live_verified, False)
+        self.assertIs(found.live_verified, True)
         self.assertEqual(found.minimum_version, "0.180.0")
         self.assertLessEqual({"account", "effective_settings", "model_catalog", "mcp", "image_quota"},
                              set(found.deferred_checks))
