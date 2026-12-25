@@ -380,6 +380,19 @@ const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     "features.view_image=false",
 ];
 
+/// Sub-agents stay off where a restricted launch starts a turn.
+/// `features.multi_agent=false` alone lets the model's catalog entry select
+/// them; `agents.enabled=false` wins over that, but not over
+/// `multi_agent_v2`, which a system config could enable
+/// (`multi_agent_version_override` in
+/// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs).
+/// Codex before 0.145.0 reads `agents.enabled` as a broken role and ends.
+/// The account and sign-in launches start no turn and keep running there:
+/// `codex exec` already needs a newer CLI for its strict feature pins, and
+/// image input has its own floor. `--no-subagents` is not used, because
+/// `codex exec` refuses it on resume and App Server does not have it.
+const CODEX_SUBAGENTS_DISABLED: [&str; 2] = ["agents.enabled=false", "features.multi_agent_v2=false"];
+
 /// True for a plain model, effort or native identifier.
 pub fn is_token(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -585,7 +598,7 @@ pub fn codex_run_launch(
     cwd: &str,
     session: Session,
 ) -> Launch {
-    let mut config = Vec::new();
+    let mut config = CODEX_SUBAGENTS_DISABLED.map(str::to_owned).to_vec();
     if let Some(effort) = effort {
         config.push(format!("model_reasoning_effort={}", json_string(effort)));
     }
@@ -3632,6 +3645,28 @@ mod tests {
                 arg.contains("default_permissions") || arg.contains("permissions.provider-proxy")
             });
             assert_ne!(sandbox, workspace_keys, "{permissions:?}: {args:?}");
+        }
+    }
+
+    #[test]
+    fn every_restricted_turn_launch_turns_sub_agents_off() {
+        let sessions = [
+            Session::Ephemeral,
+            Session::Persistent,
+            Session::Resume(RESUME_ID),
+        ];
+        let turns = [Permission::PromptOnly, Permission::WorkspaceRead]
+            .into_iter()
+            .flat_map(|p| sessions.map(|s| codex_run_launch(p, None, None, "/w", s)))
+            .chain([codex_app_server::images::launch("/w")]);
+        for launch in turns {
+            for setting in CODEX_SUBAGENTS_DISABLED {
+                assert!(launch.argv().any(|arg| arg == setting), "{setting}");
+            }
+        }
+        // These start no turn and must keep running on older Codex versions.
+        for launch in [codex_account_launch("/w"), codex_auth_launch("/w")] {
+            assert!(!launch.argv().any(|arg| arg.starts_with("agents.")));
         }
     }
 

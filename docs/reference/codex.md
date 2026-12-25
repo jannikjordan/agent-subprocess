@@ -47,6 +47,15 @@ Every `exec` launch passes `--ignore-rules`. User and project execpolicy `.rules
   `.codex` configuration so it can avoid loading their hooks or tool servers.
 - Both restricted profiles pass `features.image_generation=false`.
   [Codex feature declaration](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2240-L2245)
+- Restricted turns (every `codex exec` run and image input) offer no sub-agent tools.
+  They pass `agents.enabled=false`, `features.multi_agent_v2=false` and
+  `features.multi_agent=false`; the last one alone lets the model's catalog entry turn
+  sub-agents on.
+  [Codex selection](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs)
+- Managed Codex requirements still take precedence. Configured and chat runs keep your own
+  setup.
+- A session started by an earlier release keeps the old tool descriptions in its history;
+  its resumed turns run with sub-agents disabled.
 - `workspace_read` enables Codex's bounded shell profile.
 - Agent commands may read the approved workspace and Codex's `:minimal` runtime system
   paths.

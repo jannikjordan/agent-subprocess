@@ -690,6 +690,8 @@ async fn codex_images_launch_in_the_private_folder_with_their_own_pins() {
         "features.unified_image_budget=true",
         "model_auto_compact_token_limit=1000000000",
         "model_post_turn_compact_threshold_percent=0",
+        "agents.enabled=false",
+        "features.multi_agent_v2=false",
     ].map(str::to_owned));
     assert_eq!(settings(images), expected);
     assert_eq!(images["cwd"], probe["cwd"]);

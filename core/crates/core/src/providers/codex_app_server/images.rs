@@ -18,7 +18,7 @@ use crate::operation::{MAX_ANSWER_BYTES, check_answer_bytes};
 use crate::process::{Reply, Stop, check_deadline};
 use crate::providers::session_events::PromptIds;
 use crate::providers::{
-    CODEX_HOOKS_DISABLED, CodexTurnAnswer, Launch, codex_app_server_stdio, codex_config_settings,
+    CODEX_HOOKS_DISABLED, CODEX_SUBAGENTS_DISABLED, CodexTurnAnswer, Launch, codex_app_server_stdio, codex_config_settings,
     codex_private_settings, config_args, recognized_error,
 };
 use crate::run_usage::{RunUsage, ThreadUsage, Totals};
@@ -48,6 +48,7 @@ const IMAGE_PINS: [&str; 3] = [
 pub(crate) fn launch(cwd: &str) -> Launch {
     let mut extra = codex_private_settings(cwd).to_vec();
     extra.extend(IMAGE_PINS.map(str::to_owned));
+    extra.extend(CODEX_SUBAGENTS_DISABLED.map(str::to_owned));
     let settings = codex_config_settings(cwd, &extra).filter(|setting| setting != CODEX_HOOKS_DISABLED);
     codex_app_server_stdio(config_args(settings))
 }
