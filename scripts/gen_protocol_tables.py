@@ -462,7 +462,7 @@ def admission_routes() -> tuple:
                 or (feature == "usage_headroom" and window not in ("session", "weekly"))
                 or (feature != "usage_headroom" and (
                     feature not in (("image_input", "usage_headroom_with_images") if provider == "claude"
-                                    else ("image_input",)) or window
+                                    else ("image_input", "image_generation_with_images")) or window
                 ))
                 or (minimum is None) != (receipt is None)
                 or minimum is not None and (

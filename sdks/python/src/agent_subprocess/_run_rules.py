@@ -755,14 +755,35 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
         return tuple(app_status(name) for name in ("app_tools", *(part for part in parts if part in selected)))
 
-    def admission_status(name):
+    def templated(name):
+        """Template images for Codex image generation."""
+        return (operation == "run" and info.provider == "codex" and tools == ("image_generation",)
+                and name in ("image_input", "image_generation") and (name == "image_input" or "image_input" in selected))
+
+    def templated_status(name):
+        """Both parts have to be open. The combination has its own evidence."""
+        generation = native_status("image_generation", tuple(x for x in selected if x != "image_input"), tools)
+        images = admission_status("image_input", generating=True)
+        for part in (generation, images):
+            if not part.available:
+                return replace(part, name=name)
+        live = generation.live_verified and images.live_verified and any(
+            row[:3] == ("image_generation_with_images", info.provider, host_os()) and row[6] is not None
+            for row in _tables.ADMISSION_ROUTES)
+        return replace(
+            generation, name=name, live_verified=bool(live),
+            message=None if live else "Requestable. Templates with image generation have no live test.",
+            deferred_checks=tuple(dict.fromkeys((*generation.deferred_checks, *images.deferred_checks))),
+        )
+
+    def admission_status(name, generating=False):
         combination = set(selected) | {name}
         combined = set(admission_names) <= combination
         code = "unsupported_input" if name == "image_input" else "limit_unsupported"
         pending = FeatureStatus(name, False, code, IMAGE_REFUSAL if name == "image_input" else
                                 "The usage guard is unavailable for this run.", live_verified=False)
         if (operation != "run" or permissions != "prompt_only" or retention != "ephemeral"
-                or native_tools or combination.difference(("text", *admission_names))):
+                or native_tools and not generating or combination.difference(("text", *admission_names))):
             return pending
         if combined and host_os() == "win32":
             return replace(pending, message="Windows trigger delivery has no verified quota deadline bound.")
@@ -1029,7 +1050,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             continue
         if name in admission_names:
             if operation == "run":
-                checks.append(admission_status(name))
+                checks.append(templated_status(name) if templated(name) else admission_status(name))
             continue
         if set(selected) & set(admission_names) and name not in ("text", "timeout"):
             checks.append(FeatureStatus(name, False, "unsupported_setting",
@@ -1050,7 +1071,9 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                                     live_verified=failed is None if name == "turn_usage" else None))
     if operation == "run" or tools:
         for name in _NATIVE_RULES["tools"]:
-            if set(selected) & set(admission_names):
+            if templated(name):
+                checks.append(templated_status(name))
+            elif set(selected) & set(admission_names):
                 checks.append(FeatureStatus(name, False, "unsupported_setting",
                                             "This combination has no verified admission route.", live_verified=False))
             else:

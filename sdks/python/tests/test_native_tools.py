@@ -185,6 +185,38 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(old.available)
         self.assertEqual(old.minimum_version, "0.180.0")
 
+    def test_template_discovery_is_requestable_without_a_live_claim(self):
+        from test_operation_discovery import BITS, entry
+
+        def rows(bits=("native_tools", "image_generation", "image_input"), generation=None, provider="codex", **kwargs):
+            info = entry(provider, bits=(*BITS, *bits))
+            checks = dict(dict(info._feature_checks)["run"])
+            checks["version"] = "codex-cli 0.180.0"
+            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", generation),
+                                      ("prompt_only/ephemeral/image_input", None))
+            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            return {row.name: row for row in info.feature_status(
+                operation="run", native_tools=["image_generation"], **kwargs)}
+
+        for asked in ({}, {"selected": ("image_input",)}):
+            found = rows(**asked)
+            images = found["image_input"]
+            self.assertTrue(images.available, images.message)
+            self.assertIs(images.live_verified, False)
+            self.assertIn("no live test", images.message)
+            self.assertIn("image_validation", images.deferred_checks)
+            self.assertIn("image_quota", images.deferred_checks)
+        both = rows(selected=("image_input",))["image_generation"]
+        self.assertTrue(both.available)
+        self.assertIs(both.live_verified, False)
+        self.assertIs(rows()["image_generation"].live_verified, True)
+        self.assertFalse(rows(bits=("native_tools", "image_generation"))["image_input"].available)
+        self.assertEqual(rows(generation="Refused here.", selected=("image_input",))["image_generation"].message,
+                         "Refused here.")
+        for closed in ({"provider": "claude"}, {"session": "persistent"}, {"selected": ("image_input", "output_schema")},
+                       {"selected": ("image_input", "usage_headroom")}):
+            self.assertFalse(rows(**closed)["image_input"].available, closed)
+
     def test_empty_list_keeps_the_legacy_request_bytes(self):
         legacy = RunRequest("codex", ".", Prompt.text("Synthetic."))
         explicit = RunRequest("codex", ".", Prompt.text("Synthetic."), native_tools=[])

@@ -88,6 +88,22 @@ async fn codex_generation_refuses_bad_templates_and_failed_checks_before_sending
 }
 
 #[tokio::test]
+async fn codex_generation_takes_templates_only_in_a_fresh_plain_run() {
+    let closed: [(&str, fn(&mut RunFrame)); 3] = [
+        ("persistent", |request| request.persistent = true),
+        ("answer deltas", |request| request.answer_deltas = true),
+        ("turn limit", |request| request.max_turns = Some(3)),
+    ];
+    for (name, edit) in closed {
+        let outcome = templates(&["AAAA"])
+            .run_with(|mut request, _| { edit(&mut request); request }, |_| Vec::new(), |_, _| ready(()))
+            .await;
+        outcome.failed(name, "unsupported_input", "");
+        assert!(outcome.observations.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn codex_generation_skips_raw_events_and_takes_no_image_from_them() {
     let repeated = json!({"$repeat":"a", "count":13 * 1024 * 1024});
     let large = raw_result(json!([repeated, repeated, repeated, repeated]));
