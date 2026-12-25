@@ -1163,7 +1163,7 @@ fn image_fixture(hold_result: bool) -> (Fake, RunFrame) {
     let (held, trigger) = (json!({"$var":"held"}), json!({"$var":"trigger"}));
     let mut script = vec![
         json!({"expect":{"type":"control_request","request_id":"image-initialize","request":{"subtype":"initialize"}}}),
-        json!({"send":native::ready(native::MODEL)}),
+        json!({"send":native::ready()}),
         json!({"expect":{"type":"user","shouldQuery":false,"message":{"role":"user","content":blocks}},
             "capture":{"held":"/uuid"}}),
         json!({"send":native::init()}),
@@ -1281,6 +1281,25 @@ async fn image_run_accepts_cli_model_selectors_and_ignores_catalog_resolution() 
         assert_eq!(passed, selector);
         assert_eq!(prompts(&fake), 2);
     }
+}
+
+#[tokio::test]
+async fn image_discovery_checks_claude_without_a_model() {
+    let fake = Fake::new(Provider::Claude, false, Vec::new(), Vec::new());
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // A CLI without this option would be reported as lacking it, if discovery passed a model.
+    let lines: Vec<_> = help(Provider::Claude, false).lines()
+        .filter(|line| !line.trim_start().starts_with("--model ")).map(str::to_owned).collect();
+    scenario["help"] = json!({"raw": lines.join("\n")});
+    fs::write(&path, scenario.to_string()).unwrap();
+    process::start_test_spawner();
+    let executable = fake.request(None, Permission::PromptOnly).executable;
+    let (_handle, stop) = process::stop_channel();
+    let info = crate::operation::provider_info_for(Provider::Claude, executable.as_deref(), false,
+        Some("run"), &stop, tokio::time::Instant::now() + Duration::from_secs(15)).await;
+    let checks = info.feature_checks.expect("run discovery reports feature checks");
+    assert_eq!(checks["run"]["route_checks"].get("prompt_only/ephemeral/image_input"), Some(&Value::Null), "{checks}");
 }
 
 #[tokio::test]

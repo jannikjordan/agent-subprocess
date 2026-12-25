@@ -455,7 +455,7 @@ def admission_routes() -> tuple:
     for row in rows:
         key = tuple(row[name] for name in ("feature", *ROUTE_KEYS, "window"))
         feature, provider, os, permissions, retention, window = key
-        minimum, model, receipt = row["minimum"], row["model"], row["receipt"]
+        minimum, receipt = row["minimum"], row["receipt"]
         if (key in result or provider not in ("codex", "claude") or os not in ("darwin", "linux", "win32")
                 or (permissions, retention) != ("prompt_only", "ephemeral")
                 or (feature == "usage_headroom" and window not in ("session", "weekly"))
@@ -464,7 +464,6 @@ def admission_routes() -> tuple:
                                     else ("image_input",)) or window
                 ))
                 or (minimum is None) != (receipt is None)
-                or model is not None
                 or minimum is not None and (
                     not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) or not receipt.strip()
                 )):

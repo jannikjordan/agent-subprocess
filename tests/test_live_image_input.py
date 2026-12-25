@@ -5,8 +5,9 @@ Claude CLI, AGENT_SUBPROCESS_LIVE_IMAGE_INPUT_CODEX to that of a signed-in
 Codex CLI, or both, and AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE to a synthetic
 workspace. The core and the SDK need a route receipt for the host. Every
 still shows a new random code, so an answer proves which stills the model
-saw and in which order. Claude PNG and JPEG rows cover multiple models;
-other Claude rows use Haiku. Codex runs gpt-6-luna at low effort.
+saw and in which order. Claude rows use Haiku, except that
+AGENT_SUBPROCESS_LIVE_IMAGE_MODELS can name the models of the PNG and JPEG
+rows. Codex runs gpt-6-luna at low effort.
 
 Two Codex rows change the user's config.toml and restore it. They need
 AGENT_SUBPROCESS_LIVE_CODEX_CONFIG=1, which is for lab hosts only. The managed
@@ -31,6 +32,8 @@ from agent_subprocess import Client, ImageInput, Prompt, RunRequest
 
 CLAUDE = os.environ.get("AGENT_SUBPROCESS_LIVE_IMAGE_INPUT")
 CODEX = os.environ.get("AGENT_SUBPROCESS_LIVE_IMAGE_INPUT_CODEX")
+# Comma list of selectors. `default` passes no model, `haiku-id` Haiku's full ID.
+CLAUDE_MODELS = os.environ.get("AGENT_SUBPROCESS_LIVE_IMAGE_MODELS") or "haiku"
 CODEX_CONFIG = os.environ.get("AGENT_SUBPROCESS_LIVE_CODEX_CONFIG") == "1"
 MANAGED_HOOK = os.environ.get("AGENT_SUBPROCESS_LIVE_MANAGED_HOOK")
 LONG_QUESTION = (
@@ -214,17 +217,24 @@ class ClaudeImageInput(ImageRows, unittest.IsolatedAsyncioTestCase):
         self.assertGreater(final["num_turns"], 0)
         self.assert_no_residue(rows)
 
-    async def assert_models_read(self, build):
+    async def haiku_id(self):
         client = Client(executables={"claude": (self.cli,), "codex": (str(self.folder / "missing-codex"),)})
         _, info = await client.list_providers(operation="run", include_models=True)
         self.assertIsNotNone(info.models, info.model_catalog_error)
         haiku = next(model for model in info.models if model.model == "haiku")
         self.assertNotEqual(haiku.id, "haiku", "The CLI must resolve Haiku's full ID.")
-        for model in ("haiku", "sonnet", "opus", "fable", None, haiku.id):
+        return haiku.id
+
+    async def assert_models_read(self, build):
+        selectors = [selector.strip() for selector in CLAUDE_MODELS.split(",")]
+        models = {"default": None}
+        if "haiku-id" in selectors:
+            models["haiku-id"] = await self.haiku_id()
+        for selector in selectors:
+            model = models.get(selector, selector)
             with self.subTest(model=model):
                 print("requested model", model)
-                if self.record.exists():
-                    self.record.unlink()
+                self.record.unlink(missing_ok=True)
                 await self.assert_read(1, build, model=model)
 
     async def test_one_png(self):
