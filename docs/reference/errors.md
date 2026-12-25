@@ -60,7 +60,7 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `installer_download_failed` | Installer download failed | Check the installer result |
 | `installer_execution_failed` | Installer did not complete successfully | Check the installer result |
 | `installer_verification_failed` | Installed CLI could not be verified | Check the native executable and auth compatibility |
-| `installer_busy` | Another installer holds the account installation claim | Wait for that installation to finish |
+| `installer_busy` | Another install or update holds the account installation claim | Wait for it to finish, then try again |
 | `installer_no_change` | Installer left the qualified destination unchanged | Check the installer result |
 | `installer_selection_mismatch` | Installed executable differs from the selected destination | Use the verified destination as an explicit executable |
 | `update_check_failed` | The available CLI version could not be read | Check the network and proxy, then check again |
