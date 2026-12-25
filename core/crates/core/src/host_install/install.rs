@@ -106,7 +106,7 @@ async fn install(
     ctx.execute(&recipe, &script_path).await?;
     let (roots, owner) = (destination.clone(), account.clone());
     verify::bounded("installer-result", stop, deadline, move || {
-        roots.check_roots(&owner)
+        roots.check_roots(provider, &owner)
     })
     .await?;
 

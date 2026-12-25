@@ -239,15 +239,15 @@ fn own_junction(link: &Path, inside: &[&Path]) -> Result<(), Failure> {
 }
 
 impl Destination {
-    pub(super) fn check_roots(&self, account: &Account) -> Result<(), Failure> {
+    pub(super) fn check_roots(
+        &self,
+        provider: Provider,
+        account: &Account,
+    ) -> Result<(), Failure> {
         let folder = self.launcher.parent().ok_or_else(destination_failure)?;
         // Claude's launcher is the binary itself, so its root is that file.
-        let single_file = self
-            .launcher
-            .file_name()
-            .zip(self.root.file_name())
-            .is_some_and(|(launcher, root)| launcher.eq_ignore_ascii_case(root));
-        if single_file {
+        // The provider decides: a junction can give Codex's root any name.
+        if provider == Provider::Claude {
             verify::plain_folders(&account.home, folder)?;
             return match fs::symlink_metadata(&self.launcher) {
                 Ok(metadata) if metadata.is_file() => Ok(()),
@@ -275,14 +275,14 @@ impl Destination {
 
 pub(super) async fn preflight(
     destination: &Destination,
-    _provider: Provider,
+    provider: Provider,
     account: &Account,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<(), Failure> {
     let (destination, account) = (destination.clone(), account.clone());
     verify::bounded("installer-destination", stop, deadline, move || {
-        destination.check_roots(&account)
+        destination.check_roots(provider, &account)
     })
     .await
 }

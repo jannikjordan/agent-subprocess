@@ -108,17 +108,17 @@ fn only_codex_junctions_into_its_releases_are_accepted() {
     fs::create_dir_all(outside.join("bin")).unwrap();
     for link in [installed.bin(), installed.standalone().join("current")] {
         link_directory(&link, &outside);
-        assert!(codex.check_roots(&installed.account).is_err(), "{link:?}");
+        assert!(codex.check_roots(Provider::Codex, &installed.account).is_err(), "{link:?}");
         fs::remove_dir(&link).unwrap();
     }
     let release = installed.release(b"MZ");
-    codex.check_roots(&installed.account).unwrap();
+    codex.check_roots(Provider::Codex, &installed.account).unwrap();
     // A junction whose release is gone is what an interrupted switch leaves.
     fs::remove_dir_all(&release).unwrap();
-    codex.check_roots(&installed.account).unwrap();
+    codex.check_roots(Provider::Codex, &installed.account).unwrap();
     let current = installed.standalone().join("current");
     fs::remove_dir(&current).unwrap();
-    codex.check_roots(&installed.account).unwrap();
+    codex.check_roots(Provider::Codex, &installed.account).unwrap();
     // A dangling junction that names a folder elsewhere stays foreign.
     for link in [installed.bin(), current] {
         let gone = outside.join("gone");
@@ -126,7 +126,7 @@ fn only_codex_junctions_into_its_releases_are_accepted() {
         let _ = fs::remove_dir(&link);
         link_directory(&link, &gone);
         fs::remove_dir(&gone).unwrap();
-        assert!(codex.check_roots(&installed.account).is_err(), "{link:?}");
+        assert!(codex.check_roots(Provider::Codex, &installed.account).is_err(), "{link:?}");
         fs::remove_dir(&link).unwrap();
     }
     // Nor does a junction inside the releases that leads elsewhere.
@@ -141,14 +141,26 @@ fn only_codex_junctions_into_its_releases_are_accepted() {
     fs::create_dir_all(&gone).unwrap();
     link_directory(&inner, &gone);
     fs::remove_dir(&gone).unwrap();
-    assert!(codex.check_roots(&installed.account).is_err());
+    assert!(codex.check_roots(Provider::Codex, &installed.account).is_err());
     fs::remove_dir(&current).unwrap();
     fs::remove_dir(&inner).unwrap();
     // No other folder on the way may be a junction.
     let programs = installed.account.local.join("Programs");
     fs::remove_dir_all(&programs).unwrap();
     link_directory(&programs, &outside);
-    assert!(codex.check_roots(&installed.account).is_err());
+    assert!(codex.check_roots(Provider::Codex, &installed.account).is_err());
+}
+
+#[test]
+fn a_releases_junction_named_like_the_launcher_keeps_codex_checks() {
+    let installed = Installed::new();
+    let foreign = installed.account.home.join(r"outside\codex.exe");
+    fs::create_dir_all(&foreign).unwrap();
+    let releases = installed.standalone().join("releases");
+    fs::remove_dir(&releases).unwrap();
+    link_directory(&releases, &foreign);
+    let codex = destination(Provider::Codex, &installed.account);
+    assert!(codex.check_roots(Provider::Codex, &installed.account).is_err());
 }
 
 #[test]
@@ -158,12 +170,12 @@ fn a_linked_folder_or_launcher_disqualifies_claude() {
     let outside = installed.account.home.join("outside");
     fs::create_dir_all(&outside).unwrap();
     link_directory(&claude.launcher, &outside);
-    assert!(claude.check_roots(&installed.account).is_err());
+    assert!(claude.check_roots(Provider::Claude, &installed.account).is_err());
     let bin = claude.launcher.parent().unwrap().to_path_buf();
     fs::remove_dir(&claude.launcher).unwrap();
     fs::remove_dir(&bin).unwrap();
     link_directory(&bin, &outside);
-    assert!(claude.check_roots(&installed.account).is_err());
+    assert!(claude.check_roots(Provider::Claude, &installed.account).is_err());
 }
 
 #[test]
