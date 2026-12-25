@@ -29,6 +29,8 @@ pub(crate) struct Policy {
     budget: usize,
     /// Skip ancillary chunks after their CRC. Animation stays refused.
     ancillary: bool,
+    /// Check `tRNS` in full, because it stays in the image that is sent.
+    transparency: bool,
 }
 
 const INPUT: Policy = Policy {
@@ -37,11 +39,12 @@ const INPUT: Policy = Policy {
     max_pixels: 4_194_304,
     budget: 64 * 1024 * 1024,
     ancillary: false,
+    transparency: false,
 };
 
 /// Template images of image generation. A generated PNG carries ancillary
 /// chunks, which are checked here and removed before Codex sees the image.
-const TEMPLATE: Policy = Policy { ancillary: true, ..INPUT };
+const TEMPLATE: Policy = Policy { ancillary: true, transparency: true, ..INPUT };
 
 pub(crate) const OUTPUT: Policy = Policy {
     max_bytes: 32 * 1024 * 1024,
@@ -49,6 +52,7 @@ pub(crate) const OUTPUT: Policy = Policy {
     max_pixels: 16_777_216,
     budget: 256 * 1024 * 1024,
     ancillary: true,
+    transparency: false,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -383,7 +387,9 @@ fn png(data: &[u8], policy: &Policy) -> Option<()> {
     let color = ihdr[17];
     chunks = chunks.get(25..)?; // IHDR length, name, 13-byte payload, and CRC.
     let mut saw_idat = false;
-    let mut palette = false;
+    // Entries of the palette, none while there is no `PLTE`.
+    let mut palette = 0;
+    let mut transparent = false;
     loop {
         let length = usize::try_from(u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?)).ok()?;
         let name = chunks.get(4..8)?;
@@ -395,7 +401,7 @@ fn png(data: &[u8], policy: &Policy) -> Option<()> {
                 saw_idat = true;
                 compressed.extend_from_slice(payload);
             }
-            b"PLTE" if !palette && !saw_idat => {
+            b"PLTE" if palette == 0 && !saw_idat && !transparent => {
                 if !matches!(color, 2 | 3 | 6)
                     || !(3..=768).contains(&length)
                     || length % 3 != 0
@@ -403,7 +409,20 @@ fn png(data: &[u8], policy: &Policy) -> Option<()> {
                 {
                     return None;
                 }
-                palette = true;
+                palette = length / 3;
+            }
+            // The decoder keeps a second or misplaced `tRNS` without a word.
+            b"tRNS" if policy.transparency => {
+                let fits = match color {
+                    0 => length == 2,
+                    2 => length == 6,
+                    3 => (1..=palette).contains(&length),
+                    _ => false,
+                };
+                if transparent || saw_idat || !fits || chunk_crc(name, payload).to_be_bytes() != crc {
+                    return None;
+                }
+                transparent = true;
             }
             b"IEND" if chunks.is_empty() && length == 0 => break,
             // The decoder may tolerate bad ancillary chunks. Inputs keep the
@@ -661,6 +680,44 @@ mod tests {
         *wrong.last_mut().unwrap() ^= 1;
         for extra in [wrong, chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])] {
             assert_eq!(png(&pixel(&[extra]), &TEMPLATE), None);
+        }
+    }
+
+    #[test]
+    fn a_kept_transparency_chunk_has_to_follow_the_specification() {
+        // A 1x1 image of one colour type: `before` and `after` surround its data.
+        let image = |color: u8, before: &[Vec<u8>], after: &[Vec<u8>]| {
+            let samples = [1, 0, 3, 1, 2, 0, 4][usize::from(color)];
+            let header = [&1_u32.to_be_bytes()[..], &1_u32.to_be_bytes(), &[8, color, 0, 0, 0]].concat();
+            [&PNG_SIGNATURE[..], &chunk(b"IHDR", &header), &before.concat(),
+                &chunk(b"IDAT", &zlib(&vec![0; samples + 1])), &after.concat(), &chunk(b"IEND", b"")].concat()
+        };
+        let trns = |length| chunk(b"tRNS", &vec![0; length]);
+        let plte = chunk(b"PLTE", &[0; 6]);
+        for (name, data) in [
+            ("gray", image(0, &[trns(2)], &[])),
+            ("colour", image(2, &[trns(6)], &[])),
+            ("indexed", image(3, &[plte.clone(), trns(2)], &[])),
+        ] {
+            assert_eq!(png(&data, &TEMPLATE), Some(()), "{name}");
+        }
+        let mut wrong = trns(2);
+        *wrong.last_mut().unwrap() ^= 1;
+        for (name, data) in [
+            ("twice", image(0, &[trns(2), trns(2)], &[])),
+            ("after the data", image(0, &[], &[trns(2)])),
+            ("wrong CRC", image(0, &[wrong], &[])),
+            ("gray length", image(0, &[trns(6)], &[])),
+            ("colour length", image(2, &[trns(2)], &[])),
+            ("gray with alpha", image(4, &[trns(2)], &[])),
+            ("colour with alpha", image(6, &[trns(6)], &[])),
+            ("no palette", image(3, &[trns(1)], &[])),
+            ("before the palette", image(3, &[trns(1), plte.clone()], &[])),
+            ("before a suggested palette", image(2, &[trns(6), plte.clone()], &[])),
+            ("more than the palette", image(3, &[plte.clone(), trns(3)], &[])),
+            ("empty", image(3, &[plte.clone(), trns(0)], &[])),
+        ] {
+            assert_eq!(png(&data, &TEMPLATE), None, "{name}");
         }
     }
 
