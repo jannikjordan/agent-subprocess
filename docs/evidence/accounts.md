@@ -2,6 +2,7 @@
 
 | Date | OS | CLI version | Result |
 | --- | --- | --- | --- |
+| 2026-12-25 | Windows x64 | Claude 2.1.358, Codex 0.180.0 | [SDK installer](#windows-sdk-installer-runs) installed both; Claude over an older version needed `update_cli` |
 | 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Codex 0.180.0, Claude 2.1.357 | Authentication source rows passed |
 | 2026-12-19 | Linux x64 | Versions not stated | Fresh installs passed; Codex upgrade passed; Claude upgrade no change |
 | 2026-12-19 | macOS | Claude 2.1.353 | Auth status differed with explicit config directory |
@@ -105,7 +106,7 @@ that outcome. Both Linux recipes used an HTTPS proxy during qualification.
 On Windows, the default Restricted policy blocked script files and the
 downloader omitted the Internet origin marker. With the marker present,
 RemoteSigned also blocked the tested scripts. The PowerShell download steps
-ignored `HTTPS_PROXY`. Automated Windows installation remains unavailable.
+ignored `HTTPS_PROXY`. Automated Windows installation was unavailable at that time.
 
 On December 21, 2026, both vendor bootstraps installed successfully on a
 lab macOS host (26.6.1 arm64). A non-admin test account started with a clean
@@ -173,6 +174,25 @@ outage. The cause of the other is unconfirmed.
 
 The fake installer tests cover download failures, invalid payloads, refused
 destinations, deadlines, cancellation and cleanup.
+
+### Windows SDK installer runs
+
+On December 25, 2026, `install_cli` ran on Windows 11 build 26300 x86-64 with PowerShell 5.1 and curl 8.23.0.
+The runs used a release core at medium integrity, disposable home folders, and no sign-in or inference. Versions were
+Claude Code 2.1.358 and Codex 0.180.0; older installs were 2.1.352 and 0.179.0.
+
+| Case | Result |
+| --- | --- |
+| Fresh install | Both installed |
+| Repeat install (earlier commit) | Both `installer_no_change` |
+| Install over the older version | Codex installed. Claude Code: `installer_no_change`, then `update_cli` updated |
+| Older copy first in discovery (Codex: earlier commit) | Both `installer_selection_mismatch` with `use_verified_executable` |
+| Older CLI held open | Both installed; the held process stayed alive |
+| Cancel during download, then install again | Both installed |
+| Late cancel over the older version, then install again | Codex installed. Claude Code: `installer_no_change`, then `update_cli` updated |
+| Elevated process (earlier commit) | Both `elevated_context`; no process started |
+| New sign-in (approximated from the registry) | Claude Code added no `PATH` entry. Codex added its `bin` folder and `where` found it |
+| Check and update afterwards | Passed; Codex needed `CODEX_HOME` set for the redirected `USERPROFILE` |
 
 ## Host authentication qualification
 
@@ -277,9 +297,9 @@ The fake CLI cases use synthetic status and do not open a browser.
 
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
 cancellation. Live macOS arm64 SDK checks covered fresh install, no-change,
-upgrade and signed-out inventory for both providers. Windows and Intel macOS
-use the `manual_install` remedy. Explicit executable overrides use
-`update_override`.
+upgrade and signed-out inventory for both providers. Windows x86-64 has
+[live SDK runs](#windows-sdk-installer-runs). Intel macOS uses the `manual_install` remedy.
+Explicit executable overrides use `update_override`.
 [Installer qualification](#official-installer-qualification)
 
 ### Restricted Claude runs on Windows

@@ -168,9 +168,12 @@ The SDK route requires a passing macOS receipt for each provider.
 - ⚠️ Codex ignores `HTTPS_PROXY` for `codex update`, and its install command may ignore it too. Claude Code honors the proxy variables.
 - ⚠️ `install.cmd` installs `latest` and saves that channel, so a user of `stable` is switched.
 - `install.cmd` can exit 0 while an older Claude Code stays active. The result is `installer_no_change`; `update_cli` worked in that state.
+- After a late cancel of a Claude Code install over an older version, the retry can answer `installer_no_change`. `update_cli` completes it.
+- A cancelled Codex install leaves a `%TEMP%\codex-install-*` folder.
+- An app that redirects `USERPROFILE` must also set `CODEX_HOME`. Otherwise the update check looks in the real profile and answers `package_managed_installation`.
 - OpenAI's installer adds its `bin` folder to the user `PATH` and rewrites it as plain text, so entries such as `%USERPROFILE%` keep their current value.
 - Claude's installer adds no `PATH` entry. [Add it](../guides/setup.md#install-the-provider-cli) for terminal use.
-- Windows x86-64 and arm64 are supported by both official scripts. The library's Windows install has not been run on real hosts yet, and arm64 has no test host.
+- Both official scripts support Windows x86-64 and arm64. The library passed [live runs](../evidence/accounts.md#windows-sdk-installer-runs) on x86-64; arm64 has no test host.
 - An SDK older than this core is told `unqualified_platform`, as before.
 
 - [Installer verification](../evidence/accounts.md#official-installer-qualification)
