@@ -161,6 +161,7 @@ _SDK_ACTIVITY = "stream_truncated"
 
 if TYPE_CHECKING:
     from ._install import InstallResult
+    from ._update import CliUpdateCheck, CliUpdateResult
     from ._trust import WorkspaceTrustResult
 
 
@@ -1346,14 +1347,14 @@ _FINISHED = {
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1444,7 +1445,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult | CliUpdateCheck | CliUpdateResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
     synthesized: bool = False

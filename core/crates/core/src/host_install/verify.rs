@@ -457,4 +457,20 @@ mod tests {
             assert_eq!(certutil_digest(line.as_bytes()), None);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_claude_launcher_is_its_own_official_root() {
+        let home = platform::TemporaryDirectory::new().unwrap();
+        let bin = home.path().join(".local").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in ["claude.exe", "other.exe"] {
+            fs::write(bin.join(name), b"MZ").unwrap();
+        }
+        let root = official_root(Provider::Claude, home.path(), &home.path().join(".codex"));
+        let root = platform::resolve(&root).unwrap();
+        let resolved = |name: &str| platform::resolve(&bin.join(name)).unwrap();
+        assert!(resolved("claude.exe").starts_with(&root));
+        assert!(!resolved("other.exe").starts_with(&root));
+    }
 }

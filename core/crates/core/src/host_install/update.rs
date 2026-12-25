@@ -24,11 +24,20 @@ const CODEX_LATEST: &str = "https://releases.openai.com/codex/channels/latest";
 /// background server alone instead of restarting it inside our process tree.
 const SKIP_SERVER_RESTART: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
     Check,
     Update,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Update => "update",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +62,9 @@ pub(crate) async fn run(
     start: Instant,
 ) -> Value {
     let mut result = json!({"operation_id": id.run_id, "provider": id.provider.name()});
+    if let Some(request) = &request {
+        result["action"] = json!(request.action.name());
+    }
     let outcome = async {
         let request = request
             .filter(|request| {
@@ -86,7 +98,7 @@ pub(crate) async fn run(
             _ => &["before"],
         };
         result.as_object_mut().unwrap().retain(|name, _| {
-            ["operation_id", "provider", "outcome", "error"].contains(&name.as_str())
+            ["operation_id", "provider", "action", "outcome", "error"].contains(&name.as_str())
                 || kept.contains(&name.as_str())
         });
     }

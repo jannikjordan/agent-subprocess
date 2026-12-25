@@ -52,7 +52,6 @@ fn update_frames_follow_the_two_result_tables() {
     ] {
         let rows: Vec<Value> = serde_json::from_str(fixtures).unwrap();
         for mut result in rows {
-            result.as_object_mut().unwrap().remove("action");
             result["operation_id"] = json!("r1");
             result["provider"] = json!("codex");
             let frame = json!({"type": "finished", "cli_update": result});

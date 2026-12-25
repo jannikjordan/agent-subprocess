@@ -58,7 +58,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     and (sys.platform, os.uname().machine) in {("linux", "x86_64"), ("darwin", "arm64")},
     "Linux x86-64 or macOS arm64 installer required",
 )
-class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+    """A private account whose installer and release hosts are the loopback server."""
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         real_core()
@@ -80,6 +82,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         tls.load_cert_chain(self.ca, key)
         self.requests = []
         self.reply = (200, b":\n", {})
+        self.before_reply = lambda: None
         case = self
 
         class Bootstrap(Handler):
@@ -87,6 +90,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
 
             def do_GET(self):
                 case.requests.append((self.headers["Host"], self.path))
+                case.before_reply()
                 status, body, headers = case.reply
                 for provider, (first, last) in _HOSTS.items():
                     if self.headers["Host"] == first and status != 302:
@@ -149,6 +153,14 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         ).encode(), {})
         return native
 
+
+@needs_debug_core
+@skipUnless(
+    sys.platform in {"linux", "darwin"}
+    and (sys.platform, os.uname().machine) in {("linux", "x86_64"), ("darwin", "arm64")},
+    "Linux x86-64 or macOS arm64 installer required",
+)
+class UnixInstallTest(InstallerFixture):
     async def install(self, provider="codex"):
         return await self.client.install_cli(provider, deadline_seconds=15)
 

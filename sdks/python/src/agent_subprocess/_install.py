@@ -42,7 +42,10 @@ class InstallerAvailability:
 
 @dataclass(frozen=True, slots=True)
 class InstalledCli:
-    """A CLI that passed version and auth probes."""
+    """An executable that reported its version.
+
+    For `install_cli` it also passed the sign-in probe.
+    """
 
     executable: Path = field(repr=False)
     version: str
@@ -85,17 +88,55 @@ def _executable(value):
 
 
 _ARTIFACT = {"executable": Field(_executable, unique=True), "version": Field(_text, unique=True)}
+
+
+def artifact_field():
+    """The optional member of a result that names one executable and its version."""
+    return Field(_is_object, inner=_ARTIFACT, required=False, unique=True)
+
+
+def error_field(codes):
+    """The optional typed error of an installer or update result."""
+    return Field(_is_object, inner={
+        "code": Field(_one_of(*codes), unique=True),
+        "message": Field(_text, unique=True),
+        "reason": Field(_one_of(*_REASONS), required=False, unique=True),
+    }, required=False, unique=True)
+
+
+def decode_artifact(raw):
+    return InstalledCli(Path(raw["executable"]), raw["version"]) if raw is not None else None
+
+
+def accept_operation(operation, line, member, frames):
+    """Admit the hello, then the one `finished` frame that answers `operation`.
+
+    Returns `(hello, None)` for the handshake and `(None, result)` after it.
+    """
+    frame = parse_frame(line, tables=frames)
+    kind = frame["type"]
+    _validate(frame, kind, frames[kind])
+    if not operation.greeted and kind == "hello":
+        hello = _decode_hello(frame)
+        if member not in hello.features:
+            raise MissingCoreFeature("unsupported_setting", f"The core does not support {member}.")
+        operation.greeted = True
+        return hello, None
+    if not operation.greeted or operation.terminal or kind != "finished":
+        raise _bad_frame("Unexpected installer frame.")
+    data = frame[member]
+    if (data["operation_id"], data["provider"]) != (operation.operation_id, operation.provider):
+        raise _bad_frame("Installer result identity mismatch.")
+    return None, data
+
+
 _RESULT = {
     "operation_id": Field(_text, unique=True),
     "provider": Field(_one_of(*_SOURCES), unique=True),
     "outcome": Field(_one_of("installed", "error"), unique=True),
-    "destination": Field(_is_object, inner=_ARTIFACT, required=False, unique=True),
-    "selected": Field(_is_object, inner=_ARTIFACT, required=False, unique=True),
-    "error": Field(_is_object, inner={
-        "code": Field(_one_of(*_CODES), unique=True),
-        "message": Field(_text, unique=True),
-        "reason": Field(_one_of(*_REASONS), required=False, unique=True),
-    }, required=False, unique=True),
+    "destination": artifact_field(),
+    "selected": artifact_field(),
+    "error": error_field(_CODES),
     "remedy": Field(_one_of("manual_install", "update_override", "use_verified_executable"),
                     required=False, unique=True),
     "setup_url": Field(_text, required=False, unique=True),
@@ -103,7 +144,7 @@ _RESULT = {
 _FRAMES = {"hello": _HELLO, "finished": {
     "install_cli": Field(_is_object, inner=_RESULT, unique=True),
     "result": _FORBIDDEN, "providers": _FORBIDDEN, "session": _FORBIDDEN, "auth": _FORBIDDEN,
-    "workspace_trust": _FORBIDDEN,
+    "workspace_trust": _FORBIDDEN, "cli_update": _FORBIDDEN,
 }}
 
 
@@ -125,20 +166,9 @@ class InstallOperation:
         return self
 
     def accept(self, line):
-        frame = parse_frame(line, tables=_FRAMES)
-        kind = frame["type"]
-        _validate(frame, kind, _FRAMES[kind])
-        if not self.greeted and kind == "hello":
-            hello = _decode_hello(frame)
-            if "install_cli" not in hello.features:
-                raise MissingCoreFeature("unsupported_setting", "The core does not support install_cli.")
-            self.greeted = True
+        hello, data = accept_operation(self, line, "install_cli", _FRAMES)
+        if hello is not None:
             return hello
-        if not self.greeted or self.terminal or kind != "finished":
-            raise _bad_frame("Unexpected installer frame.")
-        data = frame["install_cli"]
-        if (data["operation_id"], data["provider"]) != (self.operation_id, self.provider):
-            raise _bad_frame("Installer result identity mismatch.")
         destination, selected = data.get("destination"), data.get("selected")
         error, remedy, setup = data.get("error"), data.get("remedy"), data.get("setup_url")
         code = error["code"] if error else None
@@ -158,11 +188,8 @@ class InstallOperation:
             raise _bad_frame("Invalid installer outcome.")
         self.terminal = True
 
-        def artifact(raw):
-            return InstalledCli(Path(raw["executable"]), raw["version"]) if raw is not None else None
-
         return Finished(InstallResult(
-            self.provider, data["outcome"], artifact(destination), artifact(selected),
+            self.provider, data["outcome"], decode_artifact(destination), decode_artifact(selected),
             RunError(**error) if error else None, remedy, setup,
         ))
 
