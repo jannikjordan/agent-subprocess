@@ -128,6 +128,8 @@ struct Request {
     shown: bool,
     /// It was shown without a run.
     unrecorded: bool,
+    /// It arrived after the result of a turn that was not yet reported.
+    after_result: bool,
 }
 
 /// How a request ends without an answer of the app.
@@ -141,6 +143,8 @@ enum End {
 enum Hold {
     Record,
     Verification,
+    /// The end of the turn whose result came before the request.
+    Report,
 }
 
 enum Verdict {
@@ -212,6 +216,8 @@ pub(crate) struct Ledger {
     stopped_through: u64,
     closed: bool,
     verifying: bool,
+    /// A result was read and the end of its turn is not reported yet.
+    reporting: bool,
     agents: BTreeMap<String, Agent>,
     agent_count: u64,
     clock: u64,
@@ -240,6 +246,7 @@ impl Ledger {
             stopped_through: 0,
             closed: false,
             verifying: provider == Provider::Claude,
+            reporting: false,
             agents: BTreeMap::new(),
             agent_count: 0,
             clock: 0,
@@ -295,6 +302,20 @@ impl Ledger {
         self.open.remove(&turn);
     }
 
+    /// The result of the turn was read. A request that arrives from now on is
+    /// shown after the end of the turn, in the order of the CLI.
+    pub fn turn_reporting(&mut self) {
+        self.reporting = true;
+    }
+
+    /// The end of the turn was handed on.
+    pub fn turn_reported(&mut self) {
+        self.reporting = false;
+        for request in &mut self.requests {
+            request.after_result = false;
+        }
+    }
+
     /// A new verification of the session holds back every new grant.
     pub fn verifying(&mut self) {
         self.verifying = true;
@@ -307,6 +328,21 @@ impl Ledger {
     /// The adapter gives up its process: what is not shown is never shown.
     pub fn refuse_unshown(&mut self) {
         self.end_requests(|request| (!request.shown).then_some(End::Refuse { notice: false }));
+    }
+
+    /// The CLI process is given up and reports no more ends: every open run
+    /// ends here, and every open request is refused. A later record of one of
+    /// these runs opens nothing.
+    pub fn process_ended(&mut self) {
+        self.end_requests(|_| Some(End::Refuse { notice: false }));
+        let open: Vec<_> = self
+            .agents
+            .iter()
+            .filter_map(|(native, agent)| Some((native.clone(), agent.open.clone()?)))
+            .collect();
+        for (native, run) in open {
+            self.ended(&native, &run);
+        }
     }
 
     /// The session closed or failed.
@@ -586,10 +622,10 @@ impl Ledger {
         });
     }
 
-    /// A new approval request, whose ticket is returned. `answered_before` says that an answer to an
-    /// earlier request of this ID was already written. An open request of the
-    /// same ID is withdrawn first; the next sweep also returns that after an
-    /// error.
+    /// A new approval request, whose ticket is returned. `answered_before` says
+    /// that an answer to an earlier request of this ID was already written. An
+    /// open request of the same ID is withdrawn first; the next sweep also
+    /// returns that after an error.
     pub fn asked(
         &mut self,
         id: &str,
@@ -624,6 +660,7 @@ impl Ledger {
             seen,
             until,
             shown: false,
+            after_result: self.reporting,
             unrecorded: false,
         });
         // One ID cannot name two actions of Codex.
@@ -962,6 +999,9 @@ impl Ledger {
         match verdict {
             Verdict::Grant(_) if self.verifying && !request.shown => {
                 Verdict::Wait(Hold::Verification)
+            }
+            Verdict::Grant(_) if request.after_result && !request.shown => {
+                Verdict::Wait(Hold::Report)
             }
             _ => verdict,
         }

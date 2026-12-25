@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import fake_cli, needs_debug_core
-from _scenarios import wait_for_path, write_scenario
+from _scenarios import observations, wait_for_path, write_scenario
 from agent_subprocess import (
-    ApprovalRequest, ApprovalResolved, SessionNotice, TurnFinished, _core, _protocol_tables, _run_rules,
+    ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished, _core, _protocol_tables, _run_rules,
 )
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input,
@@ -177,6 +177,29 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 await self.terminal(events, "closed", error=None)
 
     @needs_debug_core
+    async def test_claude_card_of_a_request_after_the_result_follows_the_turn_end(self):
+        child = claude_child_approval("child-bash", **ALLOW)
+        # Its notice proves that the core has read the request before it.
+        plan = claude_child_approval("plan", **DENIAL)
+        plan[0]["send"]["request"].update(tool_name="ExitPlanMode", input={"plan": "Child plan"})
+        script = self.claude_turns(*started(), native("claude.result"), child[0], *plan, child[1])
+        gate = self.root / "gate"
+        gate.mkdir()
+        hooks = {sessions.HOOK_PREFIX + "EXIT_GATE": f"claude-store-attest:{gate}"}
+        async with self.client("claude", script, **hooks) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                await self.until(events, SessionNotice, **NOTICE)
+                (gate / "resume").touch()
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest, "shown before the turn finished")
+                    if isinstance(event, TurnFinished):
+                        break
+                request = await self.until(events, ApprovalRequest, turn_id="t1")
+                await self.accepted(session.reply(request.request_id, "allow"))
+                await self.ended(session, events)
+
+    @needs_debug_core
     async def test_claude_child_request_is_withdrawn_when_its_execution_ends(self):
         steps = claude_child_approval("child-bash", behavior="deny")
         script = self.claude_script(
@@ -300,6 +323,36 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                     await self.accepted(session.close())
                     async for event in events:
                         self.assertNotIsInstance(event, ApprovalRequest)
+
+    @needs_debug_core
+    async def test_claude_accepted_plan_ends_its_children_with_the_process(self):
+        script = claude_scenario(
+            self.workspace, "plan", claude_input("First"), native("claude.system_init"), *started(),
+            *claude_approval("plan", "ExitPlanMode", {"plan": "Do it"}, behavior="deny", interrupt=True,
+                             message="The user approved the plan. This turn ends; work continues in a new turn in ask."),
+            native("claude.result_interrupted"),
+        )
+        async with self.client("claude", script) as client:
+            async with await self.open(client, "claude", approval_mode="plan") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                plan = await self.until(events, ApprovalRequest, approval_kind="plan_exit")
+                resumed = claude_scenario(
+                    self.workspace, "manual", claude_input("Resumed", CLAUDE_ID), native("claude.system_init"),
+                    native("claude.result"), {"touch": "next-done"},
+                )
+                write_scenario(self.root / "claude.scenario.json", resumed, "claude.observations.jsonl")
+                await self.accepted(session.reply(plan.request_id, "accept", next_mode="ask"))
+                await self.until(events, TurnFinished, outcome="plan_accepted", next_mode="ask")
+                await self.until(events, SessionState, approval_mode="ask")
+                await asyncio.wait_for(self.accepted(session.send("Resumed")), 5)
+                await asyncio.wait_for(self.until(events, TurnFinished, outcome="completed"), 5)
+                await self.written("next-done")
+                await self.accepted(session.close())
+                await self.terminal(events, "closed", error=None)
+        controls = [record["received"]["request_id"] for record in observations(self.root, "claude")
+                    if record.get("received", {}).get("type") == "control_request"]
+        self.assertEqual([request for request in controls if request.startswith("stop-")], [])
 
     @needs_debug_core
     async def test_claude_refuses_child_plan_exits_and_never_an_unrecorded_agent(self):
@@ -949,10 +1002,15 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     @needs_debug_core
     async def test_claude_turn_end_shows_and_closes_a_waiting_request_in_order(self):
         steps = claude_child_approval("child", "workflow-1", **DENIAL)
-        script = self.claude_turns(steps[0], native("claude.result"), steps[1])
+        script = self.claude_turns({"wait_for_file": "verified"}, steps[0], native("claude.result"), steps[1])
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # A turn that ends before its session is verified shows nothing.
+                async for event in events:
+                    if isinstance(event, SessionState) and event.state == "attested":
+                        break
+                (self.root / "verified").touch()
                 seen = []
                 async for event in events:
                     if isinstance(event, (ApprovalRequest, ApprovalResolved, TurnFinished)):
