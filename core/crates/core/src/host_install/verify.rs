@@ -416,6 +416,19 @@ pub(super) struct Destination {
     pub(super) root: PathBuf,
 }
 
+/// Whether the resolved `binary` lies inside `root`. Both sides are compared as
+/// the system writes them, so casing and the `\\?\` form agree.
+pub(super) fn within_root(root: &Path, single_file: bool, binary: &Path) -> bool {
+    // A link in place of a single-file root never qualifies what it points to.
+    let link = single_file
+        && fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let root = match (root.parent(), root.file_name()) {
+        (Some(parent), Some(name)) if link => platform::canonical_lenient(parent).join(name),
+        _ => platform::canonical_lenient(root),
+    };
+    platform::canonical_lenient(binary).starts_with(root)
+}
+
 /// `root` with its folders resolved. A single-file root keeps its own name, so
 /// a link in its place never qualifies what it points to.
 pub(super) fn resolved_root(root: &Path, single_file: bool) -> Option<PathBuf> {
@@ -468,7 +481,13 @@ impl Destination {
             _ => {}
         }
         let binary = platform::resolve(&self.launcher).map_err(|_| destination_failure())?;
-        if !binary.starts_with(&self.root) || binary.to_str().is_none() {
+        // Unix keeps its lexical rule, which refuses a linked root.
+        let inside = if cfg!(windows) {
+            within_root(&self.root, self.launcher == self.root, &binary)
+        } else {
+            binary.starts_with(&self.root)
+        };
+        if !inside || binary.to_str().is_none() {
             return Err(destination_failure());
         }
         let metadata = fs::symlink_metadata(&binary).map_err(|_| destination_failure())?;
@@ -540,10 +559,42 @@ mod tests {
         fs::write(&package, b"MZ").unwrap();
         std::os::unix::fs::symlink(&package, &launcher).unwrap();
         let root = resolved_root(&launcher, true).unwrap();
-        assert!(!platform::resolve(&launcher).unwrap().starts_with(&root));
+        let resolved = || platform::resolve(&launcher).unwrap();
+        assert!(!within_root(&root, true, &resolved()));
         fs::remove_file(&launcher).unwrap();
         fs::write(&launcher, b"MZ").unwrap();
-        assert!(platform::resolve(&launcher).unwrap().starts_with(&root));
+        assert!(within_root(&root, true, &resolved()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn casing_and_long_paths_do_not_hide_an_official_binary() {
+        let home = platform::TemporaryDirectory::new().unwrap();
+        let home = platform::resolve(home.path()).unwrap();
+        // Another casing on disk than the recipe writes, and a release folder
+        // that pushes the resolved path past the plain Windows limit.
+        let release = format!(r".Codex\Packages\Standalone\Releases\{}", "x".repeat(220));
+        for (binary, launcher, root) in [
+            (
+                format!(r"{release}\bin\codex.exe"),
+                format!(r"{release}\bin\codex.exe"),
+                r".codex\packages\standalone\releases",
+            ),
+            (
+                r".local\bin\Claude.exe".to_owned(),
+                r".local\bin\claude.exe".to_owned(),
+                r".local\bin\claude.exe",
+            ),
+        ] {
+            let binary = home.join(binary);
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::write(&binary, b"MZ").unwrap();
+            let destination = Destination {
+                launcher: home.join(launcher),
+                root: home.join(root),
+            };
+            assert!(destination.binary().unwrap().is_some(), "{binary:?}");
+        }
     }
 
     #[test]

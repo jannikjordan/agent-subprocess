@@ -8,16 +8,19 @@ use crate::failure::Failure;
 use crate::platform::{self, TemporaryDirectory};
 use crate::process::{Spec, Stop};
 use crate::providers::Provider;
+use crate::user_cli::filesystem::identity;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::mem::size_of;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use tokio::time::{Duration, Instant};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
 /// Variables of the account that cmd.exe, PowerShell and the installers read.
 /// Every other value of the child environment is a constant or verified.
@@ -182,17 +185,29 @@ pub(super) fn destination(provider: Provider, account: &Account) -> Destination 
     }
 }
 
-/// A junction of the Codex installer: absent, a plain folder, dangling, or
-/// ending inside its releases. Any other target is foreign.
-fn own_junction(link: &Path, releases: &Path) -> Result<(), Failure> {
+/// A junction of the Codex installer: absent, a plain folder, or one that ends
+/// inside its releases. A dangling one counts by the target it names, which for
+/// `bin` may lead through `current`.
+fn own_junction(link: &Path, releases: &Path, through: Option<&Path>) -> Result<(), Failure> {
     match fs::symlink_metadata(link) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(metadata) if metadata.file_type().is_symlink() => match platform::resolve(link) {
-            Ok(target) if target.starts_with(releases) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            _ => Err(destination_failure()),
-        },
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let (target, through) = match platform::resolve(link) {
+                Ok(target) => (target, None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                    fs::read_link(link).map_err(|_| destination_failure())?,
+                    through,
+                ),
+                Err(_) => return Err(destination_failure()),
+            };
+            let target = platform::canonical_lenient(&target);
+            if target.starts_with(releases) || through.is_some_and(|dir| target.starts_with(dir)) {
+                Ok(())
+            } else {
+                Err(destination_failure())
+            }
+        }
         _ => Err(destination_failure()),
     }
 }
@@ -212,9 +227,10 @@ impl Destination {
         let standalone = self.root.parent().ok_or_else(destination_failure)?;
         verify::plain_folders(&account.home, &self.root)?;
         verify::plain_folders(&account.local, folder.parent().ok_or_else(destination_failure)?)?;
-        let releases = platform::resolve_lenient(&self.root);
-        own_junction(&standalone.join("current"), &releases)?;
-        own_junction(folder, &releases)
+        let releases = platform::canonical_lenient(&self.root);
+        own_junction(&standalone.join("current"), &releases, None)?;
+        let current = platform::canonical_lenient(standalone).join("current");
+        own_junction(folder, &releases, Some(&current))
     }
 }
 
@@ -254,17 +270,57 @@ pub(super) fn installer_environment(
     }
     if provider == Provider::Codex {
         set("CODEX_NON_INTERACTIVE", "1".into());
+        // Without it PowerShell also loads modules from the user's Documents.
+        let modules = system_tool(r"WindowsPowerShell\v1.0\Modules");
+        set("PSModulePath", modules.into());
     }
     env
 }
 
-pub(super) fn scratch(_account: &Account) -> Result<TemporaryDirectory, Failure> {
-    TemporaryDirectory::new().map_err(|_| transport::failed())
+/// A share path, which cmd.exe cannot keep as its working directory.
+fn is_unc(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
 }
 
-/// The downloaded script. No handle stays open, so cmd.exe can read it.
+/// The temporary folder, or one below %LOCALAPPDATA% when that is remote.
+fn scratch_in(
+    temporary: io::Result<TemporaryDirectory>,
+    local: &Path,
+    remote: impl Fn(&Path) -> bool,
+) -> Result<TemporaryDirectory, Failure> {
+    let temporary = temporary.map_err(|_| transport::failed())?;
+    if !remote(temporary.path()) {
+        return Ok(temporary);
+    }
+    let base = local.join("Temp");
+    if remote(&base) || fs::create_dir_all(&base).is_err() {
+        return Err(transport::failed());
+    }
+    TemporaryDirectory::new_within(base).map_err(|_| transport::failed())
+}
+
+pub(super) fn scratch(account: &Account) -> Result<TemporaryDirectory, Failure> {
+    scratch_in(TemporaryDirectory::new(), &account.local, is_unc)
+}
+
+/// Open the script so that others can read it, and nothing can write, rename
+/// or delete it while the handle lives.
+fn hold(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// The downloaded script. curl writes it, so it is held only once it is there.
 pub(super) struct Script {
     pub(super) path: PathBuf,
+    held: Option<File>,
 }
 
 impl Script {
@@ -274,7 +330,12 @@ impl Script {
             .create_new(true)
             .open(&path)
             .map_err(|_| transport::failed())?;
-        Ok(Self { path })
+        Ok(Self { path, held: None })
+    }
+
+    pub(super) fn seal(mut self) -> Result<Self, Failure> {
+        self.held = Some(hold(&self.path).map_err(|_| transport::failed())?);
+        Ok(self)
     }
 
     pub(super) fn truncate(&self) -> Result<(), Failure> {
@@ -283,12 +344,21 @@ impl Script {
             .map_err(|_| transport::failed())
     }
 
+    /// The length of the script, which after `seal` must still be the file held.
     pub(super) fn check(&self) -> Result<u64, Failure> {
-        fs::symlink_metadata(&self.path)
+        let entry = fs::symlink_metadata(&self.path)
             .ok()
             .filter(fs::Metadata::is_file)
-            .map(|metadata| metadata.len())
-            .ok_or_else(transport::failed)
+            .ok_or_else(transport::failed)?;
+        if let Some(held) = &self.held {
+            let same = hold(&self.path)
+                .and_then(|named| Ok(identity(&named)? == identity(held)?))
+                .map_err(|_| transport::failed())?;
+            if !same {
+                return Err(transport::failed());
+            }
+        }
+        Ok(entry.len())
     }
 }
 

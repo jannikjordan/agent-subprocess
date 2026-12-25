@@ -226,6 +226,30 @@ class UnixInstallTest(InstallerFixture):
         self.offer("codex", "codex-cli 0.179.0")
         self.assertEqual((await self.install()).outcome, "installed")
 
+    async def test_a_deadline_while_verifying_stays_a_timeout(self):
+        self.offer("codex", "codex-cli 0.179.0")
+        write_scenario(self.root / "codex-fixture.scenario.json",
+                       self.scenario("codex", {"hang": True}), "probe.jsonl")
+        result = await self.client.install_cli("codex", deadline_seconds=8)
+        self.assertEqual(result.error.code, "timeout", result)
+
+    async def test_a_stalled_file_step_after_the_script_does_not_hold_the_result(self):
+        for stage, provider, version, deadline, code in (
+            ("installer-result", "codex", "codex-cli 0.179.0", 8, "timeout"),
+            ("installer-removal", "claude", "2.1.354 (Claude Code)", 30, None),
+        ):
+            with self.subTest(stage=stage):
+                gate = self.root / stage
+                gate.mkdir()
+                self.offer(provider, version)
+                with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"{stage}:{gate}"}):
+                    try:
+                        result = await self.client.install_cli(provider, deadline_seconds=deadline)
+                        self.assertTrue((gate / "exited").exists())
+                    finally:
+                        (gate / "resume").touch()
+                self.assertEqual(result.error and result.error.code, code, result)
+
     @skipUnless(sys.platform == "darwin", "Darwin installer descendant observation")
     async def test_cancel_during_escaped_child_cleanup_returns_typed_error(self):
         steps = json.dumps([

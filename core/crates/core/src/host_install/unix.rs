@@ -223,6 +223,11 @@ impl Script {
         Ok(Self { path, file })
     }
 
+    /// The file has been held since its creation, so nothing changes here.
+    pub(super) fn seal(self) -> Result<Self, Failure> {
+        Ok(self)
+    }
+
     pub(super) fn truncate(&self) -> Result<(), Failure> {
         self.file.set_len(0).map_err(|_| transport::failed())
     }
