@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from _scenarios import wait_for_path, wait_until
 from _update_fixture import VERSIONS, FakeInstall, official_directory
-from test_install_unix import InstallerFixture
+from test_install_unix import InstallerFixture, installer_host
 
 _SOURCES = {
     "codex": ("releases.openai.com", "/codex/channels/latest"),
@@ -38,6 +38,7 @@ def _gone(pid):
     return False
 
 
+@installer_host
 class UpdateUnixTest(InstallerFixture):
     def official(self, provider, version="1.0.0"):
         cli = FakeInstall(official_directory(self.home, provider), provider, version)

@@ -7,7 +7,7 @@ Supported official CLI installation and update routes.
 ```python
 check = await client.check_cli_update("codex")    # deadline_seconds=30
 if check.update_available and user_agreed:
-    result = await client.update_cli("codex")     # deadline_seconds=300
+    result = await client.update_cli("codex")     # deadline_seconds=600
 ```
 
 Both calls work on macOS, Linux and Windows. Nothing checks or updates on its own.
@@ -21,7 +21,8 @@ Both calls work on macOS, Linux and Windows. Nothing checks or updates on its ow
 - The first CLI in discovery order that reports a version is used, compatible or signed in or not.
 - Every other layout gets `package_managed_installation`, `manual_install` and the setup URL.
 - Custom executables are never checked or changed.
-- There is no architecture gate. Updates were tested with fake CLIs only, not against live releases.
+- There is no architecture gate.
+- ⚠️ The library's two calls were tested with fake CLIs only. The vendor commands ran in a lab on all three systems.
 
 ### Available version
 
@@ -45,12 +46,12 @@ The core runs `<cli> update` with null input in a private directory, in the cont
 tree. It sets `DO_NOT_TRACK=1`.
 
 - Codex also gets `CODEX_NON_INTERACTIVE=1` and `CODEX_EXEC_SERVER_URL`, for that process only.
-- The second is meant to stop `codex update` restarting its background server. This is not lab-tested.
+- With `CODEX_EXEC_SERVER_URL=none`, a running Codex background server keeps running its old version.
 - ⚠️ On Windows, `codex update` runs PowerShell with `-ExecutionPolicy Bypass`.
 - Its command is `irm https://chatgpt.com/codex/install.ps1 | iex`. The flag covers that process only.
 - The library changes no Windows setting. Administrator policies still win.
 - What the PowerShell command downloads after its first request is the vendor's responsibility.
-- ⚠️ The Codex download on Windows may ignore `HTTPS_PROXY`.
+- ⚠️ On Windows, `codex update` ignores `HTTPS_PROXY`.
 
 | Result | Meaning |
 | --- | --- |
@@ -64,7 +65,9 @@ The vendor's own updaters do not take the library's claim.
 ### Interrupted update
 
 Cancel, a deadline or a crash can stop the vendor's updater at any point. The library repairs
-nothing by itself. Call `check_cli_update` afterwards.
+nothing by itself.
+
+In lab kills during a download or unpack, the old version kept starting and a retry worked. Call `check_cli_update` afterwards.
 
 | Stopped during | What can remain | Recovery |
 | --- | --- | --- |
@@ -72,6 +75,9 @@ nothing by itself. Call `check_cli_update` afterwards.
 | Codex unpacking | The old version works; a `.staging.*` folder | The next installer run removes it |
 | File or junction switch | A missing launcher; on Windows `claude.exe.old.*` | `cli_missing`: install again |
 | After the switch | The new version works; old files | Nothing to do |
+
+- On Windows, Claude Code leaves a `claude.exe.old.*` file of about 310 MB per update.
+- A killed update can leave temporary folders that no retry removes.
 
 On Windows, `install_cli` is not available. Use the official setup page to install again.
 

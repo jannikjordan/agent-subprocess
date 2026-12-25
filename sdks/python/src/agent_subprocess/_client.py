@@ -467,7 +467,7 @@ class Client:
         """Read the installed and the available version of the official CLI install."""
         return await self._maintain(UpdateOperation(provider, "check", deadline_seconds, provider in self._executables))
 
-    async def update_cli(self, provider: Provider, *, deadline_seconds: float = 300) -> CliUpdateResult:
+    async def update_cli(self, provider: Provider, *, deadline_seconds: float = 600) -> CliUpdateResult:
         """Run the official CLI's own update after the user has opted in."""
         return await self._maintain(UpdateOperation(provider, "update", deadline_seconds, provider in self._executables))
 

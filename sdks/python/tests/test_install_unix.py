@@ -52,12 +52,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@needs_debug_core
-@skipUnless(
-    sys.platform in {"linux", "darwin"}
-    and (sys.platform, os.uname().machine) in {("linux", "x86_64"), ("darwin", "arm64")},
-    "Linux x86-64 or macOS arm64 installer required",
-)
 class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     """A private account whose installer and release hosts are the loopback server."""
 
@@ -154,12 +148,15 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         return native
 
 
-@needs_debug_core
-@skipUnless(
-    sys.platform in {"linux", "darwin"}
-    and (sys.platform, os.uname().machine) in {("linux", "x86_64"), ("darwin", "arm64")},
-    "Linux x86-64 or macOS arm64 installer required",
-)
+def installer_host(test):
+    """Mark tests that need a host with an installer route and the debug core."""
+    supported = sys.platform in {"linux", "darwin"} and (sys.platform, os.uname().machine) in {
+        ("linux", "x86_64"), ("darwin", "arm64"),
+    }
+    return needs_debug_core(skipUnless(supported, "Linux x86-64 or macOS arm64 installer required")(test))
+
+
+@installer_host
 class UnixInstallTest(InstallerFixture):
     async def install(self, provider="codex"):
         return await self.client.install_cli(provider, deadline_seconds=15)

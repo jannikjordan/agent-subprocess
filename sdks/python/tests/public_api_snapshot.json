@@ -853,7 +853,7 @@
         },
         "update_cli": {
           "kind": "coroutine",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 300) -> agent_subprocess.CliUpdateResult",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 600) -> agent_subprocess.CliUpdateResult",
           "doc": "Run the official CLI's own update after the user has opted in."
         },
         "__init__": {

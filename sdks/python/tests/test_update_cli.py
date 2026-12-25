@@ -96,6 +96,7 @@ class UpdateLayoutTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         return FakeInstall(official_directory(self.home, provider), provider, version, steps)
 
     async def test_official_layout_is_selected_and_a_check_never_updates(self):
+        # The fakes are older than any minimum and have no account: neither matters here.
         for provider in _PROVIDERS:
             with self.subTest(provider=provider):
                 cli = self.official(provider)
