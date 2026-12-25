@@ -388,6 +388,22 @@ fn certutil_digest(line: &[u8]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&digits).into_owned())
 }
 
+/// Every folder from `base` down to `target` is a real folder or missing, so
+/// no link leads the installer elsewhere.
+pub(super) fn plain_folders(base: &Path, target: &Path) -> Result<(), Failure> {
+    let relative = target.strip_prefix(base).map_err(|_| destination_failure())?;
+    let mut path = base.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            _ => return Err(destination_failure()),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Artifact {
     pub(super) binary: PathBuf,

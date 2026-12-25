@@ -23,13 +23,19 @@ pub struct Request {
     deadline_seconds: f64,
     #[serde(default)]
     custom_executable: bool,
+    /// Sent by an SDK that reads the Windows source URLs.
+    #[serde(default)]
+    windows_install: bool,
 }
 
 struct Recipe {
     source: &'static str,
     setup: &'static str,
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     hosts: [&'static str; 2],
+    /// The name the downloaded script gets. None: the command fetches it.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    script: Option<&'static str>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     shell: &'static str,
 }
@@ -37,25 +43,41 @@ struct Recipe {
 fn recipe(provider: Provider) -> Recipe {
     match provider {
         Provider::Claude => Recipe {
-            source: "https://claude.ai/install.sh",
+            source: if cfg!(windows) {
+                "https://claude.ai/install.cmd"
+            } else {
+                "https://claude.ai/install.sh"
+            },
             setup: "https://code.claude.com/docs/en/setup",
-            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
             hosts: ["claude.ai", "downloads.claude.ai"],
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            script: Some("install.sh"),
+            #[cfg(windows)]
+            script: Some("install.cmd"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             shell: "bash",
         },
         Provider::Codex => Recipe {
-            source: "https://chatgpt.com/codex/install.sh",
+            source: if cfg!(windows) {
+                "https://chatgpt.com/codex/install.ps1"
+            } else {
+                "https://chatgpt.com/codex/install.sh"
+            },
             setup: "https://developers.openai.com/codex/cli/",
-            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
             hosts: ["chatgpt.com", "releases.openai.com"],
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            script: Some("install.sh"),
+            #[cfg(windows)]
+            script: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             shell: "sh",
         },
     }
 }
 
-fn unavailable(provider: Provider, custom: bool) -> Option<&'static str> {
+fn unavailable(provider: Provider, custom: bool, windows_install: bool) -> Option<&'static str> {
     if custom {
         return Some("custom_executable");
     }
@@ -69,7 +91,11 @@ fn unavailable(provider: Provider, custom: bool) -> Option<&'static str> {
     {
         return unix::unavailable(&recipe(provider));
     }
-    let _ = provider;
+    #[cfg(windows)]
+    if windows_install && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return windows::unavailable(&recipe(provider));
+    }
+    let _ = (provider, windows_install);
     Some("unqualified_platform")
 }
 
@@ -83,6 +109,7 @@ fn remedy(reason: &str) -> &'static str {
 
 pub(crate) async fn inventory(
     overrides: [bool; 2],
+    windows_install: bool,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     entries: &[operation::ProviderInfo],
     stop: &process::Stop,
@@ -90,8 +117,8 @@ pub(crate) async fn inventory(
 ) -> [Value; 2] {
     #[allow(unused_mut)]
     let mut reasons = [
-        unavailable(Provider::Codex, overrides[0]),
-        unavailable(Provider::Claude, overrides[1]),
+        unavailable(Provider::Codex, overrides[0], windows_install),
+        unavailable(Provider::Claude, overrides[1], windows_install),
     ];
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let common = if reasons.iter().all(Option::is_some) {
@@ -99,7 +126,8 @@ pub(crate) async fn inventory(
     } else if stop.is_set() || Instant::now() >= deadline {
         Some("prerequisite_check_failed")
     } else {
-        match unix::prerequisites(stop, deadline).await {
+        // Both Unix recipes need the same tools, so one check answers for both.
+        match unix::prerequisites(Provider::Codex, stop, deadline).await {
             Ok(_account) => {
                 #[cfg(target_os = "macos")]
                 for (reason, info) in reasons.iter_mut().zip(entries) {
@@ -123,7 +151,21 @@ pub(crate) async fn inventory(
             Err(error) => Some(prerequisite_reason(&error)),
         }
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    // Only the Claude recipe on Windows needs a downloader, so each provider
+    // has its own prerequisites.
+    #[cfg(windows)]
+    let common = {
+        for (reason, provider) in reasons.iter_mut().zip([Provider::Codex, Provider::Claude]) {
+            if reason.is_none() {
+                *reason = windows::prerequisites(provider, stop, deadline)
+                    .await
+                    .err()
+                    .map(|error| prerequisite_reason(&error));
+            }
+        }
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let common = {
         let _ = (stop, deadline);
         None
@@ -134,7 +176,7 @@ pub(crate) async fn inventory(
     ]
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn prerequisite_reason(error: &Failure) -> &'static str {
     error.reason().unwrap_or("prerequisite_check_failed")
 }
@@ -164,19 +206,22 @@ pub(crate) async fn run(
             .ok_or_else(Failure::invalid_frame)?;
         let deadline = operation::deadline_after(request.deadline_seconds, start);
         process::check_deadline(deadline)?;
-        if let Some(reason) = unavailable(id.provider, request.custom_executable) {
+        if let Some(reason) = unavailable(
+            id.provider,
+            request.custom_executable,
+            request.windows_install,
+        ) {
             return Err(Failure::new(
                 "installer_unavailable",
                 "Use the official setup instructions.",
             )
             .with_reason(reason));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            let account = unix::prerequisites(stop, deadline).await?;
-            unix::install(id.provider, &account, &mut result, stop, deadline).await
+            install::run(id.provider, &mut result, stop, deadline).await
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Err(Failure::new(
             "core_error",
             "No installer recipe was available.",
@@ -249,7 +294,7 @@ fn claim(home: &Path) -> Result<LockedFile, Failure> {
 mod transport {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     const MAX_HOPS: usize = 5;
     pub(super) const MAX_BYTES: u64 = 256 * 1024;
 
@@ -284,7 +329,7 @@ mod transport {
             .ok_or_else(failed)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     fn allowed(url: &str, recipe: &Recipe) -> bool {
         url.len() <= 2048
             && url
@@ -296,7 +341,7 @@ mod transport {
                 .is_some_and(|(host, _)| recipe.hosts.contains(&host))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(super) async fn download(
         recipe: &Recipe,
         mut fetch: impl AsyncFnMut(&str) -> Result<(String, u64), Failure>,
@@ -318,9 +363,13 @@ mod transport {
 }
 
 mod channel;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod install;
 #[cfg(test)]
 mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+#[cfg(windows)]
+mod windows;
 pub(crate) mod update;
 mod verify;

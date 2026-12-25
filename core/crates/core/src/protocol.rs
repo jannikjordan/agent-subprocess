@@ -30,6 +30,7 @@ pub const FEATURES: &[&str] = &[
     "operation_facts_v1",
     "install_cli",
     "cli_update",
+    "windows_install",
     "run_user_cli",
     RUN_USAGE,
     crate::run_usage::TURN_USAGE,
@@ -106,6 +107,7 @@ pub struct RunFrame {
 #[derive(Debug)]
 pub struct InventoryFrame {
     pub operation_facts_v1: bool,
+    pub windows_install: bool,
     pub operation: Option<String>,
     pub include_usage: bool,
     pub include_models: bool,
@@ -545,13 +547,16 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
         };
         let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
-        let operation_facts_v1 = match frame.get("operation_facts_v1") {
-            None | Some(Value::Bool(false)) => false,
-            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => true,
-            _ => return Err(()),
+        let auth_opt_in = |name| match frame.get(name) {
+            None | Some(Value::Bool(false)) => Ok(false),
+            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => Ok(true),
+            _ => Err(()),
         };
+        let operation_facts_v1 = auth_opt_in("operation_facts_v1")?;
+        let windows_install = auth_opt_in("windows_install")?;
         Ok(InventoryFrame {
             operation_facts_v1,
+            windows_install,
             operation,
             include_usage,
             include_models,
@@ -930,6 +935,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
 
 const INVENTORY: &[Field] = &[
     plain("operation_facts_v1"),
+    plain("windows_install"),
     plain("type"),
     plain("include_usage"),
     plain("include_models"),

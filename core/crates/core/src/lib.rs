@@ -223,13 +223,21 @@ async fn dispatch(
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let overrides = [request.codex.is_some(), request.claude.is_some()];
             let operation_facts = request.operation_facts_v1;
+            let windows_install = request.windows_install;
             let entries = operation::inventory(request, &stop, start).await;
             let installer_facts = if operation_facts {
                 // Prerequisites are optional inventory facts. Leave time to
                 // settle probes and deliver completed auth discovery to the SDK.
                 let now = Instant::now();
                 let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-                Some(host_install::inventory(overrides, &entries, &stop, installer_deadline).await)
+                let facts = host_install::inventory(
+                    overrides,
+                    windows_install,
+                    &entries,
+                    &stop,
+                    installer_deadline,
+                );
+                Some(facts.await)
             } else {
                 None
             };

@@ -90,6 +90,7 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN": "" if self.secure else "1",
             "USERPROFILE": str(self.home),
+            "LOCALAPPDATA": str(self.home / "AppData/Local"),
             "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": str(self.port),
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
             "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(self.path),
