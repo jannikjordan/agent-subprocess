@@ -17,6 +17,30 @@
 | 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | API-key accounts, account changes and late contradictions tested only with fake CLIs; Claude chat category absent |
 | Not stated | macOS | Claude, version not stated | Local sandbox denied /dev/tty; positive PTY cases require separate host |
 
+## CLI update lab runs
+
+On December 25, 2026, the vendor commands ran on Linux, macOS and Windows. Claude Code went from
+2.1.352 to 2.1.358 and Codex from 0.179.0 to 0.180.0. The library's own calls were not part of
+these runs.
+
+Approximations:
+
+- The process tree was a script with null stdin and no terminal. Windows used a hidden console and `taskkill /T`, without a job object.
+- An open chat was a CLI held open without a prompt or sign-in.
+- macOS and Windows used disposable home folders, not new accounts.
+- The proxy rows did not block the direct route.
+
+| Case | Result |
+| --- | --- |
+| Update and repeat | Passed on all three systems; the repeat changed nothing |
+| Update with a CLI held open | Passed; the held process kept answering |
+| Kill during download or unpack, then retry | Old version stayed, the retry updated; temporary folders stayed |
+| `CODEX_EXEC_SERVER_URL=none` with a background server | Same server process kept running the old version |
+| Windows `codex update` behind a proxy | `HTTPS_PROXY` ignored |
+
+Windows left one `claude.exe.old.*` file of about 310 MB per update. A Codex background server
+could not be started elevated there. The longest update took 215 seconds.
+
 ## Authentication source qualification
 
 `tests/test_live_auth_source.py` checks the reported category on a machine

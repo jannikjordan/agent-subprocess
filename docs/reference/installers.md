@@ -20,6 +20,8 @@ Both calls work on macOS, Linux and Windows. Nothing checks or updates on its ow
 
 - The first CLI in discovery order that reports a version is used, compatible or signed in or not.
 - Every other layout gets `package_managed_installation`, `manual_install` and the setup URL.
+  A link from the official place to anywhere else counts as another layout.
+- A relative `CODEX_HOME` or `CLAUDE_CONFIG_DIR` counts from the home folder, for every step.
 - Custom executables are never checked or changed.
 - There is no architecture gate.
 - ⚠️ The library's two calls were tested with fake CLIs only. The vendor commands ran in a lab on all three systems.
@@ -31,19 +33,30 @@ Both calls work on macOS, Linux and Windows. Nothing checks or updates on its ow
 | Claude Code | `https://downloads.claude.ai/claude-code-releases/<channel>` |
 | Codex | `https://releases.openai.com/codex/channels/latest` |
 
-The core sends one `curl` request without redirects, with a 256 KB limit. Linux and Windows need
-curl 8.4 or newer. A failed or unusable answer is `update_check_failed`.
+The core sends one `curl` request without redirects, with a 256 KB limit.
+
+Linux and Windows need curl 8.4 or newer. The request gets 30 seconds, inside the call's deadline. A failed or unusable
+answer is `update_check_failed`.
 
 The Claude channel is `autoUpdatesChannel` from managed settings, then from `settings.json` in
 `CLAUDE_CONFIG_DIR`. Unset means `latest`.
 
-A source that cannot be read, or disagreeing managed sources, give `update_channel_unknown`. So
-does WSL, where Windows policy cannot be read. `update_cli` still works.
+An empty, dangling or unreadable source, or disagreeing managed sources, give
+`update_channel_unknown`.
+
+A missing file sets nothing. WSL also gives it, because Windows policy
+cannot be read there. `update_cli` still works.
 
 ### Running the update
 
 The core runs `<cli> update` with null input in a private directory, in the contained process
 tree. It sets `DO_NOT_TRACK=1`.
+
+If the launcher no longer reaches the same binary just before the start, nothing runs and the
+result is `installer_selection_mismatch` with `before` only.
+
+⚠️ On macOS, a process the updater starts can leave the process tree before the core sees it.
+Such a process may outlive the call.
 
 - Codex also gets `CODEX_NON_INTERACTIVE=1` and `CODEX_EXEC_SERVER_URL`, for that process only.
 - With `CODEX_EXEC_SERVER_URL=none`, a running Codex background server keeps running its old version.
@@ -57,7 +70,7 @@ tree. It sets `DO_NOT_TRACK=1`.
 | --- | --- |
 | `updated` | The version changed. It is not proven to be the newest, and `stable` can go down |
 | `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, or another update was running |
-| `installer_selection_mismatch` | Discovery now finds another copy |
+| `installer_selection_mismatch` | Discovery now finds another copy, or the CLI changed before the start |
 | `installer_busy` | Another install or update of this library runs for the account |
 
 The vendor's own updaters do not take the library's claim.
@@ -67,7 +80,8 @@ The vendor's own updaters do not take the library's claim.
 Cancel, a deadline or a crash can stop the vendor's updater at any point. The library repairs
 nothing by itself.
 
-In lab kills during a download or unpack, the old version kept starting and a retry worked. Call `check_cli_update` afterwards.
+In [lab kills](../evidence/accounts.md#cli-update-lab-runs) during a download or unpack, the old
+version kept starting and a retry worked. Call `check_cli_update` afterwards.
 
 | Stopped during | What can remain | Recovery |
 | --- | --- | --- |

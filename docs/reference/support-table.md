@@ -44,7 +44,7 @@ Check which features have live evidence for each provider and OS.
 | [Pre-terminal run usage](usage.md#provider-run-accounting) | Untested | ⚠️ | Untested | ⚠️ | Untested | ⚠️ |
 | [Subscription usage guard](usage-guard.md#provider-guard-support) [11] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Image input](images.md#provider-image-support) [12] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
-| [CLI update check and update](installers.md#check-and-update-a-cli), official installs | Untested | Untested | Untested | Untested | Untested | Untested |
+| [CLI update check and update](installers.md#check-and-update-a-cli), official installs ([vendor command lab](../evidence/accounts.md#cli-update-lab-runs)) | Untested | Untested | Untested | Untested | Untested | Untested |
 | [Native run turn limit](usage.md#provider-turn-limit-support) | ⚠️ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | [Structured output in fresh ephemeral runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Structured output in persistent and resumed runs](structured-output.md#provider-schema-support) [6] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |

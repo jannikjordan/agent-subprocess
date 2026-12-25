@@ -71,6 +71,7 @@ An inventory has no events. `finished.providers` always holds two entries,
 - `action` is `check` or `update`. An `update` request grants consent to run the CLI's updater.
 - The core returns one `finished.cli_update` result with the same identity and `action`.
 - A request the core cannot read gets `invalid_request` without `action`.
+- `cancelled` and `timeout` outrank the error of the stage they interrupt.
 - The schema lists the members of every outcome. Other combinations are invalid.
 
 [Update schema](../../protocol/schema/cli-update.schema.json)
