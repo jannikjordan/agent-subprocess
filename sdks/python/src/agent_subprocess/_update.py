@@ -17,8 +17,8 @@ _EARLY = (
     "provider_error", "installer_verification_failed",
 )
 _STARTED = (
-    "invalid_request", "cancelled", "timeout", "core_error", "installer_selection_mismatch",
-    "installer_execution_failed", "installer_verification_failed",
+    "invalid_request", "cancelled", "timeout", "core_error", "installer_execution_failed",
+    "installer_verification_failed",
 )
 _PACKAGE = {"reason": "package_managed_installation", "remedy": "manual_install"}
 _VERSION = re.compile(r"(?=.{1,32}\Z)[0-9]+\.[0-9]+\.[0-9]+")

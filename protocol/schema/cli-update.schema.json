@@ -177,7 +177,6 @@
                 "code": {
                   "enum": [
                     "invalid_request",
-                    "installer_selection_mismatch",
                     "cancelled",
                     "timeout",
                     "core_error",

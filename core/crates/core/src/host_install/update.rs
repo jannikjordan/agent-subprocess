@@ -117,12 +117,6 @@ struct Selected {
     version: String,
 }
 
-impl Selected {
-    fn artifact(&self) -> Value {
-        json!({"executable": self.binary.to_string_lossy(), "version": self.version})
-    }
-}
-
 struct Operation<'a> {
     provider: Provider,
     stop: &'a Stop,
@@ -139,7 +133,7 @@ impl Operation<'_> {
     async fn check(&self, result: &mut Value) -> Result<(), Failure> {
         let account = self.account().await?;
         let selected = self.select("update-discovery").await?;
-        result["installed"] = selected.artifact();
+        result["installed"] = artifact(&selected.binary, &selected.version)?;
         result["outcome"] = json!("checked");
         if self.official_root(&account, &selected).await?.is_none() {
             let reason = "package_managed_installation";
@@ -179,9 +173,24 @@ impl Operation<'_> {
                 .await?
                 .ok_or_else(|| refusal("package_managed_installation"))?,
         };
-        let scratch = TemporaryDirectory::new().map_err(|_| destination_failure())?;
+        self.in_folder(
+            destination_failure,
+            TemporaryDirectory::new,
+            async |folder| self.apply(&account, &destination, folder, result).await,
+        )
+        .await
+    }
+
+    /// Bind the CLI, run its update and verify what it left behind.
+    async fn apply(
+        &self,
+        account: &Account,
+        destination: &Destination,
+        folder: &Path,
+        result: &mut Value,
+    ) -> Result<(), Failure> {
         let ctx = Context {
-            cwd: scratch.path(),
+            cwd: folder,
             env: verify::environment(&account.home),
             stop: self.stop,
             deadline: self.deadline,
@@ -196,22 +205,12 @@ impl Operation<'_> {
             .ok_or_else(destination_failure)?;
         result["before"] = artifact(&bound.binary, &before)?;
 
-        // Nothing runs unless the launcher still reaches the bound binary.
-        match destination.fingerprint("update-revalidate", &ctx).await {
-            Ok(Some(current)) if current == bound => {}
-            other => {
-                let changed = Failure::new(
-                    "installer_selection_mismatch",
-                    "The CLI changed before the update. Nothing was run.",
-                );
-                return Err(match other {
-                    Err(error) => stage_failure(error, changed),
-                    Ok(_) => changed,
-                });
-            }
+        // Nothing runs unless the launcher still reaches the bound binary. The
+        // update starts that file itself, so a later switch changes nothing.
+        if destination.fingerprint("update-revalidate", &ctx).await?.as_ref() != Some(&bound) {
+            return Err(destination_failure());
         }
-        self.launch(&account, &destination.launcher, scratch.path())
-            .await?;
+        self.launch(account, &bound.binary, folder).await?;
 
         let after = destination
             .fingerprint("update-verify", &ctx)
@@ -236,7 +235,7 @@ impl Operation<'_> {
         });
         if !matches {
             if let Some(selection) = selection {
-                result["selected"] = selection.artifact();
+                result["selected"] = artifact(&selection.binary, &selection.version)?;
             }
             result["remedy"] = json!("use_verified_executable");
             return Err(failure("installer_selection_mismatch"));
@@ -265,13 +264,36 @@ impl Operation<'_> {
                 .ok_or_else(destination_failure)?;
             let variables: Vec<(OsString, OsString)> =
                 platform::environment().into_iter().collect();
-            // A relative setting counts from the home, for every stage alike.
+            // A relative setting counts from the working directory, as it does
+            // for the CLI, and every later stage gets the resolved folder.
+            let cwd = std::env::current_dir().map_err(|_| destination_failure())?;
             let store = provider
-                .store(&variables, &home)
+                .store(&variables, &cwd)
                 .ok_or_else(destination_failure)?;
             Ok(Account { home, store })
         })
         .await
+    }
+
+    /// Work in a private folder that is made and removed like every other file
+    /// access. A stopped removal finishes on its own thread.
+    async fn in_folder<T>(
+        &self,
+        fallback: fn() -> Failure,
+        make: fn() -> std::io::Result<TemporaryDirectory>,
+        work: impl AsyncFnOnce(&Path) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let folder = self
+            .bounded("update-folder", move || make().map_err(|_| fallback()))
+            .await?;
+        let outcome = work(folder.path()).await;
+        // The work's outcome stands, and the caller still reports a stop.
+        let removal = self.bounded("update-cleanup", move || {
+            drop(folder);
+            Ok(())
+        });
+        let _ = removal.await;
+        outcome
     }
 
     fn check_running(&self) -> Result<(), Failure> {
@@ -283,23 +305,29 @@ impl Operation<'_> {
 
     /// The version banner of one binary, None when it reports none.
     async fn version(&self, binary: &Path) -> Result<Option<String>, Failure> {
-        let neutral = operation::probe_directory(self.provider).map_err(|_| destination_failure())?;
-        let version = Installation::new(
-            self.provider,
-            vec![binary.as_os_str().into()],
-            neutral.path(),
-            self.stop,
-            self.deadline,
-            HelpCache::default(),
-        )
-        .version_facts()
+        let make = match self.provider {
+            Provider::Codex => TemporaryDirectory::new_unicode,
+            Provider::Claude => TemporaryDirectory::new,
+        };
+        self.in_folder(destination_failure, make, async |folder| {
+            let version = Installation::new(
+                self.provider,
+                vec![binary.as_os_str().into()],
+                folder,
+                self.stop,
+                self.deadline,
+                HelpCache::default(),
+            )
+            .version_facts()
+            .await
+            .map(|facts| facts.version())
+            .map_err(|error| error.into_failure());
+            process::settle_orphans(self.deadline).await?;
+            // A probe that was stopped says nothing about the binary.
+            self.check_running()?;
+            version
+        })
         .await
-        .map(|facts| facts.version())
-        .map_err(|error| error.into_failure());
-        process::settle_orphans(self.deadline).await?;
-        // A probe that was stopped says nothing about the binary.
-        self.check_running()?;
-        version
     }
 
     /// The CLI discovery offers first that reports a version.
@@ -342,42 +370,49 @@ impl Operation<'_> {
 
     /// Ask the vendor's release host which version it offers.
     async fn available_version(&self, home: &Path, source: &str) -> Result<String, Failure> {
-        let scratch = TemporaryDirectory::new().map_err(|_| check_failed())?;
-        let ctx = Context {
-            cwd: scratch.path(),
-            env: verify::environment(home),
-            stop: self.stop,
-            deadline: self.deadline,
-        };
-        let keep_interruption = |error| stage_failure(error, check_failed());
-        #[cfg(any(target_os = "linux", windows))]
-        ctx.require_bounded_curl(check_failed())
-            .await
-            .map_err(keep_interruption)?;
-        let output = scratch.path().join("version");
-        let response = ctx
-            .request(source, &output)
-            .await
-            .map_err(keep_interruption)?;
-        let mut body = Vec::new();
-        File::open(&output)
-            .and_then(|file| file.take(transport::MAX_BYTES + 1).read_to_end(&mut body))
-            .map_err(|_| check_failed())?;
-        if response != "200 " || body.len() as u64 > transport::MAX_BYTES {
-            return Err(check_failed());
-        }
-        match self.provider {
-            Provider::Claude => std::str::from_utf8(&body).ok().and_then(claude_version),
-            Provider::Codex => codex_version(&body),
-        }
-        .ok_or_else(check_failed)
+        self.in_folder(check_failed, TemporaryDirectory::new, async |folder| {
+            let ctx = Context {
+                cwd: folder,
+                env: verify::environment(home),
+                stop: self.stop,
+                deadline: self.deadline,
+            };
+            let keep_interruption = |error| stage_failure(error, check_failed());
+            #[cfg(any(target_os = "linux", windows))]
+            ctx.require_bounded_curl(check_failed())
+                .await
+                .map_err(keep_interruption)?;
+            let output = folder.join("version");
+            let response = ctx
+                .request(source, &output)
+                .await
+                .map_err(keep_interruption)?;
+            let body = self
+                .bounded("update-response", move || {
+                    let mut body = Vec::new();
+                    File::open(&output)
+                        .and_then(|file| file.take(transport::MAX_BYTES + 1).read_to_end(&mut body))
+                        .map_err(|_| check_failed())?;
+                    Ok(body)
+                })
+                .await?;
+            if response != "200 " || body.len() as u64 > transport::MAX_BYTES {
+                return Err(check_failed());
+            }
+            match self.provider {
+                Provider::Claude => std::str::from_utf8(&body).ok().and_then(claude_version),
+                Provider::Codex => codex_version(&body),
+            }
+            .ok_or_else(check_failed)
+        })
+        .await
     }
 
-    async fn launch(&self, account: &Account, launcher: &Path, cwd: &Path) -> Result<(), Failure> {
+    async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
         self.check_running()?;
         let env = update_environment(self.provider, platform::environment(), &account.store);
         let spec = Spec {
-            argv: vec![launcher.as_os_str().into(), "update".into()],
+            argv: vec![binary.as_os_str().into(), "update".into()],
             cwd: cwd.into(),
             env,
             label: hook_label!("update-command"),

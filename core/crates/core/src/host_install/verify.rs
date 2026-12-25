@@ -170,7 +170,7 @@ pub(super) fn fixture() -> Option<(PathBuf, u16)> {
 /// downloader does not trust a certificate made for one test.
 fn transport_of(url: &str) -> (String, &'static str) {
     #[cfg(debug_assertions)]
-    if fixture().is_some() && crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN").is_some() {
+    if fixture().is_some() && crate::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN") {
         return (url.replacen("https://", "http://", 1), "=http");
     }
     (url.to_owned(), "=https")
@@ -230,7 +230,8 @@ impl Context<'_> {
         argv: &[OsString],
         fallback: Failure,
     ) -> Result<String, Failure> {
-        self.capture_line(argv, fallback, |_| true).await
+        self.capture_line(argv, fallback, |_| true, hook_label!("installer-probe"))
+            .await
     }
 
     /// Run a probe and return the one line `keep` accepts from its output.
@@ -239,6 +240,7 @@ impl Context<'_> {
         argv: &[OsString],
         fallback: Failure,
         keep: fn(&[u8]) -> bool,
+        label: &'static str,
     ) -> Result<String, Failure> {
         let mut line = None;
         let output = process::run_child_in(
@@ -248,7 +250,7 @@ impl Context<'_> {
                 input: vec![],
                 interactive: false,
                 records: RecordMode::Text,
-                label: hook_label!("installer-probe"),
+                label,
             },
             &mut |record: &[u8]| {
                 if !keep(record)
@@ -335,7 +337,8 @@ impl Context<'_> {
             .ok_or(refusal)
     }
 
-    async fn digest(&self, binary: &Path) -> Result<String, Failure> {
+    /// `label` names the hashing process in the debug harness.
+    async fn digest(&self, binary: &Path, label: &'static str) -> Result<String, Failure> {
         #[cfg(target_os = "linux")]
         let argv = [SHA256SUM.into(), "--".into(), binary.as_os_str().into()];
         #[cfg(target_os = "macos")]
@@ -357,7 +360,9 @@ impl Context<'_> {
         let keep: fn(&[u8]) -> bool = |_| true;
         #[cfg(windows)]
         let keep: fn(&[u8]) -> bool = |line| certutil_digest(line).is_some();
-        let line = self.capture_line(&argv, destination_failure(), keep).await?;
+        let line = self
+            .capture_line(&argv, destination_failure(), keep, label)
+            .await?;
         #[cfg(windows)]
         return certutil_digest(line.as_bytes()).ok_or_else(destination_failure);
         #[cfg(unix)]
@@ -435,7 +440,7 @@ impl Destination {
         let Some(binary) = found else {
             return Ok(None);
         };
-        let digest = ctx.digest(&binary).await?;
+        let digest = ctx.digest(&binary, hook_label!(stage)).await?;
         Ok(Some(Artifact { binary, digest }))
     }
 

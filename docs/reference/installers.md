@@ -21,7 +21,7 @@ Both calls work on macOS, Linux and Windows. Nothing checks or updates on its ow
 - The first CLI in discovery order that reports a version is used, compatible or signed in or not.
 - Every other layout gets `package_managed_installation`, `manual_install` and the setup URL.
   A link from the official place to anywhere else counts as another layout.
-- A relative `CODEX_HOME` or `CLAUDE_CONFIG_DIR` counts from the home folder, for every step.
+- A relative `CODEX_HOME` or `CLAUDE_CONFIG_DIR` counts from the working directory of your app.
 - Custom executables are never checked or changed.
 - There is no architecture gate.
 - ⚠️ The library's two calls were tested with fake CLIs only. The vendor commands ran in a lab on all three systems.
@@ -42,18 +42,19 @@ The Claude channel is `autoUpdatesChannel` from managed settings, then from `set
 `CLAUDE_CONFIG_DIR`. Unset means `latest`.
 
 An empty, dangling or unreadable source, or disagreeing managed sources, give
-`update_channel_unknown`.
+`update_channel_unknown`. All sources together have one limit of 256 files and 8 MB.
 
 A missing file sets nothing. WSL also gives it, because Windows policy
 cannot be read there. `update_cli` still works.
 
 ### Running the update
 
-The core runs `<cli> update` with null input in a private directory, in the contained process
-tree. It sets `DO_NOT_TRACK=1`.
+The core runs `update` on the file it checked, not on the launcher path. It gives null input,
+a private directory and the contained process tree, and sets `DO_NOT_TRACK=1`.
 
 If the launcher no longer reaches the same binary just before the start, nothing runs and the
-result is `installer_selection_mismatch` with `before` only.
+result is `installer_verification_failed` with `before` only. A later switch does not change
+what runs.
 
 ⚠️ On macOS, a process the updater starts can leave the process tree before the core sees it.
 Such a process may outlive the call.
@@ -70,7 +71,7 @@ Such a process may outlive the call.
 | --- | --- |
 | `updated` | The version changed. It is not proven to be the newest, and `stable` can go down |
 | `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, or another update was running |
-| `installer_selection_mismatch` | Discovery now finds another copy, or the CLI changed before the start |
+| `installer_selection_mismatch` | Discovery now finds another copy |
 | `installer_busy` | Another install or update of this library runs for the account |
 
 The vendor's own updaters do not take the library's claim.
