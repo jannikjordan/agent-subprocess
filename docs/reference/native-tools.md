@@ -115,7 +115,11 @@ result = await client.run(RunRequest(
 ```
 
 - Templates follow the [image input limits and checks](images.md#provider-image-support).
-- Codex has to confirm every template, unchanged, before the prompt goes out.
+- A generated PNG can be a template. Codex gets it without its content credentials and other extra chunks.
+- The 1 MiB limit per input image holds. A detailed image can need a smaller copy or JPEG.
+- Codex has to confirm every template before the prompt goes out.
+- A new encoding passes that check. It only refuses a missing image or one in another's place.
+- Plan one image per run with templates. A later call can take earlier results in their place.
 - The model is told the exact number of templates to pass to the image tool.
 - We cannot prove that Codex used a template. It reports no proof for inline images.
 - The model decides the tool arguments, so a result can ignore a template.
