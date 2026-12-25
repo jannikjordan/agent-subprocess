@@ -10,6 +10,7 @@ use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
 use crate::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
 use crate::session::approval::Owner;
+use crate::session::control_deadline;
 use crate::session::{
     Adapter, CLOSE_GRACE, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent,
     ProviderEvents, Transport, approval, transport,
@@ -999,6 +1000,21 @@ impl<'a> Connection<'a> {
         close_by: &std::sync::OnceLock<Instant>,
         diagnostic: Option<&process::CloseDiagnostic>,
     ) -> Result<Next> {
+        let next = self.serve(controls, store, close_by, diagnostic).await;
+        // The one way an error leaves the session loop.
+        if next.is_err() {
+            self.abandon().await;
+        }
+        next
+    }
+
+    async fn serve(
+        &mut self,
+        controls: &mut mpsc::Receiver<Control>,
+        store: &Store,
+        close_by: &std::sync::OnceLock<Instant>,
+        diagnostic: Option<&process::CloseDiagnostic>,
+    ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
         // A configured turn keeps its authority after it ends, through stdout EOF.
         let mut ended: Option<Turn> = None;
@@ -1074,7 +1090,7 @@ impl<'a> Connection<'a> {
                 // A cancel or a stop can decide what waits.
                 Ok(()) = approval_changes.changed() => {}
                 () = tokio::time::sleep_until(control_by.unwrap_or_else(Instant::now)), if control_by.is_some() => {
-                    return self.or_refuse(Err(control_timeout().into())).await;
+                    return Err(control_timeout().into());
                 }
                 control = controls.recv() => match control {
                     Some(Control::Send { .. } | Control::SetMode { .. } | Control::SetTitle(_))
@@ -1082,10 +1098,10 @@ impl<'a> Connection<'a> {
                     Some(Control::SetMode { mode, deadline }) if turn.is_none() => {
                         // The new process reports no end of an earlier run.
                         self.events.ledger(|ledger| ledger.process_ended());
-                        let swept = self.sweep(None).await;
-                        self.or_refuse(swept).await?;
+                        self.sweep(None).await?;
                         self.writer.finish().await.map_err(write_failure)?;
-                        return Ok(Next::Reopen { mode, deadline, thread: self.thread });
+                        let thread = std::mem::take(&mut self.thread);
+                        return Ok(Next::Reopen { mode, deadline, thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
                         let home = self.home.clone();
@@ -1095,9 +1111,14 @@ impl<'a> Connection<'a> {
                         let mut title = None;
                         let send = loop {
                             process::check_deadline(deadline)?;
+                            let place_by = self.events.ledger(|ledger| ledger.deadline());
                             tokio::select! {
                                 biased;
                                 Ok(()) = approval_changes.changed() => {}
+                                // A request that waits for its record is decided now.
+                                () = tokio::time::sleep_until(place_by.unwrap_or_else(Instant::now)), if place_by.is_some() => {
+                                    self.events.send(ProviderEvent::AgentsChanged).await?;
+                                }
                                 control = controls.recv() => match control {
                                     Some(Control::Close) | None => {
                                         self.refuse_asked();
@@ -1115,9 +1136,7 @@ impl<'a> Connection<'a> {
                                     _ => return Err(unexpected_control().into()),
                                 },
                                 incoming = self.receive("before turn/start") => {
-                                    let incoming = self.or_refuse(incoming).await?;
-                                    let handled = self.handle(incoming, None).await;
-                                    self.or_refuse(handled).await?;
+                                    self.handle(incoming?, None).await?;
                                     if self.drifted() { break false; }
                                 },
                                 result = &mut checked => {
@@ -1125,8 +1144,7 @@ impl<'a> Connection<'a> {
                                     break true;
                                 }
                             }
-                            let swept = self.sweep(None).await;
-                            self.or_refuse(swept).await?;
+                            self.sweep(None).await?;
                         };
                         if send {
                             let params = json!({
@@ -1141,7 +1159,7 @@ impl<'a> Connection<'a> {
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
                             self.interactive_usage.start();
                             turn = Some(Turn {
-                                id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
+                                id, start: Some(start), start_by: Some(control_deadline(hook_label!("codex-turn-start"))),
                                 revoked: Some(revoked),
                                 usage,
                                 ..Turn::default()
@@ -1171,9 +1189,7 @@ impl<'a> Connection<'a> {
                     _ => return Err(unexpected_control().into()),
                 },
                 incoming = self.receive("session") => {
-                    let incoming = self.or_refuse(incoming).await?;
-                    let handled = self.handle(incoming, turn.as_mut().or(ended.as_mut())).await;
-                    self.or_refuse(handled).await?;
+                    self.handle(incoming?, turn.as_mut().or(ended.as_mut())).await?;
                 },
             }
             if let Some(active) = turn.as_mut() {
@@ -1209,8 +1225,7 @@ impl<'a> Connection<'a> {
                 }
             }
             // After the parent, so that a stop interrupts it first.
-            let swept = self.sweep(turn.as_ref().or(ended.as_ref())).await;
-            self.or_refuse(swept).await?;
+            self.sweep(turn.as_ref().or(ended.as_ref())).await?;
         }
     }
 

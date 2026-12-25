@@ -1706,7 +1706,7 @@ async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
     use tokio::io::AsyncReadExt;
     let (pipe, mut witness) = tokio::io::duplex(16);
     let hold = Arc::new(transport::ApprovalHold::default());
-    let writer = transport::TEST_PROMPT_HOLD
+    let mut writer = transport::TEST_PROMPT_HOLD
         .scope(Arc::clone(&hold), async {
             transport::Writer::new(pipe, CONTROL_QUEUE, "Claude", "claude-approval-write")
         })

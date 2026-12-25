@@ -985,6 +985,138 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                     if "result" in entry.get("received", {})}
         self.assertEqual(answered, set(range(257, 270)))
 
+    @needs_debug_core
+    async def test_codex_failing_session_never_writes_a_queued_allow(self):
+        script = self.codex_script(
+            child_spawned(), child_turn("started"), self.child_asks()[0],
+            # One that still waits, so the failing session waits for its refusal.
+            child_turn("started", LATE, LATE_TURN), self.child_asks(101, thread=LATE, turn=LATE_TURN)[0],
+            {"wait_for_file": "queued"},
+            # A record without its turn fails the session.
+            {"send": {"method": "turn/started", "params": {"threadId": CHILD}}}, NEVER,
+        )
+        gate = self.root / "gate"
+        gate.mkdir()
+        async with self.client("codex", script, **{WRITE_GATE: f"codex-approval-write:{gate}"}) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                request = await self.until(events, ApprovalRequest)
+                reply = asyncio.ensure_future(session.reply(request.request_id, "accept"))
+                self.assertTrue(await wait_for_path(gate / "exited", sessions.BOUND))
+                (self.root / "queued").touch()
+                self.assertTrue(await wait_for_path(gate / "abandoned", sessions.BOUND))
+                (gate / "resume").touch()
+                await self.terminal(events, "failed")
+                await reply
+        self.assertNotIn({"decision": "accept"}, [
+            entry["received"].get("result") for entry in observations(self.root) if "received" in entry])
+
+    async def held_send(self, *steps):
+        """A Codex chat whose second send waits at its store check while
+        `steps` run, with the gate and the pending send."""
+        script = self.codex_script(codex_completed(), {"wait_for_file": "go"}, *steps)
+        gate = self.root / "gate"
+        gate.mkdir()
+        (gate / "resume").touch()
+        hooks = {sessions.HOOK_PREFIX + "EXIT_GATE": f"store-send:{gate}"}
+        async with self.client("codex", script, **hooks) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, TurnFinished)
+                (gate / "resume").unlink()
+                (gate / "exited").unlink()
+                second = asyncio.ensure_future(session.send("Second"))
+                self.assertTrue(await wait_for_path(gate / "exited", sessions.BOUND))
+                (self.root / "go").touch()
+                yield session, events, gate, second
+
+    @needs_debug_core
+    async def test_codex_failed_store_check_refuses_the_waiting_request(self):
+        unsupported = {"send": {"id": 101, "method": "item/unknown/request",
+                                "params": {"threadId": CODEX_ID, "turnId": CODEX_TURN}}}
+        steps = (child_turn("started", LATE, LATE_TURN), self.child_asks(thread=LATE, turn=LATE_TURN)[0],
+                 unsupported, expected({"id": 101}), codex_decision(100, "decline"), NEVER)
+        async with asynccontextmanager(self.held_send)(*steps) as (session, events, gate, second):
+            await self.notice_of(events, "item/unknown/request")
+            # The store the CLI reported is another directory now.
+            self.home.rename(self.root / "moved-home")
+            self.home.mkdir()
+            (gate / "resume").touch()
+            result = await self.terminal(events, "failed")
+            self.assertEqual(result.error.code, "core_error")
+            await second
+        self.assertIn({"decision": "decline"}, [
+            entry["received"].get("result") for entry in observations(self.root) if "received" in entry])
+
+    @needs_debug_core
+    async def test_codex_request_waiting_for_its_record_is_decided_while_a_send_is_prepared(self):
+        steps = (child_turn("started", LATE, LATE_TURN), self.child_asks(thread=LATE, turn=LATE_TURN)[0],
+                 codex_decision(100, "decline"), *codex_turn(8, "Second", turn_id=LATE_TURN),
+                 codex_completed(turn_id=LATE_TURN), {"touch": "answered"})
+        async with asynccontextmanager(self.held_send)(*steps) as (session, events, gate, second):
+            await asyncio.wait_for(
+                self.notice_of(events, "item/commandExecution/requestApproval"), 15)
+            (gate / "resume").touch()
+            await self.accepted(second)
+            await self.until(events, TurnFinished)
+            await self.ended(session, events)
+
+    async def notice_of(self, events, method):
+        """Skip to the notice of this method: others can come first."""
+        async for event in events:
+            if isinstance(event, SessionNotice) and event.method == method:
+                return event
+        self.fail(f"no notice for {method}")
+
+    def stopped_before_its_id(self, *steps):
+        """A child outlives turn 1; turn 2 is stopped before the CLI named it."""
+        return self.codex_script(
+            child_spawned(), child_turn("started"), codex_completed(),
+            codex_turn(8, "Second", turn_id=LATE_TURN)[0], {"touch": "second-read"}, *steps,
+        )
+
+    async def stop_second_turn(self, client):
+        session = await self.open(client, "codex")
+        events = session.events()
+        await self.accepted(session.send("First"))
+        await self.until(events, TurnFinished)
+        await self.accepted(session.send("Second"))
+        # Before that, a stop ends the send and no turn starts at all.
+        await self.written("second-read")
+        return session, events, asyncio.ensure_future(session.interrupt())
+
+    @needs_debug_core
+    async def test_codex_child_is_interrupted_after_the_turn_that_got_its_id_late(self):
+        script = self.stopped_before_its_id(
+            {"wait_for_file": "go"}, codex_turn(8, "Second", turn_id=LATE_TURN)[1],
+            *interrupted(9, CODEX_ID, LATE_TURN), *interrupted(10, CHILD, CHILD_TURN),
+            codex_completed("interrupted", LATE_TURN),
+            child_turn("completed", status="interrupted"), {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            session, events, stopped = await self.stop_second_turn(client)
+            async with session:
+                # The stop reaches the core before the CLI names the turn.
+                await asyncio.sleep(0.5)
+                (self.root / "go").touch()
+                await self.accepted(stopped)
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_codex_turn_that_never_gets_an_id_ends_with_its_start_limit(self):
+        script = self.stopped_before_its_id(NEVER)
+        hooks = {CONTROL_TIMEOUT_HOOK: "codex-turn-start:2000"}
+        async with self.client("codex", script, **hooks) as client:
+            session, events, stopped = await self.stop_second_turn(client)
+            async with session:
+                result = await asyncio.wait_for(self.terminal(events, "failed"), 15)
+                self.assertEqual(result.error.code, "provider_error")
+                await stopped
+        self.assertNotIn("turn/interrupt", [
+            entry["received"].get("method") for entry in observations(self.root) if "received" in entry])
+
     async def claude_session(self, client, **options):
         session = await self.open(client, "claude", **options)
         events = session.events()

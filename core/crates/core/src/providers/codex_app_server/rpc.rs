@@ -246,7 +246,7 @@ impl Writer {
         )
     }
 
-    pub(crate) async fn finish(self) -> io::Result<()> {
+    pub(crate) async fn finish(&mut self) -> io::Result<()> {
         self.wire.finish().await
     }
 }

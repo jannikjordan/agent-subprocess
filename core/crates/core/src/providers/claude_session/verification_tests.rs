@@ -870,3 +870,43 @@ async fn a_failed_publication_refuses_the_requests_without_a_card() {
     // The driver answers the four cards.
     assert_eq!(answered, ids(10)[4..]);
 }
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
+    let mut settings = settings();
+    settings.configured = None;
+    settings.child_requests = ChildRequests::Detached;
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    let (input, _peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.turn = Some(Turn {
+        id: 1,
+        prompt_id: "prompt-1".into(),
+        interrupt: None,
+        interrupt_ack: false,
+        outcome: None,
+        pending_usage: None,
+    });
+    events.ledger(|ledger| ledger.verifying());
+    let _release = pending_verification(&mut connection);
+    let frame = json!({
+        "type": "control_request", "request_id": "q",
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                    "input": {"command": "true"}, "tool_use_id": "toolu"},
+    });
+    connection.receive(frame, false).await.unwrap();
+    // The writer task has not run, so the queue fills.
+    while connection.send(json!({"type": "filler"})).is_ok() {}
+    events.ledger(|ledger| ledger.refuse_unshown());
+    connection.sweep().await.unwrap_err();
+    assert_eq!(connection.asked.len(), 1);
+}
