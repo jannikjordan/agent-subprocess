@@ -36,7 +36,13 @@ _PROXY_NAMES = tuple(
 
 
 class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
-    """A private account whose installer and release hosts are the loopback server."""
+    """A private account whose installer and release hosts are the loopback server.
+
+    Windows curl does not trust a certificate made for one test, so it is asked
+    for plain HTTP there.
+    """
+
+    secure = os.name != "nt"
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -47,16 +53,8 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.path = self.root / "path"
         for directory in (self.home, self.path, self.home / ".codex", self.home / ".claude"):
             directory.mkdir(mode=0o700)
-        key = self.root / "server-key.pem"
         self.ca = self.root / "installer-ca.pem"
-        hosts = ",".join("DNS:" + name for pair in _HOSTS.values() for name in pair)
-        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
-                        "-days", "1", "-subj", "/CN=Installer test",
-                        "-addext", "subjectAltName=" + hosts + ",DNS:blocked.invalid",
-                        "-keyout", str(key), "-out", str(self.ca)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(self.ca, key)
+        tls = self.certificate() if self.secure else None
         self.requests = []
         self.reply = (200, b":\n", {})
         self.before_reply = lambda: None
@@ -90,6 +88,8 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
 
         self.port = self.enterContext(serve(Bootstrap, tls))
         self.enterContext(patch.dict(os.environ, {
+            "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN": "" if self.secure else "1",
+            "USERPROFILE": str(self.home),
             "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": str(self.port),
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
             "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(self.path),
@@ -102,6 +102,18 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         for name in (*_PROXY_NAMES, "HOMEBREW_PREFIX", "NPM_CONFIG_PREFIX", "PNPM_HOME", "VOLTA_HOME"):
             os.environ.pop(name, None)
         self.client = Client()
+
+    def certificate(self):
+        key = self.root / "server-key.pem"
+        hosts = ",".join("DNS:" + name for pair in _HOSTS.values() for name in pair)
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                        "-days", "1", "-subj", "/CN=Installer test",
+                        "-addext", "subjectAltName=" + hosts + ",DNS:blocked.invalid",
+                        "-keyout", str(key), "-out", str(self.ca)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(self.ca, key)
+        return tls
 
     def scenario(self, provider, version, **fields):
         if provider == "codex":

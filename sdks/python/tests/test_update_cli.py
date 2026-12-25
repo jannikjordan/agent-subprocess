@@ -1,23 +1,38 @@
-"""Exercise the update results and the official layouts through the public SDK."""
+"""Exercise the update results, layouts, sources and stages through the public SDK."""
 
 import asyncio
 import contextlib
 import json
 import os
+import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
-from unittest import IsolatedAsyncioTestCase, skipIf
+from unittest import IsolatedAsyncioTestCase, skipIf, skipUnless
 from unittest.mock import patch
 
-from _binaries import needs_debug_core, real_core
+from _binaries import needs_debug_core
+from _process_fixture import ProcessHandle
 from _repository import REPOSITORY
-from _scenarios import Handler, ScopedCoreTestMixin, serve, wait_for_path, workspace_directory
+from _scenarios import wait_for_path, wait_until
 from _update_fixture import VERSIONS, FakeInstall, official_directory
 from agent_subprocess import Client
 from agent_subprocess._update import UpdateOperation
 from agent_subprocess._wire import MissingCoreFeature, WireError
 
+from test_install_unix import InstallerFixture, installer_host
+
 _PROVIDERS = ("codex", "claude")
+_SOURCES = {
+    "codex": ("releases.openai.com", "/codex/channels/latest"),
+    "claude": ("downloads.claude.ai", "/claude-code-releases/latest"),
+}
+_SECRET = b"synthetic-response-text"
+
+
+def _latest(provider, version):
+    body = f'{{"tag_name":"rust-v{version}"}}' if provider == "codex" else version
+    return 200, body.encode(), {}
 
 
 def _operation(action):
@@ -78,29 +93,8 @@ class UpdateFrameTest(IsolatedAsyncioTestCase):
         self.assertEqual(refused.exception.code, "unsupported_setting")
 
 
-class UpdateHostFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
-    """A private account with fake installs and, unless a case starts one, no release server."""
-
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        real_core()
-        self.root = Path(self.enterContext(workspace_directory())).resolve()
-        self.home = self.root / "home"
-        for directory in (self.home / ".codex", self.home / ".claude"):
-            directory.mkdir(parents=True)
-        self.enterContext(patch.dict(os.environ, {
-            "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
-            "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(self.root / "system"),
-            "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS": str(self.root / "Applications"),
-            # No release server: a version request of an official install fails.
-            "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": "9",
-            "HOME": str(self.home),
-            "USERPROFILE": str(self.home),
-            "PATH": "",
-            "CODEX_HOME": str(self.home / ".codex"),
-            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
-        }))
-        self.client = Client()
+class UpdateHostFixture(InstallerFixture):
+    """Fake installs in the private account of the loopback fixture."""
 
     @contextmanager
     def on_path(self, *directories):
@@ -109,6 +103,23 @@ class UpdateHostFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
 
     def official(self, provider, version="1.0.0", steps=()):
         return FakeInstall(official_directory(self.home, provider), provider, version, steps)
+
+    gates = 0
+
+    @contextmanager
+    def held(self, stage):
+        """Hold the core where `stage` starts, until the block ends."""
+        self.gates += 1
+        gate = self.root / f"gate-{self.gates}"
+        gate.mkdir()
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"{stage}:{gate}"}):
+            try:
+                yield gate
+            finally:
+                (gate / "resume").touch()
+
+    async def reach(self, gate):
+        self.assertTrue(await wait_for_path(gate / "exited", 20))
 
 
 @needs_debug_core
@@ -124,7 +135,7 @@ class UpdateLayoutTest(UpdateHostFixture):
                     check = await self.client.check_cli_update(provider)
                 self.assertEqual(check.installed.executable, cli.binary)
                 self.assertEqual(check.installed.version, VERSIONS[provider].format("1.0.0"))
-                # The official layout asks the release host, which is down here.
+                # The official layout asks the release host, which answers no version.
                 self.assertEqual(check.error.code, "update_check_failed")
                 self.assertEqual({call["argv"][0] for call in cli.calls()}, {"--version"})
 
@@ -135,8 +146,10 @@ class UpdateLayoutTest(UpdateHostFixture):
                 other = FakeInstall(self.root / f"{provider}-other", provider, "0.1.0")
                 official = self.official(provider)
                 with self.on_path(broken.directory, other.directory, official.directory):
+                    self.requests.clear()
                     check = await self.client.check_cli_update(provider)
                     update = await self.client.update_cli(provider)
+                self.assertEqual(self.requests, [])
                 self.assertEqual((check.outcome, check.reason), ("checked", "package_managed_installation"))
                 self.assertEqual(check.installed.executable, other.binary)
                 self.assertEqual((check.remedy, check.available_version), ("manual_install", None))
@@ -227,72 +240,79 @@ class UpdateLayoutTest(UpdateHostFixture):
                 self.assertEqual(result.after.executable, cli.binary)
                 self.assertEqual(result.selected.executable, cli.directory / "other")
 
-    async def test_a_relative_store_is_the_same_folder_for_every_stage(self):
-        cli = FakeInstall(official_directory(self.home, "codex").parents[5] / "moved"
-                          / "packages/standalone/releases/current/bin", "codex", "1.0.0")
+    async def test_a_relative_store_counts_from_the_working_directory(self):
+        work = self.root / "work"
+        cli = FakeInstall(work / "moved/packages/standalone/releases/current/bin", "codex", "1.0.0")
         cli.script("1.0.0", cli.stage("1.1.0"))
-        with self.on_path(cli.directory), patch.dict(os.environ, {"CODEX_HOME": "moved"}):
+        with self.on_path(cli.directory), patch.dict(os.environ, {"CODEX_HOME": "moved"}), \
+                contextlib.chdir(work):
             result = await self.client.update_cli("codex")
         self.assertEqual(result.outcome, "updated", result)
         launched = [call for call in cli.calls() if call["argv"] == ["update"]]
-        self.assertEqual([Path(call["env"]["CODEX_HOME"]) for call in launched], [self.home / "moved"])
+        self.assertEqual([Path(call["env"]["CODEX_HOME"]) for call in launched], [work / "moved"])
 
+    async def test_a_launcher_switched_during_hashing_changes_nothing_that_runs(self):
+        # A link on Unix and a junction on Windows, where Claude's launcher is the binary itself.
+        for provider in ("codex",) if os.name == "nt" else _PROVIDERS:
+            with self.subTest(provider=provider):
+                releases = official_directory(self.home, provider).parent
+                if provider == "codex":
+                    releases = releases.parent
+                first = FakeInstall(releases / "first", provider, "1.0.0")
+                second = FakeInstall(releases / "second", provider, "2.0.0")
+                first.script("1.0.0", first.stage("1.1.0"))
+                if os.name == "nt":
+                    import _winapi
 
-def _pause(*before):
-    return [*before, {"touch": "paused"}, {"wait_for_file": "never", "timeout_ms": 30000}]
+                    launchers = self.root / f"{provider}-current"
+                    _winapi.CreateJunction(str(first.directory), str(launchers))
+
+                    def switch():
+                        os.rmdir(launchers)
+                        _winapi.CreateJunction(str(second.directory), str(launchers))
+                else:
+                    launchers = self.root / f"{provider}-bin"
+                    launchers.mkdir()
+                    link = launchers / first.binary.name
+                    link.symlink_to(first.binary)
+
+                    def switch():
+                        link.unlink()
+                        link.symlink_to(second.binary)
+
+                with self.on_path(launchers), self.held("update-revalidate-cleanup") as gate:
+                    task = asyncio.create_task(self.client.update_cli(provider))
+                    await self.reach(gate)
+                    switch()
+                    (gate / "resume").touch()
+                    result = await task
+                self.assertEqual(result.outcome, "updated", result)
+                self.assertEqual(result.after.executable, second.binary)
+                self.assertIn(["update"], [call["argv"] for call in first.calls()])
+                self.assertNotIn(["update"], [call["argv"] for call in second.calls()])
+
+    @skipUnless(sys.platform == "linux", "only Linux file names can be invalid Unicode here")
+    async def test_an_executable_that_has_no_text_name_is_never_reported_as_another(self):
+        cli = FakeInstall(self.root / os.fsdecode(b"other-\xff"), "claude", "1.0.0")
+        with self.on_path(cli.directory):
+            check = await self.client.check_cli_update("claude")
+        self.assertEqual(check.error.code, "installer_verification_failed", check)
+        self.assertIsNone(check.installed)
+
+def _pause(*switch):
+    """Steps that stop an update at a known point, with a child of its own."""
+    child = [{"write_pid": "child"}, {"wait_for_file": "never", "timeout_ms": 30000}]
+    # The child starts first: a switch can take away the file it is started from.
+    return [{"spawn": {"steps": child}}, {"wait_for_file": "child"}, *switch, {"touch": "paused"},
+            {"wait_for_file": "never", "timeout_ms": 30000}]
 
 
 @needs_debug_core
 class UpdateStageTest(UpdateHostFixture):
-    """Each stage of an operation, held at a barrier of the debug core."""
-
-    gates = 0
-
-    @contextmanager
-    def held(self, stage):
-        """Hold the core where `stage` starts, until the block ends."""
-        self.gates += 1
-        gate = self.root / f"gate-{self.gates}"
-        gate.mkdir()
-        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"{stage}:{gate}"}):
-            try:
-                yield gate
-            finally:
-                (gate / "resume").touch()
-
-    async def reach(self, gate):
-        self.assertTrue(await wait_for_path(gate / "exited", 20))
+    """Each stage of an operation, held at a barrier of the debug core or of the fake CLI."""
 
     def updates(self, cli):
         return sum(call["argv"] == ["update"] for call in cli.calls())
-
-    @contextmanager
-    def release_server(self, body):
-        requests = []
-
-        class Release(Handler):
-            def do_GET(self):
-                requests.append((self.headers["Host"], self.path))
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        with serve(Release) as port, patch.dict(os.environ, {
-            "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": str(port),
-            "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN": "1",
-        }):
-            yield requests
-
-    async def test_check_succeeds_against_the_release_server(self):
-        for provider, body in (("codex", b'{"tag_name":"rust-v1.1.0"}'), ("claude", b"1.1.0")):
-            with self.subTest(provider=provider):
-                cli = self.official(provider)
-                with self.on_path(cli.directory), self.release_server(body) as requests:
-                    check = await self.client.check_cli_update(provider)
-                self.assertEqual((check.outcome, check.error), ("checked", None), check)
-                self.assertEqual((check.available_version, check.update_available), ("1.1.0", True))
-                self.assertEqual(len(requests), 1)
 
     async def test_a_replaced_executable_is_an_update(self):
         for provider in _PROVIDERS:
@@ -326,15 +346,15 @@ class UpdateStageTest(UpdateHostFixture):
                         os.replace(cli.directory / first, cli.directory / second)
                     (gate / "resume").touch()
                     result = await task
-                self.assertEqual(result.error.code, "installer_selection_mismatch", result)
+                self.assertEqual(result.error.code, "installer_verification_failed", result)
                 self.assertEqual(result.before.version, VERSIONS[provider].format("1.0.0"))
                 self.assertEqual((result.after, result.remedy), (None, None))
                 self.assertEqual(self.updates(cli), launched)
 
     async def test_every_stage_before_the_launch_honors_the_deadline_and_cancel(self):
         cli = self.official("codex")
-        for stage in ("update-home", "update-claim", "update-discovery", "update-root",
-                      "update-bind", "update-revalidate"):
+        for stage in ("update-home", "update-claim", "update-discovery", "update-folder", "update-cleanup",
+                      "update-root", "update-bind", "update-revalidate"):
             with self.subTest(stage=stage, stop="deadline"), self.on_path(cli.directory), self.held(stage) as gate:
                 result = await asyncio.wait_for(self.client.update_cli("codex", deadline_seconds=4), 20)
                 self.assertTrue((gate / "exited").exists())
@@ -342,9 +362,10 @@ class UpdateStageTest(UpdateHostFixture):
             with self.subTest(stage=stage, stop="cancel"), self.on_path(cli.directory), self.held(stage) as gate:
                 await self.cancel_at(gate, "codex")
         self.assertEqual(self.updates(cli), 0)
-        with self.subTest(stage="update-channel"):
-            claude = self.official("claude")
-            with self.on_path(claude.directory), self.held("update-channel") as gate:
+        claude = self.official("claude")
+        self.reply = _latest("claude", "1.1.0")
+        for stage in ("update-channel", "update-response"):
+            with self.subTest(stage=stage), self.on_path(claude.directory), self.held(stage) as gate:
                 check = await asyncio.wait_for(self.client.check_cli_update("claude", deadline_seconds=4), 20)
                 self.assertTrue((gate / "exited").exists())
                 self.assertEqual(check.error.code, "timeout", check)
@@ -384,27 +405,174 @@ class UpdateStageTest(UpdateHostFixture):
             self.assertEqual((await first).outcome, "unchanged")
         self.assertEqual(second.error.code, "installer_busy", second)
 
-    async def test_a_cancelled_update_recovers(self):
+    async def interrupt(self, cli):
+        """Cancel an update at its pause and prove that its descendants are gone."""
+        task = asyncio.create_task(self.client.update_cli(cli.provider))
+        try:
+            child = await self.paused_child(cli)
+            self.assertEqual((await self.client.update_cli(cli.provider)).error.code, "installer_busy")
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await self.assert_stopped(cli, child)
+
+    async def paused_child(self, cli):
+        self.assertTrue(await wait_for_path(cli.directory / "paused", 20))
+        child = ProcessHandle(int((cli.directory / "child").read_text()))
+        self.addCleanup(child.close)
+        self.assertFalse(child.exited())
+        return child
+
+    async def assert_stopped(self, cli, child):
+        self.assertTrue(await wait_until(child.exited, 10))
+        for name in ("child", "paused"):
+            (cli.directory / name).unlink()
+
+    async def test_stopped_during_download_leaves_the_old_version_and_retry_works(self):
         for provider in _PROVIDERS:
-            for stopped, before, code in (
-                ("download", lambda cli: (), None),
-                ("switch", lambda cli: ({"rename": [cli.binary.name, "gone"]},), "cli_missing"),
-            ):
-                with self.subTest(provider=provider, stopped=stopped):
+            with self.subTest(provider=provider), self.on_path(official_directory(self.home, provider)):
+                cli = self.official(provider)
+                cli.script("1.0.0", *_pause())
+                await self.interrupt(cli)
+                check = await self.client.check_cli_update(provider)
+                self.assertEqual(check.installed.version, VERSIONS[provider].format("1.0.0"))
+                task = asyncio.create_task(self.client.update_cli(provider, deadline_seconds=8))
+                child = await self.paused_child(cli)
+                expired = await task
+                self.assertEqual(expired.error.code, "timeout", expired)
+                self.assertEqual(expired.before.version, VERSIONS[provider].format("1.0.0"))
+                await self.assert_stopped(cli, child)
+                cli.script("1.0.0", cli.stage("1.1.0"))
+                self.assertEqual((await self.client.update_cli(provider)).outcome, "updated")
+
+    async def test_stopped_during_or_after_the_switch(self):
+        for provider in _PROVIDERS:
+            with self.on_path(official_directory(self.home, provider)):
+                with self.subTest(provider=provider, stopped="switch"):
                     cli = self.official(provider)
-                    cli.script("1.0.0", *_pause(*before(cli)))
-                    with self.on_path(cli.directory):
-                        task = asyncio.create_task(self.client.update_cli(provider))
-                        self.assertTrue(await wait_for_path(cli.directory / "paused", 20))
-                        task.cancel()
-                        with self.assertRaises(asyncio.CancelledError):
-                            await asyncio.wait_for(task, 10)
-                        check = await self.client.check_cli_update(provider)
-                        self.assertEqual(check.error.code, code or "update_check_failed", check)
-                        (cli.directory / "paused").unlink()
-                        with contextlib.suppress(FileNotFoundError):
-                            (cli.directory / "gone").unlink()
-                        # A cancelled switch is repaired by installing again.
-                        cli = self.official(provider)
-                        cli.script("1.0.0", cli.stage("1.1.0"))
-                        self.assertEqual((await self.client.update_cli(provider)).outcome, "updated")
+                    cli.script("1.0.0", *_pause({"rename": [cli.binary.name, "gone"]}))
+                    await self.interrupt(cli)
+                    check = await self.client.check_cli_update(provider)
+                    self.assertEqual(check.error.code, "cli_missing", check)
+                with self.subTest(provider=provider, stopped="after the switch"):
+                    cli = self.official(provider)
+                    self.reply = _latest(provider, "1.1.0")
+                    cli.script("1.0.0", *_pause(cli.stage("1.1.0")))
+                    await self.interrupt(cli)
+                    check = await self.client.check_cli_update(provider)
+                    self.assertEqual(check.installed.version, VERSIONS[provider].format("1.1.0"))
+                    self.assertFalse(check.update_available)
+
+    @installer_host
+    async def test_install_shares_the_claim_and_repairs_an_interrupted_switch(self):
+        for provider in _PROVIDERS:
+            with self.subTest(provider=provider), self.on_path(official_directory(self.home, provider)):
+                cli = self.official(provider)
+                cli.script("1.0.0", *_pause({"rename": [cli.binary.name, "gone"]}))
+                task = asyncio.create_task(self.client.update_cli(provider))
+                child = await self.paused_child(cli)
+                self.assertEqual((await self.client.install_cli(provider)).error.code, "installer_busy")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                await self.assert_stopped(cli, child)
+                # install_cli also asks for a CLI that is new enough to sign in.
+                native = self.offer(provider, VERSIONS[provider].format(
+                    "2.1.354" if provider == "claude" else "0.179.0"))
+                installed = await self.client.install_cli(provider, deadline_seconds=15)
+                self.assertEqual(installed.outcome, "installed", installed)
+                self.assertEqual(installed.destination.executable, native)
+
+
+@needs_debug_core
+class UpdateSourceTest(UpdateHostFixture):
+    """The vendor's version sources and the Claude channel, against the loopback server."""
+
+    async def check(self, provider="codex", deadline=15):
+        with self.on_path(official_directory(self.home, provider)):
+            return await self.client.check_cli_update(provider, deadline_seconds=deadline)
+
+    async def test_check_compares_the_official_source_with_the_installed_version(self):
+        for provider, source in _SOURCES.items():
+            cli = self.official(provider, "1.2.3")
+            for available, newer in (("1.10.0", True), ("1.2.3", False), ("1.2.2", False)):
+                with self.subTest(provider=provider, available=available):
+                    self.reply = _latest(provider, available)
+                    self.requests.clear()
+                    check = await self.check(provider)
+                    self.assertEqual((check.outcome, check.error), ("checked", None), check)
+                    self.assertEqual((check.available_version, check.update_available), (available, newer))
+                    self.assertEqual(self.requests, [source])
+            with self.subTest(provider=provider, case="prerelease"):
+                cli.script("1.2.3-alpha.1")
+                self.reply = _latest(provider, "1.2.3")
+                self.assertTrue((await self.check(provider)).update_available)
+            self.assertEqual({call["argv"][0] for call in cli.calls()}, {"--version"})
+
+    async def test_unusable_answers_keep_the_installed_version_and_no_text(self):
+        for provider in _SOURCES:
+            self.official(provider)
+            valid = _latest(provider, "1.2.3")[1]
+            padded = valid + _SECRET + b" " * 262144
+            for name, reply in (
+                ("over the limit", (200, padded, {})),
+                ("unknown length over the limit", (200, padded, {"Transfer-Encoding": "chunked"})),
+                ("truncated", (200, valid, {"Content-Length": str(len(valid) + 10)})),
+                ("redirect", (302, b"", {"Location": "https://blocked.invalid/latest"})),
+                ("http error", (500, _SECRET, {})),
+                ("html", (200, b"<html>" + _SECRET + b"</html>", {})),
+                ("malformed", _latest(provider, "1.2.3-" + _SECRET.decode())),
+            ):
+                with self.subTest(provider=provider, case=name):
+                    self.reply = reply
+                    self.requests.clear()
+                    check = await self.check(provider)
+                    self.assertEqual(check.error.code, "update_check_failed", check)
+                    self.assertEqual(check.installed.version, VERSIONS[provider].format("1.0.0"))
+                    self.assertNotIn(_SECRET.decode(), repr(check))
+                    self.assertEqual(len(self.requests), 1)
+        with self.subTest(case="no network"), patch.dict(os.environ, {
+            "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": "9",
+        }):
+            self.assertEqual((await self.check(provider)).error.code, "update_check_failed")
+
+    async def test_slow_answer_keeps_timeout_and_cancel(self):
+        self.official("codex")
+        release = threading.Event()
+        self.before_reply = lambda: release.wait(20)
+        self.addCleanup(release.set)
+        self.assertEqual((await self.check(deadline=4)).error.code, "timeout")
+        self.requests.clear()
+        task = asyncio.create_task(self.check())
+        self.assertTrue(await wait_until(lambda: bool(self.requests), 10))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 8)
+
+    async def test_claude_channel_follows_the_settings(self):
+        self.official("claude")
+        self.reply = _latest("claude", "1.2.3")
+        profile = self.root / "profile"
+        profile.mkdir()
+        user = profile / "settings.json"
+        managed = self.root / "policy/managed-settings.json"
+        managed.parent.mkdir()
+        self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(profile)}))
+
+        async def requested():
+            self.requests.clear()
+            check = await self.check("claude")
+            return check, [path.rsplit("/", 1)[1] for _, path in self.requests]
+
+        user.write_text('{"autoUpdatesChannel":"stable"}')
+        self.assertEqual((await requested())[1], ["stable"])
+        managed.write_text('{"autoUpdatesChannel":"latest"}')
+        self.assertEqual((await requested())[1], ["latest"])
+        for source in (managed, user):
+            with self.subTest(unreadable=source.name):
+                source.write_text("{")
+                check, paths = await requested()
+                self.assertEqual((check.outcome, check.reason), ("checked", "update_channel_unknown"))
+                self.assertEqual((check.available_version, paths), (None, []))
+                source.unlink()
