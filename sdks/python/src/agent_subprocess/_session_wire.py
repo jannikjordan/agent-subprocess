@@ -249,6 +249,8 @@ _NATIVE = Field(_is_optional_str)
 _TITLE = {"title": Field(_is_optional_str), "title_source": Field(_one_of(*tables.TITLE_SOURCES))}
 _TRUNCATED = Field(_is_bool, required=False)
 _OPTIONAL_ID = Field(lambda value: value is None or _ID(value), required=False)
+# The schema leaves it out instead of sending null.
+_AGENT_ID = Field(_ID, required=False)
 _TEXT = {"text": Field(_content_text)}
 _JSON = Field(lambda value: True, required=False, inner=True)
 _CONTENT = Field(_content_text)
@@ -337,13 +339,13 @@ _DATA = {
         "preview_complete": Field(_is_bool),
         "action": Field(_is_object, inner=_ACTION),
         "truncated": _TRUNCATED,
-        "agent_id": _OPTIONAL_ID,
+        "agent_id": _AGENT_ID,
     },
     "approval_resolved": {
         "request_id": _REQUEST_ID,
         "reason": Field(_one_of(*tables.RESOLUTION_REASONS)),
         "decision": Field(lambda value: value is None or _DECISION(value)),
-        "agent_id": _OPTIONAL_ID,
+        "agent_id": _AGENT_ID,
     },
     "approval_review_started": _REVIEW,
     "approval_review_completed": {

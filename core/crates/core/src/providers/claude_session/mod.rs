@@ -28,7 +28,7 @@ use crate::session::{
 use codec::Approval;
 use super::session_events::PromptIds;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -254,6 +254,9 @@ pub(crate) async fn prepare(
         store,
     })
 }
+
+/// One sweep can refuse every request that waits, all at once.
+const WRITE_QUEUE: usize = 2 * CONTROL_QUEUE;
 
 struct Settings {
     configured: Option<configured::Policy>,
@@ -640,7 +643,7 @@ struct Connection<'a> {
     effort: Option<String>,
     turn: Option<Turn>,
     /// The frames of requests that are not shown yet, by their ticket.
-    asked: HashMap<u64, Value>,
+    asked: BTreeMap<u64, Value>,
     output: events::Events,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
@@ -690,7 +693,7 @@ impl<'a> Connection<'a> {
             events,
             store,
             pinned,
-            writer: transport::Writer::new(stdin, CONTROL_QUEUE, "Claude", "claude-approval-write"),
+            writer: transport::Writer::new(stdin, WRITE_QUEUE, "Claude", "claude-approval-write"),
             prompt_gate: Arc::new(transport::PromptGate::new(settings.resume.as_deref())),
             reader: transport::Reader::new(BufReader::new(stdout)),
             workspace: crate::session::approval::filesystem::Workspace::retain(Path::new(
@@ -713,7 +716,7 @@ impl<'a> Connection<'a> {
             },
             turn: None,
             output: events::Events::default(),
-            asked: HashMap::new(),
+            asked: BTreeMap::new(),
             pending: HashMap::new(),
             attest_by: None,
             verification: None,
@@ -944,7 +947,11 @@ impl<'a> Connection<'a> {
                         return Ok(Next::Reopen { mode, deadline, id, selection, title: self.title });
                     }
                     Some(Control::SetTitle(title)) if !self.failed && !closing => self.rename(title).await?,
-                    Some(Control::Interrupt(id)) => self.interrupt(id).await?,
+                    Some(Control::Interrupt(id)) => {
+                        if let Err(error) = self.interrupt(id).await {
+                            self.fail(error).await?;
+                        }
+                    }
                     Some(Control::Approval(dispatch)) => {
                         let input = self.pending.get(&dispatch.reply.key.request).cloned();
                         self.writer.approval(Arc::clone(self.events), dispatch, move |reply| {
@@ -957,6 +964,7 @@ impl<'a> Connection<'a> {
                         self.verification = None;
                         self.prompt = None;
                         self.refuse_all().await?;
+                        self.refuse_asked();
                         self.close_app().await?;
                         closing = true;
                     }
@@ -967,8 +975,10 @@ impl<'a> Connection<'a> {
                     self.verification = None;
                     if let Err(error) = result {
                         self.fail(error).await?;
+                    } else if let Err(error) = self.complete_verification().await {
+                        // Not `?`: `fail` refuses what still waits.
+                        self.fail(error).await?;
                     } else {
-                        self.complete_verification().await?;
                         if let Some(prompt) = &mut self.prompt {
                             prompt.policy_check = check_prompt_policy(self.settings.configured.as_ref());
                         }
@@ -1190,6 +1200,8 @@ impl<'a> Connection<'a> {
         self.prompt = None;
         self.rename = None;
         let refusals = self.refuse_all().await;
+        // Also what a sweep that stopped half way left behind.
+        self.refuse_asked();
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
             .await?;
@@ -1219,11 +1231,15 @@ impl<'a> Connection<'a> {
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
             // The interrupt covers the sub-agents too.
-            self.events
-                .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
             let withdrawn = self.app_interrupted(&request);
             self.send(codec::control(&request, "interrupt"))?;
+            let awaited = self
+                .events
+                .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
             self.send_all(withdrawn)?;
+            if awaited {
+                self.events.send(ProviderEvent::AgentsChanged).await?;
+            }
         } else {
             self.events.send(ProviderEvent::Interrupted(id)).await?;
         }
@@ -1250,6 +1266,16 @@ impl<'a> Connection<'a> {
         self.attest_by = None;
         self.events.ledger(|ledger| ledger.refuse_unshown());
         self.sweep().await
+    }
+
+    /// Answer every request that got neither a card nor an answer yet.
+    fn refuse_asked(&mut self) {
+        for frame in std::mem::take(&mut self.asked).into_values() {
+            if let Some(id) = frame["request_id"].as_str() {
+                // A closed pipe leaves nothing to answer.
+                let _ = self.send(codec::deny(id, None, false));
+            }
+        }
     }
 
     fn observe_commands(&mut self, frame: &Value) {
@@ -1319,10 +1345,8 @@ impl<'a> Connection<'a> {
                 return Ok(());
             }
         }
-        if self.tracks_agents() {
-            if frame["type"] == "assistant" {
-                self.observe_spawns(&frame);
-            }
+        if self.tracks_agents() && frame["type"] == "assistant" {
+            self.observe_spawns(&frame);
         }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
@@ -1431,7 +1455,6 @@ impl<'a> Connection<'a> {
                     .ledger(|ledger| ledger.turn_ending(id, Instant::now()));
                 self.sweep().await?;
                 self.events.stop_grants(id);
-                self.events.ledger(|ledger| ledger.turn_reporting());
                 let turn = self.turn.as_mut().unwrap();
                 turn.outcome = Some(outcome);
                 let summary = if self.settings.configured.is_none()
@@ -1579,8 +1602,6 @@ impl<'a> Connection<'a> {
             };
             self.turn = None;
             self.events.send(event).await?;
-            // The next sweep shows what arrived after the result.
-            self.events.ledger(|ledger| ledger.turn_reported());
         }
         Ok(())
     }
@@ -1854,6 +1875,8 @@ impl<'a> Connection<'a> {
             .replace_request(self.settings.generation, &id)
             .await?;
         self.pending.remove(&id);
+        // Before any refusal below: no earlier request of this ID is left.
+        self.events.ledger(|ledger| ledger.dropped(&id));
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
@@ -1895,9 +1918,16 @@ impl<'a> Connection<'a> {
         let ticket = self
             .events
             .ledger(|ledger| ledger.asked(&id, asker, answered, Instant::now()));
-        let ticket = ticket.map(|ticket| {
-            self.asked.insert(ticket, frame);
-        });
+        let ticket = match ticket {
+            Ok(ticket) => {
+                self.asked.insert(ticket, frame);
+                Ok(())
+            }
+            Err(failure) => {
+                self.send(codec::deny(&id, None, false))?;
+                Err(failure)
+            }
+        };
         // Also after an error: an earlier request of this ID still gets its end.
         self.sweep().await?;
         Ok(ticket?)

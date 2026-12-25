@@ -84,6 +84,8 @@ struct Run {
     replaced: Option<(Name, usize)>,
     /// The ledger's ticket of each shown request.
     tickets: BTreeMap<Name, u64>,
+    /// What the returned interrupts cover.
+    sent: BTreeSet<(String, String)>,
 }
 
 impl Run {
@@ -106,6 +108,7 @@ impl Run {
             pending: BTreeMap::new(),
             replaced: None,
             tickets: BTreeMap::new(),
+            sent: BTreeSet::new(),
         }
     }
 
@@ -189,15 +192,24 @@ impl Run {
             .copied()
             .filter(|&ticket| self.ledger.verdict(ticket, self.now))
             .collect();
+        let before = self.due();
         let actions = self.ledger.sweep(self.now, false);
-        let interrupts = actions
+        let asked: BTreeSet<(String, String)> = actions
             .iter()
-            .filter(|action| matches!(action, Action::Interrupt { .. }))
-            .count();
-        assert!(
-            self.codex || interrupts <= 1,
-            "one interrupt stops the tree"
-        );
+            .filter_map(|action| match action {
+                Action::Interrupt { agent, run } => Some((agent.clone(), run.clone())),
+                _ => None,
+            })
+            .collect();
+        let marked: BTreeSet<_> = self.due().difference(&before).cloned().collect();
+        if self.codex {
+            assert_eq!(asked, marked, "one interrupt for each run");
+        } else {
+            // One interrupt stops the whole tree of Claude.
+            assert_eq!(asked.len(), usize::from(!marked.is_empty()), "{marked:?}");
+            assert!(asked.is_subset(&marked));
+        }
+        self.sent.extend(marked);
         for action in actions {
             if let Action::Refuse { ticket, .. } = &action {
                 assert!(!allowed.contains(ticket), "allowed, then ended");
@@ -236,8 +248,8 @@ impl Run {
         }
     }
 
-    /// The runs for which an interrupt was asked.
-    fn interrupted(&self) -> BTreeSet<(String, String)> {
+    /// The runs the ledger counts as asked to stop.
+    fn due(&self) -> BTreeSet<(String, String)> {
         self.ledger
             .agents
             .iter()
@@ -690,8 +702,9 @@ fn differs(run: &Run, oracle: &Oracle) -> Option<String> {
         let want: Vec<_> = want.collect();
         return Some(format!("ledger {:?}, oracle {want:?}", run.out));
     }
-    let sent = run.interrupted();
-    (sent != oracle.sent).then(|| format!("interrupted: ledger {sent:?}, oracle {:?}", oracle.sent))
+    let sent = &run.sent;
+    (*sent != oracle.sent)
+        .then(|| format!("interrupted: ledger {sent:?}, oracle {:?}", oracle.sent))
 }
 
 fn step(mode: Mode, run: &mut Run, oracle: &Oracle, h: &[E]) -> Oracle {

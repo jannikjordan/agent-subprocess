@@ -34,7 +34,7 @@ A pending approval can also resolve by withdrawal, expiry or cancellation.
 The CLI can start sub-agents on its own. Their approval requests reach the chat.
 
 - `ApprovalRequest.agent_id` and `ApprovalResolved.agent_id` name the sub-agent. The main agent has none.
-- A request and its resolution can arrive after `TurnFinished`. Answer it with `reply` as usual.
+- A request and its resolution can arrive before or after `TurnFinished`. Answer it with `reply` as usual.
 - An unanswered request makes the sub-agent wait. `approval_timeout_seconds` denies it.
 - `interrupt` stops the running turn and every sub-agent, also between turns. `close` stops everything.
 - Only the main agent can leave plan mode. A sub-agent's request to do so is refused with a notice.

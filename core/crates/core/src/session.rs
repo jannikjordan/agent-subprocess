@@ -336,7 +336,6 @@ pub(crate) enum Replacement {
     Delivered,
 }
 
-// The adapter serializes native request publication, dispatch and input cutoff.
 /// Cancel ends one Codex sub-agent. Claude's interrupt stops the whole tree.
 fn cancels_one(provider: Option<Provider>, key: &approval::Key) -> bool {
     provider == Some(Provider::Codex) && key.owner.is_some()
@@ -352,6 +351,7 @@ pub(crate) fn control_deadline(stage: &str) -> Instant {
     Instant::now() + control_timeout(stage)
 }
 
+// The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
     live: Vec<approval::Live>,
     policy: Option<String>,
@@ -1506,7 +1506,7 @@ struct Session<'a> {
     turn: Option<Turn>,
     turn_count: u64,
     interrupt: Option<Interrupt>,
-    /// The registry's state at the last read under the gate.
+    /// Whether a sub-agent ran at the last read under the gate.
     agents_running: bool,
     /// Limit for a stopped sub-agent that no pending interrupt covers.
     agent_stop_by: Option<Instant>,
@@ -2345,14 +2345,6 @@ impl<'a> Session<'a> {
             {
                 self.staged_provider_event = Some(event);
                 break;
-            }
-            // A sub-agent's card that the adapter sent after the end of a turn
-            // follows the report of that end.
-            if !self.closing
-                && self.interrupt.is_none()
-                && matches!(&event, ProviderEvent::Approval(request) if request.key.detached())
-            {
-                outcome = outcome.and(self.finish_turn());
             }
             outcome = outcome.and(self.provider_event(event, stop));
             if outcome.is_err() && !self.closing {

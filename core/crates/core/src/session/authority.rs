@@ -138,8 +138,6 @@ struct Request {
     shown: bool,
     /// It was shown without a run.
     unrecorded: bool,
-    /// It arrived after the result of a turn that was not yet reported.
-    after_result: bool,
 }
 
 /// How a request ends without an answer of the app.
@@ -153,8 +151,6 @@ enum End {
 enum Hold {
     Record,
     Verification,
-    /// The end of the turn whose result came before the request.
-    Report,
 }
 
 enum Verdict {
@@ -226,8 +222,6 @@ pub(crate) struct Ledger {
     stopped_through: u64,
     closed: bool,
     verifying: bool,
-    /// A result was read and the end of its turn is not reported yet.
-    reporting: bool,
     agents: BTreeMap<String, Agent>,
     agent_count: u64,
     clock: u64,
@@ -258,7 +252,6 @@ impl Ledger {
             stopped_through: 0,
             closed: false,
             verifying: provider == Provider::Claude,
-            reporting: false,
             agents: BTreeMap::new(),
             agent_count: 0,
             clock: 0,
@@ -308,20 +301,6 @@ impl Ledger {
     /// The user turn grants nothing any more.
     pub fn turn_closed(&mut self, turn: u64) {
         self.open.remove(&turn);
-    }
-
-    /// The result of the turn was read. A request that arrives from now on is
-    /// shown after the end of the turn, in the order of the CLI.
-    pub fn turn_reporting(&mut self) {
-        self.reporting = true;
-    }
-
-    /// The end of the turn was handed on.
-    pub fn turn_reported(&mut self) {
-        self.reporting = false;
-        for request in &mut self.requests {
-            request.after_result = false;
-        }
     }
 
     /// A new verification of the session holds back every new grant.
@@ -668,7 +647,6 @@ impl Ledger {
             seen,
             until,
             shown: false,
-            after_result: self.reporting,
             unrecorded: false,
         });
         // One ID cannot name two actions of Codex.
@@ -677,7 +655,11 @@ impl Ledger {
                 (request.ticket == ticket).then_some(End::Refuse { notice: false })
             });
         }
-        self.bound_waiting(now)?;
+        if let Err(failure) = self.bound_waiting(now) {
+            // The adapter refuses it with this failure.
+            self.requests.retain(|request| request.ticket != ticket);
+            return Err(failure);
+        }
         Ok(ticket)
     }
 
@@ -742,10 +724,10 @@ impl Ledger {
         }
     }
 
-    /// The ID of a request that still waits names something the ledger does
-    /// not judge now: what waited is gone.
+    /// The CLI used the ID for something the ledger does not judge: no earlier
+    /// request of it is left, shown or not.
     pub fn dropped(&mut self, id: &str) {
-        self.end_requests(|request| (request.id == id && !request.shown).then_some(End::Withdraw));
+        self.end_requests(|request| (request.id == id).then_some(End::Withdraw));
     }
 
     /// Whether a record of this session named or started the thread.
@@ -816,16 +798,19 @@ impl Ledger {
     }
 
     /// The adapter sent an interrupt: of one Codex run, or of the whole tree,
-    /// also one of a turn.
-    pub fn interrupt_sent(&mut self, of: Option<(&str, &str)>, now: Instant) {
+    /// also one of a turn. Whether a run is awaited because of it.
+    pub fn interrupt_sent(&mut self, of: Option<(&str, &str)>, now: Instant) -> bool {
         let through = self.stopped_through;
+        let mut awaited = false;
         for (native, open, run) in self.open_runs_mut() {
             let covered = of.is_none_or(|of| of == (native.as_str(), open.as_str()));
             if covered && stops(through, run) {
                 run.due = true;
                 run.sent.get_or_insert(now);
+                awaited = true;
             }
         }
+        awaited
     }
 
     fn take_interrupts(&mut self) -> Vec<Action> {
@@ -1021,9 +1006,6 @@ impl Ledger {
             Verdict::Grant(_) if self.verifying && !request.shown => {
                 Verdict::Wait(Hold::Verification)
             }
-            Verdict::Grant(_) if request.after_result && !request.shown => {
-                Verdict::Wait(Hold::Report)
-            }
             _ => verdict,
         }
     }
@@ -1088,8 +1070,9 @@ impl Ledger {
     }
 
     /// What is due now. Every action is returned once. `turn_running` says that
-    /// Claude still works on a user turn: that turn's own interrupt or end
-    /// comes first.
+    /// the CLI still works on a user turn. Claude then holds its interrupts
+    /// back. Codex, which passes it until the turn's own interrupt is sent,
+    /// holds them back only for a stop of that turn.
     pub fn sweep(&mut self, now: Instant, turn_running: bool) -> Vec<Action> {
         self.swept = Some(now);
         let mut shown = Vec::new();
@@ -1132,7 +1115,9 @@ impl Ledger {
         actions.append(&mut shown);
         // A Claude interrupt would hit a healthy turn too.
         let idle = !turn_running && self.open.iter().all(|turn| *turn <= self.stopped_through);
-        if self.codex || idle {
+        // Codex stops each thread on its own, so only the stopped turn waits.
+        let codex = self.codex && (!turn_running || self.latest > self.stopped_through);
+        if codex || !self.codex && idle {
             actions.extend(self.take_interrupts());
         }
         actions.extend(self.take_notices(now));
