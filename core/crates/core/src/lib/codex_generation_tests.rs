@@ -566,6 +566,10 @@ async fn codex_generation_takes_only_the_items_of_its_turn() {
     let mut repeated = Gen::turning(vec![working("working"), image("i1", json!({}))]);
     repeated.turn.push(working("working"));
     repeated.run().await.published("note replayed after the turn", 1);
+    let nameless = notify("item/completed", json!({"threadId":THREAD, "turnId":TURN,
+        "item":{"type":"agentMessage", "delivery":"async", "text":"working"}}));
+    Gen::turning(vec![nameless, image("i1", json!({}))])
+        .run().await.failed("note without an ID", "protocol_error", "");
     after(working("late")).run().await.failed("new note after the turn", "protocol_error", "");
     let mut changed = Gen::turning(vec![working("working"), image("i1", json!({}))]);
     changed.turn.push(working("changed"));
