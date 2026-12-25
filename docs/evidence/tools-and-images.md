@@ -186,7 +186,18 @@ On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
 (x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
 resolved `haiku` to `claude-haiku-5-5`. Linux and Windows used release
 builds of `f9e65ac5`, macOS a build of `067781c8`. The answered rows took
-1 to 3 seconds. Haiku is the live-tested model for Claude image input.
+1 to 3 seconds. All current Claude models are live-tested on macOS, only Haiku
+on Linux and Windows.
+
+On December 25, 2026 the one PNG and one JPEG rows ran with other models on
+macOS (arm64), with Claude Code 2.1.357 and a debug core of `e4d14aa9`. The
+image records were right in every run. Linux and Windows were not repeated.
+
+| Selector | PNG | JPEG |
+| --- | --- | --- |
+| `haiku`, `sonnet`, `opus`, `fable` | Read at the first try | Read at the first try |
+| No model, resolved to `claude-opus-5-6` | Read at the first try | Read at the first try |
+| `haiku-id`, resolved to `claude-haiku-5-5` | Read at the second try | Failed once after three misreads (extra or split digits), then read at the second try of a rerun |
 
 On macOS Haiku misread some stills, and sometimes answered one still with
 the same number twice. The records of those runs show one image and one

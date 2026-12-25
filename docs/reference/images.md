@@ -144,7 +144,7 @@ image after the request.
 
 - Claude accepts images on fresh ephemeral restricted `prompt_only` runs.
 - This works on macOS, Linux and Windows with Claude Code 2.1.357 or newer.
-- Any model accepted by Claude Code can be selected. Only Haiku is live-tested.
+- Any model accepted by Claude Code can be selected. All current models are live-tested on macOS, only Haiku on Linux and Windows ([evidence](../evidence/tools-and-images.md#image-input-qualification)).
 - The core sends the images first, in a message that starts no inference, and sends the
   prompt only after Claude replayed every image unchanged.
 - Images cannot be combined with the subscription usage guard.
