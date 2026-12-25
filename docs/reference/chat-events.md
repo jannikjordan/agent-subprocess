@@ -36,13 +36,10 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - `ApprovalRequest.agent_id` and `ApprovalResolved.agent_id` name the sub-agent. The main agent has none.
 - A request and its resolution can arrive after `TurnFinished`. Answer it with `reply` as usual.
 - An unanswered request makes the sub-agent wait. `approval_timeout_seconds` denies it.
-- `interrupt` stops the running turn and every sub-agent, also between turns. It succeeds once they ended.
-- A sub-agent that ignores the stop ends the session after 30 seconds.
-- A mode change stops running sub-agents first. `close` stops everything.
-- `cancel` on a Codex sub-agent ends that sub-agent only. A Claude `cancel` stops all agents.
+- `interrupt` stops the running turn and every sub-agent, also between turns. `close` stops everything.
 - Only the main agent can leave plan mode. A sub-agent's request to do so is refused with a notice.
-- With `approval_policy`, a Claude sub-agent is decided only while the turn is open. Codex sub-agents are refused.
 - A Claude agent without a start record, such as a workflow agent, asks like the main agent, without `agent_id`.
+- When a request ends, what an automatic policy may grant and what a stop covers: [sub-agent requests](../protocol/approvals.md#sub-agent-requests).
 
 ### Command receipts
 
