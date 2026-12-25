@@ -76,6 +76,9 @@ Such a process may outlive the call.
 
 The vendor's own updaters do not take the library's claim.
 
+One claim covers both CLIs: per home on Linux and macOS, per account on Windows. A second install
+or update gets `installer_busy`, so run Claude Code and Codex updates one after the other.
+
 ### Interrupted update
 
 Cancel, a deadline or a crash can stop the vendor's updater at any point. The library repairs
