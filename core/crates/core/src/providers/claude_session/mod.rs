@@ -16,7 +16,8 @@ use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
-use crate::session::agents::{Agents, ChildRequests, Early, Parent, Phase};
+use crate::session::agents::{ChildRequests, Owner};
+use crate::session::authority::Asker;
 
 mod agents;
 use crate::session::{
@@ -638,14 +639,9 @@ struct Connection<'a> {
     rename_notice_ids: HashSet<String>,
     effort: Option<String>,
     turn: Option<Turn>,
-    /// The user turn that sub-agents started between turns count for.
-    last_turn: u64,
-    /// The tool calls that can start sub-agents.
-    spawns: agents::Spawns,
-    /// Records that wait for another record of their agent.
-    early: Early<agents::Held>,
+    /// The frames of requests that are not shown yet, by their ticket.
+    asked: HashMap<u64, Value>,
     output: events::Events,
-    held: HashMap<String, Approval>,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
     verification: Option<StoreCheck>,
@@ -690,9 +686,6 @@ impl<'a> Connection<'a> {
             app: None,
             deferred: Vec::new(),
             configured_turn: configured::Turn::default(),
-            last_turn: 0,
-            spawns: agents::Spawns::default(),
-            early: Early::default(),
             settings,
             events,
             store,
@@ -720,7 +713,7 @@ impl<'a> Connection<'a> {
             },
             turn: None,
             output: events::Events::default(),
-            held: HashMap::new(),
+            asked: HashMap::new(),
             pending: HashMap::new(),
             attest_by: None,
             verification: None,
@@ -737,6 +730,8 @@ impl<'a> Connection<'a> {
         startup: Instant,
         initialized: &AtomicBool,
     ) -> Result<Next> {
+        // Nothing is granted to a new process before it is verified.
+        self.events.ledger(|ledger| ledger.verifying());
         let deadline = startup.min(control_deadline(hook_label!("claude-initialize")));
         let initialization = tokio::select! {
             biased;
@@ -816,7 +811,7 @@ impl<'a> Connection<'a> {
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
                     return Ok(());
                 }
-                Some("control_request") => self.approval(frame, false, false).await?,
+                Some("control_request") => self.approval(frame, false).await?,
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)
                 }
@@ -867,6 +862,9 @@ impl<'a> Connection<'a> {
         let mut closing = false;
         let mut stdout_ended = false;
         loop {
+            if let Err(error) = self.sweep().await {
+                self.fail(error).await?;
+            }
             if stdout_ended && self.verification.is_none() {
                 return self.stdout_closed().await;
             }
@@ -889,7 +887,9 @@ impl<'a> Connection<'a> {
                 }
                 return Ok(Next::Close);
             }
-            let early_by = self.early.deadline();
+            let place_by = self
+                .events
+                .ledger(|ledger| ledger.deadline(Instant::now()));
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
             let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
@@ -955,7 +955,7 @@ impl<'a> Connection<'a> {
                         self.observe_prompt_start().await?;
                         self.verification = None;
                         self.prompt = None;
-                        self.refuse_held()?;
+                        self.refuse_all().await?;
                         self.close_app().await?;
                         closing = true;
                     }
@@ -975,12 +975,8 @@ impl<'a> Connection<'a> {
                         self.finish_turn().await?;
                     }
                 }
-                () = sleep_until(early_by.unwrap_or_else(Instant::now)), if early_by.is_some() => {
-                    for held in self.early.expired() {
-                        self.release(held).await?;
-                    }
-                    self.report_unresolved().await?;
-                }
+                // The sweep at the top of the loop does the rest.
+                () = sleep_until(place_by.unwrap_or_else(Instant::now)), if place_by.is_some() => {}
                 () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
                     self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.").into()).await?;
                 }
@@ -1015,7 +1011,6 @@ impl<'a> Connection<'a> {
                     let received = async {
                         if self.app.is_none() || self.app_frame(&frame).await? {
                             self.receive(frame, closing).await?;
-                            self.report_unresolved().await?;
                         }
                         Ok(())
                     };
@@ -1152,7 +1147,6 @@ impl<'a> Connection<'a> {
             }
         }
         self.app_prompted(id, &prompt_id)?;
-        self.last_turn = id;
         self.output.start_turn();
         self.turn = Some(Turn {
             id,
@@ -1194,7 +1188,7 @@ impl<'a> Connection<'a> {
         self.verification = None;
         self.prompt = None;
         self.rename = None;
-        let refusals = self.refuse_held();
+        let refusals = self.refuse_all().await;
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
             .await?;
@@ -1214,7 +1208,9 @@ impl<'a> Connection<'a> {
                 .is_some_and(|write| write.receipt.cancel());
             self.input_written(started).await?;
         }
-        self.refuse_held()?;
+        // The driver closed or stopped what this turn covers.
+        self.attest_by = None;
+        self.sweep().await?;
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             if turn.interrupt.is_some() {
                 return Ok(());
@@ -1222,12 +1218,12 @@ impl<'a> Connection<'a> {
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
             // The interrupt covers the sub-agents too.
-            self.events.agents(Agents::take_stops);
+            self.events
+                .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
             let withdrawn = self.app_interrupted(&request);
             self.send(codec::control(&request, "interrupt"))?;
             self.send_all(withdrawn)?;
         } else {
-            self.stop_agents()?;
             self.events.send(ProviderEvent::Interrupted(id)).await?;
         }
         Ok(())
@@ -1248,12 +1244,11 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn refuse_held(&mut self) -> Result<()> {
+    /// This process ends or interrupts: refuse what is not shown.
+    async fn refuse_all(&mut self) -> Result<()> {
         self.attest_by = None;
-        for (id, _) in std::mem::take(&mut self.held) {
-            self.send(codec::deny(&id, None, false))?;
-        }
-        Ok(())
+        self.events.ledger(|ledger| ledger.refuse_unshown());
+        self.sweep().await
     }
 
     fn observe_commands(&mut self, frame: &Value) {
@@ -1324,11 +1319,8 @@ impl<'a> Connection<'a> {
             }
         }
         if self.tracks_agents() {
-            match frame["type"].as_str() {
-                Some("assistant") => self.observe_spawns(&frame).await?,
-                // Nothing that still waits outlives the turn it arrived in.
-                Some("result") => self.release_requests().await?,
-                _ => {}
+            if frame["type"] == "assistant" {
+                self.observe_spawns(&frame);
             }
         }
         match frame["type"].as_str() {
@@ -1352,18 +1344,12 @@ impl<'a> Connection<'a> {
             {
                 self.observe_task(&frame).await?;
             }
-            Some("control_request") => self.approval(frame, closing, false).await?,
+            Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
-                self.held.remove(id);
-                self.discard_held_request(id);
-                for id in self
-                    .events
-                    .withdraw_requests(self.settings.generation, |request| request == id)
-                    .await?
-                {
-                    self.pending.remove(&id);
-                }
+                self.events.ledger(|ledger| ledger.cancelled(id, None));
+                // Also a card the ledger already took back.
+                self.withdraw(id).await?;
             }
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
                 let deadline = self
@@ -1403,7 +1389,7 @@ impl<'a> Connection<'a> {
                         && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
                 }) =>
             {
-                self.refuse_held()?;
+                self.attest_by = None;
                 if self
                     .native_id
                     .as_deref()
@@ -1437,8 +1423,14 @@ impl<'a> Connection<'a> {
                     _ if self.failed => "failed",
                     _ => return Err(codec::invalid().into()),
                 };
+                // What waits for a record of this turn is shown or refused
+                // while the turn is still open.
+                let id = self.turn.as_ref().unwrap().id;
+                self.events
+                    .ledger(|ledger| ledger.turn_ending(id, Instant::now()));
+                self.sweep().await?;
+                self.events.stop_grants(id);
                 let turn = self.turn.as_mut().unwrap();
-                self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
                 let summary = if self.settings.configured.is_none()
                     && !self.failed
@@ -1695,6 +1687,7 @@ impl<'a> Connection<'a> {
         if self.verification.is_none() {
             self.prompt_gate
                 .attest(transport::Attestation::Pending, None);
+            self.events.ledger(|ledger| ledger.verifying());
             let store = self.store.clone();
             let events = Arc::clone(self.events);
             let id = id.to_owned();
@@ -1765,10 +1758,9 @@ impl<'a> Connection<'a> {
                 .await?;
         }
         self.attest_by = None;
-        for (id, approval) in std::mem::take(&mut self.held) {
-            self.publish(id, approval).await?;
-        }
-        Ok(())
+        self.events.ledger(|ledger| ledger.verified());
+        // Held cards appear before the turn can be reported as finished.
+        self.sweep().await
     }
 
     async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
@@ -1794,28 +1786,70 @@ impl<'a> Connection<'a> {
                 turn: turn.id,
             });
         }
-        if let Err(error) = self
-            .events
-            .send(ProviderEvent::Approval(approval.request))
-            .await
-        {
-            self.send(codec::deny(&id, None, false))?;
-            return Err(error.into());
+        let ticket = approval.request.key.ticket;
+        match self.events.publish(approval.request).await {
+            Ok(true) => {
+                self.pending.insert(id, approval.input);
+                Ok(())
+            }
+            Ok(false) => {
+                if let Some(ticket) = ticket {
+                    self.events.ledger(|ledger| ledger.answered(ticket, false));
+                }
+                self.send(codec::deny(&id, None, false))
+            }
+            Err(error) => {
+                self.send(codec::deny(&id, None, false))?;
+                Err(error.into())
+            }
         }
-        self.pending.insert(id, approval.input);
+    }
+
+    /// Show the request behind a ticket as a card.
+    async fn show(
+        &mut self,
+        id: String,
+        ticket: u64,
+        turn: u64,
+        owner: Option<Owner>,
+    ) -> Result<()> {
+        let Some(mut frame) = self.asked.remove(&ticket) else {
+            return Ok(());
+        };
+        let data = &mut frame["request"];
+        let tool = data["tool_name"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let generation = self.settings.generation;
+        let approval = Approval::new(generation, turn, &id, owner, Some(ticket), data, &tool)
+            .or_else(|error| {
+                self.send(codec::deny(&id, None, false))?;
+                Err(error)
+            })?;
+        self.publish(id, approval).await
+    }
+
+    async fn withdraw(&mut self, id: &str) -> Result<()> {
+        for id in self
+            .events
+            .withdraw_requests(self.settings.generation, |request| request == id)
+            .await?
+        {
+            self.pending.remove(&id);
+        }
         Ok(())
     }
 
-    async fn approval(&mut self, mut frame: Value, closing: bool, waited: bool) -> Result<()> {
+    /// Check a new request and hand it to the ledger; the next sweep shows or
+    /// refuses it.
+    async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
         let replacement = self
             .events
             .replace_request(self.settings.generation, &id)
             .await?;
-        // One replacement covers a published, an unattested and a waiting request.
-        self.held.remove(&id);
         self.pending.remove(&id);
-        self.discard_held_request(&id);
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
@@ -1828,90 +1862,41 @@ impl<'a> Connection<'a> {
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
             return self.refuse_unsupported(&id, &method).await;
         };
-        let children = self.settings.child_requests;
         let tracked = data["agent_id"]
             .as_str()
             .filter(|_| self.tracks_agents())
             .map(str::to_owned);
-        let agent = tracked
-            .clone()
-            .filter(|_| children != ChildRequests::AsBefore);
         // Only the main agent can leave plan mode.
-        if agent.is_some() && tool == "ExitPlanMode" {
+        if tracked.is_some()
+            && self.settings.child_requests != ChildRequests::AsBefore
+            && tool == "ExitPlanMode"
+        {
             return self.refuse_unsupported(&id, "can_use_tool").await;
         }
-        // A committed reply on the same ID makes the replacement ambiguous.
-        if replacement == Replacement::Delivered || self.failed || closing {
+        // Only a sub-agent the app can tell apart outlives the running turn.
+        let apart = tracked.is_some() && self.settings.child_requests != ChildRequests::AsBefore;
+        let running = self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none());
+        if self.failed || closing || !(apart || running) {
             return self.send(codec::deny(&id, None, false));
         }
-        // Without a policy a sub-agent's request settles with its execution.
-        // A request of an agent that no record names stays like the main one.
-        let detached = agent
-            .as_deref()
-            .filter(|_| children == ChildRequests::Detached);
-        let execution = detached.and_then(|agent| {
-            self.events.agents(|agents| {
-                let turn = agents.execution(agent).map(|(_, turn)| turn)?;
-                let owner = agents.owner(agent, true)?;
-                Some((turn, agents.authorizes(owner.serial).then_some(owner)))
-            })
+        let asker = tracked.as_deref().map(|agent| Asker {
+            agent,
+            execution: None,
         });
-        let (turn, owner) = match execution {
-            Some((turn, Some(owner))) if !self.events.grants_stopped(u64::MAX) => {
-                (turn, Some(owner))
-            }
-            Some(_) => return self.send(codec::deny(&id, None, false)),
-            None => {
-                if let Some(agent) = detached.filter(|_| !waited) {
-                    match self.early.hold(agent, agents::Held::Request(frame)) {
-                        Some(agents::Held::Request(full)) => frame = full,
-                        _ => return Ok(()),
-                    }
-                }
-                // Only the unrecorded agent and, without a policy, an app that
-                // cannot tell them apart get the open turn for another's work.
-                let own = tracked
-                    .as_deref()
-                    .filter(|_| detached.is_some() || self.events.has_policy())
-                    .and_then(|agent| self.events.agents(|agents| agents.turn_of(agent)));
-                let Some(turn) = self.turn.as_ref().filter(|turn| {
-                    turn.outcome.is_none()
-                        && turn.interrupt.is_none()
-                        && own.is_none_or(|own| own == turn.id)
-                        && !self.events.grants_stopped(turn.id)
-                }) else {
-                    return self.send(codec::deny(&id, None, false));
-                };
-                let owner = agent
-                    .as_deref()
-                    .filter(|_| detached.is_none())
-                    .and_then(|agent| {
-                        self.events
-                            .agents(|agents| agents.owner(agent, false))
-                    });
-                (turn.id, owner)
-            }
-        };
-        if self.held.len() >= CONTROL_QUEUE {
-            return Err(codec::invalid().into());
-        }
-        let data = &mut frame["request"];
-        let approval = Approval::new(self.settings.generation, turn, &id, owner, data, &tool).or_else(
-            |error| {
-                self.send(codec::deny(&id, None, false))?;
-                Err(error)
-            },
-        )?;
-        if self.attested && self.verification.is_none() {
-            self.publish(id, approval).await?;
-        } else {
-            self.held.insert(id, approval);
-            if self.verification.is_none() {
-                self.attest_by
-                    .get_or_insert_with(|| control_deadline(hook_label!("claude-attestation")));
-            }
-        }
-        Ok(())
+        // A committed reply on the same ID makes the replacement ambiguous.
+        let answered = replacement == Replacement::Delivered;
+        let ticket = self
+            .events
+            .ledger(|ledger| ledger.asked(&id, asker, answered, Instant::now()));
+        let ticket = ticket.map(|ticket| {
+            self.asked.insert(ticket, frame);
+        });
+        // Also after an error: an earlier request of this ID still gets its end.
+        self.sweep().await?;
+        Ok(ticket?)
     }
 }
 

@@ -491,6 +491,7 @@ async fn queue_file_approval(
                 request: "native".into(),
                 item: None,
                 owner: None,
+                ticket: None,
             },
             preview: json!({"kind":"file_change","preview_complete":true,"decisions":["accept","decline"],
                 "action":{"changes":[{"path":"notes","kind":"update","diff":"patch"}],"grant_root":null}}),

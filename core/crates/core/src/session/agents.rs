@@ -262,13 +262,6 @@ impl Agents {
         Some((&run.execution, run.turn))
     }
 
-    /// The user turn an agent works, or last worked, for. 0 is no known turn.
-    pub fn turn_of(&self, native: &str) -> Option<u64> {
-        let agent = self.table.get(native)?;
-        let turn = agent.run.as_ref().map(|run| run.turn);
-        turn.or_else(|| agent.turns.back().copied())
-    }
-
     /// Running executions, and records that may still start one.
     pub fn busy(&self) -> bool {
         self.unresolved || self.runs().next().is_some()

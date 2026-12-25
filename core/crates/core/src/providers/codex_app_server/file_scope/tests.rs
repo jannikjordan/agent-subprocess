@@ -42,6 +42,7 @@ impl Fixture {
             request: "r".into(),
             item: Some("i".into()),
             owner: None,
+            ticket: None,
         };
         let preview = Kind::File.preview(&params, Some(&patch), true);
         let mut evidence = approval::Evidence::decode("codex", &key, params.clone(), &preview);
