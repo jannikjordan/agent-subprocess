@@ -114,8 +114,9 @@ jobs:
     name: Fixtures (${{ matrix.os }}, Python ${{ matrix.python }})
     needs: candidate
     runs-on: ${{ matrix.os }}
-    # The macOS job already runs 13-15 minutes on shared runners.
-    timeout-minutes: 25
+    # The macOS and Windows jobs run 22-25 minutes on shared runners. Release
+    # waits 47 minutes for these checks, so stay well below that.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
