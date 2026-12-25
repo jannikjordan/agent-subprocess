@@ -141,6 +141,11 @@ impl Gen {
             instructions += &format!(" The conversation holds exactly {count} template images. \
                 Pass num_last_images_to_include={count} to the image generation tool.");
         }
+        let mut names = names();
+        if count > 0 {
+            // Template runs also pin the image budget, listed in name order.
+            names.insert(names.len() - 1, json!("unified_image_budget"));
+        }
         let mut thread = json!({
             "ephemeral":true, "environments":[], "sandbox":"read-only", "approvalPolicy":"never",
             "modelProvider":"openai", "model":"gpt-vision", "config":self.thread_config,
@@ -162,7 +167,7 @@ impl Gen {
             respond(4, self.models.clone()),
             expect(5, "thread/start", thread),
             respond(5, self.opened.clone()),
-            expect(6, "experimentalFeature/list", json!({"threadId":THREAD, "names":names(), "limit":100})),
+            expect(6, "experimentalFeature/list", json!({"threadId":THREAD, "names":names, "limit":100})),
             respond(6, self.features.clone()),
         ];
         let mut id = 7;

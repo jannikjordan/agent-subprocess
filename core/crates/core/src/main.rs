@@ -14,6 +14,9 @@ fn main() {
     if matches!(arguments.as_slice(), [flag] if flag == agent_subprocess_core::VALIDATOR_FLAG) {
         std::process::exit(agent_subprocess_core::validator_entry());
     }
+    if matches!(arguments.as_slice(), [flag] if flag == agent_subprocess_core::TEMPLATE_VALIDATOR_FLAG) {
+        std::process::exit(agent_subprocess_core::template_validator_entry());
+    }
     if matches!(arguments.as_slice(), [flag] if flag == agent_subprocess_core::OUTPUT_VALIDATOR_FLAG) {
         std::process::exit(agent_subprocess_core::output_validator_entry());
     }

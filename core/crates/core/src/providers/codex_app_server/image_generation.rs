@@ -41,11 +41,16 @@ const NOT_SENT: &str = "The prompt was not sent.";
 /// The App Server launch in the private folder `cwd`. Template images also
 /// need the values that keep image input intact.
 pub(crate) fn launch(cwd: &str, templates: bool) -> Launch {
+    codex_app_server_launch(&run_settings(cwd, templates))
+}
+
+/// What the launch sets and Codex then has to report back.
+fn run_settings(cwd: &str, templates: bool) -> Vec<String> {
     let mut settings = codex_image_generation_settings(cwd);
     if templates {
         settings.extend(IMAGE_PINS.map(str::to_owned));
     }
-    codex_app_server_launch(&settings)
+    settings
 }
 
 /// The features that Codex has to report, taken from the launch itself, so
@@ -175,7 +180,7 @@ pub(crate) fn held_turn(
     destination: &Path,
     templates: Option<(&[Image], &[Media])>,
 ) -> HeldTurn<Generation> {
-    let settings = codex_image_generation_settings(private);
+    let settings = run_settings(private, templates.is_some());
     HeldTurn::new(plan, selection, prompt, Generation {
         features: expected_features(&settings),
         config: expected_config(&settings),
