@@ -93,6 +93,10 @@ subscription usage guard, and installs the CLIs on macOS arm64.
 inside the workspace.
 [Approval policies](../reference/auto-approve-scope.md#optional-approval-policies)
 
+**0.16.0.** Added the CLI update check and update for official installs, CLI
+installation on Windows and Claude image input with every model.
+[Installers](../reference/installers.md#check-and-update-a-cli)
+
 Claude reports are supported on macOS for fresh ephemeral, fresh
 persistent and resumed `prompt_only` runs. Both providers support schemas
 on those routes on macOS, Linux x64 and Windows 11.
