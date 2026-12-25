@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 pub const FLAG: &str = "--validate-images";
+pub const TEMPLATE_FLAG: &str = "--validate-template-images";
 const INVALID_MEDIA: i32 = 3;
 const BATCH_LIMIT: Duration = Duration::from_secs(5);
 const MAX_METADATA: usize = 64 * 1024;
@@ -37,6 +38,10 @@ const INPUT: Policy = Policy {
     budget: 64 * 1024 * 1024,
     ancillary: false,
 };
+
+/// Template images of image generation. A generated PNG carries ancillary
+/// chunks, which are checked here and removed before Codex sees the image.
+const TEMPLATE: Policy = Policy { ancillary: true, ..INPUT };
 
 pub(crate) const OUTPUT: Policy = Policy {
     max_bytes: 32 * 1024 * 1024,
@@ -80,15 +85,18 @@ fn invalid_media() -> Failure {
 #[cfg(test)]
 tokio::task_local! { pub(crate) static TEST_VALIDATOR_ARGV: Vec<std::ffi::OsString>; }
 
+/// Check the images of a request. `templates` selects the policy of the
+/// template images of image generation.
 pub(crate) async fn validate(
     images: &[Image],
+    templates: bool,
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::operation::RunCleanup<'_>,
 ) -> Result<Vec<Media>> {
     let executable = std::env::current_exe().map_err(|_| failed())?;
-    let argv = vec![executable.into_os_string(), FLAG.into()];
+    let argv = vec![executable.into_os_string(), if templates { TEMPLATE_FLAG } else { FLAG }.into()];
     #[cfg(test)]
     let argv = TEST_VALIDATOR_ARGV.try_with(Clone::clone).unwrap_or(argv);
     let reply = std::sync::Mutex::new(None);
@@ -221,7 +229,10 @@ pub(super) fn output_helper() -> i32 {
 }
 
 /// Read the private validator request. Only the MIME types leave this process.
-pub(super) fn helper(with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Option<Media>) -> i32 {
+pub(super) fn helper(
+    with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Option<Media>,
+    read: fn(&Image) -> Option<Media>,
+) -> i32 {
     const INPUT_LIMIT: usize = MAX_ENCODED + 128;
     let mut input = String::new();
     if std::io::stdin()
@@ -243,7 +254,7 @@ pub(super) fn helper(with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Opt
         .spawn(move || {
             images
                 .iter()
-                .map(|image| with_budget(decode, image))
+                .map(|image| with_budget(read, image))
                 .collect::<Option<Vec<_>>>()
         });
     let Ok(thread) = work else { return 1 };
@@ -258,6 +269,25 @@ pub(super) fn helper(with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Opt
         Ok(None) => INVALID_MEDIA,
         Err(_) => 1,
     }
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn encode_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let bits = chunk.iter().enumerate()
+            .fold(0_u32, |bits, (index, byte)| bits | u32::from(*byte) << (16 - 8 * index));
+        for index in 0..4 {
+            text.push(if index <= chunk.len() {
+                char::from(TABLE[(bits >> (18 - 6 * index) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    text
 }
 
 pub(crate) fn base64(encoded: &str) -> Option<Vec<u8>> {
@@ -285,10 +315,44 @@ fn dimensions(width: u32, height: u32, policy: &Policy) -> Option<()> {
         .then_some(())
 }
 
-fn decode(image: &Image) -> Option<Media> {
+pub(super) fn decode(image: &Image) -> Option<Media> {
+    decode_within(image, &INPUT)
+}
+
+pub(super) fn decode_template(image: &Image) -> Option<Media> {
+    decode_within(image, &TEMPLATE)
+}
+
+/// The checked `images` as image generation sends them: a PNG keeps its
+/// critical chunks and `tRNS`, each byte for byte. Nothing is encoded again.
+pub(crate) fn without_ancillary(images: &[Image]) -> Vec<Image> {
+    images.iter().map(|image| {
+        let stripped = base64(&image.data).and_then(|data| strip_png(&data));
+        Image { data: stripped.map_or_else(|| image.data.clone(), |data| encode_base64(&data)) }
+    }).collect()
+}
+
+/// None for anything but a PNG, which then stays as it is.
+fn strip_png(data: &[u8]) -> Option<Vec<u8>> {
+    let mut chunks = data.strip_prefix(PNG_SIGNATURE)?;
+    let mut out = PNG_SIGNATURE.to_vec();
+    while !chunks.is_empty() {
+        let length = usize::try_from(u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?)).ok()?;
+        let (chunk, rest) = chunks.split_at_checked(length.checked_add(12)?)?;
+        let name = &chunk[4..8];
+        // An uppercase first letter marks a critical chunk.
+        if name[0] & 0x20 == 0 || name == b"tRNS" {
+            out.extend_from_slice(chunk);
+        }
+        chunks = rest;
+    }
+    Some(out)
+}
+
+fn decode_within(image: &Image, policy: &Policy) -> Option<Media> {
     let data = base64(&image.data)?;
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(&data, &INPUT)?;
+    if data.starts_with(PNG_SIGNATURE) {
+        png(&data, policy)?;
         Some(Media::Png)
     } else {
         jpeg(&data)?;
@@ -578,6 +642,25 @@ mod tests {
             vec![chunk(b"CRIT", b"")],
         ] {
             assert_eq!(png(&pixel(&extra), &OUTPUT), None);
+        }
+    }
+
+    #[test]
+    fn templates_take_checked_ancillary_chunks_and_lose_them_before_sending() {
+        let credentials = chunk(b"caBX", b"synthetic content credentials");
+        let transparent = chunk(b"tRNS", &[0, 0]);
+        let made = pixel(&[credentials.clone(), transparent.clone(), chunk(b"tEXt", b"key\0value")]);
+        assert_eq!(png(&made, &TEMPLATE), Some(()));
+        assert_eq!(png(&made, &INPUT), None);
+        let sent = without_ancillary(&[Image { data: encode_base64(&made) }]);
+        assert_eq!(base64(&sent[0].data).unwrap(), pixel(&[transparent]));
+        // Anything else goes out as it came in.
+        let jpeg = encode_base64(b"\xff\xd8synthetic");
+        assert_eq!(without_ancillary(&[Image { data: jpeg.clone() }])[0].data, jpeg);
+        let mut wrong = credentials;
+        *wrong.last_mut().unwrap() ^= 1;
+        for extra in [wrong, chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])] {
+            assert_eq!(png(&pixel(&[extra]), &TEMPLATE), None);
         }
     }
 

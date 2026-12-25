@@ -4,6 +4,7 @@
 use super::*;
 use crate::providers::codex_app_server::held::Route;
 use crate::providers::codex_app_server::image_generation::{held_turn, launch};
+use crate::run_rules::TEST_ADMISSION_ROUTES;
 use std::path::Path;
 use crate::providers::{codex_app_server_launch, codex_image_generation_settings};
 
@@ -13,7 +14,12 @@ fn raw_result(result: Value) -> Value {
 }
 
 fn templates(data: &[&'static str]) -> Gen {
-    Gen { templates: data.to_vec(), ..Gen::default() }
+    let mut server = Gen { templates: data.to_vec(), ..Gen::default() };
+    server.features["data"].as_array_mut().unwrap()
+        .push(json!({"name":"unified_image_budget", "enabled":true}));
+    server.config["config"]["model_auto_compact_token_limit"] = json!(1_000_000_000);
+    server.config["config"]["model_post_turn_compact_threshold_percent"] = json!(0);
+    server
 }
 
 #[test]
@@ -101,6 +107,34 @@ async fn codex_generation_takes_templates_only_in_a_fresh_plain_run() {
         outcome.failed(name, "unsupported_input", "");
         assert!(outcome.observations.is_empty(), "{name}");
     }
+}
+
+#[tokio::test]
+async fn codex_generation_reads_the_template_pins_back() {
+    type Edit = fn(&mut Gen);
+    let edits: [(&str, Edit); 3] = [
+        ("image budget", |g| g.features["data"].as_array_mut().unwrap().last_mut().unwrap()["enabled"] = json!(false)),
+        ("compaction limit", |g| g.config["config"]["model_auto_compact_token_limit"] = json!(1000)),
+        ("compaction after the turn",
+            |g| g.config["config"]["model_post_turn_compact_threshold_percent"] = json!(80)),
+    ];
+    for (name, edit) in edits {
+        let mut server = templates(&["AAAA"]);
+        edit(&mut server);
+        let outcome = server.run().await;
+        outcome.refused(name, "tools_not_isolated");
+        assert_eq!(outcome.sent("thread/inject_items"), 0, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn codex_generation_takes_the_floor_of_the_combination() {
+    let row = |feature, minimum| (feature, "codex", crate::platform::current().unwrap().name(),
+        "prompt_only", "ephemeral", "", Some(minimum));
+    let rows = vec![row("image_input", [0, 180, 0]), row("image_generation_with_images", [9, 0, 0])];
+    let outcome = TEST_ADMISSION_ROUTES.scope(rows, templates(&["AAAA"]).run()).await;
+    outcome.failed("older than the combination", "unsupported_input", "");
+    assert_eq!(outcome.sent("turn/start"), 0);
 }
 
 #[tokio::test]

@@ -21,7 +21,8 @@ pub(crate) const RECORD_LIMIT: usize = crate::session::transport::MAX_LINE_BYTES
 const INSTRUCTIONS: &str = "Answer the user's request. No tools are available.";
 /// App Server loads the user's configuration, which `codex exec` can ignore.
 /// These values keep Codex's own defaults over a user value that breaks an
-/// image run. A Codex that does not know one of them ignores it.
+/// image run. A Codex that does not know one of them ignores it. Image
+/// generation with templates also has Codex report them back.
 pub(super) const IMAGE_PINS: [&str; 3] = [
     // `false` turns small stills into records of many megabytes.
     "features.unified_image_budget=true",

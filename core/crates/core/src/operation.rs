@@ -787,10 +787,13 @@ async fn execute(
         None => None,
     };
     let media = if image_route.is_some() {
-        Some(validator::validate(&request.images, &cwd, stop, deadline, cleanup).await?)
+        Some(validator::validate(&request.images, generation.is_some(), &cwd, stop, deadline, cleanup).await?)
     } else {
         None
     };
+    // Template images go to Codex without their ancillary chunks.
+    let templates = generation.as_ref().and(media.as_ref())
+        .map(|_| validator::without_ancillary(&request.images));
     let probe = probe_directory(request.provider)?;
     let mut run = if generation.is_some() {
         codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
@@ -946,7 +949,7 @@ async fn execute(
             codex_app_server::image_generation::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
                 (settings.model, settings.effort), prompt, config_path(probe.path())?, &destination,
-                media.map(|media| (request.images.as_slice(), media)),
+                templates.as_deref().zip(media),
             ),
         ))),
         (None, Some(media)) => Some(HeldTurn::new(plan, &settings, prompt, &request.images, media)?),
@@ -1657,7 +1660,10 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         }
         return Ok(Some(ImageRoute { minimum }));
     }
-    Ok(Some(ImageRoute { minimum: floor }))
+    // The combination adds its floor once it has a live receipt.
+    let combined = templates.then(|| crate::run_rules::admission_evidence(
+        "image_generation_with_images", provider, platform.name(), "")).flatten();
+    Ok(Some(ImageRoute { minimum: combined.map_or(floor, |combined| floor.max(combined)) }))
 }
 
 /// Run one provider session and return its outcome.
