@@ -116,8 +116,8 @@ pub(super) async fn preflight(
         .await;
     #[cfg(target_os = "linux")]
     {
-        let _ = (provider, stop, deadline);
-        destination.check_roots(account)
+        let _ = (stop, deadline);
+        destination.check_roots(provider, account)
     }
 }
 
@@ -141,7 +141,11 @@ impl Context<'_> {
 }
 
 impl Destination {
-    pub(super) fn check_roots(&self, account: &Account) -> Result<(), Failure> {
+    pub(super) fn check_roots(
+        &self,
+        _provider: Provider,
+        account: &Account,
+    ) -> Result<(), Failure> {
         let launcher = self.launcher.parent().ok_or_else(destination_failure)?;
         for root in [self.root.as_path(), launcher] {
             verify::plain_folders(&account.home, root)?;
@@ -181,7 +185,7 @@ impl Destination {
         let destination = self.clone();
         let account = account.clone();
         verify::bounded("installer-destination", stop, deadline, move || {
-            destination.check_roots(&account)?;
+            destination.check_roots(provider, &account)?;
             destination.check_writable()
         })
         .await
