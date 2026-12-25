@@ -129,6 +129,21 @@ fn only_codex_junctions_into_its_releases_are_accepted() {
         assert!(codex.check_roots(&installed.account).is_err(), "{link:?}");
         fs::remove_dir(&link).unwrap();
     }
+    // Nor does a junction inside the releases that leads elsewhere.
+    let (current, inner) = (
+        installed.standalone().join("current"),
+        installed.standalone().join(r"releases\inner"),
+    );
+    fs::create_dir_all(&inner).unwrap();
+    link_directory(&current, &inner);
+    fs::remove_dir(&inner).unwrap();
+    let gone = outside.join("gone");
+    fs::create_dir_all(&gone).unwrap();
+    link_directory(&inner, &gone);
+    fs::remove_dir(&gone).unwrap();
+    assert!(codex.check_roots(&installed.account).is_err());
+    fs::remove_dir(&current).unwrap();
+    fs::remove_dir(&inner).unwrap();
     // No other folder on the way may be a junction.
     let programs = installed.account.local.join("Programs");
     fs::remove_dir_all(&programs).unwrap();
@@ -152,6 +167,30 @@ fn a_linked_folder_or_launcher_disqualifies_claude() {
 }
 
 #[test]
+fn every_form_of_a_link_target_is_resolved_or_refused() {
+    let installed = Installed::new();
+    let standalone = installed.standalone();
+    let releases = fs::canonicalize(standalone.join("releases")).unwrap();
+    let plain = standalone.join(r"releases\gone");
+    let plain = plain.to_str().unwrap();
+    let link = standalone.join("current");
+    let end = |target: &str| leads_to(&target_path(&link, Path::new(target)), 8);
+    for target in [
+        format!(r"\??\{plain}"),
+        format!(r"\\?\{plain}"),
+        r"releases\gone".to_owned(),
+    ] {
+        assert_eq!(end(&target), Some(releases.join("gone")), "{target}");
+    }
+    for target in [
+        r"\??\Volume{00000000-0000-0000-0000-000000000000}\releases".to_owned(),
+        format!(r"\\?\{plain}\..\..\outside"),
+    ] {
+        assert_eq!(end(&target), None, "{target}");
+    }
+}
+
+#[test]
 fn a_remote_temporary_folder_moves_to_local_application_data() {
     for path in [r"\\server\share\temp", r"\\?\UNC\server\share\temp"] {
         assert!(is_unc(Path::new(path)), "{path}");
@@ -165,6 +204,16 @@ fn a_remote_temporary_folder_moves_to_local_application_data() {
     let remote = temporary.path().to_path_buf();
     let chosen = scratch_in(Ok(temporary), &local, |path| path == remote).unwrap();
     assert!(chosen.path().starts_with(local.join("Temp")));
-    let refused = scratch_in(TemporaryDirectory::new(), &local, |_| true);
+    // The folder below local application data may itself lead to a share.
+    let share = TemporaryDirectory::new().unwrap();
+    let share = platform::resolve(share.path()).unwrap();
+    let linked = share.join("local");
+    fs::create_dir(&linked).unwrap();
+    link_directory(&linked.join("Temp"), &share);
+    let temporary = TemporaryDirectory::new().unwrap();
+    let first = temporary.path().to_path_buf();
+    let refused = scratch_in(Ok(temporary), &linked, |path| {
+        path == first || path.parent() == Some(share.as_path())
+    });
     assert_eq!(refused.err().unwrap().code, "installer_download_failed");
 }

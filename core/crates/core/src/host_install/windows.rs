@@ -8,7 +8,7 @@ use crate::failure::Failure;
 use crate::platform::{self, TemporaryDirectory};
 use crate::process::{Spec, Stop};
 use crate::providers::Provider;
-use crate::user_cli::filesystem::identity;
+use crate::user_cli::filesystem::{Identity, identity};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -16,6 +16,7 @@ use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::OnceLock;
 use tokio::time::{Duration, Instant};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -179,35 +180,60 @@ pub(super) fn destination(provider: Provider, account: &Account) -> Destination 
         Provider::Claude => home.join(r".local\bin\claude.exe"),
         Provider::Codex => account.local.join(r"Programs\OpenAI\Codex\bin\codex.exe"),
     };
+    let root = verify::official_root(provider, home, &home.join(".codex"));
     Destination {
         launcher,
-        root: verify::official_root(provider, home, &home.join(".codex")),
+        root: verify::bound_root(&root, provider == Provider::Claude),
     }
 }
 
-/// A junction of the Codex installer: absent, a plain folder, or one that ends
-/// inside its releases. A dangling one counts by the target it names, which for
-/// `bin` may lead through `current`.
-fn own_junction(link: &Path, releases: &Path, through: Option<&Path>) -> Result<(), Failure> {
+/// The path a link's stored target names.
+fn target_path(link: &Path, target: &Path) -> PathBuf {
+    // A mount point keeps its target in the NT namespace, and a symlink may
+    // name one relative to its own folder.
+    match target.to_str().and_then(|text| text.strip_prefix(r"\??\")) {
+        Some(rest) => PathBuf::from(format!(r"\\?\{rest}")),
+        None => link.parent().map_or_else(|| target.into(), |parent| parent.join(target)),
+    }
+}
+
+/// Where `path` leads: its existing part fully resolved, then the missing rest,
+/// following every link on the way. None when that cannot be told.
+fn leads_to(path: &Path, links: u8) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    let real = loop {
+        match fs::canonicalize(existing) {
+            Ok(real) => break real,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        match fs::symlink_metadata(existing) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = target_path(existing, &fs::read_link(existing).ok()?);
+                break leads_to(&target, links.checked_sub(1)?)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A `..` has no file name, so the missing rest holds none.
+                missing.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            _ => return None,
+        }
+    };
+    Some(missing.iter().rev().fold(real, |path, name| path.join(name)))
+}
+
+/// A junction of the Codex installer: absent, a plain folder, or one that leads
+/// into one of `inside`.
+fn own_junction(link: &Path, inside: &[&Path]) -> Result<(), Failure> {
     match fs::symlink_metadata(link) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            let (target, through) = match platform::resolve(link) {
-                Ok(target) => (target, None),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (
-                    fs::read_link(link).map_err(|_| destination_failure())?,
-                    through,
-                ),
-                Err(_) => return Err(destination_failure()),
-            };
-            let target = platform::canonical_lenient(&target);
-            if target.starts_with(releases) || through.is_some_and(|dir| target.starts_with(dir)) {
-                Ok(())
-            } else {
-                Err(destination_failure())
-            }
-        }
+        Ok(metadata) if metadata.file_type().is_symlink() => leads_to(link, 8)
+            .filter(|end| inside.iter().any(|folder| end.starts_with(folder)))
+            .map(drop)
+            .ok_or_else(destination_failure),
         _ => Err(destination_failure()),
     }
 }
@@ -216,7 +242,12 @@ impl Destination {
     pub(super) fn check_roots(&self, account: &Account) -> Result<(), Failure> {
         let folder = self.launcher.parent().ok_or_else(destination_failure)?;
         // Claude's launcher is the binary itself, so its root is that file.
-        if self.launcher == self.root {
+        let single_file = self
+            .launcher
+            .file_name()
+            .zip(self.root.file_name())
+            .is_some_and(|(launcher, root)| launcher.eq_ignore_ascii_case(root));
+        if single_file {
             verify::plain_folders(&account.home, folder)?;
             return match fs::symlink_metadata(&self.launcher) {
                 Ok(metadata) if metadata.is_file() => Ok(()),
@@ -224,13 +255,21 @@ impl Destination {
                 _ => Err(destination_failure()),
             };
         }
-        let standalone = self.root.parent().ok_or_else(destination_failure)?;
-        verify::plain_folders(&account.home, &self.root)?;
+        let home = &account.home;
+        let releases = verify::official_root(Provider::Codex, home, &home.join(".codex"));
+        let standalone = releases.parent().ok_or_else(destination_failure)?;
+        verify::plain_folders(home, &releases)?;
         verify::plain_folders(&account.local, folder.parent().ok_or_else(destination_failure)?)?;
-        let releases = platform::canonical_lenient(&self.root);
-        own_junction(&standalone.join("current"), &releases, None)?;
-        let current = platform::canonical_lenient(standalone).join("current");
-        own_junction(folder, &releases, Some(&current))
+        let current = standalone.join("current");
+        own_junction(&current, &[&self.root])?;
+        // An interrupted switch leaves `bin` pointing through a missing `current`.
+        let absent = fs::symlink_metadata(&current)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            .then(|| platform::canonical_lenient(&current));
+        let inside: Vec<&Path> = std::iter::once(self.root.as_path())
+            .chain(absent.as_deref())
+            .collect();
+        own_junction(folder, &inside)
     }
 }
 
@@ -297,10 +336,12 @@ fn scratch_in(
         return Ok(temporary);
     }
     let base = local.join("Temp");
-    if remote(&base) || fs::create_dir_all(&base).is_err() {
-        return Err(transport::failed());
-    }
-    TemporaryDirectory::new_within(base).map_err(|_| transport::failed())
+    fs::create_dir_all(&base).map_err(|_| transport::failed())?;
+    // Checked where it resolved to: a junction there may lead to a share.
+    TemporaryDirectory::new_within(base)
+        .ok()
+        .filter(|folder| !remote(folder.path()))
+        .ok_or_else(transport::failed)
 }
 
 pub(super) fn scratch(account: &Account) -> Result<TemporaryDirectory, Failure> {
@@ -317,25 +358,41 @@ fn hold(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The downloaded script. curl writes it, so it is held only once it is there.
+/// The downloaded script. curl writes it, so it is held only once it is there,
+/// and the file must still be the one created.
 pub(super) struct Script {
     pub(super) path: PathBuf,
-    held: Option<File>,
+    created: Identity,
+    held: OnceLock<File>,
 }
 
 impl Script {
     pub(super) fn new(path: PathBuf) -> Result<Self, Failure> {
-        File::options()
+        let created = File::options()
             .write(true)
             .create_new(true)
             .open(&path)
+            .and_then(|file| identity(&file))
             .map_err(|_| transport::failed())?;
-        Ok(Self { path, held: None })
+        Ok(Self {
+            path,
+            created,
+            held: OnceLock::new(),
+        })
     }
 
-    pub(super) fn seal(mut self) -> Result<Self, Failure> {
-        self.held = Some(hold(&self.path).map_err(|_| transport::failed())?);
-        Ok(self)
+    pub(super) fn seal(&self) -> Result<(), Failure> {
+        let file = self.created_file()?;
+        self.held.set(file).map_err(|_| transport::failed())
+    }
+
+    /// The file at the script's path, held, when it is the one created.
+    fn created_file(&self) -> Result<File, Failure> {
+        hold(&self.path)
+            .and_then(|file| Ok((identity(&file)? == self.created, file)))
+            .ok()
+            .and_then(|(same, file)| same.then_some(file))
+            .ok_or_else(transport::failed)
     }
 
     pub(super) fn truncate(&self) -> Result<(), Failure> {
@@ -344,21 +401,12 @@ impl Script {
             .map_err(|_| transport::failed())
     }
 
-    /// The length of the script, which after `seal` must still be the file held.
+    /// The length of the script.
     pub(super) fn check(&self) -> Result<u64, Failure> {
-        let entry = fs::symlink_metadata(&self.path)
-            .ok()
-            .filter(fs::Metadata::is_file)
-            .ok_or_else(transport::failed)?;
-        if let Some(held) = &self.held {
-            let same = hold(&self.path)
-                .and_then(|named| Ok(identity(&named)? == identity(held)?))
-                .map_err(|_| transport::failed())?;
-            if !same {
-                return Err(transport::failed());
-            }
-        }
-        Ok(entry.len())
+        self.created_file()?
+            .metadata()
+            .map(|metadata| metadata.len())
+            .map_err(|_| transport::failed())
     }
 }
 

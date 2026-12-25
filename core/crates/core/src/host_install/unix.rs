@@ -224,8 +224,8 @@ impl Script {
     }
 
     /// The file has been held since its creation, so nothing changes here.
-    pub(super) fn seal(self) -> Result<Self, Failure> {
-        Ok(self)
+    pub(super) fn seal(&self) -> Result<(), Failure> {
+        Ok(())
     }
 
     pub(super) fn truncate(&self) -> Result<(), Failure> {

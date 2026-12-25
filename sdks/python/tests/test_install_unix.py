@@ -226,15 +226,21 @@ class UnixInstallTest(InstallerFixture):
         self.offer("codex", "codex-cli 0.179.0")
         self.assertEqual((await self.install()).outcome, "installed")
 
-    async def test_a_deadline_while_verifying_stays_a_timeout(self):
+    async def test_only_the_operation_deadline_is_a_timeout_while_verifying(self):
         self.offer("codex", "codex-cli 0.179.0")
         write_scenario(self.root / "codex-fixture.scenario.json",
                        self.scenario("codex", {"hang": True}), "probe.jsonl")
-        result = await self.client.install_cli("codex", deadline_seconds=8)
-        self.assertEqual(result.error.code, "timeout", result)
+        for deadline, code in ((4, "timeout"), (30, "installer_verification_failed")):
+            with self.subTest(deadline=deadline):
+                (self.home / ".codex/packages/standalone/releases/fixture/bin/codex").unlink(missing_ok=True)
+                result = await self.client.install_cli("codex", deadline_seconds=deadline)
+                self.assertEqual(result.error.code, code, result)
 
-    async def test_a_stalled_file_step_after_the_script_does_not_hold_the_result(self):
+    async def test_a_stalled_file_step_does_not_hold_the_result(self):
         for stage, provider, version, deadline, code in (
+            ("installer-claim", "codex", "codex-cli 0.179.0", 6, "timeout"),
+            ("installer-folder", "codex", "codex-cli 0.179.0", 6, "timeout"),
+            ("installer-file", "codex", "codex-cli 0.179.0", 6, "timeout"),
             ("installer-result", "codex", "codex-cli 0.179.0", 8, "timeout"),
             ("installer-removal", "claude", "2.1.354 (Claude Code)", 30, None),
         ):

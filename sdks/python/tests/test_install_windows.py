@@ -201,6 +201,26 @@ class WindowsInstallTest(InstallerFixture):
                     with self.assertRaises(PermissionError):
                         change()
         self.assertEqual(task.result().outcome, "installed", task.result())
+        self.assertEqual(list(temporary.glob("provider-cli-check-*")), [])
+
+    async def test_a_script_replaced_during_the_download_never_runs(self):
+        temporary = self.root / "temp"
+        temporary.mkdir()
+        other = self.root / "other.cmd"
+        other.write_bytes(b"")
+        self.offer("claude")
+
+        def replace():
+            # curl opens its output only once the body arrives.
+            if self.requests[-1][0] == "downloads.claude.ai":
+                script, = temporary.glob("provider-cli-check-*/install.cmd")
+                os.replace(other, script)
+
+        self.before_reply = replace
+        with patch.dict(os.environ, {"TMPDIR": "", "TEMP": str(temporary), "TMP": str(temporary)}):
+            result = await self.install("claude")
+        self.assertEqual(result.error.code, "installer_download_failed", result)
+        self.assertFalse(self.natives["claude"].exists())
 
     async def test_a_junction_changed_before_the_command_runs_nothing(self):
         import _winapi
