@@ -84,6 +84,9 @@ authorizes something it could not show.
 - Codex: an execution counts when its root turn spawned the agent or sent it a follow-up.
 - An ended execution never opens again.
 - Claude: a start waits up to 5 s for its tool call and parent. It then opens with what is known.
+- Claude: only the tool call names the user turn. Without it `turn_id` is `t0`, which is no turn.
+- With `approval_policy`, a Claude sub-agent of another turn, or of `t0`, is refused.
+- Codex: a start of a known agent that names no turn gets no grants. A stop still reaches it.
 - Codex: a request of a thread without a valid parent chain is then refused with a `notice`.
 - Claude: a request of an unrecorded agent is never refused for that. It reaches the app like a main request, without `agent_id`.
 
