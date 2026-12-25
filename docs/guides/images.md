@@ -36,7 +36,7 @@ Image input works on the hosts listed under
 | No model given | Claude Code default | The catalog's default |
 | Size per image | Up to 2,000 pixels per side and 500 KiB | Codex scales large images itself |
 
-Only Haiku is live-tested for Claude image input.
+All current Claude models are live-tested on macOS, only Haiku on Linux and Windows ([evidence](../evidence/tools-and-images.md#image-input-qualification)).
 
 ⚠️ Claude converts larger images. The core then refuses the run before inference.
 
