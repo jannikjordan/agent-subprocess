@@ -34,6 +34,8 @@ enum E {
     Open,
     TurnEnd,
     Stop,
+    /// The driver closes the turns it stopped, without a placement.
+    Closed,
     Tick,
     Init,
     Verified,
@@ -76,7 +78,10 @@ struct Run {
     out: Vec<(Out, bool)>,
     /// The latest open request of an ID.
     pending: BTreeMap<Name, usize>,
-    sent: BTreeSet<(String, String)>,
+    /// An earlier request of a reused ID, until its withdrawal.
+    replaced: Option<(Name, usize)>,
+    /// The ledger's ticket of each shown request.
+    tickets: BTreeMap<Name, u64>,
 }
 
 impl Run {
@@ -97,7 +102,8 @@ impl Run {
             open: BTreeSet::new(),
             out: Vec::new(),
             pending: BTreeMap::new(),
-            sent: BTreeSet::new(),
+            replaced: None,
+            tickets: BTreeMap::new(),
         }
     }
 
@@ -118,11 +124,11 @@ impl Run {
                 }
             }
             E::Stop => {
-                if self.turn > 0 {
-                    self.ledger.stop();
-                    for turn in std::mem::take(&mut self.open) {
-                        self.ledger.turn_closed(turn);
-                    }
+                self.ledger.stop();
+            }
+            E::Closed => {
+                for turn in std::mem::take(&mut self.open) {
+                    self.ledger.turn_closed(turn);
                 }
             }
             E::Tick => self.now = now + Duration::from_secs(5),
@@ -152,14 +158,11 @@ impl Run {
             E::End(agent, run) => self.ledger.ended(agent, run),
             E::Ask(id, agent, execution) => {
                 let asker = agent.map(|agent| Asker { agent, execution });
-                let old = self
-                    .ledger
+                self.ledger
                     .asked(id, asker, false, now)
                     .expect("within the limits");
-                if let Some(old) = old {
-                    self.apply(old);
-                }
-                self.pending.insert(id, self.out.len());
+                // The withdrawal of an earlier request of this ID comes first.
+                self.replaced = self.pending.insert(id, self.out.len()).map(|old| (id, old));
                 self.out.push((Out::Wait, false));
             }
             E::Cancel(id, thread) => self.ledger.cancelled(id, thread),
@@ -167,46 +170,82 @@ impl Run {
         self.sweep();
         for (id, index) in &self.pending {
             let shown = self.out[*index].0 == Out::Grant;
-            assert_eq!(self.ledger.verdict(id, self.now), shown, "verdict of {id}");
+            let granted = self
+                .tickets
+                .get(id)
+                .is_some_and(|&ticket| self.ledger.verdict(ticket, self.now));
+            assert_eq!(granted, shown, "verdict of {id}");
         }
     }
 
     /// An allow must already be refused before the sweep that ends a request.
     fn sweep(&mut self) {
-        let allowed: Vec<Name> = self
-            .pending
-            .keys()
+        let allowed: Vec<u64> = self
+            .tickets
+            .values()
             .copied()
-            .filter(|id| self.ledger.verdict(id, self.now))
+            .filter(|&ticket| self.ledger.verdict(ticket, self.now))
             .collect();
-        for action in self.ledger.sweep(self.now) {
-            if let Action::Refuse { request, .. } | Action::Withdraw { request, .. } = &action {
-                assert!(!allowed.contains(&request.as_str()), "allowed, then ended");
+        let actions = self.ledger.sweep(self.now);
+        let interrupts = actions
+            .iter()
+            .filter(|action| matches!(action, Action::Interrupt { .. }))
+            .count();
+        assert!(
+            self.codex || interrupts <= 1,
+            "one interrupt stops the tree"
+        );
+        for action in actions {
+            if let Action::Refuse { ticket, .. } = &action {
+                assert!(!allowed.contains(ticket), "allowed, then ended");
             }
             self.apply(action);
         }
     }
 
     fn end(&mut self, request: &str, shown: bool, how: Out) {
-        let index = self.pending.remove(request).expect("an open request");
+        let replaced = self.replaced.take_if(|(id, _)| *id == request);
+        let index = replaced.map_or_else(
+            || self.pending.remove(request).expect("an open request"),
+            |(_, index)| index,
+        );
+        self.tickets.remove(request);
         assert_eq!(self.out[index].1, shown, "shown flag of {request}");
         self.out[index].0 = how;
     }
 
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Show { request, .. } => {
-                let index = self.pending[request.as_str()];
+            Action::Show {
+                request, ticket, ..
+            } => {
+                let (&id, &index) = self
+                    .pending
+                    .get_key_value(request.as_str())
+                    .expect("an open request");
+                self.tickets.insert(id, ticket);
                 assert_eq!(self.out[index], (Out::Wait, false), "shown twice");
                 self.out[index] = (Out::Grant, true);
             }
             Action::Refuse { request, shown, .. } => self.end(&request, shown, Out::Refused),
             Action::Withdraw { request, shown } => self.end(&request, shown, Out::Withdrawn),
-            Action::Interrupt { agent, run } => {
-                assert!(self.sent.insert((agent, run)), "interrupted twice");
-            }
-            Action::StartNotice => {}
+            Action::Interrupt { .. } | Action::StartNotice => {}
         }
+    }
+
+    /// The runs for which an interrupt was asked.
+    fn interrupted(&self) -> BTreeSet<(String, String)> {
+        self.ledger
+            .agents
+            .iter()
+            .flat_map(|(native, agent)| {
+                agent
+                    .runs
+                    .iter()
+                    .filter(|(_, run)| run.due)
+                    .map(move |(id, _)| (native.clone(), id.clone()))
+            })
+            .collect()
     }
 
     fn elapsed_ticks(&self) -> u64 {
@@ -264,8 +303,13 @@ impl<'a> Past<'a> {
             && t <= self.turns[at]
             && !self.h[..=at].iter().enumerate().any(|(i, record)| {
                 *record == E::TurnEnd && self.turns[i] == t
-                    || *record == E::Stop && self.turns[i] >= t
+                    || *record == E::Closed && self.turns[i] >= t
             })
+    }
+
+    /// For a child, a stopped turn is not open even before it is closed.
+    fn open_to_a_child(&self, t: u64, at: usize) -> bool {
+        self.turn_open(t, at) && !(0..=at).any(|i| self.h[i] == E::Stop && self.turns[i] >= t)
     }
 
     /// A run opens with its first start, unless its end is known, and lasts
@@ -356,6 +400,17 @@ impl<'a> Past<'a> {
     /// The user turns that the records prove for a run.
     fn turns_of_run(&self, agent: Name, run: Name, deep: u8) -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
+        let roots: BTreeSet<u64> = self
+            .h
+            .iter()
+            .filter_map(|record| match *record {
+                E::Start(a, r, From::Root(turn)) if (a, r) == (agent, run) => Some(turn),
+                _ => None,
+            })
+            .collect();
+        if self.mode == Mode::Codex && roots.len() > 1 {
+            out.extend(&roots);
+        }
         for record in self.h {
             let E::Start(a, r, from) = *record else {
                 continue;
@@ -368,15 +423,21 @@ impl<'a> Past<'a> {
                     out.extend(self.turns_of_call(call, deep + 1));
                 }
                 From::Root(turn) if self.mode == Mode::Codex => {
-                    let named = self.h.iter().any(|record| match *record {
-                        E::Named(a, By::Turn(t)) => a == agent && t == turn,
-                        E::Named(a, By::Run(x, y)) => {
-                            a == agent && self.turns_of_run(x, y, deep + 1) == [turn].into()
+                    for record in self.h {
+                        match *record {
+                            E::Named(a, By::Turn(t)) if a == agent && t == turn => {
+                                out.insert(turn);
+                            }
+                            E::Named(a, By::Run(x, y)) if a == agent => {
+                                let sender = self.turns_of_run(x, y, deep + 1);
+                                let range = sender.first().zip(sender.last());
+                                if range.is_some_and(|(&low, &high)| (low..=high).contains(&turn)) {
+                                    out.insert(turn);
+                                    out.extend(sender);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => false,
-                    });
-                    if named {
-                        out.insert(turn);
                     }
                 }
                 _ => {}
@@ -434,7 +495,7 @@ impl<'a> Past<'a> {
         if at == now && twin && self.mode == Mode::Codex {
             return refused;
         }
-        if h.contains(&E::Close) || last == E::Stop && self.turns[now] > 0 {
+        if h.contains(&E::Close) || last == E::Stop && agent.is_some() {
             return refused;
         }
         let seen = if self.turn_open(self.turns[at], at) {
@@ -442,9 +503,13 @@ impl<'a> Past<'a> {
         } else {
             0
         };
-        let is_open = self.turn_open(seen, now);
-        let closes_now =
-            last == E::TurnEnd && !is_open && at < now && self.turn_open(seen, now - 1);
+        let open = |at: usize| match agent {
+            Some(_) => self.open_to_a_child(seen, at),
+            None => self.turn_open(seen, at),
+        };
+        let is_open = open(now);
+        // The end of the turn places what waits for it, stopped or not.
+        let closes_now = last == E::TurnEnd && at < now && seen > 0 && self.turns[now] == seen;
         let verifying = h
             .iter()
             .rev()
@@ -529,7 +594,7 @@ impl<'a> Past<'a> {
             let known = h
                 .iter()
                 .any(|record| matches!(*record, E::Start(a, ..) | E::End(a, _) if a == agent));
-            let yes = !(policy && known);
+            let yes = !(policy && known) && (!closes_now || open(now - 1));
             if closes_now {
                 return (Out::Refused, shown || yes && !verifying, unrecorded);
             }
@@ -582,7 +647,7 @@ impl Oracle {
         for (at, state) in &mut asks {
             *state = past.expected(*at, *state, twin);
         }
-        let idle = !(1..=past.turns[now]).any(|t| past.turn_open(t, now));
+        let idle = !(1..=past.turns[now]).any(|t| past.open_to_a_child(t, now));
         let mut sent = self.sent.clone();
         if mode == Mode::Codex || idle {
             let started: BTreeSet<Name> = h
@@ -610,12 +675,8 @@ fn differs(run: &Run, oracle: &Oracle) -> Option<String> {
         let want: Vec<_> = want.collect();
         return Some(format!("ledger {:?}, oracle {want:?}", run.out));
     }
-    (run.sent != oracle.sent).then(|| {
-        format!(
-            "interrupted: ledger {:?}, oracle {:?}",
-            run.sent, oracle.sent
-        )
-    })
+    let sent = run.interrupted();
+    (sent != oracle.sent).then(|| format!("interrupted: ledger {sent:?}, oracle {:?}", oracle.sent))
 }
 
 fn step(mode: Mode, run: &mut Run, oracle: &Oracle, h: &[E]) -> Oracle {
@@ -635,6 +696,7 @@ fn step(mode: Mode, run: &mut Run, oracle: &Oracle, h: &[E]) -> Oracle {
 const O: E = E::Open;
 const END_TURN: E = E::TurnEnd;
 const X: E = E::Stop;
+const CLOSED: E = E::Closed;
 const T: E = E::Tick;
 const I: E = E::Init;
 const V: E = E::Verified;
@@ -652,10 +714,11 @@ const MAIN1: E = E::Named("A", By::Turn(1));
 const MAIN2: E = E::Named("A", By::Turn(2));
 const S1: E = E::Start("A", "r1", From::Root(1));
 const S2: E = E::Start("A", "r2", From::Root(2));
+const S1_LATE_ROOT: E = E::Start("A", "r1", From::Root(1));
 const ASK1: E = E::Ask("q", Some("A"), Some("r1"));
 const ASK2: E = E::Ask("p", Some("A"), Some("r2"));
 
-const CLAUDE: [&[E]; 15] = [
+const CLAUDE: [&[E]; 17] = [
     // one child
     &[O, C1, R1, ASK, END1, X, E::Ask("p", Some("A"), None)],
     // end before start, ask after end
@@ -713,9 +776,13 @@ const CLAUDE: [&[E]; 15] = [
     &[O, C1, R1, I, ASK, V, END1, END_TURN],
     // verified again, main and unrecorded
     &[O, I, E::Ask("m", None, None), ASK_W, T, V, X, END_TURN],
+    // stop and turn close apart
+    &[O, C1, R1, ASK, E::Ask("m", None, None), X, CLOSED],
+    // stop before the first turn
+    &[ASK, X, O, C1, R1, T],
 ];
 
-const CODEX: [&[E]; 5] = [
+const CODEX: [&[E]; 6] = [
     // codex child
     &[O, MAIN1, S1, ASK1, END1, X, E::Cancel("q", Some("B")), T],
     // codex nested, sender proven late
@@ -735,6 +802,17 @@ const CODEX: [&[E]; 5] = [
     &[O, X, O, S1, MAIN1, ASK1, END_TURN, T],
     // codex reused id
     &[O, MAIN1, S1, ASK1, ASK1, E::Cancel("q", Some("A")), T, END1],
+    // codex sender whose proof conflicts later
+    &[
+        O,
+        O,
+        MAIN2,
+        S1_LATE_ROOT,
+        E::Named("B", By::Run("A", "r1")),
+        E::Start("B", "b1", From::Root(2)),
+        E::Start("A", "r1", From::Root(2)),
+        E::Ask("q", Some("B"), Some("b1")),
+    ],
 ];
 
 /// The number of distinct orders of a script.
@@ -796,7 +874,7 @@ fn every_order(mode: Mode, script: &[E]) {
 fn the_scripts_have_the_number_of_orders_of_the_model() {
     let claude: u64 = CLAUDE.iter().map(|script| 2 * orders_of(script)).sum();
     let codex: u64 = CODEX.iter().map(|script| orders_of(script)).sum();
-    assert_eq!(claude + codex, 1_149_120);
+    assert_eq!(claude + codex, 1_149_120 + 2 * (5040 + 720) + 20_160);
 }
 
 macro_rules! claude_orders {
@@ -833,6 +911,8 @@ claude_orders!(
     closed_session = 12,
     verified_again_child = 13,
     verified_again_main = 14,
+    stop_and_close_apart = 15,
+    stop_before_the_first_turn = 16,
 );
 
 macro_rules! codex_orders {
@@ -850,6 +930,7 @@ codex_orders!(
     codex_follow_up_in_two_turns = 2,
     codex_root_of_a_stopped_turn = 3,
     codex_reused_id = 4,
+    codex_sender_conflicts_later = 5,
 );
 
 // -------------------------------------------------------------- random sequences
