@@ -135,6 +135,14 @@ fn installer_frames_use_distinct_schema_envelopes() {
 }
 
 #[test]
+fn a_record_in_windows_text_mode_ends_like_any_other() {
+    assert_eq!(transport::response("1.1|7||200  END\r\n").unwrap(), "200 ");
+    for line in ["1.1|7||200  END\r", "1.1|7||200  END\r\r\n", "1.1|7||200  END \r\n"] {
+        assert!(transport::response(line).map_or(true, |response| response != "200 "), "{line:?}");
+    }
+}
+
+#[test]
 fn installer_requires_a_framed_successful_body() {
     for line in [
         "1.1|245||200  END\n",

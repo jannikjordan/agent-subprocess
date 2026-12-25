@@ -276,8 +276,12 @@ mod transport {
         {
             return Err(failed());
         }
-        // The contained runner preserves the newline in curl's write-out record.
-        response.strip_suffix(" END\n").ok_or_else(failed)
+        // The contained runner preserves the newline in curl's write-out record,
+        // which Windows curl writes in text mode.
+        response
+            .strip_suffix(" END\r\n")
+            .or_else(|| response.strip_suffix(" END\n"))
+            .ok_or_else(failed)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
