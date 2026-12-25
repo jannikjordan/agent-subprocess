@@ -16,7 +16,10 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
 from _binaries import fake_cli, needs_debug_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, wait_for_path, wait_until, workspace_directory, write_scenario
+from _scenarios import (
+    Handler, ScopedCoreTestMixin, install_sidecar, serve, wait_for_path, wait_until, workspace_directory,
+    write_scenario,
+)
 from agent_subprocess import Client
 from agent_subprocess._core import CoreTransport
 from agent_subprocess._install import InstallOperation
@@ -30,26 +33,6 @@ _PROXY_NAMES = tuple(
     spelling for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
     for spelling in (name, name.upper())
 )
-
-
-@contextlib.contextmanager
-def serve(handler, tls=None):
-    """Serve the synthetic provider or proxy only on loopback."""
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        if tls:
-            server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        thread.start()
-        try:
-            yield server.server_port
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
 
 
 class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):

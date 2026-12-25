@@ -1,13 +1,16 @@
 """Fake CLIs laid out as the official installers leave them, for the update tests."""
 
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 from _binaries import fake_cli
 from _scenarios import install_sidecar, read_observations, write_scenario
 
 VERSIONS = {"codex": "codex-cli {}", "claude": "{} (Claude Code)"}
-_ENV = ("CODEX_NON_INTERACTIVE", "CODEX_EXEC_SERVER_URL", "DO_NOT_TRACK")
+_ENV = ("CODEX_NON_INTERACTIVE", "CODEX_EXEC_SERVER_URL", "DO_NOT_TRACK", "CODEX_HOME")
 
 
 def binary_name(provider):
@@ -44,6 +47,20 @@ class FakeInstall:
         """The step that switches this CLI to `version`, as an update does."""
         write_scenario(self.directory / "next.json", self._scenario(version, steps), "cli.jsonl")
         return {"rename": ["next.json", self.sidecar.name]}
+
+    def stage_binary(self, version):
+        """The steps that replace the executable itself, as the vendor's updater does."""
+        new = self.directory / ("new-" + self.binary.name)
+        shutil.copy2(fake_cli(), new)
+        if sys.platform == "darwin":
+            # Appended bytes would break the signature, so sign it under another name.
+            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", "switched", str(new)],
+                           check=True, capture_output=True)
+        else:
+            with new.open("ab") as binary:
+                binary.write(b"switched")
+        return ({"rename": [self.binary.name, "old-" + self.binary.name]},
+                {"rename": [new.name, self.binary.name]}, self.stage(version))
 
     def script(self, version, *steps):
         """Replace what `update` does."""
