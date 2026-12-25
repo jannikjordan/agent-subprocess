@@ -77,24 +77,30 @@ authorizes something it could not show.
 
 - An agent exists once a start record of the main thread or a known agent names it.
 - A request belongs to one execution of its agent. `turn_id` is the user turn that execution serves.
-- Without `approval_policy`, a request stays answerable after `turn_finished`, until its execution ends.
-- The end of an execution, or a new one of the same agent, withdraws its requests (`provider_withdrawn`).
-- With `approval_policy`, a request belongs to the open user turn, as for the main agent.
-- A request waits up to 5 s for the start record of its execution.
-- Codex: an execution counts when its root turn spawned the agent or sent it a follow-up.
-- An ended execution never opens again.
-- Claude: a start waits up to 5 s for its tool call and parent. It then opens with what is known.
+- A request waits up to 5 s for that record, then is decided with what is known.
+- The end of an execution, or a new one of the same agent, ends its requests. A card ends as `provider_withdrawn`.
+- An ended execution never opens again, and nothing is granted to it.
+- Codex: an execution serves a turn once its root turn spawned the agent or sent it a follow-up. Without that the request is refused with a `notice`.
 - Claude: only the tool call names the user turn. Without it `turn_id` is `t0`, which is no turn.
-- With `approval_policy`, a Claude sub-agent of another turn, or of `t0`, is refused.
-- Codex: a start of a known agent that names no turn gets no grants. A stop still reaches it.
-- Codex: a request of a thread without a valid parent chain is then refused with a `notice`.
-- Claude: a request of an unrecorded agent is never refused for that. It reaches the app like a main request, without `agent_id`.
+- Claude: a request of an agent that no record names reaches the app like a main request, without `agent_id`.
+
+### Who may grant
+
+- A person can answer after `turn_finished`, until the execution ends.
+- An automatic policy grants a Claude sub-agent only while the one turn its execution serves is open, and never after the execution ended. Codex sub-agents are refused at once.
+- The core keeps 4,096 ended executions and 1,024 idle agents. Once one of them was dropped, policies refuse every sub-agent request. A person still decides.
+
+### Order with the turn end
+
+- A request that needs the open turn is shown or refused before `turn_finished`, and a shown one ends before it.
+- A request that reaches the core after the turn's result is shown after `turn_finished`.
 
 ### Stop
 
-- `interrupt` revokes the running turn and every sub-agent, then interrupts them, including agents reported meanwhile.
-- The command result waits until they ended. After 30 s the session drains with a provider failure.
-- The same limit covers a stopped sub-agent that the CLI reports later.
+- `interrupt` stops the running turn and every sub-agent. It refuses their open requests at once and also covers executions reported later.
+- A `cancel` on a sub-agent's request stops that Codex execution only. For Claude it stops every sub-agent.
+- The command result of `interrupt` waits until the sub-agents ended. If one still runs 30 s after it was interrupted, the session drains with a provider failure.
+- Claude interrupts the whole tree, so a sub-agent of a stopped turn is interrupted after the running turn. The next turn waits until it ended.
 - A mode change stops running sub-agents before the restart.
 - `idle_close_seconds` counts only while no agent runs.
 
