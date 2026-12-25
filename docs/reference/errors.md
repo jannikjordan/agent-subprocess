@@ -63,6 +63,10 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `installer_busy` | Another installer holds the account installation claim | Wait for that installation to finish |
 | `installer_no_change` | Installer left the qualified destination unchanged | Check the installer result |
 | `installer_selection_mismatch` | Installed executable differs from the selected destination | Use the verified destination as an explicit executable |
+| `update_check_failed` | The available CLI version could not be read | Check the network and proxy, then check again |
+
+`check_cli_update` can also answer `checked` with the reason `update_channel_unknown` or
+`package_managed_installation`. See [updates](installers.md#check-and-update-a-cli).
 
 ## Model
 

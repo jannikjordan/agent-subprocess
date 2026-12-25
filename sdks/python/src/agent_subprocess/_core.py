@@ -47,6 +47,7 @@ from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
 from ._install import InstallOperation
+from ._update import UpdateOperation
 from ._wire import (
     CANCEL_FRAME,
     Finished,
@@ -302,7 +303,7 @@ class SessionOperation:
         ))
 
 
-Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation
+Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation
 Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
@@ -334,7 +335,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -344,7 +345,7 @@ def prepare(operation: RunOperation | InventoryOperation | AuthOperation | Trust
 
 
 def _request_frame(
-    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation, host_cwd: str | OSError | None = None,
+    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
@@ -744,7 +745,7 @@ class _StartupEnded(Exception):
 class _Prepared:
     core: Path
     request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation
+    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
 
 
 @dataclass(frozen=True, slots=True)
@@ -1189,7 +1190,7 @@ class CoreTransport:
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
-        self._inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | None = None
+        self._inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation | None = None
         self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None

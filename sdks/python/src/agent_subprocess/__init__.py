@@ -9,6 +9,7 @@ from . import _core
 from ._client import Client, Session
 from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
+from ._update import CliUpdateCheck, CliUpdateResult
 from ._models import (
     AuthStatus,
     EventKind,
@@ -74,6 +75,8 @@ __all__ = [
     "InstalledCli",
     "InstallerAvailability",
     "InstallResult",
+    "CliUpdateCheck",
+    "CliUpdateResult",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/finished.schema.json",
   "title": "finished",
-  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, inventory, interactive session result, auth result or workspace trust result.",
+  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, inventory, interactive session result, auth, workspace trust, installer or update result.",
   "oneOf": [
     {
       "title": "Auth finished",
@@ -38,6 +38,7 @@
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
           {"required": ["install_cli"]},
+          {"required": ["cli_update"]},
           {
             "required": [
               "providers"
@@ -91,6 +92,7 @@
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
           {"required": ["install_cli"]},
+          {"required": ["cli_update"]},
           {
             "required": [
               "result"
@@ -124,6 +126,7 @@
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
           {"required": ["install_cli"]},
+          {"required": ["cli_update"]},
           {
             "required": [
               "result"
@@ -145,7 +148,7 @@
         "type": {"const": "finished"},
         "workspace_trust": {"$ref": "workspace-trust.schema.json#/$defs/result"}
       },
-      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}, {"required": ["install_cli"]}]}
+      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}, {"required": ["install_cli"]}, {"required": ["cli_update"]}]}
     },
     {
       "title": "Install CLI finished",
@@ -158,8 +161,18 @@
       "not": {
         "anyOf": [
           {"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]},
-          {"required": ["auth"]}, {"required": ["workspace_trust"]}
+          {"required": ["auth"]}, {"required": ["workspace_trust"]}, {"required": ["cli_update"]}
         ]
+      }
+    },
+    {
+      "title": "CLI update finished",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "cli_update"],
+      "properties": {
+        "type": {"const": "finished"},
+        "cli_update": {"$ref": "cli-update.schema.json#/$defs/result"}
       }
     }
   ]

@@ -64,6 +64,18 @@ An inventory has no events. `finished.providers` always holds two entries,
 - `installer_unavailable` includes the official setup URL and a remedy.
 - The installer result carries no subprocess output.
 
+### Check and update
+
+- A core that advertises `cli_update` in hello accepts one `cli_update` request with
+  `operation_id`, `provider`, `action`, `deadline_seconds` and optional `custom_executable`.
+- `action` is `check` or `update`. An `update` request grants consent to run the CLI's updater.
+- The core returns one `finished.cli_update` result with the same identity and `action`.
+- A request the core cannot read gets `invalid_request` without `action`.
+- `cancelled` and `timeout` outrank the error of the stage they interrupt.
+- The schema lists the members of every outcome. Other combinations are invalid.
+
+[Update schema](../../protocol/schema/cli-update.schema.json)
+
 Negotiated auth inventory may include `operation_facts_v1.install_cli`
 with the bootstrap source, setup URL, unavailability reason and remedy.
 Installer availability is independent of the installed CLI's status.

@@ -216,6 +216,9 @@ async fn dispatch(
         Inbound::InstallCli(id, request) => {
             writer.finish_install(host_install::run(id, request, &stop, start).await)
         }
+        Inbound::CliUpdate(id, request) => {
+            writer.finish_update(host_install::update::run(id, request, &stop, start).await)
+        }
         Inbound::Inventory(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let overrides = [request.codex.is_some(), request.claude.is_some()];

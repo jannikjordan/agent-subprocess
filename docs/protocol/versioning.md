@@ -18,6 +18,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `claude_gui_auth` | `method: "gui"` | `gui_started`, GUI eligibility | [Auth](auth.md) |
 | `operation_facts_v1` | `operation_facts_v1: true` | Structured operation facts | [Auth inventory](auth.md#authentication-inventory) |
 | `install_cli` | `install_cli` | Installer result | [Installation](inventory.md#install-cli) |
+| `cli_update` | `cli_update` | Check or update result | [Updates](inventory.md#check-and-update) |
 | `run_user_cli` | `permissions: "user_cli"` | Configured run support | [Configured runs](../reference/configured-run-behavior.md) |
 | `usage_headroom` | `max_used_percent` | `usage_readings`, guard errors | [Limits](run-limits.md) |
 | `image_input` | `images` | Image cleanup error | [Limits](run-limits.md) |

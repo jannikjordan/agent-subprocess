@@ -9,6 +9,11 @@ mod replace;
 pub(in crate::trust) mod replace;
 
 mod policy;
+pub(crate) use policy::{Budget, managed_sources, read_document};
+#[cfg(target_os = "macos")]
+pub(crate) use policy::plist_json;
+#[cfg(test)]
+pub(crate) use policy::registry_text;
 
 const FIELD: &str = "hasTrustDialogAccepted";
 type Object<'a> = BTreeMap<String, &'a RawValue>;
@@ -301,6 +306,7 @@ pub(super) struct Claude<'a> {
     launch: Launch,
     fixture: Option<PathBuf>,
     stop: &'a Stop,
+    preferences: policy::Converted,
     #[cfg(windows)]
     replacement: Option<replace::Replacement>,
 }
@@ -311,6 +317,7 @@ impl<'a> Claude<'a> {
             launch,
             fixture,
             stop,
+            preferences: Default::default(),
             #[cfg(windows)]
             replacement: None,
         }
@@ -329,7 +336,7 @@ impl Adapter for Claude<'_> {
 
     fn inputs(&self, paths: &Paths) -> Result<Inputs> {
         Ok(Inputs {
-            managed: policy::attest(paths, self.fixture.as_deref())?,
+            managed: policy::attest(paths, self.fixture.as_deref(), &self.preferences)?,
             installation: self.launch.installation()?,
         })
     }
@@ -342,6 +349,11 @@ impl Adapter for Claude<'_> {
             check_claude_probe_ancestors(paths, self.launch.neutral.path())?;
         }
         version(&mut self.launch, Provider::Claude, self.stop, deadline).await?;
+        #[cfg(target_os = "macos")]
+        {
+            let fixture = self.fixture.as_deref();
+            self.preferences = policy::convert_preferences(fixture, deadline).await?;
+        }
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
             inputs: self.inputs(paths)?,
@@ -416,6 +428,51 @@ impl Adapter for Claude<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_cancel_after_dispatch_leaves_the_readback_its_managed_preferences() {
+        use std::fs;
+
+        process::start_test_spawner();
+        let root = crate::platform::TemporaryDirectory::new().unwrap();
+        let base = crate::platform::resolve(root.path()).unwrap();
+        let (workspace, profile) = (base.join("workspace"), base.join("profile"));
+        for directory in [&workspace, &profile, &base.join("managed-preferences")] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::write(profile.join(".claude.json"), "{}").unwrap();
+        fs::write(
+            base.join("managed-preferences/com.anthropic.claudecode.plist"),
+            r#"<plist version="1.0"><dict><key>showTurnDuration</key><true/></dict></plist>"#,
+        )
+        .unwrap();
+        let launch = Launch {
+            // Any ordinary file stands for the installed CLI, which is not run.
+            argv: vec![base.join("managed-preferences/com.anthropic.claudecode.plist").into()],
+            env: Vec::new(),
+            neutral: crate::platform::TemporaryDirectory::new().unwrap(),
+            banner: b"probed".to_vec(),
+        };
+        let paths = Paths::new(&workspace, &base, profile.clone(), ".claude.json").unwrap();
+        let (cancel, stop) = process::stop_channel();
+        let mut adapter = Claude::new(launch, Some(base.clone()), &stop);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let bytes = fs::read(&paths.store).unwrap();
+        let before = adapter.read(&paths, &bytes, deadline).await.ok().unwrap();
+        let edit = adapter.edit(&paths, &before, &bytes, Action::Grant).ok().unwrap();
+        adapter
+            .commit(&paths, &before, &edit, deadline, &mut |_, check| {
+                cancel.request(process::StopReason::Cancel);
+                check()
+            })
+            .await
+            .ok()
+            .unwrap();
+        let bytes = fs::read(&paths.store).unwrap();
+        let after = adapter.read(&paths, &bytes, deadline).await.ok().unwrap();
+        assert!(after.state == edit.state);
+    }
 
     #[cfg(windows)]
     #[test]

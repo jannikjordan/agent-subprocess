@@ -121,7 +121,7 @@ _RESULT = {
 _FINISHED = {
     "workspace_trust": Field(_is_object, inner=_RESULT, unique=True),
     "result": _FORBIDDEN, "providers": _FORBIDDEN, "session": _FORBIDDEN, "auth": _FORBIDDEN,
-    "install_cli": _FORBIDDEN,
+    "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
 }
 
 

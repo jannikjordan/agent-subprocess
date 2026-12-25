@@ -8,6 +8,11 @@ use crate::{
 use std::ffi::OsString;
 
 pub(super) mod claude;
+pub(crate) use claude::{Budget, managed_sources, read_document};
+#[cfg(target_os = "macos")]
+pub(crate) use claude::plist_json;
+#[cfg(test)]
+pub(crate) use claude::registry_text;
 mod codex;
 
 struct Launch {

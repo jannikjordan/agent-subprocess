@@ -46,11 +46,20 @@ impl Provider {
         }
     }
 
+    /// The variable that moves the CLI's configuration folder.
+    pub(crate) fn store_variable(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Codex => "CODEX_HOME",
+        }
+    }
+
     /// Locate the native store from the environment and cwd used to launch the CLI.
     pub(crate) fn store(self, env: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
-        let (variable, directory) = match self {
-            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            Self::Codex => ("CODEX_HOME", ".codex"),
+        let variable = self.store_variable();
+        let directory = match self {
+            Self::Claude => ".claude",
+            Self::Codex => ".codex",
         };
         let get = |name: &str| {
             env.iter()

@@ -29,6 +29,7 @@ pub const FEATURES: &[&str] = &[
     "claude_gui_auth",
     "operation_facts_v1",
     "install_cli",
+    "cli_update",
     "run_user_cli",
     RUN_USAGE,
     crate::run_usage::TURN_USAGE,
@@ -124,6 +125,7 @@ pub enum Inbound {
     ),
     WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
     InstallCli(RunIdentity, Option<crate::host_install::Request>),
+    CliUpdate(RunIdentity, Option<crate::host_install::update::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -986,6 +988,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
             .map_or(Inbound::Invalid, |id| {
                 Inbound::InstallCli(id, serde_json::from_str(text).ok())
             }),
+        (Some("cli_update"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::CliUpdate(id, serde_json::from_str(text).ok())
+            }),
         (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
             .and_then(|header| identity(&header, "operation_id"))
             .map_or(Inbound::Invalid, |id| {
@@ -1172,7 +1179,10 @@ pub(crate) fn read_frames(
             }
             continue;
         }
-        trust = matches!(frame, Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..));
+        trust = matches!(
+            frame,
+            Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..)
+        );
         first = false;
         auth |= matches!(&frame, Inbound::Auth(..));
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
@@ -1975,6 +1985,14 @@ impl Writer {
         self.with_queue(|queue| {
             queue.finished = Some(Finished::Other(
                 json!({ "type": "finished", "workspace_trust": result }),
+            ));
+        });
+    }
+
+    pub(crate) fn finish_update(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(
+                json!({"type": "finished", "cli_update": result}),
             ));
         });
     }

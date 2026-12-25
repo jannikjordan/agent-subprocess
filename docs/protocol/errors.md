@@ -42,6 +42,7 @@ Map core error codes and reason values into SDK errors.
 | `installer_busy` | Another installer holds the account installation claim |
 | `installer_no_change` | Installer left the qualified destination unchanged |
 | `installer_selection_mismatch` | Installed executable differs from the selected destination |
+| `update_check_failed` | The available CLI version could not be read |
 | `unknown_model_family` | No eligible model in the requested family |
 | `model_family_unverifiable` | Family ordering cannot be verified |
 | `model_catalog_unavailable` | Native catalog unavailable |

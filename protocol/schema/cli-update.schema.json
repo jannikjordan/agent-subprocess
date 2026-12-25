@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/cli-update.schema.json",
+  "title": "Check or update an official CLI install",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "operation_id", "provider", "action", "deadline_seconds"],
+  "properties": {
+    "type": {"const": "cli_update"},
+    "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "provider": {"$ref": "common.schema.json#/$defs/provider"},
+    "action": {"enum": ["check", "update"]},
+    "deadline_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "custom_executable": {"type": "boolean"}
+  },
+  "$defs": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_id", "provider", "outcome"],
+      "properties": {
+        "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
+        "provider": {"$ref": "common.schema.json#/$defs/provider"},
+        "action": {"$ref": "#/properties/action"},
+        "outcome": {"enum": ["checked", "updated", "unchanged", "error"]},
+        "installed": {"$ref": "install-cli.schema.json#/$defs/artifact"},
+        "before": {"$ref": "install-cli.schema.json#/$defs/artifact"},
+        "after": {"$ref": "install-cli.schema.json#/$defs/artifact"},
+        "selected": {"$ref": "install-cli.schema.json#/$defs/artifact"},
+        "available_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 32},
+        "update_available": {"type": "boolean"},
+        "reason": {"enum": ["update_channel_unknown", "package_managed_installation"]},
+        "setup_url": {"$ref": "install-cli.schema.json#/$defs/setup_url"},
+        "remedy": {"$ref": "install-cli.schema.json#/$defs/result/properties/remedy"},
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {"type": "string"},
+            "message": {"$ref": "install-cli.schema.json#/$defs/result/properties/error/properties/message"},
+            "reason": {"$ref": "install-cli.schema.json#/$defs/reason"}
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"provider": {"const": "codex"}}},
+          "then": {"properties": {"setup_url": {"const": "https://developers.openai.com/codex/cli/"}}}
+        },
+        {
+          "if": {"properties": {"provider": {"const": "claude"}}},
+          "then": {"properties": {"setup_url": {"const": "https://code.claude.com/docs/en/setup"}}}
+        }
+      ],
+      "oneOf": [
+        {
+          "properties": {"action": {"const": "check"}, "outcome": {"const": "checked"}},
+          "required": ["action", "installed", "available_version", "update_available"],
+          "maxProperties": 7
+        },
+        {
+          "properties": {
+            "action": {"const": "check"},
+            "outcome": {"const": "checked"},
+            "reason": {"const": "update_channel_unknown"}
+          },
+          "required": ["action", "installed", "reason"],
+          "maxProperties": 6
+        },
+        {
+          "properties": {
+            "action": {"const": "check"},
+            "outcome": {"const": "checked"},
+            "reason": {"const": "package_managed_installation"},
+            "remedy": {"const": "manual_install"}
+          },
+          "required": ["action", "installed", "reason", "remedy", "setup_url"],
+          "maxProperties": 8
+        },
+        {
+          "properties": {
+            "action": {"const": "check"},
+            "outcome": {"const": "error"},
+            "error": {"properties": {"code": {"enum": ["update_check_failed"]}}, "not": {"required": ["reason"]}}
+          },
+          "required": ["action", "installed", "error"],
+          "maxProperties": 6
+        },
+        {
+          "properties": {
+            "action": {"const": "check"},
+            "outcome": {"const": "error"},
+            "error": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "invalid_request",
+                    "cancelled",
+                    "timeout",
+                    "core_error",
+                    "cli_missing",
+                    "permission_denied",
+                    "provider_error",
+                    "installer_verification_failed"
+                  ]
+                }
+              },
+              "not": {"required": ["reason"]}
+            }
+          },
+          "required": ["action", "error"],
+          "maxProperties": 5
+        },
+        {
+          "properties": {"action": {"const": "update"}, "outcome": {"enum": ["updated", "unchanged"]}},
+          "required": ["action", "before", "after"],
+          "maxProperties": 6
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"const": "error"},
+            "error": {
+              "properties": {"code": {"enum": ["installer_selection_mismatch"]}},
+              "not": {"required": ["reason"]}
+            },
+            "remedy": {"const": "use_verified_executable"}
+          },
+          "required": ["action", "before", "after", "remedy", "error"],
+          "propertyNames": {
+            "enum": [
+              "operation_id",
+              "provider",
+              "action",
+              "outcome",
+              "before",
+              "after",
+              "remedy",
+              "error",
+              "selected"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"const": "error"},
+            "error": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "invalid_request",
+                    "cancelled",
+                    "timeout",
+                    "core_error",
+                    "cli_missing",
+                    "permission_denied",
+                    "provider_error",
+                    "installer_verification_failed",
+                    "installer_busy"
+                  ]
+                }
+              },
+              "not": {"required": ["reason"]}
+            }
+          },
+          "required": ["action", "error"],
+          "maxProperties": 5
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"const": "error"},
+            "error": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "invalid_request",
+                    "cancelled",
+                    "timeout",
+                    "core_error",
+                    "installer_execution_failed",
+                    "installer_verification_failed"
+                  ]
+                }
+              },
+              "not": {"required": ["reason"]}
+            }
+          },
+          "required": ["action", "before", "error"],
+          "maxProperties": 6
+        },
+        {
+          "properties": {
+            "action": {"enum": ["check", "update"]},
+            "outcome": {"const": "error"},
+            "error": {
+              "properties": {"code": {"enum": ["installer_unavailable"]}, "reason": {"const": "custom_executable"}},
+              "required": ["reason"]
+            },
+            "remedy": {"const": "update_override"}
+          },
+          "required": ["action", "remedy", "setup_url", "error"],
+          "maxProperties": 7
+        },
+        {
+          "properties": {
+            "action": {"const": "update"},
+            "outcome": {"const": "error"},
+            "error": {
+              "properties": {
+                "code": {"enum": ["installer_unavailable"]},
+                "reason": {"const": "package_managed_installation"}
+              },
+              "required": ["reason"]
+            },
+            "remedy": {"const": "manual_install"}
+          },
+          "required": ["action", "remedy", "setup_url", "error"],
+          "maxProperties": 7
+        },
+        {
+          "properties": {
+            "outcome": {"const": "error"},
+            "error": {"properties": {"code": {"const": "invalid_request"}}, "not": {"required": ["reason"]}}
+          },
+          "required": ["error"],
+          "not": {"required": ["action"]},
+          "maxProperties": 4
+        }
+      ]
+    }
+  }
+}

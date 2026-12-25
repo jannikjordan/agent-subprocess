@@ -120,6 +120,8 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
             std::fs::write(path, replacement).map_err(|error| error.to_string())?;
         }
         None
+    } else if let Some(names) = step.get("rename") {
+        rename(base, names)?
     } else if let Some(name) = step.get("wait_for_file").and_then(Value::as_str) {
         let limit = count(step, "timeout_ms")?.unwrap_or(DEFAULT_WAIT_MS);
         wait_for_file(base, name, Duration::from_millis(limit))?
@@ -177,6 +179,20 @@ fn write_text(output: &mut impl Write, step: &Map<String, Value>, text: &str) ->
 
 fn touch(base: &Path, name: &str) -> StepResult {
     File::create(resolve(base, name)?).map_err(|error| format!("touch {name}: {error}"))?;
+    Ok(None)
+}
+
+/// Rename `[from, to]` within the scenario directory, as an updater swaps its
+/// files. A link is moved, never followed, so both are plain file names.
+fn rename(base: &Path, names: &Value) -> StepResult {
+    let plain = |index: usize| {
+        names[index]
+            .as_str()
+            .filter(|name| Path::new(name).file_name() == Some(name.as_ref()))
+            .map(|name| base.join(name))
+            .ok_or("rename requires two file names")
+    };
+    std::fs::rename(plain(0)?, plain(1)?).map_err(|error| format!("rename {names}: {error}"))?;
     Ok(None)
 }
 
