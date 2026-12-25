@@ -70,7 +70,7 @@ Such a process may outlive the call.
 | Result | Meaning |
 | --- | --- |
 | `updated` | The version changed. It is not proven to be the newest, and `stable` can go down |
-| `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, or another update was running |
+| `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, or another update was running. The CLI's updater can also finish without switching to the new version (seen once with Claude Code on Windows): call `check_cli_update` again and retry |
 | `installer_selection_mismatch` | Discovery now finds another copy |
 | `installer_busy` | Another install or update of this library runs for the account |
 

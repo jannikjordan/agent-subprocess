@@ -20,8 +20,8 @@
 ## CLI update lab runs
 
 On December 25, 2026, the vendor commands ran on Linux, macOS and Windows. Claude Code went from
-2.1.352 to 2.1.358 and Codex from 0.179.0 to 0.180.0. The library's own calls were not part of
-these runs.
+2.1.352 to 2.1.358 and Codex from 0.179.0 to 0.180.0. These first rows ran the vendor commands
+alone; the [library runs](#library-runs) followed the same day.
 
 Approximations:
 
@@ -40,6 +40,25 @@ Approximations:
 
 Windows left one `claude.exe.old.*` file of about 310 MB per update. A Codex background server
 could not be started elevated there. The longest update took 215 seconds.
+
+### Library runs
+
+`check_cli_update` and `update_cli` then ran through the library with the same CLI versions
+(Claude Code stable 2.1.352), in disposable home folders, without sign-in or inference. The hosts
+ran macOS 26.6.1 arm64, Debian 13.8 x86-64 and Windows 11 build 26300 x86-64 (medium integrity,
+curl 8.23.0).
+
+| Case | Result |
+| --- | --- |
+| Check, update, repeat update | Passed on all three systems; the repeat reported `unchanged` |
+| Second update while one runs | `installer_busy`, the first one updated |
+| Cancel during an update, then update again | The old version started and the retry updated |
+| Custom executable, other layout, no CLI | Refused with a typed error; nothing ran |
+| Windows check before the line-ending fix | `update_check_failed`: curl writes `\r\n`. Fixed, then passed |
+| One Claude Code update on Windows | `unchanged`: 2.1.358 was downloaded but the launcher stayed on 2.1.352. The repeats updated; cause unknown |
+
+Seen once in about 15 Claude Code updates on Windows. On Windows the installer claim is one per
+account, so a Claude Code and a Codex update block each other.
 
 ## Authentication source qualification
 
