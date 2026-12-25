@@ -310,6 +310,8 @@ class RunError:
     reason: str | None = None
     tool: str | None = None
     remedy: str | None = None
+    #: When the image limit resets, in UTC, if the provider reported it.
+    resets_at: datetime | None = None
 
     __setstate__ = _restore_slots
 

@@ -340,6 +340,86 @@ fn absolute_normalized(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// A name no other probe of this process uses at the same time.
+/// 128 random bits as hex, for names that must not be guessed or reused.
+pub(crate) fn random_hex() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let part = |value: u8| RandomState::new().hash_one(value);
+    format!("{:016x}{:016x}", part(0), part(1))
+}
+
+/// Rename inside `parent`, or between absolute paths without one. Without
+/// `replace`, an existing target fails the call.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_at(
+    parent: Option<&std::fs::File>,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+    replace: bool,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    // SAFETY: the live directory descriptor and terminated names stay valid.
+    let status = unsafe {
+        if replace {
+            libc::renameat(fd, from.as_ptr(), fd, to.as_ptr())
+        } else {
+            #[cfg(target_os = "linux")]
+            let status = libc::syscall(
+                libc::SYS_renameat2,
+                fd,
+                from.as_ptr(),
+                fd,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) as libc::c_int;
+            #[cfg(target_os = "macos")]
+            let status = libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL);
+            status
+        }
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Move a directory to a new name in one step, never replacing anything.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_new_with(from, to, |from, to| rename_at(None, from, to, false))
+}
+
+/// A file system without the no-replace call falls back to a plain rename. That
+/// one can only replace an empty directory, so no data can be lost.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new_with(
+    from: &Path,
+    to: &Path,
+    exclusive: impl FnOnce(&std::ffi::CStr, &std::ffi::CStr) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
+    match exclusive(&name(from)?, &name(to)?) {
+        Err(error) if error.raw_os_error().is_some_and(|code| {
+            [libc::ENOSYS, libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+        }) => std::fs::rename(from, to),
+        outcome => outcome,
+    }
+}
+
+/// Move a directory to a new name in one step, never replacing anything.
+#[cfg(windows)]
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (from, to) = (wide_path(from), wide_path(to));
+    // SAFETY: both paths are NUL-terminated and live for the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn unique_name(prefix: &str, attempt: u32) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -711,6 +791,36 @@ fn resolve_ancestor(path: &Path, resolve: impl Fn(&Path) -> io::Result<PathBuf>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_new_name_is_never_taken_from_existing_content() {
+        let base = TemporaryDirectory::for_test();
+        let unsupported = |_: &std::ffi::CStr, _: &std::ffi::CStr| {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        };
+        for fallback in [false, true] {
+            let from = base.path().join(format!("from-{fallback}"));
+            let to = base.path().join(format!("to-{fallback}"));
+            std::fs::create_dir(&from).unwrap();
+            std::fs::create_dir(&to).unwrap();
+            std::fs::write(to.join("kept"), "kept").unwrap();
+            let moved = if fallback {
+                rename_new_with(&from, &to, unsupported)
+            } else {
+                rename_new(&from, &to)
+            };
+            assert!(moved.is_err(), "{fallback}");
+            assert!(from.exists(), "{fallback}");
+            assert_eq!(std::fs::read(to.join("kept")).unwrap(), b"kept", "{fallback}");
+        }
+        // Without content the exclusive call still refuses an existing name.
+        let (from, empty) = (base.path().join("from-false"), base.path().join("empty"));
+        std::fs::create_dir(&empty).unwrap();
+        assert!(rename_new(&from, &empty).is_err());
+        rename_new_with(&from, &empty, unsupported).unwrap();
+        assert!(!from.exists());
+    }
 
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let pairs: Vec<(String, OsString)> = pairs

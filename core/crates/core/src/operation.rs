@@ -1,5 +1,6 @@
 //! The two operations: one provider run and one provider inventory.
 
+use crate::artifacts::{Artifact, Staging};
 use crate::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
@@ -371,6 +372,8 @@ struct RunState<'a> {
     structured_output: Option<Box<RawValue>>,
     usage_readings: Vec<Window>,
     auth_source: Option<AuthSource>,
+    /// Checked images that the outcome may publish.
+    staging: Option<Staging>,
 }
 
 struct SchemaRun {
@@ -756,6 +759,13 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
+    // A selector failure returned above, so a destination means the tool is allowed.
+    let generation = request.artifact_dir.as_deref().map(|path| {
+        crate::artifacts::destination(Path::new(path)).ok_or_else(|| {
+            Failure::new("invalid_request", "Choose an existing artifact_dir with an absolute path.")
+                .with_native_tool("image_generation", "invalid", "Create the directory first.")
+        })
+    }).transpose()?;
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
         return Box::pin(claude_session::app_tools::run(
@@ -782,7 +792,9 @@ async fn execute(
         None
     };
     let probe = probe_directory(request.provider)?;
-    let mut run = if image_route.is_some() {
+    let mut run = if generation.is_some() {
+        codex_app_server::image_generation::launch(config_path(probe.path())?)
+    } else if image_route.is_some() {
         image_launch(request.provider, settings.model, settings.effort, probe.path())?
     } else if reads_own_usage(request) {
         claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
@@ -847,10 +859,19 @@ async fn execute(
                     "capability_missing",
                     "Select a Claude CLI with --tools and --allowedTools.",
                 )
+            } else if generation.is_some() {
+                generation_unavailable(failure)
             } else {
                 failure
             }
             .into());
+        }
+        if generation.is_some()
+            && let Some(minimum) = crate::run_rules::native_tool_minimum(
+                codex_app_server::image_generation::TOOL, request.provider.name(), platform.name())
+        {
+            installation.require_version(minimum, "Image generation").await
+                .map_err(|error| generation_unavailable(error.into_failure()))?;
         }
         if let Some(route) = image_route {
             installation.require_image_version(route.minimum).await?;
@@ -920,13 +941,24 @@ async fn execute(
     let admitted_readings = Arc::new(std::sync::Mutex::new(std::mem::take(&mut state.usage_readings)));
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let held = media.as_deref().map(|media| {
-        HeldTurn::new(plan, &settings, prompt, &request.images, media)
-    }).transpose()?;
+    let held = match (generation, media.as_deref()) {
+        (Some(destination), _) => Some(HeldTurn::CodexGeneration(Box::new(
+            codex_app_server::image_generation::held_turn(
+                plan.ok_or_else(image_input::unsupported)?,
+                (settings.model, settings.effort), prompt, config_path(probe.path())?, &destination,
+            ),
+        ))),
+        (None, Some(media)) => Some(HeldTurn::new(plan, &settings, prompt, &request.images, media)?),
+        (None, None) => None,
+    };
     let invocation = Invocation {
         argv: &run_command,
         // Codex learns no workspace path for images, only the private folder.
-        cwd: if matches!(held, Some(HeldTurn::Codex(_))) { probe.path() } else { &cwd },
+        cwd: if matches!(held, Some(HeldTurn::Codex(_) | HeldTurn::CodexGeneration(_))) {
+            probe.path()
+        } else {
+            &cwd
+        },
         input: held.as_ref().map_or_else(|| prompt.as_bytes().to_vec(), HeldTurn::start),
         interactive: held.is_some(),
         records: match &held {
@@ -960,8 +992,13 @@ async fn execute(
             held.expiry_behind(code)
                 .or_else(|| failed.then(|| decoder.error.clone().or_else(|| decoder.hint.clone()))?)
         };
+        // The cleanup report belongs to image input; a generation run settles
+        // like any other run and then publishes nothing on a failure.
         let settle = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
             let turn = turn.lock().unwrap();
+            if matches!(turn.0, HeldTurn::CodexGeneration(_)) {
+                return;
+            }
             let expired = primary.and_then(|failure| limited(&turn.0, &turn.1.decoder, failure.code));
             let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
             cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
@@ -973,12 +1010,37 @@ async fn execute(
         let exit = image_input::within_acceptance(
             child, || turn.lock().unwrap().0.expire(), hold, stop,
         ).await;
-        let (held, state) = turn.into_inner().unwrap();
+        let (mut held, state) = turn.into_inner().unwrap();
         state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
+        // Whatever fails from here on also removes the staged images.
+        let staging = match &mut held {
+            HeldTurn::CodexGeneration(held) => held.route.take_staging(),
+            _ => None,
+        };
         let exit = exit.map_err(|error| {
             error.code().and_then(|code| limited(&held, &state.decoder, code)).map_or(error, Into::into)
-        })?;
-        return image_run_result(&state.decoder, held.released(), &exit).map_err(Into::into);
+        });
+        let mut held = match held {
+            HeldTurn::CodexGeneration(held) => held,
+            held => return image_run_result(&state.decoder, held.released(), &exit?).map_err(Into::into),
+        };
+        let checked = async {
+            generation_run_result(&state.decoder, held.released(), &exit?)?;
+            held.route.outcome(staging.is_some())?;
+            let paths = staging.as_ref().map(Staging::paths).unwrap_or_default();
+            validator::validate_outputs(&paths, probe.path(), stop, deadline)
+                .await
+                .map_err(|failure| match failure.code {
+                    "cancelled" | "timeout" => failure,
+                    _ => codex_app_server::image_generation::invalid_image(),
+                })?;
+            Ok::<_, Error>(())
+        }
+        .await;
+        // `finish` removes the staged files of a failed run after it chose
+        // the error, so a note about a left over folder stays.
+        state.staging = staging;
+        return checked;
     }
     let mut on_record = |record: &[u8]| {
         if state.schema.is_some() {
@@ -1112,6 +1174,40 @@ fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Ex
         usable_run_answer(decoder)
     };
     settle_provider(decoder, exit, None, answer, FailureOrder::Plain)
+}
+
+/// A generation run succeeds with images, so its answer text may be empty.
+fn generation_run_result(
+    decoder: &Decoder,
+    released: bool,
+    exit: &crate::process::Exit,
+) -> std::result::Result<(), Failure> {
+    if let Some(failure) = exit.incomplete() {
+        return Err(failure);
+    }
+    if !released {
+        return Err(Failure::new("provider_error", "The CLI failed before the prompt was sent."));
+    }
+    // Typed failures only: neither prose nor stderr classifies this route.
+    match &decoder.error {
+        Some(failure) => Err(failure.clone()),
+        None if exit.code != 0 => Err(unsuccessful_exit()),
+        None if !decoder.terminal => Err(missing_terminal()),
+        None => Ok(()),
+    }
+}
+
+/// The CLI cannot run image generation, told as a setting of the tool.
+fn generation_unavailable(failure: Failure) -> Failure {
+    // A cancel, a timeout or a system error carries no tool details.
+    if failure.code != "unsupported_setting" {
+        return failure;
+    }
+    failure.with_native_tool(
+        codex_app_server::image_generation::TOOL,
+        "capability_missing",
+        "Update Codex or omit native_tools.",
+    )
 }
 
 fn ended_before_release(code: i32) -> Failure {
@@ -1264,6 +1360,7 @@ pub struct RunOutcome {
     early_reported: bool,
     usage_readings: Vec<Window>,
     auth_source: Option<AuthSource>,
+    staging: Option<Staging>,
 }
 
 impl RunOutcome {
@@ -1317,6 +1414,19 @@ impl RunOutcome {
         if stop.reason() == Some(StopReason::Invalid) {
             error = Some(Failure::invalid_frame());
         }
+        // The last decision: a stop counts before it, and not after. Staged
+        // files of a failed run are removed here, before the result.
+        let mut artifacts = Vec::new();
+        if let Some(mut staging) = self.staging {
+            let outcome = match error.take() {
+                None => publish(&mut staging, stop, deadline),
+                Some(failure) => Err(failure),
+            };
+            match outcome {
+                Ok(published) => artifacts = published,
+                Err(failure) => error = Some(staging.discard(failure)),
+            }
+        }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
             Some("timeout") => "timed_out",
@@ -1328,7 +1438,9 @@ impl RunOutcome {
             run_id: self.run_id,
             provider: self.provider.name(),
             status,
-            text: decoder.text.filter(|_| error.is_none()),
+            // A published image is an answer, with or without words.
+            text: decoder.text.or_else(|| (!artifacts.is_empty()).then(String::new))
+                .filter(|_| error.is_none()),
             error: error.as_ref().map(Failure::to_json),
             native_session_id: decoder.native_session_id,
             actual_model: decoder.actual_model,
@@ -1340,6 +1452,7 @@ impl RunOutcome {
             }),
             tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
+            artifacts,
             usage_readings: if stop.reason() == Some(StopReason::Invalid) {
                 Vec::new()
             } else {
@@ -1349,6 +1462,25 @@ impl RunOutcome {
             auth_source: self.auth_source,
         });
     }
+}
+
+/// Publish while no new stop request can arrive.
+fn publish(staging: &mut Staging, stop: &Stop, deadline: Instant) -> std::result::Result<Vec<Artifact>, Failure> {
+    stop.with_reason(|reason| match reason {
+        Some(StopReason::Invalid) => Err(Failure::invalid_frame()),
+        Some(_) => Err(Failure::cancelled()),
+        None => {
+            check_deadline(deadline)?;
+            // A core that dies here leaves the partial folder, and after the
+            // rename a complete one.
+            #[cfg(debug_assertions)]
+            crate::hooks::exit_gate("image-publish");
+            let published = staging.publish().map_err(|_| codex_app_server::image_generation::artifact_write());
+            #[cfg(debug_assertions)]
+            crate::hooks::exit_gate("image-published");
+            published
+        }
+    })
 }
 
 pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -1382,6 +1514,7 @@ fn image_launch(
 enum HeldTurn {
     Claude(claude_session::images::HeldTurn),
     Codex(Box<codex_app_server::held::HeldTurn<codex_app_server::images::Images>>),
+    CodexGeneration(Box<codex_app_server::held::HeldTurn<codex_app_server::image_generation::Generation>>),
 }
 
 impl HeldTurn {
@@ -1407,6 +1540,9 @@ impl HeldTurn {
         match self {
             Self::Claude(_) => claude_session::images::HeldTurn::start(),
             Self::Codex(_) => codex_app_server::held::HeldTurn::<codex_app_server::images::Images>::start(),
+            Self::CodexGeneration(_) => codex_app_server::held::HeldTurn::<
+                codex_app_server::image_generation::Generation,
+            >::start(),
         }
     }
 
@@ -1414,6 +1550,7 @@ impl HeldTurn {
         match self {
             Self::Claude(held) => held.record_limit(),
             Self::Codex(_) => codex_app_server::images::RECORD_LIMIT,
+            Self::CodexGeneration(_) => codex_app_server::image_generation::RECORD_LIMIT,
         }
     }
 
@@ -1421,6 +1558,7 @@ impl HeldTurn {
         match self {
             Self::Claude(held) => held.released(),
             Self::Codex(held) => held.released(),
+            Self::CodexGeneration(held) => held.released(),
         }
     }
 
@@ -1428,6 +1566,7 @@ impl HeldTurn {
         match self {
             Self::Claude(held) => held.expire(),
             Self::Codex(held) => held.expire(),
+            Self::CodexGeneration(held) => held.expire(),
         }
     }
 
@@ -1435,6 +1574,7 @@ impl HeldTurn {
         match self {
             Self::Claude(held) => held.expiry_behind(code),
             Self::Codex(held) => held.expiry_behind(code),
+            Self::CodexGeneration(held) => held.expiry_behind(code),
         }
     }
 
@@ -1455,6 +1595,9 @@ impl HeldTurn {
         match self {
             Self::Claude(held) => held.record(record, stop, deadline, admit, |record| state.record(record)),
             Self::Codex(held) => held.record(record, stop, deadline, admit, |update| state.codex_turn(update)),
+            Self::CodexGeneration(held) => {
+                held.record(record, stop, deadline, admit, |update| state.codex_turn(update))
+            }
         }
     }
 }
@@ -1534,9 +1677,10 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         structured_output: None,
         usage_readings: Vec::new(),
         auth_source: None,
+        staging: None,
     };
-    let guarded =
-        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
+    let guarded = request.artifact_dir.is_some()
+            || request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
             || request.max_turns.is_some()
             || request.app_tools.is_some()
             || request.usage_guard.is_some() || !request.images.is_empty();
@@ -1594,6 +1738,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         early_reported,
         usage_readings: state.usage_readings,
         auth_source,
+        staging: state.staging,
     }
 }
 
@@ -1821,6 +1966,19 @@ async fn probe_provider(
                             launch.enable_claude_web_search(permission);
                             route_checks.insert(
                                 format!("{}/{retention}/web_search", permission.name()),
+                                json!(installation.missing(&[&account, &launch]).await?),
+                            );
+                        }
+                        if crate::run_rules::native_tool_candidate(
+                            codex_app_server::image_generation::TOOL,
+                            provider.name(),
+                            platform.name(),
+                            permission.name(),
+                            retention,
+                        ) {
+                            let launch = codex_app_server::image_generation::launch(config_path(check.path())?);
+                            route_checks.insert(
+                                format!("{}/{retention}/image_generation", permission.name()),
                                 json!(installation.missing(&[&account, &launch]).await?),
                             );
                         }
@@ -2256,6 +2414,39 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn only_a_setting_refusal_carries_the_image_tool() {
+        for (code, tool) in [("unsupported_setting", true), ("cancelled", false), ("timeout", false),
+            ("provider_error", false)]
+        {
+            let failure = generation_unavailable(Failure::new(code, "Synthetic."));
+            assert_eq!(failure.to_json().get("tool").is_some(), tool, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_stop_or_the_deadline_before_the_commit_publishes_nothing() {
+        let base = platform::TemporaryDirectory::for_test();
+        let later = Instant::now() + Duration::from_secs(60);
+        for (reason, deadline, code) in [
+            (Some(StopReason::Cancel), later, Some("cancelled")),
+            (Some(StopReason::Invalid), later, Some("invalid_request")),
+            (None, Instant::now(), Some("timeout")),
+            (None, later, None),
+        ] {
+            let (request, stop) = crate::process::stop_channel();
+            if let Some(reason) = reason {
+                request.request(reason);
+            }
+            let mut staging = Staging::create(base.path()).unwrap();
+            staging.add_png(b"image").unwrap();
+            let published = publish(&mut staging, &stop, deadline);
+            drop(staging);
+            assert_eq!(published.err().map(|failure| failure.code), code);
+            assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), usize::from(code.is_none()));
+        }
     }
 
     #[tokio::test]
@@ -3167,6 +3358,7 @@ mod schema_tests {
             run_usage: false,
             usage_guard: None,
             images: Vec::new(),
+            artifact_dir: None,
             max_turns,
             inventory_events: false,
             app_tools: None,
@@ -3628,6 +3820,7 @@ mod schema_tests {
             structured_output: None,
             usage_readings: Vec::new(),
             auth_source: None,
+            staging: None,
         };
         for _ in 0..crate::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();

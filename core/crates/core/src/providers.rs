@@ -510,6 +510,40 @@ pub(crate) fn codex_auth_launch(cwd: &str) -> Launch {
     ))
 }
 
+/// Settings of the image generation run beyond the restricted ones: nothing
+/// else that could act stays on, and Codex keeps the image bytes inline.
+const CODEX_IMAGE_GENERATION_PINS: [&str; 10] = [
+    "features.plugins=false",
+    "features.sleep_tool=false",
+    "features.skill_mcp_dependency_install=false",
+    "features.executor_capability_discovery_v2=false",
+    "features.omit_app_server_notification_media=false",
+    "features.image_generation_animation=false",
+    "features.defer_image_generation=false",
+    "skills.include_instructions=false",
+    "cloud.skills.enabled=false",
+    "notify=[]",
+];
+
+/// The settings of an image generation run in the private folder `cwd`.
+pub(crate) fn codex_image_generation_settings(cwd: &str) -> Vec<String> {
+    let extra = codex_private_settings(cwd).into_iter()
+        .chain(CODEX_SUBAGENTS_DISABLED.map(str::to_owned))
+        .chain(CODEX_IMAGE_GENERATION_PINS.map(str::to_owned))
+        .collect::<Vec<_>>();
+    codex_config_settings(cwd, &extra)
+        .map(|setting| match setting.as_str() {
+            "features.image_generation=false" => "features.image_generation=true".to_owned(),
+            _ => setting,
+        })
+        .collect()
+}
+
+/// The App Server launch with these settings.
+pub(crate) fn codex_app_server_launch(settings: &[String]) -> Launch {
+    codex_app_server_stdio(config_args(settings.iter().cloned()))
+}
+
 fn codex_app_server_stdio(config_args: impl IntoIterator<Item = String>) -> Launch {
     let mut args: Vec<String> = ["--listen", "stdio://"].map(str::to_owned).into();
     args.extend(config_args);

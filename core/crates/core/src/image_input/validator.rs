@@ -13,9 +13,38 @@ use tokio::time::Instant;
 pub const FLAG: &str = "--validate-images";
 const INVALID_MEDIA: i32 = 3;
 const BATCH_LIMIT: Duration = Duration::from_secs(5);
-const MAX_AXIS: u32 = 4096;
-const MAX_PIXELS: u32 = 4_194_304;
 const MAX_METADATA: usize = 64 * 1024;
+
+pub const OUTPUT_FLAG: &str = "--validate-output-image";
+/// One generated image, which the provider bounds far less than an input.
+const OUTPUT_LIMIT: Duration = Duration::from_secs(10);
+
+/// What the PNG check accepts.
+pub(crate) struct Policy {
+    pub(crate) max_bytes: usize,
+    max_axis: u32,
+    max_pixels: u32,
+    /// Allocations of the helper, of which the decoder gets three quarters.
+    budget: usize,
+    /// Skip ancillary chunks after their CRC. Animation stays refused.
+    ancillary: bool,
+}
+
+const INPUT: Policy = Policy {
+    max_bytes: super::MAX_BYTES,
+    max_axis: 4096,
+    max_pixels: 4_194_304,
+    budget: 64 * 1024 * 1024,
+    ancillary: false,
+};
+
+pub(crate) const OUTPUT: Policy = Policy {
+    max_bytes: 32 * 1024 * 1024,
+    max_axis: 8192,
+    max_pixels: 16_777_216,
+    budget: 256 * 1024 * 1024,
+    ancillary: true,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Media {
@@ -129,6 +158,68 @@ fn validation_failure(primary: Option<&Failure>, exit: Option<&Exit>, received: 
     }
 }
 
+/// Check staged output images in the contained decoder, one per process.
+pub(crate) async fn validate_outputs(
+    images: &[std::path::PathBuf],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<(), Failure> {
+    let executable = std::env::current_exe().map_err(|_| failed())?;
+    let argv = vec![executable.into_os_string(), OUTPUT_FLAG.into()];
+    #[cfg(test)]
+    let argv = TEST_VALIDATOR_ARGV.try_with(Clone::clone).unwrap_or(argv);
+    for image in images {
+        let mut accepted = false;
+        let exit = crate::process::run_child(
+            Invocation {
+                argv: &argv,
+                cwd,
+                input: std::fs::read(image).map_err(|_| failed())?,
+                interactive: false,
+                records: RecordMode::BoundedJson(1024),
+                label: hook_label!("image-validator"),
+            },
+            &mut |_: &[u8]| {
+                accepted = true;
+                Ok(Reply::Nothing)
+            },
+            stop,
+            (Instant::now() + OUTPUT_LIMIT).min(deadline),
+            None,
+        )
+        .await;
+        if stop.is_set() {
+            return Err(Failure::cancelled());
+        }
+        crate::process::check_deadline(deadline)?;
+        let finished = matches!(&exit, Ok(exit) if exit.code == 0 && exit.incomplete().is_none());
+        if !finished || !accepted {
+            return Err(invalid_media());
+        }
+    }
+    Ok(())
+}
+
+/// The output check of the contained process: raw PNG bytes on stdin.
+pub(super) fn output_helper() -> i32 {
+    let mut data = Vec::new();
+    if std::io::stdin()
+        .take(OUTPUT.max_bytes as u64 + 1)
+        .read_to_end(&mut data)
+        .is_err()
+        || data.len() > OUTPUT.max_bytes
+    {
+        return INVALID_MEDIA;
+    }
+    let check = |data: &[u8]| png(data, &OUTPUT);
+    if super::budget::within(OUTPUT.budget, check, data.as_slice()).is_none() {
+        return INVALID_MEDIA;
+    }
+    println!("{}", serde_json::to_string(&[Media::Png]).expect("fixed media names"));
+    0
+}
+
 /// Read the private validator request. Only the MIME types leave this process.
 pub(super) fn helper(with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Option<Media>) -> i32 {
     const INPUT_LIMIT: usize = MAX_ENCODED + 128;
@@ -169,7 +260,7 @@ pub(super) fn helper(with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Opt
     }
 }
 
-pub(super) fn base64(encoded: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(encoded: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(super::decoded_size(encoded.as_bytes())?);
     for chunk in encoded.as_bytes().chunks_exact(4) {
         let a = digit(chunk[0])?;
@@ -185,19 +276,19 @@ pub(super) fn base64(encoded: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn dimensions(width: u32, height: u32) -> Option<()> {
+fn dimensions(width: u32, height: u32, policy: &Policy) -> Option<()> {
     (width > 0
         && height > 0
-        && width <= MAX_AXIS
-        && height <= MAX_AXIS
-        && width.checked_mul(height)? <= MAX_PIXELS)
+        && width <= policy.max_axis
+        && height <= policy.max_axis
+        && width.checked_mul(height)? <= policy.max_pixels)
         .then_some(())
 }
 
 fn decode(image: &Image) -> Option<Media> {
     let data = base64(&image.data)?;
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(&data)?;
+        png(&data, &INPUT)?;
         Some(Media::Png)
     } else {
         jpeg(&data)?;
@@ -212,7 +303,7 @@ fn png_result<T>(result: std::result::Result<T, png::DecodingError>) -> Option<T
     }
 }
 
-fn png(data: &[u8]) -> Option<()> {
+fn png(data: &[u8], policy: &Policy) -> Option<()> {
     let mut compressed = Vec::with_capacity(data.len());
     let mut chunks = data.get(8..)?;
     let ihdr = chunks.get(..21)?;
@@ -222,6 +313,7 @@ fn png(data: &[u8]) -> Option<()> {
     dimensions(
         u32::from_be_bytes(ihdr[8..12].try_into().ok()?),
         u32::from_be_bytes(ihdr[12..16].try_into().ok()?),
+        policy,
     )?;
     let depth = ihdr[16];
     let color = ihdr[17];
@@ -232,6 +324,7 @@ fn png(data: &[u8]) -> Option<()> {
         let length = usize::try_from(u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?)).ok()?;
         let name = chunks.get(4..8)?;
         let payload = chunks.get(8..length.checked_add(8)?)?;
+        let crc = chunks.get(length.checked_add(8)?..length.checked_add(12)?)?;
         chunks = chunks.get(length.checked_add(12)?..)?;
         match name {
             b"IDAT" => {
@@ -249,17 +342,24 @@ fn png(data: &[u8]) -> Option<()> {
                 palette = true;
             }
             b"IEND" if chunks.is_empty() && length == 0 => break,
-            // The decoder may tolerate bad ancillary chunks. Keep the
-            // qualified subset to raster data and critical PNG chunks.
+            // The decoder may tolerate bad ancillary chunks. Inputs keep the
+            // qualified subset of raster data and critical PNG chunks.
+            _ if policy.ancillary
+                && name.first()? & 0x20 != 0
+                && !matches!(name, b"acTL" | b"fcTL" | b"fdAT")
+                && chunk_crc(name, payload).to_be_bytes() == crc => {}
             _ => return None,
         }
     }
     let mut options = png::DecodeOptions::default();
     options.set_ignore_checksums(false);
     options.set_skip_ancillary_crc_failures(false);
+    // Compressed text and profiles are never expanded.
+    options.set_ignore_text_chunk(policy.ancillary);
+    options.set_ignore_iccp_chunk(policy.ancillary);
     let mut decoder = png::Decoder::new_with_options(Cursor::new(data), options);
     decoder.set_limits(png::Limits {
-        bytes: 48 * 1024 * 1024,
+        bytes: policy.budget / 4 * 3,
     });
     let mut reader = png_result(decoder.read_info())?;
     check_png_stream(&compressed, png_raster_size(reader.info()))?;
@@ -280,6 +380,13 @@ fn png(data: &[u8]) -> Option<()> {
         }
     }
     png_result(reader.finish())
+}
+
+fn chunk_crc(name: &[u8], payload: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(name);
+    crc.update(payload);
+    crc.sum()
 }
 
 fn png_raster_size(info: &png::Info<'_>) -> usize {
@@ -361,7 +468,7 @@ fn jpeg(data: &[u8]) -> Option<()> {
             0xc0..=0xc2 if !raster && segment.first() == Some(&8) => {
                 let height = u16::from_be_bytes(segment.get(1..3)?.try_into().ok()?);
                 let width = u16::from_be_bytes(segment.get(3..5)?.try_into().ok()?);
-                dimensions(u32::from(width), u32::from(height))?;
+                dimensions(u32::from(width), u32::from(height), &INPUT)?;
                 raster = true;
             }
             0xc4 | 0xdb | 0xdd => (),
@@ -391,8 +498,8 @@ fn jpeg(data: &[u8]) -> Option<()> {
     }
     let options = zune_jpeg::zune_core::options::DecoderOptions::new_safe()
         .set_strict_mode(true)
-        .set_max_width(MAX_AXIS as usize)
-        .set_max_height(MAX_AXIS as usize);
+        .set_max_width(INPUT.max_axis as usize)
+        .set_max_height(INPUT.max_axis as usize);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(data), options);
     decoder.decode().ok()?;
     let read = decoder.into_inner().position() as usize;
@@ -422,5 +529,89 @@ mod tests {
             check_png_stream(&[compressed.as_slice(), &compressed].concat(), raster.len()),
             None
         );
+    }
+
+    /// One chunk with its CRC.
+    fn chunk(name: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        [&length[..], name, payload, &chunk_crc(name, payload).to_be_bytes()].concat()
+    }
+
+    fn zlib(raster: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(raster).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// A gray PNG with `extra` chunks before its data.
+    fn gray(width: u32, height: u32, extra: &[Vec<u8>], data: Vec<u8>) -> Vec<u8> {
+        let header = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 0, 0, 0, 0]].concat();
+        let mut png = [&b"\x89PNG\r\n\x1a\n"[..], &chunk(b"IHDR", &header)].concat();
+        png.extend(extra.concat());
+        if !data.is_empty() {
+            png.extend(chunk(b"IDAT", &data));
+        }
+        png.extend(chunk(b"IEND", b""));
+        png
+    }
+
+    fn pixel(extra: &[Vec<u8>]) -> Vec<u8> {
+        gray(1, 1, extra, zlib(&[0, 0]))
+    }
+
+    #[test]
+    fn output_images_skip_checked_ancillary_chunks_only() {
+        let credentials = chunk(b"caBX", b"synthetic content credentials");
+        let text = chunk(b"zTXt", b"key\0\0broken deflate is never read");
+        let profile = chunk(b"iCCP", b"name\0\0broken profile is never read");
+        for extra in [vec![credentials.clone()], vec![text], vec![profile]] {
+            assert_eq!(png(&pixel(&extra), &OUTPUT), Some(()));
+            assert_eq!(png(&pixel(&extra), &INPUT), None);
+        }
+        let mut wrong = credentials.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        for extra in [
+            vec![wrong],
+            vec![chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])],
+            vec![chunk(b"fcTL", &[0; 26])],
+            vec![chunk(b"fdAT", &[0; 8])],
+            vec![chunk(b"CRIT", b"")],
+        ] {
+            assert_eq!(png(&pixel(&extra), &OUTPUT), None);
+        }
+    }
+
+    #[test]
+    fn output_images_have_to_be_whole_and_within_the_limits() {
+        let good = pixel(&[]);
+        assert_eq!(png(&good, &OUTPUT), Some(()));
+        // Real bytes, not only a small header: 16 MiB of pixels.
+        let large = gray(4096, 4096, &[], {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(&vec![0; 4097 * 4096]).unwrap();
+            encoder.finish().unwrap()
+        });
+        assert!(large.len() > 16 * 1024 * 1024);
+        assert_eq!((png(&large, &OUTPUT), png(&large, &INPUT)), (Some(()), None));
+        // Larger than any input, which the output policy allows.
+        let wide = gray(5000, 1, &[], zlib(&[0; 5001]));
+        assert_eq!((png(&wide, &OUTPUT), png(&wide, &INPUT)), (Some(()), None));
+        let mut bad_crc = good.clone();
+        let last_data = bad_crc.len() - 13;
+        bad_crc[last_data] ^= 1;
+        let refused = [
+            ("cut file", good[..good.len() - 5].to_vec()),
+            ("wrong CRC", bad_crc),
+            ("no IDAT", gray(1, 1, &[], Vec::new())),
+            ("zero size", gray(0, 1, &[], zlib(&[0]))),
+            ("huge axis", gray(8193, 1, &[], zlib(&[0; 8194]))),
+            ("huge area", gray(8192, 8192, &[], zlib(&[0, 0]))),
+            ("broken zlib", gray(1, 1, &[], vec![1, 2, 3])),
+            ("bomb", gray(1, 1, &[], zlib(&vec![0; 1 << 24]))),
+            ("GIF", b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec()),
+        ];
+        for (name, data) in refused {
+            assert_eq!(png(&data, &OUTPUT), None, "{name}");
+        }
     }
 }

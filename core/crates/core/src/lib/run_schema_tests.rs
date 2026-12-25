@@ -179,6 +179,7 @@ impl Fake {
             max_turns: None,
             usage_guard: None,
             images: Vec::new(),
+            artifact_dir: None,
         }
     }
 

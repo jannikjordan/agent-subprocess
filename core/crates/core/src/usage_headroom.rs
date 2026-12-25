@@ -74,7 +74,7 @@ impl Guard {
             && !request.persistent
             && request.resume_session_id.is_none()
             && request.app_tools.is_none()
-            && !request.native_web_search
+            && !request.uses_native_tools()
             && request.max_turns.is_none()
             && request.output_schema.is_none()
             && request.reports.is_none()

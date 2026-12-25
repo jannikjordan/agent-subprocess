@@ -51,6 +51,7 @@ pub const FEATURES: &[&str] = &[
     "workspace_trust",
     "approval_policy",
     "native_tools",
+    "image_generation",
     "tool_inventory",
     "app_tools",
     crate::auth::AUTH_SOURCE,
@@ -101,6 +102,14 @@ pub struct RunFrame {
     pub(crate) inventory_events: bool,
     pub(crate) app_tools: Option<crate::providers::claude_session::app_tools::Config>,
     pub(crate) native_web_search: bool,
+    /// Where an image generation run publishes its files.
+    pub(crate) artifact_dir: Option<String>,
+}
+
+impl RunFrame {
+    pub(crate) fn uses_native_tools(&self) -> bool {
+        self.native_web_search || self.artifact_dir.is_some()
+    }
 }
 
 /// A validated `list_providers` frame.
@@ -481,6 +490,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .get("native_tools")
                 .and_then(Value::as_array)
                 .is_some_and(|tools| tools.iter().any(|tool| tool == "web_search")),
+            artifact_dir: frame
+                .get("artifact_dir")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             answer_deltas: frame
                 .get("answer_deltas")
                 .and_then(Value::as_bool)
@@ -1331,12 +1344,16 @@ pub(crate) struct RunResult {
     pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
+    pub(crate) artifacts: Vec<crate::artifacts::Artifact>,
 }
 
 impl Serialize for RunResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
+        if !self.artifacts.is_empty() {
+            result.serialize_entry("artifacts", &self.artifacts)?;
+        }
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
         if let Some(source) = crate::auth::result_source(self.auth_source, error_code) {
             result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
@@ -2228,6 +2245,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         partial_text: None,
         tool_inventory: None,
         structured_output: None,
+        artifacts: Vec::new(),
         usage_readings: Vec::new(),
         image_cleanup_error: None,
     }
@@ -2978,6 +2996,7 @@ mod tests {
             partial_text: None,
             tool_inventory: None,
             structured_output: None,
+            artifacts: Vec::new(),
             usage_readings: Vec::new(),
             image_cleanup_error: None,
         });

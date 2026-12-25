@@ -21,6 +21,7 @@ macro_rules! hook_label {
     }};
 }
 
+mod artifacts;
 mod auth;
 mod claims;
 mod compat;
@@ -37,7 +38,9 @@ mod host_auth;
 mod host_install;
 mod image_input;
 #[doc(hidden)]
-pub use image_input::{DecoderAllocator, VALIDATOR_FLAG, validator_entry};
+pub use image_input::{
+    DecoderAllocator, OUTPUT_VALIDATOR_FLAG, VALIDATOR_FLAG, output_validator_entry, validator_entry,
+};
 mod model_catalog;
 mod operation;
 pub mod platform;

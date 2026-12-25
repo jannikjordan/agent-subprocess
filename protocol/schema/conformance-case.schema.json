@@ -845,6 +845,7 @@
             "tool": {"type": "string"},
             "reason": {"type": "string"},
             "remedy": {"type": "string"},
+            "resets_at": {"type": "string"},
             "message": {"type": "string"},
             "message_contains": {
               "type": "string"
@@ -1282,6 +1283,7 @@
         "workspace_trust",
         "approval_policy",
         "native_tools",
+        "image_generation",
         "tool_inventory",
         "app_tools",
         "auth_source",

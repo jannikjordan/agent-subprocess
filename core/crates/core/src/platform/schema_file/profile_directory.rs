@@ -3,7 +3,6 @@
 use super::{Access, Base, Kind, Namespace, Node, os, refused};
 use crate::failure::Failure;
 use std::ffi::OsStr;
-use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -176,9 +175,7 @@ impl ProfileDirectory {
 }
 
 fn random_name() -> std::ffi::OsString {
-    let a = RandomState::new().hash_one(0);
-    let b = RandomState::new().hash_one(1);
-    format!("agent-subprocess-claude-profiles-{a:016x}{b:016x}").into()
+    format!("agent-subprocess-claude-profiles-{}", crate::platform::random_hex()).into()
 }
 
 fn candidates() -> Vec<PathBuf> {

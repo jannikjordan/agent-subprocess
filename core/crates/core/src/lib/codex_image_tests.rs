@@ -7,6 +7,9 @@ use crate::image_input::{Image, TEST_ACCEPTANCE_LIMIT, validator::TEST_VALIDATOR
 use crate::operation::TEST_IMAGE_ROUTE;
 use std::sync::{Arc, Mutex};
 
+#[path = "codex_generation_tests.rs"]
+mod generation;
+
 const IMAGE_PIN: &str = "features.unified_image_budget=true";
 const THREAD: &str = "00000000-0000-7000-8000-00000000c0de";
 const TURN: &str = "00000000-0000-7000-8000-0000000000a1";
