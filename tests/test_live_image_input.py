@@ -227,6 +227,7 @@ class ClaudeImageInput(ImageRows, unittest.IsolatedAsyncioTestCase):
 
     async def assert_models_read(self, build):
         selectors = [selector.strip() for selector in CLAUDE_MODELS.split(",")]
+        self.assertTrue(all(selectors), f"AGENT_SUBPROCESS_LIVE_IMAGE_MODELS has an empty selector: {CLAUDE_MODELS!r}")
         models = {"default": None}
         if "haiku-id" in selectors:
             models["haiku-id"] = await self.haiku_id()
