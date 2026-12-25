@@ -69,10 +69,10 @@ def broken_links(root, files):
                 else:
                     target = base / unquote(url.path)
                 if not target.exists():
-                    failures.append(f"{path.relative_to(root)}: missing file {link}")
+                    failures.append(f"{path.relative_to(root).as_posix()}: missing file {link}")
                 elif url.fragment and target.suffix == ".md":
                     if unquote(url.fragment) not in anchors(target):
-                        failures.append(f"{path.relative_to(root)}: missing anchor {link}")
+                        failures.append(f"{path.relative_to(root).as_posix()}: missing anchor {link}")
     return failures
 
 
