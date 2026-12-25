@@ -1,7 +1,7 @@
 //! The writer verdict is held explicitly so event ordering needs no timing assumptions.
 
 use super::*;
-use crate::session::agents::ChildRequests;
+use crate::session::authority::ChildRequests;
 use crate::process::ChildInput;
 use crate::user_cli::screen::Screen;
 use std::io;

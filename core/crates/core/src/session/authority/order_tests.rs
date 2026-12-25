@@ -5,7 +5,7 @@
 
 use super::{Action, Asker, Ledger, Origin, Sender};
 use crate::providers::Provider;
-use crate::session::agents::ChildRequests;
+use crate::session::authority::ChildRequests;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;

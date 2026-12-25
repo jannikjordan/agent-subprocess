@@ -243,7 +243,7 @@ fn requests_of_an_agent_share_one_deadline() {
     let later = now + PLACE_WAIT - Duration::from_secs(1);
     assert!(ask(&mut ledger, "q", "W", now).is_empty());
     assert!(ask(&mut ledger, "p", "W", later).is_empty());
-    assert_eq!(ledger.deadline(later), Some(now + PLACE_WAIT));
+    assert_eq!(ledger.deadline(), Some(now + PLACE_WAIT));
     let due = ledger.sweep(now + PLACE_WAIT, false);
     assert!(shown(&due, "q") && shown(&due, "p"));
     // A never recorded agent waits only once.
@@ -391,7 +391,7 @@ fn a_codex_start_without_proof_is_reported_once_and_stays() {
     let mut ledger = codex(ChildRequests::Detached);
     ledger.started("A", "r", Origin::Root(None), now);
     assert!(ledger.sweep(now, false).is_empty());
-    assert_eq!(ledger.deadline(now), Some(now + PLACE_WAIT));
+    assert_eq!(ledger.deadline(), Some(now + PLACE_WAIT));
     assert_eq!(ledger.sweep(now + PLACE_WAIT, false), [Action::StartNotice]);
     assert!(ledger.sweep(now + PLACE_WAIT, false).is_empty());
     ledger.stop();

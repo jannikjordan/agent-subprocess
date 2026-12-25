@@ -525,6 +525,242 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", error=None)
 
+    def child_asks(self, number=100, decision="accept", thread=CHILD, turn=CHILD_TURN):
+        return [codex_command(number, threadId=thread, turnId=turn, command="touch child.txt",
+                              cwd=str(self.workspace), environmentId="local",
+                              availableDecisions=["accept", "decline"]),
+                codex_decision(number, decision)]
+
+    async def accept_the_card(self, script, then=None):
+        """One card, which is accepted; `then` checks it."""
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                request = await self.until(events, ApprovalRequest)
+                if then:
+                    then(request)
+                await self.accepted(session.reply(request.request_id, "accept"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
+
+    async def no_card(self, script, *notices):
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                seen = []
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
+                    if isinstance(event, SessionNotice):
+                        seen.append(event.reason)
+                    if isinstance(event, TurnFinished):
+                        break
+                self.assertEqual(seen, list(notices))
+                await self.ended(session, events)
+
+    def codex_end(self, *steps):
+        return [*steps, codex_completed(), {"touch": "answered"}]
+
+    @needs_debug_core
+    async def test_codex_nested_agent_of_a_sender_that_is_named_later(self):
+        activity = {"type": "subAgentActivity", "id": "activity", "agentThreadId": LATE, "agentPath": "/root/child"}
+        names_late = codex_notification("item/started", threadId=CHILD, turnId=CHILD_TURN,
+                                        item={**activity, "kind": "started"})
+        # A "completed" activity opens and ends nothing.
+        completed = codex_notification("item/completed", threadId=CHILD, turnId=CHILD_TURN,
+                                       item={**activity, "kind": "completed"})
+        asks = self.child_asks(thread=LATE, turn=LATE_TURN)
+        script = self.codex_script(*self.codex_end(
+            child_turn("started"), names_late, child_turn("started", LATE, LATE_TURN), completed, asks[0],
+            child_spawned(), asks[1],
+        ))
+        await self.accept_the_card(script, lambda request: self.assertIsNotNone(request.agent_id))
+
+    @needs_debug_core
+    async def test_codex_child_that_starts_before_the_turn_response(self):
+        opened = codex_opened(self.workspace)
+        start, response = codex_turn(7, "First")
+        script = codex_scenario(
+            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *codex_open(self.workspace, opened, resume=False, mode="ask"), *codex_ready(self.workspace),
+            start, child_turn("started"), response,
+            *self.codex_end(child_spawned(), *self.child_asks()),
+        )
+        await self.accept_the_card(script)
+
+    @needs_debug_core
+    async def test_codex_waiting_file_card_shows_the_last_patch(self):
+        def change(text):
+            return [{"path": str(self.workspace / "child.txt"), "kind": {"type": "add"}, "diff": text}]
+
+        place = {"threadId": CHILD, "turnId": CHILD_TURN}
+        script = self.codex_script(*self.codex_end(
+            native("codex.file_change_started", params={
+                **place, "item": {"id": "patch-1", "changes": change("first\n")}}),
+            child_turn("started"),
+            native("codex.file_change_approval", id=100, params={**place, "itemId": "patch-1"}),
+            codex_notification("item/fileChange/patchUpdated", **place, itemId="patch-1",
+                               changes=change("second\n")),
+            child_spawned(), codex_decision(100, "accept"),
+        ))
+
+        def shows_the_last(request):
+            self.assertIn("second", str(request.action))
+            self.assertNotIn("first", str(request.action))
+
+        await self.accept_the_card(script, shows_the_last)
+
+    @needs_debug_core
+    async def test_codex_resolved_of_another_thread_leaves_the_request(self):
+        asks = self.child_asks()
+        script = self.codex_script(*self.codex_end(
+            child_turn("started"), asks[0],
+            codex_notification("serverRequest/resolved", threadId=LATE, requestId=100),
+            child_spawned(), asks[1],
+        ))
+        await self.accept_the_card(script)
+
+    @needs_debug_core
+    async def test_codex_reused_id_ends_the_request_that_waits(self):
+        command = self.child_asks(decision="decline")
+        elicitation = [
+            {"send": {"id": 100, "method": "mcpServer/elicitation/request",
+                      "params": {"threadId": CHILD, "turnId": CHILD_TURN}}},
+            expected({"id": 100, "result": {"action": "decline"}}, exact=True),
+        ]
+        for again, notices in ((command, ()), (elicitation, ("unsupported_request",))):
+            with self.subTest(again=notices):
+                (self.root / "answered").unlink(missing_ok=True)
+                script = self.codex_script(*self.codex_end(
+                    child_turn("started"), command[0], *again, child_spawned(),
+                ))
+                await self.no_card(script, *notices)
+
+    @needs_debug_core
+    async def test_codex_child_of_a_stopped_turn_is_refused_before_its_naming_record(self):
+        second = "00000000-0000-7000-8000-0000000000b3"
+        script = self.codex_script(
+            {"touch": "held"}, *interrupted(8, CODEX_ID, CODEX_TURN), codex_completed("interrupted"),
+            *codex_turn(9, "Second", turn_id=second), child_turn("started"),
+            *interrupted(10, CHILD, CHILD_TURN), *self.child_asks(decision="decline"),
+            child_turn("completed", status="interrupted"), codex_completed(turn_id=second), {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.written("held")
+                await self.accepted(session.interrupt())
+                await self.until(events, TurnFinished, outcome="interrupted")
+                await self.accepted(session.send("Second"))
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
+                    if isinstance(event, TurnFinished):
+                        break
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_codex_policy_refuses_a_child_at_once(self):
+        opened = codex_opened(self.workspace)
+        opened["thread"].update(ephemeral=True, path=None)
+        script = codex_scenario(
+            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *sessions.rpc("thread/start", 4, opened, ephemeral=True), *codex_ready(self.workspace),
+            *codex_turn(7, "First"),
+            # No record names the thread: nothing is waited for.
+            *self.codex_end(child_turn("started"), *self.child_asks(decision="decline")),
+        )
+        script["version"] = "codex-cli 0.177.10"
+        row = ("interactive", "codex", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
+        hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
+            async with self.client("codex", script, **hooks) as client:
+                async with await self.open(client, "codex", effort="low", session="ephemeral",
+                                           approval_policy="auto_deny") as session:
+                    events = session.events()
+                    await self.accepted(session.send("First"))
+                    await self.until(events, SessionNotice, reason="unsupported_request",
+                                     method="item/commandExecution/requestApproval")
+                    await self.until(events, TurnFinished, outcome="completed")
+                    await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_codex_full_access_child_that_is_named_after_its_request_fails(self):
+        opened = codex_opened(self.workspace, mode="full_access")
+        script = codex_scenario(
+            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *codex_open(self.workspace, opened, resume=False, mode="full_access"),
+            *codex_ready(self.workspace), *codex_turn(7, "First"),
+            child_turn("started"), self.child_asks()[0], child_spawned(), codex_decision(100, "decline"),
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex", approval_mode="full_access",
+                                       acknowledge_unrestricted=True) as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                result = await self.terminal(events, "failed")
+                self.assertEqual(result.error.code, "unsupported_setting")
+
+    @needs_debug_core
+    async def test_codex_mode_change_ends_the_runs_of_the_old_process(self):
+        """A foreign thread stops counting after a while, but its run is still open."""
+        script = self.codex_script(child_turn("started", root="unknown"), codex_completed(), {"touch": "first"})
+        opened = codex_opened(self.workspace, resume=True)
+        second = "00000000-0000-7000-8000-0000000000b3"
+        reopened = codex_scenario(
+            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *codex_open(self.workspace, opened, resume=True, mode="ask"), *codex_ready(self.workspace),
+            *codex_loaded(codex_thread(self.workspace)), *codex_turn(8, "Second", turn_id=second),
+            codex_completed(turn_id=second), {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.written("first")
+                # Longer than an unnamed thread counts as running.
+                await asyncio.sleep(6)
+                write_scenario(self.root / "codex.scenario.json", reopened, "codex.observations.jsonl")
+                await self.accepted(session.set_approval_mode("ask"))
+                await self.accepted(session.interrupt())
+                await self.accepted(session.send("Second"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
+        self.assertEqual(len(self.session_launches("codex")), 2)
+
+    @needs_debug_core
+    async def test_codex_stop_waits_only_so_long_for_a_child_that_never_starts(self):
+        script = self.codex_script(child_spawned(), codex_completed(), {"touch": "answered"})
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await asyncio.wait_for(self.accepted(session.interrupt()), 15)
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_codex_late_child_that_ignores_the_stop_of_its_turn_ends_the_session(self):
+        script = self.codex_script(
+            {"touch": "held"}, *interrupted(8, CODEX_ID, CODEX_TURN), codex_completed("interrupted"),
+            # The stop is answered when this child appears.
+            {"wait_for_file": "stopped"}, child_turn("started"), *interrupted(9, CHILD, CHILD_TURN),
+            {"wait_for_file": "never"},
+        )
+        limit = {CONTROL_TIMEOUT_HOOK: "session-agent-stop:1000"}
+        async with self.client("codex", script, **limit) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.written("held")
+                await self.accepted(session.interrupt())
+                (self.root / "stopped").touch()
+                # Well before the fake CLI gives up and exits.
+                result = await asyncio.wait_for(self.terminal(events, "failed"), 5)
+                self.assertEqual(result.error.code, "provider_error")
+
     async def claude_session(self, client, **options):
         session = await self.open(client, "claude", **options)
         events = session.events()
