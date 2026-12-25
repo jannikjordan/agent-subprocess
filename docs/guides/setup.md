@@ -53,8 +53,13 @@ Older cores may omit installer availability.
 
 | Host | Installation |
 | --- | --- |
-| Linux x86-64, macOS arm64 | Official installer as worker's OS user |
-| Intel macOS, Windows | Manual setup at `installer.setup_url` |
+| Linux x86-64, macOS arm64, Windows | Official installer as worker's OS user |
+| Intel macOS | Manual setup at `installer.setup_url` |
+
+On Windows, run the worker without elevation. Codex uses PowerShell with `-ExecutionPolicy ByPass`
+for that process only, so tell the user before asking. Claude Code adds no `PATH` entry: to run it
+in a terminal, add `%USERPROFILE%\.local\bin` to the user `PATH`.
+[Windows details](../reference/installers.md#windows-installers)
 
 If `installer.reason` or the install error reason is `package_managed_installation`,
 direct the user to the existing package manager. Update custom executable

@@ -52,6 +52,7 @@ An inventory has no events. `finished.providers` always holds two entries,
 - A core that advertises `install_cli` in hello accepts one `install_cli` request with
   `operation_id`, `provider`, `deadline_seconds` and optional `custom_executable`.
 - SDKs set `custom_executable` when the caller configured an override.
+- SDKs set `windows_install` when hello lists that feature. Without it a Windows core answers `unqualified_platform`.
 - A request grants consent to execute the fixed installer recipe.
 - The SDK may send `cancel` while the operation runs.
 
@@ -78,5 +79,6 @@ An inventory has no events. `finished.providers` always holds two entries,
 
 Negotiated auth inventory may include `operation_facts_v1.install_cli`
 with the bootstrap source, setup URL, unavailability reason and remedy.
+The Windows sources appear only when the request also carried `windows_install`.
 Installer availability is independent of the installed CLI's status.
 [Installer schema](../../protocol/schema/install-cli.schema.json)

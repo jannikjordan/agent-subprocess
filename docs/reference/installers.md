@@ -24,7 +24,7 @@ Both calls work on macOS, Linux and Windows. Nothing checks or updates on its ow
 - A relative `CODEX_HOME` or `CLAUDE_CONFIG_DIR` counts from the working directory of your app.
 - Custom executables are never checked or changed.
 - There is no architecture gate.
-- ⚠️ The library's two calls were tested with fake CLIs only. The vendor commands ran in a lab on all three systems.
+- Both calls passed [lab runs](../evidence/accounts.md#library-runs) on macOS arm64, Linux x86-64 and Windows x86-64.
 
 ### Available version
 
@@ -70,9 +70,12 @@ Such a process may outlive the call.
 | Result | Meaning |
 | --- | --- |
 | `updated` | The version changed. It is not proven to be the newest, and `stable` can go down |
-| `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, or another update was running. The CLI's updater can also finish without switching to the new version (seen once with Claude Code on Windows): call `check_cli_update` again and retry |
+| `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, another update was running, or the updater did not switch. See the note below |
 | `installer_selection_mismatch` | Discovery now finds another copy |
 | `installer_busy` | Another install or update of this library runs for the account |
+
+The CLI's updater can finish without switching to the new version, seen once with Claude Code on
+Windows. Call `check_cli_update` again and retry.
 
 The vendor's own updaters do not take the library's claim.
 
@@ -97,24 +100,28 @@ version kept starting and a retry worked. Call `check_cli_update` afterwards.
 - On Windows, Claude Code leaves a `claude.exe.old.*` file of about 310 MB per update.
 - A killed update can leave temporary folders that no retry removes.
 
-On Windows, `install_cli` is not available. Use the official setup page to install again.
 
 ## Official CLI installers
 
-The SDK installation recipes run on Linux x86-64 and macOS arm64. Claude Code uses Bash and starts from `https://claude.ai/install.sh` with redirects limited to `claude.ai` and `downloads.claude.ai`.
+`install_cli` runs on Linux x86-64, macOS arm64 and Windows. Its default deadline is 600 seconds.
 
-Codex uses sh and starts from `https://chatgpt.com/codex/install.sh` with redirects limited to `chatgpt.com` and `releases.openai.com`.
+| Host | Claude Code | Codex |
+| --- | --- | --- |
+| Linux, macOS | `https://claude.ai/install.sh` run by Bash | `https://chatgpt.com/codex/install.sh` run by sh |
+| Windows | `https://claude.ai/install.cmd` run by `cmd.exe` | OpenAI's PowerShell command, see [Windows](#windows-installers) |
 
-Each hop uses HTTPS certificate and hostname validation.
+On Linux and macOS, Claude redirects are limited to `claude.ai` and `downloads.claude.ai`, and Codex redirects to `chatgpt.com` and `releases.openai.com`.
 
-The core downloads the complete bootstrap to a private directory under the verified account
-home. The core checks that the script still has the identity it had at download before
+Each hop of a core download uses HTTPS certificate and hostname validation.
+
+The core downloads the complete bootstrap to a private directory. On Linux and macOS it lies under the verified account
+home, and the core checks that the script still has the identity it had at download before
 launching it.
 
 The recipes use provider checksums for their downstream artifacts. Downstream requests run
 under provider code and the account's authority.
 
-The core needs a non-elevated user, an account home matching `HOME`, and system copies of the interpreter, `curl` and the checksum utility (`sha256sum` on Linux, `shasum` on macOS). Linux requires curl 8.4 or newer for unknown-length download limits.
+On Linux and macOS, the core needs a non-elevated user, an account home matching `HOME`, and system copies of the interpreter, `curl` and the checksum utility (`sha256sum` on Linux, `shasum` on macOS). Linux requires curl 8.4 or newer for unknown-length download limits.
 
 The core passes `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy` and their uppercase spellings in the child environment. Curl ignores uppercase `HTTP_PROXY` and prefers lowercase when both forms are present.
 
@@ -122,16 +129,12 @@ Qualification observed `HTTPS_PROXY` on both Linux recipes. The installer receiv
 
 On macOS, the core passes the account's login shell as `SHELL`. The Codex installer may add a PATH entry to `~/.zprofile` for zsh or the startup file it uses for the account's other shell.
 
-The core verifies the native binary reached by the launcher in `~/.local/bin`. Claude Code resolves under `~/.local/share/claude/versions` and Codex under `~/.codex/packages/standalone/releases`.
+On Linux and macOS, the core verifies the native binary reached by the launcher in `~/.local/bin`. Claude Code resolves under `~/.local/share/claude/versions` and Codex under `~/.codex/packages/standalone/releases`.
 
 Verification compares binary content and reuses sign-in candidate qualification without
 starting a login. Ordinary discovery runs again with the worker's own PATH.
 
-Windows and Intel macOS offer manual setup. Windows qualification found that preserving
-Internet origin metadata and honoring the tested execution policies blocked unattended
-execution.
-
-The PowerShell bootstrap steps also failed to use the configured proxy.
+Intel macOS offers manual setup.
 
 The macOS arm64 backend bounds bootstrap writes through the system Bash.
 
@@ -145,6 +148,27 @@ refuses to verify the result if they remain live after the cleanup deadline. A d
 that reparents before the first observation may evade detection.
 
 The SDK route requires a passing macOS receipt for each provider.
+
+### Windows installers
+
+| CLI | Command | Verified launcher |
+| --- | --- | --- |
+| Claude Code | `cmd.exe /d /c .\install.cmd`, after `curl.exe` downloaded it | `%USERPROFILE%\.local\bin\claude.exe` |
+| Codex | `powershell.exe -NoProfile -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 \| iex"` | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`, inside `.codex\packages\standalone\releases` |
+
+- Both commands are constants from the system directory. Claude Code starts no PowerShell.
+- ⚠️ `-ExecutionPolicy ByPass` applies to that one PowerShell process. The library changes no setting, and administrator policies still win.
+- The library does not see the Codex script. What the command downloads after its first request is OpenAI's responsibility.
+- Claude needs a non-elevated user, `curl.exe` 8.4 or newer, `cmd.exe` and `certutil.exe`. Codex needs PowerShell and `certutil.exe`.
+- An elevated process gets `elevated_context`.
+- Folders on the way must be plain folders. Only Codex's own `bin` and `current` junctions are accepted, and only into its releases.
+- ⚠️ Codex ignores `HTTPS_PROXY` for `codex update`, and its install command may ignore it too. Claude Code honors the proxy variables.
+- ⚠️ `install.cmd` installs `latest` and saves that channel, so a user of `stable` is switched.
+- `install.cmd` can exit 0 while an older Claude Code stays active. The result is `installer_no_change`; `update_cli` worked in that state.
+- OpenAI's installer adds its `bin` folder to the user `PATH` and rewrites it as plain text, so entries such as `%USERPROFILE%` keep their current value.
+- Claude's installer adds no `PATH` entry. [Add it](../guides/setup.md#install-the-provider-cli) for terminal use.
+- Windows x86-64 and arm64 are supported by both official scripts. The library's Windows install has not been run on real hosts yet, and arm64 has no test host.
+- An SDK older than this core is told `unqualified_platform`, as before.
 
 - [Installer verification](../evidence/accounts.md#official-installer-qualification)
   [Claude Code setup](https://code.claude.com/docs/en/setup) · [Codex CLI

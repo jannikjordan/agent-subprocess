@@ -71,7 +71,7 @@ The [request contract](https://github.com/jannikjordan/agent-subprocess/blob/mai
 | Account status and sign-out | Client operations |
 | Codex sign-in | Device code |
 | Claude Code sign-in | Terminal, or browser on qualified Linux, macOS and Windows desktops |
-| `Client.install_cli()` | Official installer on Linux x86-64 and macOS arm64 |
+| `Client.install_cli()` | Official installer on Linux x86-64, macOS arm64 and Windows |
 | `Client.check_cli_update()`, `Client.update_cli()` | Official installs on Linux, macOS and Windows |
 | Native workspace trust inspection, grant and revoke | Both providers on Linux, macOS and Windows |
 
