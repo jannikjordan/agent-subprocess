@@ -793,7 +793,7 @@ async fn execute(
     };
     let probe = probe_directory(request.provider)?;
     let mut run = if generation.is_some() {
-        codex_app_server::image_generation::launch(config_path(probe.path())?)
+        codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
     } else if image_route.is_some() {
         image_launch(request.provider, settings.model, settings.effort, probe.path())?
     } else if reads_own_usage(request) {
@@ -942,10 +942,11 @@ async fn execute(
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let held = match (generation, media.as_deref()) {
-        (Some(destination), _) => Some(HeldTurn::CodexGeneration(Box::new(
+        (Some(destination), media) => Some(HeldTurn::CodexGeneration(Box::new(
             codex_app_server::image_generation::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
                 (settings.model, settings.effort), prompt, config_path(probe.path())?, &destination,
+                media.map(|media| (request.images.as_slice(), media)),
             ),
         ))),
         (None, Some(media)) => Some(HeldTurn::new(plan, &settings, prompt, &request.images, media)?),
@@ -1550,7 +1551,7 @@ impl HeldTurn {
         match self {
             Self::Claude(held) => held.record_limit(),
             Self::Codex(_) => codex_app_server::images::RECORD_LIMIT,
-            Self::CodexGeneration(_) => codex_app_server::image_generation::RECORD_LIMIT,
+            Self::CodexGeneration(held) => held.route.record_limit(),
         }
     }
 
@@ -1626,7 +1627,11 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         Provider::Claude => !(cfg!(windows) && request.usage_guard.is_some()),
         Provider::Codex => request.usage_guard.is_none(),
     };
-    if !selectable || !Guard::eligible(request) {
+    // Codex image generation takes images as templates.
+    let templates = request.provider == Provider::Codex
+        && request.artifact_dir.is_some() && !request.native_web_search;
+    let shape = if templates { Guard::fresh_restricted(request) } else { Guard::eligible(request) };
+    if !selectable || !shape {
         return Err(image_input::unsupported().into());
     }
     #[cfg(test)]
@@ -1734,7 +1739,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         inventory_events: state.inventory_events,
         structured_output: state.structured_output,
         partial_text: state.partial_text,
-        image_run: !request.images.is_empty(),
+        // A generation run with template images settles like a generation run.
+        image_run: !request.images.is_empty() && request.artifact_dir.is_none(),
         early_reported,
         usage_readings: state.usage_readings,
         auth_source,
@@ -1976,7 +1982,7 @@ async fn probe_provider(
                             permission.name(),
                             retention,
                         ) {
-                            let launch = codex_app_server::image_generation::launch(config_path(check.path())?);
+                            let launch = codex_app_server::image_generation::launch(config_path(check.path())?, false);
                             route_checks.insert(
                                 format!("{}/{retention}/image_generation", permission.name()),
                                 json!(installation.missing(&[&account, &launch]).await?),

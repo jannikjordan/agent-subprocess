@@ -13,6 +13,7 @@ use crate::providers::{
     codex_private_settings, config_args, recognized_error,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// Codex reports the recorded images in one record.
 pub(crate) const RECORD_LIMIT: usize = crate::session::transport::MAX_LINE_BYTES;
@@ -21,7 +22,7 @@ const INSTRUCTIONS: &str = "Answer the user's request. No tools are available.";
 /// App Server loads the user's configuration, which `codex exec` can ignore.
 /// These values keep Codex's own defaults over a user value that breaks an
 /// image run. A Codex that does not know one of them ignores it.
-const IMAGE_PINS: [&str; 3] = [
+pub(super) const IMAGE_PINS: [&str; 3] = [
     // `false` turns small stills into records of many megabytes.
     "features.unified_image_budget=true",
     // A low limit compacts, and can lose, the images before the prompt. Codex
@@ -74,17 +75,28 @@ pub(crate) fn held_turn(
     images: &[Image],
     media: &[Media],
 ) -> HeldTurn<Images> {
-    let parts: Vec<_> = images.iter().zip(media).map(|(image, media)| json!({
-        "type":"input_image", "image_url":format!("data:{};base64,{}", media.mime(), image.data),
-    })).collect();
-    let id = format!("msg_{}", PromptIds::default().next());
-    HeldTurn::new(plan, selection, prompt, Images {
-        payloads: images.iter().map(|image| image.data.clone()).collect(),
-        message: json!({"type":"message", "role":"user", "id":id, "content":parts}),
-        injected: false,
-        injection_confirmed: false,
-        images_kept: false,
-    })
+    HeldTurn::new(plan, selection, prompt, Images::new(images, media))
+}
+
+impl Images {
+    /// The checked `images`, in the order of the request.
+    pub(super) fn new(images: &[Image], media: &[Media]) -> Self {
+        let parts: Vec<_> = images.iter().zip(media).map(|(image, media)| json!({
+            "type":"input_image", "image_url":format!("data:{};base64,{}", media.mime(), image.data),
+        })).collect();
+        let id = format!("msg_{}", PromptIds::default().next());
+        Self {
+            payloads: images.iter().map(|image| image.data.clone()).collect(),
+            message: json!({"type":"message", "role":"user", "id":id, "content":parts}),
+            injected: false,
+            injection_confirmed: false,
+            images_kept: false,
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.payloads.len()
+    }
 }
 
 impl Route for Images {
@@ -112,11 +124,11 @@ impl Route for Images {
         }
     }
 
-    fn thread_settings(&mut self, params: &mut Value) -> &'static str {
+    fn thread_settings(&mut self, params: &mut Value) -> Cow<'static, str> {
         params["isolatedDynamicTools"] = json!(true);
         params["experimentalRawEvents"] = json!(true);
         params["serviceTier"] = Value::Null;
-        INSTRUCTIONS
+        INSTRUCTIONS.into()
     }
 
     fn attest(&self, opened: &Value) -> Result<(), Failure> {
