@@ -1,9 +1,6 @@
 //! Interactive session lifecycle shared by provider adapters.
 
-pub(crate) mod agents;
 pub(crate) mod approval;
-// The Codex adapter moves to the ledger in the next commit of #368.
-#[allow(dead_code)]
 pub(crate) mod authority;
 pub(crate) mod one_turn;
 #[cfg(debug_assertions)]
@@ -60,7 +57,7 @@ pub(crate) struct OpenSession {
     idle: Option<f64>,
     approval_timeout: Option<f64>,
     approval_policy: Option<String>,
-    pub(crate) child_requests: agents::ChildRequests,
+    pub(crate) child_requests: authority::ChildRequests,
     /// The app server of an app-only session.
     app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
@@ -269,9 +266,11 @@ impl OpenSession {
             idle: seconds(&frame, "idle_close_seconds")?,
             approval_timeout: seconds(&frame, "approval_timeout_seconds")?,
             child_requests: match frame.get("agent_approvals") {
-                None | Some(Value::Bool(false)) => agents::ChildRequests::AsBefore,
-                Some(Value::Bool(true)) if approval_policy.is_some() => agents::ChildRequests::Named,
-                Some(Value::Bool(true)) => agents::ChildRequests::Detached,
+                None | Some(Value::Bool(false)) => authority::ChildRequests::AsBefore,
+                Some(Value::Bool(true)) if approval_policy.is_some() => {
+                    authority::ChildRequests::Named
+                }
+                Some(Value::Bool(true)) => authority::ChildRequests::Detached,
                 Some(_) => return Err(invalid()),
             },
             approval_policy,
@@ -301,7 +300,7 @@ pub(crate) enum ProviderEvent {
     LateUsage(u64, Value),
     RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
-    /// The agent registry changed; the driver reads it again.
+    /// A sub-agent changed in the ledger; the driver reads it again.
     AgentsChanged,
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
@@ -359,11 +358,10 @@ struct ProviderState {
     approvals_changed: watch::Sender<()>,
     writing: Option<WritingApproval>,
     next_instance: u64,
-    /// The user turns, and what Claude's sub-agents may be granted.
+    /// The user turns, and what may be granted to whom.
     ledger: authority::Ledger,
     /// Which CLI it is: a Codex cancel ends one sub-agent only.
     provider: Option<Provider>,
-    agents: agents::Agents,
     app_turn_deadline: Option<(u64, Instant)>,
     connected: bool,
     draining: bool,
@@ -380,9 +378,12 @@ impl Default for ProviderState {
             approvals_changed: watch::channel(()).0,
             writing: None,
             next_instance: 0,
-            ledger: authority::Ledger::new(Provider::Claude, agents::ChildRequests::AsBefore, false),
+            ledger: authority::Ledger::new(
+                Provider::Claude,
+                authority::ChildRequests::AsBefore,
+                false,
+            ),
             provider: None,
-            agents: agents::Agents::default(),
             app_turn_deadline: None,
             connected: true,
             draining: false,
@@ -416,17 +417,11 @@ impl ProviderState {
         self.ledger.is_turn_closed(turn)
     }
 
-    /// An ended user turn grants nothing. A sub-agent's own request lasts as
-    /// long as its execution may be granted something.
+    /// The ledger judges the request it knows. The others last as long as
+    /// their user turn.
     fn closed(&self, key: &approval::Key) -> bool {
-        // Claude's requests are judged by the ledger, never by the registry.
-        if self.provider == Some(Provider::Claude)
-            && let Some(ticket) = key.ticket
-        {
-            return !self.ledger.verdict(ticket, Instant::now());
-        }
-        match key.owner.as_ref().filter(|owner| owner.detached) {
-            Some(owner) => self.turn_closed(u64::MAX) || !self.agents.authorizes(owner.serial),
+        match key.ticket {
+            Some(ticket) => !self.ledger.verdict(ticket, Instant::now()),
             None => self.turn_closed(key.turn),
         }
     }
@@ -442,13 +437,7 @@ impl ProviderState {
 
     /// Revoke every sub-agent of the turns so far, also those reported later.
     fn revoke_agents(&mut self) {
-        let latest = self.ledger.latest();
-        let mut changed = self.ledger.stop();
-        if !self.agents.stopped(latest) {
-            self.agents.stop(latest);
-            changed = true;
-        }
-        if changed {
+        if self.ledger.stop() {
             self.approvals_changed.send_replace(());
         }
     }
@@ -456,17 +445,14 @@ impl ProviderState {
     /// A cancel or an accepted plan is about to reach the CLI: revoke what it
     /// ends before another reply can be written.
     fn end_authority(&mut self, key: &approval::Key) {
-        match &key.owner {
-            Some(owner) if cancels_one(self.provider, key) => {
-                self.agents.revoke(owner.serial);
-                self.stop_turn_grants(key);
-            }
+        if cancels_one(self.provider, key) {
+            // The ledger ended that one run at the answer.
+            self.stop_turn_grants(key);
+        } else {
             // The whole tree ends, so no open turn grants anything either.
-            _ => {
-                self.revoke_agents();
-                self.ledger.close_turns();
-                self.approvals_changed.send_replace(());
-            }
+            self.revoke_agents();
+            self.ledger.close_turns();
+            self.approvals_changed.send_replace(());
         }
     }
 
@@ -910,9 +896,8 @@ impl ProviderEvents {
         generation: u64,
         matches: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>> {
-        let by_request = |key: &approval::Key| matches(&key.request);
         let (withdrawn, _) = self
-            .withdraw_selected(generation, |_| by_request, false)
+            .withdraw_matching(generation, matches, false)
             .await?;
         Ok(withdrawn)
     }
@@ -922,54 +907,10 @@ impl ProviderEvents {
         change(&mut self.gate.lock().unwrap().ledger)
     }
 
-    /// Change the agent registry under the same gate as approval writes.
-    pub(crate) fn agents<T>(&self, change: impl FnOnce(&mut agents::Agents) -> T) -> T {
-        change(&mut self.gate.lock().unwrap().agents)
-    }
-
-    /// The turn of an execution that a stop already covers: the one its record
-    /// names, or the latest when it names none.
-    pub(crate) fn stopped_turn(&self, named: Option<u64>) -> Option<u64> {
-        let state = self.gate.lock().unwrap();
-        Some(named.unwrap_or(state.ledger.latest())).filter(|turn| state.agents.stopped(*turn))
-    }
-
-    /// Report whether records wait that may still start an execution.
-    pub(crate) async fn unresolved(&self, unresolved: bool) -> Result<()> {
-        let changed = std::mem::replace(
-            &mut self.gate.lock().unwrap().agents.unresolved,
-            unresolved,
-        ) != unresolved;
-        if changed {
-            self.send(ProviderEvent::AgentsChanged).await?;
-        }
-        Ok(())
-    }
-
-    /// Every change of an execution passes here: the registry changes and the
-    /// requests of the execution it ended leave the write gate in one step.
-    pub(crate) async fn settle(
-        &self,
-        generation: u64,
-        change: impl FnOnce(&mut agents::Agents) -> Option<u64>,
-    ) -> Result<Vec<String>> {
-        let select = |state: &mut ProviderState| {
-            let ended = change(&mut state.agents);
-            move |key: &approval::Key| {
-                key.owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.detached && Some(owner.serial) == ended)
-            }
-        };
-        let (withdrawn, _) = self.withdraw_selected(generation, select, false).await?;
-        self.send(ProviderEvent::AgentsChanged).await?;
-        Ok(withdrawn)
-    }
-
     /// Retire an earlier native ID and wait for any submitted write's receipt.
     pub(crate) async fn replace_request(&self, generation: u64, id: &str) -> Result<Replacement> {
         let (withdrawn, delivered) = self
-            .withdraw_selected(generation, |_| |key: &approval::Key| key.request == id, true)
+            .withdraw_matching(generation, |request| request == id, true)
             .await?;
         Ok(if delivered {
             Replacement::Delivered
@@ -980,17 +921,17 @@ impl ProviderEvents {
         })
     }
 
-    async fn withdraw_selected<M: Fn(&approval::Key) -> bool>(
+    async fn withdraw_matching(
         &self,
         generation: u64,
-        select: impl FnOnce(&mut ProviderState) -> M,
+        matches: impl Fn(&str) -> bool,
         replacing: bool,
     ) -> Result<(Vec<String>, bool)> {
         let (withdrawn, replacement) = {
             let mut state = self.gate.lock().unwrap();
-            let matches = select(&mut state);
             let writing = state.writing.as_ref().map(|write| write.instance);
-            let matched = |key: &approval::Key| key.generation == generation && matches(key);
+            let matched =
+                |key: &approval::Key| key.generation == generation && matches(&key.request);
             let in_flight = replacing
                 && state
                     .live
@@ -1992,7 +1933,7 @@ impl<'a> Session<'a> {
                     }
                     // Executions reported after this command are stopped too.
                     state.revoke_agents();
-                    self.agents_running = state.agents.busy();
+                    self.agents_running = state.ledger.running(Instant::now());
                 }
                 return self.interrupt(Some(command));
             }
@@ -2278,18 +2219,12 @@ impl<'a> Session<'a> {
             self.buffered_at_drain =
                 events.len() + usize::from(self.staged_provider_event.is_some());
         }
-        // A start that still waits may belong to the stopped turn.
-        let late = state.agents.unresolved && state.agents.stopped(state.ledger.latest());
+        // Interrupts may have to wait; the limit counts from the send.
         let supervised = self.interrupt.is_none() && !self.closing;
-        let registry = (supervised && (state.agents.stopping() || late)).then(|| {
-            self.agent_stop_by
-                .unwrap_or_else(|| control_deadline(hook_label!("session-agent-stop")))
-        });
-        // The ledger's interrupts may have to wait; the limit counts from the send.
         let sent = state.ledger.interrupted_since().filter(|_| supervised);
         self.agent_stop_by =
-            registry.or(sent.map(|at| at + control_timeout(hook_label!("session-agent-stop"))));
-        let running = state.agents.busy() || state.ledger.running(now);
+            sent.map(|at| at + control_timeout(hook_label!("session-agent-stop")));
+        let running = state.ledger.running(now);
         if running != self.agents_running {
             self.agents_running = running;
             if running {
@@ -3117,7 +3052,7 @@ mod tests {
             turn: app_tools.as_ref().map(|_| 5.0),
             approval_timeout: None,
             approval_policy: policy.map(str::to_owned),
-            child_requests: agents::ChildRequests::Detached,
+            child_requests: authority::ChildRequests::Detached,
             app_tools,
             idle: None,
         };
@@ -3567,9 +3502,9 @@ mod tests {
         let mut native = request("native");
         let policy = provider.gate.lock().unwrap().policy.is_some();
         let children = if policy {
-            agents::ChildRequests::Named
+            authority::ChildRequests::Named
         } else {
-            agents::ChildRequests::Detached
+            authority::ChildRequests::Detached
         };
         provider.gate.lock().unwrap().provider = Some(Provider::Claude);
         native.key.ticket = Some(provider.ledger(|ledger| {
@@ -3588,9 +3523,8 @@ mod tests {
             ledger.sweep(now, false);
             ticket
         }));
-        native.key.owner = detached.map(|detached| agents::Owner {
+        native.key.owner = detached.map(|detached| approval::Owner {
             agent_id: "child".into(),
-            serial: 0,
             detached,
         });
         approval::qualify_test(&mut native);
@@ -3712,9 +3646,10 @@ mod tests {
             };
             state.ledger.turn_opened(1);
             let mut native = request("native");
-            assert!(state.agents.enter("child", agents::Parent::Main, 1));
-            state.agents.start("child", "one", 1);
-            native.key.owner = state.agents.owner("child", true);
+            native.key.owner = Some(approval::Owner {
+                agent_id: "child".into(),
+                detached: true,
+            });
             state.end_authority(&native.key);
             assert_eq!(state.turn_closed(1), closed, "claude: {claude}");
         }

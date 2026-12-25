@@ -1,7 +1,7 @@
 use crate::failure::{Failure, Result};
 use crate::protocol::is_wire_id;
 use crate::providers::{Shape, parse_object};
-use crate::session::agents::Owner;
+use crate::session::approval::Owner;
 use crate::session::approval::{Key, Reply, Request, over_preview_cap};
 use serde_json::{Value, json};
 use std::sync::Arc;

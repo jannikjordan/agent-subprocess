@@ -10,6 +10,15 @@ use crate::protocol::is_wire_id;
 use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
+/// The sub-agent that asked for an approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Owner {
+    /// The core's ID, never the CLI's.
+    pub agent_id: String,
+    /// The request settles with the execution, not with the user turn.
+    pub detached: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Key {
     pub instance: u64,
@@ -18,9 +27,9 @@ pub(crate) struct Key {
     pub request: String,
     pub item: Option<String>,
     /// The sub-agent that asked, when the SDK accepts that.
-    pub owner: Option<super::agents::Owner>,
+    pub owner: Option<Owner>,
     /// Names the request in the ledger, which then decides what it may be
-    /// granted. Claude only.
+    /// granted.
     pub ticket: Option<u64>,
 }
 

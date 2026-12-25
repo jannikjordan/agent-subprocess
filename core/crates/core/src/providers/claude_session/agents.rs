@@ -80,7 +80,6 @@ impl Connection<'_> {
                 } => {
                     let owner = agent_id.map(|agent_id| Owner {
                         agent_id,
-                        serial: 0,
                         detached,
                     });
                     self.show(request, ticket, turn, owner).await?;

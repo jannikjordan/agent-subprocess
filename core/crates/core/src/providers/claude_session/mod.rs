@@ -16,8 +16,8 @@ use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
-use crate::session::agents::{ChildRequests, Owner};
-use crate::session::authority::Asker;
+use crate::session::approval::Owner;
+use crate::session::authority::{Asker, ChildRequests};
 
 mod agents;
 use crate::session::{
@@ -887,9 +887,7 @@ impl<'a> Connection<'a> {
                 }
                 return Ok(Next::Close);
             }
-            let place_by = self
-                .events
-                .ledger(|ledger| ledger.deadline(Instant::now()));
+            let place_by = self.events.ledger(|ledger| ledger.deadline());
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
             let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
@@ -1911,6 +1909,60 @@ fn selection_mismatch() -> Failure {
         "unsupported_setting",
         "Claude reported a model or effort that differs from the session's selection.",
     )
+}
+
+/// The driver sends a mode change once no run is open. A record read at the
+/// same time can still report one, which the new process would never end.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
+    let settings = Settings {
+        configured: None,
+        child_requests: ChildRequests::Detached,
+        cwd: String::new(),
+        selection: ModelSelection {
+            model: None,
+            effort: None,
+        },
+        environment: Vec::new(),
+        mode: "plan".into(),
+        resume: Some("00000000-0000-4000-8000-000000000001".into()),
+        title: None,
+        generation: 1,
+        ephemeral: false,
+    };
+    let (input, _peer) = tokio::io::duplex(1024);
+    // A reopened process claims its session in this store.
+    let sessions = std::env::temp_dir().join(format!("reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&sessions).unwrap();
+    let sessions = sessions.canonicalize().unwrap();
+    let store = Store::new(Provider::Claude, Some(sessions.clone()));
+    let (events, _received) = ProviderEvents::for_test_with_store(store.clone());
+    let (control, mut controls) = mpsc::channel(1);
+    // The accepted plan stopped the tree; its child is reported only now.
+    events.ledger(|ledger| {
+        ledger.stop();
+        ledger.close_turns();
+        ledger.started(
+            "task",
+            "run",
+            crate::session::authority::Origin::Call(None),
+            Instant::now(),
+        );
+    });
+    let deadline = Instant::now() + CONTROL_TIMEOUT;
+    let change = Control::SetMode {
+        mode: "ask".into(),
+        deadline,
+    };
+    assert!(control.send(change).await.is_ok());
+    let output = Box::new(std::io::Cursor::new(Vec::new()));
+    let next = Connection::new(&settings, &events, &store, false, input, output)
+        .drive(&mut controls)
+        .await;
+    assert!(matches!(next, Ok(Next::Reopen { .. })));
+    assert!(!events.ledger(|ledger| ledger.holds_new_turn()));
+    let _ = std::fs::remove_dir_all(sessions);
 }
 
 #[cfg(all(test, unix))]

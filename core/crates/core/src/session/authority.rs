@@ -4,7 +4,6 @@
 //! No I/O, no await, no clock: `now` is a parameter.
 
 use super::CONTROL_QUEUE;
-use super::agents::ChildRequests;
 use crate::failure::Failure;
 use crate::providers::Provider;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -28,6 +27,17 @@ const IDLE_AGENTS: usize = 1024;
 const NAMES: usize = 1024;
 /// Codex threads with an open run that no record named.
 const UNNAMED: usize = 32;
+
+/// How a session handles the approval requests of its sub-agents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildRequests {
+    /// The SDK did not opt in, so no frame names an agent.
+    AsBefore,
+    /// An automatic policy: the eligibility of the user turn decides.
+    Named,
+    /// The app answers, also after the user turn ended.
+    Detached,
+}
 
 /// The lowest and the highest user turn there is proof for. Equal ends are one
 /// turn, else the evidence conflicts.
@@ -231,6 +241,8 @@ pub(crate) struct Ledger {
     tickets: u64,
     /// Actions of requests that already ended.
     due: Vec<Action>,
+    /// The time of the last sweep: what it did not do is still a deadline.
+    swept: Option<Instant>,
 }
 
 impl Ledger {
@@ -258,17 +270,13 @@ impl Ledger {
             requests: Vec::new(),
             tickets: 0,
             due: Vec::new(),
+            swept: None,
         }
     }
 
     /// The app answers for a sub-agent.
     fn person(&self) -> bool {
         self.children == ChildRequests::Detached
-    }
-
-    /// The latest user turn sent to the CLI. A main record proves this one.
-    pub fn latest(&self) -> u64 {
-        self.latest
     }
 
     /// No open turn grants anything any more.
@@ -734,6 +742,19 @@ impl Ledger {
         }
     }
 
+    /// The ID of a request that still waits names something the ledger does
+    /// not judge now: what waited is gone.
+    pub fn dropped(&mut self, id: &str) {
+        self.end_requests(|request| (request.id == id && !request.shown).then_some(End::Withdraw));
+    }
+
+    /// Whether a record of this session named or started the thread.
+    pub fn named_thread(&self, native: &str) -> bool {
+        self.agents
+            .get(native)
+            .is_some_and(|agent| !agent.names.is_empty())
+    }
+
     /// The CLI withdrew a request. Codex names the thread, which has to be the
     /// one that asked (`None` is the main thread).
     pub fn cancelled(&mut self, id: &str, thread: Option<&str>) {
@@ -845,7 +866,7 @@ impl Ledger {
     }
 
     /// The next time at which `sweep` or `running` changes without a record.
-    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         let requests = self
             .requests
             .iter()
@@ -861,7 +882,7 @@ impl Ledger {
         requests
             .chain(runs.flatten())
             .chain(awaiting)
-            .filter(|by| *by > now)
+            .filter(|by| self.swept.is_none_or(|at| *by > at))
             .min()
     }
 
@@ -1070,6 +1091,7 @@ impl Ledger {
     /// Claude still works on a user turn: that turn's own interrupt or end
     /// comes first.
     pub fn sweep(&mut self, now: Instant, turn_running: bool) -> Vec<Action> {
+        self.swept = Some(now);
         let mut shown = Vec::new();
         let mut refused = BTreeMap::new();
         for index in 0..self.requests.len() {
