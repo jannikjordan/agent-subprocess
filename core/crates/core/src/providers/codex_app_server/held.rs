@@ -483,7 +483,8 @@ impl<R: Route> HeldTurn<R> {
     /// The answer ledger does not tell a repeated side message from a new one,
     /// so after the turn only an identical completion is accepted.
     fn side_note(&mut self, method: &str, params: &Value, finished: bool) -> Result<(), Failure> {
-        let id = params["item"]["id"].as_str().unwrap_or_default();
+        let id = params["item"]["id"].as_str().filter(|id| !id.is_empty())
+            .ok_or_else(|| Failure::protocol("Codex sent a message without an ID."))?;
         let seen = self.hasher.hash_one(params["item"].to_string());
         let completed = method == "item/completed";
         if finished && !(completed && self.side_notes.get(id) == Some(&seen)) {
