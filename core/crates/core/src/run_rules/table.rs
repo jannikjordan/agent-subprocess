@@ -25,9 +25,9 @@ pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3]
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
-    ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", None),
-    ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", None),
-    ("image_generation_with_images", "codex", "win32", "prompt_only", "ephemeral", "", None),
+    ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
+    ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
+    ("image_generation_with_images", "codex", "win32", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", Some([2, 1, 357])),
     ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", Some([2, 1, 357])),
     ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", Some([2, 1, 357])),

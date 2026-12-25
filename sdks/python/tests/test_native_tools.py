@@ -185,7 +185,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(old.available)
         self.assertEqual(old.minimum_version, "0.180.0")
 
-    def test_template_discovery_is_requestable_without_a_live_claim(self):
+    def test_template_discovery_needs_both_parts(self):
         from test_operation_discovery import BITS, entry
 
         def rows(bits=("native_tools", "image_generation", "image_input"), generation=None, provider="codex", **kwargs):
@@ -202,13 +202,13 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             found = rows(**asked)
             images = found["image_input"]
             self.assertTrue(images.available, images.message)
-            self.assertIs(images.live_verified, False)
-            self.assertIn("no live test", images.message)
+            self.assertIs(images.live_verified, True)
+            self.assertIsNone(images.message)
             self.assertIn("image_validation", images.deferred_checks)
             self.assertIn("image_quota", images.deferred_checks)
         both = rows(selected=("image_input",))["image_generation"]
         self.assertTrue(both.available)
-        self.assertIs(both.live_verified, False)
+        self.assertIs(both.live_verified, True)
         self.assertIs(rows()["image_generation"].live_verified, True)
         self.assertFalse(rows(bits=("native_tools", "image_generation"))["image_input"].available)
         self.assertEqual(rows(generation="Refused here.", selected=("image_input",))["image_generation"].message,
@@ -235,6 +235,9 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
                 return {row.name: row for row in info.feature_status(
                     operation="run", native_tools=["image_generation"])}["image_input"]
 
+        unproven = images(None, "codex-cli 0.180.0")
+        self.assertEqual((unproven.available, unproven.live_verified), (True, False))
+        self.assertIn("no live test", unproven.message)
         found = images((0, 181, 0), "codex-cli 0.181.0")
         self.assertEqual((found.available, found.live_verified, found.minimum_version), (True, True, "0.181.0"))
         old = images((0, 181, 0), "codex-cli 0.180.0")

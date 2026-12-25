@@ -8,6 +8,7 @@
 | 2026-12-23 | macOS, Linux, Windows | Codex 0.180.0 | Initial still misreads: macOS dot digits 12/12 failed. JPEG 512x128 library: Linux 1/6 correct, other hosts not run. JPEG 512x256 library: Linux 0/9, Windows 0/6, macOS not run. JPEG exec and PNG library/exec 512x256: macOS 0/3, 0/2, 0/1, other hosts not run. JPEG 1024x512: macOS 4/5, Linux 3/3, Windows 2/2; retry passed |
 | 2026-12-25 | macOS arm64 | Codex 0.180.0 | Image generation spike (direct App Server): one turn completed, PNG inline, no saved path, empty text |
 | 2026-12-25 | macOS arm64, Linux x64, Windows x64 | Codex 0.180.0 | [Library image generation](#codex-image-generation): one text prompt gave one PNG on each system |
+| 2026-12-25 | macOS arm64, Linux x64, Windows x64 | Codex 0.180.0 | [Template images](#codex-template-images): one generated PNG was recoloured on each system |
 | Not stated | All platforms | Not stated | Images with usage guard stay closed; quota expiry during blocked prompt and Windows overlapped pipe deadline need proof |
 
 ## Claude app tools
@@ -343,4 +344,21 @@ in the Codex home.
 | Windows 11 x64, lab host | 24 s | Added MCP server that leaves a marker when started | Pass, no marker |
 
 Not tested live: the image limit, a content refusal, several images in one run,
-cancellation and template images.
+and cancellation.
+
+### Codex template images
+
+On December 25, 2026 each system reused the PNG of its run above, unchanged,
+with its `caBX` chunk. The build was `8a5583b3` with codex-cli 0.180.0 and the
+default model. The prompt asked to recolour the blue cup red and to keep the
+outline. Each run returned one PNG of 1254x1254 pixels.
+
+| System | Time | Configuration | Result |
+| --- | --- | --- | --- |
+| macOS 27.2 arm64 | 24 s | User configuration with 2 MCP servers and 13 plugins | Pass, configuration unchanged |
+| Linux x86-64, lab host | 22 s | Added MCP server that leaves a marker when started | Pass, no marker |
+| Windows 11 x64, lab host | 22 s | Added MCP server that leaves a marker when started | Pass, no marker |
+
+By eye, each result showed a red cup with the same outline. No run left a copy
+in the Codex home. A matching picture does not prove that Codex used the
+template. Several templates were not tested live.
