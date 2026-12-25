@@ -10,6 +10,7 @@ Native tool eligibility, restrictions and candidate behavior.
   reports or explicit answer deltas are closed.
 
 - Restricted Codex runs refuse `web_search` before launch.
+- Restricted Codex runs offer no [sub-agent tools](codex.md#restricted-profiles).
 - The `features.shell_tool=false` setting can remove the shell command tools.
 - Model metadata can still select Code Mode and expose its separate `exec` tool.
 - `codex features list` reports configuration flags, so it cannot verify the absence of

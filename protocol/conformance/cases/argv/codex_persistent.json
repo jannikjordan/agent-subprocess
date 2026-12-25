@@ -102,6 +102,10 @@
             "--config",
             "projects={{cwd_json}={trust_level='untrusted'}}",
             "--config",
+            "agents.enabled=false",
+            "--config",
+            "features.multi_agent_v2=false",
+            "--config",
             "features.shell_tool=false",
             "-"
           ]
