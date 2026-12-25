@@ -47,7 +47,7 @@ from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
 sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
-from package import evidence_allows, is_rust_only_case  # noqa: E402
+from package import check_features, evidence_allows, is_rust_only_case  # noqa: E402
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
 DEFAULT_INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
@@ -1024,6 +1024,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             core.stdin.close()
             core.wait(timeout=10)
         self.assertEqual(hello["features"], CORE_FEATURES["release" if EXPECT_CORE else "debug"])
+        # The package smoke compares the same, but runs on few pull requests.
+        check_features("python", set(hello["features"]) - set(CORE_FEATURES["debug_only"]), False)
 
     def test_supported_features_come_from_the_production_file(self):
         declared = json.loads(SUPPORTED_FEATURES_FILE.read_text("utf-8"))
