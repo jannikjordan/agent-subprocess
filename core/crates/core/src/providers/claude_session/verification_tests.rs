@@ -1,6 +1,7 @@
 //! The writer verdict is held explicitly so event ordering needs no timing assumptions.
 
 use super::*;
+use crate::session::agents::ChildRequests;
 use crate::process::ChildInput;
 use crate::user_cli::screen::Screen;
 use std::io;
@@ -13,6 +14,7 @@ const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 fn settings() -> Settings {
     let environment = crate::platform::Environment::default();
     Settings {
+        child_requests: ChildRequests::AsBefore,
         configured: Some(configured::Policy::new(
             None,
             Arc::new(Screen::new(

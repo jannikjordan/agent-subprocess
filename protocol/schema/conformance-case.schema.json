@@ -1275,6 +1275,7 @@
         "interactive_permission_modes",
         "interactive_ephemeral",
         "interactive_app_tools",
+        "agent_approvals",
         "app_tools_multi_server",
         "app_tools_system_prompt",
         "output_schema",

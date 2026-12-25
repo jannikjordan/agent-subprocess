@@ -67,6 +67,8 @@ pub(super) struct Pending {
     pub id: RequestId,
     pub item: String,
     pub kind: Kind,
+    /// The thread of the sub-agent that asked.
+    pub thread: Option<String>,
 }
 
 impl Kind {
@@ -77,6 +79,15 @@ impl Kind {
             PERMISSIONS => Some(Self::Permissions),
             QUESTION => Some(Self::Question),
             _ => None,
+        }
+    }
+
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Command => COMMAND,
+            Self::File => FILE,
+            Self::Permissions => PERMISSIONS,
+            Self::Question => QUESTION,
         }
     }
 
@@ -560,6 +571,7 @@ fn policy_inspects_native_scope_before_projection() {
                 turn: 1,
                 request: "r".into(),
                 item: None,
+                owner: None,
             },
             preview: Kind::Command.preview(&params, None, true),
             credit: None,
@@ -591,7 +603,8 @@ fn policy_inspects_native_scope_before_projection() {
                         generation: 1,
                         turn: 1,
                         request: "r".into(),
-                        item: None
+                        item: None,
+                        owner: None,
                     },
                     preview,
                     credit: None
@@ -610,7 +623,8 @@ fn policy_inspects_native_scope_before_projection() {
                     generation: 1,
                     turn: 1,
                     request: "r".into(),
-                    item: None
+                    item: None,
+                    owner: None,
                 },
                 preview: Kind::Command.preview(&base, None, true),
                 credit: None

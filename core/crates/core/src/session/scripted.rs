@@ -396,6 +396,7 @@ impl Script {
                         turn,
                         request: name.to_owned(),
                         item: data["call_id"].as_str().map(str::to_owned),
+                        owner: None,
                     };
                     ProviderEvent::Approval(approval::Request {
                         evidence: None,

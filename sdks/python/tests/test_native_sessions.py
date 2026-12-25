@@ -223,7 +223,9 @@ def codex_review(workspace, review_id, status, target="item-1", **overrides):
     })
 
 
-class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
+class NativeSessionCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
+    """The confined client and event helpers of the native session tests."""
+
     def setUp(self):
         super().setUp()
         self.workspace = self.root / "workspace"
@@ -291,6 +293,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event async for event in events], [])
         return result
 
+class NativeSessionTest(NativeSessionCase):
     def policy_scenario(self, provider, automatic, codex_choices=("accept", "decline")):
         """Return a two-turn native script with a file effect after a grant."""
         effect = [] if automatic else [{"touch": "approval-effect"}]

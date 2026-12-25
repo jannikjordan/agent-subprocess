@@ -9,6 +9,7 @@ use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
 use crate::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
+use crate::session::agents::{ChildRequests, Owner};
 use crate::session::{
     Adapter, CLOSE_GRACE, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent,
     ProviderEvents, Transport, approval, transport,
@@ -127,6 +128,15 @@ async fn prepare_with(
 
 const CONFIGURED_FEATURE: &str = "user configuration (permissions=\"user_cli\")";
 
+/// Who asks for an approval: the running turn, or a sub-agent execution.
+struct Asker<'a> {
+    turn: u64,
+    interrupted: bool,
+    patches: &'a approvals::Patches,
+    owner: Option<Owner>,
+    thread: Option<&'a str>,
+}
+
 struct NativeSession {
     cwd: PathBuf,
     selection: ModelSelection,
@@ -137,6 +147,7 @@ struct NativeSession {
     resume: Option<String>,
     title: Option<String>,
     ephemeral: bool,
+    child_requests: ChildRequests,
     /// Screened ordinary sources, rechecked immediately before the App Server spawn.
     screen: Option<Arc<crate::user_cli::screen::Screen>>,
     close_diagnostic: Option<bool>,
@@ -177,6 +188,7 @@ impl Adapter for AppServer {
             resume: request.resume.clone(),
             title: request.title.clone(),
             ephemeral: request.ephemeral,
+            child_requests: request.child_requests,
             // The transport task leaves the operation's task-local scope.
             screen: self
                 .configured
@@ -339,6 +351,7 @@ struct Connection<'a> {
     empty_baseline: Totals,
     resume_usage: Option<ResumeUsage>,
     interactive_usage: InteractiveUsage,
+    agents: children::Children,
 }
 
 struct Rename {
@@ -500,6 +513,7 @@ impl<'a> Connection<'a> {
             empty_baseline: Totals::default(),
             resume_usage: None,
             interactive_usage: InteractiveUsage::default(),
+            agents: children::Children::new(request.child_requests),
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -1054,7 +1068,11 @@ impl<'a> Connection<'a> {
                 .into_iter()
                 .chain(self.rename.as_ref().map(|rename| rename.deadline))
                 .min();
+            let early_by = self.agents.early.deadline();
             tokio::select! {
+                () = tokio::time::sleep_until(early_by.unwrap_or_else(Instant::now)), if early_by.is_some() => {
+                    self.expire_early().await?;
+                }
                 revoked = Turn::revocation(&mut turn) => {
                     if revoked {
                         let id = turn.take().expect("pending start").id;
@@ -1094,6 +1112,9 @@ impl<'a> Connection<'a> {
                                         break false;
                                     }
                                     Some(Control::SetTitle(name)) => title = Some(name),
+                                    // A sub-agent can still ask and be stopped.
+                                    Some(Control::Approval(dispatch)) => self.reply(dispatch)?,
+                                    Some(Control::Interrupt(_)) => self.stop_agents()?,
                                     _ => return Err(unexpected_control().into()),
                                 },
                                 incoming = self.receive("before turn/start") => {
@@ -1137,13 +1158,12 @@ impl<'a> Connection<'a> {
                     Some(Control::Interrupt(id)) if self.drifted() && turn.is_none() => {
                         // Drift can stop a send before there is a native turn to interrupt.
                         self.events.send(ProviderEvent::Interrupted(id)).await?;
+                        self.stop_agents()?;
                     }
-                    Some(Control::Interrupt(_)) => {}
+                    // A stop with no running turn still covers the sub-agents.
+                    Some(Control::Interrupt(_)) => self.stop_agents()?,
                     Some(Control::SetTitle(title)) => self.rename(title)?,
-                    Some(Control::Approval(dispatch)) => {
-                        let pending = self.pending.get(&dispatch.reply.key.request).cloned();
-                        self.writer.approval(Arc::clone(self.events), dispatch, pending).map_err(write_failure)?;
-                    }
+                    Some(Control::Approval(dispatch)) => self.reply(dispatch)?,
                     Some(Control::Close) | None => closing = true,
                     _ => return Err(unexpected_control().into()),
                 },
@@ -1183,7 +1203,17 @@ impl<'a> Connection<'a> {
                     }
                 }
             }
+            // After the parent, so that a stop interrupts it first.
+            self.interrupt_agents()?;
+            self.report_unresolved().await?;
         }
+    }
+
+    fn reply(&mut self, dispatch: approval::Dispatch) -> Result<()> {
+        let pending = self.pending.get(&dispatch.reply.key.request).cloned();
+        self.writer
+            .approval(Arc::clone(self.events), dispatch, pending)
+            .map_err(write_failure)
     }
 
     fn rename(&mut self, title: String) -> Result<()> {
@@ -1264,6 +1294,9 @@ impl<'a> Connection<'a> {
         }
         self.handle_confirmed(message, turn.as_deref_mut()).await?;
         if let Some(turn) = turn.filter(|turn| turn.start.is_none()) {
+            if let Some(native) = turn.native.as_deref() {
+                self.agents.remember_turn(native, turn.id);
+            }
             for message in std::mem::take(&mut turn.early) {
                 self.handle_confirmed(message, Some(turn)).await?;
             }
@@ -1338,6 +1371,7 @@ impl<'a> Connection<'a> {
                 method,
                 params: Some(params),
             } if params["threadId"] == self.thread => {
+                self.observe_spawn(&method, &params, None).await?;
                 match method.as_str() {
                     SETTINGS_UPDATED => {}
                     reviews::WARNING
@@ -1349,11 +1383,7 @@ impl<'a> Connection<'a> {
                                 .await?;
                         }
                     }
-                    "serverRequest/resolved" => {
-                        if let Some(id) = RequestId::decode(params["requestId"].clone()) {
-                            self.withdraw(&request_key(&id)).await?;
-                        }
-                    }
+                    "serverRequest/resolved" => self.resolved(&params).await?,
                     "thread/name/updated"
                         if params["threadName"].is_null() || params["threadName"].is_string() =>
                     {
@@ -1380,7 +1410,18 @@ impl<'a> Connection<'a> {
                 }
                 Ok(())
             }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if self.tracks_agents() && params["threadId"].is_string() => {
+                self.child_notification(method, params).await
+            }
             Message::Notification { .. } => Ok(()),
+            Message::Response { id, .. } | Message::Error { id, .. }
+                if self.agents.interrupts.remove(&id) =>
+            {
+                Ok(())
+            }
             message => {
                 let turn = turn.ok_or_else(unexpected_response)?;
                 turn.receive(message)
@@ -1478,7 +1519,8 @@ impl<'a> Connection<'a> {
                 self.interactive_usage.ambiguous();
                 self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
             }
-            self.patch_notification(turn, method, &params).await?;
+            self.patch_notification(&mut turn.patches, None, method, &params)
+                .await?;
             turn.events
                 .notification(turn.id, method, &params, self.events)
                 .await?;
@@ -1495,6 +1537,12 @@ impl<'a> Connection<'a> {
     ) -> Result<()> {
         let kind = Kind::from_method(method);
         let key = request_key(&id);
+        self.discard_held_request(&id);
+        if self.tracks_agents()
+            && params["threadId"].as_str().is_some_and(|thread| thread != self.thread)
+        {
+            return self.child_request(id, method, params, turn, false).await;
+        }
         let Some(turn) = turn.filter(|turn| {
             params["threadId"] == self.thread && turn.matches(&params) && !turn.ended()
         }) else {
@@ -1505,35 +1553,74 @@ impl<'a> Connection<'a> {
             }
             return self.refuse_request(&id, method, kind, None).await;
         };
-        let full_access_drift = self.settings.mode == PermissionMode::FullAccess
-            && (kind.is_some_and(|kind| kind != Kind::Question)
-                || approvals::mcp_tool_approval(method, &params));
-        if full_access_drift {
-            // Revoke before waiting for a recycled RPC ID's pending write.
-            self.events.stop_grants(u64::MAX);
+        if self.refuse_drift(&id, method, kind, &params, Some(turn)).await? {
+            return Ok(());
         }
         let old = self.events.replace_request(self.generation, &key).await?;
         self.pending.remove(&key);
-        if full_access_drift {
-            self.refuse_request(&id, method, kind, Some(turn)).await?;
-            self.events
-                .send(ProviderEvent::Failed(
-                    AttestationRefusal::ActionApproval.failure(),
-                ))
-                .await?;
-            return Ok(());
-        }
         let Some(kind) = kind.filter(|kind| {
             // Configured runs forward only command and file approvals.
             !self.configured || matches!(kind, Kind::Command | Kind::File)
         }) else {
             return self.refuse_request(&id, method, kind, Some(turn)).await;
         };
+        let asker = Asker {
+            turn: turn.id,
+            interrupted: turn.interrupt,
+            patches: &turn.patches,
+            owner: None,
+            thread: None,
+        };
+        self.publish_approval(id, kind, params, old, asker, Some(turn))
+            .await
+    }
+
+    /// Full access asks only questions. Any other request, of the main agent
+    /// or of a sub-agent, shows that the CLI left the mode: refuse and fail.
+    async fn refuse_drift(
+        &mut self,
+        id: &RequestId,
+        method: &str,
+        kind: Option<Kind>,
+        params: &Value,
+        turn: Option<&Turn>,
+    ) -> Result<bool> {
+        let drift = self.settings.mode == PermissionMode::FullAccess
+            && (kind.is_some_and(|kind| kind != Kind::Question)
+                || approvals::mcp_tool_approval(method, params));
+        if !drift {
+            return Ok(false);
+        }
+        // Revoke before waiting for a recycled RPC ID's pending write.
+        self.events.stop_grants(u64::MAX);
+        let key = request_key(id);
+        self.events.replace_request(self.generation, &key).await?;
+        self.pending.remove(&key);
+        self.refuse_request(id, method, kind, turn).await?;
+        self.events
+            .send(ProviderEvent::Failed(
+                AttestationRefusal::ActionApproval.failure(),
+            ))
+            .await?;
+        Ok(true)
+    }
+
+    /// Put one native approval request before the caller, or refuse it.
+    async fn publish_approval(
+        &mut self,
+        id: RequestId,
+        kind: Kind,
+        params: Value,
+        old: crate::session::Replacement,
+        asker: Asker<'_>,
+        notice_turn: Option<&Turn>,
+    ) -> Result<()> {
+        let key = request_key(&id);
         if kind == Kind::Command && params.get("kind").is_some_and(|kind| kind != "command") {
             self.writer
                 .respond(&id, kind.refusal())
                 .map_err(write_failure)?;
-            return self.unsupported(method, Some(turn)).await;
+            return self.unsupported(kind.method(), notice_turn).await;
         }
         if old != crate::session::Replacement::Vacant {
             // A duplicate RPC identity cannot safely refer to either action.
@@ -1545,22 +1632,23 @@ impl<'a> Connection<'a> {
         let item = params["itemId"]
             .as_str()
             .filter(|id| crate::protocol::is_wire_id(id));
-        let Some(item) = item.filter(|_| !turn.interrupt) else {
+        let Some(item) = item.filter(|_| !asker.interrupted) else {
             return self
                 .writer
                 .respond(&id, kind.refusal())
                 .map_err(write_failure);
         };
-        let preview = kind.preview(&params, turn.patches.get(item), self.command_scope_visible);
+        let preview = kind.preview(&params, asker.patches.get(item), self.command_scope_visible);
         let item = item.to_owned();
         let mut request = approval::Request {
             evidence: None,
             key: approval::Key {
                 instance: 0,
                 generation: self.generation,
-                turn: turn.id,
+                turn: asker.turn,
                 request: key.clone(),
                 item: Some(item.clone()),
+                owner: asker.owner,
             },
             preview,
             credit: None,
@@ -1572,9 +1660,9 @@ impl<'a> Connection<'a> {
                 .file_scope
                 .as_ref()
                 .filter(|_| kind == Kind::File)
-                .zip(turn.patches.closed(&item))
+                .zip(asker.patches.closed(&item))
                 .and_then(|(scope, patch)| {
-                    scope.qualify(&params, patch, self.generation, turn.id)
+                    scope.qualify(&params, patch, self.generation, asker.turn)
                 });
             match proof {
                 Some(proof) => evidence.with_qualification(proof),
@@ -1583,7 +1671,8 @@ impl<'a> Connection<'a> {
         });
         request.normalize()?;
         self.events.retain_live(self.generation, &mut self.pending);
-        self.pending.insert(key, Pending { id, item, kind });
+        let thread = asker.thread.map(str::to_owned);
+        self.pending.insert(key, Pending { id, item, kind, thread });
         self.events.send(ProviderEvent::Approval(request)).await?;
         Ok(())
     }
@@ -1635,7 +1724,8 @@ impl<'a> Connection<'a> {
 
     async fn patch_notification(
         &mut self,
-        turn: &mut Turn,
+        patches: &mut approvals::Patches,
+        thread: Option<&str>,
         method: &str,
         params: &Value,
     ) -> Result<()> {
@@ -1646,9 +1736,9 @@ impl<'a> Connection<'a> {
             return Ok(());
         };
         if method == "item/started" {
-            turn.patches.start(id, patch, file_scope::is_closed(params));
+            patches.start(id, patch, file_scope::is_closed(params));
         } else {
-            turn.patches.update(id, method, patch);
+            patches.update(id, method, patch);
         }
         // A later patch cannot be authorized by an approval for the old preview.
         let changed = self
@@ -1656,7 +1746,11 @@ impl<'a> Connection<'a> {
             .withdraw_requests(self.generation, |key| {
                 self.pending
                     .get(key)
-                    .is_some_and(|pending| pending.item == id && pending.kind == Kind::File)
+                    .is_some_and(|pending| {
+                        pending.item == id
+                            && pending.kind == Kind::File
+                            && pending.thread.as_deref() == thread
+                    })
             })
             .await?;
         for key in changed {
@@ -1682,6 +1776,8 @@ async fn bounded_fs<T: Send + 'static>(
     )
     .await
 }
+
+mod children;
 
 #[derive(Default)]
 struct Turn {

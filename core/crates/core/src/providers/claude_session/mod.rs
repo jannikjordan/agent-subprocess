@@ -16,7 +16,11 @@ use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
+use crate::session::agents::{Agents, ChildRequests, Early, Parent, Phase};
+
+mod agents;
 use crate::session::{
+    control_deadline,
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Replacement, TitleControl, Transport, transport,
 };
@@ -252,6 +256,7 @@ pub(crate) async fn prepare(
 
 struct Settings {
     configured: Option<configured::Policy>,
+    child_requests: ChildRequests,
     cwd: String,
     selection: ModelSelection,
     environment: Vec<(OsString, OsString)>,
@@ -299,6 +304,7 @@ impl Adapter for Claude {
     ) -> Transport {
         let settings = Settings {
             configured: crate::session::one_turn::claude_policy(),
+            child_requests: request.child_requests,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
             environment: request.environment.clone(),
@@ -632,6 +638,12 @@ struct Connection<'a> {
     rename_notice_ids: HashSet<String>,
     effort: Option<String>,
     turn: Option<Turn>,
+    /// The user turn that sub-agents started between turns count for.
+    last_turn: u64,
+    /// The tool calls that can start sub-agents.
+    spawns: agents::Spawns,
+    /// Records that wait for another record of their agent.
+    early: Early<agents::Held>,
     output: events::Events,
     held: HashMap<String, Approval>,
     pending: HashMap<String, Option<Arc<Value>>>,
@@ -665,10 +677,6 @@ fn connection_closed() -> Failure {
     Failure::new("provider_error", "The Claude session connection closed.")
 }
 
-fn control_deadline(stage: &str) -> Instant {
-    Instant::now() + crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
-}
-
 impl<'a> Connection<'a> {
     fn new(
         settings: &'a Settings,
@@ -682,6 +690,9 @@ impl<'a> Connection<'a> {
             app: None,
             deferred: Vec::new(),
             configured_turn: configured::Turn::default(),
+            last_turn: 0,
+            spawns: agents::Spawns::default(),
+            early: Early::default(),
             settings,
             events,
             store,
@@ -805,7 +816,7 @@ impl<'a> Connection<'a> {
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
                     return Ok(());
                 }
-                Some("control_request") => self.approval(frame, false).await?,
+                Some("control_request") => self.approval(frame, false, false).await?,
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)
                 }
@@ -878,6 +889,7 @@ impl<'a> Connection<'a> {
                 }
                 return Ok(Next::Close);
             }
+            let early_by = self.early.deadline();
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
             let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
@@ -963,6 +975,12 @@ impl<'a> Connection<'a> {
                         self.finish_turn().await?;
                     }
                 }
+                () = sleep_until(early_by.unwrap_or_else(Instant::now)), if early_by.is_some() => {
+                    for held in self.early.expired() {
+                        self.release(held).await?;
+                    }
+                    self.report_unresolved().await?;
+                }
                 () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
                     self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.").into()).await?;
                 }
@@ -997,6 +1015,7 @@ impl<'a> Connection<'a> {
                     let received = async {
                         if self.app.is_none() || self.app_frame(&frame).await? {
                             self.receive(frame, closing).await?;
+                            self.report_unresolved().await?;
                         }
                         Ok(())
                     };
@@ -1133,6 +1152,7 @@ impl<'a> Connection<'a> {
             }
         }
         self.app_prompted(id, &prompt_id)?;
+        self.last_turn = id;
         self.output.start_turn();
         self.turn = Some(Turn {
             id,
@@ -1201,12 +1221,30 @@ impl<'a> Connection<'a> {
             }
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
+            // The interrupt covers the sub-agents too.
+            self.events.agents(Agents::take_stops);
             let withdrawn = self.app_interrupted(&request);
             self.send(codec::control(&request, "interrupt"))?;
             self.send_all(withdrawn)?;
         } else {
+            self.stop_agents()?;
             self.events.send(ProviderEvent::Interrupted(id)).await?;
         }
+        Ok(())
+    }
+
+    async fn refuse_unsupported(&mut self, id: &str, method: &str) -> Result<()> {
+        self.send(codec::deny(id, None, false))?;
+        self.report_unsupported(method).await
+    }
+
+    async fn report_unsupported(&mut self, method: &str) -> Result<()> {
+        let notice = json!({"reason":"unsupported_request", "method":method});
+        let event = self.turn.as_ref().map_or_else(
+            || ProviderEvent::SessionEvent("notice", notice.clone()),
+            |turn| ProviderEvent::Event(turn.id, "notice".into(), notice.clone()),
+        );
+        self.events.send(event).await?;
         Ok(())
     }
 
@@ -1285,6 +1323,14 @@ impl<'a> Connection<'a> {
                 return Ok(());
             }
         }
+        if self.tracks_agents() {
+            match frame["type"].as_str() {
+                Some("assistant") => self.observe_spawns(&frame).await?,
+                // Nothing that still waits outlives the turn it arrived in.
+                Some("result") => self.release_requests().await?,
+                _ => {}
+            }
+        }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
                 self.observe_commands(&frame)
@@ -1296,10 +1342,23 @@ impl<'a> Connection<'a> {
             {
                 self.observe_title(&frame);
             }
-            Some("control_request") => self.approval(frame, closing).await?,
+            Some("system")
+                if matches!(
+                    frame["subtype"].as_str(),
+                    Some("task_started" | "task_updated" | "task_notification")
+                ) && self.tracks_agents()
+                    && self.native_id.is_some()
+                    && frame["session_id"].as_str() == self.native_id.as_deref() =>
+            {
+                self.observe_task(&frame).await?;
+            }
+            Some("control_request") => self.approval(frame, closing, false).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
                 self.held.remove(id);
+                self.early.take_all(|_, held| {
+                    matches!(held, agents::Held::Request(request) if request["request_id"] == id)
+                });
                 for id in self
                     .events
                     .withdraw_requests(self.settings.generation, |request| request == id)
@@ -1749,7 +1808,7 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
+    async fn approval(&mut self, mut frame: Value, closing: bool, waited: bool) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
         let replacement = self
             .events
@@ -1761,35 +1820,73 @@ impl<'a> Connection<'a> {
         let method = data["subtype"]
             .as_str()
             .filter(|name| crate::protocol::is_wire_id(name))
-            .unwrap_or("control_request");
+            .unwrap_or("control_request")
+            .to_owned();
         let tool = data["tool_name"].as_str().filter(|tool| {
             !tool.is_empty() && (*tool != "ExitPlanMode" || self.settings.mode == "plan")
         });
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
-            self.send(codec::deny(&id, None, false))?;
-            let notice = json!({"reason":"unsupported_request", "method":method});
-            let event = self.turn.as_ref().map_or_else(
-                || ProviderEvent::SessionEvent("notice", notice.clone()),
-                |turn| ProviderEvent::Event(turn.id, "notice".into(), notice.clone()),
-            );
-            self.events.send(event).await?;
-            return Ok(());
+            return self.refuse_unsupported(&id, &method).await;
         };
-        let Some(turn) = self.turn.as_ref().filter(|turn| {
-            // A committed reply on the same ID makes the replacement ambiguous.
-            replacement != Replacement::Delivered
-                && !self.failed
-                && !closing
-                && turn.outcome.is_none()
-                && turn.interrupt.is_none()
-                && !self.events.grants_stopped(turn.id)
-        }) else {
+        let children = self.settings.child_requests;
+        let agent = data["agent_id"]
+            .as_str()
+            .filter(|_| children != ChildRequests::AsBefore && self.tracks_agents())
+            .map(str::to_owned);
+        // Only the main agent can leave plan mode.
+        if agent.is_some() && tool == "ExitPlanMode" {
+            return self.refuse_unsupported(&id, "can_use_tool").await;
+        }
+        // A committed reply on the same ID makes the replacement ambiguous.
+        if replacement == Replacement::Delivered || self.failed || closing {
             return self.send(codec::deny(&id, None, false));
+        }
+        // Without a policy a sub-agent's request settles with its execution.
+        // A request of an agent that no record names stays like the main one.
+        let detached = agent
+            .as_deref()
+            .filter(|_| children == ChildRequests::Detached);
+        let execution = detached.and_then(|agent| {
+            self.events.agents(|agents| {
+                let turn = agents.execution(agent).map(|(_, turn)| turn)?;
+                let owner = agents.owner(agent, true)?;
+                Some((turn, agents.authorizes(owner.serial).then_some(owner)))
+            })
+        });
+        let (turn, owner) = match execution {
+            Some((turn, Some(owner))) if !self.events.grants_stopped(u64::MAX) => {
+                (turn, Some(owner))
+            }
+            Some(_) => return self.send(codec::deny(&id, None, false)),
+            None => {
+                if let Some(agent) = detached.filter(|_| !waited) {
+                    match self.early.hold(agent, agents::Held::Request(frame)) {
+                        Some(agents::Held::Request(full)) => frame = full,
+                        _ => return Ok(()),
+                    }
+                }
+                let Some(turn) = self.turn.as_ref().filter(|turn| {
+                    turn.outcome.is_none()
+                        && turn.interrupt.is_none()
+                        && !self.events.grants_stopped(turn.id)
+                }) else {
+                    return self.send(codec::deny(&id, None, false));
+                };
+                let owner = agent
+                    .as_deref()
+                    .filter(|_| detached.is_none())
+                    .and_then(|agent| {
+                        self.events
+                            .agents(|agents| agents.owner(agent, false))
+                    });
+                (turn.id, owner)
+            }
         };
         if self.held.len() >= CONTROL_QUEUE {
             return Err(codec::invalid().into());
         }
-        let approval = Approval::new(self.settings.generation, turn.id, &id, data, &tool).or_else(
+        let data = &mut frame["request"];
+        let approval = Approval::new(self.settings.generation, turn, &id, owner, data, &tool).or_else(
             |error| {
                 self.send(codec::deny(&id, None, false))?;
                 Err(error)
@@ -1822,6 +1919,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
 
     let settings = Settings {
         configured: None,
+        child_requests: ChildRequests::AsBefore,
         cwd: String::new(),
         selection: ModelSelection {
             model: None,
