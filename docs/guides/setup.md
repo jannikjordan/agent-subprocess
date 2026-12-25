@@ -72,6 +72,15 @@ Recheck inventory after failure, timeout or cancellation before retrying.
 
 [Installer details](../reference/installers.md#official-cli-installers)
 
+## Update a provider CLI
+
+1. Call `check = await client.check_cli_update(provider)`.
+2. If `check.update_available`, show both versions and ask for confirmation.
+3. After confirmation, call `await client.update_cli(provider)`.
+
+A `check.reason` of `package_managed_installation` means the user updates with that package
+manager. [Update details](../reference/installers.md#check-and-update-a-cli)
+
 ## Next steps
 
 - [Sign in](sign-in.md)

@@ -1,6 +1,79 @@
 # Installers
 
-Supported official CLI installation routes.
+Supported official CLI installation and update routes.
+
+## Check and update a CLI
+
+```python
+check = await client.check_cli_update("codex")    # deadline_seconds=30
+if check.update_available and user_agreed:
+    result = await client.update_cli("codex")     # deadline_seconds=300
+```
+
+Both calls work on macOS, Linux and Windows. Nothing checks or updates on its own.
+
+| CLI | Official layout: the resolved executable lies here |
+| --- | --- |
+| Claude Code native, macOS and Linux | Under `~/.local/share/claude/versions` |
+| Claude Code native, Windows | `%USERPROFILE%\.local\bin\claude.exe` |
+| Codex standalone | Under `packages/standalone/releases` in `CODEX_HOME`, by default `~/.codex` |
+
+- The first CLI in discovery order that reports a version is used, compatible or signed in or not.
+- Every other layout gets `package_managed_installation`, `manual_install` and the setup URL.
+- Custom executables are never checked or changed.
+- There is no architecture gate. Updates were tested with fake CLIs only, not against live releases.
+
+### Available version
+
+| CLI | Source |
+| --- | --- |
+| Claude Code | `https://downloads.claude.ai/claude-code-releases/<channel>` |
+| Codex | `https://releases.openai.com/codex/channels/latest` |
+
+The core sends one `curl` request without redirects, with a 256 KB limit. Linux and Windows need
+curl 8.4 or newer. A failed or unusable answer is `update_check_failed`.
+
+The Claude channel is `autoUpdatesChannel` from managed settings, then from `settings.json` in
+`CLAUDE_CONFIG_DIR`. Unset means `latest`.
+
+A source that cannot be read, or disagreeing managed sources, give `update_channel_unknown`. So
+does WSL, where Windows policy cannot be read. `update_cli` still works.
+
+### Running the update
+
+The core runs `<cli> update` with null input in a private directory, in the contained process
+tree. It sets `DO_NOT_TRACK=1`.
+
+- Codex also gets `CODEX_NON_INTERACTIVE=1` and `CODEX_EXEC_SERVER_URL`, for that process only.
+- The second is meant to stop `codex update` restarting its background server. This is not lab-tested.
+- ⚠️ On Windows, `codex update` runs PowerShell with `-ExecutionPolicy Bypass`.
+- Its command is `irm https://chatgpt.com/codex/install.ps1 | iex`. The flag covers that process only.
+- The library changes no Windows setting. Administrator policies still win.
+- What the PowerShell command downloads after its first request is the vendor's responsibility.
+- ⚠️ The Codex download on Windows may ignore `HTTPS_PROXY`.
+
+| Result | Meaning |
+| --- | --- |
+| `updated` | The version changed. It is not proven to be the newest, and `stable` can go down |
+| `unchanged` | Current, held back by a setting such as `DISABLE_UPDATES`, or another update was running |
+| `installer_selection_mismatch` | Discovery now finds another copy |
+| `installer_busy` | Another install or update of this library runs for the account |
+
+The vendor's own updaters do not take the library's claim.
+
+### Interrupted update
+
+Cancel, a deadline or a crash can stop the vendor's updater at any point. The library repairs
+nothing by itself. Call `check_cli_update` afterwards.
+
+| Stopped during | What can remain | Recovery |
+| --- | --- | --- |
+| Download | The old version works; partial files | Call `update_cli` again |
+| Codex unpacking | The old version works; a `.staging.*` folder | The next installer run removes it |
+| File or junction switch | A missing launcher; on Windows `claude.exe.old.*` | `cli_missing`: install again |
+| After the switch | The new version works; old files | Nothing to do |
+
+On Windows, `install_cli` is not available. Use the official setup page to install again.
 
 ## Official CLI installers
 

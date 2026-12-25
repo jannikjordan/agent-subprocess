@@ -37,6 +37,7 @@ $ python examples/python/analysis_job/minimal.py
 | Check native trust stores, limits and trust operations | [Native trust stores](reference/workspace-trust.md) |
 | Check feature support by provider and OS | [Support table](reference/support-table.md) |
 | Check official installer requirements | [Installers](reference/installers.md) |
+| Check for a CLI update and run it | [Check and update a CLI](reference/installers.md#check-and-update-a-cli) |
 | Check account status, authentication methods and subscription or API key use | [Sign in status](reference/sign-in-status.md) |
 | Check CLI versions and discovery paths | [Discovery and versions](reference/discovery-and-versions.md) |
 
