@@ -397,10 +397,8 @@ pub(crate) mod native {
     pub(crate) const MODEL: &str = "claude-haiku-synthetic";
     pub(crate) const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
 
-    pub(crate) fn ready(model: &str) -> Value {
-        json!({"type":"control_response","response":{"request_id":"image-initialize","subtype":"success",
-            "response":{"models":[{"value":"default","resolvedModel":"claude-other"},
-                {"value":"haiku","resolvedModel":model}]}}})
+    pub(crate) fn ready() -> Value {
+        json!({"type":"control_response","response":{"request_id":"image-initialize","subtype":"success"}})
     }
 
     pub(crate) fn init() -> Value {
@@ -471,7 +469,7 @@ mod tests {
         let mut script = vec![
             json!({"send":{"type":"system","subtype":"ui_invalidate","event":"ui.render"}}),
             json!({"expect":{"type":"control_request","request_id":"image-initialize","request":{"subtype":"initialize"}}}),
-            json!({"send":ready(MODEL)}),
+            json!({"send":ready()}),
             json!({"expect":user(HELD_ID, false, &blocks()), "exact":true}),
         ];
         script.extend(sends(records));

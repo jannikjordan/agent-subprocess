@@ -151,6 +151,11 @@ new one in a local build with a provisional row.
 PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
 ```
 
+The Claude rows use Haiku. `AGENT_SUBPROCESS_LIVE_IMAGE_MODELS` chooses the
+models of the PNG and JPEG rows: a comma list of selectors, where `default`
+passes no model and `haiku-id` passes Haiku's full ID as the CLI reports it.
+Unset means `haiku`.
+
 | Row | What must happen |
 | --- | --- |
 | One PNG, one JPEG, portrait 1080x1920 | Claude reads the random number that only the still shows. |
