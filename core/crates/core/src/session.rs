@@ -2,6 +2,9 @@
 
 pub(crate) mod agents;
 pub(crate) mod approval;
+// The ledger of #368; the adapters use it from the next commit on.
+#[cfg(test)]
+pub(crate) mod authority;
 pub(crate) mod one_turn;
 #[cfg(debug_assertions)]
 mod scripted;
