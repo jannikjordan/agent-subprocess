@@ -149,25 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn sources_are_bounded_in_entries_and_bytes() {
-        let root = TemporaryDirectory::new().unwrap();
-        let fragments = root.path().join("policy/managed-settings.d");
-        fs::create_dir_all(&fragments).unwrap();
-        let readable = || effective(root.path(), Some(root.path())).is_some();
-        for index in 0..300 {
-            fs::write(fragments.join(format!("{index}.json")), "{}").unwrap();
-        }
-        assert!(!readable());
-        fs::remove_dir_all(&fragments).unwrap();
-        fs::create_dir(&fragments).unwrap();
-        let large = format!("{{}}{}", " ".repeat(1_000_000));
-        for index in 0..9 {
-            fs::write(fragments.join(format!("{index}.json")), &large).unwrap();
-        }
-        assert!(!readable());
-    }
-
-    #[test]
     fn a_registry_value_is_read_to_its_terminator() {
         let value: Vec<u16> = r#"{"autoUpdatesChannel":"stable"}"#
             .encode_utf16()

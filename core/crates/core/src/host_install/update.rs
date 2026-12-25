@@ -9,7 +9,7 @@ use crate::platform::{self, Environment, TemporaryDirectory};
 use crate::process::{self, Spec, Stop};
 use crate::providers::Provider;
 use crate::{operation, protocol};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::File;
@@ -23,20 +23,11 @@ const CODEX_LATEST: &str = "https://releases.openai.com/codex/channels/latest";
 /// background server alone instead of restarting it inside our process tree.
 const SKIP_SERVER_RESTART: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
     Check,
     Update,
-}
-
-impl Action {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Check => "check",
-            Self::Update => "update",
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,7 +57,7 @@ pub(crate) async fn run(
         report_error(&mut result, id.provider, &Failure::invalid_frame());
         return result;
     };
-    result["action"] = json!(request.action.name());
+    result["action"] = json!(request.action);
     let outcome = async {
         if !(request.deadline_seconds.is_finite() && request.deadline_seconds > 0.0) {
             return Err(Failure::invalid_frame());
@@ -280,7 +271,7 @@ impl Operation<'_> {
     async fn in_folder<T>(
         &self,
         fallback: fn() -> Failure,
-        make: fn() -> std::io::Result<TemporaryDirectory>,
+        make: impl FnOnce() -> std::io::Result<TemporaryDirectory> + Send + 'static,
         work: impl AsyncFnOnce(&Path) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         let folder = self
@@ -305,10 +296,8 @@ impl Operation<'_> {
 
     /// The version banner of one binary, None when it reports none.
     async fn version(&self, binary: &Path) -> Result<Option<String>, Failure> {
-        let make = match self.provider {
-            Provider::Codex => TemporaryDirectory::new_unicode,
-            Provider::Claude => TemporaryDirectory::new,
-        };
+        let provider = self.provider;
+        let make = move || operation::probe_directory(provider);
         self.in_folder(destination_failure, make, async |folder| {
             let version = Installation::new(
                 self.provider,
