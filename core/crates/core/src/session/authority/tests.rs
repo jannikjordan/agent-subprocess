@@ -1,0 +1,392 @@
+//! What the order test does not cover: the limits and the questions the driver
+//! asks.
+
+use super::*;
+
+fn claude(children: ChildRequests, policy: bool) -> Ledger {
+    let mut ledger = Ledger::new(Provider::Claude, children, policy);
+    ledger.verified();
+    ledger.turn_opened(1);
+    ledger
+}
+
+fn person() -> Ledger {
+    claude(ChildRequests::Detached, false)
+}
+
+fn policy() -> Ledger {
+    claude(ChildRequests::Named, true)
+}
+
+fn codex(children: ChildRequests) -> Ledger {
+    let mut ledger = Ledger::new(Provider::Codex, children, false);
+    ledger.turn_opened(1);
+    ledger
+}
+
+fn ask(ledger: &mut Ledger, id: &str, agent: &str, now: Instant) -> Vec<Action> {
+    let asker = Asker {
+        agent,
+        execution: None,
+    };
+    let old = ledger.asked(id, Some(asker), false, now).expect("accepted");
+    old.into_iter().chain(ledger.sweep(now)).collect()
+}
+
+fn ask_run(ledger: &mut Ledger, id: &str, agent: &str, run: &str, now: Instant) -> Vec<Action> {
+    let asker = Asker {
+        agent,
+        execution: Some(run),
+    };
+    ledger.asked(id, Some(asker), false, now).expect("accepted");
+    ledger.sweep(now)
+}
+
+/// A main call that starts a run of an agent in the latest turn.
+fn start(ledger: &mut Ledger, agent: &str, run: &str, call: &str, now: Instant) {
+    ledger.call(call, None, None);
+    ledger.started(agent, run, Origin::Call(Some(call)), now);
+}
+
+fn shown(actions: &[Action], id: &str) -> bool {
+    actions
+        .iter()
+        .any(|action| matches!(action, Action::Show { request, .. } if request == id))
+}
+
+fn refused(id: &str, notice: bool) -> Action {
+    Action::Refuse {
+        request: id.into(),
+        shown: false,
+        notice,
+    }
+}
+
+fn interrupt(agent: &str, run: &str) -> Action {
+    Action::Interrupt {
+        agent: agent.into(),
+        run: run.into(),
+    }
+}
+
+/// A policy refuses every child request once evidence was lost; a person still
+/// decides.
+fn assert_lost(ledger: &mut Ledger, now: Instant) {
+    assert!(ledger.lost);
+    start(ledger, "fresh", "r", "fresh-call", now);
+    ledger.sweep(now);
+    let actions = ask(ledger, "after-loss", "fresh", now);
+    assert_eq!(shown(&actions, "after-loss"), ledger.person());
+}
+
+#[test]
+fn the_oldest_of_too_many_waiting_requests_is_decided_at_once() {
+    let now = Instant::now();
+    let mut ledger = person();
+    for number in 0..WAITING {
+        let id = format!("q{number}");
+        assert!(ask(&mut ledger, &id, &format!("a{number}"), now).is_empty());
+    }
+    let actions = ask(&mut ledger, "over", "over-agent", now);
+    assert!(shown(&actions, "q0"));
+    assert_eq!(actions.len(), 1);
+}
+
+#[test]
+fn too_many_requests_held_by_a_verification_fail_the_protocol() {
+    let now = Instant::now();
+    let mut ledger = person();
+    ledger.verifying();
+    for number in 0..CONTROL_QUEUE {
+        let asked = ledger.asked(&format!("m{number}"), None, false, now);
+        assert!(asked.is_ok(), "request {number}");
+    }
+    assert!(ledger.asked("over", None, false, now).is_err());
+}
+
+#[test]
+fn a_call_that_left_takes_the_evidence_of_a_stopped_agent_with_it() {
+    let now = Instant::now();
+    for mut ledger in [person(), policy()] {
+        ledger.call("c1", None, None);
+        for number in 0..CALLS {
+            ledger.call(&format!("x{number}"), None, None);
+        }
+        assert!(!ledger.calls.contains_key("c1"));
+        assert_eq!(ledger.calls.len(), CALLS);
+        ledger.started("A", "r1", Origin::Call(Some("c1")), now);
+        assert_lost(&mut ledger, now);
+    }
+}
+
+#[test]
+fn a_run_that_left_can_open_again_only_after_lost_evidence() {
+    let now = Instant::now();
+    let mut ledger = policy();
+    for number in 0..=ENDED_RUNS {
+        ledger.ended("A", &format!("r{number}"));
+    }
+    assert_eq!(ledger.ended.len(), ENDED_RUNS);
+    assert!(!ledger.agents["A"].runs.contains_key("r0"));
+    start(&mut ledger, "A", "r0", "c0", now);
+    ledger.sweep(now);
+    assert_eq!(ledger.agents["A"].open.as_deref(), Some("r0"));
+    assert_eq!(ask(&mut ledger, "q", "A", now), [refused("q", false)]);
+}
+
+#[test]
+fn open_runs_never_leave() {
+    let now = Instant::now();
+    let mut ledger = person();
+    start(&mut ledger, "open", "r", "c", now);
+    for number in 0..=IDLE_AGENTS {
+        ledger.ended(&format!("a{number}"), "r");
+    }
+    assert!(ledger.agents.contains_key("open"));
+    assert_eq!(ledger.agents.len(), IDLE_AGENTS + 1);
+    assert!(!ledger.agents.contains_key("a0"));
+    assert_lost(&mut ledger, now);
+}
+
+#[test]
+fn a_naming_record_over_the_limit_is_not_kept() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    for number in 0..NAMES {
+        ledger.named("A", Sender::Turn(number as u64 + 1), false, now);
+    }
+    ledger.named("B", Sender::Turn(1), false, now);
+    assert!(ledger.agents["B"].names.is_empty());
+    ledger.started("B", "b", Origin::Root(Some(1)), now);
+    assert!(ledger.sweep(now).is_empty());
+    assert!(ask_run(&mut ledger, "q", "B", "b", now).is_empty());
+    let late = ledger.sweep(now + PLACE_WAIT);
+    assert!(late.contains(&refused("q", true)));
+}
+
+#[test]
+fn the_oldest_unnamed_thread_leaves_with_its_notice() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    for number in 0..UNNAMED {
+        ledger.started(&format!("t{number}"), "r", Origin::Root(None), now);
+    }
+    assert!(ledger.sweep(now).is_empty());
+    ledger.started("over", "r", Origin::Root(None), now);
+    assert_eq!(ledger.sweep(now), [Action::StartNotice]);
+    assert!(!ledger.agents.contains_key("t0"));
+    assert!(ask_run(&mut ledger, "q", "t0", "r", now).is_empty());
+    assert!(ledger.sweep(now + PLACE_WAIT).contains(&refused("q", true)));
+}
+
+#[test]
+fn two_different_roots_of_one_run_conflict() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    ledger.turn_opened(2);
+    ledger.named("A", Sender::Turn(2), true, now);
+    ledger.started("A", "r", Origin::Root(Some(2)), now);
+    ledger.started("A", "r", Origin::Root(Some(1)), now);
+    assert_eq!(
+        ask_run(&mut ledger, "q", "A", "r", now),
+        [refused("q", false)]
+    );
+    // A stop of any turn of the range covers it.
+    let mut ledger = codex(ChildRequests::Detached);
+    ledger.stop();
+    ledger.turn_opened(2);
+    ledger.started("A", "r", Origin::Root(Some(2)), now);
+    assert!(ledger.sweep(now).is_empty());
+    ledger.started("A", "r", Origin::Root(Some(1)), now);
+    assert_eq!(ledger.sweep(now), [interrupt("A", "r")]);
+}
+
+#[test]
+fn requests_of_an_agent_share_one_deadline() {
+    let now = Instant::now();
+    let mut ledger = person();
+    let later = now + PLACE_WAIT - Duration::from_secs(1);
+    assert!(ask(&mut ledger, "q", "W", now).is_empty());
+    assert!(ask(&mut ledger, "p", "W", later).is_empty());
+    assert_eq!(ledger.deadline(later), Some(now + PLACE_WAIT));
+    let due = ledger.sweep(now + PLACE_WAIT);
+    assert!(shown(&due, "q") && shown(&due, "p"));
+    // A never recorded agent waits only once.
+    assert!(shown(&ask(&mut ledger, "o", "W", now + PLACE_WAIT), "o"));
+}
+
+#[test]
+fn the_supervision_counts_from_the_sent_interrupt() {
+    let now = Instant::now();
+    let mut ledger = person();
+    start(&mut ledger, "A", "r1", "c1", now);
+    assert!(!ledger.stopping() && !ledger.holds_new_turn());
+    ledger.stop();
+    ledger.turn_closed(1);
+    ledger.turn_opened(2);
+    // The healthy turn 2 defers the interrupt, however long it takes.
+    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.stopping() && ledger.holds_new_turn());
+    assert_eq!(ledger.interrupted_since(), None);
+    ledger.turn_closed(2);
+    let later = now + Duration::from_secs(600);
+    assert_eq!(ledger.sweep(later), [interrupt("A", "r1")]);
+    assert_eq!(ledger.interrupted_since(), Some(later));
+    ledger.ended("A", "r1");
+    assert_eq!(ledger.interrupted_since(), None);
+    assert!(!ledger.holds_new_turn());
+}
+
+#[test]
+fn an_interrupt_of_the_turn_covers_the_stopped_runs() {
+    let now = Instant::now();
+    let mut ledger = person();
+    start(&mut ledger, "A", "r1", "c1", now);
+    ledger.stop();
+    ledger.interrupted(now);
+    ledger.turn_closed(1);
+    assert!(ledger.sweep(now).is_empty());
+    assert_eq!(ledger.interrupted_since(), Some(now));
+}
+
+#[test]
+fn a_codex_run_never_holds_back_a_new_turn() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    ledger.started("A", "r", Origin::Root(Some(1)), now);
+    ledger.stop();
+    assert!(ledger.stopping() && !ledger.holds_new_turn());
+}
+
+#[test]
+fn a_cancelled_codex_run_grants_nothing_and_is_not_interrupted() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    for agent in ["A", "B"] {
+        ledger.named(agent, Sender::Turn(1), true, now);
+        ledger.started(agent, "r", Origin::Root(Some(1)), now);
+    }
+    ledger.stop_run("A", "r");
+    assert!(ledger.sweep(now).is_empty());
+    assert_eq!(
+        ask_run(&mut ledger, "q", "A", "r", now),
+        [refused("q", false)]
+    );
+    assert!(shown(&ask_run(&mut ledger, "p", "B", "r", now), "p"));
+}
+
+#[test]
+fn an_old_sdk_request_of_a_child_lives_like_a_main_request() {
+    let now = Instant::now();
+    let mut ledger = claude(ChildRequests::AsBefore, false);
+    let actions = ask(&mut ledger, "q", "W", now);
+    assert_eq!(
+        actions,
+        [Action::Show {
+            request: "q".into(),
+            turn: 1,
+            agent_id: None,
+        }]
+    );
+    assert!(ledger.verdict("q", now));
+    ledger.turn_closed(1);
+    assert!(!ledger.verdict("q", now));
+}
+
+#[test]
+fn an_old_sdk_with_a_policy_is_judged_as_a_policy_without_an_agent_id() {
+    let now = Instant::now();
+    let mut ledger = claude(ChildRequests::AsBefore, true);
+    start(&mut ledger, "A", "r1", "c1", now);
+    let actions = ask(&mut ledger, "q", "A", now);
+    assert_eq!(
+        actions,
+        [Action::Show {
+            request: "q".into(),
+            turn: 1,
+            agent_id: None,
+        }]
+    );
+    ledger.ended("A", "r1");
+    assert!(matches!(
+        ledger.sweep(now)[..],
+        [Action::Withdraw { shown: true, .. }]
+    ));
+}
+
+#[test]
+fn a_codex_child_without_a_person_is_refused_at_once() {
+    let now = Instant::now();
+    for children in [ChildRequests::AsBefore, ChildRequests::Named] {
+        let mut ledger = codex(children);
+        assert_eq!(
+            ask_run(&mut ledger, "q", "A", "r", now),
+            [refused("q", false)]
+        );
+        ledger.asked("m", None, false, now).expect("accepted");
+        assert!(shown(&ledger.sweep(now), "m"));
+    }
+}
+
+#[test]
+fn an_answered_request_and_a_delivered_id_end_the_request() {
+    let now = Instant::now();
+    let mut ledger = person();
+    ledger.asked("m", None, false, now).expect("accepted");
+    ledger.sweep(now);
+    ledger.answered("m");
+    assert!(!ledger.verdict("m", now));
+    ledger.asked("m", None, true, now).expect("accepted");
+    assert_eq!(ledger.sweep(now), [refused("m", false)]);
+}
+
+#[test]
+fn a_child_keeps_its_public_id_and_its_turn_label() {
+    let now = Instant::now();
+    let mut ledger = person();
+    start(&mut ledger, "A", "r1", "c1", now);
+    ledger.turn_closed(1);
+    let first = ask(&mut ledger, "q", "A", now);
+    ledger.turn_opened(2);
+    let second = ask(&mut ledger, "p", "A", now);
+    let label = |actions: &[Action]| match actions {
+        [Action::Show { turn, agent_id, .. }] => (*turn, agent_id.clone().expect("a child")),
+        other => panic!("one card, not {other:?}"),
+    };
+    let (turn, agent_id) = label(&first);
+    assert_eq!((turn, label(&second)), (1, (1, agent_id.clone())));
+    assert!(agent_id.starts_with('g') && agent_id.ends_with("-1"));
+}
+
+#[test]
+fn a_codex_start_without_proof_is_reported_once_and_stays() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    ledger.started("A", "r", Origin::Root(None), now);
+    assert!(ledger.sweep(now).is_empty());
+    assert_eq!(ledger.deadline(now), Some(now + PLACE_WAIT));
+    assert_eq!(ledger.sweep(now + PLACE_WAIT), [Action::StartNotice]);
+    assert!(ledger.sweep(now + PLACE_WAIT).is_empty());
+    ledger.stop();
+    assert_eq!(ledger.sweep(now + PLACE_WAIT), [interrupt("A", "r")]);
+}
+
+#[test]
+fn a_codex_thread_counts_as_running_while_something_can_still_happen() {
+    let now = Instant::now();
+    let after = now + PLACE_WAIT;
+    let mut ledger = codex(ChildRequests::Detached);
+    // Named, its start still missing.
+    ledger.named("A", Sender::Turn(1), true, now);
+    assert!(ledger.running(now) && !ledger.running(after));
+    // Nobody named it: 5 seconds, or until its end if the root is our turn.
+    ledger.started("B", "b", Origin::Root(None), now);
+    assert!(ledger.running(now) && !ledger.running(after));
+    ledger.started("C", "c", Origin::Root(Some(1)), now);
+    assert!(ledger.running(after));
+    ledger.ended("C", "c");
+    assert!(!ledger.running(after));
+    // A completed item after the end announces no new start.
+    ledger.named("C", Sender::Turn(1), false, after);
+    assert!(!ledger.running(after));
+}
