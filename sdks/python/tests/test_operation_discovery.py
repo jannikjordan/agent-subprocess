@@ -333,6 +333,8 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                                  for provider in ("codex", "claude")]
                     if mode in ("gui", "gui_missing", "gui_malformed"):
                         features.append("claude_gui_auth")
+                    if mode == "valid":
+                        features.append("windows_install")
                     if mode in ("valid", "malformed", "unsolicited") or mode.startswith("gui"):
                         for entry, minimum in zip(providers, ("0.178.0", "2.1.351")):
                             entry["operation_facts_v1"] = {
@@ -358,6 +360,9 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("include_models", request)
                     self.assertEqual(request.get("operation_facts_v1"),
                                      True if "operation_facts_v1" in features else None)
+                    # A core that does not list it never gets the Windows opt-in.
+                    self.assertEqual(request.get("windows_install"),
+                                     True if "windows_install" in features else None)
                     if mode in ("legacy", "valid", "gui"):
                         self.assertTrue(codex.feature_status(operation="auth")[0].available)
                         self.assertEqual(codex._auth_detection, None if mode == "legacy" else (None, "0.178.0"))
