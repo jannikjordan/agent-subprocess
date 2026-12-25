@@ -87,8 +87,8 @@ The wording of the answer varies.
 | [Sign-in and sign-out](docs/reference/host-auth.md#host-authentication) from Python | ✅ | ✅ |
 | [Browser sign-in for GUI apps](docs/guides/sign-in.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
 | [Workspace trust](docs/guides/workspace-trust.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
-| [CLI installation](docs/guides/setup.md#install-the-provider-cli) on Linux x86-64 and macOS arm64 | ✅ | ✅ |
-| [CLI update check and update](docs/guides/setup.md#update-a-provider-cli) of official installs on macOS, Linux and Windows, not yet tested live | ⚠️ | ⚠️ |
+| [CLI installation](docs/guides/setup.md#install-the-provider-cli) on Linux x86-64, macOS arm64 and Windows, Windows not yet tested live | ⚠️ | ⚠️ |
+| [CLI update check and update](docs/guides/setup.md#update-a-provider-cli) of official installs on macOS, Linux and Windows | ⚠️ | ⚠️ |
 
 - ⚠️ Support depends on the platform and the run mode. The
   [full support table](docs/reference/support-table.md#feature-support) lists what was tested
