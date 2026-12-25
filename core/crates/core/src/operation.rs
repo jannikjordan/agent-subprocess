@@ -541,7 +541,7 @@ fn validate_output(
 }
 
 impl RunState<'_> {
-    fn codex_turn(&mut self, update: codex_app_server::images::TurnUpdate) -> std::result::Result<(), Failure> {
+    fn codex_turn(&mut self, update: codex_app_server::held::TurnUpdate) -> std::result::Result<(), Failure> {
         let before = self.decoder.usage_summary;
         let event = self.decoder.codex_turn(update)?;
         self.publish_usage(before);
@@ -1381,7 +1381,7 @@ fn image_launch(
 /// A turn whose prompt waits until the CLI has kept every image.
 enum HeldTurn {
     Claude(claude_session::images::HeldTurn),
-    Codex(Box<codex_app_server::images::HeldTurn>),
+    Codex(Box<codex_app_server::held::HeldTurn<codex_app_server::images::Images>>),
 }
 
 impl HeldTurn {
@@ -1396,7 +1396,7 @@ impl HeldTurn {
             Provider::Claude => Self::Claude(claude_session::images::HeldTurn::new(
                 prompt, images, media,
             )),
-            Provider::Codex => Self::Codex(Box::new(codex_app_server::images::HeldTurn::new(
+            Provider::Codex => Self::Codex(Box::new(codex_app_server::images::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
                 (settings.model, settings.effort), prompt, images, media,
             ))),
@@ -1406,7 +1406,7 @@ impl HeldTurn {
     fn start(&self) -> Vec<u8> {
         match self {
             Self::Claude(_) => claude_session::images::HeldTurn::start(),
-            Self::Codex(_) => codex_app_server::images::HeldTurn::start(),
+            Self::Codex(_) => codex_app_server::held::HeldTurn::<codex_app_server::images::Images>::start(),
         }
     }
 

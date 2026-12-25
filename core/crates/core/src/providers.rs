@@ -8,7 +8,7 @@ use crate::platform::{self, Platform};
 use crate::run_usage::{self, ExecScope, RunUsage};
 use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
 pub use crate::user_cli::child_environment;
-use codex_app_server::images::TurnUpdate;
+use codex_app_server::held::TurnUpdate;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
