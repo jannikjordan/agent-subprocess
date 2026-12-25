@@ -1,11 +1,43 @@
 use super::*;
 use crate::user_cli::screen::{MAX_FILE, MAX_PATHS, MAX_TOTAL, claude::parse, json_entries};
 use crate::providers::claude_session::configured::Sources;
+#[cfg(target_os = "macos")]
+use crate::failure::Failure;
 use std::io;
 
 // https://code.claude.com/docs/en/managed-settings
 // https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior
-pub(super) fn attest(paths: &Paths, fixture: Option<&Path>) -> Result<Value> {
+/// Preference files with their JSON form, converted before the synchronous
+/// screen reads them.
+pub(super) type Converted = Vec<(Vec<u8>, Vec<u8>)>;
+
+#[cfg(target_os = "macos")]
+pub(super) async fn convert_preferences(
+    fixture: Option<&Path>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Converted> {
+    let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
+    let mut converted = Converted::new();
+    for path in preference_paths(fixture)? {
+        if let Some(list) = screen.read_bytes(&path).map_err(|_| MANAGED)? {
+            match plist_json(list.clone(), stop, deadline).await {
+                Ok(json) => converted.push((list, json)),
+                Err(_) => {
+                    stopped(stop, deadline)?;
+                    return Err(MANAGED);
+                }
+            }
+        }
+    }
+    Ok(converted)
+}
+
+pub(super) fn attest(
+    paths: &Paths,
+    fixture: Option<&Path>,
+    converted: &Converted,
+) -> Result<Value> {
     let root = Sources(fixture.map(|root| root.join("policy")))
         .root()
         .ok_or(MANAGED)?;
@@ -47,7 +79,7 @@ pub(super) fn attest(paths: &Paths, fixture: Option<&Path>) -> Result<Value> {
     if let Some(bytes) = &remote_config {
         classify(bytes)?;
     }
-    let os = os_policy(&mut screen, fixture)?;
+    let os = os_policy(&mut screen, fixture, converted)?;
     screen.recheck_namespace(deadline).map_err(|_| MANAGED)?;
     remote.recheck_namespace(deadline).map_err(|_| MANAGED)?;
     // Creating an empty profile adds directory witnesses without adding a policy source.
@@ -96,52 +128,73 @@ fn preference_paths(fixture: Option<&Path>) -> Result<[PathBuf; 2]> {
 }
 
 #[cfg(target_os = "macos")]
-fn os_policy(screen: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
+fn os_policy(screen: &mut Screen, fixture: Option<&Path>, converted: &Converted) -> Result<Value> {
     for path in preference_paths(fixture)? {
         if let Some(bytes) = screen.read_bytes(&path).map_err(|_| MANAGED)? {
-            classify(&plist_json(&bytes)?)?;
+            // A list that changed since its conversion has no JSON form.
+            let (_, json) = converted
+                .iter()
+                .find(|(list, _)| *list == bytes)
+                .ok_or(MANAGED)?;
+            classify(json)?;
         }
     }
     Ok(Value::Null)
 }
 
+/// A property list as JSON of at most [`MAX_FILE`] bytes, converted by the
+/// system tool in the contained process tree. The list goes to its stdin, so
+/// the tool never reopens a path.
 #[cfg(target_os = "macos")]
-fn plist_json(bytes: &[u8]) -> Result<Vec<u8>> {
-    use std::{
-        io::{Read, Write},
-        process::{Command, Stdio},
-    };
+pub(crate) async fn plist_json(
+    input: Vec<u8>,
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<Vec<u8>, Failure> {
+    use crate::process::{self, Invocation, RecordMode, Reply};
 
-    // Pass the guarded snapshot to plutil on stdin so it cannot reopen the path.
-    let mut child = Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-", "--", "-"])
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| MANAGED)?;
-    let mut input = child.stdin.take().expect("piped stdin");
-    let output = child.stdout.take().expect("piped stdout");
+    let failed = || Failure::new("core_error", "The preferences could not be read.");
+    let argv = ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", "-"].map(Into::into);
     let mut json = Vec::new();
-    let result = std::thread::scope(|scope| {
-        let writer = std::thread::Builder::new()
-            .spawn_scoped(scope, move || input.write_all(bytes))
-            .map_err(|_| MANAGED)?;
-        let read = output.take((MAX_FILE + 1) as u64).read_to_end(&mut json);
-        let write = writer.join().map_err(|_| MANAGED)?;
-        read.and(write).map_err(|_| MANAGED)
-    });
-    let status = child.wait().map_err(|_| MANAGED)?;
-    result?;
-    if !status.success() || json.len() > MAX_FILE {
-        return Err(MANAGED);
+    let exit = process::run_child_in(
+        Invocation {
+            argv: &argv,
+            cwd: Path::new("/"),
+            input,
+            interactive: false,
+            records: RecordMode::Text,
+            label: hook_label!("plist-convert"),
+        },
+        &mut |record: &[u8]| {
+            if json.len() + record.len() > MAX_FILE {
+                return Err(failed());
+            }
+            json.extend_from_slice(record);
+            Ok(Reply::Nothing)
+        },
+        stop,
+        deadline,
+        None::<&mut fn()>,
+        Vec::new(),
+        std::convert::identity,
+    )
+    .await;
+    process::settle_orphans(deadline).await?;
+    let exit = exit
+        .and_then(|exit| exit.complete())
+        .map_err(|error| error.into_failure())?;
+    if exit.code != 0 {
+        return Err(failed());
     }
     Ok(json)
 }
 
 #[cfg(windows)]
-fn os_policy(_: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
+fn os_policy(
+    _: &mut Screen,
+    fixture: Option<&Path>,
+    _: &Converted,
+) -> Result<Value> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     if fixture.is_some() {
@@ -204,7 +257,11 @@ fn registry_policy(hive: windows_sys::Win32::System::Registry::HKEY) -> Result<O
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn os_policy(_: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
+fn os_policy(
+    _: &mut Screen,
+    fixture: Option<&Path>,
+    _: &Converted,
+) -> Result<Value> {
     if hides_windows_policy(fixture) {
         return Err(MANAGED);
     }
@@ -233,7 +290,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    fn take(&mut self, bytes: usize) -> io::Result<()> {
+    pub(crate) fn take(&mut self, bytes: usize) -> io::Result<()> {
         let over = || io::Error::from(io::ErrorKind::InvalidData);
         self.entries = self.entries.checked_sub(1).ok_or_else(over)?;
         self.bytes = self.bytes.checked_sub(bytes).ok_or_else(over)?;
@@ -241,14 +298,22 @@ impl Budget {
     }
 }
 
-/// Every managed settings source that applies to `profile` as a JSON document,
-/// read without the trust screen's judgment of its keys. An error means a
+/// The managed sources that apply to one profile, unjudged.
+pub(crate) struct ManagedSources {
+    /// JSON settings documents.
+    pub(crate) documents: Vec<Vec<u8>>,
+    /// Preference files, still in their property list form.
+    #[cfg(target_os = "macos")]
+    pub(crate) preferences: Vec<Vec<u8>>,
+}
+
+/// Every managed settings source that applies to `profile`, read without the trust screen's judgment of its keys. An error means a
 /// source exists, or may exist, that could not be read.
 pub(crate) fn managed_sources(
     profile: &Path,
     fixture: Option<&Path>,
     budget: &mut Budget,
-) -> io::Result<Vec<Vec<u8>>> {
+) -> io::Result<ManagedSources> {
     let unread = || io::Error::from(io::ErrorKind::PermissionDenied);
     #[cfg(not(any(windows, target_os = "macos")))]
     if hides_windows_policy(fixture) {
@@ -272,12 +337,10 @@ pub(crate) fn managed_sources(
         documents.extend(read_document(&path, budget)?);
     }
     #[cfg(target_os = "macos")]
+    let mut preferences = Vec::new();
+    #[cfg(target_os = "macos")]
     for path in preference_paths(fixture).map_err(|_| unread())? {
-        if let Some(list) = read_document(&path, budget)? {
-            let json = plist_json(&list).map_err(|_| unread())?;
-            budget.take(json.len())?;
-            documents.push(json);
-        }
+        preferences.extend(read_document(&path, budget)?);
     }
     #[cfg(windows)]
     if fixture.is_none() {
@@ -289,7 +352,11 @@ pub(crate) fn managed_sources(
             }
         }
     }
-    Ok(documents)
+    Ok(ManagedSources {
+        documents,
+        #[cfg(target_os = "macos")]
+        preferences,
+    })
 }
 
 /// One bounded settings file as the CLI would read it, None when nothing is

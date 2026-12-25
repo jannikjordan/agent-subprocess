@@ -165,6 +165,7 @@ impl Operation<'_> {
                 .ok_or_else(|| refusal("package_managed_installation"))?,
         };
         self.in_folder(
+            "update-work-removal",
             destination_failure,
             TemporaryDirectory::new,
             async |folder| self.apply(&account, &destination, folder, result).await,
@@ -270,6 +271,7 @@ impl Operation<'_> {
     /// access. A stopped removal finishes on its own thread.
     async fn in_folder<T>(
         &self,
+        removal_stage: &'static str,
         fallback: fn() -> Failure,
         make: impl FnOnce() -> std::io::Result<TemporaryDirectory> + Send + 'static,
         work: impl AsyncFnOnce(&Path) -> Result<T, Failure>,
@@ -278,13 +280,14 @@ impl Operation<'_> {
             .bounded("update-folder", move || make().map_err(|_| fallback()))
             .await?;
         let outcome = work(folder.path()).await;
-        // The work's outcome stands, and the caller still reports a stop.
-        let removal = self.bounded("update-cleanup", move || {
-            drop(folder);
-            Ok(())
-        });
-        let _ = removal.await;
-        outcome
+        let removal = self
+            .bounded(removal_stage, move || {
+                drop(folder);
+                Ok(())
+            })
+            .await;
+        // An earlier error keeps precedence over a removal that timed out.
+        outcome.and_then(|value| removal.map(|()| value))
     }
 
     fn check_running(&self) -> Result<(), Failure> {
@@ -298,7 +301,8 @@ impl Operation<'_> {
     async fn version(&self, binary: &Path) -> Result<Option<String>, Failure> {
         let provider = self.provider;
         let make = move || operation::probe_directory(provider);
-        self.in_folder(destination_failure, make, async |folder| {
+        let removal = "update-probe-removal";
+        self.in_folder(removal, destination_failure, make, async |folder| {
             let version = Installation::new(
                 self.provider,
                 vec![binary.as_os_str().into()],
@@ -359,7 +363,8 @@ impl Operation<'_> {
 
     /// Ask the vendor's release host which version it offers.
     async fn available_version(&self, home: &Path, source: &str) -> Result<String, Failure> {
-        self.in_folder(check_failed, TemporaryDirectory::new, async |folder| {
+        let (removal, make) = ("update-source-removal", TemporaryDirectory::new);
+        self.in_folder(removal, check_failed, make, async |folder| {
             let ctx = Context {
                 cwd: folder,
                 env: verify::environment(home),

@@ -1,6 +1,10 @@
 //! The release channel the native Claude updater follows.
 
 use super::verify::bounded;
+#[cfg(target_os = "macos")]
+use super::verify::stage_failure;
+#[cfg(target_os = "macos")]
+use crate::trust::plist_json;
 use crate::failure::Failure;
 use crate::process::Stop;
 use crate::trust::{Budget, managed_sources, read_document};
@@ -18,23 +22,56 @@ pub(super) async fn read(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Option<&'static str>, Failure> {
-    let profile = profile.to_owned();
-    bounded("update-channel", stop, deadline, move || {
-        #[cfg(debug_assertions)]
-        let fixture = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from);
-        #[cfg(not(debug_assertions))]
-        let fixture: Option<PathBuf> = None;
-        Ok(effective(&profile, fixture.as_deref()))
-    })
-    .await
+    #[cfg(debug_assertions)]
+    let fixture = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let fixture: Option<PathBuf> = None;
+    effective(profile.to_owned(), fixture, stop, deadline).await
 }
 
 /// Read every source under one budget, then decide.
-fn effective(profile: &Path, fixture: Option<&Path>) -> Option<&'static str> {
-    let mut budget = Budget::default();
-    let user = read_document(&profile.join("settings.json"), &mut budget).ok()?;
-    let managed = managed_sources(profile, fixture, &mut budget).ok()?;
-    choose(user.as_deref(), &managed)
+async fn effective(
+    profile: PathBuf,
+    fixture: Option<PathBuf>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Option<&'static str>, Failure> {
+    let found = bounded("update-channel", stop, deadline, move || {
+        let mut budget = Budget::default();
+        let user = read_document(&profile.join("settings.json"), &mut budget);
+        let managed = managed_sources(&profile, fixture.as_deref(), &mut budget);
+        Ok(user.ok().zip(managed.ok()).map(|found| (found, budget)))
+    })
+    .await?;
+    let Some(((user, managed), budget)) = found else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "macos")]
+    let managed = {
+        let (mut managed, mut budget) = (managed, budget);
+        // Converted here, so a stop returns only after the tool is gone.
+        for list in std::mem::take(&mut managed.preferences) {
+            let json = match plist_json(list, stop, deadline).await {
+                Ok(json) => json,
+                Err(error) => {
+                    let unread = Failure::new("core_error", "The preferences could not be read.");
+                    let error = stage_failure(error, unread);
+                    return match error.code {
+                        "core_error" => Ok(None),
+                        _ => Err(error),
+                    };
+                }
+            };
+            if budget.take(json.len()).is_err() {
+                return Ok(None);
+            }
+            managed.documents.push(json);
+        }
+        managed
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = budget;
+    Ok(choose(user.as_deref(), &managed.documents))
 }
 
 /// A managed value wins over the user's own, and managed values must agree.
@@ -75,6 +112,18 @@ mod tests {
     use crate::platform::TemporaryDirectory;
     use std::fs;
 
+    fn now(profile: &Path, fixture: &Path) -> Option<&'static str> {
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read = effective(profile.into(), Some(fixture.into()), &stop, deadline);
+        runtime.block_on(read).unwrap()
+    }
+
     #[test]
     fn managed_wins_and_unreadable_or_conflicting_sources_are_unknown() {
         let root = TemporaryDirectory::new().unwrap();
@@ -82,7 +131,7 @@ mod tests {
         let managed = root.path().join("policy");
         fs::create_dir_all(managed.join("managed-settings.d")).unwrap();
         fs::create_dir_all(&profile).unwrap();
-        let channel = || effective(&profile, Some(root.path()));
+        let channel = || now(&profile, root.path());
         let set = |path: PathBuf, text: &str| fs::write(path, text).unwrap();
         let user = profile.join("settings.json");
         let base = managed.join("managed-settings.json");
@@ -126,7 +175,7 @@ mod tests {
         let policy = root.path().join("policy");
         fs::create_dir_all(&profile).unwrap();
         fs::create_dir_all(&policy).unwrap();
-        let readable = || effective(&profile, Some(root.path())).is_some();
+        let readable = || now(&profile, root.path()).is_some();
         assert!(readable());
         for source in [profile.join("settings.json"), policy.join("managed-settings.json")] {
             fs::write(&source, "").unwrap();
@@ -166,7 +215,7 @@ mod tests {
         let (profile, policy) = (root.path().join("profile"), root.path().join("policy"));
         fs::create_dir_all(policy.join("managed-settings.d")).unwrap();
         fs::create_dir_all(&profile).unwrap();
-        let readable = || effective(&profile, Some(root.path())).is_some();
+        let readable = || now(&profile, root.path()).is_some();
         let large = format!("{{}}{}", " ".repeat(1_000_000));
         // Eight fragments fit alone, but not together with the user's own file.
         for index in 0..8 {
@@ -193,7 +242,7 @@ mod tests {
         let preferences = root.path().join("managed-preferences");
         fs::create_dir_all(&preferences).unwrap();
         let list = preferences.join("com.anthropic.claudecode.plist");
-        let effective = || effective(root.path(), Some(root.path()));
+        let effective = || now(root.path(), root.path());
         let plist = |body: &str| {
             format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{body}</dict></plist>"#)
         };

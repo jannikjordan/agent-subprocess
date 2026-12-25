@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import plistlib
 import sys
 import threading
 from contextlib import contextmanager
@@ -353,7 +354,7 @@ class UpdateStageTest(UpdateHostFixture):
 
     async def test_every_stage_before_the_launch_honors_the_deadline_and_cancel(self):
         cli = self.official("codex")
-        for stage in ("update-home", "update-claim", "update-discovery", "update-folder", "update-cleanup",
+        for stage in ("update-home", "update-claim", "update-discovery", "update-folder", "update-probe-removal",
                       "update-root", "update-bind", "update-revalidate"):
             with self.subTest(stage=stage, stop="deadline"), self.on_path(cli.directory), self.held(stage) as gate:
                 result = await asyncio.wait_for(self.client.update_cli("codex", deadline_seconds=4), 20)
@@ -369,6 +370,30 @@ class UpdateStageTest(UpdateHostFixture):
                 check = await asyncio.wait_for(self.client.check_cli_update("claude", deadline_seconds=4), 20)
                 self.assertTrue((gate / "exited").exists())
                 self.assertEqual(check.error.code, "timeout", check)
+
+    async def test_a_removal_that_outlives_the_deadline_is_a_timeout(self):
+        cli = self.official("codex")
+        cli.script("1.0.0", cli.stage("1.1.0"))
+        with self.on_path(cli.directory), self.held("update-work-removal") as gate:
+            result = await asyncio.wait_for(self.client.update_cli("codex", deadline_seconds=8), 20)
+            self.assertTrue((gate / "exited").exists())
+        self.assertEqual(result.error.code, "timeout", result)
+        self.assertEqual(result.before.version, VERSIONS["codex"].format("1.0.0"))
+
+    @skipUnless(sys.platform == "darwin", "macOS preferences are property lists")
+    async def test_the_channel_preferences_are_converted_in_the_contained_tree(self):
+        cli = self.official("claude")
+        self.reply = _latest("claude", "1.2.3")
+        preferences = self.root / "managed-preferences"
+        preferences.mkdir()
+        (preferences / "com.anthropic.claudecode.plist").write_bytes(
+            plistlib.dumps({"autoUpdatesChannel": "stable"}))
+        with self.on_path(cli.directory), self.held("plist-convert-cleanup") as gate:
+            task = asyncio.create_task(self.client.check_cli_update("claude"))
+            await self.reach(gate)
+            (gate / "resume").touch()
+            self.assertEqual((await task).outcome, "checked")
+        self.assertTrue(self.requests[0][1].endswith("/stable"), self.requests)
 
     async def cancel_at(self, gate, provider):
         task = asyncio.create_task(self.client.update_cli(provider))

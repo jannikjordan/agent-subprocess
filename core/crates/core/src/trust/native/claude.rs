@@ -10,6 +10,8 @@ pub(in crate::trust) mod replace;
 
 mod policy;
 pub(crate) use policy::{Budget, managed_sources, read_document};
+#[cfg(target_os = "macos")]
+pub(crate) use policy::plist_json;
 #[cfg(test)]
 pub(crate) use policy::registry_text;
 
@@ -304,6 +306,7 @@ pub(super) struct Claude<'a> {
     launch: Launch,
     fixture: Option<PathBuf>,
     stop: &'a Stop,
+    preferences: policy::Converted,
     #[cfg(windows)]
     replacement: Option<replace::Replacement>,
 }
@@ -314,6 +317,7 @@ impl<'a> Claude<'a> {
             launch,
             fixture,
             stop,
+            preferences: Default::default(),
             #[cfg(windows)]
             replacement: None,
         }
@@ -332,7 +336,7 @@ impl Adapter for Claude<'_> {
 
     fn inputs(&self, paths: &Paths) -> Result<Inputs> {
         Ok(Inputs {
-            managed: policy::attest(paths, self.fixture.as_deref())?,
+            managed: policy::attest(paths, self.fixture.as_deref(), &self.preferences)?,
             installation: self.launch.installation()?,
         })
     }
@@ -345,6 +349,11 @@ impl Adapter for Claude<'_> {
             check_claude_probe_ancestors(paths, self.launch.neutral.path())?;
         }
         version(&mut self.launch, Provider::Claude, self.stop, deadline).await?;
+        #[cfg(target_os = "macos")]
+        {
+            let fixture = self.fixture.as_deref();
+            self.preferences = policy::convert_preferences(fixture, self.stop, deadline).await?;
+        }
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
             inputs: self.inputs(paths)?,

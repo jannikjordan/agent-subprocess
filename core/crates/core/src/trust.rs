@@ -2,6 +2,8 @@
 
 mod native;
 pub(crate) use native::{Budget, managed_sources, read_document};
+#[cfg(target_os = "macos")]
+pub(crate) use native::plist_json;
 #[cfg(test)]
 pub(crate) use native::registry_text;
 mod paths;
