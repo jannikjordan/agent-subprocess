@@ -76,7 +76,7 @@ The core validates the remaining request fields. Each failure produces a `finish
 ## Example run
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.15.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.15.1","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}

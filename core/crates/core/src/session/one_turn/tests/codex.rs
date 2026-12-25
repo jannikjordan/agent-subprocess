@@ -2,6 +2,7 @@
 //! with a scripted App Server. Expected wire literals are written independently here.
 
 use super::*;
+use crate::process::CODEX_ONE_TURN_CLOSE;
 use fake_cli::session::codex_path_uri;
 
 mod files;
@@ -1537,7 +1538,7 @@ async fn configured_codex_failure_verdicts_survive_slow_startup() {
             }
             _ => {
                 steps.extend(codex.turn(answer("Answer")));
-                steps.push(json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis() as u64}));
+                steps.extend([json!({"touch":"close-blocked"}), json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis()})]);
                 "Codex App Server output did not end within the close budget."
             }
         };
@@ -1558,6 +1559,12 @@ async fn configured_codex_failure_verdicts_survive_slow_startup() {
                     tokio::time::advance(Duration::from_secs(11)).await;
                     tokio::time::resume();
                     fs::write(codex.base.join("startup-release"), []).unwrap();
+                    if kind == "open stdout" {
+                        wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                        tokio::time::pause();
+                        tokio::time::advance(CODEX_ONE_TURN_CLOSE + Duration::from_millis(100)).await;
+                        tokio::time::resume();
+                    }
                 },
             )
             .await;
@@ -1588,14 +1595,16 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
         ),
         (
             "stalled with open stdout",
-            vec![json!({"wait_for_file":"never-released"})],
+            vec![json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()})],
             open,
         ),
         (
             "stalled after closing stdout",
             vec![
+                json!({"touch":"before-stdout-close"}),
+                json!({"wait_for_file":"release-stdout","timeout_ms":FIXTURE_BUDGET.as_millis()}),
                 json!({"close_stdout":true}),
-                json!({"wait_for_file":"never-released"}),
+                json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
             ],
             unsettled,
         ),
@@ -1612,15 +1621,51 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
             // Inherit stdout before the answer starts the close deadline.
             traffic.insert(
                 0,
-                json!({"spawn":{"steps":[{"wait_for_file":"never-released"}]}}),
+                json!({"spawn":{"steps":[{"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}]}}),
             );
         }
         let mut steps = codex.turn(traffic);
+        let mut tail = tail;
+        let marker = json!({"touch":"close-blocked"});
+        if name == "stalled after closing stdout" {
+            tail.insert(3, marker);
+        } else {
+            tail.insert(0, marker);
+        }
         steps.extend(tail);
         codex.script(steps);
-        let (result, _) = codex.run().await;
+        let hold = (name == "stalled after closing stdout")
+            .then(|| crate::process::test_cleanup::Scope::new(&codex.case.cwd));
+        let (result, _) = codex.case.run_controlled(
+            codex.request(), codex.case.fixture(), vec![],
+            |_, _, _| async {
+                if name == "stalled after closing stdout" {
+                    wait_file(&codex.base.join("before-stdout-close")).await.unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                    tokio::time::resume();
+                    fs::write(codex.base.join("release-stdout"), []).unwrap();
+                    wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(CODEX_ONE_TURN_CLOSE - Duration::from_secs(6) + Duration::from_millis(100)).await;
+                    // Cleanup must start at the shared deadline, even though stdout ended later.
+                    let gate = &hold.as_ref().unwrap().gate;
+                    tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())
+                        .await
+                        .expect("settlement used the remaining close budget");
+                    gate.release.notify_one();
+                    tokio::time::resume();
+                } else if name != "nonzero exit" {
+                    wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(CODEX_ONE_TURN_CLOSE + Duration::from_millis(100)).await;
+                    tokio::time::resume();
+                }
+            },
+        ).await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
         assert_eq!(result["result"]["error"]["message"], message, "{name}");
+        drop(hold);
         codex.script(codex.turn(answer("Again")));
         let (again, _) = codex.run().await;
         assert_eq!(again["result"]["text"], "Again", "{name}: {again}");
@@ -1637,7 +1682,7 @@ async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
         |_, _, _| async {
             hold.gate.entered.notified().await;
             tokio::time::pause();
-            tokio::time::advance(CLOSE_GRACE + Duration::from_millis(100)).await;
+            tokio::time::advance(CODEX_ONE_TURN_CLOSE + CLOSE_GRACE + Duration::from_millis(100)).await;
             tokio::time::resume();
             hold.gate.release.notify_one();
         },
@@ -1651,18 +1696,19 @@ async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
 async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
     for (case, expected) in [
         ("clean", "protocol_error"), ("cancel", "cancelled"), ("production cancel", "cancelled"),
+        ("production deadline", "timeout"),
         ("drop", "cancelled"), ("deadline", "timeout"), ("expired", "protocol_error"),
     ] {
         let codex = Codex::new();
         let mut steps = codex.turn(answer("Answer"));
         steps.extend([
             json!({"touch":"stdin-was-closed"}),
-            json!({"wait_for_file":"finish-close","timeout_ms":15000}),
+            json!({"wait_for_file":"finish-close","timeout_ms":FIXTURE_BUDGET.as_millis()}),
             json!({"exit":0}),
         ]);
         codex.script(steps);
         let mut request = codex.request();
-        if case == "deadline" {
+        if matches!(case, "deadline" | "production deadline") {
             request.deadline_seconds = 8.0;
         }
         let base = codex.base.clone();
@@ -1681,7 +1727,7 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
                 tokio::time::pause();
                 tokio::time::advance(match case {
                     "clean" => CLOSE_GRACE + Duration::from_millis(100),
-                    "deadline" => Duration::from_secs(8),
+                    "deadline" | "production deadline" => Duration::from_secs(8),
                     _ => crate::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
                 }).await;
                 tokio::time::resume();
@@ -1691,7 +1737,7 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
                 }
             },
         );
-        let (result, _) = if case == "production cancel" {
+        let (result, _) = if matches!(case, "production cancel" | "production deadline") {
             run.await
         } else {
             TEST_CLOSE_DIAGNOSTIC.scope(false, run).await
@@ -1705,6 +1751,118 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
         let (again, _) = codex.run().await;
         assert_eq!(again["result"]["text"], "Again", "{case}: {again}");
     }
+}
+
+// A blocking observer keeps the virtual clock still while the native fixture runs.
+fn wait_native_marker(path: &Path) {
+    let limit = std::time::Instant::now() + FIXTURE_BUDGET;
+    while !path.exists() {
+        assert!(std::time::Instant::now() < limit, "native marker: {path:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_drive_error_keeps_short_close_and_releases_store() {
+    let codex = Codex::new();
+    codex.script(codex.turn(vec![
+        json!({"spawn":{"steps":[
+            {"hold_lock":"child.lock"}, {"touch":"running"},
+            {"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}
+        ]}}),
+        json!({"wait_for_file":"running","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+        json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),
+        json!({"touch":"interrupted"}),
+        json!({"expect_eof":true}),
+        json!({"touch":"close-blocked"}),
+        json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+    ]));
+    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let base = &codex.base;
+    let gate = &hold.gate;
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |writer, _, inbound| async move {
+            wait_file(&base.join("running")).await.unwrap();
+            let lock = fs::OpenOptions::new().read(true).write(true).open(base.join("child.lock")).unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let (interrupted, interrupt_seen) = tokio::sync::oneshot::channel();
+            let native_base = base.clone();
+            let native = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                wait_native_marker(&native_base.join("interrupted"));
+                interrupted.send(()).unwrap();
+                wait_native_marker(&native_base.join("close-blocked"));
+            });
+            waiting.await.unwrap();
+            tokio::time::pause();
+            inbound.send(Inbound::SessionOverflow).await.unwrap();
+            interrupt_seen.await.unwrap();
+            tokio::time::advance(CLOSE_GRACE / 2 + Duration::from_millis(10)).await;
+            native.await.unwrap();
+            tokio::time::advance(crate::process::ONE_TURN_CLOSE + Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_millis(100), gate.entered.notified())
+                .await
+                .expect("short close must reach cleanup before the outer drain expires");
+            assert!(writer.take_finished_for_test().is_none());
+            gate.release.notify_one();
+            tokio::time::resume();
+        },
+    ).await;
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    assert_eq!(result["result"]["error"]["code"], "core_error", "{result}");
+    assert_eq!(result["result"]["error"]["message"], "The SDK command queue overflowed.");
+    assert!(!hold.gate.expired.load(std::sync::atomic::Ordering::SeqCst));
+    let lock = fs::OpenOptions::new().read(true).write(true).open(base.join("child.lock")).unwrap();
+    lock.try_lock().expect("descendant released its lock before finished");
+    drop(hold);
+    codex.script(codex.turn(answer("Again")));
+    let (again, _) = codex.run().await;
+    assert_eq!(again["result"]["text"], "Again", "{again}");
+}
+
+#[tokio::test]
+async fn configured_codex_close_with_little_run_time_left_times_out() {
+    let codex = Codex::new();
+    let mut traffic = vec![
+        json!({"touch":"before-answer"}),
+        json!({"wait_for_file":"release-answer","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+    ];
+    traffic.extend(answer("Answer"));
+    let mut steps = codex.turn(traffic);
+    steps.extend([
+        json!({"touch":"stdin-was-closed"}),
+        json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+    ]);
+    codex.script(steps);
+    let started = Instant::now();
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |_, _, _| async {
+            wait_file(&codex.base.join("before-answer")).await.unwrap();
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let (release, proceed) = tokio::sync::oneshot::channel();
+            let base = codex.base.clone();
+            let native = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                proceed.blocking_recv().unwrap();
+                fs::write(base.join("release-answer"), []).unwrap();
+                wait_native_marker(&base.join("stdin-was-closed"));
+            });
+            waiting.await.unwrap();
+            // The blocking observer prevents auto-advance while the native child closes.
+            tokio::time::pause();
+            tokio::time::advance(FIXTURE_BUDGET - started.elapsed() - Duration::from_secs(2)).await;
+            release.send(()).unwrap();
+            native.await.unwrap();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
+        },
+    ).await;
+    assert_eq!(result["result"]["status"], "timed_out", "{result}");
+    assert_eq!(result["result"]["error"]["code"], "timeout", "{result}");
+    assert!(result["result"]["text"].is_null());
 }
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -1746,7 +1904,7 @@ async fn configured_codex_diagnostic_contains_detached_linux_children() {
         let mut traffic = vec![
             json!({"spawn":{"steps":[
                 {"setsid":true}, {"close_stdio":true}, {"write_pid":"detached.pid"},
-                {"wait_for_file":"release-detached","timeout_ms":15000}, {"touch":"detached-exited"}
+                {"wait_for_file":"release-detached","timeout_ms":FIXTURE_BUDGET.as_millis()}, {"touch":"detached-exited"}
             ]}}),
             json!({"wait_for_file":"detached.pid"}),
         ];
@@ -1994,8 +2152,19 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         "params":{"threadId":ID,"turnId":TURN,"itemId":"q1","questions":[]}}});
     let unfinished = "Codex App Server output did not end within the close budget.";
     // Keep stdout open beyond the close bound without relying on scheduling.
-    let slow = json!({"wait_for_file":"never-released", "timeout_ms":15000});
+    let slow = json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis()});
     let cases = [
+        (
+            "unchanged reports",
+            vec![
+                json!({"touch":"waiting-for-late-reports"}),
+                json!({"wait_for_file":"release-late-reports","timeout_ms":FIXTURE_BUDGET.as_millis()}),
+                completed("completed"),
+                settings("on-request"),
+                account_updated(json!("chatgpt"), json!("plus")),
+            ],
+            None,
+        ),
         (
             "conflicting outcome",
             vec![completed("failed")],
@@ -2034,19 +2203,8 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         ("never closes", vec![slow.clone()], Some(unfinished)),
         (
             "unfinished frame",
-            vec![json!({"stdout":"{\"method\":"}), slow],
+            vec![json!({"stdout":"{\"method\":"}), json!({"touch":"close-blocked"}), slow],
             Some(unfinished),
-        ),
-        (
-            "unchanged reports",
-            vec![
-                json!({"touch":"waiting-for-late-reports"}),
-                json!({"wait_for_file":"release-late-reports"}),
-                completed("completed"),
-                settings("on-request"),
-                account_updated(json!("chatgpt"), json!("plus")),
-            ],
-            None,
         ),
     ];
     for (name, late, message) in cases {
@@ -2056,6 +2214,12 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         let late = Value::Array(late)
             .to_string()
             .replace("\"CWD\"", &json!(codex.cwd()).to_string());
+        if matches!(name, "never closes" | "late request") {
+            steps.push(json!({"touch":"close-blocked"}));
+        }
+        if name == "late request" {
+            steps.push(json!({"wait_for_file":"release-late-reports","timeout_ms":FIXTURE_BUDGET.as_millis()}));
+        }
         steps.extend(serde_json::from_str::<Vec<Value>>(&late).unwrap());
         steps.push(json!({"exit":0}));
         codex.script(steps);
@@ -2066,14 +2230,20 @@ async fn configured_codex_validates_stdout_after_closing_input() {
                 codex.case.fixture(),
                 vec![],
                 |_, _, _| async {
-                    if name == "unchanged reports" {
-                        wait_file(&codex.base.join("waiting-for-late-reports"))
+                    if matches!(name, "never closes" | "unfinished frame") {
+                        wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                        tokio::time::pause();
+                        tokio::time::advance(CODEX_ONE_TURN_CLOSE + Duration::from_millis(100)).await;
+                        tokio::time::resume();
+                    } else if matches!(name, "unchanged reports" | "late request") {
+                        let marker = if name == "unchanged reports" { "waiting-for-late-reports" } else { "close-blocked" };
+                        wait_file(&codex.base.join(marker))
                             .await
                             .unwrap();
                         // The adapter arms its deadline before the fake can observe stdin EOF.
-                        // Exercise that deadline beyond the former 250 ms allowance.
+                        // Exercise that deadline beyond the former two-second allowance.
                         tokio::time::pause();
-                        tokio::time::advance(Duration::from_millis(600)).await;
+                        tokio::time::advance(Duration::from_secs(6)).await;
                         tokio::time::resume();
                         fs::write(codex.base.join("release-late-reports"), []).unwrap();
                     }

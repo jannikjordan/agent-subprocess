@@ -40,6 +40,12 @@ Implement deadlines, cancellation, process cleanup and the watchdog.
     group or holds a duplicated handle outside the Windows job.
   - Empty containment does not extend the drain to the deadline.
 
+Configured Codex runs share a 15-second close budget for stdout EOF, zero exit
+and descendant settlement. The session allows 20 seconds for close and verdict
+publication. The run deadline and cancellation can end that wait earlier.
+
+If a configured Codex run has already failed when closing starts, Codex gets two seconds.
+
 ## Result at the deadline
 
 - A CLI whose exit the core observes only after the deadline times out.

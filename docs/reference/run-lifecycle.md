@@ -106,14 +106,14 @@ A request rejection recorded by the owner before the watchdog expires takes prio
 
 ### Configured run settlement
 
-- Configured one-turn close checks allow two seconds for provider scheduling after the
-  answer.
-- Codex shares that bound across stdout EOF, zero exit and descendant settlement, capped
-  by the session close deadline.
-- Claude gets the same exit and settlement allowance after stdout drain, capped by the
-  run deadline.
-- Exceeding the close bound is a `protocol_error`; cleanup must still confirm the
-  provider tree has stopped before completion is reported.
+- Configured Codex runs allow up to 15 seconds for stdout EOF, zero exit and descendant
+  settlement. The session allows 20 seconds for close and verdict publication.
+- If a configured Codex run has already failed when closing starts,
+  Codex gets two seconds.
+- Claude keeps two seconds for exit and settlement after stdout drain.
+- The run deadline and cancellation still apply.
+- Exceeding the close bound reports `protocol_error` if no earlier failure occurred.
+  Cleanup must confirm the provider tree has stopped before completion is reported.
 
 ### Event and answer bounds
 

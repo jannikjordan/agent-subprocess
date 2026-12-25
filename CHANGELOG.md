@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.1
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects.
+
+### Fixed
+
+- **Codex:** Configured runs allow more time for clean shutdown on busy hosts.
+
 ## 0.15.0
 
 <!-- Generated from changes/ -->
