@@ -572,6 +572,7 @@ fn policy_inspects_native_scope_before_projection() {
                 request: "r".into(),
                 item: None,
                 owner: None,
+                ticket: None,
             },
             preview: Kind::Command.preview(&params, None, true),
             credit: None,
@@ -605,6 +606,7 @@ fn policy_inspects_native_scope_before_projection() {
                         request: "r".into(),
                         item: None,
                         owner: None,
+                        ticket: None,
                     },
                     preview,
                     credit: None
@@ -625,6 +627,7 @@ fn policy_inspects_native_scope_before_projection() {
                     request: "r".into(),
                     item: None,
                     owner: None,
+                    ticket: None,
                 },
                 preview: Kind::Command.preview(&base, None, true),
                 credit: None

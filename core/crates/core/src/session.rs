@@ -2,8 +2,8 @@
 
 pub(crate) mod agents;
 pub(crate) mod approval;
-// The ledger of #368; the adapters use it from the next commit on.
-#[cfg(test)]
+// The Codex adapter moves to the ledger in the next commit of #368.
+#[allow(dead_code)]
 pub(crate) mod authority;
 pub(crate) mod one_turn;
 #[cfg(debug_assertions)]
@@ -307,6 +307,8 @@ pub(crate) enum ProviderEvent {
     TitleResult(std::result::Result<Value, Failure>),
     Approval(approval::Request),
     Withdraw(approval::Key),
+    /// The ledger takes back the card of this ticket.
+    Refused(u64),
     ApprovalDispatched(u64, approval::Outcome),
     Finished(u64, &'static str),
     FinishedAfterInterrupt(u64, &'static str),
@@ -341,9 +343,14 @@ fn cancels_one(provider: Option<Provider>, key: &approval::Key) -> bool {
     provider == Some(Provider::Codex) && key.owner.is_some()
 }
 
-/// The limit of one provider control step that starts now.
+/// The limit of one provider control step.
+fn control_timeout(stage: &str) -> Duration {
+    crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
+}
+
+/// The deadline of one provider control step that starts now.
 pub(crate) fn control_deadline(stage: &str) -> Instant {
-    Instant::now() + crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
+    Instant::now() + control_timeout(stage)
 }
 
 struct ProviderState {
@@ -352,12 +359,8 @@ struct ProviderState {
     approvals_changed: watch::Sender<()>,
     writing: Option<WritingApproval>,
     next_instance: u64,
-    /// The latest user turn sent to the CLI.
-    turns: u64,
-    /// The user turns that can still grant something.
-    open: std::collections::BTreeSet<u64>,
-    /// Nothing is granted any more.
-    revoked: bool,
+    /// The user turns, and what Claude's sub-agents may be granted.
+    ledger: authority::Ledger,
     /// Which CLI it is: a Codex cancel ends one sub-agent only.
     provider: Option<Provider>,
     agents: agents::Agents,
@@ -377,9 +380,7 @@ impl Default for ProviderState {
             approvals_changed: watch::channel(()).0,
             writing: None,
             next_instance: 0,
-            turns: 0,
-            open: Default::default(),
-            revoked: false,
+            ledger: authority::Ledger::new(Provider::Claude, agents::ChildRequests::AsBefore, false),
             provider: None,
             agents: agents::Agents::default(),
             app_turn_deadline: None,
@@ -393,25 +394,39 @@ impl Default for ProviderState {
 }
 
 impl ProviderState {
+    /// Adapter tests send turns without the driver that opens them.
+    #[cfg(test)]
+    fn with_open_turns(turns: u64) -> Self {
+        let mut state = Self::default();
+        (1..=turns).for_each(|turn| state.ledger.turn_opened(turn));
+        state
+    }
+
     /// End what the user turn grants. `u64::MAX` revokes every grant.
     fn stop_grants(&mut self, turn: u64) {
         if turn == u64::MAX {
-            self.revoked = true;
+            self.ledger.close();
         } else {
-            self.open.remove(&turn);
+            self.ledger.turn_closed(turn);
         }
         self.approvals_changed.send_replace(());
     }
 
     fn turn_closed(&self, turn: u64) -> bool {
-        self.revoked || turn != u64::MAX && !self.open.contains(&turn)
+        self.ledger.is_turn_closed(turn)
     }
 
     /// An ended user turn grants nothing. A sub-agent's own request lasts as
     /// long as its execution may be granted something.
     fn closed(&self, key: &approval::Key) -> bool {
+        // Claude's requests are judged by the ledger, never by the registry.
+        if self.provider == Some(Provider::Claude)
+            && let Some(ticket) = key.ticket
+        {
+            return !self.ledger.verdict(ticket, Instant::now());
+        }
         match key.owner.as_ref().filter(|owner| owner.detached) {
-            Some(owner) => self.revoked || !self.agents.authorizes(owner.serial),
+            Some(owner) => self.turn_closed(u64::MAX) || !self.agents.authorizes(owner.serial),
             None => self.turn_closed(key.turn),
         }
     }
@@ -427,8 +442,13 @@ impl ProviderState {
 
     /// Revoke every sub-agent of the turns so far, also those reported later.
     fn revoke_agents(&mut self) {
-        if !self.agents.stopped(self.turns) {
-            self.agents.stop(self.turns);
+        let latest = self.ledger.latest();
+        let mut changed = self.ledger.stop();
+        if !self.agents.stopped(latest) {
+            self.agents.stop(latest);
+            changed = true;
+        }
+        if changed {
             self.approvals_changed.send_replace(());
         }
     }
@@ -444,7 +464,7 @@ impl ProviderState {
             // The whole tree ends, so no open turn grants anything either.
             _ => {
                 self.revoke_agents();
-                self.open.clear();
+                self.ledger.close_turns();
                 self.approvals_changed.send_replace(());
             }
         }
@@ -545,11 +565,7 @@ impl ProviderEvents {
             test_hold: None,
             claim: Arc::new(WriterClaim::new(store, None)),
             events,
-            // Adapter tests send turns without the driver that opens them.
-            gate: Arc::new(Mutex::new(ProviderState {
-                open: (1..=8).collect(),
-                ..ProviderState::default()
-            })),
+            gate: Arc::new(Mutex::new(ProviderState::with_open_turns(8))),
             approvals: Arc::new(Semaphore::new(4)),
             stop: crate::process::stop_channel().1,
             close: watch::channel(None).1,
@@ -575,7 +591,17 @@ impl ProviderEvents {
         update(&mut self.gate.lock().unwrap().account);
     }
 
-    pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
+    pub(crate) async fn send(&self, event: ProviderEvent) -> Result<()> {
+        self.deliver(event).await.map(drop)
+    }
+
+    /// Publish an approval request. False when the ledger refuses it by now,
+    /// and nothing was published.
+    pub(crate) async fn publish(&self, request: approval::Request) -> Result<bool> {
+        self.deliver(ProviderEvent::Approval(request)).await
+    }
+
+    async fn deliver(&self, mut event: ProviderEvent) -> Result<bool> {
         if let ProviderEvent::Failed(error) | ProviderEvent::RunCloseFailed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);
@@ -595,7 +621,10 @@ impl ProviderEvents {
         match &mut event {
             ProviderEvent::Approval(request) => {
                 if state.input_closed {
-                    return Ok(());
+                    return Ok(true);
+                }
+                if request.key.ticket.is_some() && state.closed(&request.key) {
+                    return Ok(false);
                 }
                 if state.draining {
                     request.discard_action();
@@ -641,7 +670,7 @@ impl ProviderEvents {
             state.approvals_changed.send_replace(());
         }
         permit.send(event);
-        Ok(())
+        Ok(true)
     }
 
     // The closure applies the reply to this instance at the provider's input
@@ -746,6 +775,9 @@ impl ProviderEvents {
                             };
                             if let Err(failure) = written {
                                 state.live.swap_remove(index);
+                                if let Some(ticket) = reply.key.ticket {
+                                    state.ledger.answered(ticket, false);
+                                }
                                 state.stop_turn_grants(&reply.key);
                                 state.approvals_changed.send_replace(());
                                 return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
@@ -755,7 +787,12 @@ impl ProviderEvents {
                                 replacement: None,
                             });
                             let next_mode = reply.plan_exit_mode();
-                            if reply.decision == "cancel" || next_mode.is_some() {
+                            let ends = reply.decision == "cancel" || next_mode.is_some();
+                            if let Some(ticket) = reply.key.ticket {
+                                // Before the CLI can use the ID again.
+                                state.ledger.answered(ticket, ends);
+                            }
+                            if ends {
                                 // Freeze the old turn before another reply can reach stdin.
                                 // The reopen still requires the completed write receipt.
                                 state.end_authority(&reply.key);
@@ -876,21 +913,21 @@ impl ProviderEvents {
         Ok(withdrawn)
     }
 
+    /// Read or change the ledger under the same gate as approval writes.
+    pub(crate) fn ledger<T>(&self, change: impl FnOnce(&mut authority::Ledger) -> T) -> T {
+        change(&mut self.gate.lock().unwrap().ledger)
+    }
+
     /// Change the agent registry under the same gate as approval writes.
     pub(crate) fn agents<T>(&self, change: impl FnOnce(&mut agents::Agents) -> T) -> T {
         change(&mut self.gate.lock().unwrap().agents)
-    }
-
-    /// Whether the driver set an automatic approval policy.
-    pub(crate) fn has_policy(&self) -> bool {
-        self.gate.lock().unwrap().policy.is_some()
     }
 
     /// The turn of an execution that a stop already covers: the one its record
     /// names, or the latest when it names none.
     pub(crate) fn stopped_turn(&self, named: Option<u64>) -> Option<u64> {
         let state = self.gate.lock().unwrap();
-        Some(named.unwrap_or(state.turns)).filter(|turn| state.agents.stopped(*turn))
+        Some(named.unwrap_or(state.ledger.latest())).filter(|turn| state.agents.stopped(*turn))
     }
 
     /// Report whether records wait that may still start an execution.
@@ -1291,6 +1328,11 @@ async fn run_open(
             let gate = Arc::new(Mutex::new(ProviderState {
                 policy: request.approval_policy.clone(),
                 provider: Some(id.provider),
+                ledger: authority::Ledger::new(
+                    id.provider,
+                    request.child_requests,
+                    request.approval_policy.is_some(),
+                ),
                 ..ProviderState::default()
             }));
             let mut transport = adapter.start(
@@ -2019,8 +2061,7 @@ impl<'a> Session<'a> {
             return;
         };
         let id = self.turn_count + 1;
-        state.turns = id;
-        state.open.insert(id);
+        state.ledger.turn_opened(id);
         let deadline = self.request.turn.map(|seconds| deadline_after(seconds, Instant::now()));
         if self.request.app_tools.is_some() {
             state.app_turn_deadline = deadline.map(|by| (id, by));
@@ -2196,10 +2237,11 @@ impl<'a> Session<'a> {
                 .interrupt
                 .as_ref()
                 .is_some_and(|interrupt| !interrupt.sent)
-            || self.pending_user_control()
+            || self.pending_user_control(self.gate.lock().unwrap().ledger.holds_new_turn())
     }
 
-    fn pending_user_control(&self) -> bool {
+    /// `held` says that a stopped sub-agent holds back a new turn.
+    fn pending_user_control(&self, held: bool) -> bool {
         !self.closing
             && self.startup.is_none()
             && if self.pending_mode.is_some() {
@@ -2207,6 +2249,7 @@ impl<'a> Session<'a> {
             } else {
                 (self.pending_send.is_some()
                     // A new turn waits until a stop has reached every sub-agent.
+                    && !held
                     && self.interrupt.is_none()
                     && (self.title_control != TitleControl::Prompt || self.pending_title.is_none()))
                     || self
@@ -2224,6 +2267,7 @@ impl<'a> Session<'a> {
     ) -> Result<()> {
         let gate = self.gate.clone();
         let mut state = gate.lock().unwrap();
+        let now = Instant::now();
         if self.closing && !state.draining {
             state.draining = true;
             state.revoke_agents();
@@ -2231,14 +2275,17 @@ impl<'a> Session<'a> {
                 events.len() + usize::from(self.staged_provider_event.is_some());
         }
         // A start that still waits may belong to the stopped turn.
-        let late = state.agents.unresolved && state.agents.stopped(state.turns);
-        let stopping =
-            self.interrupt.is_none() && (state.agents.stopping() || late) && !self.closing;
-        self.agent_stop_by = stopping.then(|| {
+        let late = state.agents.unresolved && state.agents.stopped(state.ledger.latest());
+        let supervised = self.interrupt.is_none() && !self.closing;
+        let registry = (supervised && (state.agents.stopping() || late)).then(|| {
             self.agent_stop_by
                 .unwrap_or_else(|| control_deadline(hook_label!("session-agent-stop")))
         });
-        let running = state.agents.busy();
+        // The ledger's interrupts may have to wait; the limit counts from the send.
+        let sent = state.ledger.interrupted_since().filter(|_| supervised);
+        self.agent_stop_by =
+            registry.or(sent.map(|at| at + control_timeout(hook_label!("session-agent-stop"))));
+        let running = state.agents.busy() || state.ledger.running(now);
         if running != self.agents_running {
             self.agents_running = running;
             if running {
@@ -2312,7 +2359,9 @@ impl<'a> Session<'a> {
             {
                 permit.send(Control::Close);
                 self.input_closing = true;
-            } else if self.pending_user_control() && !self.stop.is_set() && close.borrow().is_none()
+            } else if self.pending_user_control(state.ledger.holds_new_turn())
+                && !self.stop.is_set()
+                && close.borrow().is_none()
             {
                 if let Some((_, mode)) = &self.pending_mode {
                     let deadline = deadline_after(self.request.startup, Instant::now());
@@ -2504,6 +2553,10 @@ impl<'a> Session<'a> {
                 }
             }
             ProviderEvent::Approval(request) => self.approval(request)?,
+            // The ledger took back a card that is shown.
+            ProviderEvent::Refused(ticket) => self.deny("turn_ended", |pending| {
+                pending.request.key.ticket == Some(ticket)
+            }),
             ProviderEvent::Withdraw(key) => {
                 if let Some(index) = self
                     .approvals
@@ -3092,7 +3145,7 @@ mod tests {
             Instant::now(),
         );
         session.startup = None;
-        provider.gate.lock().unwrap().open.insert(1);
+        provider.ledger(|ledger| ledger.turn_opened(1));
         session.turn = Some(Turn {
             id: 1,
             terminal: writer.turn_slot().unwrap(),
@@ -3489,7 +3542,7 @@ mod tests {
     }
 
     /// Publish one request of user turn 1, of the main agent or of a child's
-    /// execution, and queue its grant.
+    /// run, and queue its grant.
     async fn queued_grant(
         session: &mut Session<'_>,
         controls: &mut mpsc::Receiver<Control>,
@@ -3500,13 +3553,34 @@ mod tests {
     ) -> approval::Dispatch {
         let (_, close) = watch::channel(None);
         let mut native = request("native");
-        if let Some(detached) = detached {
-            native.key.owner = provider.agents(|agents| {
-                assert!(agents.enter("child", agents::Parent::Main, 1));
-                agents.start("child", "one", 1);
-                agents.owner("child", detached)
+        let policy = provider.gate.lock().unwrap().policy.is_some();
+        let children = if policy {
+            agents::ChildRequests::Named
+        } else {
+            agents::ChildRequests::Detached
+        };
+        provider.gate.lock().unwrap().provider = Some(Provider::Claude);
+        native.key.ticket = Some(provider.ledger(|ledger| {
+            let now = Instant::now();
+            *ledger = authority::Ledger::new(Provider::Claude, children, policy);
+            ledger.verified();
+            ledger.turn_opened(1);
+            ledger.call("call", None, None);
+            let origin = authority::Origin::Call(Some("call"));
+            ledger.started("child", "one", origin, now);
+            let asker = detached.map(|_| authority::Asker {
+                agent: "child",
+                execution: None,
             });
-        }
+            let ticket = ledger.asked("native", asker, false, now).expect("accepted");
+            ledger.sweep(now, false);
+            ticket
+        }));
+        native.key.owner = detached.map(|detached| agents::Owner {
+            agent_id: "child".into(),
+            serial: 0,
+            detached,
+        });
         approval::qualify_test(&mut native);
         provider
             .send(ProviderEvent::Approval(native))
@@ -3543,12 +3617,12 @@ mod tests {
             (None, Some(true), "stop", false),
         ];
         // The automatic policies decide the same for the main agent's request
-        // and, with the new negotiation, for a child's.
+        // and, with the new negotiation, for a child's while its run is open.
         for policy in ["auto_approve", "auto_deny"] {
             for owner in [None, Some(false)] {
                 for (change, open) in [
                     ("nothing", true),
-                    ("execution ends", true),
+                    ("execution ends", owner.is_none()),
                     ("user turn ends", false),
                 ] {
                     // A refusal is written whatever happens to the turn.
@@ -3578,20 +3652,17 @@ mod tests {
                         match change {
                             "user turn ends" => provider.stop_grants(1),
                             "execution ends" => {
-                                provider
-                                    .settle(1, |agents| agents.end("child", "one"))
-                                    .await
-                                    .unwrap();
+                                provider.ledger(|ledger| ledger.ended("child", "one"));
                             }
                             "execution replaced" => {
-                                provider
-                                    .settle(1, |agents| {
-                                        agents.start("child", "two", 1).flatten()
-                                    })
-                                    .await
-                                    .unwrap();
+                                let origin = authority::Origin::Call(None);
+                                provider.ledger(|ledger| {
+                                    ledger.started("child", "two", origin, Instant::now())
+                                });
                             }
-                            "stop" => provider.agents(|agents| agents.stop(1)),
+                            "stop" => {
+                                provider.ledger(|ledger| ledger.stop());
+                            }
                             _ => {}
                         }
                         let mut written = false;
@@ -3627,8 +3698,7 @@ mod tests {
                 }),
                 ..ProviderState::default()
             };
-            state.turns = 1;
-            state.open.insert(1);
+            state.ledger.turn_opened(1);
             let mut native = request("native");
             assert!(state.agents.enter("child", agents::Parent::Main, 1));
             state.agents.start("child", "one", 1);
@@ -3890,6 +3960,7 @@ mod tests {
                 request: name.into(),
                 item: None,
                 owner: None,
+                ticket: None,
             },
             credit: None,
             preview: json!({"kind":"tool","preview_complete":true,

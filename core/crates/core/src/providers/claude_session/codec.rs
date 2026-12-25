@@ -123,6 +123,7 @@ impl Approval {
         turn: u64,
         request: &str,
         owner: Option<Owner>,
+        ticket: Option<u64>,
         data: &mut Value,
         tool: &str,
     ) -> Result<Self> {
@@ -187,6 +188,7 @@ impl Approval {
                 item: Some(item.clone()),
                 instance: 0,
                 owner,
+                ticket,
             },
             preview: json!({
                 "kind":kind, "decisions":decisions, "action":action,
@@ -275,7 +277,7 @@ fn refusal_only_requests_retain_no_oversized_input() {
         let mut data = json!({
             "tool_use_id":"tool", "input":{"content":"x".repeat(300 * 1024)},
         });
-        let approval = Approval::new(1, 1, &id.to_string(), None, &mut data, "Write").unwrap();
+        let approval = Approval::new(1, 1, &id.to_string(), None, None, &mut data, "Write").unwrap();
         assert!(approval.input.is_none());
         assert_eq!(approval.request.preview["action"], json!({}));
         assert_eq!(approval.request.preview["truncated"], true);
@@ -287,7 +289,7 @@ fn refusal_only_requests_retain_no_oversized_input() {
 fn oversized_metadata_retains_no_blocked_targets_or_evidence() {
     let mut data = json!({"subtype":"can_use_tool", "tool_name":"Write", "tool_use_id":"item",
         "input":{"file_path":"/synthetic", "content":"data"}, "blocked_path":"x".repeat(300 * 1024)});
-    let approval = Approval::new(1, 1, "request", None, &mut data, "Write").unwrap();
+    let approval = Approval::new(1, 1, "request", None, None, &mut data, "Write").unwrap();
     assert!(approval.blocked_paths.is_empty());
     assert!(approval.request.evidence.is_none());
 }

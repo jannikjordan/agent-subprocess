@@ -1649,6 +1649,7 @@ impl<'a> Connection<'a> {
                 request: key.clone(),
                 item: Some(item.clone()),
                 owner: asker.owner,
+                ticket: None,
             },
             preview,
             credit: None,

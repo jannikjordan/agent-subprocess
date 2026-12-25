@@ -914,6 +914,7 @@ mod tests {
                     request: "native".into(),
                     item: None,
                     owner: None,
+                    ticket: None,
                 },
                 preview: json!({"kind":"tool","preview_complete":true,"decisions":["allow","deny"],
                     "action":{"tool":"Write","input":{},"paths":[]}}),

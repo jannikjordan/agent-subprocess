@@ -911,6 +911,7 @@ fn configured_scope_keeps_native_refusal_and_removes_lasting_grants() {
                 request: "scope".into(),
                 item: None,
                 owner: None,
+                ticket: None,
             },
             credit: None,
             preview: json!({"kind":"tool","preview_complete":!unsafe_scope,"_automatic_scope":!unsafe_scope,

@@ -19,6 +19,9 @@ pub(crate) struct Key {
     pub item: Option<String>,
     /// The sub-agent that asked, when the SDK accepts that.
     pub owner: Option<super::agents::Owner>,
+    /// Names the request in the ledger, which then decides what it may be
+    /// granted. Claude only.
+    pub ticket: Option<u64>,
 }
 
 impl Key {
@@ -522,6 +525,7 @@ fn test_request(kind: &str, decision: &str, action: Value) -> Request {
             request: "native".into(),
             item: None,
             owner: None,
+            ticket: None,
         },
         credit: None,
         preview: serde_json::json!({"kind":kind,"preview_complete":true,"decisions":[decision],"action":action}),
@@ -613,6 +617,7 @@ fn incomplete_previews_strip_approval_decisions() {
                 request: "native".into(),
                 item: Some("item".into()),
                 owner: None,
+                ticket: None,
             },
             credit: None,
             preview: json!({"kind":"file_change","preview_complete":true,

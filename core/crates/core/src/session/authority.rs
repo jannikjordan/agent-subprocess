@@ -189,7 +189,11 @@ pub(crate) enum Action {
         notice: bool,
     },
     /// The CLI gave the request up; no answer.
-    Withdraw { request: String, shown: bool },
+    Withdraw {
+        request: String,
+        ticket: u64,
+        shown: bool,
+    },
     /// Claude's interrupt stops the whole tree and names one of its runs.
     Interrupt { agent: String, run: String },
     /// A Codex start stayed without proof.
@@ -255,6 +259,21 @@ impl Ledger {
         self.children == ChildRequests::Detached
     }
 
+    /// The latest user turn sent to the CLI. A main record proves this one.
+    pub fn latest(&self) -> u64 {
+        self.latest
+    }
+
+    /// No open turn grants anything any more.
+    pub fn close_turns(&mut self) {
+        self.open.clear();
+    }
+
+    /// Whether the user turn grants nothing. `u64::MAX` asks about the session.
+    pub fn is_turn_closed(&self, turn: u64) -> bool {
+        self.closed || turn != u64::MAX && !self.open.contains(&turn)
+    }
+
     /// A user turn was sent to the CLI.
     pub fn turn_opened(&mut self, turn: u64) {
         self.latest = turn;
@@ -283,6 +302,11 @@ impl Ledger {
 
     pub fn verified(&mut self) {
         self.verifying = false;
+    }
+
+    /// The adapter gives up its process: what is not shown is never shown.
+    pub fn refuse_unshown(&mut self) {
+        self.end_requests(|request| (!request.shown).then_some(End::Refuse { notice: false }));
     }
 
     /// The session closed or failed.
@@ -546,7 +570,11 @@ impl Ledger {
             };
             let (request, ticket, shown) = (request.id.clone(), request.ticket, request.shown);
             due.push(match end {
-                End::Withdraw => Action::Withdraw { request, shown },
+                End::Withdraw => Action::Withdraw {
+                    request,
+                    ticket,
+                    shown,
+                },
                 End::Refuse { notice } => Action::Refuse {
                     request,
                     ticket,
@@ -558,7 +586,7 @@ impl Ledger {
         });
     }
 
-    /// A new approval request. `answered_before` says that an answer to an
+    /// A new approval request, whose ticket is returned. `answered_before` says that an answer to an
     /// earlier request of this ID was already written. An open request of the
     /// same ID is withdrawn first; the next sweep also returns that after an
     /// error.
@@ -568,7 +596,7 @@ impl Ledger {
         asker: Option<Asker<'_>>,
         answered_before: bool,
         now: Instant,
-    ) -> Result<(), Failure> {
+    ) -> Result<u64, Failure> {
         let open = self.due.len();
         self.end_requests(|request| (request.id == id).then_some(End::Withdraw));
         let replaced = self.due.len() > open;
@@ -604,7 +632,8 @@ impl Ledger {
                 (request.ticket == ticket).then_some(End::Refuse { notice: false })
             });
         }
-        self.bound_waiting(now)
+        self.bound_waiting(now)?;
+        Ok(ticket)
     }
 
     /// Keep the bounds of the requests that cannot be decided yet.
@@ -631,6 +660,13 @@ impl Ledger {
 
     fn holds(&self, request: &Request, now: Instant, by: Hold) -> bool {
         matches!(self.judge(request, now), Verdict::Wait(hold) if hold == by)
+    }
+
+    /// Whether a request waits only for the verification of the session.
+    pub fn held_by_verification(&self, now: Instant) -> bool {
+        self.requests
+            .iter()
+            .any(|request| self.holds(request, now, Hold::Verification))
     }
 
     /// The request got its answer at the write commit, before its ID can be
@@ -990,8 +1026,10 @@ impl Ledger {
         Some(format!("g{:016x}-{number}", self.scope))
     }
 
-    /// What is due now. Every action is returned once.
-    pub fn sweep(&mut self, now: Instant) -> Vec<Action> {
+    /// What is due now. Every action is returned once. `turn_running` says that
+    /// Claude still works on a user turn: that turn's own interrupt or end
+    /// comes first.
+    pub fn sweep(&mut self, now: Instant, turn_running: bool) -> Vec<Action> {
         let mut shown = Vec::new();
         let mut refused = BTreeMap::new();
         for index in 0..self.requests.len() {
@@ -1002,6 +1040,8 @@ impl Ledger {
                         .agent
                         .as_deref()
                         .filter(|_| self.children != ChildRequests::AsBefore)
+                        // An agent that no record names looks like the main one.
+                        .filter(|agent| self.agents.get(*agent).is_some_and(|a| !a.runs.is_empty()))
                         .and_then(|agent| self.public_id(agent));
                     let detached = self.person() && request.run.is_some();
                     let request = &mut self.requests[index];
@@ -1029,7 +1069,8 @@ impl Ledger {
         let mut actions = std::mem::take(&mut self.due);
         actions.append(&mut shown);
         // A Claude interrupt would hit a healthy turn too.
-        if self.codex || self.open.iter().all(|turn| *turn <= self.stopped_through) {
+        let idle = !turn_running && self.open.iter().all(|turn| *turn <= self.stopped_through);
+        if self.codex || idle {
             actions.extend(self.take_interrupts());
         }
         actions.extend(self.take_notices(now));

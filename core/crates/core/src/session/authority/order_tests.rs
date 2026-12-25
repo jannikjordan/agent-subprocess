@@ -186,7 +186,7 @@ impl Run {
             .copied()
             .filter(|&ticket| self.ledger.verdict(ticket, self.now))
             .collect();
-        let actions = self.ledger.sweep(self.now);
+        let actions = self.ledger.sweep(self.now, false);
         let interrupts = actions
             .iter()
             .filter(|action| matches!(action, Action::Interrupt { .. }))
@@ -228,7 +228,7 @@ impl Run {
                 self.out[index] = (Out::Grant, true);
             }
             Action::Refuse { request, shown, .. } => self.end(&request, shown, Out::Refused),
-            Action::Withdraw { request, shown } => self.end(&request, shown, Out::Withdrawn),
+            Action::Withdraw { request, shown, .. } => self.end(&request, shown, Out::Withdrawn),
             Action::Interrupt { .. } | Action::StartNotice => {}
         }
     }

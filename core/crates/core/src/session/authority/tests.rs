@@ -30,7 +30,7 @@ fn ask(ledger: &mut Ledger, id: &str, agent: &str, now: Instant) -> Vec<Action> 
         execution: None,
     };
     ledger.asked(id, Some(asker), false, now).expect("accepted");
-    ledger.sweep(now)
+    ledger.sweep(now, false)
 }
 
 fn ask_run(ledger: &mut Ledger, id: &str, agent: &str, run: &str, now: Instant) -> Vec<Action> {
@@ -39,7 +39,7 @@ fn ask_run(ledger: &mut Ledger, id: &str, agent: &str, run: &str, now: Instant) 
         execution: Some(run),
     };
     ledger.asked(id, Some(asker), false, now).expect("accepted");
-    ledger.sweep(now)
+    ledger.sweep(now, false)
 }
 
 /// A main call that starts a run of an agent in the latest turn.
@@ -89,7 +89,7 @@ fn interrupt(agent: &str, run: &str) -> Action {
 fn assert_lost(ledger: &mut Ledger, now: Instant) {
     assert!(ledger.lost);
     start(ledger, "fresh", "r", "fresh-call", now);
-    ledger.sweep(now);
+    ledger.sweep(now, false);
     let actions = ask(ledger, "after-loss", "fresh", now);
     assert_eq!(shown(&actions, "after-loss"), ledger.person());
 }
@@ -159,7 +159,7 @@ fn a_run_that_left_can_open_again_only_after_lost_evidence() {
     assert_eq!(ledger.ended.len(), ENDED_RUNS);
     assert!(!ledger.agents["A"].runs.contains_key("r0"));
     start(&mut ledger, "A", "r0", "c0", now);
-    ledger.sweep(now);
+    ledger.sweep(now, false);
     assert_eq!(ledger.agents["A"].open.as_deref(), Some("r0"));
     assert_eq!(refusals(&ask(&mut ledger, "q", "A", now)), [("q", false)]);
 }
@@ -188,9 +188,12 @@ fn a_naming_record_over_the_limit_is_not_kept() {
     ledger.named("B", Sender::Turn(1), false, now);
     assert!(ledger.agents["B"].names.is_empty());
     ledger.started("B", "b", Origin::Root(Some(1)), now);
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     assert!(ask_run(&mut ledger, "q", "B", "b", now).is_empty());
-    assert_eq!(refusals(&ledger.sweep(now + PLACE_WAIT)), [("q", true)]);
+    assert_eq!(
+        refusals(&ledger.sweep(now + PLACE_WAIT, false)),
+        [("q", true)]
+    );
 }
 
 #[test]
@@ -200,12 +203,15 @@ fn the_oldest_unnamed_thread_leaves_with_its_notice() {
     for number in 0..UNNAMED {
         ledger.started(&format!("t{number}"), "r", Origin::Root(None), now);
     }
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     ledger.started("over", "r", Origin::Root(None), now);
-    assert_eq!(ledger.sweep(now), [Action::StartNotice]);
+    assert_eq!(ledger.sweep(now, false), [Action::StartNotice]);
     assert!(!ledger.agents.contains_key("t0"));
     assert!(ask_run(&mut ledger, "q", "t0", "r", now).is_empty());
-    assert_eq!(refusals(&ledger.sweep(now + PLACE_WAIT)), [("q", true)]);
+    assert_eq!(
+        refusals(&ledger.sweep(now + PLACE_WAIT, false)),
+        [("q", true)]
+    );
 }
 
 #[test]
@@ -225,9 +231,9 @@ fn two_different_roots_of_one_run_conflict() {
     ledger.stop();
     ledger.turn_opened(2);
     ledger.started("A", "r", Origin::Root(Some(2)), now);
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     ledger.started("A", "r", Origin::Root(Some(1)), now);
-    assert_eq!(ledger.sweep(now), [interrupt("A", "r")]);
+    assert_eq!(ledger.sweep(now, false), [interrupt("A", "r")]);
 }
 
 #[test]
@@ -238,7 +244,7 @@ fn requests_of_an_agent_share_one_deadline() {
     assert!(ask(&mut ledger, "q", "W", now).is_empty());
     assert!(ask(&mut ledger, "p", "W", later).is_empty());
     assert_eq!(ledger.deadline(later), Some(now + PLACE_WAIT));
-    let due = ledger.sweep(now + PLACE_WAIT);
+    let due = ledger.sweep(now + PLACE_WAIT, false);
     assert!(shown(&due, "q") && shown(&due, "p"));
     // A never recorded agent waits only once.
     assert!(shown(&ask(&mut ledger, "o", "W", now + PLACE_WAIT), "o"));
@@ -254,12 +260,12 @@ fn the_supervision_counts_from_the_sent_interrupt() {
     ledger.turn_closed(1);
     ledger.turn_opened(2);
     // The healthy turn 2 defers the interrupt, however long it takes.
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     assert!(ledger.stopping() && ledger.holds_new_turn());
     assert_eq!(ledger.interrupted_since(), None);
     ledger.turn_closed(2);
     let later = now + Duration::from_secs(600);
-    assert_eq!(ledger.sweep(later), [interrupt("A", "r1")]);
+    assert_eq!(ledger.sweep(later, false), [interrupt("A", "r1")]);
     assert_eq!(ledger.interrupted_since(), None);
     ledger.interrupt_sent(Some(("A", "r1")), later);
     assert_eq!(ledger.interrupted_since(), Some(later));
@@ -276,7 +282,7 @@ fn an_interrupt_of_the_turn_covers_the_stopped_runs() {
     ledger.stop();
     ledger.interrupt_sent(None, now);
     ledger.turn_closed(1);
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     assert_eq!(ledger.interrupted_since(), Some(now));
 }
 
@@ -299,7 +305,7 @@ fn a_cancelled_codex_run_grants_nothing_and_is_not_interrupted() {
     }
     let card = ticket(&ask_run(&mut ledger, "card", "A", "r", now));
     ledger.answered(card, true);
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     assert_eq!(
         refusals(&ask_run(&mut ledger, "q", "A", "r", now)),
         [("q", false)]
@@ -328,7 +334,7 @@ fn an_old_sdk_with_a_policy_is_judged_as_a_policy_without_an_agent_id() {
     assert_eq!(card_of(&actions), (1, None, false));
     ledger.ended("A", "r1");
     assert!(matches!(
-        ledger.sweep(now)[..],
+        ledger.sweep(now, false)[..],
         [Action::Withdraw { shown: true, .. }]
     ));
 }
@@ -344,7 +350,7 @@ fn a_codex_child_without_a_person_is_refused_at_once() {
             [("q", true)]
         );
         ledger.asked("m", None, false, now).expect("accepted");
-        assert!(shown(&ledger.sweep(now), "m"));
+        assert!(shown(&ledger.sweep(now, false), "m"));
     }
 }
 
@@ -353,11 +359,11 @@ fn an_answered_request_and_a_delivered_id_end_the_request() {
     let now = Instant::now();
     let mut ledger = person();
     ledger.asked("m", None, false, now).expect("accepted");
-    let card = ticket(&ledger.sweep(now));
+    let card = ticket(&ledger.sweep(now, false));
     ledger.answered(card, false);
     assert!(!ledger.verdict(card, now));
     ledger.asked("m", None, true, now).expect("accepted");
-    assert_eq!(refusals(&ledger.sweep(now)), [("m", false)]);
+    assert_eq!(refusals(&ledger.sweep(now, false)), [("m", false)]);
 }
 
 #[test]
@@ -384,12 +390,12 @@ fn a_codex_start_without_proof_is_reported_once_and_stays() {
     let now = Instant::now();
     let mut ledger = codex(ChildRequests::Detached);
     ledger.started("A", "r", Origin::Root(None), now);
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     assert_eq!(ledger.deadline(now), Some(now + PLACE_WAIT));
-    assert_eq!(ledger.sweep(now + PLACE_WAIT), [Action::StartNotice]);
-    assert!(ledger.sweep(now + PLACE_WAIT).is_empty());
+    assert_eq!(ledger.sweep(now + PLACE_WAIT, false), [Action::StartNotice]);
+    assert!(ledger.sweep(now + PLACE_WAIT, false).is_empty());
     ledger.stop();
-    assert_eq!(ledger.sweep(now + PLACE_WAIT), [interrupt("A", "r")]);
+    assert_eq!(ledger.sweep(now + PLACE_WAIT, false), [interrupt("A", "r")]);
 }
 
 #[test]
@@ -421,7 +427,7 @@ fn an_ended_run_survives_the_limit_of_unnamed_threads() {
     for number in 0..=UNNAMED {
         ledger.started(&format!("t{number}"), "r", Origin::Root(None), now);
     }
-    ledger.sweep(now);
+    ledger.sweep(now, false);
     ledger.named("A", Sender::Turn(1), true, now);
     ledger.started("A", "r", Origin::Root(Some(1)), now);
     assert_eq!(
@@ -437,7 +443,7 @@ fn a_stop_before_the_first_turn_refuses_the_open_child_requests() {
     ledger.verified();
     assert!(ask(&mut ledger, "q", "A", now).is_empty());
     ledger.stop();
-    assert_eq!(refusals(&ledger.sweep(now)), [("q", false)]);
+    assert_eq!(refusals(&ledger.sweep(now, false)), [("q", false)]);
 }
 
 #[test]
@@ -457,13 +463,12 @@ fn requests_not_shown_yet_count_together() {
 }
 
 #[test]
-fn an_unrecorded_child_looks_like_a_child_but_ends_with_its_turn() {
+fn an_unrecorded_agent_has_no_agent_id_and_ends_with_its_turn() {
     let now = Instant::now();
     let mut ledger = person();
     assert!(ask(&mut ledger, "q", "W", now).is_empty());
-    let (turn, agent_id, detached) = card_of(&ledger.sweep(now + PLACE_WAIT));
-    assert_eq!((turn, detached), (1, false));
-    assert!(agent_id.is_some());
+    let (turn, agent_id, detached) = card_of(&ledger.sweep(now + PLACE_WAIT, false));
+    assert_eq!((turn, agent_id, detached), (1, None, false));
 }
 
 #[test]
@@ -477,7 +482,7 @@ fn a_ninth_parent_of_a_call_is_a_conflict() {
     ledger.started("A", "r1", Origin::Call(Some("c")), now);
     assert_eq!(refusals(&ask(&mut ledger, "q", "A", now)), [("q", false)]);
     ledger.stop();
-    assert_eq!(ledger.sweep(now), [interrupt("A", "r1")]);
+    assert_eq!(ledger.sweep(now, false), [interrupt("A", "r1")]);
 }
 
 #[test]
@@ -496,7 +501,7 @@ fn the_withdrawal_of_a_replaced_request_outlives_a_refused_replacement() {
     let now = Instant::now();
     let mut ledger = person();
     ledger.asked("old", None, false, now).expect("accepted");
-    ledger.sweep(now);
+    ledger.sweep(now, false);
     ledger.verifying();
     for number in 0..CONTROL_QUEUE {
         ledger
@@ -504,8 +509,9 @@ fn the_withdrawal_of_a_replaced_request_outlives_a_refused_replacement() {
             .expect("accepted");
     }
     assert!(ledger.asked("old", None, false, now).is_err());
-    assert!(ledger.sweep(now).contains(&Action::Withdraw {
+    assert!(ledger.sweep(now, false).contains(&Action::Withdraw {
         request: "old".into(),
+        ticket: 1,
         shown: true,
     }));
 }
@@ -518,9 +524,11 @@ fn one_claude_interrupt_stops_the_tree_and_is_supervised_once_sent() {
     start(&mut ledger, "B", "r2", "c2", now);
     ledger.stop();
     ledger.turn_closed(1);
-    assert_eq!(ledger.sweep(now), [interrupt("A", "r1")]);
+    // The running turn's own interrupt covers the tree and comes first.
+    assert!(ledger.sweep(now, true).is_empty());
+    assert_eq!(ledger.sweep(now, false), [interrupt("A", "r1")]);
     assert_eq!(ledger.interrupted_since(), None);
-    assert!(ledger.sweep(now).is_empty());
+    assert!(ledger.sweep(now, false).is_empty());
     ledger.interrupt_sent(None, now);
     assert_eq!(ledger.interrupted_since(), Some(now));
 }
@@ -533,7 +541,7 @@ fn each_codex_run_gets_its_own_interrupt_and_supervision() {
     ledger.started("B", "r", Origin::Root(Some(1)), now);
     ledger.stop();
     assert_eq!(
-        ledger.sweep(now),
+        ledger.sweep(now, false),
         [interrupt("A", "r"), interrupt("B", "r")]
     );
     ledger.interrupt_sent(Some(("B", "r")), now);
@@ -559,7 +567,7 @@ fn an_end_without_a_start_gives_no_start_notice() {
     for number in 0..=UNNAMED {
         ledger.ended(&format!("t{number}"), "r");
     }
-    assert!(ledger.sweep(now + PLACE_WAIT).is_empty());
+    assert!(ledger.sweep(now + PLACE_WAIT, false).is_empty());
 }
 
 #[test]
@@ -570,5 +578,5 @@ fn a_forced_placement_at_the_turn_end_has_the_notice() {
     ledger.ended("A", "r1");
     assert!(ask(&mut ledger, "q", "A", now).is_empty());
     ledger.turn_ending(1, now);
-    assert_eq!(refusals(&ledger.sweep(now)), [("q", true)]);
+    assert_eq!(refusals(&ledger.sweep(now, false)), [("q", true)]);
 }
