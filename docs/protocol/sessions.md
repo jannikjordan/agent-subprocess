@@ -189,7 +189,7 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - The turn outcome can still be `completed` if the turn finished as the interrupt
     arrived.
   - Before dispatch, an interrupt rejects a pending send without turn boundaries.
-  - An idle interrupt is accepted.
+  - An idle interrupt is accepted. With running sub-agents it [stops them](approvals.md#sub-agent-requests) first.
   - The core reads the acknowledgement even while the SDK reads no events.
   - If the interrupt acknowledgement takes more than 30 s, the session drains with a provider failure.
 - `set_mode` is accepted only between turns (`turn_active` otherwise) and reopens the

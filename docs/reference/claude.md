@@ -36,6 +36,7 @@ Print mode takes text input, `--model` and `--effort`. Available effort levels d
   `aborted_streaming` during text generation or `aborted_tools` during tool
   execution. Both map to `interrupted`.
   [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
+- Chats follow sub-agents from `local_agent` task records. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
 
 ### Retention
 
