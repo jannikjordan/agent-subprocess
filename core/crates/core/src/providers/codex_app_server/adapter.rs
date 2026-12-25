@@ -2021,6 +2021,12 @@ async fn drain(
 /// Classify a native turn error by its structured kind, then by its message.
 /// Only fixed public messages leave; the provider's text stays private.
 pub(super) fn turn_failure(error: &Value) -> Option<Failure> {
+    typed_turn_failure(error)
+        .or_else(|| error["message"].as_str().and_then(super::super::recognized_error))
+}
+
+/// The half of a turn error that Codex types, without reading its prose.
+pub(super) fn typed_turn_failure(error: &Value) -> Option<Failure> {
     let info = &error["codexErrorInfo"];
     let status = info
         .as_object()
@@ -2042,9 +2048,7 @@ pub(super) fn turn_failure(error: &Value) -> Option<Failure> {
         (Some("unauthorized"), _) | (_, Some(401)) => Some("unauthorized"),
         _ => None,
     };
-    phrase
-        .or_else(|| error["message"].as_str())
-        .and_then(super::super::recognized_error)
+    phrase.and_then(super::super::recognized_error)
 }
 
 pub(super) fn turn_outcome(params: &Value) -> Result<&'static str> {

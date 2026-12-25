@@ -2,7 +2,9 @@
   "$schema": "../../../schema/conformance-case.schema.json",
   "operation": "run",
   "requires": [
-    "native_tools"
+    "native_tools",
+    "image_generation",
+    "answer_deltas"
   ],
   "request": {
     "provider": "codex",
@@ -12,41 +14,15 @@
     "native_tools": [
       "image_generation"
     ],
-    "artifact_dir": "synthetic-artifacts"
+    "artifact_dir": "{cwd}",
+    "answer_deltas": true
   },
   "fake": {
     "codex": {
-      "version": "codex-cli 0.178.0",
-      "account": {
-        "result": {
-          "account": {
-            "type": "chatgpt",
-            "planType": "prolite"
-          },
-          "requiresOpenaiAuth": true
-        }
-      },
-      "run": {
-        "expect_argv": {
-          "contains": [
-            "web_search='live'",
-            "features.standalone_web_search=false"
-          ],
-          "absent": [
-            "web_search='disabled'"
-          ]
-        },
-        "steps": [
-          {
-            "read_stdin": {
-              "expect": "Synthetic task input."
-            }
-          }
-        ]
-      }
+      "version": "codex-cli 0.180.0"
     }
   },
-  "description": "An image request cannot launch the restricted exec transport, which omits artifact data.",
+  "description": "Image generation cannot be combined with answer deltas, so nothing is launched.",
   "expect": {
     "result": {
       "status": "failed",

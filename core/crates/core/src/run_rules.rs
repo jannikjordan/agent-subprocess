@@ -42,6 +42,8 @@ type NativeToolRoute = (
     &'static str,
     &'static str,
     &'static str,
+    Option<[u32; 3]>,
+    bool,
 );
 
 /// Check the provisional route table before selecting any provider switches.
@@ -52,14 +54,25 @@ pub(crate) fn native_tool_candidate(
     permissions: &str,
     retention: &str,
 ) -> bool {
-    table::NATIVE_TOOL_CANDIDATES.contains(&(
-        tool,
-        provider,
-        platform,
-        "run",
-        permissions,
-        retention,
-    ))
+    native_tool_route(tool, provider, platform, permissions, retention).is_some()
+}
+
+fn native_tool_route(
+    tool: &str,
+    provider: &str,
+    platform: &str,
+    permissions: &str,
+    retention: &str,
+) -> Option<&'static NativeToolRoute> {
+    table::NATIVE_TOOL_CANDIDATES.iter().find(|row| {
+        (row.0, row.1, row.2, row.3, row.4, row.5)
+            == (tool, provider, platform, "run", permissions, retention)
+    })
+}
+
+/// The oldest CLI version of a route that names one.
+pub(crate) fn native_tool_minimum(tool: &str, provider: &str, platform: &str) -> Option<[u32; 3]> {
+    native_tool_route(tool, provider, platform, "prompt_only", "ephemeral")?.6
 }
 
 /// Refuse unsupported tools and compositions before any provider launch.

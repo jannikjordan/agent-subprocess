@@ -112,7 +112,7 @@ impl Route for Images {
         }
     }
 
-    fn thread_settings(&self, params: &mut Value) -> &'static str {
+    fn thread_settings(&mut self, params: &mut Value) -> &'static str {
         params["isolatedDynamicTools"] = json!(true);
         params["experimentalRawEvents"] = json!(true);
         params["serviceTier"] = Value::Null;

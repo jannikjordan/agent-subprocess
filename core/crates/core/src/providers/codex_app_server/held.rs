@@ -17,6 +17,8 @@ use crate::process::{Reply, Stop, check_deadline};
 use crate::providers::CodexTurnAnswer;
 use crate::run_usage::{RunUsage, ThreadUsage, Totals};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, atomic::AtomicBool};
 use tokio::time::Instant;
 
@@ -49,13 +51,21 @@ pub(crate) trait Route {
     fn refused(&self, message: String) -> Failure;
     /// Codex was not ready before the hold ended.
     fn too_late(&self) -> Failure;
+    /// The configuration does not route to the subscription.
+    fn unrouted(&self) -> Failure {
+        unverified()
+    }
+    /// A model catalog that cannot be read.
+    fn bad_catalog(&self) -> Failure {
+        Failure::protocol("Codex returned an invalid model list.")
+    }
     fn rejected(&self, request: Rejected, error: &RemoteError) -> Failure;
     /// Checks of `config/read` beyond the subscription route.
     fn config(&mut self, _config: &Value) -> Result<(), Failure> {
         Ok(())
     }
     /// The instructions and the settings of `thread/start` beyond the common ones.
-    fn thread_settings(&self, params: &mut Value) -> &'static str;
+    fn thread_settings(&mut self, params: &mut Value) -> &'static str;
     /// The route's own check of the opened thread, before the common one.
     fn attest(&self, _opened: &Value) -> Result<(), Failure> {
         Ok(())
@@ -76,9 +86,18 @@ pub(crate) trait Route {
         params: &Value,
         released: bool,
     ) -> Result<(), Failure>;
-    /// An item of the released turn that the route handles itself.
-    fn item(&mut self, _method: &str, _params: &Value) -> Result<bool, Failure> {
-        Ok(false)
+    /// Whether the route handles this kind of item itself.
+    fn takes(&self, _kind: Option<&str>) -> bool {
+        false
+    }
+    /// An item of the released turn that the route takes. It already belongs
+    /// to the turn; `finished` says whether the turn is over.
+    fn item(&mut self, _method: &str, _params: &Value, _finished: bool) -> Result<(), Failure> {
+        Ok(())
+    }
+    /// A message that is no part of the answer.
+    fn side_message(&self, _item: &Value) -> bool {
+        false
     }
     /// The failure of a turn error, if it names one.
     fn turn_error(&self, error: &Value) -> Option<Failure> {
@@ -119,6 +138,9 @@ pub(crate) struct HeldTurn<R> {
     turn: Option<String>,
     answer: Option<CodexTurnAnswer>,
     answer_bytes: usize,
+    /// A hash of every completed side message.
+    side_notes: HashMap<String, u64>,
+    hasher: RandomState,
     usage: ThreadUsage,
     /// A final turn error, which explains the outcome that follows it.
     turn_error: Option<Failure>,
@@ -149,6 +171,8 @@ impl<R: Route> HeldTurn<R> {
             turn: None,
             answer: None,
             answer_bytes: 0,
+            side_notes: HashMap::new(),
+            hasher: RandomState::new(),
             usage: ThreadUsage::new(Totals::EMPTY_THREAD),
             turn_error: None,
         }
@@ -271,10 +295,9 @@ impl<R: Route> HeldTurn<R> {
                 self.route.config(&result["config"])?;
                 Ok(self.advance(Stage::Models, "model/list", CodexCatalog::params(None, true)))
             }
-            Stage::Config => Err(unverified()),
+            Stage::Config => Err(self.route.unrouted()),
             Stage::Models => {
-                let next = self.catalog.page(result)
-                    .map_err(|_| Failure::protocol("Codex returned an invalid model list."))?;
+                let next = self.catalog.page(result).map_err(|_| self.route.bad_catalog())?;
                 if next.is_some() {
                     let params = CodexCatalog::params(next.as_deref(), true);
                     return Ok(self.advance(Stage::Models, "model/list", params));
@@ -406,27 +429,43 @@ impl<R: Route> HeldTurn<R> {
     }
 
     /// Codex still reports a compacted turn as completed, so the item decides.
+    /// Every item belongs to this turn before anything else looks at it.
     fn item(&mut self, method: &str, params: &Value) -> Result<(), Failure> {
-        if self.route.item(method, params)? {
-            return Ok(());
-        }
         let kind = params["item"]["type"].as_str();
-        match kind {
-            Some("userMessage" | "reasoning" | "agentMessage" | "hookPrompt") => {}
-            Some("contextCompaction") => {
-                return Err(Failure::protocol(
-                    "Codex compacted the conversation, which can drop the images.",
-                ));
-            }
-            _ => {
-                return Err(Failure::new(
-                    "permission_denied",
-                    "Codex used a tool outside the requested profile.",
-                ));
+        let taken = self.route.takes(kind);
+        if !taken {
+            match kind {
+                Some("userMessage" | "reasoning" | "agentMessage" | "hookPrompt") => {}
+                Some("contextCompaction") => {
+                    return Err(Failure::protocol(
+                        "Codex compacted the conversation, which can drop the images.",
+                    ));
+                }
+                _ => {
+                    return Err(Failure::new(
+                        "permission_denied",
+                        "Codex used a tool outside the requested profile.",
+                    ));
+                }
             }
         }
+        let finished = self.stage == Stage::Finished;
         let answer = self.answer.as_mut().ok_or_else(unexpected_response)?;
-        let replay = answer.observe(method, params, self.stage == Stage::Finished)?;
+        // A side message is bound like any item, but not as answer text.
+        let side = self.route.side_message(&params["item"]);
+        let replay = if side {
+            let mut note = params.clone();
+            note["item"]["type"] = json!("sideMessage");
+            answer.observe(method, &note, finished)?
+        } else {
+            answer.observe(method, params, finished)?
+        };
+        if taken {
+            return self.route.item(method, params, finished);
+        }
+        if side {
+            return self.side_note(method, params, finished);
+        }
         if kind == Some("agentMessage") && !replay {
             let bytes = params["item"]["text"].as_str().map_or(0, str::len);
             check_answer_bytes(bytes, MAX_ANSWER_BYTES - self.answer_bytes)?;
@@ -437,6 +476,21 @@ impl<R: Route> HeldTurn<R> {
         {
             // A managed stop hook continues the turn, so its last answer counts.
             self.answer = Some(CodexTurnAnswer::new(&self.thread, turn)?);
+        }
+        Ok(())
+    }
+
+    /// The answer ledger does not tell a repeated side message from a new one,
+    /// so after the turn only an identical completion is accepted.
+    fn side_note(&mut self, method: &str, params: &Value, finished: bool) -> Result<(), Failure> {
+        let id = params["item"]["id"].as_str().unwrap_or_default();
+        let seen = self.hasher.hash_one(params["item"].to_string());
+        let completed = method == "item/completed";
+        if finished && !(completed && self.side_notes.get(id) == Some(&seen)) {
+            return Err(Failure::protocol("Codex sent a message after the turn ended."));
+        }
+        if completed {
+            self.side_notes.insert(id.to_owned(), seen);
         }
         Ok(())
     }

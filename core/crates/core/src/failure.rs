@@ -13,6 +13,8 @@ pub struct Failure {
     pub message: String,
     reason: Option<&'static str>,
     setting: Option<Box<(Option<String>, &'static str)>>,
+    /// When a limit resets, as ISO time.
+    resets_at: Option<Box<str>>,
 }
 
 impl Failure {
@@ -22,6 +24,7 @@ impl Failure {
             message: message.into(),
             reason: None,
             setting: None,
+            resets_at: None,
         }
     }
 
@@ -51,6 +54,12 @@ impl Failure {
         self
     }
 
+    /// Add a sentence to the message.
+    pub(crate) fn with_note(mut self, note: &str) -> Self {
+        self.message = format!("{} {note}", self.message);
+        self
+    }
+
     pub(crate) fn with_native_tool(
         mut self,
         tool: impl Into<String>,
@@ -59,6 +68,11 @@ impl Failure {
     ) -> Self {
         self.reason = Some(reason);
         self.setting = Some(Box::new((Some(tool.into()), remedy)));
+        self
+    }
+
+    pub(crate) fn with_resets_at(mut self, resets_at: Option<String>) -> Self {
+        self.resets_at = resets_at.map(String::into_boxed_str);
         self
     }
 
@@ -77,6 +91,9 @@ impl Failure {
                 frame["tool"] = json!(tool);
             }
             frame["remedy"] = json!(remedy);
+        }
+        if let Some(resets_at) = &self.resets_at {
+            frame["resets_at"] = json!(resets_at);
         }
         frame
     }

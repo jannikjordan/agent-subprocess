@@ -1558,7 +1558,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None) -> None",
+        "signature": "(code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None, resets_at: datetime.datetime | None = None) -> None",
         "fields": [
           {
             "name": "code",
@@ -1591,6 +1591,13 @@
           {
             "name": "remedy",
             "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resets_at",
+            "type": "datetime.datetime | None",
             "default": "None",
             "default_factory": false,
             "repr": true

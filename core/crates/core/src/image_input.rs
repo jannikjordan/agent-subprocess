@@ -9,10 +9,16 @@ use std::time::Duration;
 pub(crate) mod validator;
 
 pub use validator::FLAG as VALIDATOR_FLAG;
+pub use validator::OUTPUT_FLAG as OUTPUT_VALIDATOR_FLAG;
 
 /// Run the contained decoder entry point from the core executable.
 pub fn validator_entry() -> i32 {
     validator::helper(budget::decode)
+}
+
+/// Run the decoder of one generated image from the core executable.
+pub fn output_validator_entry() -> i32 {
+    validator::output_helper()
 }
 
 mod budget;

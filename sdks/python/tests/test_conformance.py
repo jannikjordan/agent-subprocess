@@ -103,6 +103,8 @@ def opt_in_fields(spec: dict, workspace: Path | None = None) -> dict:
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
         fields["reports"] = report_spec(fields["reports"])
+    if fields.get("artifact_dir") == "{cwd}":
+        fields["artifact_dir"] = workspace
     for field in ("max_used_percent", "on_unavailable", "system_prompt"):
         if field in spec:
             fields[field] = spec[field]
