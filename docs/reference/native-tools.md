@@ -98,6 +98,7 @@ for artifact in result.artifacts:
 - `result.text` can be empty, and it is no proof of what an image shows.
 - The model rewrites your prompt for the image model.
 - The model must be listed with image input.
+- [Live evidence](../evidence/tools-and-images.md#codex-image-generation) covers one image on macOS, Linux and Windows.
 
 Limits of one run:
 
@@ -124,7 +125,7 @@ or server start ends it.
 - Codex reports calls as items. A call inside another tool can stay unseen.
 - Codex may keep its own copy of an image. The library neither opens nor deletes it.
 - A canceled or timed out run can still count an image against your limit.
-- The image limit and content refusals are typed only in part and were not provoked live.
+- The image limit and content refusals are typed only in part.
 
 | Failure | Code and reason |
 | --- | --- |
