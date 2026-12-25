@@ -464,16 +464,13 @@ def admission_routes() -> tuple:
                                     else ("image_input",)) or window
                 ))
                 or (minimum is None) != (receipt is None)
-                # Codex checks its own model catalog, so a Codex row names no model.
-                or (model is not None) != (
-                    provider == "claude" and feature != "usage_headroom" and minimum is not None)
-                or model is not None and not re.fullmatch(r"claude-haiku-[a-zA-Z0-9.-]+", model)
+                or model is not None
                 or minimum is not None and (
                     not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) or not receipt.strip()
                 )):
             raise ValueError(f"Invalid admission route {key}")
-        result[key] = (None if minimum is None else tuple(map(int, minimum.split("."))), model)
-    return tuple((*key, *proof) for key, proof in sorted(result.items()))
+        result[key] = None if minimum is None else tuple(map(int, minimum.split(".")))
+    return tuple((*key, minimum) for key, minimum in sorted(result.items()))
 
 
 def app_tools_routes(registry: str) -> tuple:
@@ -649,10 +646,9 @@ def render_rust(data: dict) -> str:
     lines.append('#[cfg(target_os = "macos")]')
     lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
-    for *key, minimum, model in admission_routes():
+    for *key, minimum in admission_routes():
         version = "None" if minimum is None else f"Some({list(minimum)})"
-        resolved = f"Some({rust_str(model)})" if model else "None"
-        lines.append(f"    ({', '.join(map(rust_str, key))}, {version}, {resolved}),")
+        lines.append(f"    ({', '.join(map(rust_str, key))}, {version}),")
     lines.append("];")
     native = native_tool_rules()
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())

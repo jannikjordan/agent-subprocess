@@ -1245,6 +1245,95 @@ async fn image_run_entry_validates_then_releases_and_reports_private_residue() {
 }
 
 #[tokio::test]
+async fn image_run_accepts_cli_model_selectors_and_ignores_catalog_resolution() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::providers::claude_session::images::native;
+    let cases = [
+        (Some("sonnet"), "claude-sonnet-synthetic", json!([{"value":"sonnet"}])),
+        (Some("opus"), "claude-opus-synthetic", Value::Null),
+        (Some("claude-full-synthetic"), "claude-full-synthetic", json!([])),
+        (None, "claude-default-synthetic", json!([{"value":"default","resolvedModel":null}])),
+        (Some("haiku"), "claude-haiku-new-synthetic", json!([{"value":"haiku","resolvedModel":native::MODEL}])),
+        (Some("sonnet[1m]"), "claude-sonnet-synthetic[1m]", json!([{"value":"sonnet[1m]"}])),
+    ];
+    for (selector, actual, catalog) in cases {
+        let (fake, mut request) = image_fixture(false);
+        request.selection.model = selector.map(str::to_owned);
+        let root = fake.root.path();
+        let path = root.join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        scenario["version"] = json!("2.1.357 (Claude Code)");
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script[1]["send"]["response"]["response"]["models"] = catalog;
+        script[3]["send"]["model"] = json!(actual);
+        script[7]["send"]["model"] = json!(actual);
+        fs::write(path, scenario.to_string()).unwrap();
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
+            drive(request, vec![], |_, _| ready(()))).await;
+        assert_eq!(result["status"], "succeeded", "{selector:?}: {result}");
+        assert_eq!(result["text"], "Synthetic image answer.");
+        assert_eq!(result["actual_model"], actual);
+        let session = fake.observations().into_iter()
+            .find(|row| row["kind"] == "session" && row["argv"].is_array()).unwrap();
+        let argv = session["argv"].as_array().unwrap();
+        let passed = argv.iter().position(|arg| arg == "--model")
+            .map(|index| argv[index + 1].as_str().unwrap());
+        assert_eq!(passed, selector);
+        assert_eq!(prompts(&fake), 2);
+    }
+}
+
+#[tokio::test]
+async fn image_run_checks_held_model_and_images_and_preserves_provider_errors() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::providers::claude_session::images::native;
+    type Change = fn(&mut Vec<Value>);
+    let cases: [(&str, Change, &str, usize); 8] = [
+        ("empty model", |script| script[3]["send"]["model"] = json!(""), "unsupported_input", 1),
+        ("model changed", |script| script[7]["send"]["model"] = json!("claude-other"), "protocol_error", 2),
+        ("changed image", |script| script[4]["send"]["message"]["content"][0]["source"]["data"] = json!("AAAC"),
+            "unsupported_input", 1),
+        ("missing image", |script| { script[4]["send"]["message"]["content"].as_array_mut().unwrap().pop(); },
+            "unsupported_input", 1),
+        ("reordered images", |script| script[4]["send"]["message"]["content"].as_array_mut().unwrap().swap(0, 1),
+            "unsupported_input", 1),
+        ("rejected model", |script| {
+            script.truncate(3);
+            let mut failed = native::result(json!({"$var":"held"}), 0, "Invalid model.");
+            failed["is_error"] = json!(true);
+            script.push(json!({"send":failed}));
+        }, "provider_error", 1),
+        ("provider rejected images", |script| {
+            let mut failed = native::result(json!({"$var":"trigger"}), 1, "This model does not accept images.");
+            failed["is_error"] = json!(true);
+            script[9] = json!({"send":failed});
+        }, "provider_error", 2),
+        ("provider authentication failure", |script| {
+            let mut failed = native::result(json!({"$var":"trigger"}), 1, "Please run /login");
+            failed["is_error"] = json!(true);
+            script[9] = json!({"send":failed});
+        }, "auth_required", 2),
+    ];
+    for (name, change, expected, sent) in cases {
+        let (fake, mut request) = image_fixture(false);
+        request.selection.model = Some("sonnet".into());
+        let root = fake.root.path();
+        let path = root.join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        scenario["version"] = json!("2.1.357 (Claude Code)");
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script[3]["send"]["model"] = json!("claude-sonnet-synthetic");
+        script[7]["send"]["model"] = json!("claude-sonnet-synthetic");
+        change(script);
+        fs::write(path, scenario.to_string()).unwrap();
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
+            drive(request, vec![], |_, _| ready(()))).await;
+        assert_eq!(result["error"]["code"], expected, "{name}: {result}");
+        assert_eq!(prompts(&fake), sent, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_deadline() {
     use crate::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::operation::TEST_IMAGE_ROUTE;

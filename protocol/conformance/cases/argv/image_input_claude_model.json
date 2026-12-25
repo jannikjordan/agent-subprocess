@@ -1,0 +1,63 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Claude Sonnet image request reaches the held turn and returns an answer.",
+  "operation": "run",
+  "requires": [
+    "image_input"
+  ],
+  "request": {
+    "provider": "claude",
+    "model": "sonnet",
+    "prompt": {
+      "text": "Synthetic."
+    },
+    "images": [
+      {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+      }
+    ]
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.357 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "session": {
+        "expect_argv": {
+          "options": {
+            "--model": "sonnet"
+          },
+          "contains": [
+            "--replay-user-messages"
+          ]
+        },
+        "script": [
+          {"expect":{"type":"control_request","request_id":"image-initialize","request":{"subtype":"initialize"}}},
+          {"send":{"type":"control_response","response":{"request_id":"image-initialize","subtype":"success","response":{"models":[{"value":"sonnet"}]}}}},
+          {"expect":{"type":"user","shouldQuery":false,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"}}]}},"capture":{"held":"/uuid"}},
+          {"send":{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-0000000000aa","model":"claude-sonnet-synthetic","tools":[],"mcp_servers":[],"apiKeySource":"none","permissionMode":"dontAsk"}},
+          {"send":{"type":"user","uuid":{"$var":"held"},"session_id":"00000000-0000-4000-8000-0000000000aa","isReplay":true,"parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"}}]}}},
+          {"send":{"type":"result","subtype":"success","is_error":false,"session_id":"00000000-0000-4000-8000-0000000000aa","num_turns":0,"result":"","user_message_uuid":{"$var":"held"},"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}},
+          {"expect":{"type":"user","shouldQuery":true,"message":{"role":"user","content":[{"type":"text","text":"Synthetic."}]}},"capture":{"trigger":"/uuid"}},
+          {"send":{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-0000000000aa","model":"claude-sonnet-synthetic","tools":[],"mcp_servers":[],"apiKeySource":"none","permissionMode":"dontAsk"}},
+          {"send":{"type":"user","uuid":{"$var":"trigger"},"session_id":"00000000-0000-4000-8000-0000000000aa","isReplay":true,"parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"Synthetic."}]}}},
+          {"send":{"type":"result","subtype":"success","is_error":false,"session_id":"00000000-0000-4000-8000-0000000000aa","num_turns":1,"result":"Synthetic image answer.","user_message_uuid":{"$var":"trigger"},"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "text": "Synthetic image answer.",
+      "actual_model": "claude-sonnet-synthetic",
+      "error": null
+    }
+  }
+}

@@ -759,7 +759,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             return replace(pending, message=f"Upgrade the SDK and bundled core together for {name}.")
         evidence_names = ("usage_headroom_with_images", *admission_names) if combined else (name,)
         minimums = [
-            minimum for feature, provider, os, profile, keep, _, minimum, _ in _tables.ADMISSION_ROUTES
+            minimum for feature, provider, os, profile, keep, _, minimum in _tables.ADMISSION_ROUTES
             if feature in evidence_names and (provider, os, profile, keep) == (info.provider, host_os(), permissions, retention)
             and minimum is not None
         ]
