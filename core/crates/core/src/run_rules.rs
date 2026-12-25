@@ -150,7 +150,7 @@ pub(crate) fn native_tool_failure(
 /// (feature, provider, os, permissions, retention) of one verified route.
 pub(crate) type AdmissionRoute = (
     &'static str, &'static str, &'static str, &'static str, &'static str, &'static str,
-    Option<[u32; 3]>, Option<&'static str>,
+    Option<[u32; 3]>,
 );
 
 #[cfg(test)]
@@ -161,7 +161,7 @@ tokio::task_local! {
 
 pub(crate) fn admission_evidence(
     feature: &str, provider: &str, os: &str, window: &str,
-) -> Option<([u32; 3], Option<&'static str>)> {
+) -> Option<[u32; 3]> {
     #[cfg(test)]
     if let Ok(floor) = TEST_ADMISSION_ROUTES.try_with(|rows| admission_floor(rows, feature, provider, os, window)) {
         return floor;
@@ -171,10 +171,10 @@ pub(crate) fn admission_evidence(
 
 fn admission_floor(
     rows: &[AdmissionRoute], feature: &str, provider: &str, os: &str, window: &str,
-) -> Option<([u32; 3], Option<&'static str>)> {
-    rows.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor, model)| {
+) -> Option<[u32; 3]> {
+    rows.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor)| {
         (name == feature && candidate == provider && host == os && permissions == "prompt_only"
-            && retention == "ephemeral" && kind == window).then_some((floor?, model))
+            && retention == "ephemeral" && kind == window).then_some(floor?)
     })
 }
 

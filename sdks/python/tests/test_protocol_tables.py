@@ -47,7 +47,7 @@ class ProtocolTablesTest(unittest.TestCase):
                         path.write_text(json.dumps(evidence), encoding="utf-8")
                         generator.policy_evidence()
 
-    def test_image_routes_name_a_model_for_claude_only(self):
+    def test_image_routes_do_not_pin_models(self):
         def row(provider, model, **changes):
             return {"feature": "image_input", "provider": provider, "os": "linux", "permissions": "prompt_only",
                     "retention": "ephemeral", "window": "", "minimum": "1.2.3", "model": model,
@@ -61,10 +61,9 @@ class ProtocolTablesTest(unittest.TestCase):
             path = Path(directory) / "evidence.json"
             with patch.object(generator, "RUN_EVIDENCE", path):
                 key = ("linux", "prompt_only", "ephemeral", "", (1, 2, 3))
-                self.assertEqual(routes(row("codex", None)), (("image_input", "codex", *key, None),))
-                self.assertEqual(routes(row("claude", "claude-haiku-fixture")),
-                                 (("image_input", "claude", *key, "claude-haiku-fixture"),))
-                for entry in (row("claude", None), row("codex", "claude-haiku-fixture"),
+                self.assertEqual(routes(row("codex", None)), (("image_input", "codex", *key),))
+                self.assertEqual(routes(row("claude", None)), (("image_input", "claude", *key),))
+                for entry in (row("claude", "claude-haiku-fixture"), row("codex", "claude-haiku-fixture"),
                               row("codex", "gpt-fixture"), row("codex", None, receipt=None),
                               row("codex", None, feature="usage_headroom_with_images")):
                     with self.subTest(entry=entry), self.assertRaises(ValueError):

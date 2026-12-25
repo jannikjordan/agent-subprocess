@@ -137,7 +137,7 @@ impl Route {
         let platform = crate::platform::current()?;
         let floors: Vec<_> = LimitKind::ALL.into_iter().filter_map(|kind| {
             crate::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
-                .map(|(minimum, _)| (kind, minimum))
+                .map(|minimum| (kind, minimum))
         }).collect();
         Some(Self {
             minimum: floors.iter().map(|&(_, minimum)| minimum).max()?,

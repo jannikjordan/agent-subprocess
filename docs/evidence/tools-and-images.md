@@ -181,7 +181,7 @@ On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
 (x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
 resolved `haiku` to `claude-haiku-5-5`. Linux and Windows used release
 builds of `f9e65ac5`, macOS a build of `067781c8`. The answered rows took
-1 to 3 seconds.
+1 to 3 seconds. Haiku is the live-tested model for Claude image input.
 
 On macOS Haiku misread some stills, and sometimes answered one still with
 the same number twice. The records of those runs show one image and one

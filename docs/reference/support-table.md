@@ -114,7 +114,7 @@ Check which features have live evidence for each provider and OS.
    - Actions allowed without a card fall outside the policy.
 
 - **[11]** Guarded runs require fresh ephemeral restricted `prompt_only`, with qualified quota windows. See [minimum versions and windows](usage-guard.md#provider-guard-support).
-- **[12]** Images require fresh ephemeral restricted `prompt_only`. Claude requires explicit `haiku`; Codex requires a model listed with image input. Image runs exclude the usage guard. [Provider limits](images.md#provider-image-support)
+- **[12]** Images require fresh ephemeral restricted `prompt_only` without the usage guard. Claude accepts CLI model selectors. Codex requires a model listed with image input. [Provider limits](images.md#provider-image-support)
 - **[13]** Subscription evidence depends on the route. Claude chat reports `None`; API-key reporting has fake-CLI coverage only. [Authentication source coverage](sign-in-status.md#authentication-source)
 
 ## Provider compatibility

@@ -466,10 +466,10 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
             replace(claude, permissions="user_cli", workspace_trusted=True),
             replace(claude, max_used_percent={"weekly": 90}),
             replace(claude, output_schema={"type": "object"}),
-            replace(claude, model=None),
-            replace(claude, model="sonnet"),
         ):
             self.assertEqual((await Client().run(excluded)).error.code, "unsupported_input")
+        for model in (None, "sonnet", "opus", "claude-synthetic", "sonnet[1m]"):
+            self.assertEqual((await Client().run(replace(claude, model=model))).error.code, "invalid_request")
         async with Client().start(request) as session:
             self.assertEqual((await session.wait()).error.code, "unsupported_input")
         session = Session(request, None)
