@@ -614,7 +614,7 @@ mod tests {
         ] {
             let binary = home.join(binary);
             fs::create_dir_all(binary.parent().unwrap()).unwrap();
-            fs::write(&binary, b"MZ").unwrap();
+            write_native(&binary);
             let launcher = home.join(launcher);
             let root = home.join(root);
             let destination = Destination {
