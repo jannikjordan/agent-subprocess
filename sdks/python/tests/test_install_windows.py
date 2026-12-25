@@ -65,7 +65,9 @@ class WindowsInstallTest(InstallerFixture):
         return path
 
     def serve_script(self, *lines):
-        self.reply = (200, "\r\n".join(("@echo off", *lines, "")).encode(), {})
+        # As the official install.cmd reads the version it downloaded.
+        read = ('>"%~dp0value" echo read', 'set /p VALUE=<"%~dp0value"', "if not defined VALUE exit /b 1")
+        self.reply = (200, "\r\n".join(("@echo off", *read, *lines, "")).encode(), {})
 
     def offer(self, provider, version=None, *, steps=()):
         """Make the official installer of `provider` put `version` in place."""
