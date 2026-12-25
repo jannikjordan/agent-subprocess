@@ -95,10 +95,11 @@ impl Connection<'_> {
                     notice,
                     ..
                 } => {
-                    if self.asked.remove(&ticket).is_none() {
+                    if !self.asked.contains_key(&ticket) {
                         continue;
                     }
                     self.send(codec::deny(&request, None, false))?;
+                    self.asked.remove(&ticket);
                     if notice {
                         self.report_unsupported("can_use_tool").await?;
                     }

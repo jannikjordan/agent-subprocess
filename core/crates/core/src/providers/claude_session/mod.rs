@@ -1182,8 +1182,9 @@ impl<'a> Connection<'a> {
         };
         self.prompt_gate
             .attest(transport::Attestation::Failed, None);
-        self.observe_prompt_start().await?;
+        // Before any await: no queued allow may be written from here on.
         self.events.stop_grants(u64::MAX);
+        self.observe_prompt_start().await?;
         #[cfg(debug_assertions)]
         if let Some(directory) = crate::hooks::exit_gate_directory("claude-prompt-write") {
             let _ = crate::hooks::touch(&directory.join("prompt-revoked"));
@@ -1821,13 +1822,23 @@ impl<'a> Connection<'a> {
                 if let Some(ticket) = ticket {
                     self.events.ledger(|ledger| ledger.answered(ticket, false));
                 }
-                self.send(codec::deny(&id, None, false))
+                self.deny_asked(ticket, &id)
             }
             Err(error) => {
-                self.send(codec::deny(&id, None, false))?;
+                self.deny_asked(ticket, &id)?;
                 Err(error.into())
             }
         }
+    }
+
+    /// Refuse a request taken out of `asked`. It goes back when its answer
+    /// cannot be queued.
+    fn deny_asked(&mut self, ticket: Option<u64>, id: &str) -> Result<()> {
+        let queued = self.send(codec::deny(id, None, false));
+        if let Some(ticket) = ticket.filter(|_| queued.is_err()) {
+            self.asked.insert(ticket, json!({"request_id": id}));
+        }
+        queued
     }
 
     /// Show the request behind a ticket as a card.
@@ -1849,7 +1860,7 @@ impl<'a> Connection<'a> {
         let generation = self.settings.generation;
         let approval = Approval::new(generation, turn, &id, owner, Some(ticket), data, &tool)
             .or_else(|error| {
-                self.send(codec::deny(&id, None, false))?;
+                self.deny_asked(Some(ticket), &id)?;
                 Err(error)
             })?;
         self.publish(id, approval).await

@@ -355,7 +355,9 @@ impl Connection<'_> {
     /// sub-agents. `turn` is the running user turn, if any.
     pub(super) async fn sweep(&mut self, turn: Option<&Turn>) -> Result<()> {
         let now = Instant::now();
-        let running = turn.is_some_and(|turn| !turn.interrupt && !turn.ended());
+        // Until its interrupt is submitted, a stopped turn holds its children
+        // back. A turn that never gets a native ID ends with its start limit.
+        let running = turn.is_some_and(|turn| turn.interrupt_request.is_none() && !turn.ended());
         for action in self.events.ledger(|ledger| ledger.sweep(now, running)) {
             match action {
                 Action::Show {
@@ -377,13 +379,14 @@ impl Connection<'_> {
                     let Some(asked) = self.agents.asked.remove(&ticket) else {
                         continue;
                     };
-                    if !self.drifted_request(&asked, turn).await? {
-                        self.writer
-                            .respond(&asked.id, asked.kind.refusal())
-                            .map_err(write_failure)?;
-                        if notice {
-                            self.unsupported(asked.kind.method(), turn).await?;
-                        }
+                    let refused = self.refuse_waiting(&asked, turn).await;
+                    let method = asked.kind.method();
+                    // It stays in `asked` until its answer is queued.
+                    if refused.is_err() {
+                        self.agents.asked.insert(ticket, asked);
+                    }
+                    if refused? && notice {
+                        self.unsupported(method, turn).await?;
                     }
                 }
                 Action::Withdraw {
@@ -411,6 +414,17 @@ impl Connection<'_> {
         Ok(())
     }
 
+    /// Refuse a request that is not shown. False when the drift check did.
+    async fn refuse_waiting(&mut self, asked: &Asked, turn: Option<&Turn>) -> Result<bool> {
+        if self.drifted_request(asked, turn).await? {
+            return Ok(false);
+        }
+        self.writer
+            .respond(&asked.id, asked.kind.refusal())
+            .map_err(write_failure)?;
+        Ok(true)
+    }
+
     /// Answer every request that got neither a card nor an answer yet.
     /// The receiver resolves once the last of these answers is written.
     pub(super) fn refuse_asked(&mut self) -> Option<oneshot::Receiver<()>> {
@@ -423,15 +437,18 @@ impl Connection<'_> {
         last
     }
 
-    /// Pass a result on. An error ends the process, so what waits is refused
-    /// and written out first.
-    pub(super) async fn or_refuse<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err()
-            && let Some(written) = self.refuse_asked()
-        {
+    /// The session failed and its process ends. Nothing is granted any more,
+    /// then what waits is refused and written out.
+    pub(super) async fn abandon(&mut self) {
+        self.events.stop_grants(u64::MAX);
+        let written = self.refuse_asked();
+        #[cfg(debug_assertions)]
+        if let Some(directory) = crate::hooks::exit_gate_directory("codex-approval-write") {
+            let _ = crate::hooks::touch(&directory.join("abandoned"));
+        }
+        if let Some(written) = written {
             let _ = tokio::time::timeout(LAST_WRITE, written).await;
         }
-        result
     }
 
     /// Fail the session for a sub-agent request that full access must not ask.
