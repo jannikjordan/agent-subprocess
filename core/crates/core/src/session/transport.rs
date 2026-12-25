@@ -913,6 +913,7 @@ mod tests {
                     turn: 1,
                     request: "native".into(),
                     item: None,
+                    owner: None,
                 },
                 preview: json!({"kind":"tool","preview_complete":true,"decisions":["allow","deny"],
                     "action":{"tool":"Write","input":{},"paths":[]}}),

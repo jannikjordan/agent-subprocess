@@ -55,7 +55,7 @@ impl Fixture {
         let mut frame =
             json!({"subtype":"can_use_tool","tool_name":tool,"tool_use_id":"item","input":input});
         let mut approval =
-            super::super::codec::Approval::new(1, 1, "request", &mut frame, tool).unwrap();
+            super::super::codec::Approval::new(1, 1, "request", None, &mut frame, tool).unwrap();
         approval.qualify(&self.context());
         approval
     }
@@ -451,7 +451,7 @@ fn native_envelope_and_excluded_tool_mutations_remove_positive() {
             _ => unreachable!(),
         }
         let mut approval =
-            super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write").unwrap();
+            super::super::codec::Approval::new(1, 1, "request", None, &mut frame, "Write").unwrap();
         approval.qualify(&f.context());
         assert!(!offered(approval), "{mutation}");
     }
@@ -513,7 +513,7 @@ fn synthetic_fake_cli_observes_one_use_reply_and_effect_controls() {
             .unwrap();
         let mut native: Value = serde_json::from_str(&line).unwrap();
         let mut approval =
-            super::super::codec::Approval::new(1, 1, "request", &mut native, tool).unwrap();
+            super::super::codec::Approval::new(1, 1, "request", None, &mut native, tool).unwrap();
         approval.qualify(&f.context());
         approval.request.restrict_policy("auto_approve");
         let reply = if approval.request.preview["decisions"]
@@ -563,7 +563,7 @@ fn observed_metadata_is_ignored_and_blocked_targets_constrain_qualification() {
             frame[key] = value.clone();
         }
         let mut approval =
-            super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write").unwrap();
+            super::super::codec::Approval::new(1, 1, "request", None, &mut frame, "Write").unwrap();
         approval.qualify(&f.context());
         let response =
             super::super::codec::reply(approval.input.as_deref(), &grant(&approval.request));
@@ -584,7 +584,7 @@ fn observed_metadata_is_ignored_and_blocked_targets_constrain_qualification() {
             let mut frame = base.clone();
             frame[key] = blocked;
             let mut approval =
-                super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write").unwrap();
+                super::super::codec::Approval::new(1, 1, "request", None, &mut frame, "Write").unwrap();
             approval.qualify(&f.context());
             assert_eq!(offered(approval), expected, "{key}");
         }
@@ -593,7 +593,7 @@ fn observed_metadata_is_ignored_and_blocked_targets_constrain_qualification() {
         for value in [Value::Null, json!(true), json!([]), json!(17)] {
             let mut frame = base.clone();
             frame[key] = value;
-            let eligible = super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write")
+            let eligible = super::super::codec::Approval::new(1, 1, "request", None, &mut frame, "Write")
                 .map(|mut a| {
                     a.qualify(&f.context());
                     offered(a)

@@ -176,9 +176,14 @@
         "request_id": {
           "description": "Opaque, core-assigned, bound to one provider request in one provider process.",
           "$ref": "#/$defs/approval_request_id"
-        }
+        },
+        "agent_id": {"$ref": "#/$defs/agent_id"}
       },
       "allOf": [{"$ref": "#/$defs/approval"}]
+    },
+    "agent_id": {
+      "description": "Core-assigned. The sub-agent that asks; absent for the main agent. Only for a session opened with agent_approvals.",
+      "$ref": "common.schema.json#/$defs/wire_id"
     },
     "approval_request_id": {
       "$ref": "common.schema.json#/$defs/wire_id",
@@ -318,7 +323,8 @@
         "decision": {
           "description": "The decision sent to the provider, or null when none was sent.",
           "oneOf": [{"type": "null"}, {"$ref": "#/$defs/decision"}]
-        }
+        },
+        "agent_id": {"$ref": "#/$defs/agent_id"}
       }
     },
     "plan": {

@@ -910,6 +910,7 @@ fn configured_scope_keeps_native_refusal_and_removes_lasting_grants() {
                 turn: 1,
                 request: "scope".into(),
                 item: None,
+                owner: None,
             },
             credit: None,
             preview: json!({"kind":"tool","preview_complete":!unsafe_scope,"_automatic_scope":!unsafe_scope,

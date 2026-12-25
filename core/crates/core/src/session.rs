@@ -1,5 +1,6 @@
 //! Interactive session lifecycle shared by provider adapters.
 
+pub(crate) mod agents;
 pub(crate) mod approval;
 pub(crate) mod one_turn;
 #[cfg(debug_assertions)]
@@ -56,6 +57,7 @@ pub(crate) struct OpenSession {
     idle: Option<f64>,
     approval_timeout: Option<f64>,
     approval_policy: Option<String>,
+    pub(crate) child_requests: agents::ChildRequests,
     /// The app server of an app-only session.
     app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
@@ -263,6 +265,12 @@ impl OpenSession {
             turn: seconds(&frame, "turn_deadline_seconds")?,
             idle: seconds(&frame, "idle_close_seconds")?,
             approval_timeout: seconds(&frame, "approval_timeout_seconds")?,
+            child_requests: match frame.get("agent_approvals") {
+                None | Some(Value::Bool(false)) => agents::ChildRequests::AsBefore,
+                Some(Value::Bool(true)) if approval_policy.is_some() => agents::ChildRequests::Named,
+                Some(Value::Bool(true)) => agents::ChildRequests::Detached,
+                Some(_) => return Err(invalid()),
+            },
             approval_policy,
             app_tools: app_tools.map(Arc::new),
         })
@@ -290,6 +298,8 @@ pub(crate) enum ProviderEvent {
     LateUsage(u64, Value),
     RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
+    /// The agent registry changed; the driver reads it again.
+    AgentsChanged,
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
     Approval(approval::Request),
@@ -323,13 +333,32 @@ pub(crate) enum Replacement {
 }
 
 // The adapter serializes native request publication, dispatch and input cutoff.
+/// Cancel ends one Codex sub-agent. Claude's interrupt stops the whole tree.
+fn cancels_one(provider: Option<Provider>, key: &approval::Key) -> bool {
+    provider == Some(Provider::Codex) && key.owner.is_some()
+}
+
+/// The limit of one provider control step that starts now.
+pub(crate) fn control_deadline(stage: &str) -> Instant {
+    Instant::now() + crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
+}
+
 struct ProviderState {
     live: Vec<approval::Live>,
     policy: Option<String>,
     approvals_changed: watch::Sender<()>,
     writing: Option<WritingApproval>,
     next_instance: u64,
-    grants_closed_through: u64,
+    /// The latest user turn sent to the CLI.
+    turns: u64,
+    /// The last user turn that ended. One runs at a time, so it and every
+    /// earlier one grant nothing.
+    ended_turn: u64,
+    /// Nothing is granted any more.
+    revoked: bool,
+    /// Which CLI it is: a Codex cancel ends one sub-agent only.
+    provider: Option<Provider>,
+    agents: agents::Agents,
     app_turn_deadline: Option<(u64, Instant)>,
     connected: bool,
     draining: bool,
@@ -346,7 +375,11 @@ impl Default for ProviderState {
             approvals_changed: watch::channel(()).0,
             writing: None,
             next_instance: 0,
-            grants_closed_through: 0,
+            turns: 0,
+            ended_turn: 0,
+            revoked: false,
+            provider: None,
+            agents: agents::Agents::default(),
             app_turn_deadline: None,
             connected: true,
             draining: false,
@@ -358,9 +391,54 @@ impl Default for ProviderState {
 }
 
 impl ProviderState {
+    /// End what the user turn grants. `u64::MAX` revokes every grant.
     fn stop_grants(&mut self, turn: u64) {
-        self.grants_closed_through = self.grants_closed_through.max(turn);
+        if turn == u64::MAX {
+            self.revoked = true;
+        } else {
+            self.ended_turn = self.ended_turn.max(turn);
+        }
         self.approvals_changed.send_replace(());
+    }
+
+    fn turn_closed(&self, turn: u64) -> bool {
+        self.revoked || turn != u64::MAX && turn <= self.ended_turn
+    }
+
+    /// An ended user turn grants nothing. A sub-agent's own request lasts as
+    /// long as its execution may be granted something.
+    fn closed(&self, key: &approval::Key) -> bool {
+        match key.owner.as_ref().filter(|owner| owner.detached) {
+            Some(owner) => self.revoked || !self.agents.authorizes(owner.serial),
+            None => self.turn_closed(key.turn),
+        }
+    }
+
+    /// A reply could not be written. A sub-agent's own request closes no turn.
+    fn stop_turn_grants(&mut self, key: &approval::Key) {
+        if key.detached() {
+            self.approvals_changed.send_replace(());
+        } else {
+            self.stop_grants(key.turn);
+        }
+    }
+
+    /// Revoke every sub-agent of the turns so far, also those reported later.
+    fn revoke_agents(&mut self) {
+        if !self.agents.stopped(self.turns) {
+            self.agents.stop(self.turns);
+            self.approvals_changed.send_replace(());
+        }
+    }
+
+    /// A cancel or an accepted plan is about to reach the CLI: revoke what it
+    /// ends before another reply can be written.
+    fn end_authority(&mut self, key: &approval::Key) {
+        match &key.owner {
+            Some(owner) if cancels_one(self.provider, key) => self.agents.revoke(owner.serial),
+            _ => self.revoke_agents(),
+        }
+        self.stop_turn_grants(key);
     }
 
     fn check_replacement(&self, matches: impl Fn(&approval::Key) -> bool) -> Result<()> {
@@ -604,7 +682,7 @@ impl ProviderEvents {
                             } else if expired {
                                 "timed_out"
                             } else if dispatch.reason == "answered"
-                                && (reply.key.turn <= state.grants_closed_through
+                                && (state.closed(&reply.key)
                                     || !state.live[index].accepts(reply))
                             {
                                 "turn_ended"
@@ -655,7 +733,7 @@ impl ProviderEvents {
                             };
                             if let Err(failure) = written {
                                 state.live.swap_remove(index);
-                                state.stop_grants(reply.key.turn);
+                                state.stop_turn_grants(&reply.key);
                                 state.approvals_changed.send_replace(());
                                 return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
                             }
@@ -667,7 +745,7 @@ impl ProviderEvents {
                             if reply.decision == "cancel" || next_mode.is_some() {
                                 // Freeze the old turn before another reply can reach stdin.
                                 // The reopen still requires the completed write receipt.
-                                state.stop_grants(reply.key.turn);
+                                state.end_authority(&reply.key);
                             }
                             if let Some(mode) = next_mode {
                                 Outcome::PlanAccepted(mode)
@@ -746,7 +824,7 @@ impl ProviderEvents {
             let mut state = self.gate.lock().unwrap();
             let replacement = state.writing.take().and_then(|write| write.replacement);
             if result.is_err() {
-                state.stop_grants(dispatch.reply.key.turn);
+                state.stop_turn_grants(&dispatch.reply.key);
                 outcome = if replacement.is_some() {
                     Outcome::Replaced
                 } else {
@@ -778,14 +856,54 @@ impl ProviderEvents {
         generation: u64,
         matches: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>> {
-        let (withdrawn, _) = self.withdraw_matching(generation, matches, false).await?;
+        let by_request = |key: &approval::Key| matches(&key.request);
+        let (withdrawn, _) = self
+            .withdraw_selected(generation, |_| by_request, false)
+            .await?;
+        Ok(withdrawn)
+    }
+
+    /// Change the agent registry under the same gate as approval writes.
+    pub(crate) fn agents<T>(&self, change: impl FnOnce(&mut agents::Agents) -> T) -> T {
+        change(&mut self.gate.lock().unwrap().agents)
+    }
+
+    /// Report whether records wait that may still start an execution.
+    pub(crate) async fn unresolved(&self, unresolved: bool) -> Result<()> {
+        let changed = std::mem::replace(
+            &mut self.gate.lock().unwrap().agents.unresolved,
+            unresolved,
+        ) != unresolved;
+        if changed {
+            self.send(ProviderEvent::AgentsChanged).await?;
+        }
+        Ok(())
+    }
+
+    /// Every change of an execution passes here: the registry changes and the
+    /// requests of the execution it ended leave the write gate in one step.
+    pub(crate) async fn settle(
+        &self,
+        generation: u64,
+        change: impl FnOnce(&mut agents::Agents) -> Option<u64>,
+    ) -> Result<Vec<String>> {
+        let select = |state: &mut ProviderState| {
+            let ended = change(&mut state.agents);
+            move |key: &approval::Key| {
+                key.owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.detached && Some(owner.serial) == ended)
+            }
+        };
+        let (withdrawn, _) = self.withdraw_selected(generation, select, false).await?;
+        self.send(ProviderEvent::AgentsChanged).await?;
         Ok(withdrawn)
     }
 
     /// Retire an earlier native ID and wait for any submitted write's receipt.
     pub(crate) async fn replace_request(&self, generation: u64, id: &str) -> Result<Replacement> {
         let (withdrawn, delivered) = self
-            .withdraw_matching(generation, |request| request == id, true)
+            .withdraw_selected(generation, |_| |key: &approval::Key| key.request == id, true)
             .await?;
         Ok(if delivered {
             Replacement::Delivered
@@ -796,17 +914,17 @@ impl ProviderEvents {
         })
     }
 
-    async fn withdraw_matching(
+    async fn withdraw_selected<M: Fn(&approval::Key) -> bool>(
         &self,
         generation: u64,
-        matches: impl Fn(&str) -> bool,
+        select: impl FnOnce(&mut ProviderState) -> M,
         replacing: bool,
     ) -> Result<(Vec<String>, bool)> {
         let (withdrawn, replacement) = {
             let mut state = self.gate.lock().unwrap();
+            let matches = select(&mut state);
             let writing = state.writing.as_ref().map(|write| write.instance);
-            let matched =
-                |key: &approval::Key| key.generation == generation && matches(&key.request);
+            let matched = |key: &approval::Key| key.generation == generation && matches(key);
             let in_flight = replacing
                 && state
                     .live
@@ -871,7 +989,7 @@ impl ProviderEvents {
             let blocked = state.draining
                 || state.input_closed
                 || turn.is_some_and(|turn| {
-                    turn <= state.grants_closed_through
+                    state.turn_closed(turn)
                         || state.app_turn_deadline.is_some_and(|(active, by)| {
                             turn == active && Instant::now() >= by
                         })
@@ -892,7 +1010,7 @@ impl ProviderEvents {
     }
 
     pub(crate) fn grants_stopped(&self, turn: u64) -> bool {
-        turn <= self.gate.lock().unwrap().grants_closed_through
+        self.gate.lock().unwrap().turn_closed(turn)
     }
 
     pub(crate) fn approval_changes(&self) -> watch::Receiver<()> {
@@ -1147,6 +1265,7 @@ async fn run_open(
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState {
                 policy: request.approval_policy.clone(),
+                provider: Some(id.provider),
                 ..ProviderState::default()
             }));
             let mut transport = adapter.start(
@@ -1375,6 +1494,10 @@ struct Session<'a> {
     turn: Option<Turn>,
     turn_count: u64,
     interrupt: Option<Interrupt>,
+    /// The registry's state at the last read under the gate.
+    agents_running: bool,
+    /// Limit for a stopped sub-agent that no pending interrupt covers.
+    agent_stop_by: Option<Instant>,
     native_id: Value,
     startup: Option<Instant>,
     startup_controls: HashMap<u64, Instant>,
@@ -1384,6 +1507,13 @@ struct Session<'a> {
     approval_count: u64,
     approval_scope: u64,
     backlog: bool,
+}
+
+/// Name the sub-agent that an approval event belongs to.
+fn name_agent(data: &mut Value, key: &approval::Key) {
+    if let Some(owner) = &key.owner {
+        data["agent_id"] = json!(owner.agent_id);
+    }
 }
 
 fn provider_exit() -> Failure {
@@ -1528,6 +1658,8 @@ impl<'a> Session<'a> {
             turn: None,
             turn_count: 0,
             interrupt: None,
+            agents_running: false,
+            agent_stop_by: None,
             native_id: Value::Null,
             startup: Some(startup),
             startup_controls: HashMap::new(),
@@ -1614,6 +1746,7 @@ impl<'a> Session<'a> {
                 interrupt,
                 startup_reply,
                 approval,
+                self.agent_stop_by,
             ]
             .into_iter()
             .flatten()
@@ -1637,7 +1770,7 @@ impl<'a> Session<'a> {
                     if deadline == credit { return Err(event_backlog()); }
                     if deadline == credit_poll { continue; }
                     if deadline == self.startup { return Err(startup_timeout()); }
-                    if deadline == interrupt || deadline == startup_reply {
+                    if deadline == interrupt || deadline == startup_reply || deadline == self.agent_stop_by {
                         return Err(Failure::new("provider_error", "A provider control request timed out."));
                     }
                     if deadline == self.idle {
@@ -1781,8 +1914,14 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             "interrupt" => {
-                if self.request.app_tools.is_some() && let Some(turn) = &self.turn {
-                    self.gate.lock().unwrap().stop_grants(turn.id);
+                {
+                    let mut state = self.gate.lock().unwrap();
+                    if self.request.app_tools.is_some() && let Some(turn) = &self.turn {
+                        state.stop_grants(turn.id);
+                    }
+                    // Executions reported after this command are stopped too.
+                    state.revoke_agents();
+                    self.agents_running = state.agents.busy();
                 }
                 return self.interrupt(Some(command));
             }
@@ -1855,6 +1994,7 @@ impl<'a> Session<'a> {
             return;
         };
         let id = self.turn_count + 1;
+        state.turns = id;
         let deadline = self.request.turn.map(|seconds| deadline_after(seconds, Instant::now()));
         if self.request.app_tools.is_some() {
             state.app_turn_deadline = deadline.map(|by| (id, by));
@@ -1883,6 +2023,7 @@ impl<'a> Session<'a> {
     fn reset_idle(&mut self) {
         self.idle = (self.startup.is_none()
             && self.turn.is_none()
+            && !self.agents_running
             && self.pending_mode.is_none()
             && self.pending_title.is_none()
             && !self.closing)
@@ -1900,19 +2041,24 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Stop the whole tree: the running turn and every running sub-agent.
     fn interrupt(&mut self, command: Option<Command>) -> Result<()> {
-        let Some(turn) = self.turn.as_mut() else {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.deadline = None;
+        } else {
             self.reject_send(&Failure::new(
                 "cancelled",
                 "The send was interrupted before dispatch.",
             ));
-            if let Some(command) = command {
-                self.result(command, None);
+            if !self.agents_running {
+                if let Some(command) = command {
+                    self.result(command, None);
+                }
+                self.reset_idle();
+                return Ok(());
             }
-            self.reset_idle();
-            return Ok(());
-        };
-        turn.deadline = None;
+            self.idle = None;
+        }
         if self.interrupt.is_none() {
             self.deny(
                 if self.closing {
@@ -2031,9 +2177,11 @@ impl<'a> Session<'a> {
         !self.closing
             && self.startup.is_none()
             && if self.pending_mode.is_some() {
-                self.approvals.is_empty()
+                self.approvals.is_empty() && !self.agents_running && self.interrupt.is_none()
             } else {
                 (self.pending_send.is_some()
+                    // A new turn waits until a stop has reached every sub-agent.
+                    && self.interrupt.is_none()
                     && (self.title_control != TitleControl::Prompt || self.pending_title.is_none()))
                     || self
                         .pending_title
@@ -2052,9 +2200,26 @@ impl<'a> Session<'a> {
         let mut state = gate.lock().unwrap();
         if self.closing && !state.draining {
             state.draining = true;
-            state.approvals_changed.send_replace(());
+            state.revoke_agents();
             self.buffered_at_drain =
                 events.len() + usize::from(self.staged_provider_event.is_some());
+        }
+        // A start that still waits may belong to the stopped turn.
+        let late = state.agents.unresolved && state.agents.stopped(state.turns);
+        let stopping =
+            self.interrupt.is_none() && (state.agents.stopping() || late) && !self.closing;
+        self.agent_stop_by = stopping.then(|| {
+            self.agent_stop_by
+                .unwrap_or_else(|| control_deadline(hook_label!("session-agent-stop")))
+        });
+        let running = state.agents.busy();
+        if running != self.agents_running {
+            self.agents_running = running;
+            if running {
+                self.idle = None;
+            } else {
+                self.reset_idle();
+            }
         }
         let stop = self.stop.clone();
         let outcome = stop.with_reason(|stop| {
@@ -2075,13 +2240,28 @@ impl<'a> Session<'a> {
         if self.request.app_tools.is_some()
             && self.interrupt.is_some()
             && let Some(turn) = &self.turn
-            && turn.id > state.grants_closed_through
+            && !state.turn_closed(turn.id)
         {
             state.stop_grants(turn.id);
         }
         let outcome = outcome.and(self.finish_turn());
         if outcome.is_err() && !self.closing {
             return outcome;
+        }
+        // A mode change restarts the CLI, so running sub-agents stop first.
+        if self.pending_mode.is_some()
+            && self.agents_running
+            && self.interrupt.is_none()
+            && !self.closing
+        {
+            self.interrupt(None)?;
+        }
+        if self.interrupt.is_some() {
+            state.revoke_agents();
+            if self.turn.is_none() && !self.agents_running {
+                self.resolve_interrupt(None);
+                self.reset_idle();
+            }
         }
 
         let control = self.control.clone();
@@ -2091,12 +2271,11 @@ impl<'a> Session<'a> {
             .all(|approval| approval.in_flight || approval.terminal.is_none())
             && let Ok(permit) = control.try_reserve()
         {
-            if let Some(interrupt) = self.interrupt.as_mut().filter(|interrupt| !interrupt.sent)
-                && let Some(turn) = &self.turn
-            {
-                permit.send(Control::Interrupt(turn.id));
-                if self.request.app_tools.is_none() {
-                    state.stop_grants(turn.id);
+            if let Some(interrupt) = self.interrupt.as_mut().filter(|interrupt| !interrupt.sent) {
+                let turn = self.turn.as_ref().map(|turn| turn.id);
+                permit.send(Control::Interrupt(turn.unwrap_or(self.turn_count)));
+                if let Some(turn) = turn.filter(|_| self.request.app_tools.is_none()) {
+                    state.stop_grants(turn);
                 }
                 interrupt.sent = true;
             } else if self.closing
@@ -2325,7 +2504,7 @@ impl<'a> Session<'a> {
                     self.interrupt_ack = true;
                     self.resolve_interrupt(None);
                 }
-                self.deny("turn_ended", |_| true);
+                self.deny("turn_ended", |pending| !pending.request.key.detached());
                 let (outcome, error) = if self.backlog {
                     ("failed", Some(event_backlog()))
                 } else {
@@ -2387,7 +2566,7 @@ impl<'a> Session<'a> {
     }
 
     fn fail_turn_for_backlog(&mut self) -> Result<()> {
-        self.backlog = true;
+        self.backlog = self.turn.is_some();
         self.interrupt(None)
     }
 
@@ -2400,6 +2579,7 @@ impl<'a> Session<'a> {
             self.resolve_approval(index, approval::Outcome::Replaced);
         }
         let turn = request.key.turn;
+        let detached = request.key.detached();
         let mut pending = approval::Pending {
             visible: None,
             deadline: self
@@ -2414,7 +2594,8 @@ impl<'a> Session<'a> {
         if self.closing
             || self.startup.is_some()
             || self.interrupt.is_some()
-            || !self.is_active_turn(turn)
+            || !detached && !self.is_active_turn(turn)
+            || detached && self.pending_mode.is_some()
             || self
                 .turn
                 .as_ref()
@@ -2455,6 +2636,7 @@ impl<'a> Session<'a> {
         let mut frame = pending.request.preview.clone();
         frame.as_object_mut().unwrap().remove("_automatic_scope");
         frame["request_id"] = json!(id);
+        name_agent(&mut frame, &pending.request.key);
         let frame = self.event_frame("approval_request", Some(turn), frame);
         if let Some(slot) = self.writer.approval_slot() {
             if self.writer.session_event(frame, SessionCapacity::Event) {
@@ -2613,17 +2795,22 @@ impl<'a> Session<'a> {
             ),
         };
         if let Some((id, slot)) = pending.visible {
+            let mut data = json!({"request_id": id, "reason": reason, "decision": decision});
+            name_agent(&mut data, &pending.request.key);
             self.emit(
                 "approval_resolved",
                 Some(pending.request.key.turn),
-                json!({"request_id": id, "reason": reason, "decision": decision}),
+                data,
                 SessionCapacity::ApprovalEnd(slot),
             );
         }
         if let Some((command, _)) = pending.answer {
             self.result(command, error.as_ref());
         }
-        if decision.as_deref() == Some("cancel") {
+        // Cancel ends one Codex sub-agent. Claude's interrupt stops the whole tree.
+        if decision.as_deref() == Some("cancel")
+            && !cancels_one(Some(self.id.provider), &pending.request.key)
+        {
             let _ = self.interrupt(None);
         }
     }
@@ -2637,7 +2824,8 @@ impl<'a> Session<'a> {
     }
 
     fn finish_turn(&mut self) -> Result<()> {
-        if self.approvals.is_empty()
+        // A turn waits for its own requests, not for those of running sub-agents.
+        if self.approvals.iter().all(|pending| pending.request.key.detached())
             && let Some(turn) = &mut self.turn
             && let Some(end) = turn.end.take()
         {
@@ -2661,6 +2849,10 @@ impl<'a> Session<'a> {
     }
 
     fn resolve_interrupt(&mut self, error: Option<&Failure>) {
+        // The stop stays pending, with its limit, until every sub-agent ended.
+        if self.agents_running && !self.closing {
+            return;
+        }
         if let Some(interrupt) = self.interrupt.take() {
             for command in interrupt.commands {
                 self.result(command, error);
@@ -2834,6 +3026,7 @@ mod tests {
             turn: app_tools.as_ref().map(|_| 5.0),
             approval_timeout: None,
             approval_policy: policy.map(str::to_owned),
+            child_requests: agents::ChildRequests::Detached,
             app_tools,
             idle: None,
         };
@@ -3268,6 +3461,127 @@ mod tests {
         }
     }
 
+    /// Publish one request of user turn 1, of the main agent or of a child's
+    /// execution, and queue its grant.
+    async fn queued_grant(
+        session: &mut Session<'_>,
+        controls: &mut mpsc::Receiver<Control>,
+        provider: &ProviderEvents,
+        events: &mut mpsc::Receiver<ProviderEvent>,
+        detached: Option<bool>,
+        grant: &str,
+    ) -> approval::Dispatch {
+        let (_, close) = watch::channel(None);
+        let mut native = request("native");
+        if let Some(detached) = detached {
+            native.key.owner = provider.agents(|agents| {
+                assert!(agents.enter("child", agents::Parent::Main, 1));
+                agents.start("child", "one", 1);
+                agents.owner("child", detached)
+            });
+        }
+        approval::qualify_test(&mut native);
+        provider
+            .send(ProviderEvent::Approval(native))
+            .await
+            .unwrap();
+        session.pump(events, &close, false).unwrap();
+        let card = session.writer.take_session_event().unwrap();
+        session
+            .approval_reply(
+                Command {
+                    id: "reply".into(),
+                    result: session.writer.reserve_command_slot(),
+                },
+                json!({"request_id":card["data"]["request_id"],"decision":grant})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        session.pump(events, &close, false).unwrap();
+        let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+            panic!("expected a queued reply");
+        };
+        dispatch
+    }
+
+    #[test]
+    fn a_reply_is_written_only_while_its_owner_may_be_granted_something() {
+        // (policy, the request's owner, change before the write, grant written)
+        let mut rows = vec![
+            (None, Some(true), "nothing", true),
+            (None, Some(true), "user turn ends", true),
+            (None, Some(true), "execution ends", false),
+            (None, Some(true), "execution replaced", false),
+            (None, Some(true), "stop", false),
+        ];
+        // The automatic policies decide the same for the main agent's request
+        // and, with the new negotiation, for a child's.
+        for policy in ["auto_approve", "auto_deny"] {
+            for owner in [None, Some(false)] {
+                for (change, open) in [
+                    ("nothing", true),
+                    ("execution ends", true),
+                    ("user turn ends", false),
+                ] {
+                    // A refusal is written whatever happens to the turn.
+                    rows.push((Some(policy), owner, change, open || policy == "auto_deny"));
+                }
+            }
+        }
+        for (policy, owner, change, granted) in rows {
+            let grant = if policy == Some("auto_deny") {
+                "deny"
+            } else {
+                "allow"
+            };
+            with_policy_turn(
+                policy,
+                |mut session, mut controls, provider, mut events, _| {
+                    runtime().block_on(async {
+                        let dispatch = queued_grant(
+                            &mut session,
+                            &mut controls,
+                            &provider,
+                            &mut events,
+                            owner,
+                            grant,
+                        )
+                        .await;
+                        match change {
+                            "user turn ends" => provider.stop_grants(1),
+                            "execution ends" => {
+                                provider
+                                    .settle(1, |agents| agents.end("child", "one"))
+                                    .await
+                                    .unwrap();
+                            }
+                            "execution replaced" => {
+                                provider
+                                    .settle(1, |agents| {
+                                        agents.start("child", "two", 1).flatten()
+                                    })
+                                    .await
+                                    .unwrap();
+                            }
+                            "stop" => provider.agents(|agents| agents.stop(1)),
+                            _ => {}
+                        }
+                        let mut written = false;
+                        provider
+                            .dispatch(dispatch, |reply| {
+                                written = reply.decision == grant;
+                                Ok(())
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(written, granted, "{policy:?} {owner:?} {change}");
+                    });
+                },
+            );
+        }
+    }
+
     #[test]
     fn policy_rejects_elevated_switch_before_native_control() {
         for policy in ["auto_approve", "auto_deny"] {
@@ -3519,6 +3833,7 @@ mod tests {
                 turn: 1,
                 request: name.into(),
                 item: None,
+                owner: None,
             },
             credit: None,
             preview: json!({"kind":"tool","preview_complete":true,

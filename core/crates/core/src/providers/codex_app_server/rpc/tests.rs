@@ -490,6 +490,7 @@ async fn queue_file_approval(
                 turn: 1,
                 request: "native".into(),
                 item: None,
+                owner: None,
             },
             preview: json!({"kind":"file_change","preview_complete":true,"decisions":["accept","decline"],
                 "action":{"changes":[{"path":"notes","kind":"update","diff":"patch"}],"grant_root":null}}),
@@ -515,6 +516,7 @@ async fn queue_file_approval(
                 deadline,
             },
             Some(Pending {
+                thread: None,
                 id,
                 kind: Kind::File,
                 item: "item-1".into(),
