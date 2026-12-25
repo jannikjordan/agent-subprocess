@@ -46,12 +46,14 @@ fn base64(data: &[u8]) -> String {
     text
 }
 
+fn conformance_case(name: &str) -> Value {
+    let path = common::repository().join(format!("protocol/conformance/cases/errors/{name}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
 /// The App Server script of the conformance case, answering with `result`.
 fn image_server(result: Value) -> Value {
-    let case = common::repository()
-        .join("protocol/conformance/cases/errors/native_tools_codex_image_open.json");
-    let case: Value = serde_json::from_slice(&std::fs::read(case).unwrap()).unwrap();
-    let mut fake = case["fake"]["codex"].clone();
+    let mut fake = conformance_case("native_tools_codex_image_open")["fake"]["codex"].clone();
     for step in fake["session"]["script"].as_array_mut().unwrap() {
         if step["send"]["params"]["item"]["type"] == "imageGeneration" {
             let mut send = step["send"].clone();
@@ -128,6 +130,24 @@ fn a_large_image_passes_the_validator_and_is_published_unchanged() {
     assert_eq!(result["status"], "succeeded", "{result}");
     let path = result["artifacts"][0]["path"].as_str().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), image);
+}
+
+/// The next image is made from the last one, content credentials included.
+#[test]
+fn a_published_image_is_taken_as_the_template_of_the_next_run() {
+    let case = conformance_case("native_tools_codex_image_template");
+    let first = Run::generating(case["request"]["images"][0]["data"].clone(), &[]);
+    let result = first.result();
+    let published = std::fs::read(result["artifacts"][0]["path"].as_str().unwrap()).unwrap();
+    assert!(published.windows(4).any(|name| name == b"caBX"));
+
+    // The case expects the file without that chunk in `thread/inject_items`.
+    let next = Run::start(&case["fake"]["codex"], json!({
+        "native_tools":["image_generation"], "artifact_dir":"{artifacts}",
+        "images":[{"data":base64(&published)}],
+    }), &[]);
+    let result = next.result();
+    assert_eq!(result["status"], "succeeded", "{result}");
 }
 
 #[test]
