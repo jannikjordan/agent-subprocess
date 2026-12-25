@@ -1,6 +1,5 @@
 use super::*;
-use crate::host_install::{install::changed, recipe};
-use crate::process;
+use crate::host_install::recipe;
 use fake_cli::executable::link_directory;
 
 fn arguments(provider: Provider) -> (String, Vec<String>) {
@@ -35,20 +34,6 @@ fn each_recipe_runs_one_constant_command() {
 }
 
 #[test]
-fn an_sdk_that_did_not_ask_keeps_unqualified_platform() {
-    for provider in [Provider::Claude, Provider::Codex] {
-        assert_eq!(
-            crate::host_install::unavailable(provider, false, false),
-            Some("unqualified_platform")
-        );
-        assert_ne!(
-            crate::host_install::unavailable(provider, false, true),
-            Some("unqualified_platform")
-        );
-    }
-}
-
-#[test]
 fn the_installer_environment_is_closed() {
     let account = Account {
         home: r"C:\home".into(),
@@ -66,9 +51,12 @@ fn the_installer_environment_is_closed() {
         assert_eq!(get("PATH"), Some(system_tool("").into()));
         let non_interactive = (provider == Provider::Codex).then(|| OsString::from("1"));
         assert_eq!(get("CODEX_NON_INTERACTIVE"), non_interactive);
-        for name in ["CODEX_HOME", "CODEX_INSTALL_DIR", "PSModulePath"] {
+        for name in ["CODEX_HOME", "CODEX_INSTALL_DIR"] {
             assert_eq!(get(name), None, "{name}");
         }
+        let modules = (provider == Provider::Codex)
+            .then(|| system_tool(r"WindowsPowerShell\v1.0\Modules").into_os_string());
+        assert_eq!(get("PSModulePath"), modules);
     }
 }
 
@@ -112,64 +100,6 @@ impl Installed {
     }
 }
 
-#[tokio::test]
-async fn an_existing_install_must_change_and_stay_in_place() {
-    process::start_test_spawner();
-    let installed = Installed::new();
-    let (handle, stop) = process::stop_channel();
-    let ctx = Context {
-        cwd: &installed.account.home,
-        env: verify::environment(&installed.account.home),
-        stop: &stop,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
-    for provider in [Provider::Claude, Provider::Codex] {
-        let destination = destination(provider, &installed.account);
-        destination.check_roots(&installed.account).unwrap();
-        let empty = destination
-            .fingerprint("destination-inspect", &ctx)
-            .await
-            .unwrap();
-        assert_eq!(empty, None);
-        let binary = match provider {
-            Provider::Claude => {
-                fs::write(&destination.launcher, b"MZ before").unwrap();
-                destination.launcher.clone()
-            }
-            Provider::Codex => installed.release(b"MZ before").join(r"bin\codex.exe"),
-        };
-        destination.check_roots(&installed.account).unwrap();
-        let before = destination
-            .fingerprint("destination-inspect", &ctx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(before.binary, binary);
-        let same = destination
-            .fingerprint("destination-inspect", &ctx)
-            .await
-            .unwrap();
-        assert_eq!(
-            changed(Some(&before), same).unwrap_err().code,
-            "installer_no_change"
-        );
-        fs::write(&binary, b"MZ after").unwrap();
-        let replaced = destination
-            .fingerprint("destination-inspect", &ctx)
-            .await
-            .unwrap();
-        assert!(changed(Some(&before), replaced).is_ok());
-        fs::write(&binary, b"#!script").unwrap();
-        assert!(
-            destination
-                .fingerprint("destination-inspect", &ctx)
-                .await
-                .is_err()
-        );
-    }
-    drop(handle);
-}
-
 #[test]
 fn only_codex_junctions_into_its_releases_are_accepted() {
     let installed = Installed::new();
@@ -186,6 +116,19 @@ fn only_codex_junctions_into_its_releases_are_accepted() {
     // A junction whose release is gone is what an interrupted switch leaves.
     fs::remove_dir_all(&release).unwrap();
     codex.check_roots(&installed.account).unwrap();
+    let current = installed.standalone().join("current");
+    fs::remove_dir(&current).unwrap();
+    codex.check_roots(&installed.account).unwrap();
+    // A dangling junction that names a folder elsewhere stays foreign.
+    for link in [installed.bin(), current] {
+        let gone = outside.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let _ = fs::remove_dir(&link);
+        link_directory(&link, &gone);
+        fs::remove_dir(&gone).unwrap();
+        assert!(codex.check_roots(&installed.account).is_err(), "{link:?}");
+        fs::remove_dir(&link).unwrap();
+    }
     // No other folder on the way may be a junction.
     let programs = installed.account.local.join("Programs");
     fs::remove_dir_all(&programs).unwrap();
@@ -206,4 +149,22 @@ fn a_linked_folder_or_launcher_disqualifies_claude() {
     fs::remove_dir(&bin).unwrap();
     link_directory(&bin, &outside);
     assert!(claude.check_roots(&installed.account).is_err());
+}
+
+#[test]
+fn a_remote_temporary_folder_moves_to_local_application_data() {
+    for path in [r"\\server\share\temp", r"\\?\UNC\server\share\temp"] {
+        assert!(is_unc(Path::new(path)), "{path}");
+    }
+    for path in [r"C:\temp", r"\\?\C:\temp"] {
+        assert!(!is_unc(Path::new(path)), "{path}");
+    }
+    let local = TemporaryDirectory::new().unwrap();
+    let local = platform::resolve(local.path()).unwrap();
+    let temporary = TemporaryDirectory::new().unwrap();
+    let remote = temporary.path().to_path_buf();
+    let chosen = scratch_in(Ok(temporary), &local, |path| path == remote).unwrap();
+    assert!(chosen.path().starts_with(local.join("Temp")));
+    let refused = scratch_in(TemporaryDirectory::new(), &local, |_| true);
+    assert_eq!(refused.err().unwrap().code, "installer_download_failed");
 }

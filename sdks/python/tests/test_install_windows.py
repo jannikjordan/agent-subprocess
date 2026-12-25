@@ -10,8 +10,9 @@ import os
 from pathlib import Path
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
-from _binaries import needs_debug_core
+from _binaries import needs_debug_core, real_core
 from _process_fixture import ProcessHandle
 from _scenarios import install_sidecar, read_observations, wait_for_path, wait_until, write_scenario
 from test_install_unix import InstallerFixture
@@ -144,9 +145,9 @@ class WindowsInstallTest(InstallerFixture):
         self.assertEqual(self.requests, [])
         call, = self.powershell_calls()
         self.assertEqual(call["argv"], _CODEX_ARGUMENTS)
-        self.assertEqual(call["env"], {
-            "CODEX_NON_INTERACTIVE": "1", "NoDefaultCurrentDirectoryInExePath": "1", "PSModulePath": None,
-        })
+        modules = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/Modules"
+        self.assertEqual(os.path.normcase(call["env"].pop("PSModulePath")), os.path.normcase(modules))
+        self.assertEqual(call["env"], {"CODEX_NON_INTERACTIVE": "1", "NoDefaultCurrentDirectoryInExePath": "1"})
 
     async def test_a_second_copy_first_on_path_is_a_mismatch(self):
         for provider in _PROVIDERS:
@@ -170,6 +171,81 @@ class WindowsInstallTest(InstallerFixture):
         self.assertEqual(result.error.code, "installer_verification_failed", result)
         self.assertEqual(self.powershell_calls(), [])
 
+    @contextlib.asynccontextmanager
+    async def held_install(self, provider, stage):
+        """Run an install, and yield its task while it holds at `stage`."""
+        gate = self.root / "gate"
+        gate.mkdir()
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"{stage}:{gate}"}):
+            task = asyncio.create_task(self.install(provider))
+            try:
+                self.assertTrue(await wait_for_path(gate / "exited", 20))
+                yield task
+            finally:
+                (gate / "resume").touch()
+                await task
+
+    async def test_the_downloaded_script_cannot_be_replaced(self):
+        temporary = self.root / "temp"
+        temporary.mkdir()
+        other = self.root / "other.cmd"
+        other.write_bytes(b"@exit /b 1\r\n")
+        self.offer("claude")
+        with patch.dict(os.environ, {"TMPDIR": "", "TEMP": str(temporary), "TMP": str(temporary)}):
+            async with self.held_install("claude", "installer-downloaded") as task:
+                script, = temporary.glob("provider-cli-check-*/install.cmd")
+                for change in (lambda: os.replace(other, script), lambda: script.write_bytes(b"@exit /b 1"),
+                               script.unlink, lambda: script.rename(script.with_name("aside.cmd"))):
+                    with self.assertRaises(PermissionError):
+                        change()
+        self.assertEqual(task.result().outcome, "installed", task.result())
+
+    async def test_a_junction_changed_before_the_command_runs_nothing(self):
+        import _winapi
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.offer("codex")
+        async with self.held_install("codex", "destination-inspect") as task:
+            os.rmdir(self.bin)
+            _winapi.CreateJunction(str(outside), str(self.bin))
+        self.assertEqual(task.result().error.code, "installer_verification_failed", task.result())
+        self.assertEqual(self.powershell_calls(), [])
+
+    async def core_reply(self, request):
+        """One request frame as written, as from an SDK that predates the opt-in."""
+        core = await asyncio.create_subprocess_exec(
+            str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(core.stdout.readline(), 15)
+        core.stdin.write(json.dumps(request).encode() + b"\n")
+        await core.stdin.drain()
+        frame = json.loads(await asyncio.wait_for(core.stdout.readline(), 30))
+        core.stdin.close()
+        await asyncio.wait_for(core.wait(), 15)
+        return frame
+
+    async def test_a_request_without_the_opt_in_stays_unqualified(self):
+        frame = await self.core_reply({
+            "type": "list_providers", "include_usage": False, "operation": "auth",
+            "operation_facts_v1": True, "deadline_seconds": 20,
+        })
+        for entry in frame["providers"]:
+            installer = entry["operation_facts_v1"]["install_cli"]
+            self.assertEqual((installer["reason"], installer["source"]), ("unqualified_platform", None))
+        frame = await self.core_reply({
+            "type": "install_cli", "operation_id": uuid4().hex, "provider": "codex", "deadline_seconds": 20,
+        })
+        self.assertEqual(frame["install_cli"]["error"]["reason"], "unqualified_platform")
+        self.assertEqual((self.requests, self.powershell_calls()), ([], []))
+
+    async def test_a_junction_left_by_an_interrupted_switch_is_no_obstacle(self):
+        # `bin` names its folder through `current`, as the official installer links it.
+        os.rmdir(self.home / ".codex/packages/standalone/current")
+        result = await self.install("codex")
+        self.assertEqual(result.error.code, "installer_no_change", result)
+        self.assertEqual(len(self.powershell_calls()), 1)
+
     async def test_busy_cancel_and_deadline_stop_the_tree_and_a_retry_works(self):
         for provider in _PROVIDERS:
             with self.subTest(provider=provider):
@@ -178,7 +254,7 @@ class WindowsInstallTest(InstallerFixture):
                 child = await self.paused_child(folder)
                 self.assertEqual((await self.install(provider)).error.code, "installer_busy")
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
                     await task
                 await self.assert_stopped(folder, child)
                 task = asyncio.create_task(self.install(provider, deadline=8))

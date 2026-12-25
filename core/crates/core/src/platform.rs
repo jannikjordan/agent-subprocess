@@ -560,6 +560,12 @@ impl TemporaryDirectory {
         Self::new_in(temp_bases(), true)
     }
 
+    /// Create a private directory under a base the caller chose.
+    #[cfg(windows)]
+    pub(crate) fn new_within(base: PathBuf) -> io::Result<Self> {
+        Self::new_in([base], false)
+    }
+
     /// Create a private directory under a parent the caller has verified.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn under_trusted_parent(parent: &Path) -> io::Result<Self> {
@@ -670,6 +676,16 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 /// Resolve the longest existing ancestor and keep the missing remainder.
 pub fn resolve_lenient(path: &Path) -> PathBuf {
+    resolve_ancestor(path, resolve)
+}
+
+/// Like `resolve_lenient`, but in the form `canonicalize` writes, so two
+/// results compare whatever their casing or length.
+pub fn canonical_lenient(path: &Path) -> PathBuf {
+    resolve_ancestor(path, |path| std::fs::canonicalize(path))
+}
+
+fn resolve_ancestor(path: &Path, resolve: impl Fn(&Path) -> io::Result<PathBuf>) -> PathBuf {
     let Ok(absolute) = std::path::absolute(path) else {
         return path.to_path_buf();
     };
