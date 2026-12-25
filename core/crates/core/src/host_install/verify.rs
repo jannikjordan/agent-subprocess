@@ -416,27 +416,22 @@ pub(super) struct Destination {
     pub(super) root: PathBuf,
 }
 
-/// Whether the resolved `binary` lies inside `root`. Both sides are compared as
-/// the system writes them, so casing and the `\\?\` form agree.
-pub(super) fn within_root(root: &Path, single_file: bool, binary: &Path) -> bool {
-    // A link in place of a single-file root never qualifies what it points to.
+/// The form a root is bound in for one operation. It is resolved once, so a
+/// link put in its place later cannot move what counts as inside. A single-file
+/// root keeps its own name while a link stands in its place.
+pub(super) fn bound_root(root: &Path, single_file: bool) -> PathBuf {
     let link = single_file
         && fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    let root = match (root.parent(), root.file_name()) {
+    match (root.parent(), root.file_name()) {
         (Some(parent), Some(name)) if link => platform::canonical_lenient(parent).join(name),
         _ => platform::canonical_lenient(root),
-    };
-    platform::canonical_lenient(binary).starts_with(root)
+    }
 }
 
-/// `root` with its folders resolved. A single-file root keeps its own name, so
-/// a link in its place never qualifies what it points to.
-pub(super) fn resolved_root(root: &Path, single_file: bool) -> Option<PathBuf> {
-    if single_file {
-        Some(platform::resolve(root.parent()?).ok()?.join(root.file_name()?))
-    } else {
-        platform::resolve(root).ok()
-    }
+/// Whether `binary` lies inside a bound root. Both are in the form the system
+/// writes, so casing and the `\\?\` form agree.
+pub(super) fn holds(root: &Path, binary: &Path) -> bool {
+    platform::canonical_lenient(binary).starts_with(root)
 }
 
 /// Where the official installer of `provider` keeps its binaries.
@@ -481,13 +476,8 @@ impl Destination {
             _ => {}
         }
         let binary = platform::resolve(&self.launcher).map_err(|_| destination_failure())?;
-        // Unix keeps its lexical rule, which refuses a linked root.
-        let inside = if cfg!(windows) {
-            within_root(&self.root, self.launcher == self.root, &binary)
-        } else {
-            binary.starts_with(&self.root)
-        };
-        if !inside || binary.to_str().is_none() {
+        // A Unix install leaves its root as written, which refuses a linked one.
+        if !holds(&self.root, &binary) || binary.to_str().is_none() {
             return Err(destination_failure());
         }
         let metadata = fs::symlink_metadata(&binary).map_err(|_| destination_failure())?;
@@ -558,12 +548,48 @@ mod tests {
         let (package, launcher) = (home.join("package"), home.join("claude.exe"));
         fs::write(&package, b"MZ").unwrap();
         std::os::unix::fs::symlink(&package, &launcher).unwrap();
-        let root = resolved_root(&launcher, true).unwrap();
+        let root = bound_root(&launcher, true);
         let resolved = || platform::resolve(&launcher).unwrap();
-        assert!(!within_root(&root, true, &resolved()));
+        assert!(!holds(&root, &resolved()));
         fs::remove_file(&launcher).unwrap();
         fs::write(&launcher, b"MZ").unwrap();
-        assert!(within_root(&root, true, &resolved()));
+        assert!(holds(&root, &resolved()));
+    }
+
+    #[test]
+    fn a_releases_folder_replaced_by_a_link_is_refused() {
+        let home = platform::TemporaryDirectory::new().unwrap();
+        let home = platform::resolve(home.path()).unwrap();
+        let (releases, elsewhere) = (home.join("releases"), home.join("elsewhere"));
+        for folder in [&releases, &elsewhere] {
+            fs::create_dir(folder).unwrap();
+            write_native(&folder.join("codex.exe"));
+        }
+        let destination = Destination {
+            launcher: releases.join("codex.exe"),
+            root: bound_root(&releases, false),
+        };
+        assert!(destination.binary().unwrap().is_some());
+        fs::rename(&releases, home.join("aside")).unwrap();
+        fake_cli::executable::link_directory(&releases, &elsewhere);
+        assert!(destination.binary().is_err());
+    }
+
+    /// A file that passes as a native binary of this system.
+    fn write_native(path: &Path) {
+        let magic: &[u8] = if cfg!(windows) {
+            b"MZ\0\0"
+        } else if cfg!(target_os = "macos") {
+            &[0xcf, 0xfa, 0xed, 0xfe]
+        } else {
+            b"\x7fELF"
+        };
+        fs::write(path, magic).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[cfg(windows)]
@@ -589,9 +615,11 @@ mod tests {
             let binary = home.join(binary);
             fs::create_dir_all(binary.parent().unwrap()).unwrap();
             fs::write(&binary, b"MZ").unwrap();
+            let launcher = home.join(launcher);
+            let root = home.join(root);
             let destination = Destination {
-                launcher: home.join(launcher),
-                root: home.join(root),
+                root: bound_root(&root, root == launcher),
+                launcher,
             };
             assert!(destination.binary().unwrap().is_some(), "{binary:?}");
         }
@@ -619,9 +647,8 @@ mod tests {
             fs::write(bin.join(name), b"MZ").unwrap();
         }
         let root = official_root(Provider::Claude, home.path(), &home.path().join(".codex"));
-        let root = resolved_root(&root, true).unwrap();
-        let resolved = |name: &str| platform::resolve(&bin.join(name)).unwrap();
-        assert!(resolved("claude.exe").starts_with(&root));
-        assert!(!resolved("other.exe").starts_with(&root));
+        let root = bound_root(&root, true);
+        assert!(holds(&root, &bin.join("claude.exe")));
+        assert!(!holds(&root, &bin.join("other.exe")));
     }
 }

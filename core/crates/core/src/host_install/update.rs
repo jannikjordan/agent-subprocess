@@ -356,8 +356,8 @@ impl Operation<'_> {
         let root = verify::official_root(self.provider, &account.home, &account.store);
         let binary = selected.binary.clone();
         self.bounded("update-root", move || {
-            Ok(verify::resolved_root(&root, single_file)
-                .filter(|root| verify::within_root(root, single_file, &binary)))
+            let root = verify::bound_root(&root, single_file);
+            Ok(verify::holds(&root, &binary).then_some(root))
         })
         .await
     }
