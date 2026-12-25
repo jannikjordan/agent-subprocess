@@ -1,0 +1,491 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/cli-update.schema.json",
+  "title": "Check or update an official CLI install",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "operation_id",
+    "provider",
+    "action",
+    "deadline_seconds"
+  ],
+  "properties": {
+    "type": {
+      "const": "cli_update"
+    },
+    "operation_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "action": {
+      "enum": [
+        "check",
+        "update"
+      ]
+    },
+    "deadline_seconds": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "custom_executable": {
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "maxLength": 256
+    },
+    "result": {
+      "oneOf": [
+        {
+          "title": "Official install checked",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "installed",
+            "available_version",
+            "update_available"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "checked"
+            },
+            "installed": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "available_version": {
+              "$ref": "#/$defs/version"
+            },
+            "update_available": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "title": "Channel unknown",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "installed",
+            "reason"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "checked"
+            },
+            "installed": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "reason": {
+              "const": "update_channel_unknown"
+            }
+          }
+        },
+        {
+          "title": "Other layout checked",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "installed",
+            "reason",
+            "remedy",
+            "setup_url"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "checked"
+            },
+            "installed": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "reason": {
+              "const": "package_managed_installation"
+            },
+            "remedy": {
+              "const": "manual_install"
+            },
+            "setup_url": {
+              "$ref": "install-cli.schema.json#/$defs/setup_url"
+            }
+          }
+        },
+        {
+          "title": "Version source failed",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "installed",
+            "error"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "error"
+            },
+            "installed": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "update_check_failed"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              }
+            }
+          }
+        },
+        {
+          "title": "Updated or unchanged",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "before",
+            "after"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "enum": [
+                "updated",
+                "unchanged"
+              ]
+            },
+            "before": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "after": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            }
+          }
+        },
+        {
+          "title": "Selection mismatch",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "before",
+            "after",
+            "remedy",
+            "error"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "error"
+            },
+            "before": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "after": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "selected": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "remedy": {
+              "const": "use_verified_executable"
+            },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "installer_selection_mismatch"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              }
+            }
+          }
+        },
+        {
+          "title": "Custom executable",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "remedy",
+            "setup_url",
+            "error"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "error"
+            },
+            "remedy": {
+              "const": "update_override"
+            },
+            "setup_url": {
+              "$ref": "install-cli.schema.json#/$defs/setup_url"
+            },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message",
+                "reason"
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "installer_unavailable"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "reason": {
+                  "const": "custom_executable"
+                }
+              }
+            }
+          }
+        },
+        {
+          "title": "Other layout not updated",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "remedy",
+            "setup_url",
+            "error"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "error"
+            },
+            "remedy": {
+              "const": "manual_install"
+            },
+            "setup_url": {
+              "$ref": "install-cli.schema.json#/$defs/setup_url"
+            },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message",
+                "reason"
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "installer_unavailable"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "reason": {
+                  "const": "package_managed_installation"
+                }
+              }
+            }
+          }
+        },
+        {
+          "title": "Failed before an update started",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "error"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "error"
+            },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "invalid_request",
+                    "cancelled",
+                    "timeout",
+                    "core_error",
+                    "cli_missing",
+                    "permission_denied",
+                    "provider_error",
+                    "installer_busy",
+                    "installer_verification_failed"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              }
+            }
+          }
+        },
+        {
+          "title": "Failed after an update started",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation_id",
+            "provider",
+            "outcome",
+            "before",
+            "error"
+          ],
+          "properties": {
+            "operation_id": {
+              "$ref": "common.schema.json#/$defs/run_id"
+            },
+            "provider": {
+              "$ref": "common.schema.json#/$defs/provider"
+            },
+            "outcome": {
+              "const": "error"
+            },
+            "before": {
+              "$ref": "install-cli.schema.json#/$defs/artifact"
+            },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "enum": [
+                    "cancelled",
+                    "timeout",
+                    "core_error",
+                    "installer_execution_failed",
+                    "installer_verification_failed"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

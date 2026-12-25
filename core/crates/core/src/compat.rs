@@ -106,13 +106,8 @@ struct CliVersion {
     suffix: Option<char>,
 }
 
-/// Parse the provider banner and retain the details checked by each caller.
-fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
-    let version = match provider {
-        Provider::Codex => line.strip_prefix("codex-cli "),
-        Provider::Claude => line.strip_suffix(" (Claude Code)"),
-    }?;
-    let (core, suffix) = version.split_at(version.find(['-', '+']).unwrap_or(version.len()));
+/// Exactly `X.Y.Z`, with the widest component and whether one is zero-padded.
+fn release_numbers(core: &str) -> Option<([u32; 3], usize, bool)> {
     let mut parts = core.split('.');
     let mut numbers = [0; 3];
     let mut max_component_digits = 0;
@@ -126,9 +121,37 @@ fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
         max_component_digits = max_component_digits.max(part.len());
         has_leading_zero |= part.len() > 1 && part.starts_with('0');
     }
-    if parts.next().is_some() {
-        return None;
-    }
+    parts
+        .next()
+        .is_none()
+        .then_some((numbers, max_component_digits, has_leading_zero))
+}
+
+/// Whether `text` is exactly `X.Y.Z`.
+pub(crate) fn is_release(text: &str) -> bool {
+    release_numbers(text).is_some()
+}
+
+/// Whether `available` is a newer release than the installed banner names, or
+/// None when either is not a version. A prerelease is older than its release,
+/// and build data does not count.
+pub(crate) fn is_newer_release(provider: Provider, available: &str, banner: &str) -> Option<bool> {
+    let (available, ..) = release_numbers(available)?;
+    let installed = parse_cli_version(provider, banner)?;
+    Some(
+        available > installed.numbers
+            || available == installed.numbers && installed.suffix == Some('-'),
+    )
+}
+
+/// Parse the provider banner and retain the details checked by each caller.
+fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
+    let version = match provider {
+        Provider::Codex => line.strip_prefix("codex-cli "),
+        Provider::Claude => line.strip_suffix(" (Claude Code)"),
+    }?;
+    let (core, suffix) = version.split_at(version.find(['-', '+']).unwrap_or(version.len()));
+    let (numbers, max_component_digits, has_leading_zero) = release_numbers(core)?;
     if let Some(metadata) = suffix.get(1..)
         && metadata.len() > 41
     {

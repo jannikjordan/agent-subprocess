@@ -8,6 +8,7 @@ use crate::{
 use std::ffi::OsString;
 
 pub(super) mod claude;
+pub(crate) use claude::{managed_documents, read_document};
 mod codex;
 
 struct Launch {

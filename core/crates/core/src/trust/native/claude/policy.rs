@@ -1,5 +1,6 @@
 use super::*;
 use crate::{providers::claude_session::configured::Sources, user_cli::screen::claude::parse};
+use std::io;
 
 // https://code.claude.com/docs/en/managed-settings
 // https://code.claude.com/docs/en/server-managed-settings#fetch-and-caching-behavior
@@ -69,8 +70,9 @@ fn classify(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The device and user preference files of the managed policy domain.
 #[cfg(target_os = "macos")]
-fn os_policy(screen: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
+fn preference_paths(fixture: Option<&Path>) -> Result<[PathBuf; 2]> {
     let (root, account) = if let Some(fixture) = fixture {
         (fixture.join("managed-preferences"), "worker".into())
     } else {
@@ -89,7 +91,12 @@ fn os_policy(screen: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
         return Err(MANAGED);
     }
     let domain = "com.anthropic.claudecode.plist";
-    for path in [root.join(domain), root.join(account).join(domain)] {
+    Ok([root.join(domain), root.join(account).join(domain)])
+}
+
+#[cfg(target_os = "macos")]
+fn os_policy(screen: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
+    for path in preference_paths(fixture)? {
         if let Some(bytes) = screen.read_bytes(&path).map_err(|_| MANAGED)? {
             classify(&plist_json(&bytes)?)?;
         }
@@ -148,7 +155,7 @@ fn os_policy(_: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
 }
 
 #[cfg(windows)]
-fn registry_policy(hive: windows_sys::Win32::System::Registry::HKEY) -> Result<Option<String>> {
+fn registry_settings(hive: windows_sys::Win32::System::Registry::HKEY) -> Result<Option<String>> {
     use crate::user_cli::screen::MAX_FILE;
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
@@ -183,17 +190,109 @@ fn registry_policy(hive: windows_sys::Win32::System::Registry::HKEY) -> Result<O
             .ok_or(MANAGED)?,
     )
     .map_err(|_| MANAGED)?;
+    Ok(Some(text))
+}
+
+#[cfg(windows)]
+fn registry_policy(hive: windows_sys::Win32::System::Registry::HKEY) -> Result<Option<String>> {
+    let Some(text) = registry_settings(hive)? else {
+        return Ok(None);
+    };
     classify(text.as_bytes())?;
     Ok(Some(sha256::hex(text.into_bytes())))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn os_policy(_: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
-    // WSL can inherit Windows-managed policy, which a Unix process cannot attest here.
-    if fixture.is_none()
-        && crate::providers::codex_app_server::trust::detect_wsl(&[]) != Some(false)
-    {
+    if hides_windows_policy(fixture) {
         return Err(MANAGED);
     }
     Ok(Value::Null)
+}
+
+/// WSL can inherit Windows-managed policy, which a Unix process cannot attest here.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn hides_windows_policy(fixture: Option<&Path>) -> bool {
+    fixture.is_none() && crate::providers::codex_app_server::trust::detect_wsl(&[]) != Some(false)
+}
+
+/// Every managed settings document that applies to `profile`, read without the
+/// trust screen's judgment of its keys. An error means a source exists, or may
+/// exist, that could not be read.
+pub(crate) fn managed_documents(
+    profile: &Path,
+    fixture: Option<&Path>,
+) -> io::Result<Vec<Vec<u8>>> {
+    let unread = || io::Error::from(io::ErrorKind::PermissionDenied);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if hides_windows_policy(fixture) {
+        return Err(unread());
+    }
+    let root = Sources(fixture.map(|root| root.join("policy")))
+        .root()
+        .ok_or_else(unread)?;
+    let mut paths = vec![
+        root.join("managed-settings.json"),
+        profile.join("remote-settings.json"),
+    ];
+    match std::fs::read_dir(root.join("managed-settings.d")) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                let hidden = path
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+                if !hidden && path.extension().is_some_and(|extension| extension == "json") {
+                    paths.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut documents = Vec::new();
+    for path in paths {
+        documents.extend(read_document(&path)?);
+    }
+    #[cfg(target_os = "macos")]
+    for path in preference_paths(fixture).map_err(|_| unread())? {
+        if let Some(bytes) = read_document(&path)? {
+            documents.push(plist_json(&bytes).map_err(|_| unread())?);
+        }
+    }
+    #[cfg(windows)]
+    if fixture.is_none() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            documents.extend(
+                registry_settings(hive)
+                    .map_err(|_| unread())?
+                    .map(String::into_bytes),
+            );
+        }
+    }
+    Ok(documents)
+}
+
+/// One bounded settings file as the CLI would read it, None when it is absent
+/// or empty. Links are followed; owner and mode are not judged.
+pub(crate) fn read_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    use crate::user_cli::screen::MAX_FILE;
+    use std::io::Read;
+
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    if metadata.is_file() {
+        std::fs::File::open(path)?
+            .take(MAX_FILE as u64 + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    if !metadata.is_file() || bytes.len() > MAX_FILE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((!bytes.is_empty()).then_some(bytes))
 }

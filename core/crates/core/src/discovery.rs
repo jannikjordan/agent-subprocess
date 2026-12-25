@@ -336,6 +336,16 @@ fn executable(_path: &Path) -> bool {
 
 /// Resolved, existing launchers in search order, without duplicates.
 pub fn candidates(provider: Provider, env: &Environment, host: &Host) -> Vec<PathBuf> {
+    launchers(provider, env, host)
+        .into_iter()
+        .map(|(_, binary)| binary)
+        .collect()
+}
+
+/// Each candidate's launcher path together with the file it resolves to.
+type Launchers = Vec<(PathBuf, PathBuf)>;
+
+fn launchers(provider: Provider, env: &Environment, host: &Host) -> Launchers {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for path in candidate_paths(provider, env, host) {
@@ -356,13 +366,21 @@ pub fn candidates(provider: Provider, env: &Environment, host: &Host) -> Vec<Pat
             continue;
         }
         seen.insert(binary.clone());
-        found.push(binary);
+        found.push((path, binary));
     }
     found
 }
 
 /// Discovery on the running host with the core's own trusted environment.
 pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
+    host_launchers(provider, platform)
+        .into_iter()
+        .map(|(_, binary)| binary)
+        .collect()
+}
+
+/// [`host_candidates`] with the launcher path that found each file.
+pub(crate) fn host_launchers(provider: Provider, platform: Platform) -> Launchers {
     let found = find_on_host(provider, platform);
     #[cfg(debug_assertions)]
     let found = {
@@ -375,8 +393,8 @@ pub fn host_candidates(provider: Provider, platform: Platform) -> Vec<PathBuf> {
     found
 }
 
-fn find_on_host(provider: Provider, platform: Platform) -> Vec<PathBuf> {
-    candidates(provider, &platform::environment(), &Host::current(platform))
+fn find_on_host(provider: Provider, platform: Platform) -> Launchers {
+    launchers(provider, &platform::environment(), &Host::current(platform))
 }
 
 /// Resolved discovery candidates whose first launcher belongs to a known package manager.
@@ -460,13 +478,13 @@ fn macos_package_installations_are_detected_without_running_them() {
 /// Host discovery split by the [`hooks::CONFINE`] guard into the candidates
 /// kept and those dropped for lying outside the confinement root.
 #[cfg(debug_assertions)]
-fn confined(found: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn confined(found: Launchers) -> (Launchers, Launchers) {
     match hooks::get(hooks::CONFINE) {
         Some(root) => {
             let root = PathBuf::from(root);
             found
                 .into_iter()
-                .partition(|candidate| candidate.starts_with(&root))
+                .partition(|(_, binary)| binary.starts_with(&root))
         }
         None => (found, Vec::new()),
     }
@@ -480,10 +498,10 @@ fn confined(found: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
 #[cfg(debug_assertions)]
 pub fn probe(provider: Provider, platform: Platform) -> String {
     let (kept, dropped) = confined(find_on_host(provider, platform));
-    let names = |paths: Vec<PathBuf>| -> Vec<String> {
+    let names = |paths: Launchers| -> Vec<String> {
         paths
             .iter()
-            .map(|path| path.to_string_lossy().into_owned())
+            .map(|(_, path)| path.to_string_lossy().into_owned())
             .collect()
     };
     serde_json::json!({

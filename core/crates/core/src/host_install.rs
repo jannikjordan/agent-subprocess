@@ -178,24 +178,14 @@ pub(crate) async fn run(
         ))
     }
     .await;
-    let outcome = match outcome {
-        Err(error) if error.code == "auth_cleanup_unsafe" => Err(Failure::new(
-            "installer_execution_failed",
-            "An installer descendant may still be running. The install destination could not be verified.",
-        )),
-        _ if stop.is_set() => Err(crate::host_auth::interruption(stop)),
-        _ => outcome,
-    };
-    match outcome {
+    match settled(outcome, stop) {
         Ok(()) => result["outcome"] = json!("installed"),
         Err(error) => {
-            result["outcome"] = json!("error");
-            result["error"] = error.to_json();
-            if error.code == "installer_unavailable" {
-                let reason = error.reason().unwrap_or("prerequisite_check_failed");
-                result["setup_url"] = json!(recipe(id.provider).setup);
-                result["remedy"] = json!(remedy(reason));
-            } else if error.code != "installer_selection_mismatch" {
+            report_error(&mut result, id.provider, &error);
+            if !matches!(
+                error.code,
+                "installer_unavailable" | "installer_selection_mismatch"
+            ) {
                 result.as_object_mut().unwrap().remove("destination");
                 result.as_object_mut().unwrap().remove("selected");
                 result.as_object_mut().unwrap().remove("remedy");
@@ -205,10 +195,38 @@ pub(crate) async fn run(
     result
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+/// The outcome of an operation that can launch a vendor command. A possibly
+/// running descendant wins over every other error, then the caller's stop.
+fn settled(outcome: Result<(), Failure>, stop: &process::Stop) -> Result<(), Failure> {
+    match outcome {
+        Err(error) if error.code == "auth_cleanup_unsafe" => Err(Failure::new(
+            "installer_execution_failed",
+            "An installer descendant may still be running. The install destination could not be verified.",
+        )),
+        _ if stop.is_set() => Err(crate::host_auth::interruption(stop)),
+        _ => outcome,
+    }
+}
+
+/// Put an error on a result, with the manual route when the host has none.
+fn report_error(result: &mut Value, provider: Provider, error: &Failure) {
+    result["outcome"] = json!("error");
+    result["error"] = error.to_json();
+    if error.code == "installer_unavailable" {
+        let reason = error.reason().unwrap_or("prerequisite_check_failed");
+        offer_manual_route(result, provider, reason);
+    }
+}
+
+fn offer_manual_route(result: &mut Value, provider: Provider, reason: &str) {
+    result["setup_url"] = json!(recipe(provider).setup);
+    result["remedy"] = json!(remedy(reason));
+}
+
 mod transport {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     const MAX_HOPS: usize = 5;
     pub(super) const MAX_BYTES: u64 = 256 * 1024;
 
@@ -239,6 +257,7 @@ mod transport {
         response.strip_suffix(" END\n").ok_or_else(failed)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn allowed(url: &str, recipe: &Recipe) -> bool {
         url.len() <= 2048
             && url
@@ -250,6 +269,7 @@ mod transport {
                 .is_some_and(|(host, _)| recipe.hosts.contains(&host))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) async fn download(
         recipe: &Recipe,
         mut fetch: impl AsyncFnMut(&str) -> Result<(String, u64), Failure>,
@@ -270,7 +290,10 @@ mod transport {
     }
 }
 
+mod channel;
 #[cfg(test)]
 mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+pub(crate) mod update;
+mod verify;

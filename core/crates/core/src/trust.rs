@@ -1,6 +1,7 @@
 //! One explicit native trust operation under a host-enforced maintenance window.
 
 mod native;
+pub(crate) use native::{managed_documents, read_document};
 mod paths;
 #[cfg(test)]
 mod tests;

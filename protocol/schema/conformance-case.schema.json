@@ -1260,6 +1260,7 @@
         "claude_gui_auth",
         "operation_facts_v1",
         "install_cli",
+        "cli_update",
         "run_user_cli",
         "run_usage",
         "turn_usage",

@@ -9,6 +9,7 @@ mod replace;
 pub(in crate::trust) mod replace;
 
 mod policy;
+pub(crate) use policy::{managed_documents, read_document};
 
 const FIELD: &str = "hasTrustDialogAccepted";
 type Object<'a> = BTreeMap<String, &'a RawValue>;
