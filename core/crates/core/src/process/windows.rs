@@ -687,7 +687,7 @@ fn process_ids(job: HANDLE) -> Option<Vec<u32>> {
     }
 }
 
-fn standard_device(name: &str, inherit: bool) -> io::Result<Owned> {
+fn standard_device(name: &str, access: u32, inherit: bool) -> io::Result<Owned> {
     let path = wide(OsStr::new(name));
     let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -698,7 +698,7 @@ fn standard_device(name: &str, inherit: bool) -> io::Result<Owned> {
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &security,
             OPEN_EXISTING,
@@ -722,8 +722,8 @@ impl Console {
     fn open(inherit: bool) -> io::Result<Self> {
         use windows_sys::Win32::System::Console::GetConsoleMode;
 
-        let input = standard_device("CONIN$", inherit)?;
-        let output = standard_device("CONOUT$", inherit)?;
+        let input = standard_device("CONIN$", GENERIC_READ | GENERIC_WRITE, inherit)?;
+        let output = standard_device("CONOUT$", GENERIC_READ | GENERIC_WRITE, inherit)?;
         let mut modes = [0; 2];
         // SAFETY: both console handles and mode output slots are live.
         unsafe {
@@ -793,13 +793,18 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     } else {
         None
     };
+    // One NUL handle per stream: with a shared one, `set /p` in a cmd.exe
+    // script reads nothing from a redirected file.
     let null = matches!(mode, StdioMode::Null | StdioMode::GuiAuth)
-        .then(|| standard_device("NUL", true))
+        .then(|| {
+            let open = |access| standard_device("NUL", access, true);
+            Ok::<_, io::Error>([open(GENERIC_READ)?, open(GENERIC_WRITE)?, open(GENERIC_WRITE)?])
+        })
         .transpose()?;
     let (handles, count) = if let Some(console) = &console {
         ([console.input.0, console.output.0, console.output.0], 2)
-    } else if let Some(null) = &null {
-        ([null.0; 3], 1)
+    } else if let Some([input, out, err]) = &null {
+        ([input.0, out.0, err.0], 3)
     } else {
         let ((_, input), (_, out), (_, err)) = pipes.as_ref().expect("piped mode has pipes");
         ([input.0, out.0, err.0], 3)
