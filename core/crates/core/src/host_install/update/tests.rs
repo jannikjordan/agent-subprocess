@@ -1,0 +1,141 @@
+use super::*;
+use crate::protocol::Inbound;
+
+fn request(fields: &str) -> Vec<u8> {
+    format!(
+        r#"{{"type":"cli_update","operation_id":"r1","provider":"codex","deadline_seconds":10{fields}}}"#
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn custom_executables_and_invalid_requests_stop_before_any_work() {
+    let (handle, stop) = process::stop_channel();
+    let answer = async |fields: &str| {
+        let Inbound::CliUpdate(id, request) = protocol::parse_frame(&request(fields), true) else {
+            panic!("attributable request");
+        };
+        run(id, request, &stop, Instant::now()).await
+    };
+    for action in ["check", "update"] {
+        let report = answer(&format!(r#","action":"{action}","custom_executable":true"#)).await;
+        assert_eq!(report["error"]["reason"], "custom_executable");
+        assert_eq!(report["remedy"], "update_override");
+        assert_eq!(report["setup_url"], "https://developers.openai.com/codex/cli/");
+    }
+    for fields in [
+        "",
+        r#","action":"install""#,
+        r#","action":"check","url":"https://evil.invalid""#,
+    ] {
+        assert_eq!(answer(fields).await["error"]["code"], "invalid_request");
+    }
+    handle.request(process::StopReason::Cancel);
+    // A request that cannot be read ran nothing, so the cancel has nothing to outrank.
+    let unread = answer("").await;
+    assert_eq!(unread["error"]["code"], "invalid_request");
+    assert!(unread.get("action").is_none());
+    let report = answer(r#","action":"update""#).await;
+    assert_eq!(report["error"]["code"], "cancelled");
+    assert!(report.get("before").is_none());
+}
+
+#[test]
+fn update_frames_follow_the_two_result_tables() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    for (fixtures, valid) in [
+        (
+            include_str!("../../../../../../protocol/conformance/update-valid-frames.json"),
+            true,
+        ),
+        (
+            include_str!("../../../../../../protocol/conformance/update-invalid-frames.json"),
+            false,
+        ),
+    ] {
+        let rows: Vec<Value> = serde_json::from_str(fixtures).unwrap();
+        for mut result in rows {
+            result["operation_id"] = json!("r1");
+            result["provider"] = json!("codex");
+            let frame = json!({"type": "finished", "cli_update": result});
+            assert_eq!(validator.is_valid(&frame), valid, "{frame}");
+        }
+    }
+    let sent = serde_json::from_slice(&request(r#","action":"check""#)).unwrap();
+    assert!(validator.is_valid(&sent));
+}
+
+#[test]
+fn version_sources_accept_one_exact_release() {
+    assert_eq!(claude_version("10.20.30").as_deref(), Some("10.20.30"));
+    for text in ["", "1.2", "1.2.3\n", "v1.2.3", "1.2.3-rc.1", "<html>1.2.3</html>"] {
+        assert_eq!(claude_version(text), None, "{text:?}");
+    }
+    assert_eq!(
+        codex_version(br#"{"tag_name":"rust-v1.2.3","assets":[]}"#).as_deref(),
+        Some("1.2.3")
+    );
+    for text in [
+        r#"{"tag_name":"v1.2.3"}"#,
+        r#"{"tag_name":"rust-v1.2.3-alpha.1"}"#,
+        r#"{"tag_name":"rust-v1.2.3","tag_name":"rust-v9.9.9"}"#,
+        r#"{"tag_name":"rust-v1.2.3","other":{"a":1,"a":2}}"#,
+        r#"{"tag_name":"rust-v000000000000000000000000000000001.2.3"}"#,
+        r#"["rust-v1.2.3"]"#,
+        r#"{"assets":[]}"#,
+        "<html></html>",
+    ] {
+        assert_eq!(codex_version(text.as_bytes()), None, "{text}");
+    }
+}
+
+#[test]
+fn newer_compares_numbers_and_counts_a_prerelease_as_older() {
+    for (provider, available, installed, newer) in [
+        (Provider::Codex, "1.10.0", "codex-cli 1.9.9", Some(true)),
+        (Provider::Codex, "1.2.3", "codex-cli 1.2.3", Some(false)),
+        (Provider::Codex, "1.2.3", "codex-cli 2.0.0", Some(false)),
+        (Provider::Codex, "1.2.3", "codex-cli 1.2.3-alpha.1", Some(true)),
+        (Provider::Claude, "1.2.3", "1.2.3+build (Claude Code)", Some(false)),
+        (Provider::Claude, "1.2.3", "unknown", None),
+    ] {
+        assert_eq!(
+            compat::is_newer_release(provider, available, installed),
+            newer,
+            "{installed}"
+        );
+    }
+}
+
+#[test]
+fn only_the_codex_update_process_skips_the_server_restart() {
+    let update = |provider: Provider, environment: &[(&str, &str)]| -> Environment {
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        update_environment(provider, environment, Path::new("/home/store"))
+            .into_iter()
+            .collect()
+    };
+    let value = |env: &Environment, name: &str| env.get(std::ffi::OsStr::new(name)).cloned();
+    let codex = update(Provider::Codex, &[("CODEX_HOME", "relative")]);
+    assert_eq!(value(&codex, "CODEX_EXEC_SERVER_URL"), Some("none".into()));
+    assert_eq!(value(&codex, "CODEX_NON_INTERACTIVE"), Some("1".into()));
+    assert_eq!(value(&codex, "CODEX_HOME"), Some("/home/store".into()));
+    let claude = update(Provider::Claude, &[]);
+    assert_eq!(value(&claude, "DO_NOT_TRACK"), Some("1".into()));
+    for name in ["CODEX_EXEC_SERVER_URL", "CODEX_NON_INTERACTIVE", "CLAUDE_CONFIG_DIR"] {
+        assert_eq!(value(&claude, name), None, "{name}");
+    }
+}
+
+#[test]
+fn a_held_claim_makes_the_next_operation_busy() {
+    let home = TemporaryDirectory::new().unwrap();
+    let held = claim(home.path()).unwrap();
+    assert_eq!(claim(home.path()).unwrap_err().code, "installer_busy");
+    drop(held);
+    claim(home.path()).unwrap();
+}

@@ -17,6 +17,7 @@
     },
     {"$ref": "workspace-trust.schema.json"},
     {"$ref": "install-cli.schema.json"},
+    {"$ref": "cli-update.schema.json"},
     {
       "$ref": "run.schema.json"
     },

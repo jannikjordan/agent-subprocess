@@ -17,6 +17,8 @@
     "InstalledCli",
     "InstallerAvailability",
     "InstallResult",
+    "CliUpdateCheck",
+    "CliUpdateResult",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",
@@ -334,7 +336,7 @@
     },
     "InstalledCli": {
       "kind": "class",
-      "doc": "A CLI that passed version and auth probes.",
+      "doc": "An executable that reported its version.\n\nFor `install_cli` it also passed the sign-in probe.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -458,6 +460,149 @@
           {
             "name": "setup_url",
             "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "CliUpdateCheck": {
+      "kind": "class",
+      "doc": "The installed and available versions, or why no update can be offered.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, installed: agent_subprocess.InstalledCli | None = None, available_version: str | None = None, update_available: bool | None = None, reason: str | None = None, remedy: str | None = None, setup_url: str | None = None, error: agent_subprocess.RunError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "installed",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "available_version",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "update_available",
+            "type": "bool | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "setup_url",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "CliUpdateResult": {
+      "kind": "class",
+      "doc": "The versions before and after an update, or a typed failure.\n\n`updated` means that the version changed, not that it is the newest one.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, before: agent_subprocess.InstalledCli | None = None, after: agent_subprocess.InstalledCli | None = None, selected: agent_subprocess.InstalledCli | None = None, remedy: str | None = None, setup_url: str | None = None, error: agent_subprocess.RunError | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "before",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "after",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "selected",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "setup_url",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
             "default": "None",
             "default_factory": false,
             "repr": true
@@ -651,6 +796,11 @@
           "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 15) -> agent_subprocess.AuthResult",
           "doc": "Read account and subscription eligibility without refreshing credentials."
         },
+        "check_cli_update": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 30) -> agent_subprocess.CliUpdateCheck",
+          "doc": "Read the installed and the available version of the official CLI install."
+        },
         "grant_workspace_trust": {
           "kind": "coroutine",
           "signature": "(self, provider: Literal['codex', 'claude'], folder: str | pathlib.Path, *, maintenance_window: bool, dry_run: bool = False, consent: bool = False, preview_token: str | None = None, deadline_seconds: float = 15) -> agent_subprocess.WorkspaceTrustResult",
@@ -663,7 +813,7 @@
         },
         "install_cli": {
           "kind": "coroutine",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 120) -> agent_subprocess.InstallResult",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 600) -> agent_subprocess.InstallResult",
           "doc": "Run the official installer after the user has opted in."
         },
         "list_providers": {
@@ -700,6 +850,11 @@
           "kind": "function",
           "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'gui', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
           "doc": "Start sign-in and cancel any pending attempt on context exit.\n\nCodex device-code sign-in must be enabled in ChatGPT Settings > Security\n(device code authorization). The library cannot enable it."
+        },
+        "update_cli": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 600) -> agent_subprocess.CliUpdateResult",
+          "doc": "Run the official CLI's own update after the user has opted in."
         },
         "__init__": {
           "kind": "function",

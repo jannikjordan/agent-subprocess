@@ -920,8 +920,8 @@ async fn execute(
     let admitted_readings = Arc::new(std::sync::Mutex::new(std::mem::take(&mut state.usage_readings)));
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let held = image_route.zip(media.as_deref()).map(|(route, media)| {
-        HeldTurn::new(route, plan, &settings, prompt, &request.images, media)
+    let held = media.as_deref().map(|media| {
+        HeldTurn::new(plan, &settings, prompt, &request.images, media)
     }).transpose()?;
     let invocation = Invocation {
         argv: &run_command,
@@ -1364,8 +1364,6 @@ pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(s
 #[derive(Clone, Copy)]
 struct ImageRoute {
     minimum: [u32; 3],
-    /// The model the live rows bind. Codex checks its own catalog instead.
-    model: Option<&'static str>,
 }
 
 fn image_launch(
@@ -1388,7 +1386,6 @@ enum HeldTurn {
 
 impl HeldTurn {
     fn new(
-        route: ImageRoute,
         plan: Option<String>,
         settings: &Settings<'_>,
         prompt: &str,
@@ -1397,7 +1394,7 @@ impl HeldTurn {
     ) -> std::result::Result<Self, Failure> {
         Ok(match settings.provider {
             Provider::Claude => Self::Claude(claude_session::images::HeldTurn::new(
-                route.model.ok_or_else(image_input::unsupported)?, prompt, images, media,
+                prompt, images, media,
             )),
             Provider::Codex => Self::Codex(Box::new(codex_app_server::images::HeldTurn::new(
                 plan.ok_or_else(image_input::unsupported)?,
@@ -1483,8 +1480,7 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         return Err(Failure::invalid_frame().into());
     }
     let selectable = match request.provider {
-        Provider::Claude => request.selection.model.as_deref() == Some("haiku")
-            && !(cfg!(windows) && request.usage_guard.is_some()),
+        Provider::Claude => !(cfg!(windows) && request.usage_guard.is_some()),
         Provider::Codex => request.usage_guard.is_none(),
     };
     if !selectable || !Guard::eligible(request) {
@@ -1493,8 +1489,8 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     #[cfg(test)]
     if TEST_IMAGE_ROUTE.try_with(|_| ()).is_ok() {
         return Ok(Some(match request.provider {
-            Provider::Claude => ImageRoute { minimum: [2, 1, 0], model: Some("claude-haiku-synthetic") },
-            Provider::Codex => ImageRoute { minimum: [0, 180, 0], model: None },
+            Provider::Claude => ImageRoute { minimum: [2, 1, 0] },
+            Provider::Codex => ImageRoute { minimum: [0, 180, 0] },
         }));
     }
     let platform = platform::current().ok_or_else(image_input::unsupported)?;
@@ -1503,18 +1499,17 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         .ok_or_else(image_input::unsupported)?;
     if let Some(guard) = &request.usage_guard {
         let combined = crate::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
-            .filter(|(_, model)| *model == floor.1)
             .ok_or_else(image_input::unsupported)?;
-        let mut minimum = floor.0.max(combined.0);
+        let mut minimum = floor.max(combined);
         for kind in crate::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
-            let (window_floor, _) = crate::run_rules::admission_evidence(
+            let window_floor = crate::run_rules::admission_evidence(
                 usage_headroom::FEATURE, "claude", platform.name(), kind.name(),
             ).ok_or_else(image_input::unsupported)?;
             minimum = minimum.max(window_floor);
         }
-        return Ok(Some(ImageRoute { minimum, model: floor.1 }));
+        return Ok(Some(ImageRoute { minimum }));
     }
-    Ok(Some(ImageRoute { minimum: floor.0, model: floor.1 }))
+    Ok(Some(ImageRoute { minimum: floor }))
 }
 
 /// Run one provider session and return its outcome.
@@ -1788,8 +1783,7 @@ async fn probe_provider(
                     image_input::FEATURE, provider.name(), platform.name(), "",
                 ).is_some();
                 let problem = if qualified {
-                    let model = (provider == Provider::Claude).then_some("haiku");
-                    let image = image_launch(provider, model, None, check.path())?;
+                    let image = image_launch(provider, None, None, check.path())?;
                     installation.missing(&[&account, &image]).await?
                 } else {
                     Some(image_input::unsupported().message)
@@ -1982,7 +1976,7 @@ async fn account_info(
     Ok(())
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,

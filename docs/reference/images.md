@@ -47,10 +47,12 @@ Claude checks replayed type and bytes. Codex checks recorded image parts, with t
 
 ### Claude model
 
-- Claude requires explicit `model="haiku"`.
-- The core verifies the resolved canonical model before sending any user content.
-- An omitted or different explicit model, or a `haiku` alias that resolves to another
-  model, returns `unsupported_input`.
+- Claude accepts the same model selectors as text runs, including an omitted model.
+- The held message must report a nonempty model in its `init` record.
+  Otherwise the core returns `unsupported_input` before sending the prompt.
+- After prompt release, the next `init` must report the same model.
+  A mismatch fails with `protocol_error`.
+- When available, `actual_model` reports the model named in Claude's released turn initialization.
 - Image input has separate qualification from native image generation.
 - The usage guard and image input cannot be combined.
 
@@ -71,7 +73,8 @@ Claude checks replayed type and bytes. Codex checks recorded image parts, with t
 - The replay proves what Claude Code accepted, not what the model received.
 - After the prompt was sent, Claude Code itself can still strip an image from the
   request, and the provider can drop or refuse one.
-- The core cannot see either.
+- A provider refusal keeps its own error code.
+- The core cannot see an image that was dropped.
 - Compaction is turned off for these runs, and a compaction record fails the run.
 
 ## Codex image runs
@@ -139,10 +142,9 @@ image after the request.
 
 ## Provider image support
 
-- Claude accepts images on fresh ephemeral restricted `prompt_only` runs with
-  explicit `haiku`.
-- This works on macOS, Linux and Windows with Claude Code 2.1.357 or newer, while
-  `haiku` resolves to `claude-haiku-5-5`.
+- Claude accepts images on fresh ephemeral restricted `prompt_only` runs.
+- This works on macOS, Linux and Windows with Claude Code 2.1.357 or newer.
+- Any model accepted by Claude Code can be selected. All current models are live-tested on macOS, only Haiku on Linux and Windows ([evidence](../evidence/tools-and-images.md#image-input-qualification)).
 - The core sends the images first, in a message that starts no inference, and sends the
   prompt only after Claude replayed every image unchanged.
 - Images cannot be combined with the subscription usage guard.

@@ -53,7 +53,8 @@ enum Stage {
 }
 
 pub(crate) struct HeldTurn {
-    expected_model: &'static str,
+    /// The model confirmed by the held message. It must survive prompt release.
+    model: Value,
     held_id: String,
     trigger_id: String,
     /// The image blocks, in the order the CLI has to replay them.
@@ -122,17 +123,15 @@ fn unordered() -> Failure {
 
 impl HeldTurn {
     pub(crate) fn new(
-        expected_model: &'static str,
         prompt: &str,
         images: &[Image],
         media: &[Media],
     ) -> Self {
         let mut ids = PromptIds::default();
-        Self::with_ids(expected_model, prompt, images, media, ids.next(), ids.next())
+        Self::with_ids(prompt, images, media, ids.next(), ids.next())
     }
 
     fn with_ids(
-        expected_model: &'static str,
         prompt: &str,
         images: &[Image],
         media: &[Media],
@@ -147,7 +146,7 @@ impl HeldTurn {
             .max(blocks.iter().map(|block| block.to_string().len() + 1).sum())
             .max(trigger.to_string().len());
         Self {
-            expected_model,
+            model: Value::Null,
             held_id,
             trigger_id,
             blocks,
@@ -241,6 +240,7 @@ impl HeldTurn {
             Stage::AwaitInit => {
                 self.check_init(&value)?;
                 self.session = value["session_id"].clone();
+                self.model = value["model"].clone();
                 self.stage = Stage::AwaitReplay;
                 Ok(Reply::Nothing)
             }
@@ -266,7 +266,7 @@ impl HeldTurn {
         }
     }
 
-    /// The model the alias stands for is known before any content is sent.
+    /// The CLI must accept initialization before any content is sent.
     fn check_ready(&self, value: &Value) -> Result<(), Failure> {
         let response = &value["response"];
         if value["type"] == "control_response" && response["subtype"] == "error" {
@@ -274,17 +274,9 @@ impl HeldTurn {
                 Failure::new("provider_error", "Claude refused to start. The images and the prompt were not sent.")
             }));
         }
-        let resolved: Vec<_> = response["response"]["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|model| model["value"] == "haiku")
-            .map(|model| &model["resolvedModel"])
-            .collect();
         let ready = value["type"] == "control_response"
             && response["request_id"] == "image-initialize"
-            && response["subtype"] == "success"
-            && matches!(resolved[..], [model] if model == self.expected_model);
+            && response["subtype"] == "success";
         ready.then_some(()).ok_or_else(unsupported)
     }
 
@@ -292,7 +284,7 @@ impl HeldTurn {
         let accepted = value["type"] == "system"
             && value["subtype"] == "init"
             && value["session_id"].as_str().is_some_and(|id| !id.is_empty())
-            && value["model"] == self.expected_model
+            && value["model"].as_str().is_some_and(|model| !model.is_empty())
             && value["tools"] == json!([])
             && value["mcp_servers"] == json!([])
             && value["apiKeySource"] == "none";
@@ -376,6 +368,9 @@ impl HeldTurn {
         }
         if value["subtype"] == "init" {
             self.check_init(&value).map_err(|_| unordered())?;
+            if value["model"] != self.model {
+                return Err(unordered());
+            }
             self.initialized = true;
         }
         if value["type"] != "result" {
@@ -402,10 +397,8 @@ pub(crate) mod native {
     pub(crate) const MODEL: &str = "claude-haiku-synthetic";
     pub(crate) const SESSION: &str = "00000000-0000-4000-8000-0000000000aa";
 
-    pub(crate) fn ready(model: &str) -> Value {
-        json!({"type":"control_response","response":{"request_id":"image-initialize","subtype":"success",
-            "response":{"models":[{"value":"default","resolvedModel":"claude-other"},
-                {"value":"haiku","resolvedModel":model}]}}})
+    pub(crate) fn ready() -> Value {
+        json!({"type":"control_response","response":{"request_id":"image-initialize","subtype":"success"}})
     }
 
     pub(crate) fn init() -> Value {
@@ -455,7 +448,7 @@ mod tests {
     }
 
     fn held_turn(images: &[Image], media: &[Media], prompt: &str) -> HeldTurn {
-        HeldTurn::with_ids(MODEL, prompt, images, media, HELD_ID.to_owned(), TRIGGER_ID.to_owned())
+        HeldTurn::with_ids(prompt, images, media, HELD_ID.to_owned(), TRIGGER_ID.to_owned())
     }
 
     fn sends(records: impl IntoIterator<Item = Value>) -> Vec<Value> {
@@ -476,7 +469,7 @@ mod tests {
         let mut script = vec![
             json!({"send":{"type":"system","subtype":"ui_invalidate","event":"ui.render"}}),
             json!({"expect":{"type":"control_request","request_id":"image-initialize","request":{"subtype":"initialize"}}}),
-            json!({"send":ready(MODEL)}),
+            json!({"send":ready()}),
             json!({"expect":user(HELD_ID, false, &blocks()), "exact":true}),
         ];
         script.extend(sends(records));
@@ -598,7 +591,7 @@ mod tests {
                 .push(json!({"type":"text","text":"Extra."})))),
             ("replay of another message", changed(|r| r[2]["uuid"] = json!(TRIGGER_ID))),
             ("not a replay", changed(|r| r[2]["isReplay"] = json!(false))),
-            ("other model", changed(|r| r[1]["model"] = json!("claude-sonnet-synthetic"))),
+            ("empty model", changed(|r| r[1]["model"] = json!(""))),
             ("tools", changed(|r| r[1]["tools"] = json!(["Read"]))),
             ("api key", changed(|r| r[1]["apiKeySource"] = json!("ANTHROPIC_API_KEY"))),
             ("result of another session", changed(|r| r[3]["session_id"] = json!("other"))),
@@ -615,9 +608,6 @@ mod tests {
         for (name, script) in cases {
             assert_eq!(witness(script, None).await, refused("unsupported_input", false), "{name}");
         }
-        let mut other_model = start(Vec::new());
-        other_model[2] = json!({"send":ready("claude-sonnet-synthetic")});
-        assert_eq!(witness(other_model, None).await, refused("unsupported_input", false));
     }
 
     #[tokio::test]

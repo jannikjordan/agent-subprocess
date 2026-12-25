@@ -46,7 +46,8 @@ from ._models import AppToolsServers, Prompt, ProviderInfo, RunError, RunEvent, 
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
-from ._install import InstallOperation
+from ._install import WINDOWS_INSTALL, InstallOperation
+from ._update import UpdateOperation
 from ._wire import (
     CANCEL_FRAME,
     Finished,
@@ -302,7 +303,7 @@ class SessionOperation:
         ))
 
 
-Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation
+Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation
 Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
@@ -334,7 +335,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -344,7 +345,7 @@ def prepare(operation: RunOperation | InventoryOperation | AuthOperation | Trust
 
 
 def _request_frame(
-    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation, host_cwd: str | OSError | None = None,
+    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
@@ -744,7 +745,7 @@ class _StartupEnded(Exception):
 class _Prepared:
     core: Path
     request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation
+    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
 
 
 @dataclass(frozen=True, slots=True)
@@ -1189,7 +1190,7 @@ class CoreTransport:
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
-        self._inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | None = None
+        self._inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation | None = None
         self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
@@ -1775,27 +1776,25 @@ class CoreTransport:
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = tuple(hello.features)
             if self._operation.operation == "auth" and "operation_facts_v1" in hello.features:
-                assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
-                extension = b',"operation_facts_v1":true}\n'
-                if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-                    self._frame_error(WireError("invalid_request", "The inventory request is too large."))
+                assert isinstance(self._inbound, InboundFrames)
+                opt_ins = [name for name in ("operation_facts_v1", WINDOWS_INSTALL) if name in hello.features]
+                if not self._opt_in(opt_ins, "inventory"):
                     return
-                self._request.data[-2:] = extension
                 self._inbound.select_operation_facts()
+        if (isinstance(self._operation, InstallOperation) and WINDOWS_INSTALL in hello.features
+                and not self._opt_in([WINDOWS_INSTALL], "installer")):
+            return
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
         if isinstance(self._operation, RunOperation):
-            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+            assert isinstance(self._inbound, InboundFrames)
             for feature, select in (("run_usage", self._inbound.select_run_usage),
                                     ("tool_inventory", self._inbound.select_tool_inventory)):
                 if feature in hello.features:
-                    extension = f',"{feature}":true}}\n'.encode()
-                    if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-                        self._frame_error(WireError("invalid_request", "The run request is too large."))
+                    if not self._opt_in([feature], "run"):
                         return
-                    self._request.data[-2:] = extension
                     select()
         if isinstance(self._operation, RunOperation) and self._operation.configured:
             enabled = "interactive_event_credit" in hello.features
@@ -1829,6 +1828,16 @@ class CoreTransport:
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
+
+    def _opt_in(self, names: list[str], request: str) -> bool:
+        """Add the members the core's hello allows to the waiting request frame."""
+        assert isinstance(self._request, RequestFrame)
+        extension = "".join(f',"{name}":true' for name in names).encode() + b"}\n"
+        if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+            self._frame_error(WireError("invalid_request", f"The {request} request is too large."))
+            return False
+        self._request.data[-2:] = extension
+        return True
 
     def _log_hello(self, hello: Hello) -> None:
         assert self._process is not None

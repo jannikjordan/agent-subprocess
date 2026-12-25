@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tomllib
@@ -551,8 +552,6 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.assertEqual(store.read_bytes(), before)
 
         if sys.platform == "darwin":
-            import plistlib
-
             prefs = self.root / "managed-preferences"
             (prefs / "worker").mkdir(parents=True)
             domain = "com.anthropic.claudecode.plist"
@@ -576,6 +575,27 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             with self.assertRaises(WorkspaceTrustError):
                 await client.inspect_workspace_trust("claude", workspace, **options)
             self.assertEqual(store.read_bytes(), malformed)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "darwin", "macOS preferences are property lists")
+    async def test_claude_preferences_are_converted_in_the_contained_tree(self):
+        client, workspace, store, _ = self.native("claude")
+        store.write_bytes(b"{}")
+        for folder in ("objects", "refs/heads"):
+            (workspace / ".git" / folder).mkdir(parents=True)
+        (workspace / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        prefs = self.root / "managed-preferences"
+        prefs.mkdir()
+        (prefs / "com.anthropic.claudecode.plist").write_bytes(plistlib.dumps({"showTurnDuration": True}))
+        gate = self.root / "gate"
+        gate.mkdir()
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"plist-convert-cleanup:{gate}"}):
+            task = asyncio.create_task(client.inspect_workspace_trust("claude", workspace, maintenance_window=True))
+            try:
+                self.assertTrue(await wait_for_path(gate / "exited", 20))
+            finally:
+                (gate / "resume").touch()
+                await task
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows alternate streams")

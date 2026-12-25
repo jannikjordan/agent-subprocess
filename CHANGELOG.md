@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.16.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Remove your own check that limits Claude images to Haiku. The model choice alone no longer causes `unsupported_input`.
+- Run installs and updates one after another. A second one for the same account returns `installer_busy`.
+- Handle `update_check_failed` if you call `check_cli_update`. It means the available version could not be read.
+- Pass `deadline_seconds=120` to `install_cli` to keep its old default; it is now 600 seconds.
+- Offer `install_cli` on Windows when its `InstallerAvailability.available` is true. [Details](docs/reference/installers.md#windows-installers)
+- Allow the two new Windows `source` URLs if your app checks `InstallerAvailability.source`. [Details](docs/reference/installers.md#windows-installers)
+- Update the Python SDK and a separately installed core together to use `check_cli_update` and `update_cli`.
+
+### Added
+
+- **Windows install:** `install_cli` runs the official Claude Code and Codex installers. [Details](docs/reference/installers.md#windows-installers)
+- **CLI updates:** `check_cli_update` and `update_cli` cover official installs on macOS, Linux and Windows. [Details](docs/reference/installers.md#check-and-update-a-cli)
+
+### Changed
+
+- **Images:** Claude image runs accept all model selectors supported by Claude Code. [Guide](docs/guides/images.md)
+
 ## 0.15.1
 
 <!-- Generated from changes/ -->

@@ -562,7 +562,7 @@ fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
     Namespace::account_paths()
 }
 
-fn open_claim(key: &str) -> io::Result<File> {
+pub(crate) fn open_claim(key: &str) -> io::Result<File> {
     let (anchor, base) = namespace_paths().ok_or(io::ErrorKind::PermissionDenied)?;
     open_claim_in(anchor, &base, key)
 }

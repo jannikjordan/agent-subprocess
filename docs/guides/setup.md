@@ -53,8 +53,13 @@ Older cores may omit installer availability.
 
 | Host | Installation |
 | --- | --- |
-| Linux x86-64, macOS arm64 | Official installer as worker's OS user |
-| Intel macOS, Windows | Manual setup at `installer.setup_url` |
+| Linux x86-64, macOS arm64, Windows | Official installer as worker's OS user |
+| Intel macOS | Manual setup at `installer.setup_url` |
+
+On Windows, run the worker without elevation. Codex uses PowerShell with `-ExecutionPolicy ByPass`
+for that process only, so tell the user before asking. Claude Code adds no `PATH` entry: to run it
+in a terminal, add `%USERPROFILE%\.local\bin` to the user `PATH`.
+[Windows details](../reference/installers.md#windows-installers)
 
 If `installer.reason` or the install error reason is `package_managed_installation`,
 direct the user to the existing package manager. Update custom executable
@@ -71,6 +76,15 @@ For a mismatch, use `result.destination.executable` as an explicit override if t
 Recheck inventory after failure, timeout or cancellation before retrying.
 
 [Installer details](../reference/installers.md#official-cli-installers)
+
+## Update a provider CLI
+
+1. Call `check = await client.check_cli_update(provider)`.
+2. If `check.update_available`, show both versions and ask for confirmation.
+3. After confirmation, call `await client.update_cli(provider)`.
+
+A `check.reason` of `package_managed_installation` means the user updates with that package
+manager. [Update details](../reference/installers.md#check-and-update-a-cli)
 
 ## Next steps
 

@@ -29,6 +29,8 @@ pub const FEATURES: &[&str] = &[
     "claude_gui_auth",
     "operation_facts_v1",
     "install_cli",
+    "cli_update",
+    "windows_install",
     "run_user_cli",
     RUN_USAGE,
     crate::run_usage::TURN_USAGE,
@@ -105,6 +107,7 @@ pub struct RunFrame {
 #[derive(Debug)]
 pub struct InventoryFrame {
     pub operation_facts_v1: bool,
+    pub windows_install: bool,
     pub operation: Option<String>,
     pub include_usage: bool,
     pub include_models: bool,
@@ -124,6 +127,7 @@ pub enum Inbound {
     ),
     WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
     InstallCli(RunIdentity, Option<crate::host_install::Request>),
+    CliUpdate(RunIdentity, Option<crate::host_install::update::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -543,13 +547,16 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
         };
         let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
-        let operation_facts_v1 = match frame.get("operation_facts_v1") {
-            None | Some(Value::Bool(false)) => false,
-            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => true,
-            _ => return Err(()),
+        let auth_opt_in = |name| match frame.get(name) {
+            None | Some(Value::Bool(false)) => Ok(false),
+            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => Ok(true),
+            _ => Err(()),
         };
+        let operation_facts_v1 = auth_opt_in("operation_facts_v1")?;
+        let windows_install = auth_opt_in("windows_install")?;
         Ok(InventoryFrame {
             operation_facts_v1,
+            windows_install,
             operation,
             include_usage,
             include_models,
@@ -928,6 +935,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
 
 const INVENTORY: &[Field] = &[
     plain("operation_facts_v1"),
+    plain("windows_install"),
     plain("type"),
     plain("include_usage"),
     plain("include_models"),
@@ -985,6 +993,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
             .and_then(|header| identity(&header, "operation_id"))
             .map_or(Inbound::Invalid, |id| {
                 Inbound::InstallCli(id, serde_json::from_str(text).ok())
+            }),
+        (Some("cli_update"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::CliUpdate(id, serde_json::from_str(text).ok())
             }),
         (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
             .and_then(|header| identity(&header, "operation_id"))
@@ -1172,7 +1185,10 @@ pub(crate) fn read_frames(
             }
             continue;
         }
-        trust = matches!(frame, Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..));
+        trust = matches!(
+            frame,
+            Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..)
+        );
         first = false;
         auth |= matches!(&frame, Inbound::Auth(..));
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
@@ -1975,6 +1991,14 @@ impl Writer {
         self.with_queue(|queue| {
             queue.finished = Some(Finished::Other(
                 json!({ "type": "finished", "workspace_trust": result }),
+            ));
+        });
+    }
+
+    pub(crate) fn finish_update(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(
+                json!({"type": "finished", "cli_update": result}),
             ));
         });
     }

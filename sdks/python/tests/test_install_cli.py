@@ -53,6 +53,27 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         reply = await Client().install_cli(provider)
             return reply, read_observations(directory / "wire.jsonl")
 
+    def test_both_recipe_sources_decode_and_no_other(self):
+        for provider, host, setup in (
+            ("claude", "claude.ai/install.", "https://code.claude.com/docs/en/setup"),
+            ("codex", "chatgpt.com/codex/install.", "https://developers.openai.com/codex/cli/"),
+        ):
+            facts = {"reason": None, "setup_url": setup, "remedy": None}
+            for suffix in ("sh", "cmd" if provider == "claude" else "ps1"):
+                source = f"https://{host}{suffix}"
+                self.assertEqual(availability(provider, {**facts, "source": source}).source, source)
+            with self.subTest(provider=provider), self.assertRaises(Exception):
+                availability(provider, {**facts, "source": f"https://{host}bat"})
+
+    async def test_windows_install_is_asked_for_only_from_a_core_that_lists_it(self):
+        for features, opt_in in ((["install_cli"], None), (["install_cli", "windows_install"], True)):
+            with self.subTest(features=features):
+                _, wire = await self.fake_install(features, {
+                    "outcome": "error", "error": {"code": "installer_no_change", "message": "Unchanged."},
+                })
+                request = next(event for event in wire if event["event"] == "read")
+                self.assertEqual(json.loads(bytes.fromhex(request["hex"])).get("windows_install"), opt_in)
+
     async def test_old_core_refuses_before_sending_request(self):
         reply, wire = await self.fake_install(["operation_facts_v1"])
         self.assertEqual(reply.error.code, "unsupported_setting")
@@ -109,7 +130,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual(reply.remedy, "update_override")
         self.assertEqual(reply.setup_url, "https://code.claude.com/docs/en/setup")
 
-    @skipIf(sys.platform.startswith("linux"), "the Linux installer can execute")
+    @skipIf(sys.platform.startswith("linux") or os.name == "nt", "the Linux and Windows installers can execute")
     async def test_platform_or_home_refusal_exposes_manual_setup(self):
         real_core()
         # A regular macOS arm64 build reaches the home check without an installer fixture.
