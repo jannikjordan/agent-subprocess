@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::session::authority::{Action, Asker, Origin, Sender};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use tokio::sync::oneshot;
 
 /// Native turn IDs kept to place a sub-agent execution in its user turn.
 const TURNS: usize = 1024;
@@ -14,6 +15,8 @@ const UNROOTED: usize = 32;
 /// Executions whose patches are kept, and the bytes of all of them.
 const PATCHED_RUNS: usize = 32;
 const PATCH_BYTES: usize = 16 * 1024 * 1024;
+/// How long a failing session tries to write its last refusals.
+const LAST_WRITE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A request that is not shown yet.
 pub(super) struct Asked {
@@ -34,7 +37,7 @@ pub(super) struct Children {
     /// Patches by thread and execution.
     patches: VecDeque<((String, String), approvals::Patches)>,
     /// Requests by their ticket in the ledger.
-    asked: HashMap<u64, Asked>,
+    asked: BTreeMap<u64, Asked>,
     pub interrupts: HashSet<RequestId>,
 }
 
@@ -325,26 +328,35 @@ impl Connection<'_> {
         let ticket = self
             .events
             .ledger(|ledger| ledger.asked(&key, asker, answered, Instant::now()));
-        let ticket = ticket.map(|ticket| {
-            let asked = Asked {
-                id,
-                kind,
-                item,
-                params,
-                thread,
-            };
-            self.agents.asked.insert(ticket, asked);
-        });
+        match ticket {
+            Ok(ticket) => {
+                let asked = Asked {
+                    id,
+                    kind,
+                    item,
+                    params,
+                    thread,
+                };
+                self.agents.asked.insert(ticket, asked);
+            }
+            // The session fails, and its end refuses everything else.
+            Err(failure) => {
+                self.writer
+                    .respond(&id, kind.refusal())
+                    .map_err(write_failure)?;
+                self.events.send(ProviderEvent::Failed(failure)).await?;
+            }
+        }
         // Also after an error: an earlier request of this ID still gets its end.
-        self.sweep(turn).await?;
-        Ok(ticket?)
+        self.sweep(turn).await
     }
 
     /// Do what is due: show, refuse or withdraw requests and interrupt stopped
     /// sub-agents. `turn` is the running user turn, if any.
     pub(super) async fn sweep(&mut self, turn: Option<&Turn>) -> Result<()> {
         let now = Instant::now();
-        for action in self.events.ledger(|ledger| ledger.sweep(now, false)) {
+        let running = turn.is_some_and(|turn| !turn.interrupt && !turn.ended());
+        for action in self.events.ledger(|ledger| ledger.sweep(now, running)) {
             match action {
                 Action::Show {
                     ticket,
@@ -388,14 +400,38 @@ impl Connection<'_> {
                     let params = json!({"threadId":agent, "turnId":run});
                     let id = self.request("turn/interrupt", params)?;
                     self.agents.interrupts.insert(id);
-                    self.events
-                        .ledger(|ledger| ledger.interrupt_sent(Some((&agent, &run)), now));
+                    self.events.ledger(|ledger| {
+                        ledger.interrupt_sent(Some((&agent, &run)), Instant::now())
+                    });
                     self.agents_changed().await?;
                 }
                 Action::StartNotice => self.unsupported("turn/started", None).await?,
             }
         }
         Ok(())
+    }
+
+    /// Answer every request that got neither a card nor an answer yet.
+    /// The receiver resolves once the last of these answers is written.
+    pub(super) fn refuse_asked(&mut self) -> Option<oneshot::Receiver<()>> {
+        let mut last = None;
+        for asked in std::mem::take(&mut self.agents.asked).into_values() {
+            // A closed pipe leaves nothing to answer.
+            let refused = self.writer.respond_flushed(&asked.id, asked.kind.refusal());
+            last = refused.ok().or(last);
+        }
+        last
+    }
+
+    /// Pass a result on. An error ends the process, so what waits is refused
+    /// and written out first.
+    pub(super) async fn or_refuse<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err()
+            && let Some(written) = self.refuse_asked()
+        {
+            let _ = tokio::time::timeout(LAST_WRITE, written).await;
+        }
+        result
     }
 
     /// Fail the session for a sub-agent request that full access must not ask.
@@ -424,7 +460,23 @@ impl Connection<'_> {
         let Some(asked) = self.agents.asked.remove(&ticket) else {
             return Ok(());
         };
-        if self.drifted_request(&asked, turn).await? {
+        let handed = self.hand_on(ticket, &asked, label, owner, turn).await;
+        // What got neither a card nor an answer is refused when the session fails.
+        if handed.is_err() {
+            self.agents.asked.insert(ticket, asked);
+        }
+        handed
+    }
+
+    async fn hand_on(
+        &mut self,
+        ticket: u64,
+        asked: &Asked,
+        label: u64,
+        owner: Option<Owner>,
+        turn: Option<&Turn>,
+    ) -> Result<()> {
+        if self.drifted_request(asked, turn).await? {
             return Ok(());
         }
         let Some(thread) = asked.thread.clone() else {
@@ -450,7 +502,7 @@ impl Connection<'_> {
     async fn publish_approval(
         &mut self,
         ticket: u64,
-        asked: Asked,
+        asked: &Asked,
         turn: u64,
         owner: Option<Owner>,
         patches: &approvals::Patches,
@@ -462,7 +514,7 @@ impl Connection<'_> {
             params,
             thread,
         } = asked;
-        let key = request_key(&id);
+        let (kind, key) = (*kind, request_key(id));
         let preview = kind.preview(&params, patches.get(&item), self.command_scope_visible);
         let mut request = approval::Request {
             evidence: None,
@@ -496,9 +548,9 @@ impl Connection<'_> {
         self.events.retain_live(self.generation, &mut self.pending);
         let pending = Pending {
             id: id.clone(),
-            item,
+            item: item.clone(),
             kind,
-            thread,
+            thread: thread.clone(),
         };
         self.pending.insert(key.clone(), pending);
         if !self.events.publish(request).await? {

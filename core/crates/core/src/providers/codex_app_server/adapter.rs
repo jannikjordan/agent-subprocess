@@ -1071,9 +1071,10 @@ impl<'a> Connection<'a> {
                         turn.as_mut().expect("pending start").revoked = None;
                     }
                 }
-                Ok(()) = approval_changes.changed(), if closing => {}
+                // A cancel or a stop can decide what waits.
+                Ok(()) = approval_changes.changed() => {}
                 () = tokio::time::sleep_until(control_by.unwrap_or_else(Instant::now)), if control_by.is_some() => {
-                    return Err(control_timeout().into());
+                    return self.or_refuse(Err(control_timeout().into())).await;
                 }
                 control = controls.recv() => match control {
                     Some(Control::Send { .. } | Control::SetMode { .. } | Control::SetTitle(_))
@@ -1081,7 +1082,8 @@ impl<'a> Connection<'a> {
                     Some(Control::SetMode { mode, deadline }) if turn.is_none() => {
                         // The new process reports no end of an earlier run.
                         self.events.ledger(|ledger| ledger.process_ended());
-                        self.sweep(None).await?;
+                        let swept = self.sweep(None).await;
+                        self.or_refuse(swept).await?;
                         self.writer.finish().await.map_err(write_failure)?;
                         return Ok(Next::Reopen { mode, deadline, thread: self.thread });
                     }
@@ -1095,8 +1097,10 @@ impl<'a> Connection<'a> {
                             process::check_deadline(deadline)?;
                             tokio::select! {
                                 biased;
+                                Ok(()) = approval_changes.changed() => {}
                                 control = controls.recv() => match control {
                                     Some(Control::Close) | None => {
+                                        self.refuse_asked();
                                         closing = true;
                                         break false;
                                     }
@@ -1111,7 +1115,9 @@ impl<'a> Connection<'a> {
                                     _ => return Err(unexpected_control().into()),
                                 },
                                 incoming = self.receive("before turn/start") => {
-                                    self.handle(incoming?, None).await?;
+                                    let incoming = self.or_refuse(incoming).await?;
+                                    let handled = self.handle(incoming, None).await;
+                                    self.or_refuse(handled).await?;
                                     if self.drifted() { break false; }
                                 },
                                 result = &mut checked => {
@@ -1119,7 +1125,8 @@ impl<'a> Connection<'a> {
                                     break true;
                                 }
                             }
-                            self.sweep(None).await?;
+                            let swept = self.sweep(None).await;
+                            self.or_refuse(swept).await?;
                         };
                         if send {
                             let params = json!({
@@ -1157,11 +1164,16 @@ impl<'a> Connection<'a> {
                     Some(Control::Interrupt(_)) => {}
                     Some(Control::SetTitle(title)) => self.rename(title)?,
                     Some(Control::Approval(dispatch)) => self.reply(dispatch)?,
-                    Some(Control::Close) | None => closing = true,
+                    Some(Control::Close) | None => {
+                        self.refuse_asked();
+                        closing = true;
+                    }
                     _ => return Err(unexpected_control().into()),
                 },
                 incoming = self.receive("session") => {
-                    self.handle(incoming?, turn.as_mut().or(ended.as_mut())).await?;
+                    let incoming = self.or_refuse(incoming).await?;
+                    let handled = self.handle(incoming, turn.as_mut().or(ended.as_mut())).await;
+                    self.or_refuse(handled).await?;
                 },
             }
             if let Some(active) = turn.as_mut() {
@@ -1197,7 +1209,8 @@ impl<'a> Connection<'a> {
                 }
             }
             // After the parent, so that a stop interrupts it first.
-            self.sweep(turn.as_ref().or(ended.as_ref())).await?;
+            let swept = self.sweep(turn.as_ref().or(ended.as_ref())).await;
+            self.or_refuse(swept).await?;
         }
     }
 

@@ -95,7 +95,9 @@ impl Connection<'_> {
                     notice,
                     ..
                 } => {
-                    self.asked.remove(&ticket);
+                    if self.asked.remove(&ticket).is_none() {
+                        continue;
+                    }
                     self.send(codec::deny(&request, None, false))?;
                     if notice {
                         self.report_unsupported("can_use_tool").await?;
@@ -115,8 +117,12 @@ impl Connection<'_> {
                 Action::Interrupt { .. } if self.failed => {}
                 Action::Interrupt { agent, .. } => {
                     self.send(codec::control(&format!("stop-{agent}"), "interrupt"))?;
-                    self.events
-                        .ledger(|ledger| ledger.interrupt_sent(None, now));
+                    let awaited = self
+                        .events
+                        .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
+                    if awaited {
+                        self.events.send(ProviderEvent::AgentsChanged).await?;
+                    }
                 }
                 // Claude has no start that waits for its proof.
                 Action::StartNotice => {}

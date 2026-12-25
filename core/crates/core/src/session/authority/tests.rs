@@ -582,14 +582,45 @@ fn a_forced_placement_at_the_turn_end_has_the_notice() {
 }
 
 #[test]
-fn a_request_after_a_result_waits_for_the_end_of_its_turn() {
+fn a_request_over_the_limit_is_left_to_its_caller() {
+    let now = Instant::now();
+    let mut ledger = person();
+    ledger.verifying();
+    for id in 0..CONTROL_QUEUE {
+        ledger
+            .asked(&id.to_string(), None, false, now)
+            .expect("fits");
+    }
+    assert!(ledger.asked("over", None, false, now).is_err());
+    ledger.close();
+    let actions = ledger.sweep(now, false);
+    let refused = refusals(&actions);
+    assert_eq!(refused.len(), CONTROL_QUEUE);
+    assert!(refused.iter().all(|(id, _)| *id != "over"));
+}
+
+#[test]
+fn a_reused_id_leaves_no_shown_request_behind() {
     let now = Instant::now();
     let mut ledger = person();
     start(&mut ledger, "A", "r1", "c1", now);
-    ledger.turn_closed(1);
-    ledger.turn_reporting();
-    assert!(ask(&mut ledger, "q", "A", now).is_empty());
-    assert!(ledger.sweep(now + PLACE_WAIT, false).is_empty());
-    ledger.turn_reported();
-    assert_eq!(card_of(&ledger.sweep(now, false)).0, 1);
+    ask(&mut ledger, "q", "A", now);
+    let ticket = ledger.requests[0].ticket;
+    assert!(ledger.verdict(ticket, now));
+    ledger.dropped("q");
+    assert!(!ledger.verdict(ticket, now));
+}
+
+#[test]
+fn calls_of_a_run_over_the_edge_limit_are_a_conflict() {
+    let now = Instant::now();
+    for (calls, granted) in [(EDGES, true), (EDGES + 1, false)] {
+        let mut ledger = policy();
+        for number in 0..calls {
+            start(&mut ledger, "A", "r", &format!("c{number}"), now);
+        }
+        ledger.sweep(now, false);
+        let actions = ask(&mut ledger, "q", "A", now);
+        assert_eq!(shown(&actions, "q"), granted, "{calls} calls");
+    }
 }

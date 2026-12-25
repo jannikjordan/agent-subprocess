@@ -12,6 +12,7 @@ from agent_subprocess import (
 )
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input,
+    claude_response,
     claude_scenario, codex_command, codex_completed, codex_config, codex_decision, codex_loaded, codex_notification,
     codex_open, codex_opened, codex_preflight, codex_ready, codex_scenario, codex_thread, codex_turn, expected, native,
 )
@@ -66,6 +67,12 @@ def started(call="toolu-1", **fields):
 ALLOW = {"behavior": "allow", "updatedInput": BASH}
 NOTICE = {"reason": "unsupported_request", "method": "can_use_tool"}
 SECOND_RESULT = "00000000-0000-4000-8000-000000000009"
+# How long a stopped sub-agent may run on before the session fails.
+STOP_LIMIT = {CONTROL_TIMEOUT_HOOK: "session-agent-stop:1000"}
+# Lets a test hold the next approval write of a CLI at the pipe.
+WRITE_GATE = sessions.HOOK_PREFIX + "EXIT_GATE"
+# Longer than a loaded machine needs; the core ends the CLI long before.
+NEVER = {"wait_for_file": "never", "timeout_ms": 60_000}
 
 
 class SubAgentSessionTest(sessions.NativeSessionCase):
@@ -76,6 +83,20 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *codex_open(self.workspace, opened, resume=False, mode="ask"), *codex_ready(self.workspace),
             *codex_turn(7, "First"), *steps,
         )
+
+    async def card_after_the_turn(self, events):
+        """The card of a request the CLI sent after its result. It may come
+        before or after the end of that turn."""
+        seen = {}
+        async for event in events:
+            if isinstance(event, (ApprovalRequest, TurnFinished)):
+                self.assertNotIn(type(event), seen)
+                seen[type(event)] = event
+            if len(seen) == 2:
+                break
+        finished, request = seen[TurnFinished], seen[ApprovalRequest]
+        self.assertEqual((finished.outcome, request.turn_id), ("completed", finished.turn_id))
+        return request
 
     def child_command(self, decision):
         return [codex_command(100, threadId=CHILD, turnId=CHILD_TURN, command="touch child.txt",
@@ -99,8 +120,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
-                finished = await self.until(events, TurnFinished, outcome="completed")
-                request = await self.until(events, ApprovalRequest, turn_id=finished.turn_id)
+                request = await self.card_after_the_turn(events)
                 self.assertIsNotNone(request.agent_id)
                 self.assertNotIn(CHILD, request.agent_id)
                 await self.accepted(session.reply(request.request_id, "accept"))
@@ -166,8 +186,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "claude") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
-                finished = await self.until(events, TurnFinished, outcome="completed")
-                request = await self.until(events, ApprovalRequest, turn_id=finished.turn_id)
+                request = await self.card_after_the_turn(events)
                 self.assertIsNotNone(request.agent_id)
                 await self.accepted(session.reply(request.request_id, "allow"))
                 await self.until(events, ApprovalResolved, reason="answered", agent_id=request.agent_id)
@@ -175,29 +194,6 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 await self.written("stopped")
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", error=None)
-
-    @needs_debug_core
-    async def test_claude_card_of_a_request_after_the_result_follows_the_turn_end(self):
-        child = claude_child_approval("child-bash", **ALLOW)
-        # Its notice proves that the core has read the request before it.
-        plan = claude_child_approval("plan", **DENIAL)
-        plan[0]["send"]["request"].update(tool_name="ExitPlanMode", input={"plan": "Child plan"})
-        script = self.claude_turns(*started(), native("claude.result"), child[0], *plan, child[1])
-        gate = self.root / "gate"
-        gate.mkdir()
-        hooks = {sessions.HOOK_PREFIX + "EXIT_GATE": f"claude-store-attest:{gate}"}
-        async with self.client("claude", script, **hooks) as client:
-            session, events = await self.claude_session(client)
-            async with session:
-                await self.until(events, SessionNotice, **NOTICE)
-                (gate / "resume").touch()
-                async for event in events:
-                    self.assertNotIsInstance(event, ApprovalRequest, "shown before the turn finished")
-                    if isinstance(event, TurnFinished):
-                        break
-                request = await self.until(events, ApprovalRequest, turn_id="t1")
-                await self.accepted(session.reply(request.request_id, "allow"))
-                await self.ended(session, events)
 
     @needs_debug_core
     async def test_claude_child_request_is_withdrawn_when_its_execution_ends(self):
@@ -267,7 +263,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         script = self.codex_script(
             child_spawned(), child_turn("started"), codex_completed(), *interrupted(8, CHILD, CHILD_TURN),
         )
-        async with self.client("codex", script, **{CONTROL_TIMEOUT_HOOK: "1"}) as client:
+        async with self.client("codex", script, **STOP_LIMIT) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
@@ -749,8 +745,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             {"wait_for_file": "stopped"}, child_turn("started"), *interrupted(9, CHILD, CHILD_TURN),
             {"wait_for_file": "never"},
         )
-        limit = {CONTROL_TIMEOUT_HOOK: "session-agent-stop:1000"}
-        async with self.client("codex", script, **limit) as client:
+        async with self.client("codex", script, **STOP_LIMIT) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
@@ -760,6 +755,235 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                 # Well before the fake CLI gives up and exits.
                 result = await asyncio.wait_for(self.terminal(events, "failed"), 5)
                 self.assertEqual(result.error.code, "provider_error")
+
+    async def queued_reply(self, provider, script, decision, reason):
+        """Reply while the write is held, let the CLI end what was asked, resume."""
+        gate = self.root / "gate"
+        gate.mkdir()
+        async with self.client(provider, script, **{WRITE_GATE: f"{provider}-approval-write:{gate}"}) as client:
+            async with await self.open(client, provider) as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                request = await self.until(events, ApprovalRequest)
+                reply = asyncio.ensure_future(session.reply(request.request_id, decision))
+                self.assertTrue(await wait_for_path(gate / "exited", sessions.BOUND))
+                (self.root / "queued").touch()
+                if reason == "turn_ended":
+                    await self.until(events, SessionNotice, reason="unsupported_request")
+                    (gate / "resume").touch()
+                await self.until(events, ApprovalResolved, reason=reason)
+                (gate / "resume").touch()
+                await reply
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_queued_allow_is_not_written_after_its_execution_ends(self):
+        script = self.claude_turns(
+            *started(), claude_child_approval("child", **ALLOW)[0], {"wait_for_file": "queued"},
+            task("task_notification", status="completed"), {"wait_for_file": "gate/resume"},
+            native("claude.result"),
+        )
+        await self.queued_reply("claude", script, "allow", "provider_withdrawn")
+
+    @needs_debug_core
+    async def test_codex_queued_accept_is_not_written_after_its_execution_ends(self):
+        script = self.codex_script(*self.codex_end(
+            child_spawned(), child_turn("started"), self.child_asks()[0], {"wait_for_file": "queued"},
+            child_turn("completed", status="completed"), {"wait_for_file": "gate/resume"},
+        ))
+        await self.queued_reply("codex", script, "accept", "provider_withdrawn")
+
+    @needs_debug_core
+    async def test_claude_queued_allow_is_refused_after_its_turn_closed(self):
+        ask = claude_approval("main", "Bash", BASH, **DENIAL)
+        # Outside plan mode this is unsupported: its notice shows that the result was read.
+        other = claude_approval("other", "ExitPlanMode", {"plan": "Plan"}, **DENIAL)
+        script = self.claude_turns(
+            ask[0], {"wait_for_file": "queued"}, native("claude.result"), other[0], ask[1], other[1],
+        )
+        await self.queued_reply("claude", script, "allow", "turn_ended")
+
+    @needs_debug_core
+    async def test_codex_queued_accept_is_declined_after_its_turn_closed(self):
+        script = self.codex_script(
+            codex_command(100, command="touch a.txt", cwd=str(self.workspace), environmentId="local",
+                          availableDecisions=["accept", "decline"]),
+            {"wait_for_file": "queued"}, codex_completed(),
+            {"send": {"id": 101, "method": "item/unknown/request",
+                      "params": {"threadId": CODEX_ID, "turnId": CODEX_TURN}}},
+            codex_decision(100, "decline"), expected({"id": 101}), {"touch": "answered"},
+        )
+        await self.queued_reply("codex", script, "accept", "turn_ended")
+
+    @needs_debug_core
+    async def test_codex_cancel_refuses_the_other_card_of_its_execution_without_more_records(self):
+        def asks(number):
+            return codex_command(number, threadId=CHILD, turnId=CHILD_TURN, command="touch child.txt",
+                                 cwd=str(self.workspace), environmentId="local",
+                                 availableDecisions=["accept", "cancel", "decline"])
+
+        script = self.codex_script(
+            child_spawned(), child_turn("started"), asks(100), asks(101), codex_decision(100, "cancel"),
+            codex_decision(101, "decline"), codex_completed(), {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                first = await self.until(events, ApprovalRequest)
+                second = await self.until(events, ApprovalRequest)
+                await self.accepted(session.reply(first.request_id, "cancel"))
+                await self.until(events, ApprovalResolved, reason="answered")
+                await asyncio.wait_for(self.until(
+                    events, ApprovalResolved, request_id=second.request_id, reason="turn_ended"), 5)
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_codex_late_conflict_of_a_sender_refuses_the_card_of_its_child(self):
+        second = "00000000-0000-7000-8000-0000000000b3"
+        activity = {"type": "subAgentActivity", "id": "activity", "agentThreadId": LATE,
+                    "agentPath": "/root/child", "kind": "started"}
+        script = self.codex_script(
+            child_spawned(), child_turn("started"),
+            codex_notification("item/started", threadId=CHILD, turnId=CHILD_TURN, item=activity),
+            child_turn("started", LATE, LATE_TURN), self.child_asks(thread=LATE, turn=LATE_TURN)[0],
+            codex_completed(), *codex_turn(8, "Second", turn_id=second),
+            # The same execution of the sender, now under another root.
+            child_turn("started", root=second), codex_decision(100, "decline"),
+            codex_completed(turn_id=second), {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                card = await self.until(events, ApprovalRequest)
+                await self.until(events, TurnFinished)
+                await self.accepted(session.send("Second"))
+                await self.until(events, ApprovalResolved, request_id=card.request_id, reason="turn_ended")
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_unsupported_request_retires_the_waiting_one_of_its_id(self):
+        waiting = claude_child_approval("same", "workflow-1", **ALLOW)[0]
+        other = {"send": {"type": "control_request", "request_id": "same",
+                          "request": {"subtype": "something_else"}}}
+        script = self.claude_turns(
+            waiting, other, expected(claude_response("same", DENIAL)), native("claude.result"),
+        )
+        async with self.client("claude", script) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
+                    if isinstance(event, TurnFinished):
+                        break
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_claude_late_child_that_ignores_the_stop_of_a_healthy_turn_ends_the_session(self):
+        script = self.claude_turns(
+            agent_call(), claude_control("interrupt", "interrupt-1"),
+            native("claude.control_success", response={"request_id": "interrupt-1"}),
+            *self.second_turn(task("task_started", task_type="local_agent", tool_use_id="toolu-1")),
+            claude_control("interrupt", "stop-task-1"), {"wait_for_file": "never"},
+        )
+        async with self.client("claude", script, **STOP_LIMIT) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                await self.accepted(session.interrupt())
+                await self.until(events, TurnFinished)
+                await self.accepted(session.send("Second"))
+                result = await asyncio.wait_for(self.terminal(events, "failed"), 5)
+                self.assertEqual(result.error.code, "provider_error")
+
+    async def fails_over_a_limit(self, shown, held, *reads):
+        """`shown` child cards, then `held` requests that a later verification
+        holds back. The session fails; `reads` are the first frames the CLI reads."""
+        def ask(number):
+            return claude_child_approval(f"child-{number}", **DENIAL)
+
+        requests = shown + held
+        script = self.claude_turns(
+            *started(), *(ask(number)[0] for number in range(shown)), native("claude.result"),
+            {"wait_for_file": "go"}, native("claude.system_init"), {"wait_for_file": "held"},
+            *(ask(number)[0] for number in range(shown, requests)), {"touch": "sent"},
+            *reads, NEVER,
+        )
+        gate = self.root / "gate"
+        gate.mkdir()
+        (gate / "resume").touch()
+        hooks = {WRITE_GATE: f"claude-store-attest:{gate}"}
+        async with self.client("claude", script, **hooks) as client:
+            session, events = await self.claude_session(client)
+            async with session:
+                for _ in range(shown):
+                    await self.until(events, ApprovalRequest)
+                await self.until(events, TurnFinished)
+                (gate / "resume").unlink()
+                (gate / "exited").unlink(missing_ok=True)
+                (self.root / "go").touch()
+                self.assertTrue(await wait_for_path(gate / "exited", sessions.BOUND))
+                (self.root / "held").touch()
+                if await wait_for_path(self.root / "sent", sessions.BOUND):
+                    await asyncio.sleep(0.5)
+                (gate / "resume").touch()
+                result = await self.terminal(events, "failed")
+                self.assertEqual(result.error.code, "protocol_error")
+
+    @needs_debug_core
+    async def test_claude_requests_over_the_limit_get_an_answer_and_fail_the_session(self):
+        # One more than the core keeps unshown: it is answered first.
+        answer = expected({"type": "control_response", "response": {"request_id": "child-258"}})
+        first = {**answer, "timeout_ms": 60_000}
+        await self.fails_over_a_limit(0, 259, first)
+
+    @needs_debug_core
+    async def test_claude_failed_publication_fails_the_session_as_a_protocol_error(self):
+        # 257 live cards are the limit; the sweep stops with requests left.
+        await self.fails_over_a_limit(200, 100)
+
+    @needs_debug_core
+    async def test_codex_stop_refuses_many_waiting_requests_at_once(self):
+        asks = [self.child_asks(number, "decline") for number in range(100, 130)]
+        script = self.codex_script(
+            child_turn("started"), *(ask[0] for ask in asks), codex_completed(), {"touch": "asked"},
+            *(ask[1] for ask in asks), *interrupted(8, CHILD, CHILD_TURN),
+            child_turn("completed", status="interrupted"), {"touch": "answered"},
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, TurnFinished)
+                await self.written("asked")
+                await self.accepted(session.interrupt())
+                await self.ended(session, events)
+
+    @needs_debug_core
+    async def test_codex_failed_publication_refuses_every_request_left(self):
+        def ask(number, thread=CHILD, turn=CHILD_TURN):
+            return self.child_asks(number, "decline", thread, turn)[0]
+
+        named = {"type": "subAgentActivity", "id": "activity", "agentThreadId": LATE,
+                 "agentPath": "/root/child", "kind": "started"}
+        script = self.codex_script(
+            child_spawned(), child_turn("started"), *(ask(number) for number in range(240)),
+            child_turn("started", LATE, LATE_TURN),
+            *(ask(number, LATE, LATE_TURN) for number in range(240, 270)),
+            codex_notification("item/started", turnId=CODEX_TURN, item=named),
+            # 257 cards are the limit: the 18th of the late child fails.
+            *({**expected({"result": {"decision": "decline"}}), "timeout_ms": 60_000} for _ in range(13)),
+            NEVER,
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                result = await self.terminal(events, "failed")
+                self.assertEqual(result.error.code, "protocol_error")
+        answered = {entry["received"]["id"] for entry in observations(self.root)
+                    if "result" in entry.get("received", {})}
+        self.assertEqual(answered, set(range(257, 270)))
 
     async def claude_session(self, client, **options):
         session = await self.open(client, "claude", **options)
@@ -897,7 +1121,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def stop_unplaced_child(self, *before, **after):
         """A known agent whose start names no user turn, and a stop that it ignores."""
         script = self.codex_script(child_spawned(), child_turn("started", root="unknown"), *before)
-        async with self.client("codex", script, **{CONTROL_TIMEOUT_HOOK: "7"}) as client:
+        async with self.client("codex", script, **STOP_LIMIT) as client:
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
@@ -1248,11 +1472,16 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                         break
                 (self.root / "verified").touch()
                 seen = []
+                reply = None
                 async for event in events:
+                    if isinstance(event, ApprovalRequest):
+                        # Queued against the turn end: it must not be written.
+                        reply = asyncio.ensure_future(session.reply(event.request_id, "allow"))
                     if isinstance(event, (ApprovalRequest, ApprovalResolved, TurnFinished)):
                         seen.append((event.kind, getattr(event, "reason", None)))
                     if isinstance(event, TurnFinished):
                         break
+                await reply
                 self.assertEqual([("approval_request", None), ("approval_resolved", "turn_ended"),
                                   ("turn_finished", None)], seen)
                 await self.ended(session, events)
