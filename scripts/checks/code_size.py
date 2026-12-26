@@ -1,9 +1,12 @@
 """Keep functions and files small: today's exceptions are listed and may only shrink.
 
 A function may have 100 lines and a file 600 product lines. code_size_python.json
-and code_size_rust.json, beside this script, hold what is over a limit today
-with its length. Test code and generated files are not counted. Rust is measured
-here too, because Clippy does not run in CI.
+and code_size_rust.json, beside this script, list what is over a limit today with
+its lengths, by file path or by function name, so a move keeps a function's entry.
+Test code and generated files are not counted. Rust is measured by indentation,
+not parsed (Clippy does not run in CI): unusual cfg expressions, macros and
+multi-line string literals are read as they are laid out. The check guides
+reviewers and people who cooperate.
 """
 
 import ast
@@ -18,14 +21,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 import package  # noqa: E402
 
-SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[2]
 LIMITS = {"files": 600, "functions": 100}
 PYTHON_SOURCES = ("src/sdks/python/src/**/*.py", "scripts/**/*.py", "tests/live/*")
 RUST_SOURCES = "src/core/crates/*/src/**/*.rs"
-RUST_TOKEN = re.compile(
-    r"""//[^\n]*|/\*|(?:b|c)?r(\#*)"|(?:b|c)?"(?:\\.|[^"\\])*"|b?'(?:\\.[^']*|[^'\\])'|\w+|\S""", re.S
-)
+RUST_TEST_FILE = re.compile(r"/(tests?|test_\w+|\w+_tests)(/|\.rs$)")
+RUST_TEST_ITEM = re.compile(r"( *)#\[(?:cfg\((?:test\)|all\(test\b)|(?:tokio::)?test\b)")
+RUST_FN = re.compile(r'( *)(?:pub(?:\([^)]*\))? )?(?:(?:default|const|async|unsafe|extern "C") )*fn (?:r#)?(\w+)')
 
 
 def generated(text: str) -> bool:
@@ -60,149 +62,53 @@ def python_functions(node: ast.AST, scope: tuple = ()):
         yield from python_functions(child, inner)
 
 
-def rust_tokens(text: str) -> list[tuple[str, int, int]]:
-    """(text, first line, last line) of every token outside comments."""
-    tokens, position, line = [], 0, 1
-    while match := RUST_TOKEN.search(text, position):
-        word, start, end = match[0], match.start(), match.end()
-        if word == "/*":
-            depth = 1
-            while depth:
-                mark = re.compile(r"/\*|\*/").search(text, end)
-                depth, end = depth + (1 if mark[0] == "/*" else -1), mark.end()
-        elif match[1] is not None:
-            end = text.index('"' + match[1], end) + 1 + len(match[1])
-        line += text.count("\n", position, start)
-        last = line + text.count("\n", start, end)
-        if not word.startswith(("//", "/*")):
-            tokens.append((text[start:end], line, last))
-        position, line = end, last
-    return tokens
-
-
-def brackets(words: list[str]) -> dict[int, int]:
-    """Map the index of each opening bracket to its closing one."""
-    pairs, open_at = {}, []
-    for index, word in enumerate(words):
-        if word in ("(", "[", "{"):
-            open_at.append(index)
-        elif word in (")", "]", "}"):
-            pairs[open_at.pop()] = index
-    return pairs
-
-
-def is_test_attribute(words: list[str]) -> bool:
-    names = [word for word in words if word[:1].isalpha()]
-    if names[:1] == ["cfg"]:
-        return "test" in names and "any" not in names and "not(test" not in "".join(words)
-    return names == ["test"] or names[:2] == ["tokio", "test"]
-
-
-def item_end(words: list[str], pairs: dict, start: int) -> int:
-    """Index of the last token of the item, field or statement that begins at `start`."""
-    # Commas between generic parameters do not end these items.
-    stops = (";",) if {"fn", "mod", "impl", "struct", "enum"} & set(words[start:start + 6]) else (";", ",")
-    index = start
-    while index < len(words) - 1:
-        if words[index] in stops:
+def block_end(lines: list[str], start: int, indent: str) -> int | None:
+    """Index of the last line of the item at `start`: a one-liner, or up to its closing line."""
+    if lines[start].rstrip().endswith((";", "}")):
+        return start
+    for index in range(start + 1, len(lines)):
+        line = lines[index].rstrip()
+        if line.startswith(indent + "}") and not line.endswith("{"):
             return index
-        if words[index] == "{":
-            end = pairs[index]
-            return end + 1 if words[end + 1:end + 2] in ([";"], [","]) else end
-        if words[index] in (")", "]", "}"):
-            return index - 1
-        index = pairs.get(index, index) + 1
-    return index
+        if line.startswith(indent + ")") and line.endswith(";"):
+            return index  # a declaration without a body
+    return None
 
 
-def impl_name(words: list[str]) -> str:
-    """The type an `impl` header names, without trait and generics."""
-    depth, names = 0, []
-    for before, word in zip(["", *words], words):
-        if word == "<":
-            depth += 1
-        elif word == ">" and before != "-":
-            depth -= 1
-        elif not depth and word == "where":
-            break
-        elif not depth and word == "for":
-            names = []
-        elif not depth and word.isidentifier():
-            names.append(word)
-    return names[-1] if names else "impl"
-
-
-def scan_rust(text: str) -> tuple[int, set, list, list]:
-    """Line count, test lines, product functions and (name, path, is test) of each `mod x;`."""
-    tokens = rust_tokens(text)
-    words = [token[0] for token in tokens]
-    pairs, count = brackets(words), len(text.splitlines())
-    tests, functions, modules = set(), [], []
-    scopes, attributes, index = [], [], 0
-    while index < len(words):
-        word = words[index]
-        scopes = [scope for scope in scopes if scope[0] >= index]
-        if word == "#" and words[index + 1:index + 2] in (["["], ["!"]):
-            inner = words[index + 1] == "!"
-            opening = index + 2 if inner else index + 1
-            content = words[opening + 1:pairs[opening]]
-            if not inner:
-                attributes.append((index, content))
-            elif is_test_attribute(content):
-                tests.update(range(1, count + 1))
-            index = pairs[opening] + 1
+def measure_rust(text: str, path: str) -> tuple[int, list]:
+    """Product lines and (name, lines) of each product function."""
+    lines = text.splitlines()
+    size, functions, skip_to = len(lines), [], 0
+    for index, line in enumerate(lines):
+        test, found = RUST_TEST_ITEM.match(line), RUST_FN.match(line)
+        if index < skip_to or not (test or found):
             continue
-        if any(is_test_attribute(content) for _, content in attributes):
-            end = item_end(words, pairs, index)
-            tests.update(range(tokens[attributes[0][0]][1], tokens[end][2] + 1))
-        path = next((content[-1].strip('"') for _, content in attributes if content[:1] == ["path"]), None)
-        attributes = []
-        following = words[index + 1] if index + 1 < len(words) else ""
-        if word == "mod" and words[index + 2:index + 3] == [";"]:
-            modules.append((following, path, tokens[index][1] in tests))
-        elif word in ("fn", "mod", "trait", "impl") and (word == "impl" or following.isidentifier()):
-            body = index + 1
-            while body < len(words) and words[body] not in ("{", ";"):
-                body = pairs[body] + 1 if words[body] in ("(", "[") else body + 1
-            if words[body:body + 1] == ["{"]:
-                name = impl_name(words[index + 1:body]) if word == "impl" else following
-                if word == "fn":
-                    qualified = "::".join([*(scope[1] for scope in scopes), name])
-                    functions.append((qualified, tokens[pairs[body]][2] - tokens[index][1] + 1, tokens[index][1]))
-                scopes.append((pairs[body], name))
-                index = body
-        index += 1
-    return count, tests, [(name, size) for name, size, first in functions if first not in tests], modules
-
-
-def module_file(parent: Path, name: str, path: str | None) -> Path:
-    """The file that `mod name;` in `parent` loads."""
-    if path:
-        return parent.parent / path
-    base = parent.parent if parent.name in ("mod.rs", "lib.rs", "main.rs") else parent.with_suffix("")
-    candidates = (base / f"{name}.rs", base / name / "mod.rs", parent.parent / f"{name}.rs")
-    return next((candidate for candidate in candidates if candidate.exists()), candidates[0])
+        if test:
+            indent = test[1]
+            item = index + 1
+            while lines[item].startswith((indent + "#", indent + "//")):
+                item += 1
+            # A field or match arm ends with a comma.
+            end = item if lines[item].rstrip().endswith(",") else block_end(lines, item, indent)
+        else:
+            end = block_end(lines, index, found[1])
+        if end is None:
+            raise ValueError(f"{path}:{index + 1}: no end found for this item")
+        if test:
+            size, skip_to = size - (end - index + 1), end + 1
+        else:
+            functions.append((found[2], end - index + 1))
+    return size, functions
 
 
 def rust_sizes(root: Path):
-    """Yield (path, product lines, [(qualified name, lines)]) for each counted Rust file."""
-    scanned = {}
+    """Yield (path, product lines, [(name, lines)]) for each counted Rust file."""
     for path in sorted(root.glob(RUST_SOURCES)):
+        relative = path.relative_to(root).as_posix()
         text = path.read_text("utf-8")
-        if not generated(text):
-            scanned[path.resolve()] = (path.relative_to(root).as_posix(), *scan_rust(text))
-    # A test module in its own file, and everything it declares, is test code.
-    pending = [(path, module) for path, scan in scanned.items() for module in scan[4] if module[2]]
-    test_files = set()
-    while pending:
-        parent, (name, declared, _) = pending.pop()
-        child = module_file(parent, name, declared).resolve()
-        if child in scanned and child not in test_files:
-            test_files.add(child)
-            pending += [(child, module) for module in scanned[child][4]]
-    for path, (relative, count, tests, functions, _) in scanned.items():
-        if path not in test_files:
-            yield relative, count - len(tests), functions
+        in_crate = "/" + relative.split("/src/", 2)[-1]
+        if not RUST_TEST_FILE.search(in_crate) and not generated(text):
+            yield relative, *measure_rust(text, relative)
 
 
 MEASURES = {"python": python_sizes, "rust": rust_sizes}
@@ -241,22 +147,23 @@ def check(root: Path, lists: Path) -> list[str]:
     problems = []
     for language, measure in MEASURES.items():
         listed = json.loads((lists / f"code_size_{language}.json").read_text("utf-8"))
-        measured = over_limit(measure(root))
-        files = {name: [size] for name, size in listed["files"].items()}
-        for kind, entries in (("files", files), ("functions", listed["functions"])):
-            problems += differences(kind, measured[kind], entries)
+        sizes = list(measure(root))
+        if not sizes:
+            problems.append(f"no {language} sources found below {root}")
+        measured = over_limit(sizes)
+        for kind in LIMITS:
+            malformed = [
+                f"{name}: an entry is a list of line counts" for name, value in listed[kind].items()
+                if not (isinstance(value, list) and value and all(type(size) is int for size in value))
+            ]
+            problems += malformed or differences(kind, measured[kind], listed[kind])
     return problems
-
-
-class ArgumentParser(package.ArgumentParser):
-    """The shared help format with this script's summary."""
-
-    summary = SUMMARY
 
 
 def main(argv: list[str] | None = None) -> int:
     """Check the sizes and return a CLI exit code."""
-    parser = ArgumentParser(prog="code_size.py")
+    parser = package.ArgumentParser(prog="code_size.py")
+    parser.summary = __doc__
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="fail when a size differs from the limits and their listed exceptions")
     parser.parse_args(argv)
