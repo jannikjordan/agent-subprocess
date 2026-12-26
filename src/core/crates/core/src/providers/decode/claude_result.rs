@@ -1,0 +1,173 @@
+//! Claude's terminal result record.
+
+use super::diagnostics::{claude_api_diagnostic, claude_api_status, output_invalid};
+use super::{Decoded, Decoder, EventKind, claude_turn_failed, invalid_record, nonempty_text, token, usage};
+use crate::base::failure::Failure;
+use crate::providers::Permission;
+use crate::providers::launch::CLAUDE_WEB_SEARCH;
+use crate::run::run_usage::RunUsage;
+use serde_json::{Map, Value};
+
+const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
+
+impl Decoder {
+    pub(in crate::providers) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        let schema_failure = if self.output_schema {
+            self.claude_schema_failure(event)?
+        } else {
+            None
+        };
+        self.complete()?;
+        // The print invocation submits one text input and does not request
+        // replay. Correlate with the init before updating the legacy identity.
+        let result_id = token(event.get("session_id"));
+        let attributable = self.claude_invocation_record(event, result_id.as_deref());
+        if self.collect_usage
+            && attributable
+            && event.get("subtype").and_then(Value::as_str).is_some()
+            && event.get("is_error").and_then(Value::as_bool).is_some()
+        {
+            let mut summary = RunUsage::claude(event);
+            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && !self.app_tools {
+                summary.tool_calls = Some(0);
+            }
+            self.usage_summary = Some(summary);
+        }
+        if !(self.output_schema || self.reports.is_some()) {
+            self.native_session_id = result_id.or(self.native_session_id.take());
+        }
+        self.usage = usage(event.get("usage"));
+        if let Some(failure) = schema_failure {
+            self.error = Some(failure);
+            return Ok(None);
+        }
+        let text = event.get("result");
+        let subtype = event.get("subtype");
+        let is_error = event.get("is_error");
+        if let Some(max_turns) = self.max_turns {
+            let turns = event.get("num_turns").and_then(Value::as_u64);
+            let bound = max_turns as u64;
+            let subtype = subtype.and_then(Value::as_str);
+            // Claude can count one extra turn in the terminal cutoff record.
+            let cutoff_count = subtype == Some("error_max_turns")
+                && event.get("terminal_reason").and_then(Value::as_str) == Some("max_turns")
+                && turns == Some(bound + 1);
+            if turns.is_some_and(|turns| turns > bound) && !cutoff_count {
+                return Err(Failure::protocol("Claude reported more turns than the requested limit."));
+            }
+            match subtype {
+                Some("error_max_turns") => {
+                    if !attributable || is_error != Some(&Value::Bool(true))
+                        || (turns != Some(bound) && !cutoff_count)
+                    {
+                        return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
+                    }
+                    self.turn_cutoff = true;
+                    return Ok(None);
+                }
+                Some("success") if is_error == Some(&Value::Bool(false))
+                    && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
+                {
+                    return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
+                }
+                _ => {}
+            }
+        }
+        let failed_subtype = subtype
+            .and_then(Value::as_str)
+            .is_some_and(|subtype| subtype != "success");
+        if is_error == Some(&Value::Bool(true)) || failed_subtype {
+            let mut hint = text
+                .and_then(Value::as_str)
+                .and_then(|text| self.recognize(text));
+            if hint.is_none()
+                && let Some(errors) = event.get("errors").and_then(Value::as_array)
+            {
+                hint = errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find_map(|error| self.recognize(error));
+            }
+            self.error = Some(hint.unwrap_or_else(claude_turn_failed));
+            return Ok(None);
+        }
+        let Some(text) = text.and_then(Value::as_str).filter(|_| {
+            subtype.and_then(Value::as_str) == Some("success")
+                && is_error == Some(&Value::Bool(false))
+        }) else {
+            return Err(Failure::protocol(
+                "Claude emitted a malformed terminal result.",
+            ));
+        };
+        if !self.claude_initialized {
+            let message = "Claude did not report its tool capabilities.";
+            return Err(if self.native_web_search {
+                self.restricted_tool_failure(message, Some(CLAUDE_WEB_SEARCH), "capability_missing")
+            } else {
+                Failure::protocol(message)
+            });
+        }
+        if self.output_schema {
+            self.schema_payload = event
+                .get("structured_output")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        self.text = Some(text.to_owned());
+        Ok(Some((EventKind::AnswerSnapshot, text.to_owned())))
+    }
+
+    pub(in crate::providers) fn claude_schema_failure(
+        &self,
+        event: &Map<String, Value>,
+    ) -> Result<Option<Failure>, Failure> {
+        let subtype = nonempty_text(event.get("subtype").ok_or_else(invalid_record)?)?;
+        let is_error = event
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .ok_or_else(invalid_record)?;
+        let status = match event.get("api_error_status") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(invalid_record)?),
+        };
+        let text = event.get("result");
+        if subtype == "success" {
+            let text = text.and_then(Value::as_str).ok_or_else(invalid_record)?;
+            if is_error {
+                return Ok(Some(
+                    self.recognize_missing_session(text)
+                        .or_else(|| status.and_then(claude_api_status))
+                        .or_else(|| claude_api_diagnostic(text))
+                        .unwrap_or_else(claude_turn_failed),
+                ));
+            }
+            return if self.claude_initialized {
+                Ok(None)
+            } else {
+                Err(invalid_record())
+            };
+        }
+        if !is_error || text.is_some_and(|value| !value.is_string()) {
+            return Err(invalid_record());
+        }
+        let retry = subtype == CLAUDE_SCHEMA_RETRIES;
+        let errors = match event.get("errors") {
+            Some(Value::Array(errors)) if errors.iter().all(Value::is_string) => errors.as_slice(),
+            None if !retry => &[],
+            _ => return Err(invalid_record()),
+        };
+        let error_lines = || errors.iter().filter_map(Value::as_str);
+        let failure = text.and_then(Value::as_str).into_iter().chain(error_lines())
+            .find_map(|text| self.recognize_missing_session(text))
+            .or_else(|| status.and_then(claude_api_status))
+            .or_else(|| text.filter(|_| !retry).and_then(Value::as_str).into_iter()
+                .chain(error_lines()).find_map(claude_api_diagnostic));
+        Ok(Some(failure.unwrap_or_else(|| {
+            if retry {
+                output_invalid()
+            } else {
+                claude_turn_failed()
+            }
+        })))
+    }
+}
