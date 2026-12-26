@@ -37,7 +37,7 @@ pub(crate) async fn check_account(
     })
 }
 
-pub(super) async fn check_codex(
+async fn check_codex(
     argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
@@ -214,7 +214,7 @@ pub(super) async fn claude_account_with(
     decode_claude_account(&data, exit_code, bound_store.is_some()).map_err(Into::into)
 }
 
-pub(super) fn decode_guarded_claude_status(
+fn decode_guarded_claude_status(
     status: &[u8],
     code: i32,
 ) -> std::result::Result<(Map<String, Value>, ClaudeAccount), Failure> {
@@ -290,7 +290,7 @@ pub(super) fn claude_subscription_plan(account: ClaudeAccount) -> Result<String>
     }
 }
 
-pub(super) async fn check_claude(
+async fn check_claude(
     argv: &[OsString],
     cwd: &Path,
     stop: &Stop,

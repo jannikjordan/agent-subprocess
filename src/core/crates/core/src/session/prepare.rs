@@ -13,7 +13,10 @@ pub(super) struct Prepared {
 
 /// Select the adapter and claim the store. None when the session was closed
 /// while the CLI was still being selected.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of the opening session that run_open owns and goes on using; a struct would exist for this one call"
+)]
 pub(super) async fn prepare(
     id: &RunIdentity,
     request: Result<OpenSession>,

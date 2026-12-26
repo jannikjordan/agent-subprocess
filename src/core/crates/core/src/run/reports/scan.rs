@@ -154,7 +154,7 @@ impl Line {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Candidate {
+struct Candidate {
     text: String,
     object_started: bool,
 }
@@ -185,7 +185,7 @@ impl Candidate {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Fence {
+struct Fence {
     delimiter: u8,
     length: usize,
 }
@@ -205,7 +205,7 @@ impl Fence {
 }
 
 #[derive(Clone)]
-pub(super) enum FenceLine {
+enum FenceLine {
     Indent(u8),
     Run(Fence),
     Tail(Fence),

@@ -12,13 +12,13 @@ pub(crate) enum Attestation {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StdoutState {
+enum StdoutState {
     Reading,
     Partial,
     Drained,
 }
 
-pub(super) struct PromptGateState {
+struct PromptGateState {
     attestation: Attestation,
     stdout: StdoutState,
     deadline: Option<Instant>,
@@ -133,7 +133,7 @@ impl Drop for PromptReceipt {
 
 pub(super) type WritePoll = Poll<io::Result<Option<usize>>>;
 pub(super) type PromptWrite<'a> = dyn FnMut() -> WritePoll + 'a;
-pub(super) type AuthorizePrompt = dyn Fn(&mut PromptWrite) -> Option<WritePoll> + Send + Sync;
+type AuthorizePrompt = dyn Fn(&mut PromptWrite) -> Option<WritePoll> + Send + Sync;
 
 pub(super) struct GuardedPrompt {
     pub(super) frame: Value,
