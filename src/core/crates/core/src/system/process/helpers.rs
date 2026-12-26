@@ -10,8 +10,8 @@ use super::POLL;
 #[cfg(all(target_os = "linux", not(test)))]
 use super::sys;
 use super::{
-    ChildInput, ChildOutput, GRACE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, discard, settle_orphans,
-    start,
+    ChildInput, ChildOutput, GRACE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, discard, end_discard,
+    settle_orphans, start,
 };
 
 /// Run a configuration helper and confirm settlement independently of its RPC result.
@@ -70,7 +70,7 @@ where
         .min(GRACE);
     child.tree.wait_settled(grace).await;
     cleanup(&mut child).await;
-    drop(drain);
+    end_discard(drain);
     #[cfg(target_os = "macos")]
     let descendants_settled = child.tree.wait_for_observed_descendants(deadline).await;
     #[cfg(not(target_os = "macos"))]
@@ -102,7 +102,7 @@ where
     let drain = discard(stderr);
     let outcome = exchange(input, output).await;
     cleanup(&mut child).await;
-    drop(drain);
+    end_discard(drain);
     outcome
 }
 
@@ -138,7 +138,7 @@ where
     // Its stdin is closed now. Give it the usual time to exit on its own.
     child.tree.wait_settled(GRACE).await;
     cleanup(&mut child).await;
-    drop(drain);
+    end_discard(drain);
     outcome
 }
 

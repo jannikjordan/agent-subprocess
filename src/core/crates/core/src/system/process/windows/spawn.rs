@@ -3,7 +3,7 @@
 use super::*;
 
 /// A process attribute list holding the job and the inherited handles.
-pub(super) struct Attributes {
+struct Attributes {
     buffer: Vec<usize>,
 }
 
@@ -183,7 +183,7 @@ pub(super) struct Console {
 }
 
 impl Console {
-    pub(super) fn open(inherit: bool) -> io::Result<Self> {
+    fn open(inherit: bool) -> io::Result<Self> {
         use windows_sys::Win32::System::Console::GetConsoleMode;
 
         let input = standard_device("CONIN$", GENERIC_READ | GENERIC_WRITE, inherit)?;

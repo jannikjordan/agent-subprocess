@@ -23,14 +23,14 @@ pub(super) enum Input {
 
 /// Reader state is separate from task scheduling and process-tree membership.
 pub(super) struct ReadProgress {
-    pub(super) state: Mutex<ReadState>,
+    state: Mutex<ReadState>,
     pub(super) changed: Notify,
     pub(super) draining: std::sync::atomic::AtomicBool,
     pub(super) pending_is_empty: bool,
 }
 
-pub(super) struct ReadState {
-    pub(super) last: Instant,
+struct ReadState {
+    last: Instant,
     empty: [Option<Instant>; 2],
     ended: [bool; 2],
 }
@@ -282,7 +282,7 @@ pub(super) async fn read_records(
     }
 }
 
-pub(super) fn handle_record(
+fn handle_record(
     record: &[u8],
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<&mpsc::UnboundedSender<Input>>,

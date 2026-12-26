@@ -278,10 +278,10 @@ impl AppServer {
             // A configured answer also needs a zero exit and settled descendants. The
             // worker already consumed the close, so a failed verdict is reported here.
             let session = async {
-                let (next, verdict) = session.await?.verdict(stop);
-                if !self.configured {
-                    return Result::<Next>::Ok(next);
-                }
+                let (next, verdict) = match session.await? {
+                    closed if !self.configured => return Result::<Next>::Ok(closed.value),
+                    closed => closed.verdict(stop),
+                };
                 let clean = verdict.is_ok() && matches!(next, Next::Drained);
                 if let Some(trace) = diagnostic {
                     trace.record("close_verdict", Some(i32::from(!clean)));

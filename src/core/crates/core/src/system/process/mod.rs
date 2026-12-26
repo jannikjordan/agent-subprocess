@@ -46,7 +46,7 @@ pub(crate) use auth_command::{AUTH_VERIFICATION_UNSAFE, AuthProgress, native_aut
 pub(crate) use auth_command::auth_gui_containment_available;
 pub use child::Child;
 pub(crate) use child::{ChildInput, ChildOutput};
-use child::{Pipes, StartFailure, StdioMode, discard};
+use child::{Pipes, StartFailure, StdioMode, discard, end_discard};
 pub(crate) use helpers::{with_auth_child, with_observed_child, with_server_child};
 use interact::interact;
 use options::argument_size_failure;
