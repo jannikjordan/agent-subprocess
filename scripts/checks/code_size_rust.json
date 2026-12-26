@@ -30,7 +30,7 @@
     "pump": [118],
     "read_frames": [137],
     "receive": [179],
-    "run": [153, 140, 116],
+    "run": [153, 140, 110],
     "run_auth_command": [145],
     "run_open": [179],
     "run_selector_failure": [104],

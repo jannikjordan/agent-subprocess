@@ -210,13 +210,7 @@ impl AppServer {
             let store = self.store.clone();
             tokio::select! {
                 biased;
-                command = controls.recv() => {
-                    if !matches!(command, Some(Control::Close) | None) {
-                        return Err(unexpected_control().into());
-                    }
-                    events.close_input(|| {}).await?;
-                    return Ok(());
-                }
+                command = controls.recv() => return events.closed_before_spawn(command, unexpected_control()).await,
                 () = stop.wait() => return Ok(()),
                 result = bounded_fs(hook_label!("store-spawn"), startup, move || store.verify()) => result?,
             }

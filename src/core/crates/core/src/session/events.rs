@@ -232,6 +232,20 @@ impl ProviderEvents {
         self.gate.lock().unwrap().graceful_close_deadline
     }
 
+    /// End a session whose provider process is not running yet. Only a close, or
+    /// the caller going away, ends it cleanly; any other control is `unexpected`.
+    pub(crate) async fn closed_before_spawn(
+        &self,
+        command: Option<Control>,
+        unexpected: Failure,
+    ) -> crate::base::failure::Result<()> {
+        if !matches!(command, Some(Control::Close) | None) {
+            return Err(unexpected.into());
+        }
+        self.close_input(|| {}).await?;
+        Ok(())
+    }
+
     // Keep input writable if a newly published instance still needs a refusal.
     // Once this succeeds, a later stdout request cannot reopen provider stdin.
     pub(crate) async fn close_input(&self, cutoff: impl FnOnce()) -> Result<bool> {
