@@ -97,6 +97,12 @@ inside the workspace.
 installation on Windows and Claude image input with every model.
 [Installers](../reference/installers.md#check-and-update-a-cli)
 
+**0.17.0.** Added Codex image generation with template images. Chats show
+the approval requests of sub-agents, and `interrupt` stops them. Restricted
+Codex runs offer no sub-agent tools.
+[Image generation](../reference/native-tools.md#codex-image-generation),
+[sub-agents](../reference/chat-events.md#sub-agents)
+
 Claude reports are supported on macOS for fresh ephemeral, fresh
 persistent and resumed `prompt_only` runs. Both providers support schemas
 on those routes on macOS, Linux x64 and Windows 11.

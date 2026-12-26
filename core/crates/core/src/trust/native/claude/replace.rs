@@ -179,32 +179,8 @@ fn creation_mode_is_acceptable(error: &io::Error) -> bool {
 }
 
 fn rename(parent: &File, from: &CStr, to: &CStr, replace: bool) -> io::Result<()> {
-    let fd = parent.as_raw_fd();
-    // SAFETY: the live directory descriptor and terminated names stay valid.
-    let status = unsafe {
-        if replace {
-            libc::renameat(fd, from.as_ptr(), fd, to.as_ptr())
-        } else {
-            // A writer outside our lock may have just created the initial store.
-            #[cfg(target_os = "linux")]
-            let status = libc::syscall(
-                libc::SYS_renameat2,
-                fd,
-                from.as_ptr(),
-                fd,
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            ) as libc::c_int;
-            #[cfg(target_os = "macos")]
-            let status = libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL);
-            status
-        }
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    // Without `replace`, a writer outside our lock may have just created the initial store.
+    crate::platform::rename_at(Some(parent), from, to, replace)
 }
 
 #[test]

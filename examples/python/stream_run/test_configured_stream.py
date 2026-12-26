@@ -63,6 +63,9 @@ class ConfiguredStreamTest(unittest.TestCase):
                 frame = {key: data.pop(key) for key in (
                     "session_ref", "provider", "sequence", "turn_id", "kind",
                 )}
+                # The protocol leaves out the main agent's ID instead of sending null.
+                if data.get("agent_id") is None:
+                    data.pop("agent_id", None)
                 if "approval_kind" in data:
                     data["kind"] = data.pop("approval_kind")
                 frame.update(type="session_event", data=data)

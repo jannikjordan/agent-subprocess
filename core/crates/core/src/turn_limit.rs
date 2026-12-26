@@ -40,7 +40,7 @@ pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failur
         || request.answer_deltas
         || request.approval_policy.is_some()
         || request.approval_timeout_seconds.is_some()
-        || request.native_web_search
+        || request.uses_native_tools()
         || !crate::evidence::supports_turn_limit(route, request.executable.as_deref())
     {
         return Err(unsupported("Native turn limits (max_turns) are unverified for this run."));

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.17.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Use a configured run or chat if a Codex job needs sub-agents. Restricted runs no longer offer them.
+- Handle `image_generation_failed` and `quota_exceeded` (reason `image_limit`) if you request `image_generation`.
+- Drop a `None` `agent_id` when you write approval events as protocol JSON. The schema rejects null.
+- Update a separately installed core with the SDK. `image_generation` and sub-agent approvals need both.
+- Expect `idle_close_seconds` to count only while no sub-agent runs.
+- Expect `interrupt` to take longer in chats with sub-agents. It waits up to 30 seconds for them to end.
+- Expect a mode change to stop running sub-agents before the CLI restarts.
+- Accept `t0` as `turn_id` of a sub-agent's approval. It means that no turn is known.
+- Answer sub-agent approvals, also after `TurnFinished`, or set `approval_timeout_seconds`.
+
+### Added
+
+- **Codex images:** `RunError.resets_at` says when an image limit ends, if Codex reports it. [Details](docs/reference/errors.md)
+- **Codex images:** `image_generation` turns a prompt into PNG files. It also takes `images` as templates. [Guide](docs/reference/native-tools.md#codex-image-generation)
+
+### Fixed
+
+- **Codex:** restricted runs no longer offer sub-agent tools.
+- **Sub-agents:** chats show their approval requests, and `interrupt` stops them. [Details](docs/reference/chat-events.md#sub-agents)
+
 ## 0.16.0
 
 <!-- Generated from changes/ -->

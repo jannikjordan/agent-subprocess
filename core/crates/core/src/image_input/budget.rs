@@ -20,8 +20,13 @@ fn charge(size: usize) {
     });
 }
 
-pub fn decode<T, O>(read: fn(&T) -> O, image: &T) -> O {
-    REMAINING.set(Some(64 * 1024 * 1024));
+pub fn decode<T: ?Sized, O>(read: fn(&T) -> O, image: &T) -> O {
+    within(64 * 1024 * 1024, read, image)
+}
+
+/// The same limit with the budget of another media policy.
+pub(super) fn within<T: ?Sized, O>(budget: usize, read: fn(&T) -> O, image: &T) -> O {
+    REMAINING.set(Some(budget));
     let outcome = read(image);
     REMAINING.set(None);
     outcome

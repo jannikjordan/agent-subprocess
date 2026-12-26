@@ -25,6 +25,9 @@ pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3]
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
+    ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
+    ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
+    ("image_generation_with_images", "codex", "win32", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", Some([2, 1, 357])),
     ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", Some([2, 1, 357])),
     ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", Some([2, 1, 357])),
@@ -48,7 +51,7 @@ pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("usage_headroom_with_images", "claude", "win32", "prompt_only", "ephemeral", "", None),
 ];
 pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[("web_search", &["codex", "claude"]), ("web_fetch", &["claude"]), ("image_generation", &["codex"]), ("sub_agents", &["codex", "claude"]), ("codex_browser_use", &[]), ("codex_computer_use", &[]), ("codex_memories", &[]), ("codex_view_image", &[])];
-pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral")];
+pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral", None, false), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral", None, false), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral", None, false), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral", None, false), ("image_generation", "codex", "darwin", "run", "prompt_only", "ephemeral", Some([0, 180, 0]), true), ("image_generation", "codex", "linux", "run", "prompt_only", "ephemeral", Some([0, 180, 0]), true), ("image_generation", "codex", "win32", "run", "prompt_only", "ephemeral", Some([0, 180, 0]), true)];
 pub(super) const NATIVE_INVALID: &str = "native_tools must contain distinct registered tool names.";
 pub(super) const NATIVE_CONFIGURED: &str = "native_tools is unavailable with permissions=\"user_cli\".";
 pub(super) const NATIVE_RESUME: &str = "native_tools is unavailable when resuming a native session.";

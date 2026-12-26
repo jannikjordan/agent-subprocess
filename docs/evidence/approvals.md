@@ -6,6 +6,9 @@
 | 2026-12-24 | macOS, Linux, Windows | Codex 0.180.0 | File-change rows passed after #338 fix; L10 unexercised on Linux and Windows; links, deletes, moves and outside paths fake-only; policy not run on 0.181 |
 | 2026-12-23 | macOS, Linux, Windows | Codex 0.180.0 | Raw probe: add/edit written; read-only second file caused first edit twice; shell declined |
 | 2026-12-23 | Linux x86-64 | Codex 0.181.0-alpha.12 and 0.180.0 | Change locations: core 0.14.0 failed on preview, fixed core passed; configured preview runs used a version shim. Unmodified 0.181 configured and 0.181 macOS/Windows not checked |
+| 2026-12-26 | macOS, Linux, Windows | Claude Code 2.1.358 | [Sub-agent approvals](#sub-agent-approvals-in-chats): approve and stop passed |
+| 2026-12-26 | macOS, Linux, Windows | Codex 0.180.0 | [Sub-agent approvals](#sub-agent-approvals-in-chats): approve, stop and follow-up passed; an approved shell command finished after the stop |
+| 2026-12-26 | macOS | Claude Code 2.1.358 | [Resumed sub-agent](#resumed-claude-sub-agent): known limit confirmed |
 
 ## Interactive approval policy qualification
 
@@ -217,3 +220,45 @@ Configured runs refuse a prerelease CLI, so their two preview rows used a shim t
 answers `--version` with `codex-cli 0.181.0`. Everything else was the real preview.
 Not checked: a configured run with an unmodified 0.181 CLI, and 0.181 on macOS and
 Windows.
+
+## Sub-agent approvals in chats
+
+On December 26, 2026 `ask` chats ran through the public Python SDK with
+synthetic prompts. Claude used Haiku in ephemeral chats, Codex used
+`gpt-6-luna` at low effort in persistent chats. The build was `8dafb93b`
+for Claude on all systems and for Codex on macOS, and `ff6a8c6f` for Codex
+on Linux and Windows. The two builds differ in one Python test file only.
+
+| Check | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Claude: two sub-agents, one approval each, allowed | Pass | Pass | Pass |
+| Claude: `interrupt` while a sub-agent's request is open | Pass | Pass | Pass |
+| Claude: `interrupt` while an approved command runs | Pass | Not run | Not run |
+| Codex: two sub-agents, one approval each, accepted | Pass | Pass | Pass |
+| Codex: `interrupt` while an approved command runs | Pass with note | Pass with note | Pass with note |
+| Codex: request from a follow-up task of the same sub-agent, accepted | Pass | Pass | Pass |
+
+- Every sub-agent request carried an `agent_id`. In the approval checks each approved
+  sub-agent command wrote its file. The interrupted Claude command wrote none.
+- Each stop ended the turn as `interrupted`. Claude's open request ended as
+  `turn_ended`, and no file appeared in the next 50 seconds.
+- Note: the approved Codex shell command (`sleep 45`, then a write) went on
+  after the stop and wrote its file. On December 25 a command of the main
+  agent did the same on macOS with build `724a029e`, so sub-agents are not the cause.
+- Not tested live: a late answer to an ended sub-agent, and whether closing
+  the session ends such a Codex command.
+
+### Resumed Claude sub-agent
+
+On the same day persistent `ask` chats at `ff6a8c6f` resumed a finished
+sub-agent in a later turn, on macOS with Haiku. The resumed agent then started
+its own sub-agent, which needed an approval.
+
+| First turn | Result |
+| --- | --- |
+| Not stopped | The request appeared with `turn_id` `t0`, and an allow worked |
+| Stopped after the sub-agent had finished | Both agents were interrupted and no request appeared, in two of two runs |
+| Stopped while the sub-agent ran | Claude Code refused to resume it (checked without the library) |
+
+Not tested: a resume in a new process, two resumed agents at once, Linux and
+Windows. [User-facing limit](../reference/chat-events.md#sub-agents)

@@ -51,6 +51,7 @@ $ python examples/python/analysis_job/minimal.py
 | Get a JSON object checked against my schema | [Structured output](reference/structured-output.md#structured-output) |
 | Show milestones the model reports | [Reports](reference/reports.md#task-reports) |
 | Attach a PNG or JPEG | [Attach images](guides/images.md#attach-an-image) |
+| Create images with Codex | [Codex image generation](reference/native-tools.md#codex-image-generation) |
 | Let Claude use only my app's tools, and see which loaded | [Use app-owned tools](guides/app-tools.md#run-with-app-owned-tools) |
 | Check app tool server contracts | [App tools](reference/app-tools.md) · [App tool support](reference/app-tool-support.md) |
 | Check image validation and cleanup | [Images](reference/images.md) |

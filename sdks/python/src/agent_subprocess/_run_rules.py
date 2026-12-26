@@ -197,14 +197,25 @@ def native_artifact_dir(value: object, tools: tuple[str, ...]) -> str | None:
                           "invalid", "image_generation", _NATIVE_MESSAGES["artifact_remedy"])
 
 
+def native_tool_route(tool: str, provider: str, permissions: str, retention: str):
+    """The (minimum version, live verified) facts of a route on this host."""
+    key = (tool, provider, host_os(), "run", permissions, retention)
+    return next((row[6:] for row in _tables.NATIVE_TOOL_CANDIDATES if row[:6] == key), None)
+
+
+def _version_numbers(version: str | None) -> tuple[int, ...] | None:
+    match = re.fullmatch(r"(?:codex-cli )?([0-9]+)\.([0-9]+)\.([0-9]+)(?: \(Claude Code\))?", version or "")
+    if not match or any(number != "0" and number.startswith("0") for number in match.groups()):
+        return None
+    return tuple(map(int, match.groups()))
+
+
 def native_tool_failure(
     provider: str, tool: str, *, configured: bool, resume: bool,
     permissions: str = "prompt_only", retention: str = "ephemeral", composed: bool = False,
 ) -> tuple[str, ...] | None:
     """Give requests and discovery the same native tool policy."""
-    if not (configured or resume or composed) and (
-        tool, provider, host_os(), "run", permissions, retention
-    ) in _tables.NATIVE_TOOL_CANDIDATES:
+    if not (configured or resume or composed) and native_tool_route(tool, provider, permissions, retention):
         return None
     candidates = _NATIVE_RULES["tools"][tool]
     remedy = _NATIVE_MESSAGES["remedy"]
@@ -744,14 +755,43 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
         return tuple(app_status(name) for name in ("app_tools", *(part for part in parts if part in selected)))
 
-    def admission_status(name):
+    def templated(name):
+        """Template images for Codex image generation."""
+        return (operation == "run" and info.provider == "codex" and tools == ("image_generation",)
+                and name in ("image_input", "image_generation") and (name == "image_input" or "image_input" in selected))
+
+    def templated_status(name):
+        """Both parts have to be open. A live receipt of the combination adds its floor."""
+        generation = native_status("image_generation", tuple(x for x in selected if x != "image_input"), tools)
+        images = admission_status("image_input", generating=True)
+        for part in (generation, images):
+            if not part.available:
+                return replace(part, name=name)
+        floor = next((row[6] for row in _tables.ADMISSION_ROUTES
+                      if row[:3] == ("image_generation_with_images", info.provider, host_os())), None)
+        minimum = max(filter(None, (floor, _version_numbers(generation.minimum_version),
+                                    _version_numbers(images.minimum_version))), default=None)
+        text = ".".join(map(str, minimum)) if minimum else None
+        if floor and _version_numbers(facts.get("version")) < floor:
+            return replace(
+                images, name=name, available=False, code="unsupported_input", live_verified=False,
+                minimum_version=text, message=f"Template images require {label} CLI {text} or newer.",
+            )
+        live = floor is not None and generation.live_verified and images.live_verified
+        return replace(
+            generation, name=name, live_verified=bool(live), minimum_version=text,
+            message=None if live else "Requestable. Templates with image generation have no live test.",
+            deferred_checks=tuple(dict.fromkeys((*generation.deferred_checks, *images.deferred_checks))),
+        )
+
+    def admission_status(name, generating=False):
         combination = set(selected) | {name}
         combined = set(admission_names) <= combination
         code = "unsupported_input" if name == "image_input" else "limit_unsupported"
         pending = FeatureStatus(name, False, code, IMAGE_REFUSAL if name == "image_input" else
                                 "The usage guard is unavailable for this run.", live_verified=False)
         if (operation != "run" or permissions != "prompt_only" or retention != "ephemeral"
-                or native_tools or combination.difference(("text", *admission_names))):
+                or native_tools and not generating or combination.difference(("text", *admission_names))):
             return pending
         if combined and host_os() == "win32":
             return replace(pending, message="Windows trigger delivery has no verified quota deadline bound.")
@@ -769,14 +809,11 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             return replace(pending, message='Request provider inventory with operation="run".')
         if route_checks[route_key] is not None:
             return replace(pending, message=route_checks[route_key])
-        version = facts.get("version")
-        match = re.fullmatch(r"(?:codex-cli )?([0-9]+)\.([0-9]+)\.([0-9]+)(?: \(Claude Code\))?", version or "")
+        version = _version_numbers(facts.get("version"))
         # One verified window opens the guard. The core treats the other as unavailable.
         guard_only = name == "usage_headroom" and not combined
         complete = bool(minimums) if guard_only else len(minimums) == (4 if combined else 1)
-        verified = bool(complete and match
-                        and all(number == "0" or not number.startswith("0") for number in match.groups())
-                        and tuple(map(int, match.groups())) >= max(minimums))
+        verified = bool(complete and version and version >= max(minimums))
         minimum = ".".join(map(str, max(minimums))) if minimums else None
         if name == "usage_headroom" and not verified:
             return replace(
@@ -946,7 +983,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             if failed:
                 code, message, reason, _, remedy = failed
                 return FeatureStatus(name, False, code, message, reason=reason, remedy=remedy, live_verified=False)
-        if "native_tools" not in hello:
+        if "native_tools" not in hello or "image_generation" in selection and "image_generation" not in hello:
             message = _NATIVE_MESSAGES["worker"]
             return FeatureStatus(name, False, "core_error", message, reason="worker", remedy=message, live_verified=False)
         if failed := evaluate(names or ("text",)):
@@ -958,10 +995,25 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 return FeatureStatus(name, False, "core_error", "The worker did not report this native tool route.", live_verified=False)
             if routes[key] is not None:
                 return FeatureStatus(name, False, "unsupported_setting", routes[key], live_verified=False)
+        rows = [native_tool_route(tool, info.provider, profile, keep) for tool in selection]
+        minimum = max((floor for floor, _ in rows if floor), default=None)
+        version = _version_numbers(facts.get("version"))
+        text = ".".join(map(str, minimum)) if minimum else None
+        if minimum and (version is None or version < minimum):
+            return FeatureStatus(
+                name, False, "unsupported_setting",
+                f"This native tool requires {_label('provider', info.provider)} CLI {text} or newer.",
+                minimum_version=text, reason="capability_missing",
+                remedy=_NATIVE_MESSAGES["remedy"], live_verified=False,
+            )
+        live = all(verified for _, verified in rows)
+        image = ("account", "effective_settings", "model_catalog", "image_quota") if "image_generation" in selection else ()
         return FeatureStatus(
-            name, True, message="Requestable. Live verification is pending.",
-            deferred_checks=(*facts["deferred"], "effective_tools", "permissions", "mcp"),
-            live_verified=False,
+            name, True, message=None if live else "Requestable. Live verification is pending.",
+            minimum_version=text,
+            deferred_checks=tuple(dict.fromkeys(
+                (*facts["deferred"], "effective_tools", "permissions", "mcp", *image))),
+            live_verified=live,
         )
 
     def model_status(name):
@@ -1006,7 +1058,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             continue
         if name in admission_names:
             if operation == "run":
-                checks.append(admission_status(name))
+                checks.append(templated_status(name) if templated(name) else admission_status(name))
             continue
         if set(selected) & set(admission_names) and name not in ("text", "timeout"):
             checks.append(FeatureStatus(name, False, "unsupported_setting",
@@ -1027,7 +1079,9 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                                     live_verified=failed is None if name == "turn_usage" else None))
     if operation == "run" or tools:
         for name in _NATIVE_RULES["tools"]:
-            if set(selected) & set(admission_names):
+            if templated(name):
+                checks.append(templated_status(name))
+            elif set(selected) & set(admission_names):
                 checks.append(FeatureStatus(name, False, "unsupported_setting",
                                             "This combination has no verified admission route.", live_verified=False))
             else:

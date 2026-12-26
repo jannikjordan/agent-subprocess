@@ -425,7 +425,8 @@ def render_python(data: dict) -> str:
     }
     lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
     lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
-    lines.append(f"NATIVE_TOOL_CANDIDATES = frozenset({native_tool_candidates()!r})")
+    lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
+    lines.append(f"NATIVE_TOOL_CANDIDATES = {native_tool_candidates()!r}")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
@@ -461,7 +462,7 @@ def admission_routes() -> tuple:
                 or (feature == "usage_headroom" and window not in ("session", "weekly"))
                 or (feature != "usage_headroom" and (
                     feature not in (("image_input", "usage_headroom_with_images") if provider == "claude"
-                                    else ("image_input",)) or window
+                                    else ("image_input", "image_generation_with_images")) or window
                 ))
                 or (minimum is None) != (receipt is None)
                 or minimum is not None and (
@@ -504,25 +505,35 @@ def macos_installer_routes() -> tuple:
     return tuple(sorted(providers))
 
 
+# The provider and profiles that a launch and decoder mapping exist for.
+NATIVE_TOOL_MAPPINGS = {
+    "web_search": ("claude", ("prompt_only", "workspace_read")),
+    "image_generation": ("codex", ("prompt_only",)),
+}
+
+
 def native_tool_candidates() -> tuple:
-    """Provisional routes approved for runtime checks, with their live status."""
+    """Routes approved for runtime checks: key, minimum version, live status."""
     keys = ("tool", "provider", "os", "operation", "permissions", "retention")
     rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["native_tool_candidates"]
-    candidates = []
+    candidates = {}
     for row in rows:
         key = tuple(row[name] for name in keys)
         tool, provider, os, operation, permissions, retention = key
+        minimum, receipt = row.get("minimum"), row.get("receipt")
+        mapped, profiles = NATIVE_TOOL_MAPPINGS.get(tool, (None, ()))
         # A registry row cannot activate a tool without a launch and decoder mapping.
-        if (tool != "web_search" or provider != "claude"
-                or provider not in native_tool_rules()["tools"].get(tool, ())
+        if (provider != mapped or provider not in native_tool_rules()["tools"].get(tool, ())
                 or os not in ("darwin", "linux", "win32") or operation != "run"
-                or permissions not in ("prompt_only", "workspace_read")
+                or permissions not in profiles
                 or (permissions == "workspace_read" and os != "darwin")
-                or retention != "ephemeral" or row["live_verified"] is not False
+                or retention != "ephemeral" or set(row) - {*keys, "minimum", "receipt"}
+                or minimum is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum)
+                or receipt is not None and not receipt.strip()
                 or key in candidates):
-            raise ValueError(f"Invalid provisional native tool route: {key}")
-        candidates.append(key)
-    return tuple(candidates)
+            raise ValueError(f"Invalid native tool route: {key}")
+        candidates[key] = (None if minimum is None else tuple(map(int, minimum.split("."))), receipt is not None)
+    return tuple((*key, *facts) for key, facts in candidates.items())
 
 
 def native_tool_rules() -> dict:
@@ -619,6 +630,10 @@ def rust_strs(items) -> str:
     return "&[" + ", ".join(rust_str(item) for item in items) + "]"
 
 
+def rust_version(minimum) -> str:
+    return "None" if minimum is None else f"Some({list(minimum)})"
+
+
 def render_rust(data: dict) -> str:
     """The core's run-mode table module for `data`, deterministic and formatted."""
     run = data["RUN_MODE"]
@@ -646,13 +661,15 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum in admission_routes():
-        version = "None" if minimum is None else f"Some({list(minimum)})"
-        lines.append(f"    ({', '.join(map(rust_str, key))}, {version}),")
+        lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")
     lines.append("];")
     native = native_tool_rules()
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
     lines.append(f"pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")
-    candidates = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in native_tool_candidates())
+    candidates = ", ".join(
+        f"({', '.join(map(rust_str, row[:6]))}, {rust_version(row[6])}, {str(row[7]).lower()})"
+        for row in native_tool_candidates()
+    )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
     for name, message in native["messages"].items():
         if name != "worker":

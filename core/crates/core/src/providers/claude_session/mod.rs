@@ -16,14 +16,19 @@ use crate::failure::{Error, Failure, Result};
 use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
+use crate::session::approval::Owner;
+use crate::session::authority::{Asker, ChildRequests};
+
+mod agents;
 use crate::session::{
+    control_deadline,
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Replacement, TitleControl, Transport, transport,
 };
 use codec::Approval;
 use super::session_events::PromptIds;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -250,8 +255,12 @@ pub(crate) async fn prepare(
     })
 }
 
+/// One sweep can refuse every request that waits, all at once.
+const WRITE_QUEUE: usize = 2 * CONTROL_QUEUE;
+
 struct Settings {
     configured: Option<configured::Policy>,
+    child_requests: ChildRequests,
     cwd: String,
     selection: ModelSelection,
     environment: Vec<(OsString, OsString)>,
@@ -299,6 +308,7 @@ impl Adapter for Claude {
     ) -> Transport {
         let settings = Settings {
             configured: crate::session::one_turn::claude_policy(),
+            child_requests: request.child_requests,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
             environment: request.environment.clone(),
@@ -632,8 +642,9 @@ struct Connection<'a> {
     rename_notice_ids: HashSet<String>,
     effort: Option<String>,
     turn: Option<Turn>,
+    /// The frames of requests that are not shown yet, by their ticket.
+    asked: BTreeMap<u64, Value>,
     output: events::Events,
-    held: HashMap<String, Approval>,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
     verification: Option<StoreCheck>,
@@ -665,10 +676,6 @@ fn connection_closed() -> Failure {
     Failure::new("provider_error", "The Claude session connection closed.")
 }
 
-fn control_deadline(stage: &str) -> Instant {
-    Instant::now() + crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
-}
-
 impl<'a> Connection<'a> {
     fn new(
         settings: &'a Settings,
@@ -686,7 +693,7 @@ impl<'a> Connection<'a> {
             events,
             store,
             pinned,
-            writer: transport::Writer::new(stdin, CONTROL_QUEUE, "Claude", "claude-approval-write"),
+            writer: transport::Writer::new(stdin, WRITE_QUEUE, "Claude", "claude-approval-write"),
             prompt_gate: Arc::new(transport::PromptGate::new(settings.resume.as_deref())),
             reader: transport::Reader::new(BufReader::new(stdout)),
             workspace: crate::session::approval::filesystem::Workspace::retain(Path::new(
@@ -709,7 +716,7 @@ impl<'a> Connection<'a> {
             },
             turn: None,
             output: events::Events::default(),
-            held: HashMap::new(),
+            asked: BTreeMap::new(),
             pending: HashMap::new(),
             attest_by: None,
             verification: None,
@@ -726,6 +733,8 @@ impl<'a> Connection<'a> {
         startup: Instant,
         initialized: &AtomicBool,
     ) -> Result<Next> {
+        // Nothing is granted to a new process before it is verified.
+        self.events.ledger(|ledger| ledger.verifying());
         let deadline = startup.min(control_deadline(hook_label!("claude-initialize")));
         let initialization = tokio::select! {
             biased;
@@ -856,6 +865,9 @@ impl<'a> Connection<'a> {
         let mut closing = false;
         let mut stdout_ended = false;
         loop {
+            if let Err(error) = self.sweep().await {
+                self.fail(error).await?;
+            }
             if stdout_ended && self.verification.is_none() {
                 return self.stdout_closed().await;
             }
@@ -878,6 +890,7 @@ impl<'a> Connection<'a> {
                 }
                 return Ok(Next::Close);
             }
+            let place_by = self.events.ledger(|ledger| ledger.deadline());
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
             let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
@@ -924,6 +937,9 @@ impl<'a> Connection<'a> {
                         self.queue_input(Input::Turn(turn, text), hook_label!("claude-first-prompt-store"), hook_label!("claude-attestation"));
                     }
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
+                        // Also a run reported since an accepted plan.
+                        self.events.ledger(|ledger| ledger.process_ended());
+                        self.sweep().await?;
                         let id = self.native_id.ok_or_else(codec::invalid)?;
                         let selection = ModelSelection { model: self.model, effort: self.effort };
                         self.prompt = None;
@@ -931,7 +947,11 @@ impl<'a> Connection<'a> {
                         return Ok(Next::Reopen { mode, deadline, id, selection, title: self.title });
                     }
                     Some(Control::SetTitle(title)) if !self.failed && !closing => self.rename(title).await?,
-                    Some(Control::Interrupt(id)) => self.interrupt(id).await?,
+                    Some(Control::Interrupt(id)) => {
+                        if let Err(error) = self.interrupt(id).await {
+                            self.fail(error).await?;
+                        }
+                    }
                     Some(Control::Approval(dispatch)) => {
                         let input = self.pending.get(&dispatch.reply.key.request).cloned();
                         self.writer.approval(Arc::clone(self.events), dispatch, move |reply| {
@@ -943,7 +963,8 @@ impl<'a> Connection<'a> {
                         self.observe_prompt_start().await?;
                         self.verification = None;
                         self.prompt = None;
-                        self.refuse_held()?;
+                        self.refuse_all().await?;
+                        self.refuse_asked();
                         self.close_app().await?;
                         closing = true;
                     }
@@ -954,8 +975,10 @@ impl<'a> Connection<'a> {
                     self.verification = None;
                     if let Err(error) = result {
                         self.fail(error).await?;
+                    } else if let Err(error) = self.complete_verification().await {
+                        // Not `?`: `fail` refuses what still waits.
+                        self.fail(error).await?;
                     } else {
-                        self.complete_verification().await?;
                         if let Some(prompt) = &mut self.prompt {
                             prompt.policy_check = check_prompt_policy(self.settings.configured.as_ref());
                         }
@@ -963,6 +986,8 @@ impl<'a> Connection<'a> {
                         self.finish_turn().await?;
                     }
                 }
+                // The sweep at the top of the loop does the rest.
+                () = sleep_until(place_by.unwrap_or_else(Instant::now)), if place_by.is_some() => {}
                 () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
                     self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.").into()).await?;
                 }
@@ -1157,8 +1182,9 @@ impl<'a> Connection<'a> {
         };
         self.prompt_gate
             .attest(transport::Attestation::Failed, None);
-        self.observe_prompt_start().await?;
+        // Before any await: no queued allow may be written from here on.
         self.events.stop_grants(u64::MAX);
+        self.observe_prompt_start().await?;
         #[cfg(debug_assertions)]
         if let Some(directory) = crate::hooks::exit_gate_directory("claude-prompt-write") {
             let _ = crate::hooks::touch(&directory.join("prompt-revoked"));
@@ -1174,7 +1200,9 @@ impl<'a> Connection<'a> {
         self.verification = None;
         self.prompt = None;
         self.rename = None;
-        let refusals = self.refuse_held();
+        let refusals = self.refuse_all().await;
+        // Also what a sweep that stopped half way left behind.
+        self.refuse_asked();
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
             .await?;
@@ -1194,28 +1222,61 @@ impl<'a> Connection<'a> {
                 .is_some_and(|write| write.receipt.cancel());
             self.input_written(started).await?;
         }
-        self.refuse_held()?;
+        // The driver closed or stopped what this turn covers.
+        self.attest_by = None;
+        self.sweep().await?;
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             if turn.interrupt.is_some() {
                 return Ok(());
             }
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
+            // The interrupt covers the sub-agents too.
             let withdrawn = self.app_interrupted(&request);
             self.send(codec::control(&request, "interrupt"))?;
+            let awaited = self
+                .events
+                .ledger(|ledger| ledger.interrupt_sent(None, Instant::now()));
             self.send_all(withdrawn)?;
+            if awaited {
+                self.events.send(ProviderEvent::AgentsChanged).await?;
+            }
         } else {
             self.events.send(ProviderEvent::Interrupted(id)).await?;
         }
         Ok(())
     }
 
-    fn refuse_held(&mut self) -> Result<()> {
-        self.attest_by = None;
-        for (id, _) in std::mem::take(&mut self.held) {
-            self.send(codec::deny(&id, None, false))?;
-        }
+    async fn refuse_unsupported(&mut self, id: &str, method: &str) -> Result<()> {
+        self.send(codec::deny(id, None, false))?;
+        self.report_unsupported(method).await
+    }
+
+    async fn report_unsupported(&mut self, method: &str) -> Result<()> {
+        let notice = json!({"reason":"unsupported_request", "method":method});
+        let event = self.turn.as_ref().map_or_else(
+            || ProviderEvent::SessionEvent("notice", notice.clone()),
+            |turn| ProviderEvent::Event(turn.id, "notice".into(), notice.clone()),
+        );
+        self.events.send(event).await?;
         Ok(())
+    }
+
+    /// This process ends or interrupts: refuse what is not shown.
+    async fn refuse_all(&mut self) -> Result<()> {
+        self.attest_by = None;
+        self.events.ledger(|ledger| ledger.refuse_unshown());
+        self.sweep().await
+    }
+
+    /// Answer every request that got neither a card nor an answer yet.
+    fn refuse_asked(&mut self) {
+        for frame in std::mem::take(&mut self.asked).into_values() {
+            if let Some(id) = frame["request_id"].as_str() {
+                // A closed pipe leaves nothing to answer.
+                let _ = self.send(codec::deny(id, None, false));
+            }
+        }
     }
 
     fn observe_commands(&mut self, frame: &Value) {
@@ -1285,6 +1346,9 @@ impl<'a> Connection<'a> {
                 return Ok(());
             }
         }
+        if self.tracks_agents() && frame["type"] == "assistant" {
+            self.observe_spawns(&frame);
+        }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
                 self.observe_commands(&frame)
@@ -1296,17 +1360,22 @@ impl<'a> Connection<'a> {
             {
                 self.observe_title(&frame);
             }
+            Some("system")
+                if matches!(
+                    frame["subtype"].as_str(),
+                    Some("task_started" | "task_updated" | "task_notification")
+                ) && self.tracks_agents()
+                    && self.native_id.is_some()
+                    && frame["session_id"].as_str() == self.native_id.as_deref() =>
+            {
+                self.observe_task(&frame).await?;
+            }
             Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
-                self.held.remove(id);
-                for id in self
-                    .events
-                    .withdraw_requests(self.settings.generation, |request| request == id)
-                    .await?
-                {
-                    self.pending.remove(&id);
-                }
+                self.events.ledger(|ledger| ledger.cancelled(id, None));
+                // Also a card the ledger already took back.
+                self.withdraw(id).await?;
             }
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
                 let deadline = self
@@ -1346,7 +1415,7 @@ impl<'a> Connection<'a> {
                         && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
                 }) =>
             {
-                self.refuse_held()?;
+                self.attest_by = None;
                 if self
                     .native_id
                     .as_deref()
@@ -1380,8 +1449,14 @@ impl<'a> Connection<'a> {
                     _ if self.failed => "failed",
                     _ => return Err(codec::invalid().into()),
                 };
+                // What waits for a record of this turn is shown or refused
+                // while the turn is still open.
+                let id = self.turn.as_ref().unwrap().id;
+                self.events
+                    .ledger(|ledger| ledger.turn_ending(id, Instant::now()));
+                self.sweep().await?;
+                self.events.stop_grants(id);
                 let turn = self.turn.as_mut().unwrap();
-                self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
                 let summary = if self.settings.configured.is_none()
                     && !self.failed
@@ -1638,6 +1713,7 @@ impl<'a> Connection<'a> {
         if self.verification.is_none() {
             self.prompt_gate
                 .attest(transport::Attestation::Pending, None);
+            self.events.ledger(|ledger| ledger.verifying());
             let store = self.store.clone();
             let events = Arc::clone(self.events);
             let id = id.to_owned();
@@ -1708,10 +1784,9 @@ impl<'a> Connection<'a> {
                 .await?;
         }
         self.attest_by = None;
-        for (id, approval) in std::mem::take(&mut self.held) {
-            self.publish(id, approval).await?;
-        }
-        Ok(())
+        self.events.ledger(|ledger| ledger.verified());
+        // Held cards appear before the turn can be reported as finished.
+        self.sweep().await
     }
 
     async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
@@ -1737,74 +1812,136 @@ impl<'a> Connection<'a> {
                 turn: turn.id,
             });
         }
-        if let Err(error) = self
-            .events
-            .send(ProviderEvent::Approval(approval.request))
-            .await
-        {
-            self.send(codec::deny(&id, None, false))?;
-            return Err(error.into());
+        let ticket = approval.request.key.ticket;
+        match self.events.publish(approval.request).await {
+            Ok(true) => {
+                self.pending.insert(id, approval.input);
+                Ok(())
+            }
+            Ok(false) => {
+                if let Some(ticket) = ticket {
+                    self.events.ledger(|ledger| ledger.answered(ticket, false));
+                }
+                self.deny_asked(ticket, &id)
+            }
+            Err(error) => {
+                self.deny_asked(ticket, &id)?;
+                Err(error.into())
+            }
         }
-        self.pending.insert(id, approval.input);
+    }
+
+    /// Refuse a request taken out of `asked`. It goes back when its answer
+    /// cannot be queued.
+    fn deny_asked(&mut self, ticket: Option<u64>, id: &str) -> Result<()> {
+        let queued = self.send(codec::deny(id, None, false));
+        if let Some(ticket) = ticket.filter(|_| queued.is_err()) {
+            self.asked.insert(ticket, json!({"request_id": id}));
+        }
+        queued
+    }
+
+    /// Show the request behind a ticket as a card.
+    async fn show(
+        &mut self,
+        id: String,
+        ticket: u64,
+        turn: u64,
+        owner: Option<Owner>,
+    ) -> Result<()> {
+        let Some(mut frame) = self.asked.remove(&ticket) else {
+            return Ok(());
+        };
+        let data = &mut frame["request"];
+        let tool = data["tool_name"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let generation = self.settings.generation;
+        let approval = Approval::new(generation, turn, &id, owner, Some(ticket), data, &tool)
+            .or_else(|error| {
+                self.deny_asked(Some(ticket), &id)?;
+                Err(error)
+            })?;
+        self.publish(id, approval).await
+    }
+
+    async fn withdraw(&mut self, id: &str) -> Result<()> {
+        for id in self
+            .events
+            .withdraw_requests(self.settings.generation, |request| request == id)
+            .await?
+        {
+            self.pending.remove(&id);
+        }
         Ok(())
     }
 
+    /// Check a new request and hand it to the ledger; the next sweep shows or
+    /// refuses it.
     async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
         let replacement = self
             .events
             .replace_request(self.settings.generation, &id)
             .await?;
-        self.held.remove(&id);
         self.pending.remove(&id);
+        // Before any refusal below: no earlier request of this ID is left.
+        self.events.ledger(|ledger| ledger.dropped(&id));
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
             .filter(|name| crate::protocol::is_wire_id(name))
-            .unwrap_or("control_request");
+            .unwrap_or("control_request")
+            .to_owned();
         let tool = data["tool_name"].as_str().filter(|tool| {
             !tool.is_empty() && (*tool != "ExitPlanMode" || self.settings.mode == "plan")
         });
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
-            self.send(codec::deny(&id, None, false))?;
-            let notice = json!({"reason":"unsupported_request", "method":method});
-            let event = self.turn.as_ref().map_or_else(
-                || ProviderEvent::SessionEvent("notice", notice.clone()),
-                |turn| ProviderEvent::Event(turn.id, "notice".into(), notice.clone()),
-            );
-            self.events.send(event).await?;
-            return Ok(());
+            return self.refuse_unsupported(&id, &method).await;
         };
-        let Some(turn) = self.turn.as_ref().filter(|turn| {
-            // A committed reply on the same ID makes the replacement ambiguous.
-            replacement != Replacement::Delivered
-                && !self.failed
-                && !closing
-                && turn.outcome.is_none()
-                && turn.interrupt.is_none()
-                && !self.events.grants_stopped(turn.id)
-        }) else {
+        let tracked = data["agent_id"]
+            .as_str()
+            .filter(|_| self.tracks_agents())
+            .map(str::to_owned);
+        // Only the main agent can leave plan mode.
+        if tracked.is_some()
+            && self.settings.child_requests != ChildRequests::AsBefore
+            && tool == "ExitPlanMode"
+        {
+            return self.refuse_unsupported(&id, "can_use_tool").await;
+        }
+        // Only a sub-agent the app can tell apart outlives the running turn.
+        let apart = tracked.is_some() && self.settings.child_requests != ChildRequests::AsBefore;
+        let running = self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none());
+        if self.failed || closing || !(apart || running) {
             return self.send(codec::deny(&id, None, false));
-        };
-        if self.held.len() >= CONTROL_QUEUE {
-            return Err(codec::invalid().into());
         }
-        let approval = Approval::new(self.settings.generation, turn.id, &id, data, &tool).or_else(
-            |error| {
-                self.send(codec::deny(&id, None, false))?;
-                Err(error)
-            },
-        )?;
-        if self.attested && self.verification.is_none() {
-            self.publish(id, approval).await?;
-        } else {
-            self.held.insert(id, approval);
-            if self.verification.is_none() {
-                self.attest_by
-                    .get_or_insert_with(|| control_deadline(hook_label!("claude-attestation")));
+        let asker = tracked.as_deref().map(|agent| Asker {
+            agent,
+            execution: None,
+        });
+        // A committed reply on the same ID makes the replacement ambiguous.
+        let answered = replacement == Replacement::Delivered;
+        let ticket = self
+            .events
+            .ledger(|ledger| ledger.asked(&id, asker, answered, Instant::now()));
+        let ticket = match ticket {
+            Ok(ticket) => {
+                self.asked.insert(ticket, frame);
+                Ok(())
             }
-        }
-        Ok(())
+            Err(failure) => {
+                self.send(codec::deny(&id, None, false))?;
+                Err(failure)
+            }
+        };
+        // Also after an error: an earlier request of this ID still gets its end.
+        self.sweep().await?;
+        Ok(ticket?)
     }
 }
 
@@ -1815,6 +1952,60 @@ fn selection_mismatch() -> Failure {
     )
 }
 
+/// The driver sends a mode change once no run is open. A record read at the
+/// same time can still report one, which the new process would never end.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
+    let settings = Settings {
+        configured: None,
+        child_requests: ChildRequests::Detached,
+        cwd: String::new(),
+        selection: ModelSelection {
+            model: None,
+            effort: None,
+        },
+        environment: Vec::new(),
+        mode: "plan".into(),
+        resume: Some("00000000-0000-4000-8000-000000000001".into()),
+        title: None,
+        generation: 1,
+        ephemeral: false,
+    };
+    let (input, _peer) = tokio::io::duplex(1024);
+    // A reopened process claims its session in this store.
+    let sessions = std::env::temp_dir().join(format!("reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&sessions).unwrap();
+    let sessions = sessions.canonicalize().unwrap();
+    let store = Store::new(Provider::Claude, Some(sessions.clone()));
+    let (events, _received) = ProviderEvents::for_test_with_store(store.clone());
+    let (control, mut controls) = mpsc::channel(1);
+    // The accepted plan stopped the tree; its child is reported only now.
+    events.ledger(|ledger| {
+        ledger.stop();
+        ledger.close_turns();
+        ledger.started(
+            "task",
+            "run",
+            crate::session::authority::Origin::Call(None),
+            Instant::now(),
+        );
+    });
+    let deadline = Instant::now() + CONTROL_TIMEOUT;
+    let change = Control::SetMode {
+        mode: "ask".into(),
+        deadline,
+    };
+    assert!(control.send(change).await.is_ok());
+    let output = Box::new(std::io::Cursor::new(Vec::new()));
+    let next = Connection::new(&settings, &events, &store, false, input, output)
+        .drive(&mut controls)
+        .await;
+    assert!(matches!(next, Ok(Next::Reopen { .. })));
+    assert!(!events.ledger(|ledger| ledger.holds_new_turn()));
+    let _ = std::fs::remove_dir_all(sessions);
+}
+
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn stdout_eof_drains_a_queued_startup_refusal() {
@@ -1822,6 +2013,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
 
     let settings = Settings {
         configured: None,
+        child_requests: ChildRequests::AsBefore,
         cwd: String::new(),
         selection: ModelSelection {
             model: None,

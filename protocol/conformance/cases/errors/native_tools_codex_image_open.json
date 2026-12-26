@@ -1,0 +1,424 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex confirms the switched off tools, and the checked image is published in artifact_dir.",
+  "operation": "run",
+  "requires": [
+    "native_tools",
+    "image_generation"
+  ],
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": [
+      "image_generation"
+    ],
+    "artifact_dir": "{cwd}"
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.180.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "plus"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "session": {
+        "select_argv": {
+          "contains": [
+            "features.image_generation=true"
+          ]
+        },
+        "script": [
+          {
+            "expect": {
+              "id": 1,
+              "method": "initialize"
+            }
+          },
+          {
+            "send": {
+              "id": 1,
+              "result": {}
+            }
+          },
+          {
+            "expect": {
+              "method": "initialized"
+            }
+          },
+          {
+            "expect": {
+              "id": 2,
+              "method": "account/read"
+            }
+          },
+          {
+            "send": {
+              "id": 2,
+              "result": {
+                "account": {
+                  "type": "chatgpt",
+                  "planType": "plus"
+                },
+                "requiresOpenaiAuth": true
+              }
+            }
+          },
+          {
+            "expect": {
+              "id": 3,
+              "method": "config/read"
+            }
+          },
+          {
+            "send": {
+              "id": 3,
+              "result": {
+                "config": {
+                  "mcp_servers": {
+                    "synthetic": {
+                      "command": "synthetic"
+                    }
+                  },
+                  "approval_policy": "never",
+                  "model_provider": "openai",
+                  "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+                  "openai_base_url": "",
+                  "analytics": {
+                    "enabled": false
+                  },
+                  "feedback": {
+                    "enabled": false
+                  },
+                  "otel": {
+                    "exporter": "none",
+                    "trace_exporter": "none",
+                    "metrics_exporter": "none"
+                  },
+                  "web_search": "disabled",
+                  "project_doc_max_bytes": 0,
+                  "project_root_markers": [],
+                  "agents": {
+                    "enabled": false
+                  },
+                  "skills": {
+                    "include_instructions": false
+                  },
+                  "cloud": {
+                    "skills": {
+                      "enabled": false
+                    }
+                  },
+                  "notify": [],
+                  "cli_auth_credentials_store": "auto",
+                  "check_for_update_on_startup": false
+                }
+              }
+            }
+          },
+          {
+            "expect": {
+              "id": 4,
+              "method": "model/list"
+            }
+          },
+          {
+            "send": {
+              "id": 4,
+              "result": {
+                "nextCursor": null,
+                "data": [
+                  {
+                    "id": "gpt-vision",
+                    "model": "gpt-vision",
+                    "displayName": "Fixture",
+                    "hidden": false,
+                    "isDefault": true,
+                    "defaultReasoningEffort": "low",
+                    "inputModalities": [
+                      "text",
+                      "image"
+                    ],
+                    "supportedReasoningEfforts": [
+                      {
+                        "reasoningEffort": "low"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "expect": {
+              "id": 5,
+              "method": "thread/start",
+              "params": {
+                "environments": [],
+                "config": {
+                  "mcp_servers": {
+                    "synthetic": {
+                      "enabled": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "send": {
+              "id": 5,
+              "result": {
+                "model": "gpt-vision",
+                "modelProvider": "openai",
+                "reasoningEffort": "low",
+                "approvalPolicy": "never",
+                "sandbox": {
+                  "type": "readOnly"
+                },
+                "thread": {
+                  "id": "00000000-0000-7000-8000-00000000c0de",
+                  "ephemeral": true,
+                  "path": null,
+                  "environments": []
+                }
+              }
+            }
+          },
+          {
+            "expect": {
+              "id": 6,
+              "method": "experimentalFeature/list",
+              "params": {
+                "threadId": "00000000-0000-7000-8000-00000000c0de"
+              }
+            }
+          },
+          {
+            "send": {
+              "id": 6,
+              "result": {
+                "data": [
+                  {
+                    "name": "api_key_model_discovery",
+                    "enabled": false
+                  },
+                  {
+                    "name": "apply_patch_freeform",
+                    "enabled": false
+                  },
+                  {
+                    "name": "apps",
+                    "enabled": false
+                  },
+                  {
+                    "name": "browser_use",
+                    "enabled": false
+                  },
+                  {
+                    "name": "code_mode",
+                    "enabled": false
+                  },
+                  {
+                    "name": "computer_use",
+                    "enabled": false
+                  },
+                  {
+                    "name": "config_tools",
+                    "enabled": false
+                  },
+                  {
+                    "name": "defer_image_generation",
+                    "enabled": false
+                  },
+                  {
+                    "name": "exec_permission_approvals",
+                    "enabled": false
+                  },
+                  {
+                    "name": "executor_capability_discovery_v2",
+                    "enabled": false
+                  },
+                  {
+                    "name": "fast_mode",
+                    "enabled": false
+                  },
+                  {
+                    "name": "goals",
+                    "enabled": false
+                  },
+                  {
+                    "name": "hooks",
+                    "enabled": false
+                  },
+                  {
+                    "name": "image_generation",
+                    "enabled": true
+                  },
+                  {
+                    "name": "image_generation_animation",
+                    "enabled": false
+                  },
+                  {
+                    "name": "memories",
+                    "enabled": false
+                  },
+                  {
+                    "name": "multi_agent",
+                    "enabled": false
+                  },
+                  {
+                    "name": "multi_agent_v2",
+                    "enabled": false
+                  },
+                  {
+                    "name": "omit_app_server_notification_media",
+                    "enabled": false
+                  },
+                  {
+                    "name": "plugins",
+                    "enabled": false
+                  },
+                  {
+                    "name": "remote_control",
+                    "enabled": false
+                  },
+                  {
+                    "name": "request_permissions_tool",
+                    "enabled": false
+                  },
+                  {
+                    "name": "shell_snapshot",
+                    "enabled": false
+                  },
+                  {
+                    "name": "shell_tool",
+                    "enabled": false
+                  },
+                  {
+                    "name": "skill_mcp_dependency_install",
+                    "enabled": false
+                  },
+                  {
+                    "name": "sleep_tool",
+                    "enabled": false
+                  },
+                  {
+                    "name": "ultrafast_mode",
+                    "enabled": false
+                  },
+                  {
+                    "name": "view_image",
+                    "enabled": false
+                  }
+                ],
+                "nextCursor": null
+              }
+            }
+          },
+          {
+            "expect": {
+              "id": 7,
+              "method": "mcpServerStatus/list",
+              "params": {
+                "threadId": "00000000-0000-7000-8000-00000000c0de"
+              }
+            }
+          },
+          {
+            "send": {
+              "id": 7,
+              "result": {
+                "data": [
+                  {
+                    "name": "synthetic",
+                    "runtimeStatus": "disabled"
+                  }
+                ],
+                "nextCursor": null
+              }
+            }
+          },
+          {
+            "expect": {
+              "id": 8,
+              "method": "turn/start",
+              "params": {
+                "threadId": "00000000-0000-7000-8000-00000000c0de",
+                "input": [
+                  {
+                    "type": "text",
+                    "text": "Synthetic task input."
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "send": {
+              "id": 8,
+              "result": {
+                "turn": {
+                  "id": "turn-1",
+                  "status": "inProgress"
+                }
+              }
+            }
+          },
+          {
+            "send": {
+              "method": "turn/started",
+              "params": {
+                "threadId": "00000000-0000-7000-8000-00000000c0de",
+                "turn": {
+                  "id": "turn-1",
+                  "status": "inProgress"
+                }
+              }
+            }
+          },
+          {
+            "send": {
+              "method": "item/completed",
+              "params": {
+                "threadId": "00000000-0000-7000-8000-00000000c0de",
+                "turnId": "turn-1",
+                "item": {
+                  "type": "imageGeneration",
+                  "id": "i1",
+                  "status": "completed",
+                  "result": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACWNhQlhzeW50aGV0aWOMkKAeAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+                }
+              }
+            }
+          },
+          {
+            "send": {
+              "method": "turn/completed",
+              "params": {
+                "threadId": "00000000-0000-7000-8000-00000000c0de",
+                "turn": {
+                  "id": "turn-1",
+                  "status": "completed",
+                  "error": null
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null
+    }
+  }
+}

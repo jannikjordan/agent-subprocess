@@ -90,6 +90,7 @@ Before offering Claude browser sign-in, check `gui_sign_in` with
 | [App tools](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/app-tools.md#app-tools) | Claude one-shot runs and sessions with only the app's own MCP tools and an app-supplied system prompt |
 | Chat turns | Typed token usage |
 | Restricted runs | PNG and JPEG input |
+| [Codex image generation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/native-tools.md#codex-image-generation) | PNG files from a prompt, with optional template images, in fresh ephemeral `prompt_only` runs |
 | Usage guard | Can refuse a run when the subscription limit is nearly used up |
 
 [Feature support](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/reference/support-table.md#feature-support)

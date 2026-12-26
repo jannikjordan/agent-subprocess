@@ -148,7 +148,8 @@ image after the request.
 - The core sends the images first, in a message that starts no inference, and sends the
   prompt only after Claude replayed every image unchanged.
 - Images cannot be combined with the subscription usage guard.
-- The `image_generation` native tool has independent qualification.
+- To create images, see [Codex image generation](native-tools.md#codex-image-generation).
+- Codex also takes images as [templates](native-tools.md#template-images) for a new image.
 
 - Codex accepts images on the same kind of run.
 - This works on macOS, Linux and Windows with codex-cli 0.180.0 or newer.

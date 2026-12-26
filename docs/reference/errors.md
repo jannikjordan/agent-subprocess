@@ -98,12 +98,15 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `unsupported_setting` / `configured` | Native tool selection unavailable for configured runs | Omit `native_tools` |
 | `unsupported_setting` / `resume`, `unverified`, `deferred`, `unmapped`, `capability_missing` | Native tool unavailable on resume, on this route or for this provider | Follow `remedy`, or omit `native_tools` |
 | `permission_denied` / `capability_mismatch`, `capability_missing`, `unexpected_tool` | Effective native tools differ from the request | Review the CLI's effective tools and permissions before retrying |
+| `unsupported_setting` / `tools_not_isolated` | Codex did not confirm the isolation of an image run | Follow `remedy` |
+| `image_generation_failed` / `request_failed`, `no_image`, `invalid_image`, `artifact_write` | No image was published | Follow `remedy`. See [image generation](native-tools.md#codex-image-generation) |
 
 ## Usage
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `quota_exceeded` | Provider usage or rate limit | Check account limits and wait for quota to reset |
+| `quota_exceeded` / `image_limit` | Codex image limit | Wait until `resets_at`, when it is set |
 | `limit_unsupported` | Selected turn limit or usage guard route is unsupported | Check [usage limits](usage.md) and [guard coverage](usage-guard.md) |
 | `limit_turns` | Qualified native turn limit reached | Inspect `limits_hit` and the terminal result |
 | `usage_headroom` | Verified quota utilization exceeds requested threshold | Wait for headroom or explicitly change the threshold |

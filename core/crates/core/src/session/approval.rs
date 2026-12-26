@@ -10,6 +10,15 @@ use crate::protocol::is_wire_id;
 use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
+/// The sub-agent that asked for an approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Owner {
+    /// The core's ID, never the CLI's.
+    pub agent_id: String,
+    /// The request settles with the execution, not with the user turn.
+    pub detached: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Key {
     pub instance: u64,
@@ -17,9 +26,18 @@ pub(crate) struct Key {
     pub turn: u64,
     pub request: String,
     pub item: Option<String>,
+    /// The sub-agent that asked, when the SDK accepts that.
+    pub owner: Option<Owner>,
+    /// Names the request in the ledger, which then decides what it may be
+    /// granted.
+    pub ticket: Option<u64>,
 }
 
 impl Key {
+    pub fn detached(&self) -> bool {
+        self.owner.as_ref().is_some_and(|owner| owner.detached)
+    }
+
     pub fn same_native(&self, other: &Self) -> bool {
         self.generation == other.generation && self.request == other.request
     }
@@ -515,6 +533,8 @@ fn test_request(kind: &str, decision: &str, action: Value) -> Request {
             turn: 1,
             request: "native".into(),
             item: None,
+            owner: None,
+            ticket: None,
         },
         credit: None,
         preview: serde_json::json!({"kind":kind,"preview_complete":true,"decisions":[decision],"action":action}),
@@ -605,6 +625,8 @@ fn incomplete_previews_strip_approval_decisions() {
                 turn: 1,
                 request: "native".into(),
                 item: Some("item".into()),
+                owner: None,
+                ticket: None,
             },
             credit: None,
             preview: json!({"kind":"file_change","preview_complete":true,

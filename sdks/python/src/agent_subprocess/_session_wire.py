@@ -54,6 +54,8 @@ _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID
 PERMISSION_MODES_FEATURE = "interactive_permission_modes"
 EPHEMERAL_SESSIONS_FEATURE = "interactive_ephemeral"
 APP_TOOLS_FEATURE = "interactive_app_tools"
+# Sent with every session the core lists it for; the app sets nothing.
+AGENT_APPROVALS_FEATURE = "agent_approvals"
 
 
 def check_permission_modes(mode: str, features: tuple[str, ...]) -> None:
@@ -247,6 +249,8 @@ _NATIVE = Field(_is_optional_str)
 _TITLE = {"title": Field(_is_optional_str), "title_source": Field(_one_of(*tables.TITLE_SOURCES))}
 _TRUNCATED = Field(_is_bool, required=False)
 _OPTIONAL_ID = Field(lambda value: value is None or _ID(value), required=False)
+# The schema leaves it out instead of sending null.
+_AGENT_ID = Field(_ID, required=False)
 _TEXT = {"text": Field(_content_text)}
 _JSON = Field(lambda value: True, required=False, inner=True)
 _CONTENT = Field(_content_text)
@@ -335,11 +339,13 @@ _DATA = {
         "preview_complete": Field(_is_bool),
         "action": Field(_is_object, inner=_ACTION),
         "truncated": _TRUNCATED,
+        "agent_id": _AGENT_ID,
     },
     "approval_resolved": {
         "request_id": _REQUEST_ID,
         "reason": Field(_one_of(*tables.RESOLUTION_REASONS)),
         "decision": Field(lambda value: value is None or _DECISION(value)),
+        "agent_id": _AGENT_ID,
     },
     "approval_review_started": _REVIEW,
     "approval_review_completed": {
@@ -522,6 +528,7 @@ class SessionFrames:
         self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
         self._greeted = False
         self._finished = False
+        self._agent_approvals = False
         self._sequence = 0
         self.credited = False
         self.barrier: dict[str, Any] | None = None
@@ -568,8 +575,11 @@ class SessionFrames:
             check_permission_modes(self._approval_mode, hello.features)
             if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")
+            self._agent_approvals = AGENT_APPROVALS_FEATURE in hello.features
             self._greeted = True
             return hello
+        if kind == "session_event" and "agent_id" in frame["data"] and not self._agent_approvals:
+            raise _bad_frame("The core sent an unsolicited agent ID.")
         if (kind == "session_event" and frame["kind"] == "tool_call" and "server" in frame["data"]
                 and not self._app_tools_multi_server):
             raise _bad_frame("The core sent an unsolicited app server name.")

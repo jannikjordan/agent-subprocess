@@ -44,7 +44,7 @@ from typing import Any
 from ._auth import AuthEvent, AuthFrames, AuthOperation
 from ._models import AppToolsServers, Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
-from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
+from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
 from ._install import WINDOWS_INSTALL, InstallOperation
 from ._update import UpdateOperation
@@ -1816,6 +1816,8 @@ class CoreTransport:
             assert isinstance(self._request, SessionOpenEncodings)
             enabled = "interactive_event_credit" in hello.features
             selected = self._request.credited if enabled else self._request.legacy
+            if AGENT_APPROVALS_FEATURE in hello.features:
+                selected = selected[:-2] + f',"{AGENT_APPROVALS_FEATURE}":true}}\n'.encode()
             if len(selected) > 8 * 1024 * 1024:
                 self.session_failed(WireError("invalid_request", "The session request is too large."))
                 return

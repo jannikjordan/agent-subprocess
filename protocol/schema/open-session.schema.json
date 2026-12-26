@@ -36,6 +36,10 @@
     },
     "system_prompt": {"$ref": "run.schema.json#/properties/system_prompt"},
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
+    "agent_approvals": {
+      "description": "The SDK accepts approval requests of sub-agents. Requires agent_approvals in hello.features.",
+      "type": "boolean"
+    },
     "approval_policy": {
       "description": "Omit for manual approval. Interactive support requires a passing provider and OS evidence row for auto_deny in fresh ephemeral ask sessions.",
       "type": "string",
