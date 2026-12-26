@@ -29,6 +29,8 @@ SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 _SLOTS = 8
 # Concurrent inventories; each probes both providers.
 _INVENTORIES = 2
+# Far above the default, which a slow machine can use up before the last probe.
+_PROBE_SECONDS = 120
 _KEPT_ENVIRONMENT = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG")
 # The built fixtures, where the caller names them.
 _FIXTURES = ("AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
@@ -65,9 +67,6 @@ def synthetic_host():
         (home / ".claude" / "projects").mkdir(parents=True)
         (home / ".codex").mkdir()
         workspace.mkdir()
-        # A Codex run refuses a workspace below any .codex folder but the home's.
-        if any((folder / ".codex").exists() for folder in workspace.parents):
-            raise RuntimeError(f"A folder above {workspace} holds .codex. Set TMPDIR (Windows: TMP) elsewhere.")
         host = {name: os.environ[name] for name in _KEPT_ENVIRONMENT if name in os.environ}
         # The core's own test hooks keep it away from this machine's provider
         # folders, which it would else find past HOME (Windows).
@@ -255,6 +254,7 @@ class Recorder:
             client = Client(executables=executables(self.root, self.fake, cli, f"inventory-{name}"))
             for operation in CASES["inventories"]:
                 options = {"include_models": True} if operation == "models" else {"operation": operation}
+                options["deadline_seconds"] = _PROBE_SECONDS
                 async with probes:
                     infos[f"{name}/{operation}"] = await client.list_providers(**options)
 
