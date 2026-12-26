@@ -1,1 +1,1 @@
-**Errors:** `SessionError` and `WorkspaceTrustError` now survive pickle and copy.
+**Errors:** New pickles and copies of `SessionError` and `WorkspaceTrustError` can be loaded again.
