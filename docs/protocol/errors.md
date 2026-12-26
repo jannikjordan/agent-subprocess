@@ -14,6 +14,7 @@ Map core error codes and reason values into SDK errors.
 | `subscription_required` | The account is not a supported subscription (including ineligible free accounts or API keys). |
 | `auth_check_failed` | Unreadable account status, missing Codex home (check `CODEX_HOME`, run `codex login`), or inconsistent guard evidence. |
 | `quota_exceeded` | The provider reported a usage or rate limit. |
+| `image_generation_failed` | An image run published no image. |
 | `provider_error` | The provider reported a failure, or the host could not run or contain the CLI. |
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
 | `output_invalid` | Opt-in (`output_schema`). The output was missing or invalid, or the run exhausted structured output retries or the local validation step budget. |
@@ -39,9 +40,10 @@ Map core error codes and reason values into SDK errors.
 | `installer_download_failed` | Installer download failed |
 | `installer_execution_failed` | Installer did not complete successfully |
 | `installer_verification_failed` | Installed CLI could not be verified |
-| `installer_busy` | Another installer holds the account installation claim |
+| `installer_busy` | Another install or update holds the account installation claim |
 | `installer_no_change` | Installer left the qualified destination unchanged |
 | `installer_selection_mismatch` | Installed executable differs from the selected destination |
+| `update_check_failed` | The available CLI version could not be read |
 | `unknown_model_family` | No eligible model in the requested family |
 | `model_family_unverifiable` | Family ordering cannot be verified |
 | `model_catalog_unavailable` | Native catalog unavailable |
@@ -67,6 +69,9 @@ An interactive session error may carry a `reason` that refines its code. Configu
 | `unsupported_setting` | `configured`, `resume`, `unverified`, `deferred`, `unmapped`, `capability_missing` | Native tool refusal. |
 | `permission_denied` | `capability_mismatch`, `capability_missing`, `unexpected_tool` | Native tool runtime refusal. |
 | `invalid_request` | `invalid` | Native tool refusal. |
+| `unsupported_setting` | `tools_not_isolated` | Image generation isolation not confirmed. |
+| `image_generation_failed` | `request_failed`, `no_image`, `invalid_image`, `artifact_write` | Image generation. |
+| `quota_exceeded` | `image_limit` | Image limit, with `tool` and optional `resets_at`. |
 | `provider_error` | `app_server_startup`, `app_server_lost`, `app_mcp_timeout` | App tools error. |
 | `unsupported_setting` | `managed_mcp_conflict`, `mcp_sideload_disabled`, `mcp_server_filtered` | Managed MCP restriction. |
 

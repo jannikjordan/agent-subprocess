@@ -354,7 +354,7 @@ impl Writer {
     }
 
     /// Deliver queued refusals before closing provider stdin.
-    pub(crate) async fn finish(mut self) -> io::Result<()> {
+    pub(crate) async fn finish(&mut self) -> io::Result<()> {
         let (replacement, _) = mpsc::channel(1);
         drop(std::mem::replace(&mut self.queue, replacement));
         let worker = self.worker.as_mut().ok_or_else(writer_closed)?;
@@ -913,6 +913,8 @@ mod tests {
                     turn: 1,
                     request: "native".into(),
                     item: None,
+                    owner: None,
+                    ticket: None,
                 },
                 preview: json!({"kind":"tool","preview_complete":true,"decisions":["allow","deny"],
                     "action":{"tool":"Write","input":{},"paths":[]}}),

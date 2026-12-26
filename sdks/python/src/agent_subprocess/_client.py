@@ -32,6 +32,7 @@ from ._session_wire import encode_command
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._install import InstallOperation, InstallResult
+from ._update import CliUpdateCheck, CliUpdateResult, UpdateOperation
 from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._wire import Finished, WireError, _deadline
 
@@ -458,9 +459,20 @@ class Client:
         """Sign out through the installed CLI and verify the resulting snapshot."""
         return await self._auth_once(provider, "sign_out", deadline_seconds)
 
-    async def install_cli(self, provider: Provider, *, deadline_seconds: float = 120) -> InstallResult:
+    async def install_cli(self, provider: Provider, *, deadline_seconds: float = 600) -> InstallResult:
         """Run the official installer after the user has opted in."""
-        operation = InstallOperation(provider, deadline_seconds, provider in self._executables)
+        return await self._maintain(InstallOperation(provider, deadline_seconds, provider in self._executables))
+
+    async def check_cli_update(self, provider: Provider, *, deadline_seconds: float = 30) -> CliUpdateCheck:
+        """Read the installed and the available version of the official CLI install."""
+        return await self._maintain(UpdateOperation(provider, "check", deadline_seconds, provider in self._executables))
+
+    async def update_cli(self, provider: Provider, *, deadline_seconds: float = 600) -> CliUpdateResult:
+        """Run the official CLI's own update after the user has opted in."""
+        return await self._maintain(UpdateOperation(provider, "update", deadline_seconds, provider in self._executables))
+
+    async def _maintain(self, operation: InstallOperation | UpdateOperation):
+        """Run one installer or update operation and settle its core when cancelled."""
         transport = CoreTransport(self._core, operation, lambda frame: None)
         try:
             return (await transport.result()).result

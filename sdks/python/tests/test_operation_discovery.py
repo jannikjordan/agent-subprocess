@@ -175,7 +175,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         facts["run"] = tuple(run.items())
         object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
         def usage(*windows):
-            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor, None)
+            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor)
                          for window, floor in zip(("session", "weekly"), windows))
             with patch.object(_run_rules._tables, "ADMISSION_ROUTES", rows):
                 return statuses(candidate)["usage_headroom"]
@@ -204,7 +204,7 @@ class OperationDiscoveryTest(unittest.TestCase):
             run["route_checks"] = (("prompt_only/ephemeral/image_input", problem),)
             facts["run"] = tuple(run.items())
             object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-            row = ("image_input", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", "", floor, None)
+            row = ("image_input", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", "", floor)
             with patch.object(_run_rules._tables, "ADMISSION_ROUTES", (row,)):
                 return statuses(candidate)["image_input"]
 
@@ -232,7 +232,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         ))
         facts['run'] = tuple(run.items())
         object.__setattr__(candidate, '_feature_checks', tuple(facts.items()))
-        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0), 'haiku')
+        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0))
                      for name, window in [('usage_headroom', 'session'), ('usage_headroom', 'weekly'),
                                           ('image_input', ''), ('usage_headroom_with_images', '')])
         with patch.object(_run_rules, 'host_os', return_value='win32'), patch.object(_run_rules._tables, 'ADMISSION_ROUTES', rows):
@@ -333,6 +333,8 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                                  for provider in ("codex", "claude")]
                     if mode in ("gui", "gui_missing", "gui_malformed"):
                         features.append("claude_gui_auth")
+                    if mode == "valid":
+                        features.append("windows_install")
                     if mode in ("valid", "malformed", "unsolicited") or mode.startswith("gui"):
                         for entry, minimum in zip(providers, ("0.178.0", "2.1.351")):
                             entry["operation_facts_v1"] = {
@@ -358,6 +360,9 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("include_models", request)
                     self.assertEqual(request.get("operation_facts_v1"),
                                      True if "operation_facts_v1" in features else None)
+                    # A core that does not list it never gets the Windows opt-in.
+                    self.assertEqual(request.get("windows_install"),
+                                     True if "windows_install" in features else None)
                     if mode in ("legacy", "valid", "gui"):
                         self.assertTrue(codex.feature_status(operation="auth")[0].available)
                         self.assertEqual(codex._auth_detection, None if mode == "legacy" else (None, "0.178.0"))

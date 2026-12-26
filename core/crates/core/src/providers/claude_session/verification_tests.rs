@@ -1,6 +1,7 @@
 //! The writer verdict is held explicitly so event ordering needs no timing assumptions.
 
 use super::*;
+use crate::session::authority::ChildRequests;
 use crate::process::ChildInput;
 use crate::user_cli::screen::Screen;
 use std::io;
@@ -13,6 +14,7 @@ const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 fn settings() -> Settings {
     let environment = crate::platform::Environment::default();
     Settings {
+        child_requests: ChildRequests::AsBefore,
         configured: Some(configured::Policy::new(
             None,
             Arc::new(Screen::new(
@@ -768,4 +770,143 @@ async fn session_turn_usage_preserves_legacy_usage_before_writer_verification() 
         connection.fail(error).await.unwrap();
         assert!(matches!(received.try_recv(), Ok(ProviderEvent::Failed(_))));
     }
+}
+
+/// Hold `held` main requests behind a writer verification, then end the session
+/// by `failure` and return the IDs of the frames the CLI got.
+#[cfg(not(windows))]
+async fn refused_after(
+    held: usize,
+    failure: impl AsyncFnOnce(&mut Connection<'_>) -> Failure,
+) -> Vec<String> {
+    let mut settings = settings();
+    settings.configured = None;
+    settings.child_requests = ChildRequests::Detached;
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    let (input, peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.native_id = Some(ID.into());
+    connection.ready = true;
+    connection.attested = true;
+    connection.turn = Some(Turn {
+        id: 1,
+        prompt_id: "prompt-1".into(),
+        interrupt: None,
+        interrupt_ack: false,
+        outcome: None,
+        pending_usage: None,
+    });
+    events.ledger(|ledger| ledger.verifying());
+    let _release = pending_verification(&mut connection);
+    for number in 0..held {
+        let frame = json!({
+            "type": "control_request", "request_id": format!("q-{number}"),
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                        "input": {"command": "true"}, "tool_use_id": format!("toolu-{number}")},
+        });
+        // The one over the limit is the failure the caller expects.
+        if connection.receive(frame, false).await.is_err() {
+            assert_eq!(number + 1, held);
+        }
+    }
+    let failure = failure(&mut connection).await;
+    assert_eq!(failure.code, "protocol_error");
+    connection.fail(failure.into()).await.unwrap();
+    while received.try_recv().is_ok() {}
+    let read = async {
+        let mut lines = BufReader::new(peer).lines();
+        let mut answered = vec![];
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["response"]["response"]["behavior"], "deny", "{frame}");
+            answered.push(frame["response"]["request_id"].as_str().unwrap().to_owned());
+        }
+        answered
+    };
+    // Finishing drops the pipe, which ends the read.
+    let (written, mut answered) = tokio::join!(connection.writer.finish(), read);
+    written.unwrap();
+    answered.sort();
+    answered
+}
+
+#[cfg(not(windows))]
+fn ids(count: usize) -> Vec<String> {
+    let mut ids: Vec<_> = (0..count).map(|number| format!("q-{number}")).collect();
+    ids.sort();
+    ids
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_request_limit_failure_refuses_every_request_that_waits() {
+    let held = CONTROL_QUEUE + 1;
+    let answered = refused_after(held, async |_| {
+        Failure::new("protocol_error", "Too many approval requests.")
+    })
+    .await;
+    assert_eq!(answered, ids(held));
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_failed_publication_refuses_the_requests_without_a_card() {
+    // The test events hold four live cards: the fifth cannot be published.
+    let answered = refused_after(10, async |connection| {
+        connection.events.ledger(|ledger| ledger.verified());
+        connection.verification = None;
+        let error = connection.sweep().await.unwrap_err();
+        error.into_failure()
+    })
+    .await;
+    // The driver answers the four cards.
+    assert_eq!(answered, ids(10)[4..]);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
+    let mut settings = settings();
+    settings.configured = None;
+    settings.child_requests = ChildRequests::Detached;
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    let (input, _peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.turn = Some(Turn {
+        id: 1,
+        prompt_id: "prompt-1".into(),
+        interrupt: None,
+        interrupt_ack: false,
+        outcome: None,
+        pending_usage: None,
+    });
+    events.ledger(|ledger| ledger.verifying());
+    let _release = pending_verification(&mut connection);
+    let frame = json!({
+        "type": "control_request", "request_id": "q",
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                    "input": {"command": "true"}, "tool_use_id": "toolu"},
+    });
+    connection.receive(frame, false).await.unwrap();
+    // The writer task has not run, so the queue fills.
+    while connection.send(json!({"type": "filler"})).is_ok() {}
+    events.ledger(|ledger| ledger.refuse_unshown());
+    connection.sweep().await.unwrap_err();
+    assert_eq!(connection.asked.len(), 1);
 }

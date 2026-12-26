@@ -106,7 +106,7 @@
     "run_error_code": {
       "anyOf": [
         {"$ref": "#/$defs/error_code"},
-        {"enum": ["output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed"]},
+        {"enum": ["output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed"]},
         {"$ref": "#/$defs/configured_run_only_error_code"}
       ]
     },
@@ -124,14 +124,20 @@
         "tool": {"$ref": "#/$defs/native_tool"},
         "reason": {"type": "string", "minLength": 1},
         "remedy": {"type": "string", "minLength": 1},
+        "resets_at": {
+          "description": "UTC reset time of the image limit, in RFC 3339 form. Absent when not reported.",
+          "type": "string",
+          "format": "date-time"
+        },
         "message": {
           "type": "string",
           "minLength": 1
         }
       },
-      "dependentRequired": {"tool": ["reason", "remedy"]},
+      "dependentRequired": {"tool": ["reason", "remedy"], "resets_at": ["tool"]},
+      "dependentSchemas": {"resets_at": {"properties": {"code": {"const": "quota_exceeded"}, "tool": {"const": "image_generation"}}}},
       "if": {"required": ["tool"]},
-      "then": {"properties": {"code": {"enum": ["invalid_request", "unsupported_setting", "permission_denied"]}}},
+      "then": {"properties": {"code": {"enum": ["invalid_request", "unsupported_setting", "permission_denied", "image_generation_failed", "quota_exceeded"]}}},
       "else": {
         "if": {"properties": {"code": {"const": "limit_unsupported"}}},
         "then": {"required": ["remedy"], "not": {"required": ["reason"]}},

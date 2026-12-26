@@ -845,6 +845,7 @@
             "tool": {"type": "string"},
             "reason": {"type": "string"},
             "remedy": {"type": "string"},
+            "resets_at": {"type": "string"},
             "message": {"type": "string"},
             "message_contains": {
               "type": "string"
@@ -1260,6 +1261,8 @@
         "claude_gui_auth",
         "operation_facts_v1",
         "install_cli",
+        "cli_update",
+        "windows_install",
         "run_user_cli",
         "run_usage",
         "turn_usage",
@@ -1272,6 +1275,7 @@
         "interactive_permission_modes",
         "interactive_ephemeral",
         "interactive_app_tools",
+        "agent_approvals",
         "app_tools_multi_server",
         "app_tools_system_prompt",
         "output_schema",
@@ -1280,6 +1284,7 @@
         "workspace_trust",
         "approval_policy",
         "native_tools",
+        "image_generation",
         "tool_inventory",
         "app_tools",
         "auth_source",

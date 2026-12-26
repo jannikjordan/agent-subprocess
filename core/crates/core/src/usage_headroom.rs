@@ -70,11 +70,16 @@ impl Guard {
     }
 
     pub(crate) fn eligible(request: &RunFrame) -> bool {
+        Self::fresh_restricted(request) && !request.uses_native_tools()
+    }
+
+    /// A fresh ephemeral `prompt_only` run without other opt-ins, apart from
+    /// native tools.
+    pub(crate) fn fresh_restricted(request: &RunFrame) -> bool {
         request.permissions == "prompt_only"
             && !request.persistent
             && request.resume_session_id.is_none()
             && request.app_tools.is_none()
-            && !request.native_web_search
             && request.max_turns.is_none()
             && request.output_schema.is_none()
             && request.reports.is_none()
@@ -137,7 +142,7 @@ impl Route {
         let platform = crate::platform::current()?;
         let floors: Vec<_> = LimitKind::ALL.into_iter().filter_map(|kind| {
             crate::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
-                .map(|(minimum, _)| (kind, minimum))
+                .map(|minimum| (kind, minimum))
         }).collect();
         Some(Self {
             minimum: floors.iter().map(|&(_, minimum)| minimum).max()?,

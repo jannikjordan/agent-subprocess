@@ -67,6 +67,8 @@ pub(super) struct Pending {
     pub id: RequestId,
     pub item: String,
     pub kind: Kind,
+    /// The thread of the sub-agent that asked.
+    pub thread: Option<String>,
 }
 
 impl Kind {
@@ -77,6 +79,15 @@ impl Kind {
             PERMISSIONS => Some(Self::Permissions),
             QUESTION => Some(Self::Question),
             _ => None,
+        }
+    }
+
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Command => COMMAND,
+            Self::File => FILE,
+            Self::Permissions => PERMISSIONS,
+            Self::Question => QUESTION,
         }
     }
 
@@ -464,6 +475,14 @@ struct Patch {
     preview: Option<Value>,
     /// Whether the frame that started the item passed the check for automatic grants.
     closed: bool,
+    /// The length of the preview as JSON.
+    bytes: usize,
+}
+
+fn size(preview: &Option<Value>) -> usize {
+    preview
+        .as_ref()
+        .map_or(0, |preview| preview.to_string().len())
 }
 
 #[derive(Default)]
@@ -476,6 +495,11 @@ impl Patches {
 
     pub fn get(&self, item: &str) -> Option<&Value> {
         self.find(item)?.preview.as_ref()
+    }
+
+    /// What the kept previews take.
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|patch| patch.bytes).sum()
     }
 
     /// The patch as Codex stored it when the item started, if a grant may cover it.
@@ -508,6 +532,7 @@ impl Patches {
         if method == "item/fileChange/patchUpdated" {
             // Only changes are replaced. A refused started envelope cannot be repaired.
             if let Some(patch) = self.0.iter_mut().find(|patch| patch.item == item) {
+                patch.bytes = size(&preview);
                 patch.preview = preview;
                 patch.closed = false;
             }
@@ -524,6 +549,7 @@ impl Patches {
         }
         self.0.push_back(Patch {
             item: item.to_owned(),
+            bytes: size(&preview),
             preview,
             closed: false,
         });
@@ -560,6 +586,8 @@ fn policy_inspects_native_scope_before_projection() {
                 turn: 1,
                 request: "r".into(),
                 item: None,
+                owner: None,
+                ticket: None,
             },
             preview: Kind::Command.preview(&params, None, true),
             credit: None,
@@ -591,7 +619,9 @@ fn policy_inspects_native_scope_before_projection() {
                         generation: 1,
                         turn: 1,
                         request: "r".into(),
-                        item: None
+                        item: None,
+                        owner: None,
+                        ticket: None,
                     },
                     preview,
                     credit: None
@@ -610,7 +640,9 @@ fn policy_inspects_native_scope_before_projection() {
                     generation: 1,
                     turn: 1,
                     request: "r".into(),
-                    item: None
+                    item: None,
+                    owner: None,
+                    ticket: None,
                 },
                 preview: Kind::Command.preview(&base, None, true),
                 credit: None

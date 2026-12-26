@@ -6,6 +6,9 @@
 | 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357 | Named server and system prompt passed; Windows unlisted tool session row failed once, then passed three repeats; configured inventory not run |
 | 2026-12-23 | macOS arm64, Linux x64, Windows x64 | Claude 2.1.357, Codex 0.180.0 | Claude image rows passed; Codex passed except rows not run: macOS hooks, pins and managed hook; Windows pins and managed hook |
 | 2026-12-23 | macOS, Linux, Windows | Codex 0.180.0 | Initial still misreads: macOS dot digits 12/12 failed. JPEG 512x128 library: Linux 1/6 correct, other hosts not run. JPEG 512x256 library: Linux 0/9, Windows 0/6, macOS not run. JPEG exec and PNG library/exec 512x256: macOS 0/3, 0/2, 0/1, other hosts not run. JPEG 1024x512: macOS 4/5, Linux 3/3, Windows 2/2; retry passed |
+| 2026-12-25 | macOS arm64 | Codex 0.180.0 | Image generation spike (direct App Server): one turn completed, PNG inline, no saved path, empty text |
+| 2026-12-25 | macOS arm64, Linux x64, Windows x64 | Codex 0.180.0 | [Library image generation](#codex-image-generation): one text prompt gave one PNG on each system |
+| 2026-12-25 | macOS arm64, Linux x64, Windows x64 | Codex 0.180.0 | [Template images](#codex-template-images): one generated PNG was recoloured on each system |
 | Not stated | All platforms | Not stated | Images with usage guard stay closed; quota expiry during blocked prompt and Windows overlapped pipe deadline need proof |
 
 ## Claude app tools
@@ -151,6 +154,11 @@ new one in a local build with a provisional row.
 PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
 ```
 
+The Claude rows use Haiku. `AGENT_SUBPROCESS_LIVE_IMAGE_MODELS` chooses the
+models of the PNG and JPEG rows: a comma list of selectors, where `default`
+passes no model and `haiku-id` passes Haiku's full ID as the CLI reports it.
+Unset means `haiku`.
+
 | Row | What must happen |
 | --- | --- |
 | One PNG, one JPEG, portrait 1080x1920 | Claude reads the random number that only the still shows. |
@@ -181,7 +189,18 @@ On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
 (x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
 resolved `haiku` to `claude-haiku-5-5`. Linux and Windows used release
 builds of `f9e65ac5`, macOS a build of `067781c8`. The answered rows took
-1 to 3 seconds.
+1 to 3 seconds. All current Claude models are live-tested on macOS, only Haiku
+on Linux and Windows.
+
+On December 25, 2026 the one PNG and one JPEG rows ran with other models on
+macOS (arm64), with Claude Code 2.1.357 and a debug core of `e4d14aa9`. The
+image records were right in every run. Linux and Windows were not repeated.
+
+| Selector | PNG | JPEG |
+| --- | --- | --- |
+| `haiku`, `sonnet`, `opus`, `fable` | Read at the first try | Read at the first try |
+| No model, resolved to `claude-opus-5-6` | Read at the first try | Read at the first try |
+| `haiku-id`, resolved to `claude-haiku-5-5` | Read at the second try | Failed once after three misreads (extra or split digits), then read at the second try of a rerun |
 
 On macOS Haiku misread some stills, and sometimes answered one still with
 the same number twice. The records of those runs show one image and one
@@ -310,3 +329,36 @@ no applicable advisory for the selected versions.
 [jpeg-decoder maintenance notice](https://github.com/image-rs/jpeg-decoder)
 [RustSec](https://github.com/RustSec/advisory-db)
 [Claude message contract](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)
+
+## Codex image generation
+
+On December 25, 2026 one text prompt ran through the library on three systems.
+The build was `5ba7bc7a` with codex-cli 0.180.0, the default model and the
+route's effort. Each run returned one PNG of 1254x1254 pixels and left no copy
+in the Codex home.
+
+| System | Time | Configuration | Result |
+| --- | --- | --- | --- |
+| macOS 27.2 arm64 | 20 s | User configuration with 2 MCP servers and 13 plugins | Pass, configuration unchanged |
+| Linux x86-64, lab host | 20 s | Added MCP server that leaves a marker when started | Pass, no marker |
+| Windows 11 x64, lab host | 24 s | Added MCP server that leaves a marker when started | Pass, no marker |
+
+Not tested live: the image limit, a content refusal, several images in one run,
+and cancellation.
+
+### Codex template images
+
+On December 25, 2026 each system reused the PNG of its run above, unchanged,
+with its `caBX` chunk. The build was `8a5583b3` with codex-cli 0.180.0 and the
+default model. The prompt asked to recolour the blue cup red and to keep the
+outline. Each run returned one PNG of 1254x1254 pixels.
+
+| System | Time | Configuration | Result |
+| --- | --- | --- | --- |
+| macOS 27.2 arm64 | 24 s | User configuration with 2 MCP servers and 13 plugins | Pass, configuration unchanged |
+| Linux x86-64, lab host | 22 s | Added MCP server that leaves a marker when started | Pass, no marker |
+| Windows 11 x64, lab host | 22 s | Added MCP server that leaves a marker when started | Pass, no marker |
+
+By eye, each result showed a red cup with the same outline. No run left a copy
+in the Codex home. A matching picture does not prove that Codex used the
+template. Several templates were not tested live.

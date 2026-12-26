@@ -42,6 +42,8 @@ type NativeToolRoute = (
     &'static str,
     &'static str,
     &'static str,
+    Option<[u32; 3]>,
+    bool,
 );
 
 /// Check the provisional route table before selecting any provider switches.
@@ -52,14 +54,25 @@ pub(crate) fn native_tool_candidate(
     permissions: &str,
     retention: &str,
 ) -> bool {
-    table::NATIVE_TOOL_CANDIDATES.contains(&(
-        tool,
-        provider,
-        platform,
-        "run",
-        permissions,
-        retention,
-    ))
+    native_tool_route(tool, provider, platform, permissions, retention).is_some()
+}
+
+fn native_tool_route(
+    tool: &str,
+    provider: &str,
+    platform: &str,
+    permissions: &str,
+    retention: &str,
+) -> Option<&'static NativeToolRoute> {
+    table::NATIVE_TOOL_CANDIDATES.iter().find(|row| {
+        (row.0, row.1, row.2, row.3, row.4, row.5)
+            == (tool, provider, platform, "run", permissions, retention)
+    })
+}
+
+/// The oldest CLI version of a route that names one.
+pub(crate) fn native_tool_minimum(tool: &str, provider: &str, platform: &str) -> Option<[u32; 3]> {
+    native_tool_route(tool, provider, platform, "prompt_only", "ephemeral")?.6
 }
 
 /// Refuse unsupported tools and compositions before any provider launch.
@@ -150,7 +163,7 @@ pub(crate) fn native_tool_failure(
 /// (feature, provider, os, permissions, retention) of one verified route.
 pub(crate) type AdmissionRoute = (
     &'static str, &'static str, &'static str, &'static str, &'static str, &'static str,
-    Option<[u32; 3]>, Option<&'static str>,
+    Option<[u32; 3]>,
 );
 
 #[cfg(test)]
@@ -161,7 +174,7 @@ tokio::task_local! {
 
 pub(crate) fn admission_evidence(
     feature: &str, provider: &str, os: &str, window: &str,
-) -> Option<([u32; 3], Option<&'static str>)> {
+) -> Option<[u32; 3]> {
     #[cfg(test)]
     if let Ok(floor) = TEST_ADMISSION_ROUTES.try_with(|rows| admission_floor(rows, feature, provider, os, window)) {
         return floor;
@@ -171,10 +184,10 @@ pub(crate) fn admission_evidence(
 
 fn admission_floor(
     rows: &[AdmissionRoute], feature: &str, provider: &str, os: &str, window: &str,
-) -> Option<([u32; 3], Option<&'static str>)> {
-    rows.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor, model)| {
+) -> Option<[u32; 3]> {
+    rows.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor)| {
         (name == feature && candidate == provider && host == os && permissions == "prompt_only"
-            && retention == "ephemeral" && kind == window).then_some((floor?, model))
+            && retention == "ephemeral" && kind == window).then_some(floor?)
     })
 }
 

@@ -173,6 +173,8 @@ class ApprovalRequest(SessionEvent):
     action: dict[str, Any] = field(repr=False)
     call_id: str | None = field(default=None, repr=False)
     truncated: bool = False
+    agent_id: str | None = field(default=None, repr=False)
+    """The sub-agent that asks. None for the main agent."""
 
 
 @_session_event
@@ -183,6 +185,7 @@ class ApprovalResolved(SessionEvent):
     request_id: str = field(repr=False)
     reason: str
     decision: str | None
+    agent_id: str | None = field(default=None, repr=False)
 
 
 @_session_event

@@ -3,15 +3,12 @@
 import asyncio
 import base64
 import contextlib
-import http.server
 import json
 import os
 import shlex
-import socketserver
 import ssl
 import subprocess
 import sys
-import threading
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
@@ -19,7 +16,10 @@ from unittest.mock import patch
 import test_core_terminal as core_terminal
 import test_host_auth as host_auth
 from _binaries import fake_cli, needs_debug_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, wait_for_path, wait_until, workspace_directory, write_scenario
+from _scenarios import (
+    Handler, ScopedCoreTestMixin, install_sidecar, serve, wait_for_path, wait_until, workspace_directory,
+    write_scenario,
+)
 from agent_subprocess import Client, _core
 from agent_subprocess._core import CoreTransport
 from agent_subprocess._install import InstallOperation
@@ -35,46 +35,14 @@ _PROXY_NAMES = tuple(
 )
 
 
-class LoopbackServer(http.server.ThreadingHTTPServer):
-    """An HTTP server that skips the reverse lookup of its own address.
+class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+    """A private account whose installer and release hosts are the loopback server.
 
-    The first lookup in a process can wait for name servers, on some macOS
-    hosts longer than a terminal worker may run. Nothing here reads the name.
+    Windows curl does not trust a certificate made for one test, so it is asked
+    for plain HTTP there.
     """
 
-    def server_bind(self):
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
-
-
-@contextlib.contextmanager
-def serve(handler, tls=None):
-    """Serve the synthetic provider or proxy only on loopback."""
-    with LoopbackServer(("127.0.0.1", 0), handler) as server:
-        if tls:
-            server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        thread.start()
-        try:
-            yield server.server_port
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
-
-
-@needs_debug_core
-@skipUnless(
-    sys.platform in {"linux", "darwin"}
-    and (sys.platform, os.uname().machine) in {("linux", "x86_64"), ("darwin", "arm64")},
-    "Linux x86-64 or macOS arm64 installer required",
-)
-class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
-    run_in_test_terminal = host_auth.HostAuthTest.run_in_test_terminal
+    secure = os.name != "nt"
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -85,18 +53,11 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.path = self.root / "path"
         for directory in (self.home, self.path, self.home / ".codex", self.home / ".claude"):
             directory.mkdir(mode=0o700)
-        key = self.root / "server-key.pem"
         self.ca = self.root / "installer-ca.pem"
-        hosts = ",".join("DNS:" + name for pair in _HOSTS.values() for name in pair)
-        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
-                        "-days", "1", "-subj", "/CN=Installer test",
-                        "-addext", "subjectAltName=" + hosts + ",DNS:blocked.invalid",
-                        "-keyout", str(key), "-out", str(self.ca)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(self.ca, key)
+        tls = self.certificate() if self.secure else None
         self.requests = []
         self.reply = (200, b":\n", {})
+        self.before_reply = lambda: None
         case = self
 
         class Bootstrap(Handler):
@@ -104,6 +65,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
 
             def do_GET(self):
                 case.requests.append((self.headers["Host"], self.path))
+                case.before_reply()
                 status, body, headers = case.reply
                 for provider, (first, last) in _HOSTS.items():
                     if self.headers["Host"] == first and status != 302:
@@ -127,6 +89,9 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.port = self.enterContext(serve(Bootstrap, tls))
         self.host_path = os.environ.get("PATH", os.defpath)
         self.enterContext(patch.dict(os.environ, {
+            "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN": "" if self.secure else "1",
+            "USERPROFILE": str(self.home),
+            "LOCALAPPDATA": str(self.home / "AppData/Local"),
             "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": str(self.port),
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
             "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(self.path),
@@ -139,6 +104,18 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         for name in (*_PROXY_NAMES, "HOMEBREW_PREFIX", "NPM_CONFIG_PREFIX", "PNPM_HOME", "VOLTA_HOME"):
             os.environ.pop(name, None)
         self.client = Client()
+
+    def certificate(self):
+        key = self.root / "server-key.pem"
+        hosts = ",".join("DNS:" + name for pair in _HOSTS.values() for name in pair)
+        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                        "-days", "1", "-subj", "/CN=Installer test",
+                        "-addext", "subjectAltName=" + hosts + ",DNS:blocked.invalid",
+                        "-keyout", str(key), "-out", str(self.ca)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(self.ca, key)
+        return tls
 
     def scenario(self, provider, version, **fields):
         if provider == "codex":
@@ -166,6 +143,19 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             f"ln -sfn {native_path} {launcher_path}\n"
         ).encode(), {})
         return native
+
+
+def installer_host(test):
+    """Mark tests that need a host with an installer route and the debug core."""
+    supported = sys.platform in {"linux", "darwin"} and (sys.platform, os.uname().machine) in {
+        ("linux", "x86_64"), ("darwin", "arm64"),
+    }
+    return needs_debug_core(skipUnless(supported, "Linux x86-64 or macOS arm64 installer required")(test))
+
+
+@installer_host
+class UnixInstallTest(InstallerFixture):
+    run_in_test_terminal = host_auth.HostAuthTest.run_in_test_terminal
 
     async def install(self, provider="codex"):
         return await self.client.install_cli(provider, deadline_seconds=15)
@@ -256,6 +246,36 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertTrue(codex.installer.available)
         self.offer("codex", "codex-cli 0.179.0")
         self.assertEqual((await self.install()).outcome, "installed")
+
+    async def test_only_the_operation_deadline_is_a_timeout_while_verifying(self):
+        self.offer("codex", "codex-cli 0.179.0")
+        write_scenario(self.root / "codex-fixture.scenario.json",
+                       self.scenario("codex", {"hang": True}), "probe.jsonl")
+        for deadline, code in ((4, "timeout"), (30, "installer_verification_failed")):
+            with self.subTest(deadline=deadline):
+                (self.home / ".codex/packages/standalone/releases/fixture/bin/codex").unlink(missing_ok=True)
+                result = await self.client.install_cli("codex", deadline_seconds=deadline)
+                self.assertEqual(result.error.code, code, result)
+
+    async def test_a_stalled_file_step_does_not_hold_the_result(self):
+        for stage, provider, version, deadline, code in (
+            ("installer-claim", "codex", "codex-cli 0.179.0", 6, "timeout"),
+            ("installer-folder", "codex", "codex-cli 0.179.0", 6, "timeout"),
+            ("installer-file", "codex", "codex-cli 0.179.0", 6, "timeout"),
+            ("installer-result", "codex", "codex-cli 0.179.0", 8, "timeout"),
+            ("installer-removal", "claude", "2.1.354 (Claude Code)", 30, None),
+        ):
+            with self.subTest(stage=stage):
+                gate = self.root / stage
+                gate.mkdir()
+                self.offer(provider, version)
+                with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"{stage}:{gate}"}):
+                    try:
+                        result = await self.client.install_cli(provider, deadline_seconds=deadline)
+                        self.assertTrue((gate / "exited").exists())
+                    finally:
+                        (gate / "resume").touch()
+                self.assertEqual(result.error and result.error.code, code, result)
 
     @skipUnless(sys.platform == "darwin", "Darwin installer descendant observation")
     async def test_cancel_during_escaped_child_cleanup_returns_typed_error(self):

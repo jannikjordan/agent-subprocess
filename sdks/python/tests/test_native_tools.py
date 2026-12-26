@@ -1,5 +1,6 @@
 """Native tool negotiation and refusals through the public SDK."""
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import unittest
@@ -14,7 +15,7 @@ from agent_subprocess import (
     SessionError,
     SessionRequest,
 )
-from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
 
 
 class NativeToolTest(unittest.IsolatedAsyncioTestCase):
@@ -86,7 +87,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
                              artifact_dir=Path.cwd())
         _, opt_ins = prepare_run("run", request, None)
         hello = json.dumps({
-            "type": "hello", "protocol": 1, "core_version": "0.8.0", "features": ["native_tools"],
+            "type": "hello", "protocol": 1, "core_version": "0.8.0",
+            "features": ["native_tools", "image_generation"],
         }).encode()
         path = Path.cwd() / "unique-published-dir" / "example.png"
         finished = json.dumps({
@@ -108,6 +110,138 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.artifacts[0].path, path)
         self.assertEqual(result.artifacts[0].media_type, "image/png")
         self.assertEqual(result.artifacts[0].byte_count, 16)
+
+    @staticmethod
+    def _image_frames(features, **request):
+        request = RunRequest("codex", ".", Prompt.text("Synthetic."), **request)
+        frames = InboundFrames("run", "codex", prepare_run("run", request, None)[1])
+        frames.accept(json.dumps({
+            "type": "hello", "protocol": 1, "core_version": "0.8.0", "features": features,
+        }).encode())
+        return frames
+
+    @staticmethod
+    def _failed(**error):
+        return json.dumps({"type": "finished", "result": {
+            "run_id": "run", "provider": "codex", "status": "failed", "text": None,
+            "error": {"message": "Synthetic.", **error},
+        }}).encode()
+
+    def test_an_older_core_gets_no_image_request(self):
+        with self.assertRaises(MissingCoreFeature) as refused:
+            self._image_frames(["native_tools"], native_tools=["image_generation"], artifact_dir=Path.cwd())
+        self.assertEqual(refused.exception.tool, "image_generation")
+
+    def test_the_image_limit_carries_its_reset_time(self):
+        frames = self._image_frames(["native_tools", "image_generation"],
+                                    native_tools=["image_generation"], artifact_dir=Path.cwd())
+        error = frames.accept(self._failed(
+            code="quota_exceeded", tool="image_generation", reason="image_limit", remedy="Wait.",
+            resets_at="2030-03-17T17:46:40+00:00",
+        )).result.error
+        self.assertEqual(error.resets_at, datetime(2030, 3, 17, 17, 46, 40, tzinfo=timezone.utc))
+
+    def test_image_failures_nobody_asked_for_are_refused(self):
+        image = {"native_tools": ["image_generation"], "artifact_dir": Path.cwd()}
+        unsolicited = (
+            ({}, {"code": "image_generation_failed"}),
+            ({}, {"code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40+00:00"}),
+            (image, {"code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40+00:00"}),
+        )
+        for request, error in unsolicited:
+            with self.subTest(error=error, request=sorted(request)):
+                frames = self._image_frames(["native_tools", "image_generation"], **request)
+                with self.assertRaises(WireError):
+                    frames.accept(self._failed(**error))
+
+    def test_quota_tool_details_need_an_image_destination(self):
+        frames = self._image_frames(["native_tools", "image_generation"], native_tools=["web_search"])
+        with self.assertRaises(WireError):
+            frames.accept(self._failed(code="quota_exceeded", tool="image_generation",
+                                       reason="image_limit", remedy="Wait."))
+
+    def test_image_discovery_needs_the_route_minimum_and_names_what_is_deferred(self):
+        from test_operation_discovery import BITS, entry
+
+        def status(version, bits=("native_tools", "image_generation")):
+            info = entry("codex", bits=(*BITS, *bits))
+            checks = dict(dict(info._feature_checks)["run"])
+            checks["version"] = version
+            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None))
+            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            return {row.name: row for row in info.feature_status(operation="run")}["image_generation"]
+
+        with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("started")):
+            found = status("codex-cli 0.180.0")
+            newer = status("codex-cli 9.0.0")
+            old = status("codex-cli 0.179.9")
+            old_core = status("codex-cli 0.180.0", bits=("native_tools",))
+        self.assertEqual((old_core.available, old_core.reason), (False, "worker"))
+        self.assertTrue(found.available and newer.available)
+        self.assertIs(found.live_verified, True)
+        self.assertEqual(found.minimum_version, "0.180.0")
+        self.assertLessEqual({"account", "effective_settings", "model_catalog", "mcp", "image_quota"},
+                             set(found.deferred_checks))
+        self.assertFalse(old.available)
+        self.assertEqual(old.minimum_version, "0.180.0")
+
+    def test_template_discovery_needs_both_parts(self):
+        from test_operation_discovery import BITS, entry
+
+        def rows(bits=("native_tools", "image_generation", "image_input"), generation=None, provider="codex", **kwargs):
+            info = entry(provider, bits=(*BITS, *bits))
+            checks = dict(dict(info._feature_checks)["run"])
+            checks["version"] = "codex-cli 0.180.0"
+            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", generation),
+                                      ("prompt_only/ephemeral/image_input", None))
+            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            return {row.name: row for row in info.feature_status(
+                operation="run", native_tools=["image_generation"], **kwargs)}
+
+        for asked in ({}, {"selected": ("image_input",)}):
+            found = rows(**asked)
+            images = found["image_input"]
+            self.assertTrue(images.available, images.message)
+            self.assertIs(images.live_verified, True)
+            self.assertIsNone(images.message)
+            self.assertIn("image_validation", images.deferred_checks)
+            self.assertIn("image_quota", images.deferred_checks)
+        both = rows(selected=("image_input",))["image_generation"]
+        self.assertTrue(both.available)
+        self.assertIs(both.live_verified, True)
+        self.assertIs(rows()["image_generation"].live_verified, True)
+        self.assertFalse(rows(bits=("native_tools", "image_generation"))["image_input"].available)
+        self.assertEqual(rows(generation="Refused here.", selected=("image_input",))["image_generation"].message,
+                         "Refused here.")
+        for closed in ({"provider": "claude"}, {"session": "persistent"}, {"selected": ("image_input", "output_schema")},
+                       {"selected": ("image_input", "usage_headroom")}):
+            self.assertFalse(rows(**closed)["image_input"].available, closed)
+
+    def test_a_receipt_of_the_combination_adds_its_floor_and_the_live_claim(self):
+        from agent_subprocess import _protocol_tables as tables
+        from agent_subprocess._run_rules import host_os
+        from test_operation_discovery import BITS, entry
+
+        def images(minimum, version):
+            rows = tuple(row if row[0] != "image_generation_with_images" or row[2] != host_os()
+                         else (*row[:6], minimum) for row in tables.ADMISSION_ROUTES)
+            info = entry("codex", bits=(*BITS, "native_tools", "image_generation", "image_input"))
+            checks = dict(dict(info._feature_checks)["run"])
+            checks["version"] = version
+            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None),
+                                      ("prompt_only/ephemeral/image_input", None))
+            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            with patch.object(tables, "ADMISSION_ROUTES", rows):
+                return {row.name: row for row in info.feature_status(
+                    operation="run", native_tools=["image_generation"])}["image_input"]
+
+        unproven = images(None, "codex-cli 0.180.0")
+        self.assertEqual((unproven.available, unproven.live_verified), (True, False))
+        self.assertIn("no live test", unproven.message)
+        found = images((0, 181, 0), "codex-cli 0.181.0")
+        self.assertEqual((found.available, found.live_verified, found.minimum_version), (True, True, "0.181.0"))
+        old = images((0, 181, 0), "codex-cli 0.180.0")
+        self.assertEqual((old.available, old.live_verified, old.minimum_version), (False, False, "0.181.0"))
 
     def test_empty_list_keeps_the_legacy_request_bytes(self):
         legacy = RunRequest("codex", ".", Prompt.text("Synthetic."))

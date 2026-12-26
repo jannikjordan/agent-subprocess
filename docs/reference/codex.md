@@ -45,8 +45,19 @@ Every `exec` launch passes `--ignore-rules`. User and project execpolicy `.rules
 - `prompt_only` disables shell access and other host integrations. Codex
   runs without the user config. The wrapper refuses workspaces with project
   `.codex` configuration so it can avoid loading their hooks or tool servers.
-- Both restricted profiles pass `features.image_generation=false`.
+- Both restricted profiles pass `features.image_generation=false`. Only an
+  [image generation run](native-tools.md#codex-image-generation) passes `true`, in its own
+  App Server launch. Image input keeps its launch.
   [Codex feature declaration](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2240-L2245)
+- Restricted turns (every `codex exec` run and image input) offer no sub-agent tools.
+  They pass `agents.enabled=false`, `features.multi_agent_v2=false` and
+  `features.multi_agent=false`; the last one alone lets the model's catalog entry turn
+  sub-agents on.
+  [Codex selection](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs)
+- Managed Codex requirements still take precedence. Configured and chat runs keep your own
+  setup.
+- A session started by an earlier release keeps the old tool descriptions in its history;
+  its resumed turns run with sub-agents disabled.
 - `workspace_read` enables Codex's bounded shell profile.
 - Agent commands may read the approved workspace and Codex's `:minimal` runtime system
   paths.
@@ -84,6 +95,7 @@ Every `exec` launch passes `--ignore-rules`. User and project execpolicy `.rules
   the requested mode.
 - It checks effective permissions and locality before sending a turn.
 - Chat can stream answer deltas.
+- Chats follow sub-agent threads. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
 
 [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)

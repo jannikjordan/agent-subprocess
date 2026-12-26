@@ -29,6 +29,8 @@ pub const FEATURES: &[&str] = &[
     "claude_gui_auth",
     "operation_facts_v1",
     "install_cli",
+    "cli_update",
+    "windows_install",
     "run_user_cli",
     RUN_USAGE,
     crate::run_usage::TURN_USAGE,
@@ -41,6 +43,7 @@ pub const FEATURES: &[&str] = &[
     "interactive_permission_modes",
     "interactive_ephemeral",
     "interactive_app_tools",
+    "agent_approvals",
     crate::providers::claude_session::app_tools::MULTI_SERVER,
     crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
     crate::evidence::OUTPUT_SCHEMA,
@@ -49,6 +52,7 @@ pub const FEATURES: &[&str] = &[
     "workspace_trust",
     "approval_policy",
     "native_tools",
+    "image_generation",
     "tool_inventory",
     "app_tools",
     crate::auth::AUTH_SOURCE,
@@ -99,12 +103,21 @@ pub struct RunFrame {
     pub(crate) inventory_events: bool,
     pub(crate) app_tools: Option<crate::providers::claude_session::app_tools::Config>,
     pub(crate) native_web_search: bool,
+    /// Where an image generation run publishes its files.
+    pub(crate) artifact_dir: Option<String>,
+}
+
+impl RunFrame {
+    pub(crate) fn uses_native_tools(&self) -> bool {
+        self.native_web_search || self.artifact_dir.is_some()
+    }
 }
 
 /// A validated `list_providers` frame.
 #[derive(Debug)]
 pub struct InventoryFrame {
     pub operation_facts_v1: bool,
+    pub windows_install: bool,
     pub operation: Option<String>,
     pub include_usage: bool,
     pub include_models: bool,
@@ -124,6 +137,7 @@ pub enum Inbound {
     ),
     WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
     InstallCli(RunIdentity, Option<crate::host_install::Request>),
+    CliUpdate(RunIdentity, Option<crate::host_install::update::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -477,6 +491,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .get("native_tools")
                 .and_then(Value::as_array)
                 .is_some_and(|tools| tools.iter().any(|tool| tool == "web_search")),
+            artifact_dir: frame
+                .get("artifact_dir")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             answer_deltas: frame
                 .get("answer_deltas")
                 .and_then(Value::as_bool)
@@ -543,13 +561,16 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
         };
         let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
-        let operation_facts_v1 = match frame.get("operation_facts_v1") {
-            None | Some(Value::Bool(false)) => false,
-            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => true,
-            _ => return Err(()),
+        let auth_opt_in = |name| match frame.get(name) {
+            None | Some(Value::Bool(false)) => Ok(false),
+            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => Ok(true),
+            _ => Err(()),
         };
+        let operation_facts_v1 = auth_opt_in("operation_facts_v1")?;
+        let windows_install = auth_opt_in("windows_install")?;
         Ok(InventoryFrame {
             operation_facts_v1,
+            windows_install,
             operation,
             include_usage,
             include_models,
@@ -758,6 +779,7 @@ const OPEN_SESSION: &[Field] = &[
     plain("idle_close_seconds"),
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
+    consent("agent_approvals"),
     payload("native_tools"),
     raw_payload("app_tools"),
     consent("system_prompt"),
@@ -928,6 +950,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
 
 const INVENTORY: &[Field] = &[
     plain("operation_facts_v1"),
+    plain("windows_install"),
     plain("type"),
     plain("include_usage"),
     plain("include_models"),
@@ -985,6 +1008,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
             .and_then(|header| identity(&header, "operation_id"))
             .map_or(Inbound::Invalid, |id| {
                 Inbound::InstallCli(id, serde_json::from_str(text).ok())
+            }),
+        (Some("cli_update"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::CliUpdate(id, serde_json::from_str(text).ok())
             }),
         (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
             .and_then(|header| identity(&header, "operation_id"))
@@ -1172,7 +1200,10 @@ pub(crate) fn read_frames(
             }
             continue;
         }
-        trust = matches!(frame, Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..));
+        trust = matches!(
+            frame,
+            Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..)
+        );
         first = false;
         auth |= matches!(&frame, Inbound::Auth(..));
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
@@ -1315,12 +1346,16 @@ pub(crate) struct RunResult {
     pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
+    pub(crate) artifacts: Vec<crate::artifacts::Artifact>,
 }
 
 impl Serialize for RunResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
+        if !self.artifacts.is_empty() {
+            result.serialize_entry("artifacts", &self.artifacts)?;
+        }
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
         if let Some(source) = crate::auth::result_source(self.auth_source, error_code) {
             result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
@@ -1979,6 +2014,14 @@ impl Writer {
         });
     }
 
+    pub(crate) fn finish_update(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(
+                json!({"type": "finished", "cli_update": result}),
+            ));
+        });
+    }
+
     pub(crate) fn finish_install(&self, result: Value) {
         self.with_queue(|queue| {
             queue.finished = Some(Finished::Other(
@@ -2204,6 +2247,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         partial_text: None,
         tool_inventory: None,
         structured_output: None,
+        artifacts: Vec::new(),
         usage_readings: Vec::new(),
         image_cleanup_error: None,
     }
@@ -2954,6 +2998,7 @@ mod tests {
             partial_text: None,
             tool_inventory: None,
             structured_output: None,
+            artifacts: Vec::new(),
             usage_readings: Vec::new(),
             image_cleanup_error: None,
         });

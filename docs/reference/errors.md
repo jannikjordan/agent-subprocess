@@ -60,9 +60,13 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `installer_download_failed` | Installer download failed | Check the installer result |
 | `installer_execution_failed` | Installer did not complete successfully | Check the installer result |
 | `installer_verification_failed` | Installed CLI could not be verified | Check the native executable and auth compatibility |
-| `installer_busy` | Another installer holds the account installation claim | Wait for that installation to finish |
+| `installer_busy` | Another install or update holds the account installation claim | Wait for it to finish, then try again |
 | `installer_no_change` | Installer left the qualified destination unchanged | Check the installer result |
 | `installer_selection_mismatch` | Installed executable differs from the selected destination | Use the verified destination as an explicit executable |
+| `update_check_failed` | The available CLI version could not be read | Check the network and proxy, then check again |
+
+`check_cli_update` can also answer `checked` with the reason `update_channel_unknown` or
+`package_managed_installation`. See [updates](installers.md#check-and-update-a-cli).
 
 ## Model
 
@@ -94,12 +98,15 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `unsupported_setting` / `configured` | Native tool selection unavailable for configured runs | Omit `native_tools` |
 | `unsupported_setting` / `resume`, `unverified`, `deferred`, `unmapped`, `capability_missing` | Native tool unavailable on resume, on this route or for this provider | Follow `remedy`, or omit `native_tools` |
 | `permission_denied` / `capability_mismatch`, `capability_missing`, `unexpected_tool` | Effective native tools differ from the request | Review the CLI's effective tools and permissions before retrying |
+| `unsupported_setting` / `tools_not_isolated` | Codex did not confirm the isolation of an image run | Follow `remedy` |
+| `image_generation_failed` / `request_failed`, `no_image`, `invalid_image`, `artifact_write` | No image was published | Follow `remedy`. See [image generation](native-tools.md#codex-image-generation) |
 
 ## Usage
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `quota_exceeded` | Provider usage or rate limit | Check account limits and wait for quota to reset |
+| `quota_exceeded` / `image_limit` | Codex image limit | Wait until `resets_at`, when it is set |
 | `limit_unsupported` | Selected turn limit or usage guard route is unsupported | Check [usage limits](usage.md) and [guard coverage](usage-guard.md) |
 | `limit_turns` | Qualified native turn limit reached | Inspect `limits_hit` and the terminal result |
 | `usage_headroom` | Verified quota utilization exceeds requested threshold | Wait for headroom or explicitly change the threshold |

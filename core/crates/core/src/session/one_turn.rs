@@ -731,6 +731,7 @@ pub(crate) async fn run(
                 auth_source: state.auth_source,
                 tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
                 structured_output: None,
+                artifacts: Vec::new(),
                 partial_text: None,
                 usage_readings: Vec::new(),
                 image_cleanup_error: None,

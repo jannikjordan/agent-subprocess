@@ -46,7 +46,7 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 ### Example session
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.15.1","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.16.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -189,7 +189,7 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - The turn outcome can still be `completed` if the turn finished as the interrupt
     arrived.
   - Before dispatch, an interrupt rejects a pending send without turn boundaries.
-  - An idle interrupt is accepted.
+  - An idle interrupt is accepted. With running sub-agents it [stops them](approvals.md#sub-agent-requests) first.
   - The core reads the acknowledgement even while the SDK reads no events.
   - If the interrupt acknowledgement takes more than 30 s, the session drains with a provider failure.
 - `set_mode` is accepted only between turns (`turn_active` otherwise) and reopens the

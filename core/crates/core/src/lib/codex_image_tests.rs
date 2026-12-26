@@ -7,6 +7,9 @@ use crate::image_input::{Image, TEST_ACCEPTANCE_LIMIT, validator::TEST_VALIDATOR
 use crate::operation::TEST_IMAGE_ROUTE;
 use std::sync::{Arc, Mutex};
 
+#[path = "codex_generation_tests.rs"]
+mod generation;
+
 const IMAGE_PIN: &str = "features.unified_image_budget=true";
 const THREAD: &str = "00000000-0000-7000-8000-00000000c0de";
 const TURN: &str = "00000000-0000-7000-8000-0000000000a1";
@@ -690,6 +693,8 @@ async fn codex_images_launch_in_the_private_folder_with_their_own_pins() {
         "features.unified_image_budget=true",
         "model_auto_compact_token_limit=1000000000",
         "model_post_turn_compact_threshold_percent=0",
+        "agents.enabled=false",
+        "features.multi_agent_v2=false",
     ].map(str::to_owned));
     assert_eq!(settings(images), expected);
     assert_eq!(images["cwd"], probe["cwd"]);

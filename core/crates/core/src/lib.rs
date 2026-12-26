@@ -21,6 +21,7 @@ macro_rules! hook_label {
     }};
 }
 
+mod artifacts;
 mod auth;
 mod claims;
 mod compat;
@@ -37,7 +38,10 @@ mod host_auth;
 mod host_install;
 mod image_input;
 #[doc(hidden)]
-pub use image_input::{DecoderAllocator, VALIDATOR_FLAG, validator_entry};
+pub use image_input::{
+    DecoderAllocator, OUTPUT_VALIDATOR_FLAG, TEMPLATE_VALIDATOR_FLAG, VALIDATOR_FLAG,
+    output_validator_entry, template_validator_entry, validator_entry,
+};
 mod model_catalog;
 mod operation;
 pub mod platform;
@@ -223,17 +227,28 @@ async fn dispatch(
         Inbound::InstallCli(id, request) => {
             writer.finish_install(host_install::run(id, request, &stop, start).await)
         }
+        Inbound::CliUpdate(id, request) => {
+            writer.finish_update(host_install::update::run(id, request, &stop, start).await)
+        }
         Inbound::Inventory(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let overrides = [request.codex.is_some(), request.claude.is_some()];
             let operation_facts = request.operation_facts_v1;
+            let windows_install = request.windows_install;
             let entries = operation::inventory(request, &stop, start).await;
             let installer_facts = if operation_facts {
                 // Prerequisites are optional inventory facts. Leave time to
                 // settle probes and deliver completed auth discovery to the SDK.
                 let now = Instant::now();
                 let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-                Some(host_install::inventory(overrides, &entries, &stop, installer_deadline).await)
+                let facts = host_install::inventory(
+                    overrides,
+                    windows_install,
+                    &entries,
+                    &stop,
+                    installer_deadline,
+                );
+                Some(facts.await)
             } else {
                 None
             };

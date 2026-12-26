@@ -145,7 +145,7 @@ No session deadline exists.
 | `approval_timeout_seconds` | Optional; denies an unanswered approval request. No timeout without it. |
 | Provider control request | 30 s wall clock from start of write to reply, including blocked write; expiry is provider failure and drains. |
 | `turn_deadline_seconds` | Optional; interrupts turn. |
-| `idle_close_seconds` | Optional; closes idle session. |
+| `idle_close_seconds` | Optional; closes idle session. A running sub-agent means the session is not idle. |
 
 - The watchdog applies from `close`, `cancel` or stdin close as for a run.
 

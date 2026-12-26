@@ -52,6 +52,7 @@ An inventory has no events. `finished.providers` always holds two entries,
 - A core that advertises `install_cli` in hello accepts one `install_cli` request with
   `operation_id`, `provider`, `deadline_seconds` and optional `custom_executable`.
 - SDKs set `custom_executable` when the caller configured an override.
+- SDKs set `windows_install` when hello lists that feature. Without it a Windows core answers `unqualified_platform`.
 - A request grants consent to execute the fixed installer recipe.
 - The SDK may send `cancel` while the operation runs.
 
@@ -64,7 +65,21 @@ An inventory has no events. `finished.providers` always holds two entries,
 - `installer_unavailable` includes the official setup URL and a remedy.
 - The installer result carries no subprocess output.
 
+### Check and update
+
+- A core that advertises `cli_update` in hello accepts one `cli_update` request with
+  `operation_id`, `provider`, `action`, `deadline_seconds` and optional `custom_executable`.
+- `action` is `check` or `update`. An `update` request grants consent to run the CLI's updater.
+- The core returns one `finished.cli_update` result with the same identity and `action`.
+- A request the core cannot read gets `invalid_request` without `action`.
+- `cancelled` and `timeout` outrank the error of the stage they interrupt. One exception:
+  `installer_execution_failed` wins when an updater process may still be running.
+- The schema lists the members of every outcome. Other combinations are invalid.
+
+[Update schema](../../protocol/schema/cli-update.schema.json)
+
 Negotiated auth inventory may include `operation_facts_v1.install_cli`
 with the bootstrap source, setup URL, unavailability reason and remedy.
+The Windows sources appear only when the request also carried `windows_install`.
 Installer availability is independent of the installed CLI's status.
 [Installer schema](../../protocol/schema/install-cli.schema.json)

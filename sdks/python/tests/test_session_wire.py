@@ -54,6 +54,23 @@ class SessionWireTest(unittest.TestCase):
                 if kind == "usage":
                     self.assertEqual(event.usage, data["usage"])
 
+    def test_agent_id_is_left_out_and_never_null(self):
+        data = {"request_id": "r1", "reason": "answered", "decision": "allow"}
+        for agent in ({}, {"agent_id": "g1"}, {"agent_id": None}):
+            with self.subTest(agent=agent):
+                decoder = SessionFrames("s1", "claude")
+                hello = json.loads(_HELLO)
+                hello["features"].append("agent_approvals")
+                decoder.accept(json.dumps(hello).encode())
+                frame = json.dumps({"type": "session_event", "session_ref": "s1", "provider": "claude",
+                                    "sequence": 1, "turn_id": "t1", "kind": "approval_resolved",
+                                    "data": {**data, **agent}}).encode()
+                if agent == {"agent_id": None}:
+                    with self.assertRaises(WireError):
+                        decoder.accept(frame)
+                else:
+                    decoder.accept(frame)
+
     def finish(self, features=("auth_source",), **members):
         decoder = SessionFrames("s1", "claude")
         hello = json.loads(_HELLO)

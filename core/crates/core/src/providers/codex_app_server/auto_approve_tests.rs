@@ -25,6 +25,8 @@ fn request(kind: Kind, native: Value, patch: Option<&Value>) -> approval::Reques
         turn: 1,
         request: "request-synthetic".into(),
         item: Some(native["itemId"].as_str().unwrap().into()),
+        owner: None,
+        ticket: None,
     };
     let preview = kind.preview(&native, patch, true);
     let evidence = Some(approval::Evidence::decode("codex", &key, native, &preview));

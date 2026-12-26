@@ -25,7 +25,8 @@ pub(crate) use transport::ReadError;
 #[cfg(all(test, windows))]
 use transport::encode;
 
-const WRITE_QUEUE_CAPACITY: usize = 16;
+/// One sweep can refuse every request that waits, all at once.
+const WRITE_QUEUE_CAPACITY: usize = 2 * crate::session::CONTROL_QUEUE;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -217,6 +218,16 @@ impl Writer {
             .send(json!({ "id": id.to_json(), "result": result }))
     }
 
+    /// As `respond`; the receiver resolves once the frame is written.
+    pub(super) fn respond_flushed(
+        &self,
+        id: &RequestId,
+        result: Value,
+    ) -> io::Result<oneshot::Receiver<()>> {
+        self.wire
+            .enqueue_for_flush(json!({ "id": id.to_json(), "result": result }))
+    }
+
     pub(super) fn approval(
         &self,
         events: Arc<ProviderEvents>,
@@ -235,7 +246,7 @@ impl Writer {
         )
     }
 
-    pub(crate) async fn finish(self) -> io::Result<()> {
+    pub(crate) async fn finish(&mut self) -> io::Result<()> {
         self.wire.finish().await
     }
 }

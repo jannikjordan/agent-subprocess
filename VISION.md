@@ -134,6 +134,7 @@ MCP servers and plugins.
 | 0.13.0 | App-only Claude runs and sessions, app system prompt, chat turn usage, reported authentication source, Claude image input, subscription usage guard, macOS arm64 CLI installation |
 | 0.14.0 | Codex image input |
 | 0.15.0 | Configured Codex `auto_approve` for new files and edits inside the workspace |
+| 0.16.0 | CLI update check and update for official installs, CLI installation on Windows, Claude image input with every model |
 
 ### Verification goals and limits
 

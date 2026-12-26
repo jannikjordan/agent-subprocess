@@ -140,6 +140,7 @@ _OPT_IN_ERROR_CODES = {
     "unsupported_input": "images",
     "image_validation_failed": "images",
     "image_cleanup_failed": "images",
+    "image_generation_failed": "artifact_dir",
 }
 _OPT_IN_RESULT_FIELDS = {
     "structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage",
@@ -161,6 +162,7 @@ _SDK_ACTIVITY = "stream_truncated"
 
 if TYPE_CHECKING:
     from ._install import InstallResult
+    from ._update import CliUpdateCheck, CliUpdateResult
     from ._trust import WorkspaceTrustResult
 
 
@@ -1209,11 +1211,12 @@ _ERROR = {
     "reason": Field(_is_nonempty_str, required=False),
     "tool": Field(_matches(re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")), required=False),
     "remedy": Field(_is_nonempty_str, required=False),
+    "resets_at": Field(_is_nonempty_str, required=False),
 }
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
 _INVENTORY_ERROR = Field(
     _is_optional_object,
-    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - (_OPT_IN_ERROR_CODES.keys() | {"limit_unsupported"}))))},
+    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy", "resets_at")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - (_OPT_IN_ERROR_CODES.keys() | {"limit_unsupported"}))))},
 )
 class _ClosedMembers(dict[str, Field]):
     def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
@@ -1346,14 +1349,14 @@ _FINISHED = {
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1444,7 +1447,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult | CliUpdateCheck | CliUpdateResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
     synthesized: bool = False
@@ -1453,6 +1456,7 @@ class Finished:
 def _run_error(raw: dict[str, str] | None) -> RunError | None:
     return None if raw is None else RunError(
         raw["code"], raw["message"], raw.get("reason"), raw.get("tool"), raw.get("remedy"),
+        _timestamp(raw.get("resets_at")),
     )
 
 
@@ -1798,6 +1802,10 @@ class InboundFrames:
         if "native_tools" in self._opt_ins and "native_tools" not in hello.features:
             message = _protocol_tables.NATIVE_TOOL_RULES["messages"]["worker"]
             raise MissingCoreFeature("core_error", message, "worker", "native_tools", message)
+        # An older core would refuse the tool with words that do not name the remedy.
+        if "artifact_dir" in self._opt_ins and "image_generation" not in hello.features:
+            message = _protocol_tables.NATIVE_TOOL_RULES["messages"]["worker"]
+            raise MissingCoreFeature("core_error", message, "worker", "image_generation", message)
         needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
         if not needed <= set(hello.features):
             raise _bad_frame("The core does not support a feature the request uses.")
@@ -1812,6 +1820,14 @@ class InboundFrames:
     def _solicited_error(self, error: dict[str, str] | None) -> None:
         if error is not None:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
+            # Tool details of a quota failure exist only for the image limit.
+            if error["code"] == "quota_exceeded" and error.keys() & {"reason", "tool", "remedy", "resets_at"}:
+                self._solicited("artifact_dir")
+            if "resets_at" in error and (
+                "artifact_dir" not in self._opt_ins or error["code"] != "quota_exceeded"
+                or error.get("tool") != "image_generation"
+            ):
+                raise _bad_frame("The core sent an unsolicited reset time.")
             details = error.keys() & {"reason", "tool", "remedy"}
             if error["code"] == "limit_unsupported":
                 if not {"max_turns", "max_used_percent"} & self._opt_ins:

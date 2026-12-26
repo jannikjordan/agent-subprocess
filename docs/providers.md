@@ -34,6 +34,7 @@ This page moved. Start with the [provider support table](reference/support-table
 | <a id="private-codex-configured-adapter"></a>Private Codex configured adapter | [Configured adapters](reference/configured-adapters.md#private-codex-configured-adapter) |
 | <a id="configured-preference-screening"></a>Configured preference screening | [Configured adapters](reference/configured-adapters.md#configured-preference-screening) |
 | <a id="native-tools"></a>Native tools | [Native tools](reference/native-tools.md#native-tools) |
+| <a id="image-generation"></a>Image generation | [Codex image generation](reference/native-tools.md#codex-image-generation) |
 | <a id="app-tool-runs"></a>App tool runs | [App tool support](reference/app-tool-support.md#app-tool-runs) |
 | <a id="run-tool-inventory"></a>Run tool inventory | [App tool support](reference/app-tool-support.md#run-tool-inventory) |
 | <a id="subscription-usage-guard"></a>Subscription usage guard | [Usage guard](reference/usage-guard.md#provider-guard-support) |

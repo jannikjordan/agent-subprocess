@@ -28,7 +28,7 @@ Use one fragment with its own slug per change. Start with a verb and give one st
 ✅ Good fragment with a root-relative link:
 
 ```markdown
-**Images:** Claude Haiku accepts PNG and JPEG in fresh `prompt_only` runs. [Guide](docs/guides/images.md)
+**Images:** Claude accepts PNG and JPEG in fresh `prompt_only` runs. [Guide](docs/guides/images.md)
 ```
 
 | Example | Note |

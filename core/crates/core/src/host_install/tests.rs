@@ -107,7 +107,7 @@ fn installer_frames_use_distinct_schema_envelopes() {
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     let request = json!({
         "type":"install_cli", "operation_id":"r1", "provider":"codex",
-        "deadline_seconds":10.0, "custom_executable":true
+        "deadline_seconds":10.0, "custom_executable":true, "windows_install":true
     });
     let outcome = json!({
         "type":"finished", "install_cli":{
@@ -131,6 +131,14 @@ fn installer_frames_use_distinct_schema_envelopes() {
         result["operation_id"] = json!("r1");
         result["provider"] = json!("codex");
         assert!(!validator.is_valid(&json!({"type":"finished", "install_cli":result})));
+    }
+}
+
+#[test]
+fn a_record_in_windows_text_mode_ends_like_any_other() {
+    assert_eq!(transport::response("1.1|7||200  END\r\n").unwrap(), "200 ");
+    for line in ["1.1|7||200  END\r", "1.1|7||200  END\r\r\n", "1.1|7||200  END \r\n"] {
+        assert!(transport::response(line).map_or(true, |response| response != "200 "), "{line:?}");
     }
 }
 

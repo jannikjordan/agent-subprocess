@@ -847,7 +847,7 @@ impl Case<'_> {
         });
         for field in OPT_IN_FIELDS {
             if let Some(value) = request.get(field) {
-                frame[field] = if field == "app_tools" {
+                frame[field] = if field == "app_tools" || field == "artifact_dir" {
                     substituted(value, &[("{cwd}", workspace.to_string_lossy().into_owned())])
                 } else {
                     value.clone()

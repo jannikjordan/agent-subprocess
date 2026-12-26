@@ -1098,7 +1098,7 @@ impl Turn<'_> {
                 input.as_ref().unwrap().send(request)?;
             }
             if self.guard.quiet()
-                && let Some(input) = input.take()
+                && let Some(mut input) = input.take()
             {
                 input.finish().await?;
             }
