@@ -27,6 +27,22 @@ class Selection:
             return True
         return chosen is not None and _names_a_file(chosen)
 
+    def left_out(self, recorded) -> set[str]:
+        """Which of the `recorded` cases may stay unasked: pairs and feature queries
+        only, worked out from the case table and the recording, not from a run."""
+        if self._differing is None:
+            return set()
+        from _rule_values import CASES, PROVIDERS, pair_cases
+
+        pairs = {f"{operation} {provider}/{base} {key}={row},{column}": chosen
+                 for operation in ("run", "open_session") for provider in PROVIDERS
+                 for base in CASES["bases"][operation]
+                 for key, row, column, chosen in pair_cases(operation)}
+        queries = {key for key in recorded if key.startswith("status ")
+                   and not key.startswith("status listing ") and not key.endswith(" info ")}
+        return {key for key in recorded if (key in pairs and not self.asks(key, pairs[key]))
+                or (key in queries and not self.asks(key))}
+
 
 def _names_a_file(chosen: dict) -> bool:
     text = json.dumps(chosen)
@@ -38,9 +54,9 @@ def selection(system: str) -> Selection:
     # The recording's reader builds on the queries, which skip cases themselves.
     from _rule_file import cases, inline, load
 
-    stored = load()
-    if system == "linux" or not {"linux", system} <= stored["systems"].keys():
+    if system == "linux":
         return Selection()
+    stored = load()
     linux, own = (cases(inline(stored["systems"][name], stored["outcomes"], stored["statuses"], stored["blocks"]))
                   for name in ("linux", system))
     return Selection({key for key in linux.keys() | own.keys() if linux.get(key) != own.get(key)})

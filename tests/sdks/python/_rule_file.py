@@ -24,9 +24,11 @@ from itertools import count
 from pathlib import Path
 
 from _repository import REPOSITORY
+from _rule_selection import SKIPPED
 from _rule_status import STATUS_FIELDS
 from _rule_values import RECORDING
 
+_SYSTEMS = {"darwin", "linux", "win32"}
 _REQUESTS = ("run", "open_session")
 # Sections of {case: {question: answer}}.
 _GROUPED = ("facts", "accepted", "policy", "older_core", "replay", "usage", "operations")
@@ -36,11 +38,23 @@ def _line(item) -> str:
     return json.dumps(item, separators=(",", ":"), ensure_ascii=True)
 
 
-def load() -> dict:
-    """The stored recording, empty before the first one."""
+def load(complete: bool = True) -> dict:
+    """The stored recording. A `complete` one holds all three systems, which only
+    `record` does without: it is what adds a section."""
     if not RECORDING.is_file():
-        return {"outcomes": [], "statuses": [], "blocks": {}, "systems": {}}
-    return json.loads(RECORDING.read_text("utf-8"))
+        data = {"outcomes": [], "statuses": [], "blocks": {}, "systems": {}}
+    else:
+        data = json.loads(RECORDING.read_text("utf-8"))
+    _refuse_unasked(data)
+    if complete and set(data["systems"]) != _SYSTEMS:
+        raise RuntimeError(f"{RECORDING.name} holds {sorted(data['systems'])}, not {sorted(_SYSTEMS)}.")
+    return data
+
+
+def _refuse_unasked(data: dict) -> None:
+    """A case that was not asked is no answer of any system."""
+    if SKIPPED in data["outcomes"]:
+        raise RuntimeError(f"A recording must not hold {SKIPPED!r}: every case is asked when recording.")
 
 
 def _is_statuses(answer) -> bool:
@@ -185,6 +199,7 @@ def write(data: dict) -> None:
             return _line(item)
         return "{\n" + ",\n".join(f"{_line(key)}:{spread(value, depth - 1)}" for key, value in item.items()) + "\n}"
 
+    _refuse_unasked(data)
     parts = [f'"{name}":[\n' + ",\n".join(map(_line, data[name])) + "\n]" for name in ("outcomes", "statuses")]
     # One line per setting or pair of a request block, per query or question of the others.
     blocks = ",\n".join(f"{_line(name)}:{spread(block, 2 if 'single' in block else 1)}"

@@ -62,7 +62,7 @@ class StatusQueries:
     def _queries(self, info, inventory: str) -> dict:
         grouped = {}
         for group, name, query in _queries(info, inventory):
-            asked = self.selection.asks(f"status {info.provider}/{inventory} {group} {name}", query)
+            asked = self.selection.asks(f"status {info.provider}/{inventory} {group} {name}")
             grouped.setdefault(group, {})[name] = (
                 self.status_outcome(info, query) if asked else self.outcomes.number(SKIPPED))
         return grouped

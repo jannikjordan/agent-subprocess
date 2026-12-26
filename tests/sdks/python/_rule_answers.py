@@ -13,7 +13,7 @@ from unittest.mock import patch
 from _binaries import fake_cli, real_core
 from _rule_status import StatusQueries
 from _rule_selection import SKIPPED, Selection
-from _rule_values import CASES, PROVIDERS, executables, observations_name, pair_cases, request_fields, single_cases
+from _rule_values import read_app_images, CASES, PROVIDERS, executables, observations_name, pair_cases, request_fields, single_cases
 from _scenarios import open_observations, workspace_directory
 from test_conformance import confined_environment, discovery_problem
 from agent_subprocess import (
@@ -29,6 +29,11 @@ from agent_subprocess._core import CoreTransport
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 # How the fake reports a frame its dialogue does not script.
 _OTHER_FRAME = ("expected a frame", "method was")
+# The Codex probe of the slot dialogue ends at the usage read. A run that reaches it
+# is configured after all: images and image generation read the configuration next,
+# a usage guard the sign-in state. The answer the SDK gives then is recorded.
+_EXPECTED_FRAMES = tuple(f'method was "{method}", expected "account/rateLimits/read"'
+                         for method in ("config/read", "getAuthStatus"))
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
 _KEPT_ENVIRONMENT = ("PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG")
@@ -166,6 +171,7 @@ class Recorder(StatusQueries):
         self.statuses = Answers()
         self._rows: dict[tuple, int] = {}
         self.selection = selection
+        read_app_images(str(workspace))
         self._resumes = asyncio.Lock()
         # Cases of two bases can name the same request, which is asked once.
         self._asked: dict[str, asyncio.Future] = {}
@@ -275,9 +281,8 @@ class Recorder(StatusQueries):
     async def _observed_case(self, slot: str, answer: list) -> list:
         """The answer of the last case and how often it invoked a CLI.
 
-        A refused run may close a probe early, which the fake notes. Where the fake
-        got another frame than its dialogue scripts, what followed says nothing about
-        the SDK: every setting had passed, and only that is recorded."""
+        A refused run may close a probe early, which the fake notes. A frame its
+        dialogue does not script is one of `_EXPECTED_FRAMES` or a broken fixture."""
         await settle()
         entries = []
         for provider in PROVIDERS:
@@ -288,8 +293,10 @@ class Recorder(StatusQueries):
             except FileNotFoundError:
                 continue
             observed.unlink()
-        if any(entry.get("assertion_failed", "").startswith(_OTHER_FRAME) for entry in entries):
-            answer = ["provider dialogue not scripted"]
+        for message in (entry.get("assertion_failed", "") for entry in entries):
+            if message.startswith(_OTHER_FRAME) and not message.startswith(_EXPECTED_FRAMES):
+                # Not an Exception: no case may record it as its answer.
+                raise SystemExit(f"The fake CLI got a frame no dialogue expects: {message}")
         return [*answer, sum("argv" in entry for entry in entries)]
 
     def add_path(self, path: Path, label: str) -> None:

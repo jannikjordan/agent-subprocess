@@ -8,11 +8,11 @@ import dataclasses
 import json
 import os
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _rule_answers import error_fields
+from _rule_answers import error_fields, settle, tracked
 from _rule_public import reduce
 from _rule_values import CASES
 from _scenarios import install_sidecar, write_scenario
@@ -47,11 +47,16 @@ class FakeCore:
         with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.path)}):
             return Client()
 
-    @contextmanager
-    def answering(self, hello: dict, *steps: dict):
-        """Make this the core of every operation started inside."""
+    @asynccontextmanager
+    async def answering(self, hello: dict, *steps: dict):
+        """Make this the core of every operation started inside, and wait for it to
+        exit, so the next case can rewrite its script."""
         self.script(hello, *steps)
-        yield self.client()
+        with tracked():
+            try:
+                yield self.client()
+            finally:
+                await settle()
 
 
 def _entries(paths: list, auth: bool = False, only: str | None = None) -> list:
@@ -122,7 +127,7 @@ async def _ask(recorder, core, result: dict, operation: str, name: str, features
     finished = {"type": "finished", "providers": _entries(paths, auth, only)}
     options = {"include_models": True} if operation == "models" else {"operation": operation}
     try:
-        with core.answering(hello, _READ, {"emit": finished}) as client:
+        async with core.answering(hello, _READ, {"emit": finished}) as client:
             infos = await client.list_providers(**options)
     except Exception as error:
         result[f"{operation}/{name}"] = {"list_providers": recorder.outcomes.number(recorder.failure(error))}
@@ -184,7 +189,7 @@ async def record_older_core(recorder) -> dict:
         for name in CASES["older_core"]["changes with Q4"]:
             steps, call = operations[name]
             try:
-                with core.answering(hello, *steps) as client:
+                async with core.answering(hello, *steps) as client:
                     found = await call(client)
             except Exception as error:
                 found = error

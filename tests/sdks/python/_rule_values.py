@@ -1,7 +1,9 @@
 """Build requests and provider fakes from tests/conformance/rules/cases.json."""
 
 import json
+import os
 import time
+from contextlib import suppress
 from itertools import combinations
 from pathlib import Path
 
@@ -24,6 +26,8 @@ class Text(str):
 
 
 _READS = 50
+_REFUSED = "The image source could not be read."
+_READ_IMAGES: dict = {}
 
 
 def _write_once(path: Path, data: bytes) -> None:
@@ -33,15 +37,54 @@ def _write_once(path: Path, data: bytes) -> None:
         path.write_bytes(data)
 
 
-def _image_of(path: Path, written: bool) -> ImageInput:
-    """The image of a file, asked again where Windows refused to open it because
-    another case's process was writing into one of its folders at that moment."""
-    for _ in range(_READS - 1 if written else 0):
+def app_file(workspace: str, name: str) -> Path:
+    """A file an app names, in a folder nothing else writes into."""
+    folder = Path(workspace).parent / "app-files"
+    folder.mkdir(exist_ok=True)
+    return folder / name
+
+
+def _image_of(path: Path, content) -> ImageInput:
+    """The image of an app's file, read once per file."""
+    if path not in _READ_IMAGES:
+        if content is not None:
+            _write_once(path, _IMAGE if content == 1 else b"x" * content)
+        try:
+            _READ_IMAGES[path] = _read_image(path, content is not None)
+        except (OSError, ValueError) as error:
+            _READ_IMAGES[path] = error
+    if isinstance(found := _READ_IMAGES[path], Exception):
+        raise type(found)(*found.args)
+    return found
+
+
+def _read_image(path: Path, written: bool) -> ImageInput:
+    """Windows refuses to open a file while another process writes into one of its
+    folders, which the other groups do in the temporary folder above this one."""
+    for _ in range(_READS):
         try:
             return ImageInput.from_path(path)
-        except OSError:
+        except OSError as error:
+            if not (written and os.name == "nt" and str(error) == _REFUSED):
+                raise
             time.sleep(0.1)
-    return ImageInput.from_path(path)
+    # Not an Exception: no case may record it as its answer.
+    raise SystemExit(f"Windows refused {_READS} times to open {path.name}.")
+
+
+def read_app_images(workspace: str) -> None:
+    """Read every image file the cases name, before any provider process runs."""
+    def walk(item):
+        if isinstance(item, dict):
+            if "$image_file" in item:
+                with suppress(OSError, ValueError):
+                    value(item, workspace)
+            item = list(item.values())
+        if isinstance(item, list):
+            for part in item:
+                walk(part)
+
+    walk([CASES["settings"], CASES["limits"]])
 
 
 def value(spec, workspace: str):
@@ -83,12 +126,9 @@ def value(spec, workspace: str):
         return ImageInput.from_path(content)
     if kind == "$image_file":
         # Read from disk as an app's own file: the size limits of that reader.
-        path = Path(workspace) / f"image-{content}.png"
-        if content is not None:
-            _write_once(path, _IMAGE if content == 1 else b"x" * content)
-        return Prompt.text("x", images=[_image_of(path, content is not None)])
+        return Prompt.text("x", images=[_image_of(app_file(workspace, f"image-{content}.png"), content)])
     if kind == "$prompt_file":
-        path = Path(workspace) / f"prompt-{content}.txt"
+        path = app_file(workspace, f"prompt-{content}.txt")
         if content is not None:
             _write_once(path, b"x" * content)
         return Prompt.from_file(path)

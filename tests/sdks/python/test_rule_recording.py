@@ -74,7 +74,7 @@ def answer_this_system(groups: tuple[str, ...], every: bool) -> dict:
 def record() -> None:
     """Replace this system's section; the other systems keep their answers."""
     found = answer_this_system(GROUPS, every=True)
-    stored = load()
+    stored = load(complete=False)
     systems = {name: inline(sections, stored["outcomes"], stored["statuses"], stored["blocks"])
                for name, sections in stored["systems"].items() if name != SYSTEM}
     write(pack({**systems, SYSTEM: found}, stored))
@@ -84,22 +84,28 @@ def differences(groups: tuple[str, ...], every: bool) -> tuple[list, int]:
     """The (case, recorded, answered) of `groups` that differ, and how many cases
     were asked."""
     stored = load()
-    if SYSTEM not in stored["systems"]:
-        raise RuntimeError(f"{RECORDING.name} has no section for {SYSTEM}. "
-                           "Run `python tests/sdks/python/test_rule_recording.py record` there.")
     expected = cases(inline(stored["systems"][SYSTEM], stored["outcomes"], stored["statuses"], stored["blocks"]))
     chats = not set(groups) & set(QUERY_SHARDS)
     if groups != GROUPS:
         expected = {key: answer for key, answer in expected.items()
                     if (key.split(" ", 1)[0] in _CHAT_SECTIONS) is chats}
+    may_skip = (Selection() if every else selection(SYSTEM)).left_out(expected)
     # Through JSON once, so tuples compare as the stored lists do.
     found = json.loads(json.dumps(cases(answer_this_system(groups, every))))
     skipped = {key for key, answer in found.items() if answer == SKIPPED}
-    keys = (expected.keys() | found.keys()) - skipped
-    # json_equal keeps True apart from 1; a missing case is not a null answer.
-    different = sorted(key for key in keys
-                       if key not in expected or key not in found or not json_equal(found[key], expected[key]))
-    return [(key, expected.get(key), found.get(key)) for key in different], len(found) - len(skipped)
+
+    def differs(key: str) -> bool:
+        # A missing case is not a null answer, and only a left out one may be unasked.
+        if key not in expected or key not in found or (key in skipped) != (key in may_skip):
+            return True
+        # json_equal keeps True apart from 1.
+        return key not in skipped and not json_equal(found[key], expected[key])
+
+    different = sorted(filter(differs, expected.keys() | found.keys()))
+    asked = len(found) - len(skipped)
+    if not different and asked != len(expected) - len(may_skip):
+        raise RuntimeError(f"{asked} cases asked, {len(expected) - len(may_skip)} expected.")
+    return [(key, expected.get(key), found.get(key)) for key in different], asked
 
 
 def compare(test: unittest.TestCase, groups: tuple[str, ...]) -> None:

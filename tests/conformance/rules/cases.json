@@ -194,7 +194,7 @@
     }
   },
   "meeting": {
-    "run": {"max_turns": ["deadline_seconds", "approval_timeout_seconds", "workspace_trusted", "approval_policy"], 
+    "run": {"max_turns": ["deadline_seconds", "approval_timeout_seconds", "workspace_trusted", "approval_policy"],
       "permissions": ["session", "resume_session_id", "app_tools", "system_prompt", "native_tools", "artifact_dir", "max_turns", "workspace_trusted", "approval_policy", "approval_timeout_seconds", "output_schema", "reports", "answer_deltas", "max_used_percent", "model", "prompt"],
       "session": ["resume_session_id", "native_tools", "max_turns", "max_used_percent", "output_schema", "reports", "answer_deltas", "approval_policy", "prompt"],
       "resume_session_id": ["native_tools", "max_turns", "max_used_percent", "output_schema", "reports", "answer_deltas", "approval_policy"],
