@@ -59,6 +59,12 @@ def value(spec, workspace: str):
         return Prompt.text("x", images=content)
     if kind == "$image_path":
         return ImageInput.from_path(content)
+    if kind == "$image_file":
+        # Read from disk as an app's own file: the size limits of that reader.
+        path = Path(workspace) / f"image-{content}.png"
+        if content is not None:
+            path.write_bytes(_IMAGE if content == 1 else b"x" * content)
+        return Prompt.text("x", images=[ImageInput.from_path(path)])
     if kind == "$prompt_file":
         path = Path(workspace) / f"prompt-{content}.txt"
         if content is not None:
