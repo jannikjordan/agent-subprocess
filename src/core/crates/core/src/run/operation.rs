@@ -139,30 +139,6 @@ pub(crate) fn check_platform() -> std::result::Result<Platform, Failure> {
 }
 
 pub(crate) async fn find_installation<'a>(
-    provider: Provider,
-    platform: Platform,
-    executable: Option<&[String]>,
-    launches: &[&Launch],
-    cwd: &'a Path,
-    stop: &'a Stop,
-    deadline: Instant,
-) -> Result<Installation<'a>> {
-    find_installation_for(
-        false,
-        provider,
-        platform,
-        executable,
-        launches,
-        cwd,
-        stop,
-        deadline,
-    )
-    .await
-}
-
-/// `configured` adds the version floor of configured runs, for each candidate.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn find_installation_for<'a>(
     configured: bool,
     provider: Provider,
     platform: Platform,
@@ -172,7 +148,7 @@ pub(crate) async fn find_installation_for<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    select_with_floor(
+    select_installation(
         configured,
         provider,
         platform,
@@ -186,30 +162,9 @@ pub(crate) async fn find_installation_for<'a>(
 }
 
 /// Select a CLI for these launches using the supplied operation probe cache.
-pub(crate) async fn select_installation<'a>(
-    provider: Provider,
-    platform: Platform,
-    executable: Option<&[String]>,
-    probes: (&[&Launch], HelpCache),
-    cwd: &'a Path,
-    stop: &'a Stop,
-    deadline: Instant,
-) -> Result<Installation<'a>> {
-    select_with_floor(
-        false,
-        provider,
-        platform,
-        executable,
-        probes,
-        cwd,
-        stop,
-        deadline,
-    )
-    .await
-}
-
+/// `configured` adds the version floor of configured runs, for each candidate.
 #[allow(clippy::too_many_arguments)]
-async fn select_with_floor<'a>(
+pub(crate) async fn select_installation<'a>(
     configured: bool,
     provider: Provider,
     platform: Platform,
@@ -576,6 +531,7 @@ mod tests {
         let candidates = vec![old.clone(), missing_print, newer.clone()];
         TEST_DISCOVERY_CANDIDATES.scope(candidates, evidence::TEST_RUN_ROUTES.scope(vec![route], async {
             let installation = find_installation(
+                false,
                 Provider::Claude, platform, None, &[&launch], root.path(), &stop, deadline(),
             ).await.unwrap();
             assert!(installation.compatible(), "{:?}", installation.problem);
@@ -724,6 +680,7 @@ mod tests {
                         run.add_opt_in_option(provider, opt_in);
                         let account = account_launch(provider, root.path()).unwrap();
                         let direct = find_installation(
+                            false,
                             provider,
                             platform,
                             None,
@@ -957,6 +914,7 @@ mod tests {
             for path in inputs {
                 let argv = [path.to_str().unwrap().to_owned()];
                 let candidate = find_installation(
+                    false,
                     self.provider,
                     self.platform,
                     Some(&argv),
@@ -1049,11 +1007,11 @@ mod tests {
                 }
                 for candidates in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
                     TEST_DISCOVERY_CANDIDATES.scope(candidates, async {
-                        let selected = find_installation_for(true, provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
+                        let selected = find_installation(true, provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
                         assert_eq!(selected.compatible(), success, "{}", selected.problem.unwrap_or_default());
                         if success { assert_eq!(Path::new(&selected.argv[0]), b); }
                         let explicit = [a.to_str().unwrap().to_owned()];
-                        let rejected = find_installation_for(true, provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
+                        let rejected = find_installation(true, provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
                         assert!(matches!(rejected, Err(Error::Fail(failure)) if failure.code == "unsupported_setting"));
                     }).await;
                 }

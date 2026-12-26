@@ -591,7 +591,7 @@ async fn installation<'a>(
     let account = crate::account::auth::account_launch(provider, probe)?;
     let inventory = inventory_help.is_some();
     let installation = crate::run::operation::select_installation(
-        provider,
+        false, provider,
         platform,
         executable,
         (&[&account, run], inventory_help.unwrap_or_default()),

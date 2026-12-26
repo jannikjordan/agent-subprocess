@@ -35,6 +35,7 @@ struct Probe<'a> {
 impl<'a> Probe<'a> {
     async fn select(&self, launches: &[&Launch]) -> Result<Installation<'a>> {
         select_installation(
+            false,
             self.provider,
             self.platform,
             self.executable,

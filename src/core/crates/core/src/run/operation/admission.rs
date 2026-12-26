@@ -124,6 +124,7 @@ pub(super) async fn admit<'a>(
     let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
     let launches: Vec<_> = [&account, &prepared.launch].into_iter().chain(&usage).collect();
     let installation = find_installation(
+        false,
         request.provider,
         platform,
         request.executable.as_deref(),

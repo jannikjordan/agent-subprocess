@@ -963,6 +963,7 @@ async fn e2big_is_terminal_for_discovery_but_an_ordinary_spawn_error_falls_back(
         let launch = crate::providers::claude_status_launch();
         let launches = [&launch];
         let selection = crate::run::operation::find_installation(
+            false,
             provider,
             platform::current().unwrap(),
             None,

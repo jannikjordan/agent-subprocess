@@ -153,6 +153,17 @@ impl Transport {
     }
 }
 
+/// A scripted adapter of a configured run feeds its own child process in tests.
+#[cfg(debug_assertions)]
+#[cfg_attr(not(test), allow(unused_mut, unused_variables))]
+fn scripted_child(mut script: scripted::Script, mode: &Mode<'_>) -> Box<dyn Adapter> {
+    #[cfg(test)]
+    {
+        script.one_turn = mode.one_turn().map(one_turn::State::child_inputs);
+    }
+    Box::new(script)
+}
+
 async fn adapter(
     provider: Provider,
     request: &OpenSession,
@@ -161,12 +172,10 @@ async fn adapter(
     mode: &mut Mode<'_>,
 ) -> Result<Box<dyn Adapter>> {
     #[cfg(test)]
-    if let Some(run) = mode.one_turn()
+    if mode.one_turn().is_some()
         && let Some(path) = one_turn::adapter_path(provider)
     {
-        let mut script = scripted::load(&path)?;
-        script.one_turn = Some(run.child_inputs());
-        return Ok(Box::new(script));
+        return Ok(scripted_child(scripted::load(&path)?, mode));
     }
     if let Some(run) = mode.one_turn_mut().filter(|run| run.is_codex()) {
         let settings = run.codex_settings();
@@ -187,7 +196,7 @@ async fn adapter(
                 }
             })?
             .map_err(|_| Failure::new("core_error", "The adapter could not be loaded."))??;
-        return Ok(Box::new(script));
+        return Ok(scripted_child(script, mode));
     }
     if let Some(config) = &request.app_tools {
         let config = Arc::clone(config);
@@ -337,12 +346,13 @@ async fn run_open(
                 )
                 .await;
             let now = Instant::now();
-            let drain_deadline = if outcome.is_ok() && !stop.is_set() {
-                session.mode.codex_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
-            } else {
-                now + CLOSE_GRACE
-            };
-            session.mode.set_close_verdict_deadline(drain_deadline);
+            let mut drain_deadline = now + CLOSE_GRACE;
+            if let Some(run) = session.mode.one_turn_mut() {
+                if outcome.is_ok() && !stop.is_set() {
+                    drain_deadline = run.codex_drain_deadline(now).unwrap_or(drain_deadline);
+                }
+                run.set_close_verdict_deadline(drain_deadline);
+            }
             let outcome = session
                 .drain(
                     outcome,
