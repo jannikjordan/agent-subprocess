@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import uuid
-from contextlib import chdir, contextmanager, suppress
+from contextlib import chdir, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +24,7 @@ from agent_subprocess import (
     SessionError,
     SessionRequest,
 )
+from agent_subprocess import _image_input
 from agent_subprocess._core import CoreTransport
 
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
@@ -115,6 +116,22 @@ def _program_data() -> Path:
         ctypes.windll.ole32.CoTaskMemFree(found)
 
 
+def _local_filesystem(fd: int) -> int:
+    """What `_image_input._filesystem` answers on a kernel that can tell: procfs
+    for a descriptor under /proc, ext4 for any other. The real query needs Linux
+    7.0, and whether a machine has it is no rule of the SDK. That module's own
+    test_linux_mount_query_uses_the_pinned_descriptor covers the refusal."""
+    path = os.readlink(f"/proc/self/fd/{fd}")
+    return 0x9FA0 if path == "/proc" or path.startswith("/proc/") else 0xEF53
+
+
+def _any_kernel():
+    """Image files of a case are read on every Linux, old kernels included."""
+    if SYSTEM != "linux":
+        return nullcontext()
+    return patch.object(_image_input, "_filesystem", _local_filesystem)
+
+
 @contextmanager
 def synthetic_host():
     """A workspace, a home and an environment that hold nothing of this machine."""
@@ -146,7 +163,7 @@ def synthetic_host():
             # Windows expands its ProgramData folder, where Codex reads system settings, from this.
             environment["SystemDrive"] = str(root)
         # Relative paths of a case resolve against the current directory, which must not be a checkout.
-        with patch.dict(os.environ, environment, clear=True), chdir(workspace), \
+        with patch.dict(os.environ, environment, clear=True), chdir(workspace), _any_kernel(), \
                 patch.object(CoreTransport, "__init__", _tracked_start):
             # The core reads Codex system settings from this folder, past any variable it gets.
             if sys.platform == "win32" and not _program_data().resolve().is_relative_to(root):
