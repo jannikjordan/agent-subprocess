@@ -6,7 +6,7 @@ or the order of checks shows here; a wanted change is recorded again.
 
 Usage:
   python tests/sdks/python/test_rule_recording.py record
-  python -m unittest test_rule_recording
+  python -m unittest test_rule_recording test_rule_recording_chats
 """
 
 import argparse
@@ -26,6 +26,8 @@ from _rule_values import PROVIDERS, RECORDING
 from test_conformance import json_equal
 
 GROUPS = (*PROVIDERS, "queries")
+# The sections of the provider groups; every other section is a query.
+_CHAT_SECTIONS = ("run", "open_session", "accepted", "policy")
 _GROUP_SECONDS = 900
 # Differences listed per failure; the first ones show the cause.
 _SHOWN = 15
@@ -72,23 +74,31 @@ def record() -> None:
     write(pack({**systems, SYSTEM: found}, stored))
 
 
+def compare(test: unittest.TestCase, groups: tuple[str, ...]) -> None:
+    """Ask `groups` anew and compare their cases with this system's recording."""
+    stored = load()
+    test.assertIn(SYSTEM, stored["systems"], f"{RECORDING.name} has no section for {SYSTEM}. "
+                  "Run `python tests/sdks/python/test_rule_recording.py record` there.")
+    expected = cases(inline(stored["systems"][SYSTEM], stored["outcomes"], stored["statuses"], stored["blocks"]))
+    chats = "queries" not in groups
+    expected = {key: answer for key, answer in expected.items() if (key.split(" ", 1)[0] in _CHAT_SECTIONS) is chats}
+    # Through JSON once, so tuples compare as the stored lists do.
+    found = json.loads(json.dumps(cases(answer_this_system(groups))))
+    # json_equal keeps True apart from 1; a missing case is not a null answer.
+    different = sorted(key for key in expected.keys() | found.keys()
+                       if key not in expected or key not in found or not json_equal(found[key], expected[key]))
+    test.assertEqual(
+        [], [(key, expected.get(key), found.get(key)) for key in different[:_SHOWN]],
+        f"{len(different)} cases differ from {RECORDING.name}.",
+    )
+
+
 class RuleRecordingTest(unittest.TestCase):
+    """The query sections; the chats are in test_rule_recording_chats."""
     maxDiff = None
 
-    def test_every_case_answers_as_recorded(self):
-        stored = load()
-        self.assertIn(SYSTEM, stored["systems"], f"{RECORDING.name} has no section for {SYSTEM}. "
-                      "Run `python tests/sdks/python/test_rule_recording.py record` there.")
-        expected = cases(inline(stored["systems"][SYSTEM], stored["outcomes"], stored["statuses"], stored["blocks"]))
-        # Through JSON once, so tuples compare as the stored lists do.
-        found = json.loads(json.dumps(cases(answer_this_system())))
-        # json_equal keeps True apart from 1; a missing case is not a null answer.
-        different = sorted(key for key in expected.keys() | found.keys()
-                           if key not in expected or key not in found or not json_equal(found[key], expected[key]))
-        self.assertEqual(
-            [], [(key, expected.get(key), found.get(key)) for key in different[:_SHOWN]],
-            f"{len(different)} cases differ from {RECORDING.name}.",
-        )
+    def test_every_query_answers_as_recorded(self):
+        compare(self, ("queries",))
 
 
 def main(arguments: list[str]) -> None:
