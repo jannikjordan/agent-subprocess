@@ -135,6 +135,7 @@ MCP servers and plugins.
 | 0.14.0 | Codex image input |
 | 0.15.0 | Configured Codex `auto_approve` for new files and edits inside the workspace |
 | 0.16.0 | CLI update check and update for official installs, CLI installation on Windows, Claude image input with every model |
+| 0.17.0 | Codex image generation with template images, sub-agent approvals and stop in chats, restricted Codex runs without sub-agent tools |
 
 ### Verification goals and limits
 

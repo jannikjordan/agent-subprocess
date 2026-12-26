@@ -70,7 +70,7 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.16.0
+git checkout v0.17.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```
