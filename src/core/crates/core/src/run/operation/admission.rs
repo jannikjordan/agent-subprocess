@@ -35,12 +35,19 @@ pub(super) type Readings = Arc<Mutex<Vec<Window>>>;
 /// A usage guard with the preflight readings that admitted the run.
 pub(super) type Gate = (Guard, Arc<Snapshot>);
 
+/// Proof that a run without its own usage request may send: a preflight
+/// admitted it, or it has no guard. Only `Admitted::clear` makes one.
+pub(super) struct Settled {
+    pub(super) gate: Option<Gate>,
+    pub(super) readings: Readings,
+    _settled: (),
+}
+
 /// How the usage guard of an admitted run holds the prompt.
 pub(super) enum Usage {
     /// Claude reports its usage in the process that answers the prompt.
     Claude(Box<claude_session::guarded::Policy>),
-    /// The preflight admitted the run, or it has no guard.
-    Open(Option<Gate>),
+    Open(Settled),
 }
 
 /// Proof that the account and usage checks of this run are settled, so its
@@ -48,7 +55,6 @@ pub(super) enum Usage {
 pub(super) struct Cleared {
     pub(super) plan: Option<String>,
     pub(super) usage: Usage,
-    pub(super) readings: Readings,
     _cleared: (),
 }
 
@@ -137,18 +143,16 @@ impl Admitted {
     ) -> Result<Cleared> {
         let Run { request, stop, deadline, cleanup } = run;
         let Admitted { argv, plan, .. } = self;
-        let (usage, readings) = match guard {
+        let usage = match guard {
             Some((guard, route)) if reads_own_usage(request) => {
-                let policy = claude_session::guarded::Policy {
+                Usage::Claude(Box::new(claude_session::guarded::Policy {
                     guard: guard.clone(),
                     route,
                     state: claude_state(&argv, &checked.cwd, stop, deadline, cleanup).await?,
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,
-                };
-                let readings = Arc::clone(&policy.readings);
-                (Usage::Claude(Box::new(policy)), readings)
+                }))
             }
             guard => {
                 let gate = match guard {
@@ -162,10 +166,11 @@ impl Admitted {
                     }
                     None => None,
                 };
-                (Usage::Open(gate), Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings))))
+                let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
+                Usage::Open(Settled { gate, readings, _settled: () })
             }
         };
-        Ok(Cleared { plan, usage, readings, _cleared: () })
+        Ok(Cleared { plan, usage, _cleared: () })
     }
 }
 
