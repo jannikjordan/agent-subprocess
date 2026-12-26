@@ -4712,7 +4712,7 @@ mod schema_tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "operation::schema_tests::timely_validation_survives_late_provider_drain_once",
+                    "run::operation::schema_tests::timely_validation_survives_late_provider_drain_once",
                 ])
                 .env(
                     crate::base::hooks::EXIT_GATE,
@@ -4792,7 +4792,7 @@ mod schema_tests {
     #[test]
     fn native_tools_reject_a_trailing_record_held_across_drain_cutoff() {
         assert_run_rejects_incomplete_drain(
-            "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff",
+            "run::operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff",
             false,
         );
     }
@@ -4804,7 +4804,7 @@ mod schema_tests {
             return;
         }
         assert_run_rejects_incomplete_drain(
-            "operation::schema_tests::claude_max_turns_rejects_incomplete_drain_after_matching_exit",
+            "run::operation::schema_tests::claude_max_turns_rejects_incomplete_drain_after_matching_exit",
             true,
         );
     }

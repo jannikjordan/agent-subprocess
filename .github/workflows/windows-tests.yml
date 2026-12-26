@@ -49,11 +49,11 @@ jobs:
         run: |
           # A filter that names no test runs nothing and still succeeds.
           $filters = @(
-            'trust::native::claude::tests'
-            'trust::native::claude::replace::tests'
-            'trust::tests::scope_denies_subfolders_registrations_managed_and_last_boundary_drift'
-            'trust::tests::windows_'
-            'trust::tests::sidecar_serializes_processes_even_after_config_replacement'
+            'account::trust::native::claude::tests'
+            'account::trust::native::claude::replace::tests'
+            'account::trust::tests::scope_denies_subfolders_registrations_managed_and_last_boundary_drift'
+            'account::trust::tests::windows_'
+            'account::trust::tests::sidecar_serializes_processes_even_after_config_replacement'
           )
           foreach ($filter in $filters) {
             $report = cargo test --locked -p agent-subprocess-core --lib $filter

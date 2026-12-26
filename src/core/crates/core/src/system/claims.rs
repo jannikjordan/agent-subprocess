@@ -723,7 +723,7 @@ mod tests {
             let output = command
                 .args([
                     "--exact",
-                    "claims::tests::production_namespace_probe",
+                    "system::claims::tests::production_namespace_probe",
                     "--nocapture",
                 ])
                 .env("WRITER_CLAIM_PROBE", "1")

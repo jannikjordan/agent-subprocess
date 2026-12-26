@@ -24,7 +24,7 @@ CORE_FEATURES = ROOT / "tests" / "conformance" / "core-features.json"
 INPUTS = (*sorted(SCHEMAS.glob("*.schema.json")), RUNNER, RUN_EVIDENCE, CORE_FEATURES)
 TARGETS = {
     "python": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py",
-    "rust": ROOT / "src/core/crates/core/src/run_rules/table.rs",
+    "rust": ROOT / "src/core/crates/core/src/rules/run_rules/table.rs",
     "case_schema": SCHEMAS / "conformance-case.schema.json",
 }
 
