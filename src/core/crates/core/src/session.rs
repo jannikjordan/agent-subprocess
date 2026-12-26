@@ -9,6 +9,7 @@ mod driver;
 mod events;
 mod gate;
 pub(crate) mod one_turn;
+mod prepare;
 mod request;
 #[cfg(debug_assertions)]
 mod scripted;
@@ -23,6 +24,7 @@ pub(crate) use events::{Control, ProviderEvent, ProviderEvents};
 use gate::{ProviderState, WriterClaim, cancels_one};
 use one_turn::Mode;
 pub(crate) use request::OpenSession;
+use prepare::{Prepared, prepare};
 use request::{identifier, invalid, mode_request, require_mode_mapping, validate_mode};
 
 use crate::system::claims::{Claim, Store};
@@ -249,54 +251,19 @@ async fn run_open(
     start: Instant,
     mut mode: Mode<'_>,
 ) {
-    let prepared = async {
-        let request = mode.bind_environment(request?);
-        let startup = deadline_after(request.startup, start);
-        let (adapter, claim, modes) = {
-            let (cancel, prep_stop) = crate::system::process::stop_channel();
-            let prep = async {
-                let adapter = adapter(id.provider, &request, &prep_stop, startup, &mut mode).await?;
-                let modes = adapter.permission_modes();
-                require_mode_mapping(&request.mode, modes)?;
-                let store = adapter.store(id.provider, Path::new(&request.cwd));
-                let held = match request.resume.as_deref() {
-                    Some(id) => Some(
-                        store
-                            .claim(id, true, &prep_stop, startup)
-                            .await
-                            .map_err(crate::base::failure::Error::into_failure)?,
-                    ),
-                    None => None,
-                };
-                Ok::<_, Failure>((adapter, Arc::new(WriterClaim::new(store, held)), modes))
-            };
-            tokio::pin!(prep);
-            let selected = tokio::select! {
-                biased;
-                () = stop.wait() => None,
-                Ok(()) = close.changed() => None,
-                adapter = &mut prep => Some(adapter),
-            };
-            if let Some(adapter) = selected {
-                adapter?
-            } else {
-                // Discovery owns its process until the probe has been reaped.
-                cancel.request(StopReason::Cancel);
-                let _ = prep.await;
-                crate::system::process::settle_orphans(startup).await?;
-                if stop.is_set() {
-                    return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
-                }
-                let command = close.borrow_and_update().clone().expect("priority close");
-                settle_preparation_close(writer, &id, &mut frames, command).await?;
-                return Ok(None);
-            }
-        };
-        Ok(Some((adapter, request, startup, claim, modes)))
-    }
+    let prepared = prepare(
+        &id, request, writer, &mut frames, &mut close, stop, start, &mut mode,
+    )
     .await;
     let (outcome, native_id, auth_source) = match prepared {
-        Ok(Some((adapter, request, startup, claim, modes))) => {
+        Ok(Some(prepared)) => {
+            let Prepared {
+                adapter,
+                request,
+                startup,
+                claim,
+                modes,
+            } = prepared;
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState {
                 policy: request.approval_policy.clone(),
@@ -446,40 +413,6 @@ fn write_session_result(
 pub(super) struct Command {
     pub(super) id: String,
     pub(super) result: OwnedSemaphorePermit,
-}
-
-async fn settle_preparation_close(
-    writer: &Writer,
-    id: &RunIdentity,
-    frames: &mut mpsc::Receiver<Inbound>,
-    command: String,
-) -> Result<()> {
-    let mut admitted = HashSet::new();
-    admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
-    writer.admit_command(&command, true);
-    write_command_result(writer, id, &command, writer.close_slot().into(), None);
-    for _ in 0..frames.len() {
-        match frames.try_recv() {
-            Ok(Inbound::Command(command, frame)) => {
-                admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
-                writer.admit_command(&command, false);
-                let slot = writer
-                    .command_slot()
-                    .await
-                    .ok_or_else(output_closed)?;
-                let error = if frame.is_empty() {
-                    invalid()
-                } else {
-                    session_closing()
-                };
-                write_command_result(writer, id, &command, slot.into(), Some(&error));
-            }
-            // The marker represents dropped commands, not a malformed frame.
-            Ok(Inbound::SessionOverflow) => break,
-            _ => return Err(invalid()),
-        }
-    }
-    Ok(())
 }
 
 fn output_closed() -> Failure {

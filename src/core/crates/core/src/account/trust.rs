@@ -7,6 +7,7 @@ pub(crate) use native::plist_json;
 #[cfg(test)]
 pub(crate) use native::registry_text;
 mod paths;
+mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -449,42 +450,14 @@ impl Transaction<'_> {
                 .as_ref()
                 .filter(|expected| action == Action::Revoke && **expected != before.outside_scope);
             let expected_outside_scope = revoked_outside_scope.unwrap_or(&before.outside_scope);
-            let mut digest = json!([
-                1,
-                self.provider.name(),
-                before.inputs.installation,
-                action,
-                paths.workspace,
-                paths.profile_input,
-                paths.store,
-                paths.selection_revision(),
-                scope.namespace_revision(),
-                expected.id,
-                expected.links,
-                sha256::hex(expected.bytes.clone()),
-                before.revision,
-                before.inputs.managed,
-                before.outside_scope,
-                before.state,
-                edit.semantic,
-                edit.state,
-                edit.future_linked_checkouts
-            ]);
-            digest.as_array_mut().expect("preview digest array").extend(
-                edit.alternate_semantic
-                    .iter()
-                    .chain(revoked_outside_scope)
-                    .cloned(),
-            );
-            #[cfg(unix)]
-            digest
-                .as_array_mut()
-                .expect("preview digest array")
-                .push(json!(expected.metadata));
-            let token = format!(
-                "v1:{}",
-                sha256::hex(serde_json::to_vec(&digest).map_err(|_| VERIFY)?)
-            );
+            let token = self.preview_token(
+                paths,
+                scope,
+                expected,
+                &before,
+                &edit,
+                revoked_outside_scope,
+            )?;
             paths.recheck(scope, expected, self.deadline)?;
             revalidate_inputs(adapter, paths, &before.inputs)?;
             stopped(self.stop, self.deadline)?;
@@ -582,6 +555,7 @@ impl Transaction<'_> {
         progress.mutation = "verified_unchanged";
         Ok(report)
     }
+
 }
 
 fn revalidate_inputs(adapter: &impl Adapter, paths: &Paths, expected: &Inputs) -> Result<()> {

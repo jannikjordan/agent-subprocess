@@ -47,6 +47,63 @@ pub fn spawn_reader(
         .map(drop)
 }
 
+/// The next frame, read the way the kind of operation reads them.
+fn next_frame(
+    input: &mut impl BufRead,
+    session: bool,
+    auth: bool,
+    first: bool,
+    stop: &StopHandle,
+) -> Inbound {
+    match read_line(input) {
+        Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
+        Ok(Some(line)) if auth => {
+            if std::str::from_utf8(&line)
+                .ok()
+                .and_then(|text| {
+                    crate::providers::parse_object(text, &crate::providers::Shape::Unique)
+                })
+                .is_some_and(|frame| {
+                    frame.len() == 1
+                        && frame.get("type").and_then(Value::as_str) == Some("cancel")
+                })
+            {
+                stop.request(StopReason::Cancel);
+                Inbound::Cancel
+            } else {
+                stop.request(StopReason::Invalid);
+                Inbound::Invalid
+            }
+        }
+        Ok(Some(line)) => parse_frame(&line, first),
+        Ok(None) => Inbound::Eof,
+        Err(()) => Inbound::Invalid,
+    }
+}
+
+/// Apply the event window the first frame asks for, before any output.
+fn select_event_window(frame: &mut Inbound, writer: &Writer) {
+    let selection = match &*frame {
+        Inbound::OpenSession(id, Some(request)) => {
+            Some((&id.run_id, request.get("event_window")))
+        }
+        Inbound::Run(request) if request.permissions == "user_cli" => {
+            Some((&request.run_id, request.event_window.as_ref()))
+        }
+        _ => None,
+    };
+    if let Some((id, Some(window))) = selection {
+        let request = json!({"event_window":window});
+        if writer
+            .configure_event_window(id, request.as_object().unwrap())
+            .is_err()
+            && let Inbound::Run(request) = frame
+        {
+            request.selector_failure = Some(Box::new(Failure::invalid_frame()));
+        }
+    }
+}
+
 /// Shared bounded parser for stdin and pipe-based transport tests.
 pub(crate) fn read_frames(
     input: &mut impl BufRead,
@@ -62,50 +119,9 @@ pub(crate) fn read_frames(
     let mut trust = false;
     let mut overflow = false;
     loop {
-        let mut frame = match read_line(input) {
-            Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
-            Ok(Some(line)) if auth => {
-                if std::str::from_utf8(&line)
-                    .ok()
-                    .and_then(|text| {
-                        crate::providers::parse_object(text, &crate::providers::Shape::Unique)
-                    })
-                    .is_some_and(|frame| {
-                        frame.len() == 1
-                            && frame.get("type").and_then(Value::as_str) == Some("cancel")
-                    })
-                {
-                    stop.request(StopReason::Cancel);
-                    Inbound::Cancel
-                } else {
-                    stop.request(StopReason::Invalid);
-                    Inbound::Invalid
-                }
-            }
-            Ok(Some(line)) => parse_frame(&line, first),
-            Ok(None) => Inbound::Eof,
-            Err(()) => Inbound::Invalid,
-        };
+        let mut frame = next_frame(input, session, auth, first, &stop);
         if first {
-            let selection = match &frame {
-                Inbound::OpenSession(id, Some(request)) => {
-                    Some((&id.run_id, request.get("event_window")))
-                }
-                Inbound::Run(request) if request.permissions == "user_cli" => {
-                    Some((&request.run_id, request.event_window.as_ref()))
-                }
-                _ => None,
-            };
-            if let Some((id, Some(window))) = selection {
-                let request = json!({"event_window":window});
-                if writer
-                    .configure_event_window(id, request.as_object().unwrap())
-                    .is_err()
-                    && let Inbound::Run(request) = &mut frame
-                {
-                    request.selector_failure = Some(Box::new(Failure::invalid_frame()));
-                }
-            }
+            select_event_window(&mut frame, &writer);
         }
         if trust {
             stop.request(match frame {
