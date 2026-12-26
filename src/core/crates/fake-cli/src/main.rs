@@ -83,6 +83,7 @@ fn main() {
     let opened = match scenario::open(&args, USAGE) {
         Ok(opened) => opened,
         Err(message) => {
+            scenario::note_unopened(&args, USAGE, &message);
             eprintln!("fake-cli: {message}");
             process::exit(2);
         }
@@ -110,8 +111,7 @@ fn main() {
     match outcome {
         Ok(code) => process::exit(code),
         Err(message) => {
-            // Best effort: the failure may be that observations cannot be written.
-            let _ = observer.record(json!({ "assertion_failed": message }));
+            observer.record_failure(&message);
             eprintln!("fake-cli: assertion failed: {message}");
             process::exit(ASSERTION_EXIT);
         }

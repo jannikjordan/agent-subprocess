@@ -162,6 +162,14 @@ impl Observer {
         append_record(&self.path, |file| file.write_all(line.as_bytes()))
             .map_err(|error| format!("cannot write observations {}: {error}", self.path.display()))
     }
+
+    /// Record a failed assertion, and leave a note where the log cannot hold it.
+    pub fn record_failure(&self, message: &str) {
+        let unlogged = self.record(json!({ "assertion_failed": message })).is_err();
+        if unlogged || message.starts_with("cannot write observations") {
+            leave_failure_note(&self.path, message);
+        }
+    }
 }
 
 fn append_record(
@@ -185,13 +193,13 @@ fn append_record(
     let _lock = observation_lock(&state.join("lock"))?;
     let pending = state.join("pending");
     // With no other writer holding the lock, any pending file is from an aborted write.
-    match fs::remove_file(&pending) {
+    match past_foreign_handle(|| fs::remove_file(&pending)) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     let (staging, mut file) = Staging::create_at(pending)?;
-    match File::open(path) {
+    match past_foreign_handle(|| File::open(path)) {
         Ok(mut current) => {
             io::copy(&mut current, &mut file)?;
         }
@@ -202,7 +210,55 @@ fn append_record(
     // the previous log until every byte of the new record is in place.
     write_record(&mut file)?;
     drop(file);
-    fs::rename(staging.path(), path)
+    past_foreign_handle(|| fs::rename(staging.path(), path))
+}
+
+/// Repeat a step on a log that another program, such as a virus scanner, holds
+/// open for a moment. Windows refuses the step then; Unix does not.
+fn past_foreign_handle<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        let held = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION];
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < end {
+            match step() {
+                Err(error)
+                    if error
+                        .raw_os_error()
+                        .is_some_and(|code| held.contains(&code.cast_unsigned())) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+    step()
+}
+
+/// Leave a file that says why a fake failed, for a fake whose log cannot be
+/// written. A runner that finds one must not trust what the fake answered.
+/// Best effort: there is nowhere left to report a failure of this.
+fn leave_failure_note(observations: &Path, message: &str) {
+    let parent = observations.parent().unwrap_or_else(|| Path::new("."));
+    let state = parent.join(OBSERVATION_STATE);
+    let _ = fs::create_dir(&state);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let note = state.join(format!("failed-{}-{stamp}", process::id()));
+    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(note) {
+        let _ = file.write_all(message.as_bytes());
+    }
+}
+
+/// Leave the note of a fake whose scenario could not be opened, beside it.
+pub fn note_unopened(args: &[String], usage: &str, message: &str) {
+    let Ok((path, _)) = locate(args, usage) else {
+        return;
+    };
+    leave_failure_note(&path, message);
 }
 
 fn observation_lock(path: &Path) -> io::Result<File> {
@@ -303,6 +359,45 @@ mod tests {
             fs::read(&path).unwrap(),
             [before.as_slice(), after].concat()
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_append_waits_for_a_handle_that_refuses_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let directory = private_directory();
+        let path = directory.join("observations.jsonl");
+        append_record(&path, |file| file.write_all(b"first\n")).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+
+        append_record(&path, |file| file.write_all(b"second\n")).unwrap();
+
+        release.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_failure_note_is_a_new_file_each_time() {
+        let directory = private_directory();
+        let path = directory.join("observations.jsonl");
+        leave_failure_note(&path, "first");
+        leave_failure_note(&path, "second");
+        let notes = fs::read_dir(directory.join(OBSERVATION_STATE))
+            .unwrap()
+            .count();
+        assert_eq!(notes, 2);
         fs::remove_dir_all(directory).unwrap();
     }
 
