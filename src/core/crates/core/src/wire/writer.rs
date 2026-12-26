@@ -417,40 +417,29 @@ impl Writer {
             if result["outcome"] == "timed_out" {
                 queue.frames.retain(|frame| !matches!(frame, Pending::Auth(_, progress, ..) if progress.is_challenge()));
             }
-            queue.finished = Some(Finished::Other(json!({"type":"finished", "auth":result})));
+            queue.finish("auth", result);
         });
     }
 
     pub(crate) fn finish_trust(&self, result: Value) {
-        self.with_queue(|queue| {
-            queue.finished = Some(Finished::Other(
-                json!({ "type": "finished", "workspace_trust": result }),
-            ));
-        });
+        self.finish_with("workspace_trust", result);
     }
 
     pub(crate) fn finish_update(&self, result: Value) {
-        self.with_queue(|queue| {
-            queue.finished = Some(Finished::Other(
-                json!({"type": "finished", "cli_update": result}),
-            ));
-        });
+        self.finish_with("cli_update", result);
     }
 
     pub(crate) fn finish_install(&self, result: Value) {
-        self.with_queue(|queue| {
-            queue.finished = Some(Finished::Other(
-                json!({"type": "finished", "install_cli": result}),
-            ));
-        });
+        self.finish_with("install_cli", result);
     }
 
     /// Queue the inventory's `finished` frame.
     pub fn finish_inventory(&self, providers: Vec<Value>) {
-        self.with_queue(|queue| {
-            queue.finished = Some(Finished::Other(
-                json!({ "type": "finished", "providers": providers }),
-            ));
-        });
+        self.finish_with("providers", Value::Array(providers));
+    }
+
+    /// Queue the `finished` frame of an operation that is no run.
+    fn finish_with(&self, key: &str, value: Value) {
+        self.with_queue(|queue| queue.finish(key, value));
     }
 }

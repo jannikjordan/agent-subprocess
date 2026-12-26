@@ -77,6 +77,11 @@ impl Queue {
     /// bound stays free for the parked snapshot.
     const OPEN: usize = WRITER_QUEUE - 1;
 
+    /// Set the `finished` frame of an operation that is no run, under `key`.
+    pub(super) fn finish(&mut self, key: &str, value: Value) {
+        self.finished = Some(Finished::Other(json!({"type": "finished", key: value})));
+    }
+
     pub(super) fn full(&self) -> bool {
         self.frames.len() >= Self::OPEN || self.snapshot.is_some()
     }
