@@ -295,26 +295,7 @@ impl AppServer {
                     Next::Close | Next::Drained => events.graceful_close_deadline(),
                     Next::Reopen { .. } => None,
                 }, diagnostic, self.configured);
-            // A configured answer also needs a zero exit and settled descendants. The
-            // worker already consumed the close, so a failed verdict is reported here.
-            let session = async {
-                let (next, verdict) = match session.await? {
-                    closed if !self.configured => return Result::<Next>::Ok(closed.value),
-                    closed => closed.verdict(stop),
-                };
-                let clean = verdict.is_ok() && matches!(next, Next::Drained);
-                if let Some(trace) = diagnostic {
-                    trace.record("close_verdict", Some(i32::from(!clean)));
-                }
-                if let Err(error) = verdict {
-                    events
-                        .send(ProviderEvent::RunCloseFailed(error.into_failure()))
-                        .await?;
-                } else if clean {
-                    events.confirm_run_close().await?;
-                }
-                Ok(next)
-            };
+            let session = report_close(events, stop, self.configured, diagnostic, session.await);
             match session.await? {
                 Next::Close | Next::Drained => {
                     events.close_input(|| {}).await?;
@@ -333,6 +314,33 @@ impl AppServer {
             }
         }
     }
+}
+
+/// A configured answer also needs a zero exit and settled descendants. The
+/// worker already consumed the close, so a failed verdict is reported here.
+async fn report_close(
+    events: &ProviderEvents,
+    stop: &Stop,
+    configured: bool,
+    diagnostic: Option<&process::CloseDiagnostic>,
+    session: Result<process::Closed<Next>>,
+) -> Result<Next> {
+    let (next, verdict) = match session? {
+        closed if !configured => return Ok(closed.value),
+        closed => closed.verdict(stop),
+    };
+    let clean = verdict.is_ok() && matches!(next, Next::Drained);
+    if let Some(trace) = diagnostic {
+        trace.record("close_verdict", Some(i32::from(!clean)));
+    }
+    if let Err(error) = verdict {
+        events
+            .send(ProviderEvent::RunCloseFailed(error.into_failure()))
+            .await?;
+    } else if clean {
+        events.confirm_run_close().await?;
+    }
+    Ok(next)
 }
 
 struct Connection<'a> {

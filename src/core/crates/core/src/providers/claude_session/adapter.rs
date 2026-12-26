@@ -56,7 +56,51 @@ impl Adapter for Claude {
     }
 }
 
+/// Name why a session ended before the CLI attested it.
+fn startup_failure(
+    error: Error,
+    diagnostic: &str,
+    initialized: bool,
+    resume: Option<&str>,
+) -> Error {
+    if initialized || !matches!(error.code(), None | Some("provider_error")) {
+        return error;
+    }
+    resume
+        .and_then(|id| missing_session_failure(Provider::Claude, diagnostic, id))
+        .or_else(|| recognized_error(diagnostic))
+        .map_or(error, Error::from)
+}
+
 impl Claude {
+    /// The process of one session generation, and whether its store is pinned.
+    fn spec(&self, settings: &Settings, selection: &ModelSelection) -> (Spec, bool) {
+        let mut launch = launch(
+            &settings.mode,
+            selection,
+            settings.resume.as_deref(),
+            settings
+                .title
+                .as_deref()
+                .filter(|_| settings.generation == 1),
+            settings.ephemeral,
+        );
+        if settings.configured.is_some() {
+            launch = configured_overlay(launch);
+        }
+        let mut argv = process::command(&self.executable, launch.argv());
+        // S1 C2 established stdio routing for this hidden option.
+        argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
+        let (env, pinned) = self.launch_environment(&settings.environment);
+        let spec = Spec {
+            argv,
+            env,
+            cwd: PathBuf::from(&settings.cwd),
+            label: hook_label!("session"),
+        };
+        (spec, pinned)
+    }
+
     fn launch_environment(
         &self,
         configured: &[(OsString, OsString)],
@@ -146,29 +190,7 @@ impl Claude {
                 settings.selection.clone()
             };
 
-            let mut launch = launch(
-                &settings.mode,
-                &selection,
-                settings.resume.as_deref(),
-                settings
-                    .title
-                    .as_deref()
-                    .filter(|_| settings.generation == 1),
-                settings.ephemeral,
-            );
-            if settings.configured.is_some() {
-                launch = configured_overlay(launch);
-            }
-            let mut argv = process::command(&self.executable, launch.argv());
-            // S1 C2 established stdio routing for this hidden option.
-            argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
-            let (env, pinned) = self.launch_environment(&settings.environment);
-            let spec = Spec {
-                argv,
-                env,
-                cwd: PathBuf::from(&settings.cwd),
-                label: hook_label!("session"),
-            };
+            let (spec, pinned) = self.spec(&settings, &selection);
             let initialized = AtomicBool::new(false);
             if settings.configured.is_some() {
                 process::with_one_turn_child(spec, stop, startup, |stdin, stdout| {
@@ -199,17 +221,8 @@ impl Claude {
                 },
                 None,
                 |error, diagnostic| {
-                    if initialized.load(Ordering::Relaxed)
-                        || !matches!(error.code(), None | Some("provider_error"))
-                    {
-                        return error;
-                    }
-                    settings
-                        .resume
-                        .as_deref()
-                        .and_then(|id| missing_session_failure(Provider::Claude, diagnostic, id))
-                        .or_else(|| recognized_error(diagnostic))
-                        .map_or(error, Error::from)
+                    let initialized = initialized.load(Ordering::Relaxed);
+                    startup_failure(error, diagnostic, initialized, settings.resume.as_deref())
                 },
             )
             .await;

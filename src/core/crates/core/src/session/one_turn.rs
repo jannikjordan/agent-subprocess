@@ -618,6 +618,71 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
     }
 }
 
+/// Why the run failed, in the order of the checks. None when it succeeded.
+fn final_failure(
+    stop: &Stop,
+    execution: std::result::Result<(), Failure>,
+    state: &mut State,
+    diagnostic: bool,
+) -> Option<Failure> {
+    if stop.reason() == Some(StopReason::Invalid) {
+        Some(invalid())
+    } else if stop.is_set() {
+        Some(cancelled())
+    } else {
+        execution.err().or_else(|| state.failure.take()).or_else(|| {
+            if state.interrupted {
+                Some(cancelled())
+            } else if !state.completed {
+                Some(Failure::protocol("The CLI ended without a completed turn."))
+            } else if state.provider == Provider::Codex && !state.close_confirmed {
+                Some(Failure::protocol("Codex did not confirm a clean configured close."))
+            } else if state.provider == Provider::Codex && diagnostic {
+                Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// The result frame of a finished run.
+fn run_result(request: RunFrame, mut state: State, failure: Option<Failure>) -> RunResult {
+    let usage_summary = state.usage.and_then(|usage| {
+        if failure.is_some() { usage.on_failure } else { usage.current }.known()
+    });
+    RunResult {
+        run_id: request.run_id, provider: request.provider.name(),
+        status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
+        text: failure.is_none().then(|| std::mem::take(&mut state.text)),
+        error: failure.map(|f| {
+            if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
+                return f.to_json();
+            }
+            let mut error = json!({"code": f.code, "message": f.message});
+            if request.provider == Provider::Codex
+                && f.code == "unsupported_setting"
+                && f.reason() == Some("workspace_untrusted")
+            {
+                error["reason"] = json!("workspace_untrusted");
+            }
+            error
+        }), native_session_id: None,
+        actual_model: state.model.take(), usage: None,
+        resolved_model: request.selection.model.or_else(|| {
+            state.family.as_ref()?.resolved.get().cloned()
+        }),
+        usage_summary,
+        auth_source: state.auth_source,
+        tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
+        structured_output: None,
+        artifacts: Vec::new(),
+        partial_text: None,
+        usage_readings: Vec::new(),
+        image_cleanup_error: None,
+    }
+}
+
 pub(crate) async fn run(
     request: RunFrame,
     writer: &Writer,
@@ -704,59 +769,8 @@ pub(crate) async fn run(
     }.await;
     let cleanup = crate::system::process::settle_orphans(deadline).await;
     let execution = execution.and(cleanup);
-    let failure = if stop.reason() == Some(StopReason::Invalid) {
-        Some(invalid())
-    } else if stop.is_set() {
-        Some(cancelled())
-    } else {
-        execution.err().or_else(|| state.failure.take()).or_else(|| {
-            if state.interrupted {
-                Some(cancelled())
-            } else if !state.completed {
-                Some(Failure::protocol("The CLI ended without a completed turn."))
-            } else if state.provider == Provider::Codex && !state.close_confirmed {
-                Some(Failure::protocol("Codex did not confirm a clean configured close."))
-            } else if state.provider == Provider::Codex && diagnostic {
-                Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
-            } else {
-                None
-            }
-        })
-    };
-    let usage_summary = state.usage.and_then(|usage| {
-        if failure.is_some() { usage.on_failure } else { usage.current }.known()
-    });
-    let result = RunResult {
-        run_id: request.run_id, provider: request.provider.name(),
-        status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
-        text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-        error: failure.map(|f| {
-            if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
-                return f.to_json();
-            }
-            let mut error = json!({"code": f.code, "message": f.message});
-            if request.provider == Provider::Codex
-                && f.code == "unsupported_setting"
-                && f.reason() == Some("workspace_untrusted")
-            {
-                error["reason"] = json!("workspace_untrusted");
-            }
-            error
-        }), native_session_id: None,
-        actual_model: state.model.take(), usage: None,
-        resolved_model: request.selection.model.or_else(|| {
-            state.family.as_ref()?.resolved.get().cloned()
-        }),
-        usage_summary,
-        auth_source: state.auth_source,
-        tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
-        structured_output: None,
-        artifacts: Vec::new(),
-        partial_text: None,
-        usage_readings: Vec::new(),
-        image_cleanup_error: None,
-    };
-    writer.finish_run(result);
+    let failure = final_failure(stop, execution, &mut state, diagnostic);
+    writer.finish_run(run_result(request, state, failure));
 }
 
 #[cfg(test)]

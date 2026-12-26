@@ -442,6 +442,17 @@ impl<'a> Session<'a> {
             }
         }
 
+        self.send_next_control(&mut state, close, eof);
+        outcome
+    }
+
+    /// Hand the adapter the one control that is due, when its queue has room.
+    fn send_next_control(
+        &mut self,
+        state: &mut ProviderState,
+        close: &watch::Receiver<Option<String>>,
+        eof: bool,
+    ) {
         let control = self.control.clone();
         if self
             .approvals
@@ -482,11 +493,10 @@ impl<'a> Session<'a> {
                 {
                     permit.send(Control::SetTitle(title));
                 } else {
-                    self.begin_turn(permit, &mut state);
+                    self.begin_turn(permit, state);
                 }
             }
         }
-        outcome
     }
 
     pub(super) fn consume_provider_events(

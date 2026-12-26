@@ -51,7 +51,7 @@ mod run_schema_tests;
 mod run_test_hooks;
 
 use system::process::{Stop, StopHandle, StopReason, stop_channel};
-use wire::protocol::{Inbound, RunIdentity, Writer};
+use wire::protocol::{Inbound, InventoryFrame, RunIdentity, Writer};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
@@ -143,6 +143,37 @@ pub(crate) async fn serve<F: FnOnce()>(
     code
 }
 
+async fn run_inventory(request: InventoryFrame, writer: &Writer, stop: &Stop, start: Instant) {
+    let deadline = run::operation::deadline_after(request.deadline_seconds, start);
+    let overrides = [request.codex.is_some(), request.claude.is_some()];
+    let operation_facts = request.operation_facts_v1;
+    let windows_install = request.windows_install;
+    let entries = run::operation::inventory(request, stop, start).await;
+    let installer_facts = if operation_facts {
+        // Prerequisites are optional inventory facts. Leave time to
+        // settle probes and deliver completed auth discovery to the SDK.
+        let now = Instant::now();
+        let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
+        let facts = install::host_install::inventory(
+            overrides,
+            windows_install,
+            &entries,
+            stop,
+            installer_deadline,
+        );
+        Some(facts.await)
+    } else {
+        None
+    };
+    let cleanup = system::process::settle_orphans(deadline).await;
+    writer.finish_inventory(run::operation::finish_inventory(
+        entries,
+        stop,
+        cleanup.err(),
+        installer_facts,
+    ));
+}
+
 async fn dispatch(
     writer: &Writer,
     identity: &Mutex<Option<RunIdentity>>,
@@ -214,36 +245,7 @@ async fn dispatch(
         Inbound::CliUpdate(id, request) => {
             writer.finish_update(install::host_install::update::run(id, request, &stop, start).await)
         }
-        Inbound::Inventory(request) => {
-            let deadline = run::operation::deadline_after(request.deadline_seconds, start);
-            let overrides = [request.codex.is_some(), request.claude.is_some()];
-            let operation_facts = request.operation_facts_v1;
-            let windows_install = request.windows_install;
-            let entries = run::operation::inventory(request, &stop, start).await;
-            let installer_facts = if operation_facts {
-                // Prerequisites are optional inventory facts. Leave time to
-                // settle probes and deliver completed auth discovery to the SDK.
-                let now = Instant::now();
-                let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-                let facts = install::host_install::inventory(
-                    overrides,
-                    windows_install,
-                    &entries,
-                    &stop,
-                    installer_deadline,
-                );
-                Some(facts.await)
-            } else {
-                None
-            };
-            let cleanup = system::process::settle_orphans(deadline).await;
-            writer.finish_inventory(run::operation::finish_inventory(
-                entries,
-                &stop,
-                cleanup.err(),
-                installer_facts,
-            ));
-        }
+        Inbound::Inventory(request) => run_inventory(request, writer, &stop, start).await,
         Inbound::InvalidRun {
             run_id,
             provider,

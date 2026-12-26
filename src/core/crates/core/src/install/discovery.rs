@@ -186,6 +186,67 @@ impl Search<'_> {
     }
 }
 
+/// The folders installers put binaries in, outside `PATH`.
+fn binary_directories(provider: Provider, host: &Host, env: &Environment) -> Vec<PathBuf> {
+    let windows = host.platform == Platform::Win32;
+    let get = |key: &str| env.get(OsStr::new(key)).map(OsString::as_os_str);
+    let home = absolute_path(get(if windows { "USERPROFILE" } else { "HOME" }));
+    let mut bin_dirs = Vec::new();
+    if let Some(home) = &home {
+        bin_dirs.extend([home.join(".local").join("bin"), home.join("bin")]);
+    }
+    if provider == Provider::Codex
+        && let Some(install) = absolute_path(get("CODEX_INSTALL_DIR"))
+    {
+        bin_dirs.push(install);
+    }
+    if !windows {
+        if let Some(brew) = absolute_path(get("HOMEBREW_PREFIX")) {
+            bin_dirs.push(brew.join("bin"));
+        }
+        if host.platform == Platform::Linux
+            && let Some(home) = &home
+        {
+            bin_dirs.push(home.join(".linuxbrew").join("bin"));
+        }
+        bin_dirs.extend(host.system_bin_dirs.iter().cloned());
+    } else if provider == Provider::Codex
+        && let Some(local) = absolute_path(get("LOCALAPPDATA"))
+    {
+        bin_dirs.push(
+            local
+                .join("Programs")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin"),
+        );
+    }
+    unique(bin_dirs)
+}
+
+/// The Codex binaries the desktop apps of macOS carry.
+fn mac_app_binaries(host: &Host, home: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut applications = vec![host.mac_applications.clone()];
+    if let Some(home) = home {
+        applications.push(home.join("Applications"));
+    }
+    let mut out = Vec::new();
+    for directory in applications {
+        for app in ["ChatGPT.app", "Codex.app"] {
+            for entry in MAC_BUNDLE_ENTRIES {
+                out.push(
+                    directory
+                        .join(app)
+                        .join("Contents")
+                        .join("Resources")
+                        .join(entry),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Candidate paths in search order, before resolution.
 fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<PathBuf> {
     let windows = host.platform == Platform::Win32;
@@ -219,37 +280,7 @@ fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<Pa
         search.npm(&modules);
     }
 
-    let mut bin_dirs = Vec::new();
-    if let Some(home) = &home {
-        bin_dirs.extend([home.join(".local").join("bin"), home.join("bin")]);
-    }
-    if provider == Provider::Codex
-        && let Some(install) = absolute_path(get("CODEX_INSTALL_DIR"))
-    {
-        bin_dirs.push(install);
-    }
-    if !windows {
-        if let Some(brew) = absolute_path(get("HOMEBREW_PREFIX")) {
-            bin_dirs.push(brew.join("bin"));
-        }
-        if host.platform == Platform::Linux
-            && let Some(home) = &home
-        {
-            bin_dirs.push(home.join(".linuxbrew").join("bin"));
-        }
-        bin_dirs.extend(host.system_bin_dirs.iter().cloned());
-    } else if provider == Provider::Codex
-        && let Some(local) = absolute_path(get("LOCALAPPDATA"))
-    {
-        bin_dirs.push(
-            local
-                .join("Programs")
-                .join("OpenAI")
-                .join("Codex")
-                .join("bin"),
-        );
-    }
-    let bin_dirs = unique(bin_dirs);
+    let bin_dirs = binary_directories(provider, host, env);
     for directory in &bin_dirs {
         search.names_in(directory);
     }
@@ -280,23 +311,7 @@ fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<Pa
     }
 
     if host.platform == Platform::Darwin && provider == Provider::Codex {
-        let mut applications = vec![host.mac_applications.clone()];
-        if let Some(home) = &home {
-            applications.push(home.join("Applications"));
-        }
-        for directory in applications {
-            for app in ["ChatGPT.app", "Codex.app"] {
-                for entry in MAC_BUNDLE_ENTRIES {
-                    search.out.push(
-                        directory
-                            .join(app)
-                            .join("Contents")
-                            .join("Resources")
-                            .join(entry),
-                    );
-                }
-            }
-        }
+        search.out.extend(mac_app_binaries(host, home.as_ref()));
     }
 
     let mut modules_dirs: Vec<PathBuf> = bin_dirs

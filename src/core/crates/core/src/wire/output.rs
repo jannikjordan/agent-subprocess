@@ -8,7 +8,8 @@ use crate::rules::run_rules::RECEIPT_BYTES;
 use serde::ser::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
 fn hello() -> Value {
@@ -20,59 +21,120 @@ fn hello() -> Value {
     })
 }
 
+/// The next frame or result to write, waiting until there is one. None once
+/// the queue closed without a result, and (None, None) for a keepalive.
+fn next_write(
+    shared: &(Mutex<Queue>, Condvar),
+    sequence: u64,
+) -> Option<(Option<Pending>, Option<Finished>)> {
+    let (lock, ready) = shared;
+    let mut queue = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(pending) = queue.next_write(sequence) {
+            return Some((Some(pending), None));
+        }
+        if queue.frames.is_empty()
+            && queue.commands.is_empty()
+            && let Some(mut finished) = queue.finished.take()
+        {
+            if let Finished::Run { truncated, .. } = &mut finished {
+                *truncated = queue.truncated;
+            }
+            return Some((None, Some(finished)));
+        }
+        if queue.closed {
+            return None;
+        }
+        if queue.auth_output.is_some() {
+            let (guard, waited) = ready
+                .wait_timeout(queue, std::time::Duration::from_millis(250))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue = guard;
+            if waited.timed_out() && queue.auth_output.is_some() && queue.frames.is_empty()
+            {
+                return Some((None, None));
+            }
+            continue;
+        }
+        queue = if let Some(deadline) = queue.discard_at {
+            ready
+                .wait_timeout(queue, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+        } else {
+            ready
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+    }
+}
+
+/// A numbered session frame and the capacity held until it is written.
+struct SessionFrame {
+    frame: Value,
+    reservation: Option<OwnedSemaphorePermit>,
+    command_credit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+/// Number a session frame. None when the writer has to end.
+fn session_frame(
+    mut frame: Value,
+    capacity: SessionCapacity,
+    shared: &(Mutex<Queue>, Condvar),
+    sequence: &mut u64,
+) -> Option<SessionFrame> {
+    let mut reservation = None;
+    let mut command_credit = None;
+    match capacity {
+        SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
+            command_credit = Some(permit);
+        }
+        SessionCapacity::TurnEnd(permit) => {
+            // The reader can send its next turn as soon as the
+            // newline reaches the pipe, before this write returns.
+            drop(permit);
+        }
+        SessionCapacity::ApprovalEnd(permit) => {
+            reservation = Some(permit);
+        }
+        _ => {}
+    }
+    *sequence = sequence.checked_add(1)?;
+    frame["sequence"] = json!(*sequence);
+    if frame["kind"] == "command_result" {
+        let negotiated = shared.0.lock().unwrap().credit.is_some();
+        if negotiated
+            && serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
+        {
+            if frame["data"]["outcome"] == "rejected" {
+                frame["data"]["error"]["message"] = json!("The command was rejected.");
+            }
+            if serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES) {
+                return None;
+            }
+        }
+    }
+    Some(SessionFrame {
+        frame,
+        reservation,
+        command_credit,
+    })
+}
+
 pub(super) fn write_frames(
     output: &mut impl Write,
     shared: &(Mutex<Queue>, Condvar),
     identity: &Mutex<Option<RunIdentity>>,
 ) {
-    let (lock, ready) = shared;
     let mut sequence = 0u64;
     let mut undelivered_auth = None;
     #[cfg(debug_assertions)]
     let mut frame_gate = crate::base::hooks::get(crate::base::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
-        let (frame, last) = {
-            let mut queue = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if let Some(pending) = queue.next_write(sequence) {
-                    break (Some(pending), None);
-                }
-                if queue.frames.is_empty()
-                    && queue.commands.is_empty()
-                    && let Some(mut finished) = queue.finished.take()
-                {
-                    if let Finished::Run { truncated, .. } = &mut finished {
-                        *truncated = queue.truncated;
-                    }
-                    break (None, Some(finished));
-                }
-                if queue.closed {
-                    return;
-                }
-                if queue.auth_output.is_some() {
-                    let (guard, waited) = ready
-                        .wait_timeout(queue, std::time::Duration::from_millis(250))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    queue = guard;
-                    if waited.timed_out() && queue.auth_output.is_some() && queue.frames.is_empty()
-                    {
-                        break (None, None);
-                    }
-                    continue;
-                }
-                queue = if let Some(deadline) = queue.discard_at {
-                    ready
-                        .wait_timeout(queue, deadline.saturating_duration_since(Instant::now()))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .0
-                } else {
-                    ready
-                        .wait(queue)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                };
-            }
+        let Some((frame, last)) = next_write(shared, sequence) else {
+            return;
         };
         let mut reservation = None;
         let mut command_credit = None;
@@ -95,41 +157,12 @@ pub(super) fn write_frames(
                 progress.encode(identity, sequence)
             }
             (Some(Pending::Barrier(frame)), _) => frame,
-            (Some(Pending::Session(mut frame, capacity)), _) => {
-                match capacity {
-                    SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
-                        command_credit = Some(permit);
-                    }
-                    SessionCapacity::TurnEnd(permit) => {
-                        // The reader can send its next turn as soon as the
-                        // newline reaches the pipe, before this write returns.
-                        drop(permit);
-                    }
-                    SessionCapacity::ApprovalEnd(permit) => {
-                        reservation = Some(permit);
-                    }
-                    _ => {}
-                }
-                let Some(next_sequence) = sequence.checked_add(1) else {
+            (Some(Pending::Session(frame, capacity)), _) => {
+                let Some(written) = session_frame(frame, capacity, shared, &mut sequence) else {
                     return;
                 };
-                sequence = next_sequence;
-                frame["sequence"] = json!(sequence);
-                if frame["kind"] == "command_result" {
-                    let negotiated = shared.0.lock().unwrap().credit.is_some();
-                    if negotiated
-                        && serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
-                    {
-                        if frame["data"]["outcome"] == "rejected" {
-                            frame["data"]["error"]["message"] = json!("The command was rejected.");
-                        }
-                        if serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
-                        {
-                            return;
-                        }
-                    }
-                }
-                frame
+                (reservation, command_credit) = (written.reservation, written.command_credit);
+                written.frame
             }
             (Some(Pending::Event(event)), _) => {
                 let Some(run) = identity
