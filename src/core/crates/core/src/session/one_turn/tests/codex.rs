@@ -2,7 +2,7 @@
 //! with a scripted App Server. Expected wire literals are written independently here.
 
 use super::*;
-use crate::process::CODEX_ONE_TURN_CLOSE;
+use crate::system::process::CODEX_ONE_TURN_CLOSE;
 use fake_cli::session::codex_path_uri;
 
 mod files;
@@ -29,16 +29,16 @@ fn configured_fixture_pins_codex_store_independently_of_profile() {
     let selected = Provider::Codex
         .store(&environment, &codex.case.cwd)
         .unwrap();
-    let expected = crate::platform::resolve(&codex.case.home.join(".codex")).unwrap();
+    let expected = crate::system::platform::resolve(&codex.case.home.join(".codex")).unwrap();
     // App Server expectations use the same path spelling as OpenSession.
     assert_eq!(
         codex.case.cwd,
-        crate::platform::resolve(&codex.case.cwd).unwrap()
+        crate::system::platform::resolve(&codex.case.cwd).unwrap()
     );
-    assert_eq!(codex.base, crate::platform::resolve(&codex.base).unwrap());
+    assert_eq!(codex.base, crate::system::platform::resolve(&codex.base).unwrap());
     assert_eq!(codex.case.home.join(".codex"), expected);
-    assert_eq!(crate::platform::resolve(&selected).unwrap(), expected);
-    let store = crate::claims::Store::new(Provider::Codex, Some(selected));
+    assert_eq!(crate::system::platform::resolve(&selected).unwrap(), expected);
+    let store = crate::system::claims::Store::new(Provider::Codex, Some(selected));
     store.bind(false, false).unwrap();
     store.verify_reported(&expected).unwrap();
 }
@@ -147,8 +147,8 @@ struct Codex {
 impl Codex {
     fn new() -> Self {
         let case = Case::new(success());
-        let base = crate::platform::resolve(case.root.path()).unwrap();
-        crate::platform::create_private_directory(&case.home.join(".codex")).unwrap();
+        let base = crate::system::platform::resolve(case.root.path()).unwrap();
+        crate::system::platform::create_private_directory(&case.home.join(".codex")).unwrap();
         Self { case, base }
     }
 
@@ -175,7 +175,7 @@ impl Codex {
         request.selection.model = Some(MODEL.into());
         request.selection.effort = Some(EFFORT.into());
         request.executable = Some(vec![
-            crate::evidence::schema_fake_cli().to_str().unwrap().into(),
+            crate::rules::evidence::schema_fake_cli().to_str().unwrap().into(),
             self.base.join("codex.json").to_str().unwrap().into(),
         ]);
         request
@@ -231,7 +231,7 @@ impl Codex {
 
     /// Initialize through the first trust read: ids 1 to 4.
     fn preflight(&self, account: Value, requirements: Value, projects: Value) -> Vec<Value> {
-        let home = crate::platform::resolve(&self.case.home.join(".codex")).unwrap();
+        let home = crate::system::platform::resolve(&self.case.home.join(".codex")).unwrap();
         let mut steps = vec![
             json!({"expect":{"id":1,"method":"initialize","params":{"clientInfo":{
                 "name":"agent_subprocess","version":env!("CARGO_PKG_VERSION")
@@ -568,7 +568,7 @@ async fn configured_discovery_launches_only_the_qualified_candidate() {
     );
     let mut request = codex.request();
     request.executable = None;
-    let (result, _) = crate::operation::TEST_DISCOVERY_CANDIDATES
+    let (result, _) = crate::run::operation::TEST_DISCOVERY_CANDIDATES
         .scope(candidates, codex.case.run(request, codex.case.fixture()))
         .await;
     assert_eq!(result["result"]["text"], "Answer", "{result}");
@@ -1635,7 +1635,7 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
         steps.extend(tail);
         codex.script(steps);
         let hold = (name == "stalled after closing stdout")
-            .then(|| crate::process::test_cleanup::Scope::new(&codex.case.cwd));
+            .then(|| crate::system::process::test_cleanup::Scope::new(&codex.case.cwd));
         let (result, _) = codex.case.run_controlled(
             codex.request(), codex.case.fixture(), vec![],
             |_, _, _| async {
@@ -1676,7 +1676,7 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
 async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
     let codex = Codex::new();
     codex.script(codex.turn(answer("Answer")));
-    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let hold = crate::system::process::test_cleanup::Scope::new(&codex.case.cwd);
     let (result, _) = codex.case.run_controlled(
         codex.request(), codex.case.fixture(), vec![],
         |_, _, _| async {
@@ -1728,7 +1728,7 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
                 tokio::time::advance(match case {
                     "clean" => CLOSE_GRACE + Duration::from_millis(100),
                     "deadline" | "production deadline" => Duration::from_secs(8),
-                    _ => crate::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
+                    _ => crate::system::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
                 }).await;
                 tokio::time::resume();
                 if case == "clean" {
@@ -1777,7 +1777,7 @@ async fn configured_codex_drive_error_keeps_short_close_and_releases_store() {
         json!({"touch":"close-blocked"}),
         json!({"wait_for_file":"never-released","timeout_ms":FIXTURE_BUDGET.as_millis()}),
     ]));
-    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let hold = crate::system::process::test_cleanup::Scope::new(&codex.case.cwd);
     let base = &codex.base;
     let gate = &hold.gate;
     let (result, _) = codex.case.run_controlled(
@@ -1801,7 +1801,7 @@ async fn configured_codex_drive_error_keeps_short_close_and_releases_store() {
             interrupt_seen.await.unwrap();
             tokio::time::advance(CLOSE_GRACE / 2 + Duration::from_millis(10)).await;
             native.await.unwrap();
-            tokio::time::advance(crate::process::ONE_TURN_CLOSE + Duration::from_millis(10)).await;
+            tokio::time::advance(crate::system::process::ONE_TURN_CLOSE + Duration::from_millis(10)).await;
             tokio::time::timeout(Duration::from_millis(100), gate.entered.notified())
                 .await
                 .expect("short close must reach cleanup before the outer drain expires");
@@ -1871,7 +1871,7 @@ async fn configured_codex_diagnostic_contains_detached_linux_children() {
     const WORKER: &str = "AGENT_SUBPROCESS_TEST_CODEX_CLOSE_LINUX";
     let Some(verified) = std::env::var_os(WORKER) else {
         // The orphan drain belongs to the whole core process.
-        let root = crate::platform::TemporaryDirectory::for_test();
+        let root = crate::system::platform::TemporaryDirectory::for_test();
         let verified = root.path().join("diagnostic-verified");
         let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "session::one_turn::tests::codex::configured_codex_diagnostic_contains_detached_linux_children"])
@@ -1894,8 +1894,8 @@ async fn configured_codex_diagnostic_contains_detached_linux_children() {
         assert!(verified.is_file(), "the isolated test did not execute");
         return;
     };
-    crate::process::lead_own_group().unwrap();
-    assert!(crate::process::diagnostic_adoption_available());
+    crate::system::process::lead_own_group().unwrap();
+    assert!(crate::system::process::diagnostic_adoption_available());
     for (case, expected) in [
         ("clean", "protocol_error"), ("cancel", "cancelled"),
         ("drop", "cancelled"), ("deadline", "timeout"),
@@ -2597,7 +2597,7 @@ async fn configured_codex_network_effect_fixture_manual_grant_releases_both_obse
         .to_string(),
     )
     .unwrap();
-    let binary = crate::evidence::schema_fake_cli().to_owned();
+    let binary = crate::rules::evidence::schema_fake_cli().to_owned();
     let work = async {
         tokio::task::spawn_blocking(move || {
             let mut command = Command::new(binary);
@@ -2714,7 +2714,7 @@ fn writes(codex: &Codex, edits: &[Edit]) -> Vec<Value> {
 /// Every entry of the workspace, without following links or opening special files.
 /// The fixture keeps its claim store in there too.
 fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
-    let claims = root.join(crate::claims::CLAIM_DIRECTORY_COMPONENTS[0]);
+    let claims = root.join(crate::system::claims::CLAIM_DIRECTORY_COMPONENTS[0]);
     let mut entries = std::collections::BTreeMap::new();
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {

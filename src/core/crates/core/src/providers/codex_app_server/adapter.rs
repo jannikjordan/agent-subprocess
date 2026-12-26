@@ -2,13 +2,13 @@ use super::{
     AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, answer, approvals,
     attest_requirements, events, file_scope, launch, matches_cwd, reviews, rpc, trust,
 };
-use crate::claims::Store;
-use crate::failure::{Error, Failure, Result};
-use crate::operation::{check_executable, check_platform, find_installation};
-use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
-use crate::protocol::ModelSelection;
+use crate::system::claims::Store;
+use crate::base::failure::{Error, Failure, Result};
+use crate::run::operation::{check_executable, check_platform, find_installation};
+use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
+use crate::wire::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
-use crate::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
+use crate::run::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
 use crate::session::approval::Owner;
 use crate::session::control_deadline;
 use crate::session::{
@@ -87,7 +87,7 @@ async fn prepare_with(
     }
     if configured {
         installation
-            .require_version(crate::compat::CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
+            .require_version(crate::install::compat::CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
             .await
             .map_err(Error::into_failure)?;
     }
@@ -140,7 +140,7 @@ struct NativeSession {
     title: Option<String>,
     ephemeral: bool,
     /// Screened ordinary sources, rechecked immediately before the App Server spawn.
-    screen: Option<Arc<crate::user_cli::screen::Screen>>,
+    screen: Option<Arc<crate::screening::user_cli::screen::Screen>>,
     close_diagnostic: Option<bool>,
 }
 
@@ -206,7 +206,7 @@ impl AppServer {
         stop: &Stop,
     ) -> Result<()> {
         loop {
-            events.account(crate::auth::Evidence::restart);
+            events.account(crate::account::auth::Evidence::restart);
             let store = self.store.clone();
             tokio::select! {
                 biased;
@@ -395,7 +395,7 @@ impl ResumeUsage {
             ),
             _ => return,
         };
-        let Some(id) = id.filter(|id| crate::protocol::is_wire_id(id)) else {
+        let Some(id) = id.filter(|id| crate::wire::protocol::is_wire_id(id)) else {
             return;
         };
         if self.confirmed {
@@ -417,7 +417,7 @@ impl ResumeUsage {
         {
             self.turn = last["id"]
                 .as_str()
-                .filter(|id| crate::protocol::is_wire_id(id))
+                .filter(|id| crate::wire::protocol::is_wire_id(id))
                 .map(str::to_owned);
         }
         for (id, record) in std::mem::take(&mut self.early) {
@@ -464,7 +464,7 @@ impl<'a> Connection<'a> {
                 Received::Message(message)
                     if !server.configured && chat_account.consistent(&message, "") == Some(false) =>
                 {
-                    events.account(crate::auth::Evidence::revoke);
+                    events.account(crate::account::auth::Evidence::revoke);
                 }
                 _ => {}
             })
@@ -518,7 +518,7 @@ impl<'a> Connection<'a> {
                     None,
                 )
                 .await?;
-            connection.account_plan = Some(crate::auth::codex_account_plan(
+            connection.account_plan = Some(crate::account::auth::codex_account_plan(
                 account.as_object().ok_or_else(unexpected_response)?,
             )?);
         }
@@ -648,7 +648,7 @@ impl<'a> Connection<'a> {
         if request.family.is_some() && (request.selection.model != effective.model
             || request.selection.effort.as_ref().is_some_and(|effort| Some(effort) != effective.effort.as_ref()))
         {
-            return Err(Failure::new(crate::model_catalog::MISMATCH, "Codex did not attest the resolved model and requested effort.").into());
+            return Err(Failure::new(crate::rules::model_catalog::MISMATCH, "Codex did not attest the resolved model and requested effort.").into());
         }
         if effective.model.as_deref().is_none_or(str::is_empty) {
             return Err(Failure::protocol("Codex returned an invalid effective model.").into());
@@ -688,7 +688,7 @@ impl<'a> Connection<'a> {
         let experimental = connection.probe_experimental_transport(startup).await?;
         connection.command_scope_visible = command_requirements_allow && experimental;
         if server.configured && !experimental {
-            let [major, minor, patch] = crate::compat::CODEX_CONFIGURED_MINIMUM;
+            let [major, minor, patch] = crate::install::compat::CODEX_CONFIGURED_MINIMUM;
             return Err(Failure::new(
                 "unsupported_setting",
                 format!(
@@ -814,14 +814,14 @@ impl<'a> Connection<'a> {
     }
 
     async fn resolve_family(&mut self, family: &str, effort: Option<&str>, startup: Instant) -> Result<String> {
-        self.reader.set_budget(Some(crate::model_catalog::REPLY_BUDGET));
+        self.reader.set_budget(Some(crate::rules::model_catalog::REPLY_BUDGET));
         let result = self.read_family_catalog(family, effort, startup).await;
         self.reader.set_budget(None);
         result
     }
 
     async fn read_family_catalog(&mut self, family: &str, effort: Option<&str>, startup: Instant) -> Result<String> {
-        use crate::model_catalog::{CodexCatalog, unavailable};
+        use crate::rules::model_catalog::{CodexCatalog, unavailable};
         let deadline = startup.min(Instant::now() + Duration::from_secs(5));
         let mut catalog = CodexCatalog::default();
         let mut cursor = None;
@@ -949,7 +949,7 @@ impl<'a> Connection<'a> {
         }
         match self.chat_account.consistent(message, &self.thread) {
             Some(true) => self.confirm_account(),
-            Some(false) => self.events.account(crate::auth::Evidence::revoke),
+            Some(false) => self.events.account(crate::account::auth::Evidence::revoke),
             None => {}
         }
     }
@@ -1021,7 +1021,7 @@ impl<'a> Connection<'a> {
         let mut closing = false;
         let mut approval_changes = self.events.approval_changes();
         #[cfg(debug_assertions)]
-        let writer_gate = crate::hooks::exit_gate_directory("codex-approval-write");
+        let writer_gate = crate::base::hooks::exit_gate_directory("codex-approval-write");
         loop {
             if closing {
                 if self.events.close_input(|| {}).await? {
@@ -1064,7 +1064,7 @@ impl<'a> Connection<'a> {
                 }
                 #[cfg(debug_assertions)]
                 if let Some(directory) = &writer_gate {
-                    let _ = crate::hooks::touch(&directory.join("cutoff-pending"));
+                    let _ = crate::base::hooks::touch(&directory.join("cutoff-pending"));
                 }
             }
             let control_by = turn
@@ -1170,8 +1170,8 @@ impl<'a> Connection<'a> {
                     Some(Control::Interrupt(id)) if turn.as_ref().is_some_and(|turn| turn.id == id) => {
                         turn.as_mut().unwrap().interrupt = true;
                         #[cfg(debug_assertions)]
-                        if let Some(dir) = crate::hooks::exit_gate_directory("codex-turn-prefix") {
-                            let _ = crate::hooks::touch(&dir.join("interrupt-held"));
+                        if let Some(dir) = crate::base::hooks::exit_gate_directory("codex-turn-prefix") {
+                            let _ = crate::base::hooks::touch(&dir.join("interrupt-held"));
                         }
                     }
                     Some(Control::Interrupt(id)) if self.drifted() && turn.is_none() => {
@@ -1206,7 +1206,7 @@ impl<'a> Connection<'a> {
                     )?);
                     #[cfg(debug_assertions)]
                     if let Some(directory) = &writer_gate {
-                        let _ = crate::hooks::touch(&directory.join("interrupt-enqueued"));
+                        let _ = crate::base::hooks::touch(&directory.join("interrupt-enqueued"));
                     }
                 }
                 if let Some(event) = active.finished() {
@@ -1258,8 +1258,8 @@ impl<'a> Connection<'a> {
         {
             self.events.send(ProviderEvent::Failed(error)).await?;
             #[cfg(debug_assertions)]
-            if let Some(dir) = crate::hooks::exit_gate_directory("codex-turn-write") {
-                let _ = crate::hooks::touch(&dir.join("revoked"));
+            if let Some(dir) = crate::base::hooks::exit_gate_directory("codex-turn-write") {
+                let _ = crate::base::hooks::touch(&dir.join("revoked"));
             }
             if let Some(turn) = turn {
                 for early in std::mem::take(&mut turn.early) {
@@ -1673,7 +1673,7 @@ impl<'a> Connection<'a> {
         let Some((id, patch)) = approvals::patch_frame(method, params) else {
             return Ok(());
         };
-        let Some(id) = id.as_str().filter(|id| crate::protocol::is_wire_id(id)) else {
+        let Some(id) = id.as_str().filter(|id| crate::wire::protocol::is_wire_id(id)) else {
             return Ok(());
         };
         if method == "item/started" {
@@ -1876,7 +1876,7 @@ impl Turn {
 }
 
 fn usage_turn_id(params: &Value) -> Option<&str> {
-    params["turnId"].as_str().filter(|id| crate::protocol::is_wire_id(id))
+    params["turnId"].as_str().filter(|id| crate::wire::protocol::is_wire_id(id))
 }
 
 pub(super) fn turn_id(value: &Value) -> Result<&str> {
@@ -1932,7 +1932,7 @@ impl ChatAccount {
     /// nothing about the account.
     fn consistent(&mut self, message: &Message, thread: &str) -> Option<bool> {
         let accepted = |failure: Option<Failure>| {
-            failure.is_none_or(|failure| !crate::auth::invalidates_source(failure.code))
+            failure.is_none_or(|failure| !crate::account::auth::invalidates_source(failure.code))
         };
         let (method, params) = match message {
             Message::Notification { method, params } => {
@@ -1949,7 +1949,7 @@ impl ChatAccount {
                 Some(plan) => account_drift(plan, message).is_ok(),
                 None => {
                     self.plan = (method == "account/updated")
-                        .then(|| crate::auth::codex_reported_plan(params))
+                        .then(|| crate::account::auth::codex_reported_plan(params))
                         .flatten();
                     self.plan.is_some()
                 }

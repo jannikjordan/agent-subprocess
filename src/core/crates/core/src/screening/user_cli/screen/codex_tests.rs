@@ -1,6 +1,6 @@
 use super::*;
-use crate::platform::Platform;
-use crate::user_cli::screen::codex::{self, Selection};
+use crate::system::platform::Platform;
+use crate::screening::user_cli::screen::codex::{self, Selection};
 
 fn settings(data: &str) -> Result<()> {
     codex::settings(data.as_bytes(), Source::User, Selection::default())

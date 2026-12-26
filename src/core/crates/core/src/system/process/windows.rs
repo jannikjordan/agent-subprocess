@@ -14,8 +14,8 @@
 //! active process and no process joined during the check.
 
 use super::{Child, ChildOutput, Spec, StdioMode, poll_until};
-use crate::failure::{Error, Failure, Result};
-use crate::hooks;
+use crate::base::failure::{Error, Failure, Result};
+use crate::base::hooks;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -1125,7 +1125,7 @@ impl Tree {
 mod tests {
     #[tokio::test]
     async fn duplicated_external_writer_waits_for_eof_or_deadline() {
-        use crate::process::{
+        use crate::system::process::{
             GRACE, ObservedRead, Output, ReadProgress, Reply, drain_until_idle, read_records,
             stop_channel,
         };
@@ -1154,7 +1154,7 @@ mod tests {
                 }),
                 &mut records,
                 None,
-                crate::process::RecordMode::Text,
+                crate::system::process::RecordMode::Text,
                 deadline,
                 Some(&progress),
             );

@@ -1,7 +1,7 @@
 //! Codex ordinary sources. Managed policy is never opened or rewritten.
 
 use super::*;
-use crate::platform::Platform;
+use crate::system::platform::Platform;
 use toml::de::{DeTable, DeValue};
 
 pub(super) const REFUSED: &str = "model_provider model_providers openai_base_url chatgpt_base_url
@@ -304,7 +304,7 @@ pub(crate) fn system_root(platform: Platform) -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        crate::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+        crate::system::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
             .map(|p| p.join("OpenAI/Codex"))
             .ok_or_else(|| refusal(Provider::Codex, Refusal::Discovery))
     }

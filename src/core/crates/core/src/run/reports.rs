@@ -1,7 +1,7 @@
 //! Extract provisional reports from identified primary answer blocks.
 
-use crate::exact_json::{ExactValue, Payload, Scalar, ScalarKind};
-use crate::failure::Failure;
+use crate::base::exact_json::{ExactValue, Payload, Scalar, ScalarKind};
+use crate::base::failure::Failure;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

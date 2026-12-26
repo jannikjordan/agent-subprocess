@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
-    auth::configured_environment,
-    platform::TemporaryDirectory,
-    process::{self, Invocation, Reply},
+    account::auth::configured_environment,
+    system::platform::TemporaryDirectory,
+    system::process::{self, Invocation, Reply},
     providers::Provider,
 };
 use serde_json::json;
@@ -84,21 +84,21 @@ impl Fixture {
                 .to_string(),
         );
         vec![
-            crate::evidence::schema_fake_cli().as_os_str().to_owned(),
+            crate::rules::evidence::schema_fake_cli().as_os_str().to_owned(),
             path.into_os_string(),
         ]
     }
     async fn run(&self, argv: &[std::ffi::OsString], screen: &Screen) -> Result<()> {
         process::start_test_spawner();
         let (handle, stop) = process::stop_channel();
-        crate::operation::screened_fixture(screen, &self.env, &handle, &stop, async {
+        crate::run::operation::screened_fixture(screen, &self.env, &handle, &stop, async {
             let exit = process::run_child_in(
                 Invocation {
                     argv,
                     cwd: &self.cwd,
                     input: b"Synthetic".to_vec(),
                     interactive: false,
-                    records: crate::process::RecordMode::Json,
+                    records: crate::system::process::RecordMode::Json,
                     label: "run",
                 },
                 &mut |_| Ok(Reply::Nothing),
@@ -553,7 +553,7 @@ async fn slow_scan_yields_to_launch_and_cancellation_without_catchup() {
     let (handle, stop) = process::stop_channel();
     let launched = tokio::sync::Notify::new();
     let settled = tokio::sync::Notify::new();
-    let run = crate::operation::screened_fixture(&screen, &fixture.env, &handle, &stop, async {
+    let run = crate::run::operation::screened_fixture(&screen, &fixture.env, &handle, &stop, async {
         launched.notify_one();
         stop.wait().await;
         settled.notify_one();
@@ -599,7 +599,7 @@ fn git_pointer_paths_preserve_roots_and_canonical_comparisons() {
     #[cfg(windows)]
     {
         let verbatim = fs::canonicalize(&admin).unwrap();
-        let plain = crate::platform::simplify(verbatim.clone());
+        let plain = crate::system::platform::simplify(verbatim.clone());
         let text = plain.to_str().unwrap();
         let drive_case = PathBuf::from(format!("{}{}", text[..1].to_ascii_lowercase(), &text[1..]));
         for path in [

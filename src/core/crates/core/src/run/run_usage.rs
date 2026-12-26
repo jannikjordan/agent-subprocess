@@ -491,7 +491,7 @@ impl ExecScope {
         let id = item
             .get("id")
             .and_then(Value::as_str)
-            .filter(|id| crate::protocol::is_wire_id(id));
+            .filter(|id| crate::wire::protocol::is_wire_id(id));
         if let Some(id) =
             id.filter(|id| self.tools.len() < MAX_TOOL_IDENTITIES || self.tools.contains_key(*id))
         {

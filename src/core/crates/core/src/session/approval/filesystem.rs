@@ -1,7 +1,7 @@
 //! Retained filesystem observations. These are not provider qualification or isolation.
 #![allow(dead_code)] // Provider bundles consume this interface without enabling policy cells.
 
-use crate::user_cli::{
+use crate::screening::user_cli::{
     filesystem::{Identity, alias, folded_name},
     screen::{Screen, Sources},
 };
@@ -125,7 +125,7 @@ impl Workspace {
                 }
             }
         }
-        let resolution = crate::user_cli::filesystem::resolve_nearest(native)
+        let resolution = crate::screening::user_cli::filesystem::resolve_nearest(native)
             .map_err(|_| Unsupported::Metadata)?;
         let resolved = resolution.target;
         let nearest = resolution.canonical_existing;
@@ -333,7 +333,7 @@ fn same_spelling(native: &Path, resolved: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let resolved = crate::platform::simplify(resolved.to_path_buf());
+        let resolved = crate::system::platform::simplify(resolved.to_path_buf());
         // Preserve component case rather than assuming Unicode case folding matches Windows.
         native.components().eq(resolved.components())
     }
@@ -369,7 +369,7 @@ fn observe(path: &Path) -> Result<Observation> {
     };
     #[cfg(windows)]
     let (id, links) = {
-        use crate::user_cli::filesystem::{identity, open};
+        use crate::screening::user_cli::filesystem::{identity, open};
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -455,7 +455,7 @@ pub(crate) fn validate_native_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-use crate::user_cli::filesystem::work;
+use crate::screening::user_cli::filesystem::work;
 
 #[cfg(test)]
 mod tests;

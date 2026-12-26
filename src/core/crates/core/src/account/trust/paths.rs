@@ -1,9 +1,9 @@
 use super::{Action, Cow, DRIFT, LOCKED, Problem, Result, SCOPE, SIZE, UNQUALIFIED, UNSAFE};
 use crate::{
-    claims::{LockedFile, Namespace},
-    platform,
+    system::claims::{LockedFile, Namespace},
+    system::platform,
     providers::Provider,
-    user_cli::{
+    screening::user_cli::{
         filesystem::{Identity, alias, identity, open, resolve_nearest},
         screen::Screen,
     },
@@ -334,7 +334,7 @@ impl Paths {
     }
 
     pub(super) fn recheck_store(&self, current: &FileSnapshot, deadline: Instant) -> Result<()> {
-        crate::process::check_deadline(deadline).map_err(|_| DRIFT)?;
+        crate::system::process::check_deadline(deadline).map_err(|_| DRIFT)?;
         self.recheck_selection()?;
         if &self.read_store()? != current {
             return Err(DRIFT);
@@ -343,7 +343,7 @@ impl Paths {
     }
 
     pub(super) fn read_store(&self) -> Result<FileSnapshot> {
-        use crate::user_cli::screen::MAX_FILE;
+        use crate::screening::user_cli::screen::MAX_FILE;
         let file = match open(&self.store) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -482,7 +482,7 @@ fn follow_store_links(path: &Path, codex: bool) -> Result<PathBuf> {
 pub(super) fn canonical_directory(path: &Path) -> Result<Identity> {
     spelling(path)?;
     #[cfg(windows)]
-    if crate::claims::verified_volume_root(path).is_none() {
+    if crate::system::claims::verified_volume_root(path).is_none() {
         return Err(UNQUALIFIED);
     }
     if path.ancestors().take(129).count() > 128

@@ -4,8 +4,8 @@ use super::{
     Adapter, CONTROL_QUEUE, Control, OpenSession, ProviderEvent, ProviderEvents, Result, Transport,
     approval,
 };
-use crate::failure::Failure;
-use crate::hooks;
+use crate::base::failure::Failure;
+use crate::base::hooks;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -121,11 +121,11 @@ pub(super) fn load(path: &Path) -> Result<Script> {
             if !file.metadata()?.is_file() {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
-            file.take(crate::protocol::MAX_SDK_FRAME as u64 + 1)
+            file.take(crate::wire::protocol::MAX_SDK_FRAME as u64 + 1)
                 .read_to_end(&mut bytes)
         })
         .map_err(|_| bad_script())?;
-    if bytes.len() > crate::protocol::MAX_SDK_FRAME {
+    if bytes.len() > crate::wire::protocol::MAX_SDK_FRAME {
         return Err(bad_script());
     }
     let mut handoff: Value = serde_json::from_slice(&bytes).map_err(|_| bad_script())?;
@@ -148,7 +148,7 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         report: Value::Null,
         turns_started: 0,
         stop_reading: false,
-        environment: crate::platform::environment().into_iter().collect(),
+        environment: crate::system::platform::environment().into_iter().collect(),
         contain_fake_process,
         mark_cleanup: script.get("mark_cleanup").and_then(Value::as_bool) == Some(true),
         replies: Vec::new(),
@@ -208,19 +208,19 @@ impl Adapter for Script {
         let (control, mut controls) = mpsc::channel(CONTROL_QUEUE);
         let admission_dir = self.directory.clone();
         let process_cleanup = self.contain_fake_process.then(|| {
-            let (signal, stop) = crate::process::stop_channel();
+            let (signal, stop) = crate::system::process::stop_channel();
             let argv = request.executable.clone().unwrap_or_default();
             let cwd = PathBuf::from(&request.cwd);
             let task = tokio::spawn(async move {
                 let mut argv: Vec<_> = argv.into_iter().map(std::ffi::OsString::from).collect();
                 argv.push("exec".into());
-                let spec = crate::process::Spec {
+                let spec = crate::system::process::Spec {
                     argv,
                     cwd,
                     env: crate::providers::child_environment(),
                     label: "session",
                 };
-                crate::process::hold_contained_fake(
+                crate::system::process::hold_contained_fake(
                     spec,
                     &stop,
                     Instant::now() + Duration::from_secs(120),
@@ -228,7 +228,7 @@ impl Adapter for Script {
                 .await;
             });
             async move {
-                signal.request(crate::process::StopReason::Cancel);
+                signal.request(crate::system::process::StopReason::Cancel);
                 let _ = task.await;
             }
         });

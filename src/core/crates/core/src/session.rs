@@ -7,16 +7,16 @@ pub(crate) mod one_turn;
 mod scripted;
 pub(crate) mod transport;
 
-use crate::claims::{Claim, Store};
-use crate::evidence;
-use crate::failure::Failure;
-use crate::operation::deadline_after;
-use crate::process::{Stop, StopReason};
-use crate::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
+use crate::system::claims::{Claim, Store};
+use crate::rules::evidence;
+use crate::base::failure::Failure;
+use crate::run::operation::deadline_after;
+use crate::system::process::{Stop, StopReason};
+use crate::wire::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
 use crate::providers::{
     Provider, claude_session, codex_app_server, is_session_id, validate_model_effort,
 };
-use crate::user_cli;
+use crate::screening::user_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -37,7 +37,7 @@ pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const APPROVAL_REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const TEXT_LIMIT: usize = 1024 * 1024;
 const REVIEW_ID_PREFIX: &str = "review:";
-const COMMAND_LIMIT: usize = crate::run_rules::RECEIPT_FRAMES - 1;
+const COMMAND_LIMIT: usize = crate::rules::run_rules::RECEIPT_FRAMES - 1;
 // The adapter must be able to take a full turn's refusals, interrupt and EOF.
 pub(crate) const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
 type Result<T> = std::result::Result<T, Failure>;
@@ -146,7 +146,7 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 impl OpenSession {
     /// Check the consent settings of a `user_cli` session and return its mode.
     fn configured_mode(provider: Provider, frame: &Map<String, Value>) -> Result<&str> {
-        if let Some(failure) = crate::run_rules::native_tool_failure(
+        if let Some(failure) = crate::rules::run_rules::native_tool_failure(
             frame.get("native_tools"),
             None,
             provider.name(),
@@ -170,7 +170,7 @@ impl OpenSession {
     }
 
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.contains_key(crate::protocol::REMOVED_ATTESTATION) {
+        if frame.contains_key(crate::wire::protocol::REMOVED_ATTESTATION) {
             return Err(invalid());
         }
         let app_tools = claude_session::app_tools::session_config(provider, &frame)?;
@@ -213,10 +213,10 @@ impl OpenSession {
         )
         .or_else(|failure| {
             if failure.message
-                == crate::run_rules::policy_unavailable(
+                == crate::rules::run_rules::policy_unavailable(
                     policy_operation,
                     provider.name(),
-                    crate::platform::current()
+                    crate::system::platform::current()
                         .map(|os| os.name())
                         .unwrap_or("unknown"),
                     mode,
@@ -239,14 +239,14 @@ impl OpenSession {
             // The app route builds its own restricted environment.
             Vec::new()
         } else {
-            user_cli::launch_environment(&crate::platform::environment(), &names)?
+            user_cli::launch_environment(&crate::system::platform::environment(), &names)?
         };
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
         validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
             .get("cwd")
             .and_then(Value::as_str)
-            .and_then(|path| crate::platform::resolve(Path::new(path)).ok())
+            .and_then(|path| crate::system::platform::resolve(Path::new(path)).ok())
             .filter(|path| path.is_dir())
             .ok_or_else(|| {
                 Failure::new("invalid_request", "Choose an existing working directory.")
@@ -295,10 +295,10 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
-    RunUsage(crate::run_usage::UsageObservation),
-    TurnUsage(u64, Option<crate::run_usage::RunUsage>),
+    RunUsage(crate::run::run_usage::UsageObservation),
+    TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
     LateUsage(u64, Value),
-    RunToolInventory(crate::tool_inventory::ToolInventory),
+    RunToolInventory(crate::rules::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     /// A sub-agent changed in the ledger; the driver reads it again.
     AgentsChanged,
@@ -343,7 +343,7 @@ fn cancels_one(provider: Option<Provider>, key: &approval::Key) -> bool {
 
 /// The limit of one provider control step.
 fn control_timeout(stage: &str) -> Duration {
-    crate::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
+    crate::base::hooks::session_control_timeout(stage).unwrap_or(CONTROL_TIMEOUT)
 }
 
 /// The deadline of one provider control step that starts now.
@@ -367,7 +367,7 @@ struct ProviderState {
     draining: bool,
     input_closed: bool,
     graceful_close_deadline: Option<Instant>,
-    account: crate::auth::Evidence,
+    account: crate::account::auth::Evidence,
 }
 
 impl Default for ProviderState {
@@ -389,7 +389,7 @@ impl Default for ProviderState {
             draining: false,
             input_closed: false,
             graceful_close_deadline: None,
-            account: crate::auth::Evidence::default(),
+            account: crate::account::auth::Evidence::default(),
         }
     }
 }
@@ -495,7 +495,7 @@ impl WriterClaim {
             return held.verify_id(id);
         }
         if let Some(id) = id {
-            let budget = crate::hooks::session_control_timeout(hook_label!("session-writer-claim"))
+            let budget = crate::base::hooks::session_control_timeout(hook_label!("session-writer-claim"))
                 .unwrap_or(CONTROL_TIMEOUT);
             let claim_by = Instant::now() + budget;
             let claim = self
@@ -507,7 +507,7 @@ impl WriterClaim {
                     deadline.map_or(claim_by, |due| due.min(claim_by)),
                 )
                 .await
-                .map_err(crate::failure::Error::into_failure)?;
+                .map_err(crate::base::failure::Error::into_failure)?;
             let mut held = self.held.lock().unwrap();
             if let Some(current) = held.as_ref() {
                 current.verify_id(Some(id))?;
@@ -553,7 +553,7 @@ impl ProviderEvents {
             events,
             gate: Arc::new(Mutex::new(ProviderState::with_open_turns(8))),
             approvals: Arc::new(Semaphore::new(4)),
-            stop: crate::process::stop_channel().1,
+            stop: crate::system::process::stop_channel().1,
             close: watch::channel(None).1,
         };
         (Arc::new(provider), rx)
@@ -573,7 +573,7 @@ impl ProviderEvents {
 
     /// Update the account evidence at once. A queued event could be lost
     /// behind a cancel and leave a contradicted value in the result.
-    pub(crate) fn account(&self, update: impl FnOnce(&mut crate::auth::Evidence)) {
+    pub(crate) fn account(&self, update: impl FnOnce(&mut crate::account::auth::Evidence)) {
         update(&mut self.gate.lock().unwrap().account);
     }
 
@@ -591,8 +591,8 @@ impl ProviderEvents {
         if let ProviderEvent::Failed(error) | ProviderEvent::RunCloseFailed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);
-            if crate::auth::invalidates_source(error.code) {
-                self.account(crate::auth::Evidence::revoke);
+            if crate::account::auth::invalidates_source(error.code) {
+                self.account(crate::account::auth::Evidence::revoke);
             }
         }
         // A report carrying a native ID is acknowledged only after the driver
@@ -1160,9 +1160,9 @@ async fn adapter(
         return Ok(Box::new(adapter));
     }
     #[cfg(debug_assertions)]
-    if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
+    if let Some(path) = crate::base::hooks::get(crate::base::hooks::ADAPTER) {
         let load = tokio::task::spawn_blocking(move || scripted::load(Path::new(&path)));
-        let script = crate::process::before_stop(load, stop, startup)
+        let script = crate::system::process::before_stop(load, stop, startup)
             .await
             .map_err(|error| {
                 if error.code == "timeout" {
@@ -1225,7 +1225,7 @@ async fn run_open(
         let request = one_turn::bind_environment(request?);
         let startup = deadline_after(request.startup, start);
         let (adapter, claim, modes) = {
-            let (cancel, prep_stop) = crate::process::stop_channel();
+            let (cancel, prep_stop) = crate::system::process::stop_channel();
             let prep = async {
                 let adapter = adapter(id.provider, &request, &prep_stop, startup).await?;
                 let modes = adapter.permission_modes();
@@ -1236,7 +1236,7 @@ async fn run_open(
                         store
                             .claim(id, true, &prep_stop, startup)
                             .await
-                            .map_err(crate::failure::Error::into_failure)?,
+                            .map_err(crate::base::failure::Error::into_failure)?,
                     ),
                     None => None,
                 };
@@ -1255,7 +1255,7 @@ async fn run_open(
                 // Discovery owns its process until the probe has been reaped.
                 cancel.request(StopReason::Cancel);
                 let _ = prep.await;
-                crate::process::settle_orphans(startup).await?;
+                crate::system::process::settle_orphans(startup).await?;
                 if stop.is_set() {
                     return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
                 }
@@ -1367,7 +1367,7 @@ async fn run_open(
                 .unwrap()
                 .graceful_close_deadline
                 .unwrap_or_else(Instant::now);
-            let cleanup = crate::process::settle_orphans(cleanup_deadline).await;
+            let cleanup = crate::system::process::settle_orphans(cleanup_deadline).await;
             let outcome = outcome.and(cleanup).and(claim.release());
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())
@@ -1394,13 +1394,13 @@ async fn run_open(
         Some(_) => "failed",
     };
     let auth_source =
-        crate::auth::result_source(auth_source, outcome.as_ref().err().map(|error| error.code));
+        crate::account::auth::result_source(auth_source, outcome.as_ref().err().map(|error| error.code));
     let mut result = json!({
         "session_ref": id.run_id, "provider": id.provider.name(), "status": status,
         "error": outcome.err().map(|error| error.to_json()), "native_session_id": native_id,
     });
     if let Some(source) = auth_source {
-        result[crate::auth::AUTH_SOURCE] = json!(source);
+        result[crate::account::auth::AUTH_SOURCE] = json!(source);
     }
     writer.finish_session(result);
 }
@@ -1465,7 +1465,7 @@ struct Turn {
     deadline: Option<Instant>,
     end: Option<(&'static str, Option<Failure>)>,
     provider_failure: Option<Failure>,
-    usage_summary: Option<crate::run_usage::RunUsage>,
+    usage_summary: Option<crate::run::run_usage::RunUsage>,
     next_mode: Option<&'static str>,
 }
 
@@ -1610,7 +1610,7 @@ fn command_budget_retains_the_oldest_id_and_refuses_overflow() {
 
 #[test]
 fn queued_duplicate_precedes_cancel() {
-    let (signal, stop) = crate::process::stop_channel();
+    let (signal, stop) = crate::system::process::stop_channel();
     signal.request(StopReason::Cancel);
     for (admitted, queued) in [
         (HashSet::from(["old".to_owned()]), vec!["old"]),
@@ -1705,7 +1705,7 @@ impl<'a> Session<'a> {
                 ))
             ) && !self.plan_receipt_released
             {
-                crate::hooks::pause_at("plan-accept-receipt").await;
+                crate::base::hooks::pause_at("plan-accept-receipt").await;
                 self.plan_receipt_released = true;
             }
             if stop.is_set() {
@@ -1899,7 +1899,7 @@ impl<'a> Session<'a> {
         let rejection = match kind {
             _ if self.closing => session_closing(),
             kind if self.request.ephemeral
-                && crate::run_rules::PERSISTENT_SESSION_COMMANDS.contains(&kind) =>
+                && crate::rules::run_rules::PERSISTENT_SESSION_COMMANDS.contains(&kind) =>
             {
                 unsupported()
             }
@@ -1939,11 +1939,11 @@ impl<'a> Session<'a> {
             }
             "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
                 if self.request.approval_policy.is_some()
-                    && !crate::run_rules::POLICY_MODES.contains(&mode)
+                    && !crate::rules::run_rules::POLICY_MODES.contains(&mode)
                 {
                     return Err(Failure::new(
                         "unsupported_setting",
-                        crate::run_rules::POLICY_ELEVATED,
+                        crate::rules::run_rules::POLICY_ELEVATED,
                     ));
                 }
                 validate_mode(self.id.provider, mode, acknowledged)?;
@@ -2341,7 +2341,7 @@ impl<'a> Session<'a> {
                     event,
                     ProviderEvent::ApprovalDispatched(_, approval::Outcome::PlanAccepted(_))
                 )
-                && crate::hooks::exit_gate_directory("plan-accept-receipt").is_some()
+                && crate::base::hooks::exit_gate_directory("plan-accept-receipt").is_some()
             {
                 self.staged_provider_event = Some(event);
                 break;
@@ -2962,7 +2962,7 @@ fn session_closing() -> Failure {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use crate::process::stop_channel;
+    use crate::system::process::stop_channel;
     use crate::providers::Provider;
 
     #[test]
@@ -2976,7 +2976,7 @@ mod tests {
                 r#"{{"type":"open_session","session_ref":"s","provider":"claude","cwd":".","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"{field}}}"#
             );
             let Inbound::OpenSession(id, Some(frame)) =
-                crate::protocol::parse_frame(text.as_bytes(), true)
+                crate::wire::protocol::parse_frame(text.as_bytes(), true)
             else {
                 panic!("attributable request");
             };
@@ -2991,7 +2991,7 @@ mod tests {
             mpsc::Receiver<Control>,
             ProviderEvents,
             mpsc::Receiver<ProviderEvent>,
-            crate::process::StopHandle,
+            crate::system::process::StopHandle,
         ),
     ) {
         with_policy_turn(None, test);
@@ -3004,7 +3004,7 @@ mod tests {
             mpsc::Receiver<Control>,
             ProviderEvents,
             mpsc::Receiver<ProviderEvent>,
-            crate::process::StopHandle,
+            crate::system::process::StopHandle,
         ),
     ) {
         with_request_turn(policy, None, test);
@@ -3018,7 +3018,7 @@ mod tests {
             mpsc::Receiver<Control>,
             ProviderEvents,
             mpsc::Receiver<ProviderEvent>,
-            crate::process::StopHandle,
+            crate::system::process::StopHandle,
         ),
     ) {
         let (signal, stop) = stop_channel();
@@ -3100,7 +3100,7 @@ mod tests {
     #[test]
     fn a_reported_sign_in_failure_revokes_the_source_before_it_is_consumed() {
         for (code, expected) in [
-            ("provider_error", Some(crate::auth::AuthSource::Subscription)),
+            ("provider_error", Some(crate::account::auth::AuthSource::Subscription)),
             ("auth_required", None),
             ("subscription_required", None),
             ("auth_check_failed", None),
@@ -3168,7 +3168,7 @@ mod tests {
             for _ in 0..protocol::WRITER_QUEUE {
                 assert!(session.emit("answer_snapshot", Some(1), json!({"text":"fixture"}), SessionCapacity::Event));
             }
-            let summary = crate::run_usage::RunUsage {
+            let summary = crate::run::run_usage::RunUsage {
                 input_tokens: Some(31),
                 cache_write_input_tokens: Some(7),
                 output_tokens: Some(9),
@@ -3668,7 +3668,7 @@ mod tests {
                     assert_eq!(result["data"]["outcome"], "rejected");
                     assert_eq!(
                         result["data"]["error"]["message"],
-                        crate::run_rules::POLICY_ELEVATED
+                        crate::rules::run_rules::POLICY_ELEVATED
                     );
                     assert!(controls.try_recv().is_err());
                     assert!(!session.closing);

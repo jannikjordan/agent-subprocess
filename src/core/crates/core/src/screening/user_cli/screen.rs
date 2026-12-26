@@ -2,12 +2,12 @@
 
 pub(crate) mod claude;
 pub(crate) mod codex;
-use crate::claims::sha256 as digest;
+use crate::system::claims::sha256 as digest;
 #[cfg(test)]
 mod tests;
 
 use super::filesystem::{Identity, alias, folded_name, identity, open, resolve_nearest};
-use crate::{failure::Failure, platform::Environment, providers::Provider};
+use crate::{base::failure::Failure, system::platform::Environment, providers::Provider};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -517,7 +517,7 @@ impl Screen {
     }
 
     pub(crate) fn recheck_namespace(&self, deadline: Instant) -> Result<()> {
-        let time = || crate::process::check_deadline(deadline);
+        let time = || crate::system::process::check_deadline(deadline);
         time()?;
         for (path, previous) in &self.listings {
             if &self.list_json(path)? != previous {

@@ -2,10 +2,10 @@
 //! message that starts no inference. The prompt follows only after the CLI
 //! replayed every image unchanged and closed that message without a model turn.
 
-use crate::auth::guard::strict_record;
-use crate::failure::Failure;
-use crate::image_input::{Image, refused, unsupported, validator::Media};
-use crate::process::{MAX_RECORD, Reply, Stop, check_deadline};
+use crate::account::auth::guard::strict_record;
+use crate::base::failure::Failure;
+use crate::run::image_input::{Image, refused, unsupported, validator::Media};
+use crate::system::process::{MAX_RECORD, Reply, Stop, check_deadline};
 use crate::providers::session_events::PromptIds;
 use crate::providers::{Launch, Permission, Session, claude_launch, recognized_error};
 use serde_json::{Value, json};
@@ -426,8 +426,8 @@ pub(crate) mod native {
 mod tests {
     use super::native::{MODEL, SESSION, init, lifecycle, ready, replay, result};
     use super::*;
-    use crate::image_input::{TEST_ACCEPTANCE_LIMIT, within_acceptance};
-    use crate::process::{Invocation, RecordMode, run_child, start_test_spawner, stop_channel};
+    use crate::run::image_input::{TEST_ACCEPTANCE_LIMIT, within_acceptance};
+    use crate::system::process::{Invocation, RecordMode, run_child, start_test_spawner, stop_channel};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -493,11 +493,11 @@ mod tests {
         admission: Option<Failure>,
     ) -> (Result<(), String>, bool, Vec<String>) {
         start_test_spawner();
-        let root = crate::platform::TemporaryDirectory::new().unwrap();
+        let root = crate::system::platform::TemporaryDirectory::new().unwrap();
         let scenario: PathBuf = root.path().join("scenario.json");
         std::fs::write(&scenario, json!({"session":{"script":script}}).to_string()).unwrap();
         let argv = [
-            crate::evidence::schema_fake_cli().as_os_str().to_owned(),
+            crate::rules::evidence::schema_fake_cli().as_os_str().to_owned(),
             scenario.into_os_string(),
             "--print".into(),
             "--input-format".into(),

@@ -6,8 +6,8 @@
 //! runner confirms the tree is gone before it returns, so a result is only
 //! reported after cleanup.
 
-use crate::failure::{Error, Failure, Result};
-use crate::hooks;
+use crate::base::failure::{Error, Failure, Result};
+use crate::base::hooks;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -32,7 +32,7 @@ pub(crate) use unix::argument_limit;
 #[cfg(unix)]
 pub use unix::{install_panic_cleanup, lead_own_group};
 #[cfg(all(debug_assertions, target_os = "linux"))]
-pub(super) fn diagnostic_adoption_available() -> bool {
+pub(crate) fn diagnostic_adoption_available() -> bool {
     sys::orphan_adoption_available()
 }
 
@@ -478,7 +478,7 @@ pub(crate) async fn bounded_fs<T: Send + 'static>(
 ) -> Result<T> {
     let task = tokio::task::spawn_blocking(move || {
         #[cfg(debug_assertions)]
-        crate::hooks::exit_gate(stage);
+        crate::base::hooks::exit_gate(stage);
         check()
     });
     tokio::time::timeout_at(deadline, task)
@@ -597,7 +597,7 @@ async fn run_child_observed<T>(
     let result = interact(&mut child, invocation, on_record, stop, deadline).await;
     let primary = result.as_ref().err().map(|error| match error {
         Error::Fail(failure) => failure.clone(),
-        Error::Os(error) => crate::failure::os_failure(error),
+        Error::Os(error) => crate::base::failure::os_failure(error),
     });
     let exit = notice.and_then(|_| result.as_ref().ok().cloned());
     let outcome = on_exit(result);
@@ -688,7 +688,7 @@ async fn start_child_with_notice(
             if let Some(notice) = notice {
                 let primary = match &error {
                     Error::Fail(failure) => failure.clone(),
-                    Error::Os(error) => crate::failure::os_failure(error),
+                    Error::Os(error) => crate::base::failure::os_failure(error),
                 };
                 notice(Some(&primary), None);
             }
@@ -2073,7 +2073,7 @@ mod tests {
                 handle.request(StopReason::Cancel);
             }
             let deadline = Instant::now() + Duration::from_secs(1);
-            let held = std::future::pending::<crate::failure::Result<bool>>();
+            let held = std::future::pending::<crate::base::failure::Result<bool>>();
             tokio::pin!(held);
             let progress = ReadProgress::new();
             progress
@@ -2083,7 +2083,7 @@ mod tests {
             let result = drain_until_idle(held, &progress, super::GRACE, &stop, deadline).await;
             if cancel {
                 assert!(
-                    matches!(result, Err(crate::failure::Error::Fail(f)) if f.code == "cancelled")
+                    matches!(result, Err(crate::base::failure::Error::Fail(f)) if f.code == "cancelled")
                 );
                 assert!(Instant::now() < deadline);
             } else {
@@ -2155,7 +2155,7 @@ mod tests {
             let (handle, stop) = stop_channel();
             let start = Instant::now();
             let deadline = start + Duration::from_secs(1);
-            let held = std::future::pending::<crate::failure::Result<bool>>();
+            let held = std::future::pending::<crate::base::failure::Result<bool>>();
             tokio::pin!(held);
             let control = async {
                 tokio::time::sleep(super::GRACE * 3).await;
@@ -2169,7 +2169,7 @@ mod tests {
             );
             if cancel {
                 assert!(
-                    matches!(result, Err(crate::failure::Error::Fail(f)) if f.code == "cancelled")
+                    matches!(result, Err(crate::base::failure::Error::Fail(f)) if f.code == "cancelled")
                 );
                 assert_eq!(Instant::now() - start, super::GRACE * 3);
             } else {
@@ -2193,7 +2193,7 @@ mod tests {
             progress.observed(1, true, false);
             let (_handle, stop) = stop_channel();
             let deadline = Instant::now() + Duration::from_secs(10);
-            let silent = pending::<crate::failure::Result<bool>>();
+            let silent = pending::<crate::base::failure::Result<bool>>();
             tokio::pin!(silent);
             let start = Instant::now();
             assert_eq!(
@@ -2365,7 +2365,7 @@ mod tests {
         };
         for code in codes {
             let original = std::io::Error::from_raw_os_error(code);
-            let expected = crate::failure::os_failure(&original);
+            let expected = crate::base::failure::os_failure(&original);
             let mapped = super::map_argument_size_error(original.into());
             assert!(matches!(&mapped, super::Error::Os(os) if os.raw_os_error() == Some(code)));
             assert_eq!(mapped.into_failure(), expected);
@@ -2381,13 +2381,13 @@ mod tests {
         let scenario = directory.join("scenario.json");
         let steps = format!(r#"{{"run": {{"steps": [{{"exit": {status}}}]}}}}"#);
         std::fs::write(&scenario, steps).expect("the scenario");
-        let argv: Vec<OsString> = vec![crate::evidence::schema_fake_cli().into(), scenario.into()];
+        let argv: Vec<OsString> = vec![crate::rules::evidence::schema_fake_cli().into(), scenario.into()];
         let invocation = Invocation {
             argv: &argv,
             cwd: &directory,
             input: Vec::new(),
             interactive: false,
-            records: crate::process::RecordMode::Json,
+            records: crate::system::process::RecordMode::Json,
             label: "version",
         };
         let (_stop_handle, stop) = stop_channel();

@@ -1,8 +1,8 @@
-use crate::evidence::{Retention, RunRoute};
-use crate::platform::Platform;
-use crate::protocol::RunFrame;
+use crate::rules::evidence::{Retention, RunRoute};
+use crate::system::platform::Platform;
+use crate::wire::protocol::RunFrame;
 use crate::providers::{Launch, Permission, Provider};
-use crate::failure::Failure;
+use crate::base::failure::Failure;
 
 pub(crate) const FEATURE: &str = "max_turns";
 pub(crate) const FLAG: &str = "--max-turns";
@@ -41,7 +41,7 @@ pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failur
         || request.approval_policy.is_some()
         || request.approval_timeout_seconds.is_some()
         || request.uses_native_tools()
-        || !crate::evidence::supports_turn_limit(route, request.executable.as_deref())
+        || !crate::rules::evidence::supports_turn_limit(route, request.executable.as_deref())
     {
         return Err(unsupported("Native turn limits (max_turns) are unverified for this run."));
     }
@@ -51,7 +51,7 @@ pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failur
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Inbound, parse_frame};
+    use crate::wire::protocol::{Inbound, parse_frame};
 
     #[test]
     fn only_the_macos_receipt_opens_the_native_turn_limit() {
@@ -70,6 +70,6 @@ mod tests {
         assert!(check(&request, Platform::Darwin).is_ok());
         refused(Platform::Linux);
         refused(Platform::Win32);
-        crate::evidence::TEST_RUN_ROUTES.sync_scope(Vec::new(), || refused(Platform::Darwin));
+        crate::rules::evidence::TEST_RUN_ROUTES.sync_scope(Vec::new(), || refused(Platform::Darwin));
     }
 }

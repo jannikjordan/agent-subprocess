@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol;
+use crate::wire::protocol;
 use std::cell::RefCell;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -118,7 +118,7 @@ fn shared_auth_contradictions_violate_the_wire_schema() {
     let registry = fake_cli::schemas::registry().unwrap();
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     let frames: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../../../../../tests/conformance/auth-invalid-frames.json"
+        "../../../../../../../../tests/conformance/auth-invalid-frames.json"
     ))
     .unwrap();
     for frame in frames {

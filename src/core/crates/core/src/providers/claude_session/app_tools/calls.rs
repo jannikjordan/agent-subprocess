@@ -1,10 +1,10 @@
 //! Correlate Claude tool activity without publishing tool inputs or outputs.
 
 use super::{Config, Events, app_name, mismatch};
-use crate::failure::{Error, Failure, Result};
+use crate::base::failure::{Error, Failure, Result};
 use crate::providers::claude_session::codec;
 use crate::providers::session_events;
-use crate::tool_inventory;
+use crate::rules::tool_inventory;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -609,7 +609,7 @@ fn unsupported_activity() -> Error {
 fn fingerprint(value: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| Failure::protocol("Claude sent unserializable app_tools call data."))?;
-    Ok(crate::claims::sha256::hex(bytes))
+    Ok(crate::system::claims::sha256::hex(bytes))
 }
 
 #[cfg(test)]

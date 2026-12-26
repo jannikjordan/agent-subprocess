@@ -2,10 +2,10 @@
 //! `session/one_turn/tests/codex/files.rs`.
 use super::*;
 use crate::{
-    platform::TemporaryDirectory,
+    system::platform::TemporaryDirectory,
     providers::{Provider, codex_app_server::approvals::Kind},
     session::approval::{self, filesystem::PathEvidence},
-    user_cli::filesystem::work,
+    screening::user_cli::filesystem::work,
 };
 use serde_json::json;
 use std::{fs, path::PathBuf};
@@ -21,7 +21,7 @@ impl Fixture {
     /// The workspace, with `settings.json` as a screened source.
     fn new() -> Self {
         let temp = TemporaryDirectory::for_test();
-        let root = crate::platform::resolve(temp.path()).unwrap();
+        let root = crate::system::platform::resolve(temp.path()).unwrap();
         fs::write(root.join("settings.json"), "{}").unwrap();
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut screen = Screen::new(Provider::Codex, Default::default(), deadline);

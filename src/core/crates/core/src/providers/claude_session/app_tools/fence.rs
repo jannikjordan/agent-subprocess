@@ -1,6 +1,6 @@
 //! The one revocation point between Claude's stdout reader and the app server's stdin.
 
-use crate::process::Stop;
+use crate::system::process::Stop;
 use crate::session::ProviderEvents;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

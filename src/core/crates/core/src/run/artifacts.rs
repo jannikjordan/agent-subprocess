@@ -1,8 +1,8 @@
 //! Files a run hands to its caller. They are staged beside their destination
 //! and published by one rename, so a caller never sees half a result.
 
-use crate::failure::Failure;
-use crate::platform::{random_hex, rename_new};
+use crate::base::failure::Failure;
+use crate::system::platform::{random_hex, rename_new};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -104,7 +104,7 @@ impl Drop for Staging {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::TemporaryDirectory;
+    use crate::system::platform::TemporaryDirectory;
 
     fn entries(directory: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(directory).unwrap()

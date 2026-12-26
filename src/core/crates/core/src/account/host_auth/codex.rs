@@ -1,10 +1,10 @@
 //! Codex account operations over one contained App Server per exchange.
 
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status, interruption};
-use crate::claims::{self, Store};
-use crate::failure::{Failure, Result};
-use crate::operation;
-use crate::process::{self, Spec, Stop};
+use crate::system::claims::{self, Store};
+use crate::base::failure::{Failure, Result};
+use crate::run::operation;
+use crate::system::process::{self, Spec, Stop};
 use crate::providers::codex_app_server::rpc::{self, Message, Received, RequestId};
 use crate::providers::{Provider, codex_auth_launch, config_path};
 use serde_json::{Map, Value, json};
@@ -226,7 +226,7 @@ async fn operate(
 }
 
 struct Context {
-    directory: crate::platform::TemporaryDirectory,
+    directory: crate::system::platform::TemporaryDirectory,
     store: Store,
     env: Vec<(OsString, OsString)>,
 }
@@ -264,7 +264,7 @@ impl Context {
                         && std::fs::symlink_metadata(&home)
                             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                     {
-                        crate::platform::create_private_directory(&home)
+                        crate::system::platform::create_private_directory(&home)
                             .or_else(|error| {
                                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                                     Ok(())
@@ -853,7 +853,7 @@ fn valid_query_value(value: &str) -> bool {
 }
 
 fn parse_snapshot(data: &Value) -> Option<Snapshot> {
-    use crate::auth::AuthSource;
+    use crate::account::auth::AuthSource;
     let required = data["requiresOpenaiAuth"].as_bool()?;
     let account = data.get("account")?;
     let status = match (required, account.is_null()) {
@@ -871,8 +871,8 @@ fn parse_snapshot(data: &Value) -> Option<Snapshot> {
                 {
                     return None;
                 }
-                let public_plan = crate::auth::public_codex_plan(plan);
-                let status = if crate::auth::codex_account_plan(data.as_object()?).is_ok() {
+                let public_plan = crate::account::auth::public_codex_plan(plan);
+                let status = if crate::account::auth::codex_account_plan(data.as_object()?).is_ok() {
                     Status::Eligible
                 } else {
                     Status::Ineligible
@@ -889,7 +889,7 @@ fn parse_snapshot(data: &Value) -> Option<Snapshot> {
     Some(Snapshot {
         status,
         plan: None,
-        auth_source: crate::auth::codex_api_key(data.as_object()?).then_some(AuthSource::ApiKey),
+        auth_source: crate::account::auth::codex_api_key(data.as_object()?).then_some(AuthSource::ApiKey),
     })
 }
 

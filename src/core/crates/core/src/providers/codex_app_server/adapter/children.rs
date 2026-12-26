@@ -304,7 +304,7 @@ impl Connection<'_> {
         let interrupted = thread.is_none() && turn.is_some_and(|turn| turn.interrupt);
         let item = params["itemId"]
             .as_str()
-            .filter(|id| crate::protocol::is_wire_id(id))
+            .filter(|id| crate::wire::protocol::is_wire_id(id))
             .filter(|_| command && !interrupted)
             .map(str::to_owned);
         let Some(item) = item else {
@@ -443,8 +443,8 @@ impl Connection<'_> {
         self.events.stop_grants(u64::MAX);
         let written = self.refuse_asked();
         #[cfg(debug_assertions)]
-        if let Some(directory) = crate::hooks::exit_gate_directory("codex-approval-write") {
-            let _ = crate::hooks::touch(&directory.join("abandoned"));
+        if let Some(directory) = crate::base::hooks::exit_gate_directory("codex-approval-write") {
+            let _ = crate::base::hooks::touch(&directory.join("abandoned"));
         }
         if let Some(written) = written {
             let _ = tokio::time::timeout(LAST_WRITE, written).await;

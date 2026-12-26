@@ -4,10 +4,10 @@ use super::verify::bounded;
 #[cfg(target_os = "macos")]
 use super::verify::stage_failure;
 #[cfg(target_os = "macos")]
-use crate::trust::plist_json;
-use crate::failure::Failure;
-use crate::process::Stop;
-use crate::trust::{Budget, managed_sources, read_document};
+use crate::account::trust::plist_json;
+use crate::base::failure::Failure;
+use crate::system::process::Stop;
+use crate::account::trust::{Budget, managed_sources, read_document};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio::time::Instant;
@@ -23,7 +23,7 @@ pub(super) async fn read(
     deadline: Instant,
 ) -> Result<Option<&'static str>, Failure> {
     #[cfg(debug_assertions)]
-    let fixture = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from);
+    let fixture = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from);
     #[cfg(not(debug_assertions))]
     let fixture: Option<PathBuf> = None;
     effective(profile.to_owned(), fixture, stop, deadline).await
@@ -95,7 +95,7 @@ fn choose(user: Option<&[u8]>, managed: &[Vec<u8>]) -> Option<&'static str> {
 /// The channel one document sets. None when the document or its value is not
 /// one the updater could be followed with.
 fn setting(document: &[u8]) -> Option<Option<&'static str>> {
-    let settings = crate::user_cli::screen::claude::parse(document).ok()?;
+    let settings = crate::screening::user_cli::screen::claude::parse(document).ok()?;
     match settings.get(SETTING) {
         None => Some(None),
         Some(Value::String(value)) => CHANNELS
@@ -109,12 +109,12 @@ fn setting(document: &[u8]) -> Option<Option<&'static str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::TemporaryDirectory;
+    use crate::system::platform::TemporaryDirectory;
     use std::fs;
 
     fn now(profile: &Path, fixture: &Path) -> Option<&'static str> {
-        crate::process::start_test_spawner();
-        let (_handle, stop) = crate::process::stop_channel();
+        crate::system::process::start_test_spawner();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -203,10 +203,10 @@ mod tests {
             .encode_utf16()
             .chain([0])
             .collect();
-        let text = crate::trust::registry_text(&value).unwrap();
+        let text = crate::account::trust::registry_text(&value).unwrap();
         assert_eq!(setting(text.as_bytes()), Some(Some("stable")));
-        assert_eq!(crate::trust::registry_text(&value[..value.len() - 1]), None);
-        assert_eq!(crate::trust::registry_text(&[0xd800, 0]), None);
+        assert_eq!(crate::account::trust::registry_text(&value[..value.len() - 1]), None);
+        assert_eq!(crate::account::trust::registry_text(&[0xd800, 0]), None);
     }
 
     #[test]

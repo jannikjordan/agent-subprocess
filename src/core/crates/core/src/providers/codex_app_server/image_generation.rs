@@ -7,10 +7,10 @@ use super::adapter::typed_turn_failure;
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::images::{IMAGE_PINS, Images};
 use super::rpc::RemoteError;
-use crate::artifacts::Staging;
-use crate::failure::Failure;
-use crate::image_input::Image;
-use crate::image_input::validator::{Media, OUTPUT, base64};
+use crate::run::artifacts::Staging;
+use crate::base::failure::Failure;
+use crate::run::image_input::Image;
+use crate::run::image_input::validator::{Media, OUTPUT, base64};
 use crate::providers::{Launch, codex_app_server_launch, codex_image_generation_settings};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -134,7 +134,7 @@ fn image_limit(failure: &Value) -> Option<Failure> {
     let resets_at = failure["resetsAt"].as_i64()
         // 2020 to 2100.
         .filter(|seconds| (1_577_836_800..4_102_444_800).contains(seconds))
-        .and_then(|seconds| crate::time::from_timestamp(&json!(seconds)));
+        .and_then(|seconds| crate::base::time::from_timestamp(&json!(seconds)));
     Some(tool_failure("quota_exceeded", "image_limit", "Wait for the image limit to reset.",
         "The image limit of the subscription is used up.").with_resets_at(resets_at))
 }
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn one_image_has_a_byte_limit() {
-        let folder = crate::platform::TemporaryDirectory::for_test();
+        let folder = crate::system::platform::TemporaryDirectory::for_test();
         for (bytes, accepted) in [(OUTPUT.max_bytes, true), (OUTPUT.max_bytes + 1, false)] {
             let mut route = held_turn("plus".into(), (None, None), "", "/private", folder.path(), None).route;
             // Zero bytes, encoded.
@@ -690,7 +690,7 @@ mod tests {
 
     #[test]
     fn the_images_of_a_run_share_one_byte_limit() {
-        let folder = crate::platform::TemporaryDirectory::for_test();
+        let folder = crate::system::platform::TemporaryDirectory::for_test();
         let mut route = held_turn("plus".into(), (None, None), "", "/private", folder.path(), None).route;
         route.total_bytes = MAX_TOTAL_BYTES - 3;
         let image = json!({"result":"AAAA"});

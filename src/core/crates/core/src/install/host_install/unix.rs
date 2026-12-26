@@ -8,9 +8,9 @@ use super::verify::macos_file_limit;
 #[cfg(test)]
 use super::verify::curl_can_bound_streams;
 use super::{Recipe, transport};
-use crate::failure::Failure;
-use crate::platform::{self, TemporaryDirectory};
-use crate::process::{self, Spec, Stop};
+use crate::base::failure::Failure;
+use crate::system::platform::{self, TemporaryDirectory};
+use crate::system::process::{self, Spec, Stop};
 use crate::providers::Provider;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -164,7 +164,7 @@ impl Destination {
         let home = &account.home;
         let packages = macos_packages(provider, home, stop, deadline).await?;
         if !packages.is_empty() {
-            let info = crate::operation::provider_info_for(
+            let info = crate::run::operation::provider_info_for(
                 provider,
                 None,
                 false,
@@ -176,7 +176,7 @@ impl Destination {
             process::settle_orphans(deadline).await?;
             process::check_deadline(deadline)?;
             if stop.is_set() {
-                return Err(crate::host_auth::interruption(stop));
+                return Err(crate::account::host_auth::interruption(stop));
             }
             if let Some(selected) = info.executable {
                 refuse_selected_package(&packages, &selected)?;
@@ -260,7 +260,7 @@ pub(super) fn macos_test_route() -> bool {
         // Only a dedicated debug build may exercise the real route for qualification.
         fixture().is_some()
             || (option_env!("AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL") == Some("1")
-                && crate::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_MACOS_LIVE"))
+                && crate::base::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_MACOS_LIVE"))
     }
     #[cfg(not(debug_assertions))]
     false
@@ -336,7 +336,7 @@ async fn macos_packages(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<std::collections::HashSet<PathBuf>, Failure> {
-    use crate::discovery::{Host, macos_package_candidates};
+    use crate::install::discovery::{Host, macos_package_candidates};
     use platform::Platform;
 
     let mut env = platform::environment();
@@ -426,7 +426,7 @@ pub(super) async fn prerequisites(
 
 #[cfg(test)]
 mod tests {
-    use crate::claims::LockedFile;
+    use crate::system::claims::LockedFile;
     use std::fs::TryLockError;
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};

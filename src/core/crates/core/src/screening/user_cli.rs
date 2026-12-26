@@ -3,9 +3,9 @@
 pub(crate) mod filesystem;
 pub(crate) mod screen;
 
-use crate::failure::Failure;
-use crate::platform::{self, Environment};
-use crate::process;
+use crate::base::failure::Failure;
+use crate::system::platform::{self, Environment};
+use crate::system::process;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;

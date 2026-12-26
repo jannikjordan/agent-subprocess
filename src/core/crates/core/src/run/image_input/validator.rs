@@ -1,8 +1,8 @@
 //! The validator runs in a separate contained invocation of the core.
 
 use super::{Image, MAX_ENCODED, digit, parse};
-use crate::failure::{Failure, Result};
-use crate::process::{Exit, Invocation, RecordMode, Reply, Stop, run_child_with_settlement, settle_orphans};
+use crate::base::failure::{Failure, Result};
+use crate::system::process::{Exit, Invocation, RecordMode, Reply, Stop, run_child_with_settlement, settle_orphans};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Cursor, Read};
@@ -97,7 +97,7 @@ pub(crate) async fn validate(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    cleanup: &crate::operation::RunCleanup<'_>,
+    cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<Vec<Media>> {
     let executable = std::env::current_exe().map_err(|_| failed())?;
     let argv = vec![executable.into_os_string(), if templates { TEMPLATE_FLAG } else { FLAG }.into()];
@@ -183,7 +183,7 @@ pub(crate) async fn validate_outputs(
     let argv = TEST_VALIDATOR_ARGV.try_with(Clone::clone).unwrap_or(argv);
     for image in images {
         let mut accepted = false;
-        let exit = crate::process::run_child(
+        let exit = crate::system::process::run_child(
             Invocation {
                 argv: &argv,
                 cwd,
@@ -204,7 +204,7 @@ pub(crate) async fn validate_outputs(
         if stop.is_set() {
             return Err(Failure::cancelled());
         }
-        crate::process::check_deadline(deadline)?;
+        crate::system::process::check_deadline(deadline)?;
         let finished = matches!(&exit, Ok(exit) if exit.code == 0 && exit.incomplete().is_none());
         if !finished || !accepted {
             return Err(invalid_media());

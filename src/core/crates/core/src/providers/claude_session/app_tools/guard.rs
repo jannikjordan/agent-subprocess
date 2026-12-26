@@ -10,10 +10,10 @@ use super::{
     check_mode, check_provenance, codec, configured, mismatch, same_names, server, server_error,
     status_limit, status_matches, unsupported,
 };
-use crate::failure::{Failure, Result};
-use crate::platform;
-use crate::protocol::ModelSelection;
-use crate::tool_inventory::{self, ToolInventory};
+use crate::base::failure::{Failure, Result};
+use crate::system::platform;
+use crate::wire::protocol::ModelSelection;
+use crate::rules::tool_inventory::{self, ToolInventory};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;

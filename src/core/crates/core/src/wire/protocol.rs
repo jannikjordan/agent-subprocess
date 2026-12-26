@@ -3,12 +3,12 @@
 //! The stdin reader and the stdout writer run on their own threads, so
 //! cancellation, deadlines and cleanup never wait on a stalled pipe.
 
-use crate::failure::Failure;
-use crate::process::{StopHandle, StopReason};
+use crate::base::failure::Failure;
+use crate::system::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
-use crate::reports::TaskReport;
-use crate::tool_inventory::ToolInventory;
-use crate::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, RECEIPT_BYTES, TITLE_PERMITS};
+use crate::run::reports::TaskReport;
+use crate::rules::tool_inventory::ToolInventory;
+use crate::rules::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, RECEIPT_BYTES, TITLE_PERMITS};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::run_usage::{RUN_USAGE, RunUsage};
+use crate::run::run_usage::{RUN_USAGE, RunUsage};
 
 pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
@@ -33,10 +33,10 @@ pub const FEATURES: &[&str] = &[
     "windows_install",
     "run_user_cli",
     RUN_USAGE,
-    crate::run_usage::TURN_USAGE,
-    crate::turn_limit::FEATURE,
-    crate::usage_headroom::FEATURE,
-    crate::image_input::FEATURE,
+    crate::run::run_usage::TURN_USAGE,
+    crate::rules::turn_limit::FEATURE,
+    crate::rules::usage_headroom::FEATURE,
+    crate::run::image_input::FEATURE,
     "session",
     "interactive",
     "interactive_event_credit",
@@ -46,18 +46,18 @@ pub const FEATURES: &[&str] = &[
     "agent_approvals",
     crate::providers::claude_session::app_tools::MULTI_SERVER,
     crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
-    crate::evidence::OUTPUT_SCHEMA,
-    crate::evidence::REPORTS,
-    crate::evidence::ANSWER_DELTAS,
+    crate::rules::evidence::OUTPUT_SCHEMA,
+    crate::rules::evidence::REPORTS,
+    crate::rules::evidence::ANSWER_DELTAS,
     "workspace_trust",
     "approval_policy",
     "native_tools",
     "image_generation",
     "tool_inventory",
     "app_tools",
-    crate::auth::AUTH_SOURCE,
-    crate::model_catalog::FEATURE,
-    crate::model_catalog::ALIASES,
+    crate::account::auth::AUTH_SOURCE,
+    crate::rules::model_catalog::FEATURE,
+    crate::rules::model_catalog::ALIASES,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -98,8 +98,8 @@ pub struct RunFrame {
     pub(crate) answer_deltas: bool,
     pub(crate) run_usage: bool,
     pub(crate) max_turns: Option<i32>,
-    pub(crate) usage_guard: Option<crate::usage_headroom::Guard>,
-    pub(crate) images: Vec<crate::image_input::Image>,
+    pub(crate) usage_guard: Option<crate::rules::usage_headroom::Guard>,
+    pub(crate) images: Vec<crate::run::image_input::Image>,
     pub(crate) inventory_events: bool,
     pub(crate) app_tools: Option<crate::providers::claude_session::app_tools::Config>,
     pub(crate) native_web_search: bool,
@@ -132,12 +132,12 @@ pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
     Auth(
-        crate::host_auth::Identity,
-        Option<crate::host_auth::Request>,
+        crate::account::host_auth::Identity,
+        Option<crate::account::host_auth::Request>,
     ),
-    WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
-    InstallCli(RunIdentity, Option<crate::host_install::Request>),
-    CliUpdate(RunIdentity, Option<crate::host_install::update::Request>),
+    WorkspaceTrust(RunIdentity, Option<crate::account::trust::Request>),
+    InstallCli(RunIdentity, Option<crate::install::host_install::Request>),
+    CliUpdate(RunIdentity, Option<crate::install::host_install::update::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -234,9 +234,9 @@ pub(crate) const REMOVED_ATTESTATION: &str = "host_policy_attested";
 
 /// Validate only the selection, before any opt-in payload is compiled.
 fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
-    let invalid = crate::run_rules::invalid_selector;
+    let invalid = crate::rules::run_rules::invalid_selector;
     if deadline(frame).is_err() {
-        return Some(crate::run_rules::validation_failure("deadline"));
+        return Some(crate::rules::run_rules::validation_failure("deadline"));
     }
     if frame.contains_key(REMOVED_ATTESTATION) {
         return Some(Failure::new(
@@ -256,12 +256,12 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     ) {
         return Some(invalid("permissions"));
     }
-    if frame.contains_key(crate::turn_limit::FEATURE)
+    if frame.contains_key(crate::rules::turn_limit::FEATURE)
         && frame.get("workspace_trusted").is_some_and(|value| !value.is_boolean())
     {
         return Some(Failure::new("invalid_request", "Invalid workspace_trusted. Expected a boolean."));
     }
-    let native_tool_failure = crate::run_rules::native_tool_failure(
+    let native_tool_failure = crate::rules::run_rules::native_tool_failure(
         frame.get("native_tools"),
         frame.get("artifact_dir"),
         frame
@@ -291,7 +291,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         if frame.get("workspace_trusted") != Some(&Value::Bool(true)) {
             return Some(Failure::new(
                 "invalid_request",
-                crate::run_rules::CONFIGURED_CONSENT,
+                crate::rules::run_rules::CONFIGURED_CONSENT,
             ));
         }
         if frame.get("approval_timeout_seconds").is_some_and(|x| {
@@ -300,7 +300,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         }) {
             return Some(Failure::new(
                 "invalid_request",
-                crate::run_rules::CONFIGURED_TIMEOUT,
+                crate::rules::run_rules::CONFIGURED_TIMEOUT,
             ));
         }
     }
@@ -335,7 +335,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
             .err()
             .or_else(|| {
                 (frame.get("permissions").and_then(Value::as_str) != Some("user_cli")).then(|| {
-                    Failure::new("unsupported_setting", crate::run_rules::CONFIGURED_POLICY_ROUTE)
+                    Failure::new("unsupported_setting", crate::rules::run_rules::CONFIGURED_POLICY_ROUTE)
                 })
             })
     } else {
@@ -361,7 +361,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         None
     };
     if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
-        return Some(crate::run_rules::validation_failure("retention_pair"));
+        return Some(crate::rules::run_rules::validation_failure("retention_pair"));
     }
     native_tool_failure.or(approval_failure).or(bounds_failure)
 }
@@ -380,7 +380,7 @@ fn family_selection(frame: &Map<String, Value>, provider: Provider) -> Result<Op
         return Err(());
     }
     let selector: FamilySelector = serde_json::from_str(value.get()).map_err(|_| ())?;
-    crate::model_catalog::family_token(&selector.family).then_some(Some(selector.family)).ok_or(())
+    crate::rules::model_catalog::family_token(&selector.family).then_some(Some(selector.family)).ok_or(())
 }
 
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
@@ -391,7 +391,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         || frame.contains_key("app_tools")
         || frame.contains_key("system_prompt")
         || frame.contains_key(REMOVED_ATTESTATION)
-        || frame.contains_key(crate::turn_limit::FEATURE)
+        || frame.contains_key(crate::rules::turn_limit::FEATURE)
         || frame
             .get("native_tools")
             .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
@@ -479,14 +479,14 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 Some(Value::Bool(true)) => true,
                 _ => return Err(()),
             },
-            max_turns: frame.get(crate::turn_limit::FEATURE).map(|value| {
-                value.as_str().and_then(crate::exact_json::Decimal::read)
-                    .and_then(crate::exact_json::Decimal::as_i64)
+            max_turns: frame.get(crate::rules::turn_limit::FEATURE).map(|value| {
+                value.as_str().and_then(crate::base::exact_json::Decimal::read)
+                    .and_then(crate::base::exact_json::Decimal::as_i64)
                     .and_then(|turns| i32::try_from(turns).ok())
                     .filter(|&turns| turns > 0).ok_or(())
             }).transpose()?,
-            usage_guard: crate::usage_headroom::Guard::parse(frame.get("max_used_percent"), frame.get("on_unavailable"))?,
-            images: crate::image_input::parse(frame.get("images"))?,
+            usage_guard: crate::rules::usage_headroom::Guard::parse(frame.get("max_used_percent"), frame.get("on_unavailable"))?,
+            images: crate::run::image_input::parse(frame.get("images"))?,
             native_web_search: frame
                 .get("native_tools")
                 .and_then(Value::as_array)
@@ -716,7 +716,7 @@ impl<'de> Visitor<'de> for Members<'_> {
                             PayloadFormat::Decoded => {
                                 serde_json::from_str(raw.get()).unwrap_or(Value::Null)
                             }
-                            PayloadFormat::Raw => crate::exact_json::raw_text(raw),
+                            PayloadFormat::Raw => crate::base::exact_json::raw_text(raw),
                         }
                     }
                 }
@@ -896,7 +896,7 @@ const RUN: &[Field] = &[
     raw_payload("reports"),
     payload("answer_deltas"),
     payload(RUN_USAGE),
-    raw_payload(crate::turn_limit::FEATURE),
+    raw_payload(crate::rules::turn_limit::FEATURE),
     raw_payload("max_used_percent"),
     consent("on_unavailable"),
     raw_payload("images"),
@@ -937,7 +937,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
             || presence.contains_key("system_prompt")
             || presence.contains_key(REMOVED_ATTESTATION)
             || presence.contains_key("workspace_trusted")
-            || presence.contains_key(crate::turn_limit::FEATURE)
+            || presence.contains_key(crate::rules::turn_limit::FEATURE)
             || presence.contains_key("native_tools")
             || presence.contains_key("artifact_dir")
             || presence.contains_key("approval_policy")
@@ -993,11 +993,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
                 return Inbound::Invalid;
             }
             header
-                .and_then(crate::host_auth::Identity::parse)
+                .and_then(crate::account::host_auth::Identity::parse)
                 .map_or(Inbound::Invalid, |id| {
                     let request =
                         crate::providers::parse_object(text, &crate::providers::Shape::Unique)
-                            .and_then(|frame| crate::host_auth::Request::parse(&id, frame));
+                            .and_then(|frame| crate::account::host_auth::Request::parse(&id, frame));
                     Inbound::Auth(id, request)
                 })
         }
@@ -1228,8 +1228,8 @@ enum Pending {
     Session(Value, SessionCapacity),
     Auth(
         Value,
-        crate::host_auth::Progress,
-        crate::process::Stop,
+        crate::account::host_auth::Progress,
+        crate::system::process::Stop,
         Instant,
     ),
     Event(RunEvent),
@@ -1339,14 +1339,14 @@ pub(crate) struct RunResult {
     pub(crate) resolved_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
-    pub(crate) auth_source: Option<crate::auth::AuthSource>,
+    pub(crate) auth_source: Option<crate::account::auth::AuthSource>,
     pub(crate) partial_text: Option<String>,
-    pub(crate) usage_readings: Vec<crate::auth::Window>,
+    pub(crate) usage_readings: Vec<crate::account::auth::Window>,
     pub(crate) image_cleanup_error: Option<&'static str>,
     pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
-    pub(crate) artifacts: Vec<crate::artifacts::Artifact>,
+    pub(crate) artifacts: Vec<crate::run::artifacts::Artifact>,
 }
 
 impl Serialize for RunResult {
@@ -1357,8 +1357,8 @@ impl Serialize for RunResult {
             result.serialize_entry("artifacts", &self.artifacts)?;
         }
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
-        if let Some(source) = crate::auth::result_source(self.auth_source, error_code) {
-            result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
+        if let Some(source) = crate::account::auth::result_source(self.auth_source, error_code) {
+            result.serialize_entry(crate::account::auth::AUTH_SOURCE, &source)?;
         }
         if let Some(model) = &self.resolved_model {
             result.serialize_entry("resolved_model", model)?;
@@ -1377,11 +1377,11 @@ impl Serialize for RunResult {
             result.serialize_entry("usage_summary", &summary)?;
         }
         if let Some(partial_text) = &self.partial_text {
-            result.serialize_entry("limits_hit", &[crate::turn_limit::FEATURE])?;
+            result.serialize_entry("limits_hit", &[crate::rules::turn_limit::FEATURE])?;
             result.serialize_entry("partial_text", partial_text)?;
         }
         if !self.usage_readings.is_empty() {
-            let readings: Vec<_> = self.usage_readings.iter().map(crate::auth::Window::to_json).collect();
+            let readings: Vec<_> = self.usage_readings.iter().map(crate::account::auth::Window::to_json).collect();
             result.serialize_entry("usage_readings", &readings)?;
         }
         if let Some(reason) = self.image_cleanup_error {
@@ -1976,15 +1976,15 @@ impl Writer {
     pub(crate) fn auth_event(
         &self,
         identity: Value,
-        progress: crate::host_auth::Progress,
-        stop: crate::process::Stop,
+        progress: crate::account::host_auth::Progress,
+        stop: crate::system::process::Stop,
         deadline: Instant,
     ) -> bool {
         let mut delivered = false;
         self.with_queue(|queue| {
             if !queue.full()
                 && !queue.output_closed
-                && (matches!(progress, crate::host_auth::Progress::Gui)
+                && (matches!(progress, crate::account::host_auth::Progress::Gui)
                     || !stop.is_set() && Instant::now() < deadline)
             {
                 queue
@@ -2058,7 +2058,7 @@ fn write_frames(
     let mut sequence = 0u64;
     let mut undelivered_auth = None;
     #[cfg(debug_assertions)]
-    let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
+    let mut frame_gate = crate::base::hooks::get(crate::base::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
         let (frame, last) = {
             let mut queue = lock
@@ -2110,7 +2110,7 @@ fn write_frames(
             (Some(Pending::Auth(identity, progress, stop, deadline)), _) => {
                 if progress.is_challenge() {
                     undelivered_auth = if stop.is_set() {
-                        Some(crate::host_auth::interruption(&stop))
+                        Some(crate::account::host_auth::interruption(&stop))
                     } else if Instant::now() >= deadline {
                         Some(progress.timeout_failure())
                     } else {
@@ -2188,7 +2188,7 @@ fn write_frames(
                 if let (Some(error), Finished::Other(frame)) = (undelivered_auth, &mut finished)
                     && frame["auth"]["outcome"] == "succeeded"
                 {
-                    crate::host_auth::set_outcome(&mut frame["auth"], Some(error));
+                    crate::account::host_auth::set_outcome(&mut frame["auth"], Some(error));
                 }
                 let _ = write_line(output, &finished);
                 return;
@@ -2217,7 +2217,7 @@ fn after_writer_start(started: bool, gate: &mut Option<std::path::PathBuf>) -> b
     !started
         || gate
             .take()
-            .is_none_or(|directory| crate::hooks::writer_gate(&directory).is_ok())
+            .is_none_or(|directory| crate::base::hooks::writer_gate(&directory).is_ok())
 }
 
 fn write_line(output: &mut impl Write, frame: &impl Serialize) -> io::Result<()> {
@@ -2282,7 +2282,7 @@ mod tests {
         }
     }
 
-    use crate::exact_json::{Payload, ReadError};
+    use crate::base::exact_json::{Payload, ReadError};
 
     #[test]
     fn native_tools_refuse_configured_runs_and_resume_in_the_wire_selector() {
@@ -2710,14 +2710,14 @@ mod tests {
     #[test]
     fn session_queue_policy_matches_the_wire_contract() {
         let runner: Value =
-            serde_json::from_str(include_str!("../../../../../tests/conformance/runner.json"))
+            serde_json::from_str(include_str!("../../../../../../tests/conformance/runner.json"))
                 .unwrap();
         assert_eq!(
             runner["close_grace_seconds"].as_f64(),
             Some(crate::session::CLOSE_GRACE.as_secs_f64())
         );
         let schema: Value = serde_json::from_str(include_str!(
-            "../../../../protocol/schema/session-event.schema.json"
+            "../../../../../protocol/schema/session-event.schema.json"
         ))
         .unwrap();
         let statuses = [

@@ -3,8 +3,8 @@
 //! so the recorded requests show what Codex received.
 
 use super::*;
-use crate::image_input::{Image, TEST_ACCEPTANCE_LIMIT, validator::TEST_VALIDATOR_ARGV};
-use crate::operation::TEST_IMAGE_ROUTE;
+use crate::run::image_input::{Image, TEST_ACCEPTANCE_LIMIT, validator::TEST_VALIDATOR_ARGV};
+use crate::run::operation::TEST_IMAGE_ROUTE;
 use std::sync::{Arc, Mutex};
 
 #[path = "codex_generation_tests.rs"]
@@ -723,7 +723,7 @@ async fn codex_images_exclude_every_other_route() {
 
 #[tokio::test]
 async fn codex_images_stay_closed_without_a_verified_row() {
-    use crate::run_rules::{TEST_ADMISSION_ROUTES, table::ADMISSION_ROUTES};
+    use crate::rules::run_rules::{TEST_ADMISSION_ROUTES, table::ADMISSION_ROUTES};
     let edited = |minimum: Option<Option<[u32; 3]>>| -> Vec<_> {
         ADMISSION_ROUTES.iter().copied().filter_map(|mut row| {
             if (row.0, row.1) == ("image_input", "codex") {

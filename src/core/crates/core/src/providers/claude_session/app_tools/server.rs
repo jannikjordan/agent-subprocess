@@ -2,9 +2,9 @@
 
 use super::fence::{Fence, Revoked};
 use super::{Events, ServerConfig, ToolEvent, app_failure};
-use crate::failure::{Failure, Result};
+use crate::base::failure::{Failure, Result};
 use crate::session::transport::{Input, Reader, poll_frame};
-use crate::tool_inventory::label;
+use crate::rules::tool_inventory::label;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;

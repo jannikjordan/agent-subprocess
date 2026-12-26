@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
-    platform::TemporaryDirectory,
-    process::stop_channel,
-    protocol::{self, Writer},
+    system::platform::TemporaryDirectory,
+    system::process::stop_channel,
+    wire::protocol::{self, Writer},
 };
 use std::{
     cell::RefCell,
@@ -72,7 +72,7 @@ impl Fixture {
         let profile = base.join("profile");
         fs::create_dir(&workspace).unwrap();
         // Make a private synthetic profile before opening its sidecar.
-        crate::claims::Namespace::new()
+        crate::system::claims::Namespace::new()
             .unwrap()
             .create_directory(&profile)
             .unwrap();
@@ -811,7 +811,7 @@ async fn shared_trust_frames_match_schema_and_keep_refused_store_intact() {
     let dir = TemporaryDirectory::new().unwrap();
     let base = dir.path();
     let case: Value = serde_json::from_str(include_str!(
-        "../../../../../../tests/conformance/workspace-trust.json"
+        "../../../../../../../tests/conformance/workspace-trust.json"
     ))
     .unwrap();
     let f = Fixture::new(base);

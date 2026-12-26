@@ -8,7 +8,7 @@
 #[rustfmt::skip]
 pub(crate) mod table;
 
-use crate::failure::Failure;
+use crate::base::failure::Failure;
 pub(crate) use table::{
     AUTH_PLANS, CONFIGURED_CONSENT, CONFIGURED_POLICY_ROUTE, CONFIGURED_SHAPE, CONFIGURED_TIMEOUT,
     CONFIGURED_UNAVAILABLE, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, EVIDENCE,
@@ -127,7 +127,7 @@ pub(crate) fn native_tool_failure(
             ),
         );
     }
-    let platform = crate::platform::current()
+    let platform = crate::system::platform::current()
         .map(|platform| platform.name())
         .unwrap_or_default();
     let (tool, providers) = selected.into_iter().find(|(tool, _)| {
@@ -822,8 +822,8 @@ mod tests {
 
     #[test]
     fn the_generated_table_matches_the_core_vocabulary() {
-        use crate::evidence::{Retention, RunOptIn};
-        use crate::platform::Platform;
+        use crate::rules::evidence::{Retention, RunOptIn};
+        use crate::system::platform::Platform;
         use crate::providers::{Permission, Provider};
         let features: Vec<&str> = table::FEATURES.iter().map(|feature| feature.name).collect();
         assert_eq!(features, RunOptIn::ALL.map(RunOptIn::name));
@@ -894,7 +894,7 @@ mod policy_disabled_tests {
                         ),
                         expected
                     );
-                    if os == crate::platform::current().unwrap().name() {
+                    if os == crate::system::platform::current().unwrap().name() {
                         let failure = crate::session::approval::check_policy(
                             Some(&serde_json::json!("auto_approve")),
                             "run",

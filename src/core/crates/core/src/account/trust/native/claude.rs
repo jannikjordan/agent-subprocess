@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 mod replace;
 #[cfg(windows)]
 #[path = "claude/replace_windows.rs"]
-pub(in crate::trust) mod replace;
+pub(in crate::account::trust) mod replace;
 
 mod policy;
 pub(crate) use policy::{Budget, managed_sources, read_document};
@@ -107,7 +107,7 @@ struct Document<'a> {
 
 impl<'a> Document<'a> {
     fn parse(source: &'a str, workspace: &'a Path) -> Result<Self> {
-        if source.len() > crate::user_cli::screen::MAX_FILE {
+        if source.len() > crate::screening::user_cli::screen::MAX_FILE {
             return Err(SIZE);
         }
         let doc: &RawValue = serde_json::from_str(source).map_err(|_| CONFIG)?;
@@ -435,8 +435,8 @@ mod tests {
         use std::fs;
 
         process::start_test_spawner();
-        let root = crate::platform::TemporaryDirectory::new().unwrap();
-        let base = crate::platform::resolve(root.path()).unwrap();
+        let root = crate::system::platform::TemporaryDirectory::new().unwrap();
+        let base = crate::system::platform::resolve(root.path()).unwrap();
         let (workspace, profile) = (base.join("workspace"), base.join("profile"));
         for directory in [&workspace, &profile, &base.join("managed-preferences")] {
             fs::create_dir(directory).unwrap();
@@ -451,7 +451,7 @@ mod tests {
             // Any ordinary file stands for the installed CLI, which is not run.
             argv: vec![base.join("managed-preferences/com.anthropic.claudecode.plist").into()],
             env: Vec::new(),
-            neutral: crate::platform::TemporaryDirectory::new().unwrap(),
+            neutral: crate::system::platform::TemporaryDirectory::new().unwrap(),
             banner: b"probed".to_vec(),
         };
         let paths = Paths::new(&workspace, &base, profile.clone(), ".claude.json").unwrap();

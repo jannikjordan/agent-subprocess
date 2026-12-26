@@ -619,7 +619,7 @@ fn create_unique_directory<T>(
 }
 
 #[cfg(test)]
-#[path = "../tests/common/workspace.rs"]
+#[path = "../../tests/common/workspace.rs"]
 mod test_workspace;
 
 impl TemporaryDirectory {

@@ -1,6 +1,6 @@
 use super::approvals;
-use crate::failure::Result;
-use crate::protocol::is_wire_id;
+use crate::base::failure::Result;
+use crate::wire::protocol::is_wire_id;
 use crate::providers::session_events::{
     self, DATA, IdHistory, TextPrefix, deltas, emit, file_changes, text_field, tool, tool_text,
 };

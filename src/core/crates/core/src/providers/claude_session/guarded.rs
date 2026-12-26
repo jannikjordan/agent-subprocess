@@ -7,12 +7,12 @@
 //! readings are unavailable. Nothing read here reaches events, errors or logs.
 
 use super::images::{line, user};
-use crate::auth::Window;
-use crate::auth::guard::{claude_readings, probe_failed, strict_record};
-use crate::auth::unverified;
-use crate::failure::Failure;
-use crate::process::{InputGate, MAX_RECORD, Prepared, Reply, Stop, bounded_fs, check_deadline};
-use crate::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
+use crate::account::auth::Window;
+use crate::account::auth::guard::{claude_readings, probe_failed, strict_record};
+use crate::account::auth::unverified;
+use crate::base::failure::Failure;
+use crate::system::process::{InputGate, MAX_RECORD, Prepared, Reply, Stop, bounded_fs, check_deadline};
+use crate::rules::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -149,7 +149,7 @@ impl Policy {
         sent: Clock,
         reported: Vec<Window>,
         verified: &AtomicBool,
-    ) -> crate::failure::Result<Snapshot> {
+    ) -> crate::base::failure::Result<Snapshot> {
         let wanted = reported.iter().any(|window| {
             self.route.covers(window.kind) && self.guard.threshold(window.kind).is_some()
         });
@@ -303,7 +303,7 @@ impl GuardedTurn {
             phase.compare_exchange(HELD, RELEASED, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| probe_failed())?;
             let gate: InputGate = Box::new(move || policy.admit(&snapshot));
-            Ok(crate::process::Released { data: prompt, gate, delivered: Box::new(on_delivery) })
+            Ok(crate::system::process::Released { data: prompt, gate, delivered: Box::new(on_delivery) })
         }))
     }
 
@@ -345,7 +345,7 @@ impl GuardedTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::LimitKind;
+    use crate::account::auth::LimitKind;
 
     const RESET: &str = "2030-01-01T00:00:00Z";
 
@@ -373,7 +373,7 @@ mod tests {
 
     fn weekly(used_percent: f64) -> Vec<Window> {
         vec![Window { kind: LimitKind::Weekly, used_percent, resets_at: Some(
-            crate::time::from_iso(&json!(RESET)).unwrap()) }]
+            crate::base::time::from_iso(&json!(RESET)).unwrap()) }]
     }
 
     #[test]
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn an_oversized_state_file_is_not_parsed() {
-        let root = crate::platform::TemporaryDirectory::for_test();
+        let root = crate::system::platform::TemporaryDirectory::for_test();
         let path = root.path().join("state.json");
         std::fs::write(&path, state().to_string()).unwrap();
         assert!(State::load(&path).names(&login()));

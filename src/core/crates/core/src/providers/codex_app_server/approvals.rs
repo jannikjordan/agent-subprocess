@@ -40,7 +40,7 @@ pub(super) fn cap_permission_request(message: &mut Message) {
         let id = |field: &str| {
             params[field]
                 .as_str()
-                .filter(|id| crate::protocol::is_wire_id(id))
+                .filter(|id| crate::wire::protocol::is_wire_id(id))
         };
         *params = json!({"threadId":id("threadId"),"turnId":id("turnId"),
             "itemId":id("itemId"),"truncated":true});
@@ -333,7 +333,7 @@ fn command_action(params: &Value) -> Option<Value> {
             | "cwd" => true,
             "startedAtMs" => value.is_i64(),
             "approvalId" => {
-                value.is_null() || value.as_str().is_some_and(crate::protocol::is_wire_id)
+                value.is_null() || value.as_str().is_some_and(crate::wire::protocol::is_wire_id)
             }
             "additionalPermissions" => value.is_null(),
             "reason" => nullable_string(value),

@@ -2,13 +2,13 @@
 
 use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
 use super::{channel, claim, offer_manual_route, report_error, settled, transport};
-use crate::compat::{self, HelpCache, Installation};
-use crate::discovery;
-use crate::failure::Failure;
-use crate::platform::{self, Environment, TemporaryDirectory};
-use crate::process::{self, Spec, Stop};
+use crate::install::compat::{self, HelpCache, Installation};
+use crate::install::discovery;
+use crate::base::failure::Failure;
+use crate::system::platform::{self, Environment, TemporaryDirectory};
+use crate::system::process::{self, Spec, Stop};
 use crate::providers::Provider;
-use crate::{operation, protocol};
+use crate::{run::operation, wire::protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
@@ -292,7 +292,7 @@ impl Operation<'_> {
 
     fn check_running(&self) -> Result<(), Failure> {
         if self.stop.is_set() {
-            return Err(crate::host_auth::interruption(self.stop));
+            return Err(crate::account::host_auth::interruption(self.stop));
         }
         process::check_deadline(self.deadline)
     }
@@ -341,7 +341,7 @@ impl Operation<'_> {
                 });
             }
         }
-        Err(crate::failure::os_failure(
+        Err(crate::base::failure::os_failure(
             &std::io::ErrorKind::NotFound.into(),
         ))
     }
@@ -458,7 +458,7 @@ fn claude_version(text: &str) -> Option<String> {
 
 /// The Codex channel names one release tag, `rust-vX.Y.Z`.
 fn codex_version(body: &[u8]) -> Option<String> {
-    let latest = crate::user_cli::screen::claude::parse(body).ok()?;
+    let latest = crate::screening::user_cli::screen::claude::parse(body).ok()?;
     let version = latest.get("tag_name")?.as_str()?.strip_prefix("rust-v")?;
     compat::is_release(version).then(|| version.to_owned())
 }

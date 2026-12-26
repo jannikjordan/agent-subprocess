@@ -6,8 +6,8 @@
 //! conformance suite can simulate any platform layout.
 
 #[cfg(debug_assertions)]
-use crate::hooks;
-use crate::platform::{self, Environment, Platform};
+use crate::base::hooks;
+use crate::system::platform::{self, Environment, Platform};
 use crate::providers::Provider;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};

@@ -1,5 +1,5 @@
-use crate::failure::Failure;
-use crate::process::{self, Invocation, Reply, Stop};
+use crate::base::failure::Failure;
+use crate::system::process::{self, Invocation, Reply, Stop};
 use crate::providers::{Shape, parse_value};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -74,7 +74,7 @@ async fn active(
         cwd,
         input: Vec::new(),
         interactive: false,
-        records: crate::process::RecordMode::Text,
+        records: crate::system::process::RecordMode::Text,
         label: hook_label!("claude-agents"),
     };
     let output = Mutex::new(Vec::new());

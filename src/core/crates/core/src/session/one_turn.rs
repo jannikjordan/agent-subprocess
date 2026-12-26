@@ -1,10 +1,10 @@
 //! Configured one-turn driver, sharing interactive approval dispatch and native adapters.
 
 use super::*;
-use crate::protocol::{RunEvent, RunFrame, RunResult};
+use crate::wire::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
-use crate::run_usage::UsageObservation;
-use crate::user_cli::screen::{self, Screen};
+use crate::run::run_usage::UsageObservation;
+use crate::screening::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ const FIXTURE_BUDGET: Duration = Duration::from_secs(120);
 #[cfg(test)]
 pub(crate) struct Fixture {
     pub home: PathBuf,
-    pub environment: crate::platform::Environment,
+    pub environment: crate::system::platform::Environment,
     pub adapter: PathBuf,
     pub workspace_trusted: bool,
     pub managed: crate::providers::claude_session::configured::Sources,
@@ -74,11 +74,11 @@ pub(super) fn codex_drain_deadline(now: Instant) -> Option<Instant> {
     }
     if close_diagnostic().is_none() {
         // Leave the run deadline to the enclosing cancellation guard.
-        return Some(now + crate::process::CODEX_ONE_TURN_CLOSE + CLOSE_GRACE);
+        return Some(now + crate::system::process::CODEX_ONE_TURN_CLOSE + CLOSE_GRACE);
     }
     // Let the worker publish its verdict before the session's drain ends.
     Some(STATE.with(|state| {
-        (now + crate::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE)
+        (now + crate::system::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE)
             .min(state.borrow().deadline)
     }))
 }
@@ -88,9 +88,9 @@ struct State {
     answer_deltas: bool,
     collect_usage: bool,
     native_adapter: bool,
-    auth_source: Option<crate::auth::AuthSource>,
+    auth_source: Option<crate::account::auth::AuthSource>,
     inventory_events: bool,
-    tool_inventory: Option<crate::tool_inventory::ToolInventory>,
+    tool_inventory: Option<crate::rules::tool_inventory::ToolInventory>,
     usage: Option<UsageObservation>,
     prompt: Option<String>,
     deadline: Instant,
@@ -104,13 +104,13 @@ struct State {
     close_confirmed: bool,
     interrupted: bool,
     failure: Option<Failure>,
-    environment: crate::platform::Environment,
+    environment: crate::system::platform::Environment,
     policy: Option<crate::providers::claude_session::configured::Policy>,
 }
 
 impl State {
     fn record_failure(&mut self, failure: &Failure) {
-        if crate::auth::invalidates_source(failure.code) {
+        if crate::account::auth::invalidates_source(failure.code) {
             self.auth_source = None;
         }
         self.failure.get_or_insert_with(|| failure.clone());
@@ -139,7 +139,7 @@ impl State {
             interrupted: false,
             failure: None,
             policy: None,
-            environment: crate::platform::Environment::default(),
+            environment: crate::system::platform::Environment::default(),
         }
     }
 }
@@ -253,7 +253,7 @@ pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
 }
 
 /// Retain the native reading even when presentation frames overflow.
-pub(super) fn tool_inventory(writer: &Writer, inventory: crate::tool_inventory::ToolInventory) {
+pub(super) fn tool_inventory(writer: &Writer, inventory: crate::rules::tool_inventory::ToolInventory) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.inventory_events && state.tool_inventory.as_ref() != Some(&inventory) {
@@ -287,7 +287,7 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                     && state.failure.is_none()
                     && frame["data"]["state"] == "attested"
                 {
-                    state.auth_source = Some(crate::auth::AuthSource::Subscription);
+                    state.auth_source = Some(crate::account::auth::AuthSource::Subscription);
                 }
             }
             Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
@@ -296,14 +296,14 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                     return false;
                 };
                 let final_answer = kind == "answer_snapshot" && frame["data"]["final"] == true;
-                let limit = crate::operation::MAX_ANSWER_BYTES;
+                let limit = crate::run::operation::MAX_ANSWER_BYTES;
                 // A final reconciliation replaces streamed previews, which have their own budget.
                 let remaining = if final_answer {
                     limit
                 } else {
                     limit - state.bytes
                 };
-                if let Err(failure) = crate::operation::check_answer_bytes(text.len(), remaining) {
+                if let Err(failure) = crate::run::operation::check_answer_bytes(text.len(), remaining) {
                     state.record_failure(&failure);
                     return false;
                 }
@@ -372,10 +372,10 @@ pub(super) fn complete(failure: Option<&Failure>) -> bool {
 /// Capture owned child inputs before the scripted adapter starts its task.
 #[cfg(test)]
 pub(super) struct Child {
-    spec: crate::process::Spec,
+    spec: crate::system::process::Spec,
     deadline: Instant,
     screen: Arc<Screen>,
-    environment: crate::platform::Environment,
+    environment: crate::system::platform::Environment,
 }
 
 #[cfg(test)]
@@ -392,7 +392,7 @@ pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
     argv.push("exec".into());
     let deadline = STATE.with(|state| state.borrow().deadline);
     Some(Child {
-        spec: crate::process::Spec {
+        spec: crate::system::process::Spec {
             argv,
             cwd: PathBuf::from(&request.cwd),
             env: request.environment.clone(),
@@ -409,13 +409,13 @@ pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
 #[cfg(test)]
 pub(super) struct Native {
     task: Arc<Mutex<Option<JoinHandle<Result<()>>>>>,
-    cancel: crate::process::StopHandle,
+    cancel: crate::system::process::StopHandle,
     stop: Stop,
 }
 #[cfg(test)]
 impl Native {
     pub fn new() -> Self {
-        let (cancel, stop) = crate::process::stop_channel();
+        let (cancel, stop) = crate::system::process::stop_channel();
         Self {
             task: Arc::new(Mutex::new(None)),
             cancel,
@@ -495,10 +495,10 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
         return Err(cancelled());
     }
     let Child { spec, deadline, .. } = child;
-    crate::process::CHECK_RUN_ARGUMENTS
+    crate::system::process::CHECK_RUN_ARGUMENTS
         .scope(
             (),
-            crate::process::with_one_turn_child(
+            crate::system::process::with_one_turn_child(
                 spec,
                 stop,
                 deadline,
@@ -534,14 +534,14 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
             ),
         )
         .await
-        .map_err(crate::failure::Error::into_failure)
+        .map_err(crate::base::failure::Error::into_failure)
 }
 
 fn configured_run_environment(
-    source: &crate::platform::Environment,
+    source: &crate::system::platform::Environment,
     provider: Provider,
-) -> Result<crate::platform::Environment> {
-    let mut environment = crate::auth::configured_environment(source)?;
+) -> Result<crate::system::platform::Environment> {
+    let mut environment = crate::account::auth::configured_environment(source)?;
     if provider == Provider::Claude {
         for name in ["ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE"] {
             if let Some(value) = source.get(std::ffi::OsStr::new(name)) {
@@ -554,11 +554,11 @@ fn configured_run_environment(
 
 /// The single screening seam for configured runs, before any provider help, version,
 /// account or inference child. Fixtures isolate the Codex system root under home.
-fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platform::Environment)> {
+fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::system::platform::Environment)> {
     let environment =
-        configured_run_environment(&crate::platform::environment(), request.provider)?;
-    let home = crate::platform::home_directory().ok_or_else(invalid)?;
-    let system = screen::codex::system_root(crate::operation::check_platform()?)?;
+        configured_run_environment(&crate::system::platform::environment(), request.provider)?;
+    let home = crate::system::platform::home_directory().ok_or_else(invalid)?;
+    let system = screen::codex::system_root(crate::run::operation::check_platform()?)?;
     #[cfg(test)]
     let (environment, home, system) = FIXTURE
         .try_with(|f| (f.environment.clone(), f.home.clone(), f.home.join("system")))
@@ -605,7 +605,7 @@ pub(crate) async fn run(
     let result = STATE.scope(state, async {
         let diagnostic = close_diagnostic().is_some();
         let execution = async {
-            crate::process::check_deadline(deadline)?;
+            crate::system::process::check_deadline(deadline)?;
             if stop.is_set() { return Err(cancelled()); }
             let consent = request.workspace_trusted;
             #[cfg(test)]
@@ -616,17 +616,17 @@ pub(crate) async fn run(
                 return Err((**failure).clone());
             }
             if request.max_turns.is_some() {
-                return Err(crate::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
+                return Err(crate::rules::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
             }
             let route = crate::providers::RunLaunch::select(&request, consent)?;
-            if !crate::evidence::configured(request.provider, crate::operation::check_platform()?) {
-                return Err(Failure::new("unsupported_setting", crate::evidence::CONFIGURED_UNAVAILABLE));
+            if !crate::rules::evidence::configured(request.provider, crate::run::operation::check_platform()?) {
+                return Err(Failure::new("unsupported_setting", crate::rules::evidence::CONFIGURED_UNAVAILABLE));
             }
             if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
             if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
                 return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
             }
-            crate::operation::check_executable(request.executable.as_deref())?;
+            crate::run::operation::check_executable(request.executable.as_deref())?;
             // This happens before adapter preparation, including help/version and account probes.
             let (mut screen, environment) = screen(&request, deadline)?;
             // The managed-model guard belongs to the Claude configured adapter only.
@@ -661,9 +661,9 @@ pub(crate) async fn run(
             if let Some(argv) = &request.executable { frame.insert("executable".into(), json!(argv)); }
             if let Some(model) = &request.selection.model { frame.insert("model".into(), json!(model)); }
             if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }
-            let (cancel, local_stop) = crate::process::stop_channel();
+            let (cancel, local_stop) = crate::system::process::stop_channel();
             // Keep the session driver's large parser future off the caller's stack.
-            let operation = Box::pin(crate::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start)));
+            let operation = Box::pin(crate::system::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start)));
             tokio::pin!(operation);
             let failure = tokio::select! {
                 biased;
@@ -680,7 +680,7 @@ pub(crate) async fn run(
             screen.check_async(environment).await?;
             Ok(())
         }.await;
-        let cleanup = crate::process::settle_orphans(deadline).await;
+        let cleanup = crate::system::process::settle_orphans(deadline).await;
         let execution = execution.and(cleanup);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
@@ -711,7 +711,7 @@ pub(crate) async fn run(
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
                 error: failure.map(|f| {
-                    if f.code == "limit_unsupported" || crate::model_catalog::is_error(f.code) {
+                    if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
                         return f.to_json();
                     }
                     let mut error = json!({"code": f.code, "message": f.message});

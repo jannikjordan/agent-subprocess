@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
-    discovery,
-    platform::TemporaryDirectory,
-    process,
-    user_cli::filesystem::{identity, open},
+    install::discovery,
+    system::platform::TemporaryDirectory,
+    system::process,
+    screening::user_cli::filesystem::{identity, open},
 };
 use std::ffi::OsString;
 
@@ -27,7 +27,7 @@ impl Launch {
         let executable = Path::new(&self.argv[0]);
         let file = open(executable).map_err(|_| DRIFT)?;
         let metadata = file.metadata().map_err(|_| DRIFT)?;
-        if !metadata.is_file() || crate::user_cli::filesystem::alias(&metadata) {
+        if !metadata.is_file() || crate::screening::user_cli::filesystem::alias(&metadata) {
             return Err(DRIFT);
         }
         let modified = metadata.modified().map_err(|_| DRIFT)?;
@@ -93,7 +93,7 @@ pub(super) async fn run(
     } else {
         vec![executable.into_os_string()]
     };
-    let env = crate::auth::configured_environment(&platform::environment())
+    let env = crate::account::auth::configured_environment(&platform::environment())
         .map_err(|_| UNQUALIFIED)?
         .into_iter()
         .collect::<Vec<_>>();
@@ -155,7 +155,7 @@ fn check_neutral(provider: Provider, paths: &Paths, neutral: &Path) -> Result<()
         // The default Claude profile root is the home directory. The store
         // itself is a file, and Claude's settings are in a separate directory.
         Provider::Claude => platform::simplify(
-            crate::user_cli::filesystem::resolve_nearest(&paths.settings)
+            crate::screening::user_cli::filesystem::resolve_nearest(&paths.settings)
                 .map_err(|_| {
                     neutral_problem(
                         "Could not resolve the Claude settings directory for the provider version check.",
@@ -225,7 +225,7 @@ fn contains(directory: &Path, path: &Path) -> bool {
 
 #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
 fn fixture_root(request: &Request, executable: &Path) -> Option<PathBuf> {
-    use crate::hooks;
+    use crate::base::hooks;
     let root = PathBuf::from(hooks::get(hooks::CONFINE)?);
     let allowed = hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI")?;
     let [_, script] = request.executable.as_deref()? else {
@@ -247,7 +247,7 @@ async fn version(
         return Ok(());
     }
     let before = launch.installation()?;
-    let installation = crate::compat::Installation::new(
+    let installation = crate::install::compat::Installation::new(
         provider,
         launch.argv.clone(),
         launch.neutral.path(),

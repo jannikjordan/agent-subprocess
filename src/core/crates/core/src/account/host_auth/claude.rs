@@ -1,11 +1,11 @@
 //! Claude authentication delegates sign-in to the native CLI.
 
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status};
-use crate::auth::{self, ClaudeAccount};
-use crate::claims::{self, Store};
-use crate::failure::{Failure, Result};
-use crate::operation::{self, ProviderInfo};
-use crate::process::{self, AuthProgress, Spec, Stop};
+use crate::account::auth::{self, ClaudeAccount};
+use crate::system::claims::{self, Store};
+use crate::base::failure::{Failure, Result};
+use crate::run::operation::{self, ProviderInfo};
+use crate::system::process::{self, AuthProgress, Spec, Stop};
 use crate::providers::Provider;
 use serde_json::json;
 use std::ffi::OsString;
@@ -61,7 +61,7 @@ fn caller_has_graphic_session() -> bool {
     }
 
     #[cfg(debug_assertions)]
-    if crate::hooks::enabled(crate::hooks::AUTH_HEADLESS) {
+    if crate::base::hooks::enabled(crate::base::hooks::AUTH_HEADLESS) {
         return false;
     }
     // Query the caller's login session even if another user owns the console.
@@ -93,7 +93,7 @@ fn failed() -> Failure {
 }
 
 struct Context {
-    directory: crate::platform::TemporaryDirectory,
+    directory: crate::system::platform::TemporaryDirectory,
     store: Store,
     env: Vec<(OsString, OsString)>,
 }
@@ -130,7 +130,7 @@ impl Context {
                         && std::fs::symlink_metadata(&home)
                             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                     {
-                        crate::platform::create_private_directory(&home)
+                        crate::system::platform::create_private_directory(&home)
                             .or_else(|error| {
                                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                                     Ok(())
@@ -231,7 +231,7 @@ impl Bound<'_> {
             ClaudeAccount::Eligible(plan) => Snapshot {
                 status: Status::Eligible,
                 auth_source,
-                plan: crate::run_rules::AUTH_PLANS
+                plan: crate::rules::run_rules::AUTH_PLANS
                     .iter()
                     .copied()
                     .find(|known| *known == plan),
@@ -358,7 +358,7 @@ pub(super) async fn execute(
                 progress,
             )
             .await;
-            if matches!(&result, Err(crate::failure::Error::Fail(failure))
+            if matches!(&result, Err(crate::base::failure::Error::Fail(failure))
                 if failure.message == process::AUTH_VERIFICATION_UNSAFE)
             {
                 return result;
@@ -406,7 +406,7 @@ impl Bound<'_> {
             },
         )
         .await;
-        if result.as_ref().err().and_then(crate::failure::Error::code)
+        if result.as_ref().err().and_then(crate::base::failure::Error::code)
             == Some("auth_cleanup_unsafe")
         {
             *snapshot = Snapshot::default();
@@ -444,9 +444,9 @@ impl Bound<'_> {
     }
 }
 
-fn gui_probe_reason(error: &crate::failure::Error) -> &'static str {
+fn gui_probe_reason(error: &crate::base::failure::Error) -> &'static str {
     match error {
-        crate::failure::Error::Fail(failure) => match failure.code {
+        crate::base::failure::Error::Fail(failure) => match failure.code {
             code @ ("unqualified_platform"
             | "cli_missing"
             | "cli_too_old"
@@ -454,7 +454,7 @@ fn gui_probe_reason(error: &crate::failure::Error) -> &'static str {
             "auth_terminal_required" => "desktop_unavailable",
             _ => "auth_check_failed",
         },
-        crate::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        crate::base::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::NotFound => {
             "cli_missing"
         }
         _ => "auth_check_failed",
@@ -511,7 +511,7 @@ pub(super) async fn inventory(
                             .await?;
                     }
                     Err(error) => {
-                        return Ok::<_, crate::failure::Error>(Some(gui_probe_reason(error)));
+                        return Ok::<_, crate::base::failure::Error>(Some(gui_probe_reason(error)));
                     }
                     _ => {}
                 }
@@ -524,7 +524,7 @@ pub(super) async fn inventory(
         let (bound, snapshot) = selected?;
         login = bound.login;
         logout = bound.logout;
-        Ok::<_, crate::failure::Error>(snapshot)
+        Ok::<_, crate::base::failure::Error>(snapshot)
     }
     .await;
     if let Ok(snapshot) = &outcome {

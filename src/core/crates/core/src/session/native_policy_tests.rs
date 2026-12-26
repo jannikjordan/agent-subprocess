@@ -1,6 +1,6 @@
 //! Native adapters under the real session lifecycle, with a frozen control clock.
 use super::*;
-use crate::platform::TemporaryDirectory;
+use crate::system::platform::TemporaryDirectory;
 use std::fs;
 
 const THREAD: &str = "00000000-0000-7000-8000-00000000c0de";
@@ -69,9 +69,9 @@ fn script(provider: Provider, cwd: &Path, home: &Path) -> Value {
 }
 
 async fn stalled(provider: Provider) {
-    crate::process::start_test_spawner();
+    crate::system::process::start_test_spawner();
     // Build before freezing time. Only the installed fake executable is launched below.
-    let executable = crate::evidence::schema_fake_cli();
+    let executable = crate::rules::evidence::schema_fake_cli();
     let root = TemporaryDirectory::for_test();
     let cwd = root.path().join("workspace");
     let home = root.path().join("home");
@@ -82,11 +82,11 @@ async fn stalled(provider: Provider) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let cleanup_scope = crate::process::test_cleanup::Scope::new(&cwd);
+    let cleanup_scope = crate::system::process::test_cleanup::Scope::new(&cwd);
     let scenario = root.path().join("scenario.json");
     fs::write(&scenario, script(provider, &cwd, &home).to_string()).unwrap();
     let mut environment =
-        crate::user_cli::launch_environment(&crate::platform::environment(), &[]).unwrap();
+        crate::screening::user_cli::launch_environment(&crate::system::platform::environment(), &[]).unwrap();
     for key in ["HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
         environment.retain(|(name, _)| name != key);
         environment.push((key.into(), home.as_os_str().into()));
@@ -127,13 +127,13 @@ async fn stalled(provider: Provider) {
         provider,
     };
     let writer = Writer::new();
-    let (_signal, stop) = crate::process::stop_channel();
+    let (_signal, stop) = crate::system::process::stop_channel();
     let (input, frames) = mpsc::channel(8);
     let (_close_tx, close) = watch::channel(None);
     let mut observed = Vec::new();
     let wall = std::time::Instant::now();
     let started = Instant::now();
-    let driver = crate::claims::TEST_NAMESPACE.scope(
+    let driver = crate::system::claims::TEST_NAMESPACE.scope(
         home.clone(),
         run_open(id, Ok(request), &writer, frames, close, &stop, started),
     );
@@ -289,7 +289,7 @@ async fn eof_records(root: &Path) -> Option<Vec<Value>> {
         if records.iter().any(|record| record["stdin_eof"] == true) {
             break records;
         }
-        if started.elapsed() >= crate::process::test_cleanup::BOUND {
+        if started.elapsed() >= crate::system::process::test_cleanup::BOUND {
             return None;
         }
         tokio::task::yield_now().await;
@@ -333,14 +333,14 @@ async fn native_eof_wait_still_requires_evidence_within_its_own_bound() {
 #[tokio::test(start_paused = true)]
 async fn native_cleanup_gate_expires_without_eof() {
     let root = TemporaryDirectory::for_test();
-    let scope = crate::process::test_cleanup::Scope::new(root.path());
+    let scope = crate::system::process::test_cleanup::Scope::new(root.path());
     let cleanup = async {
         scope.gate.wait().await;
         fs::write(root.path().join("cleanup-released"), b"").unwrap();
     };
     let expire = async {
         scope.gate.entered.notified().await;
-        tokio::time::advance(crate::process::test_cleanup::BOUND + Duration::from_secs(1)).await;
+        tokio::time::advance(crate::system::process::test_cleanup::BOUND + Duration::from_secs(1)).await;
     };
     tokio::join!(cleanup, expire);
     assert!(scope.gate.expired.load(std::sync::atomic::Ordering::SeqCst));

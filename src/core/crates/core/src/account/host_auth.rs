@@ -1,9 +1,9 @@
 //! Dedicated host authentication operations for the installed provider.
-use crate::compat::{HelpCache, Installation};
-use crate::failure::{Error, Failure, Result};
-use crate::operation;
-use crate::process::{Stop, StopReason};
-use crate::protocol::{self, Writer};
+use crate::install::compat::{HelpCache, Installation};
+use crate::base::failure::{Error, Failure, Result};
+use crate::run::operation;
+use crate::system::process::{Stop, StopReason};
+use crate::wire::protocol::{self, Writer};
 use crate::providers::Provider;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -144,7 +144,7 @@ impl Event<'_> {
         ) {
             return Ok(());
         }
-        crate::process::check_deadline(deadline)?;
+        crate::system::process::check_deadline(deadline)?;
         if self.stop.is_set() {
             return Err(interruption(self.stop).into());
         }
@@ -184,7 +184,7 @@ impl Progress {
 #[derive(Default)]
 struct Snapshot {
     status: Status,
-    auth_source: Option<crate::auth::AuthSource>,
+    auth_source: Option<crate::account::auth::AuthSource>,
     plan: Option<&'static str>,
 }
 
@@ -369,11 +369,11 @@ async fn select<'a, T>(
         }
         vec![Path::new(&argv[0]).to_path_buf()]
     } else {
-        crate::discovery::host_candidates(provider, platform)
+        crate::install::discovery::host_candidates(provider, platform)
     };
     let mut first = None;
     for binary in candidates {
-        crate::process::check_deadline(deadline)?;
+        crate::system::process::check_deadline(deadline)?;
         if stop.is_set() {
             return Err(interruption(stop).into());
         }
@@ -384,9 +384,9 @@ async fn select<'a, T>(
         };
         let mut facts = Detection::default();
         let result = async {
-            let binary = crate::platform::resolve(&binary)?;
+            let binary = crate::system::platform::resolve(&binary)?;
             facts.executable = Some(binary.to_string_lossy().into_owned());
-            if platform == crate::platform::Platform::Win32
+            if platform == crate::system::platform::Platform::Win32
                 && !binary
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
@@ -441,7 +441,7 @@ async fn select<'a, T>(
             }
         }
         // Never start another candidate while the preceding probe may still be alive.
-        crate::process::settle_orphans(deadline).await?;
+        crate::system::process::settle_orphans(deadline).await?;
     }
     Err(first.unwrap_or_else(|| {
         Failure::new(

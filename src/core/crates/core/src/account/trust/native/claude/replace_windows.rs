@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_cli::filesystem::{Identity, alias};
+use crate::screening::user_cli::filesystem::{Identity, alias};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -41,12 +41,12 @@ const STAGE_CLEANUP: Problem = Problem::new(
 );
 
 #[derive(Debug)]
-pub(in crate::trust) struct Replacement {
+pub(in crate::account::trust) struct Replacement {
     id: Identity,
 }
 
 impl Replacement {
-    pub(in crate::trust) fn verify(&self, paths: &Paths, current: &FileSnapshot) -> Result<()> {
+    pub(in crate::account::trust) fn verify(&self, paths: &Paths, current: &FileSnapshot) -> Result<()> {
         let file = open(&paths.store).map_err(|_| VERIFY)?;
         let meta = file.metadata().map_err(|_| VERIFY)?;
         if current.id.as_ref() != Some(&self.id)
@@ -256,7 +256,7 @@ fn with_windows_error(mut problem: Problem, call: &str, code: i32) -> Problem {
     problem
 }
 
-pub(in crate::trust) fn commit(
+pub(in crate::account::trust) fn commit(
     paths: &Paths,
     bytes: &[u8],
     begin: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,

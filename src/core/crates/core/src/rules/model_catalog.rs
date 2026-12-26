@@ -1,5 +1,5 @@
 //! Model metadata from the installed provider CLIs.
-use crate::failure::Failure;
+use crate::base::failure::Failure;
 use crate::providers::{Provider, is_model_token, is_token};
 use serde::Serialize;
 use serde_json::{Value, json};

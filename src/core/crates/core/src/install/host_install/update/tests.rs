@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::Inbound;
+use crate::wire::protocol::Inbound;
 
 fn request(fields: &str) -> Vec<u8> {
     format!(
@@ -46,11 +46,11 @@ fn update_frames_follow_the_two_result_tables() {
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     for (fixtures, valid) in [
         (
-            include_str!("../../../../../../../tests/conformance/update-valid-frames.json"),
+            include_str!("../../../../../../../../tests/conformance/update-valid-frames.json"),
             true,
         ),
         (
-            include_str!("../../../../../../../tests/conformance/update-invalid-frames.json"),
+            include_str!("../../../../../../../../tests/conformance/update-invalid-frames.json"),
             false,
         ),
     ] {
@@ -133,7 +133,7 @@ fn only_the_codex_update_process_skips_the_server_restart() {
 
 #[test]
 fn the_terminal_variable_never_reaches_the_update_command() {
-    let name = crate::process::INHERIT_TERMINAL;
+    let name = crate::system::process::INHERIT_TERMINAL;
     for provider in [Provider::Codex, Provider::Claude] {
         let environment = [(name.into(), "1".into())].into();
         let env = update_environment(provider, environment, Path::new("/home/store"));

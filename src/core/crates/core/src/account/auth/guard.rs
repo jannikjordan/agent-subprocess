@@ -1,13 +1,13 @@
 //! Strict quota probes, separate from best-effort inventory.
 
 use super::*;
-use crate::claims::Store;
-use crate::exact_json::Payload;
+use crate::system::claims::Store;
+use crate::base::exact_json::Payload;
 use crate::providers::codex_app_server::rpc::experimental_initialize_request;
-use crate::process::{
+use crate::system::process::{
     RecordMode, restricted_environment, run_child_with_settlement, settle_orphans,
 };
-use crate::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
+use crate::rules::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ async fn settle_probe(
     probe: &mut dyn ControlProbe,
     stop: &Stop,
     deadline: Instant,
-    cleanup: &crate::operation::RunCleanup<'_>,
+    cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<()> {
     let initial = probe.initial();
     let mut reply = |record: &[u8]| probe.handle(record);
@@ -60,10 +60,10 @@ pub(super) async fn run_probe(
     collect: &mut dyn FnMut(&[u8]) -> std::result::Result<Reply, Failure>,
     stop: &Stop,
     deadline: Instant,
-    cleanup: &crate::operation::RunCleanup<'_>,
-    diagnose: impl Fn(&crate::process::Exit) -> Option<Failure> + Sync,
-) -> Result<crate::process::Exit> {
-    let report = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
+    cleanup: &crate::run::operation::RunCleanup<'_>,
+    diagnose: impl Fn(&crate::system::process::Exit) -> Option<Failure> + Sync,
+) -> Result<crate::system::process::Exit> {
+    let report = |primary: Option<&Failure>, exit: Option<&crate::system::process::Exit>| {
         let diagnosis = exit.and_then(|exit| exit.incomplete().or_else(|| diagnose(exit)));
         let primary = primary.or(diagnosis.as_ref());
         let failure = if let Some(primary) = primary.filter(|failure| {
@@ -73,7 +73,7 @@ pub(super) async fn run_probe(
         } else if stop.is_set() {
             Failure::cancelled()
         } else {
-            crate::process::check_deadline(deadline).err().unwrap_or_else(probe_failed)
+            crate::system::process::check_deadline(deadline).err().unwrap_or_else(probe_failed)
         };
         cleanup.probe_unsettled(failure);
     };
@@ -89,15 +89,15 @@ pub(super) async fn run_probe(
 }
 
 fn settled_probe_result(
-    outcome: Result<crate::process::Exit>,
+    outcome: Result<crate::system::process::Exit>,
     unconfirmed: bool,
     stop: &Stop,
     deadline: Instant,
-) -> Result<crate::process::Exit> {
+) -> Result<crate::system::process::Exit> {
     if stop.is_set() {
         return Err(Failure::cancelled().into());
     }
-    crate::process::check_deadline(deadline)?;
+    crate::system::process::check_deadline(deadline)?;
     match outcome {
         Err(error)
             if matches!(
@@ -545,7 +545,7 @@ pub(crate) async fn preflight(
     route: &Route,
     stop: &Stop,
     deadline: Instant,
-    cleanup: &crate::operation::RunCleanup<'_>,
+    cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<Snapshot> {
     #[cfg(test)]
     if let Ok((readings, lifetime)) = TEST_PROVEN_USAGE.try_with(Clone::clone) {
@@ -583,7 +583,7 @@ pub(crate) async fn claude_state(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    cleanup: &crate::operation::RunCleanup<'_>,
+    cleanup: &crate::run::operation::RunCleanup<'_>,
 ) -> Result<std::path::PathBuf> {
     let path = Provider::Claude.store(&restricted_environment(), cwd).ok_or_else(unverified)?;
     let state = path.with_file_name(".claude.json");
@@ -645,7 +645,7 @@ mod tests {
     fn exact_readiness_spelling_retries_once_and_uses_no_quota_params() {
         let mut probe = codex(account());
         let hint = include_bytes!(
-            "../../../../../../tests/conformance/codex-workspace-routing-ready.json"
+            "../../../../../../../tests/conformance/codex-workspace-routing-ready.json"
         );
         assert!(matches!(probe.handle(hint), Ok(Reply::Nothing)));
         assert!(matches!(
@@ -786,7 +786,7 @@ mod tests {
 #[cfg(test)]
 mod settlement_tests {
     use super::*;
-    use crate::process::{Exit, Output, StopReason, stop_channel};
+    use crate::system::process::{Exit, Output, StopReason, stop_channel};
 
     #[test]
     fn cancellation_and_deadline_win_after_an_earlier_successful_exit() {

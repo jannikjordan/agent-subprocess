@@ -12,8 +12,8 @@ mod os;
 mod os;
 
 use super::{DirectoryBinding, create_unique_directory};
-use crate::claims::Namespace;
-use crate::failure::Failure;
+use crate::system::claims::Namespace;
+use crate::base::failure::Failure;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};

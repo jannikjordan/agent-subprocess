@@ -1,9 +1,9 @@
 //! The contained probes and destination checks that install and update share.
 
 use super::transport;
-use crate::failure::{Error, Failure};
-use crate::platform;
-use crate::process::{self, Invocation, RecordMode, Reply, Spec, Stop};
+use crate::base::failure::{Error, Failure};
+use crate::system::platform;
+use crate::system::process::{self, Invocation, RecordMode, Reply, Spec, Stop};
 use crate::providers::Provider;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -153,9 +153,9 @@ pub(super) async fn vendor_command(
 pub(super) fn fixture() -> Option<(PathBuf, u16)> {
     #[cfg(debug_assertions)]
     {
-        let root = crate::hooks::get(crate::hooks::CONFINE)
+        let root = crate::base::hooks::get(crate::base::hooks::CONFINE)
             .and_then(|path| platform::resolve(Path::new(&path)).ok())?;
-        let port = crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT")?
+        let port = crate::base::hooks::get("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT")?
             .to_str()?
             .parse::<u16>()
             .ok()
@@ -170,7 +170,7 @@ pub(super) fn fixture() -> Option<(PathBuf, u16)> {
 /// downloader does not trust a certificate made for one test.
 fn transport_of(url: &str) -> (String, &'static str) {
     #[cfg(debug_assertions)]
-    if fixture().is_some() && crate::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN") {
+    if fixture().is_some() && crate::base::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PLAIN") {
         return (url.replacen("https://", "http://", 1), "=http");
     }
     (url.to_owned(), "=https")

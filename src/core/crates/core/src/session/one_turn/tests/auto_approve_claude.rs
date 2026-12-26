@@ -5,7 +5,7 @@ use super::*;
 fn claude_auto_approve_raw_wire_requires_workspace_consent() {
     let case = Case::new(success());
     for trusted in [false, true] {
-        let Inbound::Run(request) = crate::protocol::parse_frame(
+        let Inbound::Run(request) = crate::wire::protocol::parse_frame(
             json!({
                 "type":"run", "run_id":"configured", "provider":"claude",
                 "cwd":case.cwd, "prompt":"Synthetic", "permissions":"user_cli",

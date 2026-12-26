@@ -6,8 +6,8 @@ use super::verify::{self, Artifact, Context, Destination, destination_failure, f
 #[cfg(windows)]
 use super::windows as host;
 use super::transport;
-use crate::failure::Failure;
-use crate::process::{self, Stop};
+use crate::base::failure::Failure;
+use crate::system::process::{self, Stop};
 use crate::providers::Provider;
 use host::{Account, Script};
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ async fn install(
             ctx.on_script(&script, Script::seal).await?;
             #[cfg(debug_assertions)]
             process::before_stop(
-                crate::hooks::pause_at("installer-downloaded"),
+                crate::base::hooks::pause_at("installer-downloaded"),
                 stop,
                 deadline,
             )
@@ -183,7 +183,7 @@ async fn operation_probe(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Option<(String, String)>, Failure> {
-    let info = crate::operation::provider_info_for(
+    let info = crate::run::operation::provider_info_for(
         provider,
         executable,
         false,

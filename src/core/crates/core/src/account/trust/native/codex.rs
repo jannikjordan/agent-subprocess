@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    failure::Failure,
-    process::ChildOutput,
+    base::failure::Failure,
+    system::process::ChildOutput,
     providers::codex_app_server::{rpc, trust},
 };
 use serde_json::Map;
@@ -267,7 +267,7 @@ fn disk_from_semantic(semantic: &Value) -> Result<toml::Table> {
 }
 
 fn check_removal(bytes: &[u8], key: &str, remove_table: bool) -> Result<bool> {
-    use crate::user_cli::screen::codex::{bounded_toml, comments};
+    use crate::screening::user_cli::screen::codex::{bounded_toml, comments};
     use std::{collections::BTreeMap, ops::Range};
     use toml::Spanned;
 
@@ -415,7 +415,7 @@ impl Adapter for Codex<'_> {
         if !self.settled {
             return Err(TEARDOWN);
         }
-        let text = crate::user_cli::screen::codex::bounded_toml(bytes).map_err(|_| CONFIG)?;
+        let text = crate::screening::user_cli::screen::codex::bounded_toml(bytes).map_err(|_| CONFIG)?;
         let disk: toml::Table = toml::from_str(text).map_err(|_| CONFIG)?;
         if disk.get("project_root_markers").is_some() {
             return Err(SCOPE);
@@ -501,7 +501,7 @@ impl Adapter for Codex<'_> {
     }
 
     fn edit(&self, paths: &Paths, before: &Snapshot, raw: &[u8], action: Action) -> Result<Edit> {
-        let text = crate::user_cli::screen::codex::bounded_toml(raw).map_err(|_| CONFIG)?;
+        let text = crate::screening::user_cli::screen::codex::bounded_toml(raw).map_err(|_| CONFIG)?;
         let mut disk: toml::Table = toml::from_str(text).map_err(|_| CONFIG)?;
         let key = paths.workspace.to_str().ok_or(UNSAFE)?;
         let mut alternate_semantic = None;
@@ -617,7 +617,7 @@ impl Adapter for Codex<'_> {
     }
 
     fn preserves_bytes(&self, prior: &[u8], current: &[u8]) -> bool {
-        use crate::user_cli::screen::codex::comments;
+        use crate::screening::user_cli::screen::codex::comments;
         comments(prior)
             .ok()
             .zip(comments(current).ok())

@@ -1,7 +1,7 @@
 //! Framing and receipt-aware stdin for managed provider sessions.
 
-use crate::failure::{Failure, Result};
-use crate::process::{self, Stop};
+use crate::base::failure::{Failure, Result};
+use crate::system::process::{self, Stop};
 use crate::session::{
     ApprovalWrite, CONTROL_QUEUE, Control, ProviderEvent, ProviderEvents, TitleControl, Transport,
     approval,
@@ -123,13 +123,13 @@ pub(crate) trait Input: AsyncWrite + Unpin + Send + 'static {
 }
 
 #[cfg(unix)]
-impl Input for crate::process::ChildInput {}
+impl Input for crate::system::process::ChildInput {}
 
 #[cfg(test)]
 impl Input for tokio::io::DuplexStream {}
 
 #[cfg(windows)]
-impl Input for crate::process::ChildInput {
+impl Input for crate::system::process::ChildInput {
     const OVERLAPPED: bool = true;
 
     fn poll_write_completion(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
@@ -229,7 +229,7 @@ impl Writer {
                             hold.resume.notified().await;
                         }
                         #[cfg(debug_assertions)]
-                        crate::hooks::pause_at("claude-prompt-write").await;
+                        crate::base::hooks::pause_at("claude-prompt-write").await;
                         prompt = Some(next);
                     }
                     Outbound::TurnStart(line, events, turn, revoked) => {
@@ -521,8 +521,8 @@ impl GuardedPrompt {
         }
         if state.stdout == StdoutState::Partial {
             #[cfg(debug_assertions)]
-            if let Some(directory) = crate::hooks::exit_gate_directory("claude-partial-init") {
-                let _ = crate::hooks::touch(&directory.join("partial-prompt-blocked"));
+            if let Some(directory) = crate::base::hooks::exit_gate_directory("claude-partial-init") {
+                let _ = crate::base::hooks::touch(&directory.join("partial-prompt-blocked"));
             }
         }
         if state.stdout != StdoutState::Drained
@@ -576,14 +576,14 @@ async fn write_turn_start<W: Input>(
     revoked: oneshot::Sender<()>,
 ) -> io::Result<()> {
     #[cfg(debug_assertions)]
-    crate::hooks::pause_at("codex-turn-write").await;
+    crate::base::hooks::pause_at("codex-turn-write").await;
     let mut changes = events.approval_changes();
     let mut offset = 0;
     #[cfg(debug_assertions)]
-    if crate::hooks::exit_gate_directory("codex-turn-prefix").is_some() {
+    if crate::base::hooks::exit_gate_directory("codex-turn-prefix").is_some() {
         output.write_all(&line[..1]).await?;
         offset = 1;
-        crate::hooks::pause_at("codex-turn-prefix").await;
+        crate::base::hooks::pause_at("codex-turn-prefix").await;
     }
     let end = line.len() - usize::from(W::OVERLAPPED);
     let written = std::future::poll_fn(|cx| {
@@ -657,8 +657,8 @@ async fn write_approval(
     _approval_gate: &'static str,
 ) -> io::Result<()> {
     #[cfg(debug_assertions)]
-    if crate::hooks::enabled(crate::hooks::EXIT_GATE) {
-        tokio::task::spawn_blocking(move || crate::hooks::exit_gate(_approval_gate))
+    if crate::base::hooks::enabled(crate::base::hooks::EXIT_GATE) {
+        tokio::task::spawn_blocking(move || crate::base::hooks::exit_gate(_approval_gate))
             .await
             .map_err(io::Error::other)?;
     }

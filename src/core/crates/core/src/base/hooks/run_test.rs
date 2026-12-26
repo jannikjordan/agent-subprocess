@@ -1,6 +1,6 @@
 //! Task-local hooks for typed run tests. These have no binary entry point.
 
-use crate::process::Spec;
+use crate::system::process::Spec;
 use std::cell::RefCell;
 use std::io;
 use tokio::sync::oneshot;

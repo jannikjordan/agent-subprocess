@@ -25,7 +25,7 @@ pub(super) async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Valu
     for (key, value) in settings.as_object().unwrap() {
         request[key] = value.clone();
     }
-    let opened = crate::protocol::parse_frame(request.to_string().as_bytes(), true);
+    let opened = crate::wire::protocol::parse_frame(request.to_string().as_bytes(), true);
     let writer = Writer::new();
     let (ready, receive) = oneshot::channel();
     let serve = crate::serve(|_, sender, close, _| {
@@ -81,9 +81,9 @@ pub(super) async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Valu
         (events, sender, close)
     };
     let (code, (mut events, _sender, _close)) = tokio::join!(
-        crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
+        crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope(
             [2, 1, 353],
-            crate::claims::TEST_NAMESPACE.scope(
+            crate::system::claims::TEST_NAMESPACE.scope(
                 fake.directory.clone(),
                 process::CHILD_ENVIRONMENT.scope(fake.environment(), serve),
             ),
@@ -850,7 +850,7 @@ fn app_tools_session_refuses_settings_of_other_profiles() {
         frame["cwd"] = json!(".");
         let text = frame.to_string();
         let Inbound::OpenSession(_, Some(frame)) =
-            crate::protocol::parse_frame(text.as_bytes(), true)
+            crate::wire::protocol::parse_frame(text.as_bytes(), true)
         else {
             panic!("attributable request");
         };

@@ -5,10 +5,10 @@
 //! that pair passed. A provider without a passing row gets
 //! `unsupported_setting` before anything launches.
 
-use crate::hooks;
-use crate::platform::Platform;
+use crate::base::hooks;
+use crate::system::platform::Platform;
 use crate::providers::{Permission, Provider, Session};
-use crate::run_rules;
+use crate::rules::run_rules;
 
 pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
@@ -168,8 +168,8 @@ pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
         .filter(|feature| supports(provider, feature))
         .chain(TURN_USAGE_ROWS.iter().filter_map(|&(candidate, os, route)| {
             (candidate == provider
-                && crate::platform::current().is_some_and(|platform| platform.name() == os)
-                && !hooks::evidence_off(provider.name(), crate::run_usage::TURN_USAGE))
+                && crate::system::platform::current().is_some_and(|platform| platform.name() == os)
+                && !hooks::evidence_off(provider.name(), crate::run::run_usage::TURN_USAGE))
                 .then_some(route)
         }))
         .collect()
@@ -178,7 +178,7 @@ pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
 /// Content-free worker evidence for operation-aware inventory, including revocations.
 /// Usage receipts qualify default options and do not authorize any launch.
 pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
-    let Some(platform) = crate::platform::current() else {
+    let Some(platform) = crate::system::platform::current() else {
         return Vec::new();
     };
     let mut rows: Vec<_> = run_rules::EVIDENCE
@@ -188,7 +188,7 @@ pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
                 && row.2 == platform.name()
                 && !hooks::evidence_off(provider.name(), row.0)
                 && (row.3 != "user_cli" || configured(provider, platform)
-                    && (!matches!(row.0, crate::run_usage::RUN_USAGE | crate::run_usage::LIVE_USAGE)
+                    && (!matches!(row.0, crate::run::run_usage::RUN_USAGE | crate::run::run_usage::LIVE_USAGE)
                         || row.4 == "ephemeral"))
         })
         .map(|row| vec![row.0, row.3, row.4])
@@ -270,7 +270,7 @@ pub(crate) fn supports_route(
 }
 
 pub(crate) fn supports_turn_limit(route: RunRoute, _executable: Option<&[String]>) -> bool {
-    let feature = crate::turn_limit::FEATURE;
+    let feature = crate::rules::turn_limit::FEATURE;
     if hooks::evidence_off(route.provider.name(), feature) {
         return false;
     }
@@ -287,7 +287,7 @@ pub(crate) fn supports_turn_limit(route: RunRoute, _executable: Option<&[String]
 #[cfg(test)]
 fn test_run_route(route: RunRoute, executable: Option<&[String]>) -> Option<bool> {
     TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)
-        && crate::operation::TEST_DISCOVERY_CANDIDATES
+        && crate::run::operation::TEST_DISCOVERY_CANDIDATES
             .try_with(|candidates| {
                 executable.is_none_or(|argv| candidates.iter()
                     .any(|path| path == std::path::Path::new(&argv[0])))
@@ -305,7 +305,7 @@ pub(crate) fn schema_fake_cli() -> &'static std::path::Path {
     FAKE.get_or_init(|| {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fake = fake_cli::executable::fake_cli(&workspace);
-        crate::platform::resolve(fake).expect("resolve the test fake CLI")
+        crate::system::platform::resolve(fake).expect("resolve the test fake CLI")
     })
 }
 
@@ -390,7 +390,7 @@ mod tests {
 }
 
 /// Public vocabulary is independent of permission qualification.
-pub(crate) use crate::run_rules::CONFIGURED_UNAVAILABLE;
+pub(crate) use crate::rules::run_rules::CONFIGURED_UNAVAILABLE;
 #[cfg(test)]
 tokio::task_local! { pub(crate) static TEST_CONFIGURED_ROUTES: Vec<(Provider, Platform)>; }
 

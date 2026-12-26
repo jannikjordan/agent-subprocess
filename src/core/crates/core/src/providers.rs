@@ -1,13 +1,13 @@
 //! Provider adapters: Codex and Claude Code arguments, the child
 //! environment, native event decoding and error classification.
 
-use crate::evidence::{self, RunOptIn};
-use crate::failure::Failure;
-use crate::operation::check_answer_bytes;
-use crate::platform::{self, Platform};
-use crate::run_usage::{self, ExecScope, RunUsage};
-use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
-pub use crate::user_cli::child_environment;
+use crate::rules::evidence::{self, RunOptIn};
+use crate::base::failure::Failure;
+use crate::run::operation::check_answer_bytes;
+use crate::system::platform::{self, Platform};
+use crate::run::run_usage::{self, ExecScope, RunUsage};
+use crate::run::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
+pub use crate::screening::user_cli::child_environment;
 use codex_app_server::held::TurnUpdate;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -99,7 +99,7 @@ impl Provider {
         let home = match self {
             Self::Claude => get("USERPROFILE").map(PathBuf::from),
             #[cfg(debug_assertions)]
-            Self::Codex => crate::hooks::get(crate::hooks::CONFINE)
+            Self::Codex => crate::base::hooks::get(crate::base::hooks::CONFINE)
                 .map(|root| PathBuf::from(root).join("elsewhere")),
             #[cfg(not(debug_assertions))]
             Self::Codex => None,
@@ -270,7 +270,7 @@ impl Launch {
     }
 
     /// Add the instruction to the already restricted launch without changing its tools.
-    pub(crate) fn add_reports(&mut self, provider: Provider, spec: &crate::reports::ReportSpec) {
+    pub(crate) fn add_reports(&mut self, provider: Provider, spec: &crate::run::reports::ReportSpec) {
         self.run_feature = Some(RunOptIn::Reports);
         let value = match provider {
             Provider::Claude => spec.claude_instruction(),
@@ -1122,7 +1122,7 @@ impl<'de> DeserializeSeed<'de> for Projection {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         match self.shape {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
-            Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
+            Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::base::exact_json::raw_text),
             Shape::AccountingId => <&RawValue>::deserialize(deserializer).map(|raw| {
                 serde_json::from_str::<String>(raw.get()).map_or(Value::Null, Value::String)
             }),
@@ -1453,7 +1453,7 @@ impl CodexAuthority {
             .filter(|item| item.completed_text.is_some())
             .and_then(|item| item.phase);
         item_bytes += phase.map_or(0, str::len) + reported_phase.map_or(0, str::len);
-        if item_bytes > crate::operation::MAX_ANSWER_BYTES {
+        if item_bytes > crate::run::operation::MAX_ANSWER_BYTES {
             return Err(Failure::protocol(
                 "Codex exceeded the assistant item metadata limit.",
             ));
@@ -1758,7 +1758,7 @@ impl ClaudeReports {
 
     fn charge_metadata(&mut self, added: usize) -> Result<(), Failure> {
         self.metadata_bytes += added;
-        if self.metadata_bytes > crate::operation::MAX_ANSWER_BYTES {
+        if self.metadata_bytes > crate::run::operation::MAX_ANSWER_BYTES {
             return Err(Failure::protocol(
                 "Claude exceeded the answer block metadata limit.",
             ));
@@ -1804,7 +1804,7 @@ impl ClaudeReports {
 
     fn charge_source(&mut self, added: usize, replaced: usize) -> Result<(), Failure> {
         let next = self.source_bytes - replaced + added;
-        check_answer_bytes(next, crate::operation::MAX_ANSWER_BYTES)?;
+        check_answer_bytes(next, crate::run::operation::MAX_ANSWER_BYTES)?;
         self.source_bytes = next;
         Ok(())
     }
@@ -2257,7 +2257,7 @@ pub struct Decoder {
     collect_usage: bool,
     exec_scope: ExecScope,
     pub(crate) usage_summary: Option<RunUsage>,
-    pub(crate) tool_inventory: Option<crate::tool_inventory::ToolInventory>,
+    pub(crate) tool_inventory: Option<crate::rules::tool_inventory::ToolInventory>,
     provider: Provider,
     permissions: Permission,
     pub text: Option<String>,
@@ -2356,7 +2356,7 @@ impl Decoder {
         // Capped print runs need the same native message/block reconciliation
         // as reports. A parser without a spec keeps all answer text as prose.
         self.capped_answer = limit.map(|_| Box::new(ClaudeReports::new(
-            ReportParser::new(None, crate::operation::MAX_ANSWER_BYTES),
+            ReportParser::new(None, crate::run::operation::MAX_ANSWER_BYTES),
         )));
         self
     }
@@ -2378,7 +2378,7 @@ impl Decoder {
 
     /// Interpret task reports only on the opt-in route.
     pub(crate) fn enable_reports(&mut self, spec: ReportSpec) {
-        let parser = ReportParser::new(Some(spec), crate::operation::MAX_ANSWER_BYTES);
+        let parser = ReportParser::new(Some(spec), crate::run::operation::MAX_ANSWER_BYTES);
         self.enable_codex_authority();
         self.reports = Some(match self.provider {
             Provider::Claude => ReportAdapter::Claude(Box::new(ClaudeReports::new(parser))),
@@ -2475,7 +2475,7 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
-        self.decode_record(record, crate::operation::MAX_ANSWER_BYTES)
+        self.decode_record(record, crate::run::operation::MAX_ANSWER_BYTES)
     }
 
     /// Check the native text against the run budget before editing report state.
@@ -3099,7 +3099,7 @@ impl Decoder {
             .and_then(Value::as_str)
             .filter(|model| is_model_token(Provider::Claude, model))
             .map(str::to_owned);
-        self.tool_inventory = crate::tool_inventory::ToolInventory::from_init(&Value::Object(event.clone()));
+        self.tool_inventory = crate::rules::tool_inventory::ToolInventory::from_init(&Value::Object(event.clone()));
         self.claude_initialized = true;
         Ok(Some((EventKind::Activity, "turn_started".to_owned())))
     }
@@ -3366,7 +3366,7 @@ mod tests {
     fn unidentified_claude_slots_charge_metadata() {
         let mut claude = ClaudeReports::new(ReportParser::new(None, 0));
         claude.metadata_bytes =
-            crate::operation::MAX_ANSWER_BYTES - std::mem::size_of::<(ClaudeSlot, ClaudeText)>();
+            crate::run::operation::MAX_ANSWER_BYTES - std::mem::size_of::<(ClaudeSlot, ClaudeText)>();
         assert_eq!(claude.slot(None), Ok((0, 0)));
         assert_eq!(claude.slot(None).unwrap_err().code, "protocol_error");
         assert_eq!(claude.blocks.len(), 1);
@@ -3483,7 +3483,7 @@ mod tests {
         }
         assert!(acknowledged.final_text().is_none());
     }
-    use crate::exact_json::{MAX_OUTPUT_BYTES, Payload, ReadError};
+    use crate::base::exact_json::{MAX_OUTPUT_BYTES, Payload, ReadError};
 
     #[test]
     fn raw_provider_projection_keeps_exact_payload_and_rejects_repetition() {
@@ -3829,9 +3829,9 @@ pub(crate) enum RunLaunch<'a> {
 
 impl<'a> RunLaunch<'a> {
     pub(crate) fn select(
-        request: &'a crate::protocol::RunFrame,
+        request: &'a crate::wire::protocol::RunFrame,
         consent: bool,
-    ) -> Result<Self, crate::failure::Failure> {
+    ) -> Result<Self, crate::base::failure::Failure> {
         if request.permissions != "user_cli" {
             return select_run(
                 &Settings {
@@ -3849,20 +3849,20 @@ impl<'a> RunLaunch<'a> {
         if request
             .event_window
             .as_ref()
-            .is_some_and(|window| crate::protocol::validate_event_window(window).is_err())
+            .is_some_and(|window| crate::wire::protocol::validate_event_window(window).is_err())
         {
-            return Err(crate::failure::Failure::invalid_frame());
+            return Err(crate::base::failure::Failure::invalid_frame());
         }
         if !consent {
-            return Err(crate::failure::Failure::invalid_frame());
+            return Err(crate::base::failure::Failure::invalid_frame());
         }
-        if let Some(failure) = crate::operation::configured_feature_refusal(request) {
+        if let Some(failure) = crate::run::operation::configured_feature_refusal(request) {
             return Err(failure);
         }
         if request.persistent || request.resume_session_id.is_some() {
-            return Err(crate::failure::Failure::new(
+            return Err(crate::base::failure::Failure::new(
                 "unsupported_setting",
-                crate::run_rules::CONFIGURED_SHAPE,
+                crate::rules::run_rules::CONFIGURED_SHAPE,
             ));
         }
         validate_model_effort(

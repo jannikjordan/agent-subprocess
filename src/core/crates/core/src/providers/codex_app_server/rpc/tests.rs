@@ -590,7 +590,7 @@ async fn blocked_approval_write_closes_a_partial_frame_on_expiry_or_withdrawal()
 }
 
 #[cfg(windows)]
-impl Input for BlockedPipe<crate::process::ChildInput> {
+impl Input for BlockedPipe<crate::system::process::ChildInput> {
     const OVERLAPPED: bool = true;
 
     fn poll_write_completion(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
@@ -612,7 +612,7 @@ impl Input for BlockedPipe<crate::process::ChildInput> {
 async fn windows_revokes_turn_start_on_a_quota_full_pipe() {
     use std::io::Read;
     for completed in [false, true] {
-        let (pipe, mut peer, quota) = crate::process::stdin_pipe_for_test().unwrap();
+        let (pipe, mut peer, quota) = crate::system::process::stdin_pipe_for_test().unwrap();
         let (blocked, pending) = oneshot::channel();
         let mut writer = Writer::new(BlockedPipe {
             pipe,
@@ -681,7 +681,7 @@ async fn windows_cancels_pending_approval_and_disconnects_partial_frame() {
         (true, false, true),
         (true, true, true),
     ] {
-        let (pipe, mut peer, quota) = crate::process::stdin_pipe_for_test().unwrap();
+        let (pipe, mut peer, quota) = crate::system::process::stdin_pipe_for_test().unwrap();
         // Check the peer immediately after the receipt, without letting a
         // blocking read drain the write or hide a missing disconnect.
         // SAFETY: the synchronous peer is open and PIPE_NOWAIT lives for the call.

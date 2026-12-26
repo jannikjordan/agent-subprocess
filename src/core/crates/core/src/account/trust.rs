@@ -10,13 +10,13 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use crate::user_cli::screen::Screen;
+use crate::screening::user_cli::screen::Screen;
 use crate::{
-    claims::{LockedFile, sha256},
-    operation::{check_executable, deadline_after},
-    platform::{self, Platform},
-    process::{Stop, StopReason, check_deadline},
-    protocol::RunIdentity,
+    system::claims::{LockedFile, sha256},
+    run::operation::{check_executable, deadline_after},
+    system::platform::{self, Platform},
+    system::process::{Stop, StopReason, check_deadline},
+    wire::protocol::RunIdentity,
     providers::Provider,
 };
 use paths::{FileSnapshot, Paths};
@@ -48,7 +48,7 @@ fn minimum_version(provider: Provider) -> [u32; 3] {
 fn qualify(provider: Provider, activated: bool, banner: Option<&[u8]>) -> Result<()> {
     if activated
         && banner.is_some_and(|version| {
-            crate::compat::meets_ephemeral_minimum(provider, version, minimum_version(provider))
+            crate::install::compat::meets_ephemeral_minimum(provider, version, minimum_version(provider))
         })
     {
         Ok(())

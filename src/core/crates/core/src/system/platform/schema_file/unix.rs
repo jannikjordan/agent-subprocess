@@ -114,7 +114,7 @@ pub(super) fn verify(
     let info = file.metadata()?;
     verify_permissions(namespace.0, info.uid(), info.mode() & 0o7777, kind, access)?;
     #[cfg(target_os = "macos")]
-    crate::claims::check_schema_acl(file)?;
+    crate::system::claims::check_schema_acl(file)?;
     Ok(())
 }
 

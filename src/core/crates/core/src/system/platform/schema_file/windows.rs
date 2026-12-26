@@ -1,5 +1,5 @@
 use super::{Access, Kind, Location, Namespace, Node, refused};
-use crate::claims::{Container, drive_letter, verified_drive};
+use crate::system::claims::{Container, drive_letter, verified_drive};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
