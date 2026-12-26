@@ -119,11 +119,20 @@ def cases(sections: dict) -> dict:
 
 
 def write(data: dict) -> None:
-    """One table entry per line, so a diff names what changed."""
+    """One line per table entry and per group of cases, so a diff names what changed."""
     def line(item):
         return json.dumps(item, separators=(",", ":"), ensure_ascii=True)
 
-    parts = [f'"{name}":[\n' + ",\n".join(map(line, data[name])) + "\n]" for name in ("outcomes", "statuses", "blocks")]
-    systems = ",\n".join(f"{line(name)}:{line(value)}" for name, value in data["systems"].items())
-    parts.append(f'"systems":{{\n{systems}\n}}')
+    def spread(item, depth: int) -> str:
+        """An object with its members on own lines, `depth` objects deep."""
+        if not depth or type(item) is not dict or not item:
+            return line(item)
+        return "{\n" + ",\n".join(f"{line(key)}:{spread(value, depth - 1)}" for key, value in item.items()) + "\n}"
+
+    parts = [f'"{name}":[\n' + ",\n".join(map(line, data[name])) + "\n]" for name in ("outcomes", "statuses")]
+    # One line per setting or pair of a request block, per query or question of the others.
+    blocks = ",\n".join(spread(block, 2 if "single" in block else 1) for block in data["blocks"])
+    parts.append(f'"blocks":[\n{blocks}\n]')
+    # system, section, case or inventory, query group
+    parts.append(f'"systems":{spread(data["systems"], 4)}')
     RECORDING.write_text("{\n" + ",\n".join(parts) + "\n}\n", "utf-8", newline="\n")
