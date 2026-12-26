@@ -4,7 +4,8 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
+from operator import attrgetter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,6 +32,7 @@ _KEPT_ENVIRONMENT = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP
 _FIXTURES = ("AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
 STATUS_FIELDS = ("name", "available", "code", "message", "minimum_version", "deferred_checks",
                   "reason", "remedy", "live_verified", "eligible_native_tools")
+_STATUS_ROW = attrgetter(*STATUS_FIELDS)
 
 
 class Answers:
@@ -61,6 +63,9 @@ def synthetic_host():
         (home / ".claude" / "projects").mkdir(parents=True)
         (home / ".codex").mkdir()
         workspace.mkdir()
+        # A Codex run refuses a workspace below any .codex folder but the home's.
+        if any((folder / ".codex").exists() for folder in workspace.parents):
+            raise RuntimeError(f"A folder above {workspace} holds .codex. Set TMPDIR (Windows: TMP) elsewhere.")
         host = {name: os.environ[name] for name in _KEPT_ENVIRONMENT if name in os.environ}
         # The core's own test hooks keep it away from this machine's provider
         # folders, which it would else find past HOME (Windows).
@@ -68,7 +73,11 @@ def synthetic_host():
         environment.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                            CODEX_HOME=str(home / ".codex"), CLAUDE_CONFIG_DIR=str(home / ".claude"))
         environment.update({name: os.environ[name] for name in _FIXTURES if name in os.environ})
-        with patch.dict(os.environ, environment, clear=True):
+        if sys.platform == "win32":
+            # Windows expands its ProgramData folder, where Codex reads system settings, from this.
+            environment["SystemDrive"] = str(root)
+        # Relative paths of a case resolve against the current directory, which must not be a checkout.
+        with patch.dict(os.environ, environment, clear=True), chdir(workspace):
             yield root, workspace, fake
 
 
@@ -267,7 +276,7 @@ class Recorder:
         """The answer of one `feature_status` call."""
         try:
             rows = info.feature_status(**query)
-            answer = [self._row(tuple(getattr(row, field) for field in STATUS_FIELDS)) for row in rows]
+            answer = [self._row(_STATUS_ROW(row)) for row in rows]
         except Exception as error:
             answer = self.failure(error)
         return self.outcomes.number(answer)
