@@ -46,12 +46,12 @@ pub(crate) use auth_command::{AUTH_VERIFICATION_UNSAFE, AuthProgress, native_aut
 pub(crate) use auth_command::auth_gui_containment_available;
 pub use child::Child;
 pub(crate) use child::{ChildInput, ChildOutput};
-use child::{StartFailure, StdioMode};
+use child::{Pipes, StartFailure, StdioMode, discard};
 pub(crate) use helpers::{with_auth_child, with_observed_child, with_server_child};
 use interact::interact;
 use options::argument_size_failure;
 pub(crate) use options::{
-    CHECK_RUN_ARGUMENTS, CHILD_ENVIRONMENT, InputGate, Prepared, RecordMode, Released, SPAWN_GATE,
+    CHECK_RUN_ARGUMENTS, CHILD_ENVIRONMENT, InputGate, Prepared, RecordMode, Released,
     map_argument_size_error, restricted_environment,
 };
 #[cfg(test)]
@@ -61,9 +61,9 @@ use run::CleanupNotice;
 #[cfg(test)]
 pub(crate) use run::{TEST_SPAWN_REPLY_DELAY, TEST_UNCONFIRMED_CLEANUP};
 pub use run::{Exit, Output, run_child};
-pub(crate) use run::{run_child_in, run_child_with_settlement};
+pub(crate) use run::{run_child_gated, run_child_in, run_child_with_settlement};
 pub(crate) use session::{
-    CloseDiagnostic, one_turn_exit, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
+    CloseDiagnostic, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
     with_session_child_diagnostics,
 };
 pub use settle::settle_orphans;
@@ -73,7 +73,7 @@ use settle::{cleanup, cleanup_with_notice, poll_until};
 pub use spawn::start_spawner;
 #[cfg(test)]
 pub(crate) use spawn::start_test_spawner;
-use spawn::{spawn_contained_with_status, start_child, start_child_in_mode, start_child_with_notice};
+use spawn::{spawn_contained_with_status, start};
 pub use stop::{Stop, StopHandle, StopReason, before_stop, check_deadline, stop_channel};
 pub(crate) use stop::bounded_fs;
 pub(crate) use writers::provider_writer_detected;

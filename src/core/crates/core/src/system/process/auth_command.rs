@@ -10,7 +10,7 @@ use super::{
     spawn_contained_with_status,
 };
 #[cfg(debug_assertions)]
-use super::{cleanup, start_child};
+use super::{cleanup, start};
 
 /// Check whether the core can safely supervise a launch in the caller's terminal.
 pub(crate) fn native_auth_terminal() -> bool {
@@ -110,7 +110,7 @@ pub(crate) async fn run_auth_command(
             settle_orphans(deadline).await.map_err(|_| unsafe_cleanup())
         }
     };
-    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice).await {
+    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice, None).await {
         Ok(child) => child,
         Err(failure) => {
             settle().await?;
@@ -188,7 +188,7 @@ pub(crate) async fn run_auth_command(
 
 #[cfg(debug_assertions)]
 pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Instant) {
-    if let Ok(mut child) = start_child(spec, stop, deadline).await {
+    if let Ok(mut child) = start(spec, stop, deadline, StdioMode::Pipes, None, None).await {
         stop.wait().await;
         cleanup(&mut child).await;
     }

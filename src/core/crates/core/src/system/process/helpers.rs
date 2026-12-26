@@ -10,8 +10,8 @@ use super::POLL;
 #[cfg(all(target_os = "linux", not(test)))]
 use super::sys;
 use super::{
-    ChildInput, ChildOutput, GRACE, Spec, StdioMode, Stop, before_stop, cleanup, settle_orphans, start_child,
-    start_child_in_mode,
+    ChildInput, ChildOutput, GRACE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, discard, settle_orphans,
+    start,
 };
 
 /// Run a configuration helper and confirm settlement independently of its RPC result.
@@ -39,17 +39,12 @@ where
     let mode = StdioMode::ObservedPipes;
     #[cfg(not(target_os = "macos"))]
     let mode = StdioMode::Pipes;
-    let mut child = match start_child_in_mode(spec, stop, deadline, mode).await {
+    let mut child = match start(spec, stop, deadline, mode, None, None).await {
         Ok(child) => child,
         Err(failure) => return (Err(failure.error), !failure.child_may_have_started),
     };
-    let input = child.stdin.take().expect("the spawner supplies stdin");
-    let output = child.stdout.take().expect("the spawner supplies stdout");
-    let drain = child.stderr.take().map(|mut stderr| {
-        tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        })
-    });
+    let Pipes { input, output, stderr } = Pipes::take(&mut child);
+    let drain = discard(stderr);
     let outcome = before_stop(exchange(input, output), stop, deadline);
     #[cfg(target_os = "macos")]
     let outcome = {
@@ -75,9 +70,7 @@ where
         .min(GRACE);
     child.tree.wait_settled(grace).await;
     cleanup(&mut child).await;
-    if let Some(drain) = drain {
-        drain.abort();
-    }
+    drop(drain);
     #[cfg(target_os = "macos")]
     let descendants_settled = child.tree.wait_for_observed_descendants(deadline).await;
     #[cfg(not(target_os = "macos"))]
@@ -104,19 +97,12 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let mut child = start_child(spec, stop, deadline).await?;
-    let input = child.stdin.take().expect("the spawner supplies stdin");
-    let output = child.stdout.take().expect("the spawner supplies stdout");
-    let drain = child.stderr.take().map(|mut stderr| {
-        tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        })
-    });
+    let mut child = start(spec, stop, deadline, StdioMode::Pipes, None, None).await?;
+    let Pipes { input, output, stderr } = Pipes::take(&mut child);
+    let drain = discard(stderr);
     let outcome = exchange(input, output).await;
     cleanup(&mut child).await;
-    if let Some(drain) = drain {
-        drain.abort();
-    }
+    drop(drain);
     outcome
 }
 
@@ -132,14 +118,9 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<std::convert::Infallible>>,
 {
-    let mut child = start_child(spec, stop, startup).await?;
-    let input = child.stdin.take().expect("the spawner supplies stdin");
-    let output = child.stdout.take().expect("the spawner supplies stdout");
-    let drain = child.stderr.take().map(|mut stderr| {
-        tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        })
-    });
+    let mut child = start(spec, stop, startup, StdioMode::Pipes, None, None).await?;
+    let Pipes { input, output, stderr } = Pipes::take(&mut child);
+    let drain = discard(stderr);
     // Dropping the exchange closes the server's stdin and makes it exit, so it
     // has to outlive the check for an earlier exit.
     let mut exchange = Box::pin(exchange(input, output));
@@ -157,9 +138,7 @@ where
     // Its stdin is closed now. Give it the usual time to exit on its own.
     child.tree.wait_settled(GRACE).await;
     cleanup(&mut child).await;
-    if let Some(drain) = drain {
-        drain.abort();
-    }
+    drop(drain);
     outcome
 }
 
