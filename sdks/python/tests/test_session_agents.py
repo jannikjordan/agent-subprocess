@@ -84,19 +84,21 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *codex_turn(7, "First"), *steps,
         )
 
-    async def card_after_the_turn(self, events):
-        """The card of a request the CLI sent after its result. It may come
-        before or after the end of that turn."""
-        seen = {}
+    async def cards_and_turn_end(self, events, count=1):
+        """The first `count` cards and the end of their turn. A sub-agent's card
+        may come before or after that end, so neither is awaited on its own."""
+        finished, cards = None, []
         async for event in events:
-            if isinstance(event, (ApprovalRequest, TurnFinished)):
-                self.assertNotIn(type(event), seen)
-                seen[type(event)] = event
-            if len(seen) == 2:
+            if isinstance(event, ApprovalRequest):
+                cards.append(event)
+            elif isinstance(event, TurnFinished):
+                self.assertIsNone(finished)
+                finished = event
+            if finished and len(cards) == count:
                 break
-        finished, request = seen[TurnFinished], seen[ApprovalRequest]
-        self.assertEqual((finished.outcome, request.turn_id), ("completed", finished.turn_id))
-        return request
+        self.assertEqual((len(cards), finished and finished.outcome), (count, "completed"))
+        self.assertEqual({card.turn_id for card in cards}, {finished.turn_id})
+        return cards
 
     def child_command(self, decision):
         return [codex_command(100, threadId=CHILD, turnId=CHILD_TURN, command="touch child.txt",
@@ -120,7 +122,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
-                request = await self.card_after_the_turn(events)
+                [request] = await self.cards_and_turn_end(events)
                 self.assertIsNotNone(request.agent_id)
                 self.assertNotIn(CHILD, request.agent_id)
                 await self.accepted(session.reply(request.request_id, "accept"))
@@ -186,7 +188,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "claude") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
-                request = await self.card_after_the_turn(events)
+                [request] = await self.cards_and_turn_end(events)
                 self.assertIsNotNone(request.agent_id)
                 await self.accepted(session.reply(request.request_id, "allow"))
                 await self.until(events, ApprovalResolved, reason="answered", agent_id=request.agent_id)
@@ -856,8 +858,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
-                card = await self.until(events, ApprovalRequest)
-                await self.until(events, TurnFinished)
+                [card] = await self.cards_and_turn_end(events)
                 await self.accepted(session.send("Second"))
                 await self.until(events, ApprovalResolved, request_id=card.request_id, reason="turn_ended")
                 await self.ended(session, events)
@@ -916,9 +917,10 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script, **hooks) as client:
             session, events = await self.claude_session(client)
             async with session:
-                for _ in range(shown):
-                    await self.until(events, ApprovalRequest)
-                await self.until(events, TurnFinished)
+                if shown:
+                    await self.cards_and_turn_end(events, shown)
+                else:
+                    await self.until(events, TurnFinished)
                 (gate / "resume").unlink()
                 (gate / "exited").unlink(missing_ok=True)
                 (self.root / "go").touch()
@@ -968,7 +970,9 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
                  "agentPath": "/root/child", "kind": "started"}
         script = self.codex_script(
             child_spawned(), child_turn("started"), *(ask(number) for number in range(240)),
-            child_turn("started", LATE, LATE_TURN),
+            # More unread events than the writer holds would interrupt the turn
+            # instead, so the rest waits until the app has the first cards.
+            {"wait_for_file": "read"}, child_turn("started", LATE, LATE_TURN),
             *(ask(number, LATE, LATE_TURN) for number in range(240, 270)),
             codex_notification("item/started", turnId=CODEX_TURN, item=named),
             # 257 cards are the limit: the 18th of the late child fails.
@@ -979,6 +983,9 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
+                for _ in range(240):
+                    await self.until(events, ApprovalRequest)
+                (self.root / "read").touch()
                 result = await self.terminal(events, "failed")
                 self.assertEqual(result.error.code, "protocol_error")
         answered = {entry["received"]["id"] for entry in observations(self.root)
@@ -1377,8 +1384,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             async with await self.open(client, "codex") as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
-                await self.until(events, TurnFinished, outcome="completed")
-                request = await self.until(events, ApprovalRequest)
+                [request] = await self.cards_and_turn_end(events)
                 (gate / "resume").unlink()
                 (gate / "exited").unlink()
                 second = asyncio.ensure_future(session.send("Second"))
@@ -1533,8 +1539,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script, **hooks) as client:
             session, events = await self.claude_session(client)
             async with session:
-                card = await self.until(events, ApprovalRequest)
-                await self.until(events, TurnFinished)
+                [card] = await self.cards_and_turn_end(events)
                 (gate / "resume").unlink()
                 (gate / "exited").unlink(missing_ok=True)
                 (self.root / "go").touch()
