@@ -15,7 +15,7 @@ from pathlib import Path
 import live_boundary as boundary
 import live_native as native
 import live_probe as probe
-sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts/release"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/release"))
 from package import ArgumentParser  # noqa: E402
 
 SYSTEM_TARGETS = frozenset({

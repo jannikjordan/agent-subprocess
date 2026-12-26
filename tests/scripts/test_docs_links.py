@@ -17,7 +17,7 @@ LINK = re.compile(
 
 
 # Released sections are never edited, so their links keep the paths of that time.
-RELEASED_LINKS = {"examples/": "docs/examples/"}
+RELEASED_LINKS = {"examples/python/assistant_sidebar/README.md": "docs/examples/python/assistant_sidebar/README.md"}
 
 
 def prose(path):

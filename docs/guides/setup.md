@@ -23,8 +23,8 @@ subscription-backed runs.
 ## Set up the worker
 
 1. Install the library with its core: the
-   [platform wheel](install-and-pin.md#install-a-release-wheel), or a
-   [source install](install-and-pin.md#install-from-source) with
+   [platform wheel](../guides/install-and-pin.md#install-a-release-wheel), or a
+   [source install](../guides/install-and-pin.md#install-from-source) with
    `AGENT_SUBPROCESS_CORE_PATH` set by your deployment.
 2. Use a supported host with an official CLI authorized for the workload.
 3. Check OS, permission profile and scope of checks in the [compatibility record](../reference/support-table.md#feature-support).

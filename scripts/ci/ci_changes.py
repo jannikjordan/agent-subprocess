@@ -48,6 +48,9 @@ FLAGS = {
         "src/sdks/csharp/**/*.csproj", "src/sdks/csharp/**/buildTransitive/**", "src/sdks/csharp/global.json",
         "src/sdks/csharp/NuGet.Config", "src/sdks/csharp/Directory.Build.*",
         "src/sdks/csharp/**/packages.lock.json", "src/sdks/csharp/**/supported-features.json",
+        # The test folder is already the subfolder that `/**/` asks for above, so match directly in it too.
+        *(f"tests/sdks/csharp/{depth}{name}" for depth in ("", "**/")
+          for name in ("*.csproj", "buildTransitive/**", "packages.lock.json", "supported-features.json")),
     ),
 }  # fmt: skip
 

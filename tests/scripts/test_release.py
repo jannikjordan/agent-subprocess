@@ -340,7 +340,7 @@ class ReleaseTest(unittest.TestCase):
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
-            ("ls-tree", "-r", "-z", AFTER, "--", "docs/changes/", "changes/"): "",
+            ("ls-tree", "-r", "-z", AFTER, "--", "docs/changes", "changes"): "",
         }
         self.set_version(AFTER, "0.2.1")
         self.published_tags = ["v0.2.0"]
@@ -852,6 +852,23 @@ class RevisionVersionTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Changelog fragment 412.fixed.md exists in both folders.", result.stderr)
 
+    def test_a_file_or_symlink_in_place_of_a_fragment_folder_is_refused(self):
+        self.commit("CHANGELOG.md", CHANGELOG)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+        blob = self.git("hash-object", "-w", "CHANGELOG.md")
+        for folder in ("docs/changes", "changes"):
+            for mode in ("100644", "120000"):
+                with self.subTest(folder=folder, mode=mode):
+                    self.git("reset", "-q", "--hard", base)
+                    # Through the index, so that Windows needs no symlink rights.
+                    self.git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{folder}")
+                    self.git("commit", "-q", "-m", folder)
+                    head = self.git("rev-parse", "HEAD")
+                    result = self.changelog_check(base, head, head, target="dev", branch="fix/x")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Invalid changelog fragment: {folder}.", result.stderr)
+
     def test_ci_requires_exact_release_collection_and_prevents_regular_deletions(self):
         self.commit("CHANGELOG.md", CHANGELOG)
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
@@ -1000,8 +1017,11 @@ class RevisionVersionTest(unittest.TestCase):
         self.assertIn(UPGRADE_GROUP, (self.root / "CHANGELOG.md").read_text(encoding="utf-8"))
 
     def test_reads_both_layouts_from_a_subdirectory(self):
-        self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')
+        middle = "sdks/python/pyproject.toml"
+        self.commit(OLD_METADATA, '[project]\nversion="0.1.9"\n')
         (self.root / OLD_METADATA).unlink()
+        self.commit(middle, '[project]\nversion="0.2.0"\n')
+        (self.root / middle).unlink()
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         (self.root / "core").mkdir()
         previous = os.getcwd()
@@ -1009,6 +1029,7 @@ class RevisionVersionTest(unittest.TestCase):
         try:
             self.assertEqual(release.revision_version("HEAD"), "0.2.1")
             self.assertEqual(release.revision_version("HEAD~1"), "0.2.0")
+            self.assertEqual(release.revision_version("HEAD~2"), "0.1.9")
         finally:
             os.chdir(previous)
 
