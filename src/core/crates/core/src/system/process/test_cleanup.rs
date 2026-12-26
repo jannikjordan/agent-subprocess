@@ -1,11 +1,13 @@
 //! Scoped cleanup holds for native subprocess evidence tests.
-use super::*;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 pub(crate) const BOUND: Duration = Duration::from_secs(10);
 static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<Gate>>>> = OnceLock::new();
