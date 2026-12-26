@@ -27,6 +27,8 @@ from agent_subprocess import _protocol_tables
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
+# Concurrent inventories; each probes both providers.
+_INVENTORIES = 2
 _KEPT_ENVIRONMENT = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG")
 # The built fixtures, where the caller names them.
 _FIXTURES = ("AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
@@ -245,11 +247,16 @@ class Recorder:
         """Every query on hand-built values and on inventories of each CLI variant."""
         infos = {"hand_built": [ProviderInfo(provider) for provider in PROVIDERS]}
 
+        # Too many probes at once miss the core's deadlines on a slow machine,
+        # which then reports no version.
+        probes = asyncio.Semaphore(_INVENTORIES)
+
         async def inventories(name, cli):
             client = Client(executables=executables(self.root, self.fake, cli, f"inventory-{name}"))
             for operation in CASES["inventories"]:
                 options = {"include_models": True} if operation == "models" else {"operation": operation}
-                infos[f"{name}/{operation}"] = await client.list_providers(**options)
+                async with probes:
+                    infos[f"{name}/{operation}"] = await client.list_providers(**options)
 
         await asyncio.gather(*(inventories(name, cli) for name, cli in CASES["clis"].items()))
         result = {}
