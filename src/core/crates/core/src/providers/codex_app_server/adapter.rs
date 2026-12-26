@@ -4,7 +4,8 @@ use super::{
 };
 use crate::system::claims::Store;
 use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{check_executable, check_platform, find_installation};
+use crate::run::operation::{Floor, check_executable, check_platform, find_installation_for};
+use crate::session::one_turn::CodexSettings;
 use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
@@ -32,7 +33,8 @@ pub(super) struct AppServer {
     store: Store,
     /// A configured one-turn run: ordinary sources, existing trust and stricter attestation.
     configured: bool,
-    answer_deltas: bool,
+    /// What a configured run brought with it; empty for a chat.
+    settings: CodexSettings,
 }
 
 pub(crate) async fn prepare(
@@ -40,19 +42,20 @@ pub(crate) async fn prepare(
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
-    prepare_with(request, stop, startup, launch(), false).await
+    prepare_with(request, stop, startup, launch(), None).await
 }
 
 /// Prepare the configured route after ordinary-source screening.
 pub(crate) async fn prepare_configured(
     request: &OpenSession,
+    settings: CodexSettings,
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
     if !request.ephemeral || request.resume.is_some() || request.trust_workspace {
         return Err(Failure::invalid_frame());
     }
-    prepare_with(request, stop, startup, super::configured_launch(), true).await
+    prepare_with(request, stop, startup, super::configured_launch(), Some(settings)).await
 }
 
 async fn prepare_with(
@@ -60,12 +63,19 @@ async fn prepare_with(
     stop: &Stop,
     startup: Instant,
     launch: crate::providers::Launch,
-    configured: bool,
+    settings: Option<CodexSettings>,
 ) -> std::result::Result<AppServer, Failure> {
+    let configured = settings.is_some();
     let platform = check_platform()?;
     let executable = request.executable.as_deref();
     check_executable(executable)?;
-    let installation = find_installation(
+    let floor = if configured {
+        Floor::Configured
+    } else {
+        Floor::Base
+    };
+    let installation = find_installation_for(
+        floor,
         Provider::Codex,
         platform,
         executable,
@@ -123,7 +133,7 @@ async fn prepare_with(
         environment,
         store,
         configured,
-        answer_deltas: configured && crate::session::one_turn::answer_deltas(),
+        settings: settings.unwrap_or_default(),
     })
 }
 
@@ -172,19 +182,15 @@ impl Adapter for AppServer {
         let requested = NativeSession {
             cwd: PathBuf::from(&request.cwd),
             selection: request.selection.clone(),
-            family: self.configured.then(crate::session::one_turn::family_selection).flatten(),
+            family: self.settings.family.clone(),
             generation: 1,
             trust_workspace: request.trust_workspace,
             mode: request.mode.clone(),
             resume: request.resume.clone(),
             title: request.title.clone(),
             ephemeral: request.ephemeral,
-            // The transport task leaves the operation's task-local scope.
-            screen: self
-                .configured
-                .then(crate::session::one_turn::screened)
-                .flatten(),
-            close_diagnostic: crate::session::one_turn::close_diagnostic(),
+            screen: self.settings.screen.clone(),
+            close_diagnostic: self.settings.close_diagnostic,
         };
         transport::worker(
             events,
@@ -497,7 +503,7 @@ impl<'a> Connection<'a> {
                 .screen
                 .clone()
                 .and_then(|screen| file_scope::FileScope::retain(&request.cwd, screen)),
-            answer_deltas: server.answer_deltas,
+            answer_deltas: server.settings.answer_deltas,
             account_plan: None,
             chat_account,
             empty_baseline: Totals::default(),

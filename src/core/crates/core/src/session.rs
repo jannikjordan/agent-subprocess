@@ -7,6 +7,8 @@ pub(crate) mod one_turn;
 mod scripted;
 pub(crate) mod transport;
 
+use one_turn::Mode;
+
 use crate::system::claims::{Claim, Store};
 use crate::rules::evidence;
 use crate::base::failure::Failure;
@@ -169,7 +171,7 @@ impl OpenSession {
         Ok(mode)
     }
 
-    fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
+    fn parse(provider: Provider, frame: Map<String, Value>, one_turn: bool) -> Result<Self> {
         if frame.contains_key(crate::wire::protocol::REMOVED_ATTESTATION) {
             return Err(invalid());
         }
@@ -192,7 +194,7 @@ impl OpenSession {
         {
             return Err(invalid());
         }
-        let policy_operation = if one_turn::active() {
+        let policy_operation = if one_turn {
             "run"
         } else {
             "interactive"
@@ -1149,14 +1151,20 @@ async fn adapter(
     request: &OpenSession,
     stop: &Stop,
     startup: Instant,
+    mode: &mut Mode<'_>,
 ) -> Result<Box<dyn Adapter>> {
     #[cfg(test)]
-    if let Some(path) = one_turn::adapter_path() {
-        return Ok(Box::new(scripted::load(&path)?));
+    if let Some(run) = mode.one_turn()
+        && let Some(path) = one_turn::adapter_path(provider)
+    {
+        let mut script = scripted::load(&path)?;
+        script.one_turn = Some(run.child_inputs());
+        return Ok(Box::new(script));
     }
-    if one_turn::configured_codex() {
-        let adapter = codex_app_server::prepare_configured(request, stop, startup).await?;
-        one_turn::native_adapter_selected();
+    if let Some(run) = mode.one_turn_mut().filter(|run| run.is_codex()) {
+        let settings = run.codex_settings();
+        let adapter = codex_app_server::prepare_configured(request, settings, stop, startup).await?;
+        run.native_adapter_selected();
         return Ok(Box::new(adapter));
     }
     #[cfg(debug_assertions)]
@@ -1185,9 +1193,12 @@ async fn adapter(
             codex_app_server::prepare(request, stop, startup).await?,
         ));
     }
-    if (one_turn::active() && provider == Provider::Claude) || claude_session::supported(provider) {
-        let adapter = claude_session::prepare(request, stop, startup).await?;
-        one_turn::native_adapter_selected();
+    if (mode.one_turn().is_some() && provider == Provider::Claude) || claude_session::supported(provider) {
+        let policy = mode.one_turn().and_then(one_turn::State::claude_policy);
+        let adapter = claude_session::prepare(request, policy, stop, startup).await?;
+        if let Some(run) = mode.one_turn_mut() {
+            run.native_adapter_selected();
+        }
         return Ok(Box::new(adapter));
     }
     Err(Failure::new(
@@ -1204,14 +1215,17 @@ pub(crate) async fn run(
     close: watch::Receiver<Option<String>>,
     stop: &Stop,
     start: Instant,
+    mode: Mode<'_>,
 ) {
+    let one_turn = mode.one_turn().is_some();
     let request = frame
         .ok_or_else(invalid)
-        .and_then(|frame| OpenSession::parse(id.provider, frame));
-    run_open(id, request, writer, frames, close, stop, start).await;
+        .and_then(|frame| OpenSession::parse(id.provider, frame, one_turn));
+    run_open(id, request, writer, frames, close, stop, start, mode).await;
 }
 
 // Keep typed tests on the same adapter preparation, driver and cleanup path as stdio.
+#[allow(clippy::too_many_arguments)]
 async fn run_open(
     id: RunIdentity,
     request: Result<OpenSession>,
@@ -1220,14 +1234,18 @@ async fn run_open(
     mut close: watch::Receiver<Option<String>>,
     stop: &Stop,
     start: Instant,
+    mut mode: Mode<'_>,
 ) {
     let prepared = async {
-        let request = one_turn::bind_environment(request?);
+        let mut request = request?;
+        if let Some(run) = mode.one_turn() {
+            run.bind_environment(&mut request);
+        }
         let startup = deadline_after(request.startup, start);
         let (adapter, claim, modes) = {
             let (cancel, prep_stop) = crate::system::process::stop_channel();
             let prep = async {
-                let adapter = adapter(id.provider, &request, &prep_stop, startup).await?;
+                let adapter = adapter(id.provider, &request, &prep_stop, startup, &mut mode).await?;
                 let modes = adapter.permission_modes();
                 require_mode_mapping(&request.mode, modes)?;
                 let store = adapter.store(id.provider, Path::new(&request.cwd));
@@ -1283,7 +1301,7 @@ async fn run_open(
             let mut transport = adapter.start(
                 &request,
                 ProviderEvents {
-                    collect_usage: one_turn::collect_usage(),
+                    collect_usage: mode.one_turn().is_some_and(one_turn::State::collect_usage),
                     #[cfg(test)]
                     test_hold: transport::TEST_APPROVAL_HOLD.try_with(Clone::clone).ok(),
                     claim: Arc::clone(&claim),
@@ -1303,7 +1321,7 @@ async fn run_open(
             let (arm, deadlines) = watch::channel(None);
             let (elapsed, mut alarms) = mpsc::channel(1);
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
-            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup);
+            let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup, mode.reborrow());
             let outcome = session
                 .drive(
                     &mut frames,
@@ -1316,11 +1334,14 @@ async fn run_open(
                 .await;
             let now = Instant::now();
             let drain_deadline = if outcome.is_ok() && !stop.is_set() {
-                one_turn::codex_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
+                let run = session.mode.one_turn();
+                run.and_then(|run| run.codex_drain_deadline(now)).unwrap_or(now + CLOSE_GRACE)
             } else {
                 now + CLOSE_GRACE
             };
-            one_turn::set_close_verdict_deadline(drain_deadline);
+            if let Some(run) = session.mode.one_turn_mut() {
+                run.set_close_verdict_deadline(drain_deadline);
+            }
             let outcome = session
                 .drain(
                     outcome,
@@ -1384,7 +1405,11 @@ async fn run_open(
         Ok(None) => (Ok(()), Value::Null, None),
         Err(error) => (Err(error), Value::Null, None),
     };
-    if one_turn::complete(outcome.as_ref().err()) {
+    // A configured run holds its result until screening, stop and cleanup are done.
+    if let Some(run) = mode.one_turn_mut() {
+        if let Err(failure) = &outcome {
+            run.record_failure(failure);
+        }
         return;
     }
     let status = match outcome.as_ref().err().map(|error| error.code) {
@@ -1519,6 +1544,7 @@ struct Session<'a> {
     approval_count: u64,
     approval_scope: u64,
     backlog: bool,
+    mode: Mode<'a>,
 }
 
 /// Name the sub-agent that an approval event belongs to.
@@ -1630,6 +1656,7 @@ fn queued_duplicate_precedes_cancel() {
 }
 
 impl<'a> Session<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: &'a RunIdentity,
         writer: &'a Writer,
@@ -1638,6 +1665,7 @@ impl<'a> Session<'a> {
         gate: Arc<Mutex<ProviderState>>,
         stop: &'a Stop,
         startup: Instant,
+        mut mode: Mode<'a>,
     ) -> Self {
         Self {
             id,
@@ -1660,7 +1688,7 @@ impl<'a> Session<'a> {
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
-            pending_send: one_turn::initial_send(writer),
+            pending_send: mode.one_turn_mut().and_then(|run| run.initial_send(writer)),
             pending_mode: None,
             pending_title: None,
             pending_title_slot: None,
@@ -1681,6 +1709,7 @@ impl<'a> Session<'a> {
             approval_count: 0,
             approval_scope: RandomState::new().hash_one(&id.run_id),
             backlog: false,
+            mode,
         }
     }
 
@@ -1722,7 +1751,7 @@ impl<'a> Session<'a> {
                     error
                 });
             }
-            if self.closing && one_turn::configured_codex() {
+            if self.closing && self.mode.configured_codex() {
                 break;
             }
             #[cfg(debug_assertions)]
@@ -1824,12 +1853,12 @@ impl<'a> Session<'a> {
         })
     }
 
-    fn emit(&self, kind: &str, turn: Option<u64>, data: Value, capacity: SessionCapacity) -> bool {
-        if one_turn::active() {
-            return one_turn::event(self.writer, self.event_frame(kind, turn, data), capacity);
+    fn emit(&mut self, kind: &str, turn: Option<u64>, data: Value, capacity: SessionCapacity) -> bool {
+        let frame = self.event_frame(kind, turn, data);
+        match &mut self.mode {
+            Mode::Chat => self.writer.session_event(frame, capacity),
+            Mode::OneTurn(run) => run.event(self.writer, frame, capacity),
         }
-        self.writer
-            .session_event(self.event_frame(kind, turn, data), capacity)
     }
 
     fn result(&mut self, command: Command, error: Option<&Failure>) {
@@ -1856,7 +1885,7 @@ impl<'a> Session<'a> {
                 SessionCapacity::ConfirmedTitle(title_slot),
             );
         }
-        if one_turn::active() && command.id.is_empty() {
+        if self.mode.one_turn().is_some() && command.id.is_empty() {
             return;
         }
         write_command_result(self.writer, self.id, &command.id, credit, error);
@@ -1872,7 +1901,7 @@ impl<'a> Session<'a> {
         frame: Map<String, Value>,
         result: OwnedSemaphorePermit,
     ) -> Result<()> {
-        if one_turn::active() && frame.get("type").and_then(Value::as_str) != Some("approval_reply")
+        if self.mode.one_turn().is_some() && frame.get("type").and_then(Value::as_str) != Some("approval_reply")
         {
             return Err(invalid());
         }
@@ -2101,7 +2130,7 @@ impl<'a> Session<'a> {
     ) -> Result<()> {
         // A stop that ended an active turn still needs the regular interrupt
         // exchange. A stop during close can go straight to containment cleanup.
-        let interrupt_close_on_stop = one_turn::configured_codex()
+        let interrupt_close_on_stop = self.mode.configured_codex()
             && (self.closing || !stop.is_set());
         let close_input_by = (until - CLOSE_GRACE / 2).min(Instant::now() + CLOSE_GRACE / 2);
         if stop.reason() == Some(StopReason::Cancel)
@@ -2292,7 +2321,7 @@ impl<'a> Session<'a> {
                 interrupt.sent = true;
             } else if self.closing
                 // Configured Codex needs the drain's verdict deadline before Close.
-                && (!one_turn::configured_codex() || state.draining)
+                && (!self.mode.configured_codex() || state.draining)
                 && (eof || self.turn.is_none() || self.interrupt_ack)
                 && !self.input_closing
             {
@@ -2368,8 +2397,10 @@ impl<'a> Session<'a> {
         let buffered = self.buffered_at_drain > 0;
         self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
-            ProviderEvent::RunToolInventory(inventory) if one_turn::active() => {
-                one_turn::tool_inventory(self.writer, inventory);
+            ProviderEvent::RunToolInventory(inventory) => {
+                if let Some(run) = self.mode.one_turn_mut() {
+                    run.tool_inventory(self.writer, inventory);
+                }
             }
             ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
                 if pending {
@@ -2413,13 +2444,15 @@ impl<'a> Session<'a> {
                     self.emit("session", None, report, SessionCapacity::Report);
                 }
             }
-            ProviderEvent::RunUsage(summary) if one_turn::active() => {
-                one_turn::usage(self.writer, summary);
+            ProviderEvent::RunUsage(summary) => {
+                if let Some(run) = self.mode.one_turn_mut() {
+                    run.usage(self.writer, summary);
+                }
             }
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
             }
-            ProviderEvent::LateUsage(id, data) if !self.closing && !one_turn::active() => {
+            ProviderEvent::LateUsage(id, data) if !self.closing && self.mode.one_turn().is_none() => {
                 self.emit("usage", Some(id), data, SessionCapacity::Event);
             }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
@@ -2554,11 +2587,17 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
-            ProviderEvent::RunCloseConfirmed(at) => one_turn::record_close_verdict(at),
+            ProviderEvent::RunCloseConfirmed(at) => {
+                if let Some(run) = self.mode.one_turn_mut() {
+                    run.record_close_verdict(at);
+                }
+            }
             // Drain keeps its earlier error when shutdown itself fails.
             ProviderEvent::RunCloseFailed(error) => return Err(error),
             ProviderEvent::Failed(error) => {
-                one_turn::complete(Some(&error));
+                if let Some(run) = self.mode.one_turn_mut() {
+                    run.record_failure(&error);
+                }
                 // A native result may still arrive while the failed connection drains.
                 if stop.is_none()
                     && let Some(turn) = &mut self.turn
@@ -2629,7 +2668,7 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let policy = self.request.approval_policy.as_deref();
-        let configured_run = one_turn::active();
+        let configured_run = self.mode.one_turn().is_some();
         if let Some(policy) = policy {
             pending.request.restrict_policy(policy);
         }
@@ -2907,7 +2946,7 @@ impl<'a> Session<'a> {
             self.observations
                 .send_modify(|state| state.finished = turn.id);
         }
-        if one_turn::active() {
+        if self.mode.one_turn().is_some() {
             self.closing = true;
         }
         self.reset_idle();
