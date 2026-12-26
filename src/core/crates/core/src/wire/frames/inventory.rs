@@ -1,7 +1,7 @@
 //! The `list_providers` request.
 
 use super::Inbound;
-use crate::wire::fields::{Fields, deadline, executable};
+use crate::wire::fields::{deadline, executable};
 use crate::wire::members::{Field, Projection, plain};
 use serde_json::{Map, Value};
 
@@ -33,14 +33,13 @@ pub(super) const INVENTORY: &[Field] = &[
 ];
 
 pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
-    let fields = Fields(frame);
     let parsed = (|| {
-        let include_usage = fields
+        let include_usage = frame
             .get("include_usage")
             .and_then(Value::as_bool)
             .ok_or(())?;
         let deadline_seconds = deadline(frame)?;
-        let (codex, claude) = match fields.get("executables") {
+        let (codex, claude) = match frame.get("executables") {
             None => (None, None),
             Some(Value::Object(executables)) => (
                 executable(executables.get("codex"))?,
@@ -48,7 +47,7 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             ),
             Some(_) => return Err(()),
         };
-        let operation = match fields.get("operation") {
+        let operation = match frame.get("operation") {
             None => None,
             Some(Value::String(value))
                 if matches!(value.as_str(), "run" | "interactive" | "auth") =>
@@ -57,12 +56,12 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             }
             _ => return Err(()),
         };
-        let include_models = match fields.get("include_models") {
+        let include_models = match frame.get("include_models") {
             None => false,
             Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
         };
         let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
-        let auth_opt_in = |name| match fields.get(name) {
+        let auth_opt_in = |name| match frame.get(name) {
             None | Some(Value::Bool(false)) => Ok(false),
             Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => Ok(true),
             _ => Err(()),

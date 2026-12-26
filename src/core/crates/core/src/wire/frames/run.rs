@@ -98,6 +98,19 @@ const RUN: &[Field] = &[
     payload("approval_timeout_seconds"),
 ];
 
+/// A run that names one of these keeps its identity when it is refused.
+const SCOPED_MEMBERS: [&str; 9] = [
+    "app_tools",
+    "system_prompt",
+    REMOVED_ATTESTATION,
+    crate::rules::turn_limit::FEATURE,
+    "artifact_dir",
+    "approval_policy",
+    "approval_timeout_seconds",
+    "output_schema",
+    "reports",
+];
+
 /// Reject duplicate recognized keys before decoding can discard an earlier failure.
 pub(super) fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(&header, "run_id") else {
@@ -115,21 +128,15 @@ pub(super) fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound
     if !repeated && let Some(frame) = members(text, RUN) {
         return parse_run(&frame);
     }
+    // Values are unread here, so presence alone counts for these three too.
+    let scoped = SCOPED_MEMBERS
+        .iter()
+        .chain(&["workspace_trusted", "native_tools", "answer_deltas"])
+        .any(|&key| presence.contains_key(key));
     Inbound::InvalidRun {
         run_id,
         provider,
-        scoped: presence.contains_key("app_tools")
-            || presence.contains_key("system_prompt")
-            || presence.contains_key(REMOVED_ATTESTATION)
-            || presence.contains_key("workspace_trusted")
-            || presence.contains_key(crate::rules::turn_limit::FEATURE)
-            || presence.contains_key("native_tools")
-            || presence.contains_key("artifact_dir")
-            || presence.contains_key("approval_policy")
-            || presence.contains_key("approval_timeout_seconds")
-            || presence.contains_key("output_schema")
-            || presence.contains_key("reports")
-            || presence.contains_key("answer_deltas"),
+        scoped,
     }
 }
 
@@ -190,9 +197,9 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
             ));
         }
     }
-    if fields.persistent().is_err() {
+    let Ok(persistent) = fields.persistent() else {
         return Some(invalid("session"));
-    }
+    };
     if fields
         .get("resume_session_id")
         .is_some_and(|value| !value.as_str().is_some_and(crate::providers::is_session_id))
@@ -233,7 +240,7 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     } else {
         None
     };
-    if fields.has("resume_session_id") && fields.persistent() == Ok(false) {
+    if fields.has("resume_session_id") && !persistent {
         return Some(crate::rules::run_rules::validation_failure("retention_pair"));
     }
     native_tool_failure.or(approval_failure).or(bounds_failure)
@@ -263,18 +270,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let fields = Fields(frame);
     let permissions = fields.str("permissions");
     let scoped = matches!(permissions, Some("user_cli" | "app_tools"))
-        || fields.has("app_tools")
-        || fields.has("system_prompt")
-        || fields.has(REMOVED_ATTESTATION)
-        || fields.has(crate::rules::turn_limit::FEATURE)
+        || SCOPED_MEMBERS.iter().any(|&key| fields.has(key))
         || fields
             .get("native_tools")
             .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
-        || fields.has("artifact_dir")
-        || fields.has("approval_policy")
-        || fields.has("approval_timeout_seconds")
-        || fields.has("output_schema")
-        || fields.has("reports")
         || fields
             .get("answer_deltas")
             .is_some_and(|value| value != &Value::Bool(false));

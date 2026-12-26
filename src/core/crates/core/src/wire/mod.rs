@@ -5,7 +5,7 @@ mod fields;
 mod frames;
 mod members;
 mod output;
-pub mod protocol;
+pub(crate) mod protocol;
 mod queue;
 mod reader;
 mod writer;
