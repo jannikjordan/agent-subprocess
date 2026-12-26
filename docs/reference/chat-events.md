@@ -36,8 +36,8 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - `ApprovalRequest.agent_id` and `ApprovalResolved.agent_id` name the sub-agent. The main agent has none.
 - A request and its resolution can arrive before or after `TurnFinished`. Answer it with `reply` as usual.
 - An unanswered request makes the sub-agent wait. `approval_timeout_seconds` denies it.
-- `interrupt` stops the running turn and every sub-agent, also between turns. `close` stops everything.
-- ⚠️ Codex: a shell command that was already approved can still finish after `interrupt`, for the main agent too.
+- `interrupt` stops the running turn and every sub-agent, also between turns. `close` ends the session and its agents.
+- ⚠️ Codex: a shell command that was already approved can still finish after `interrupt`, for the main agent too. Whether `close` ends it was not tested.
 - ⚠️ Claude: you stop a turn after a sub-agent has finished, and a later turn resumes that agent. If it then starts its own sub-agent, the library stops both and shows no request.
   - Start a new sub-agent instead of resuming the old one.
   - Without the stop, the request appears and can be allowed. Its `turn_id` is `t0`, which is no turn.
