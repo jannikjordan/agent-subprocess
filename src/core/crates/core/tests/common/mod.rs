@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-#[path = "../../src/hooks/names.rs"]
+#[path = "../../src/base/hooks/names.rs"]
 pub mod hooks;
 
 pub mod child_test;

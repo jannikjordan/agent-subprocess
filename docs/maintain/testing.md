@@ -141,7 +141,7 @@ core and the fake CLI and cover:
 Set `CONFORMANCE_FILTER` to a substring of a case name to run a subset, and
 `AGENT_SUBPROCESS_FAKE_CLI` to reuse a fake CLI you built. The tests steer
 the core through `AGENT_SUBPROCESS_CORE_TEST_*` variables (see
-`src/core/crates/core/src/hooks.rs`). Only debug builds read them, so a release
+`src/core/crates/core/src/base/hooks.rs`). Only debug builds read them, so a release
 core ignores them.
 
 - To test a prebuilt release core, set `AGENT_SUBPROCESS_RELEASE_CORE` to it and run the conformance tests (`cargo test --release --test conformance`).

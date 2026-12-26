@@ -56,7 +56,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // Compile the same parser in the harness without exposing core internals.
-#[path = "../src/exact_json.rs"]
+#[path = "../src/base/exact_json.rs"]
 #[allow(dead_code)]
 mod exact_json;
 

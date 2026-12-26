@@ -328,7 +328,7 @@ mod tests {
         let mut child = Command::new(env::current_exe().unwrap());
         child.args([
             "--exact",
-            "user_cli::tests::synthetic_secret_reaches_provider_and_descendant_only_when_named",
+            "screening::user_cli::tests::synthetic_secret_reaches_provider_and_descendant_only_when_named",
         ]);
         if let Some(stage) = env::var_os(STAGE) {
             assert_eq!(env::var_os(SECRET).is_some(), env::var_os(EXPECT).is_some());

@@ -1856,7 +1856,7 @@ mod tests {
             let directory = crate::system::platform::TemporaryDirectory::new().unwrap();
             let done = directory.path().join("pidfd-denial-verified");
             let mut worker = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "process::unix::tests::denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock"])
+                .args(["--exact", "system::process::unix::tests::denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock"])
                 .env(WORKER, &done)
                 .env(crate::base::hooks::CONFINE, directory.path())
                 .env_remove(crate::base::hooks::CLAIM_ACCOUNT_HOME)

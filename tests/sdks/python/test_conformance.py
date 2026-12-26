@@ -62,7 +62,7 @@ PROVIDERS = ("codex", "claude")
 # Discovery roots besides PATH. Process cases point them into their own
 # directory so an installed CLI is never a candidate.
 DISCOVERY_ROOTS = tuple(RUNNER["discovery_roots"])
-# The debug core's hooks (src/core/crates/core/src/hooks.rs) that replace the
+# The debug core's hooks (src/core/crates/core/src/base/hooks.rs) that replace the
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
 # leave nothing to discovery.

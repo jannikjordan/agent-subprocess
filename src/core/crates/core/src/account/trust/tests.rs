@@ -578,7 +578,7 @@ fn sidecar_serializes_processes_even_after_config_replacement() {
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "trust::tests::sidecar_serializes_processes_even_after_config_replacement",
+            "account::trust::tests::sidecar_serializes_processes_even_after_config_replacement",
         ])
         .env(CHILD, dir.path())
         .output()
