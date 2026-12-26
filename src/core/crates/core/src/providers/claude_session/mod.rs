@@ -13,7 +13,7 @@ mod replay;
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::system::claims::Store;
 use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{check_executable, check_platform, find_installation_for};
+use crate::run::operation::{check_executable, check_platform, find_installation};
 use crate::system::process::{self, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
 use crate::session::approval::Owner;
@@ -182,7 +182,7 @@ pub(crate) async fn prepare(
         requirements_for(request.ephemeral, request.title.is_some())
     };
     let required = [&requirements];
-    let discovery = find_installation_for(
+    let discovery = find_installation(
         policy.is_some(),
         Provider::Claude,
         platform,

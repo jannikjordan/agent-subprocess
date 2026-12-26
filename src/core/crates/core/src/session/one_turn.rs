@@ -5,6 +5,7 @@ use crate::wire::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
 use crate::run::run_usage::UsageObservation;
 use crate::screening::user_cli::screen::{self, Screen};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::path::PathBuf;
@@ -68,35 +69,6 @@ impl Mode<'_> {
         request
     }
 
-    pub(super) fn codex_drain_deadline(&self, now: Instant) -> Option<Instant> {
-        self.one_turn().and_then(|run| run.codex_drain_deadline(now))
-    }
-
-    pub(super) fn set_close_verdict_deadline(&mut self, until: Instant) {
-        if let Some(run) = self.one_turn_mut() {
-            run.set_close_verdict_deadline(until);
-        }
-    }
-
-    // What only a configured run keeps of the provider events.
-    pub(super) fn record_close_verdict(&mut self, observed: Instant) {
-        if let Some(run) = self.one_turn_mut() {
-            run.record_close_verdict(observed);
-        }
-    }
-
-    pub(super) fn tool_inventory(&mut self, writer: &Writer, inventory: crate::rules::tool_inventory::ToolInventory) {
-        if let Some(run) = self.one_turn_mut() {
-            run.tool_inventory(writer, inventory);
-        }
-    }
-
-    pub(super) fn usage(&mut self, writer: &Writer, observation: UsageObservation) {
-        if let Some(run) = self.one_turn_mut() {
-            run.usage(writer, observation);
-        }
-    }
-
     /// Record a failure of a configured run, which holds its result until
     /// screening, stop and cleanup are done. False for a chat.
     pub(super) fn complete(&mut self, failure: Option<&Failure>) -> bool {
@@ -149,7 +121,10 @@ pub(crate) struct State {
     model: Option<String>,
     family: Option<FamilySelection>,
     bytes: usize,
-    completed: Arc<AtomicBool>,
+    completed: bool,
+    /// What the scripted child reads when its adapter finishes.
+    #[cfg(test)]
+    child_completed: Arc<AtomicBool>,
     close_verdict_by: Option<Instant>,
     close_confirmed: bool,
     interrupted: bool,
@@ -206,10 +181,6 @@ impl State {
         self.close_verdict_by = Some(until);
     }
 
-    pub(super) fn record_close_verdict(&mut self, observed: Instant) {
-        self.close_confirmed |= self.close_verdict_by.is_some_and(|until| observed <= until);
-    }
-
     #[cfg(test)]
     pub(super) fn close_confirmed(&self) -> bool {
         self.close_confirmed
@@ -240,20 +211,28 @@ impl State {
         })
     }
 
-    /// Retain the native reading even when presentation frames overflow.
-    pub(super) fn tool_inventory(&mut self, writer: &Writer, inventory: crate::rules::tool_inventory::ToolInventory) {
-        if self.inventory_events && self.tool_inventory.as_ref() != Some(&inventory) {
-            writer.event(RunEvent::ToolInventory(inventory.clone()));
-        }
-        self.tool_inventory = Some(inventory);
-    }
-
-    pub(super) fn usage(&mut self, writer: &Writer, observation: UsageObservation) {
-        if self.collect_usage
-            && self.usage.replace(observation).map(|previous| previous.current)
-                != Some(observation.current)
-        {
-            writer.event(RunEvent::Usage(observation.current));
+    /// What only a configured run keeps of the provider events. Native readings
+    /// are retained even when presentation frames overflow.
+    pub(super) fn observe(&mut self, writer: &Writer, event: ProviderEvent) {
+        match event {
+            ProviderEvent::RunToolInventory(inventory) => {
+                if self.inventory_events && self.tool_inventory.as_ref() != Some(&inventory) {
+                    writer.event(RunEvent::ToolInventory(inventory.clone()));
+                }
+                self.tool_inventory = Some(inventory);
+            }
+            ProviderEvent::RunUsage(observation) => {
+                if self.collect_usage
+                    && self.usage.replace(observation).map(|previous| previous.current)
+                        != Some(observation.current)
+                {
+                    writer.event(RunEvent::Usage(observation.current));
+                }
+            }
+            ProviderEvent::RunCloseConfirmed(observed) => {
+                self.close_confirmed |= self.close_verdict_by.is_some_and(|until| observed <= until);
+            }
+            _ => {}
         }
     }
 
@@ -305,7 +284,9 @@ impl State {
                 }
             }
             Some("turn_finished") => {
-                self.completed.store(frame["data"]["outcome"] == "completed", Ordering::Relaxed);
+                self.completed = frame["data"]["outcome"] == "completed";
+                #[cfg(test)]
+                self.child_completed.store(self.completed, Ordering::Relaxed);
                 self.interrupted = frame["data"]["outcome"] == "interrupted";
             }
             Some("approval_request" | "approval_resolved") => {
@@ -341,7 +322,9 @@ impl State {
             model: None,
             family: None,
             bytes: 0,
-            completed: Arc::default(),
+            completed: false,
+            #[cfg(test)]
+            child_completed: Arc::default(),
             close_verdict_by: None,
             close_confirmed: false,
             interrupted: false,
@@ -426,7 +409,7 @@ impl State {
         ChildInputs {
             deadline: self.deadline,
             screen: self.screen.clone(),
-            completed: self.completed.clone(),
+            completed: self.child_completed.clone(),
         }
     }
 }
@@ -729,7 +712,7 @@ pub(crate) async fn run(
         execution.err().or_else(|| state.failure.take()).or_else(|| {
             if state.interrupted {
                 Some(cancelled())
-            } else if !state.completed.load(Ordering::Relaxed) {
+            } else if !state.completed {
                 Some(Failure::protocol("The CLI ended without a completed turn."))
             } else if state.provider == Provider::Codex && !state.close_confirmed {
                 Some(Failure::protocol("Codex did not confirm a clean configured close."))

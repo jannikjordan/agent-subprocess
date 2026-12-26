@@ -29,8 +29,12 @@ impl<'a> Session<'a> {
         let buffered = self.buffered_at_drain > 0;
         self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
-            ProviderEvent::RunToolInventory(inventory) => {
-                self.mode.tool_inventory(self.writer, inventory);
+            event @ (ProviderEvent::RunToolInventory(_)
+            | ProviderEvent::RunUsage(_)
+            | ProviderEvent::RunCloseConfirmed(_)) => {
+                if let Some(run) = self.mode.one_turn_mut() {
+                    run.observe(self.writer, event);
+                }
             }
             ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
                 if pending {
@@ -73,9 +77,6 @@ impl<'a> Session<'a> {
                     self.mode_changes_after = mode_changes_after;
                     self.emit("session", None, report, SessionCapacity::Report);
                 }
-            }
-            ProviderEvent::RunUsage(summary) => {
-                self.mode.usage(self.writer, summary);
             }
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
@@ -215,7 +216,6 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
-            ProviderEvent::RunCloseConfirmed(at) => self.mode.record_close_verdict(at),
             // Drain keeps its earlier error when shutdown itself fails.
             ProviderEvent::RunCloseFailed(error) => return Err(error),
             ProviderEvent::Failed(error) => {

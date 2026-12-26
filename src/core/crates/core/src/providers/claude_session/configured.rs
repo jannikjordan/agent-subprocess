@@ -219,18 +219,18 @@ impl Policy {
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         self.check().await?;
+        let account = crate::account::auth::check_subscription(
+            crate::providers::Provider::Claude,
+            argv,
+            std::path::Path::new(&request.cwd),
+            stop,
+            deadline,
+            false,
+        );
+        #[cfg(test)]
+        let account = crate::account::auth::CONFIGURED_STATUS.scope((), account);
         crate::system::process::CHILD_ENVIRONMENT
-            .scope(
-                request.environment.clone(),
-                crate::account::auth::check_subscription(
-                    crate::providers::Provider::Claude,
-                    argv,
-                    std::path::Path::new(&request.cwd),
-                    stop,
-                    deadline,
-                    false,
-                ),
-            )
+            .scope(request.environment.clone(), account)
             .await?;
         self.check().await
     }

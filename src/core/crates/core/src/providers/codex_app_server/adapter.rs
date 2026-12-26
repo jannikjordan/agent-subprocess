@@ -4,7 +4,7 @@ use super::{
 };
 use crate::system::claims::Store;
 use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{check_executable, check_platform, find_installation_for};
+use crate::run::operation::{check_executable, check_platform, find_installation};
 use crate::session::one_turn::CodexSettings;
 use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
@@ -68,7 +68,7 @@ async fn prepare_with(
     let platform = check_platform()?;
     let executable = request.executable.as_deref();
     check_executable(executable)?;
-    let installation = find_installation_for(
+    let installation = find_installation(
         configured,
         Provider::Codex,
         platform,
