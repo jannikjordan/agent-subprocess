@@ -206,6 +206,32 @@ impl Status {
             Self::Unknown => "unknown",
         }
     }
+
+    /// The provider inventory's name, which does not say "signed in" for both.
+    fn inventory_name(&self) -> &'static str {
+        match self {
+            Self::Eligible => "signed_in",
+            Self::Ineligible => "subscription_required",
+            Self::Out | Self::Unknown => self.name(),
+        }
+    }
+}
+
+/// Create a private default store when nothing is at its path. Each provider
+/// decides when to call it and maps the error to its own text.
+fn create_missing_home(home: &Path) -> std::io::Result<()> {
+    let absent = std::fs::symlink_metadata(home)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if absent {
+        crate::system::platform::create_private_directory(home).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn interruption(stop: &Stop) -> Failure {
