@@ -1,4 +1,4 @@
-//! Writes down every `error` object a test reads, so the failures of two
+//! Writes down every error object a test reads, so the failures of two
 //! source trees can be compared. Off unless [`ERRORS`] names a folder.
 
 use serde_json::Value;
@@ -18,27 +18,42 @@ pub fn case(name: &str) {
     CASE.set(Some(name.to_owned()));
 }
 
-/// Where `src/protocol/schema` puts an error object in a core frame.
-const PLACES: [&str; 9] = [
+/// Where `src/protocol/schema` puts an error object in a core frame, outside
+/// the provider list.
+const PLACES: [&str; 8] = [
     "/result/error",
+    "/result/image_cleanup_error",
     "/session/error",
     "/data/error",
-    "/providers/0/error",
-    "/providers/1/error",
     "/auth/error",
     "/workspace_trust/error",
     "/install_cli/error",
     "/cli_update/error",
 ];
 
-/// Append each `error` object of `frame`, with run IDs and fixture paths masked.
+/// The same for each entry of the provider list.
+const PROVIDER_PLACES: [&str; 5] = [
+    "/error",
+    "/model_catalog_error",
+    "/feature_checks/run/probe_error",
+    "/feature_checks/interactive/probe_error",
+    "/feature_checks/interactive/ephemeral_error",
+];
+
+/// Append each error object of `frame`, with run IDs and fixture paths masked.
 pub fn errors(frame: &Value) {
     let Some(folder) = std::env::var_os(ERRORS) else {
         return;
     };
+    let providers = frame["providers"].as_array().into_iter().flatten();
     let found: Vec<&Value> = PLACES
         .iter()
         .filter_map(|place| frame.pointer(place))
+        .chain(providers.flat_map(|provider| {
+            PROVIDER_PLACES
+                .iter()
+                .filter_map(|place| provider.pointer(place))
+        }))
         .filter(|error| !error.is_null())
         .collect();
     if found.is_empty() {
