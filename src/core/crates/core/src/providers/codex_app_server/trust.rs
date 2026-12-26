@@ -1,11 +1,11 @@
 //! Advisory workspace trust preflight. The App Server owns any trust write.
 
 use crate::base::failure::Failure;
+use crate::screening::user_cli::filesystem::open_no_follow;
 use crate::system::platform;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
@@ -153,21 +153,8 @@ fn metadata_bytes(path: &Path) -> Option<Vec<u8>> {
     if !metadata.is_file() || metadata.len() > MAX_GIT_METADATA_BYTES {
         return None;
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
     // Git metadata can change between the metadata check and the open.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).ok()?;
+    let file = open_no_follow(path, false).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -191,15 +178,7 @@ fn git_metadata_path(directory: &Path, target: &[u8]) -> Option<PathBuf> {
     #[cfg(not(unix))]
     let target = std::str::from_utf8(target).ok()?;
 
-    let joined = directory.join(target);
-    let mut absolute = PathBuf::new();
-    for component in joined.components() {
-        if component == Component::ParentDir {
-            absolute.pop();
-        } else {
-            absolute.push(component.as_os_str());
-        }
-    }
+    let absolute = platform::fold_parents(&directory.join(target));
     absolute.is_absolute().then_some(absolute)
 }
 

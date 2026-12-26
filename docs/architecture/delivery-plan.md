@@ -103,6 +103,11 @@ Codex runs offer no sub-agent tools.
 [Image generation](../reference/native-tools.md#codex-image-generation),
 [sub-agents](../reference/chat-events.md#sub-agents)
 
+**0.18.0.** Moved the repository to `src/core`, `src/protocol` and `src/sdks`
+and sorted the core source by topic. On macOS and Linux the core leaves the
+host's terminal by itself.
+[Starting the core](../protocol/transport.md#starting-the-core)
+
 Claude reports are supported on macOS for fresh ephemeral, fresh
 persistent and resumed `prompt_only` runs. Both providers support schemas
 on those routes on macOS, Linux x64 and Windows 11.

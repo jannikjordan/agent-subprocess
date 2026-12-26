@@ -274,14 +274,14 @@ impl AppServer {
                     }
                     Next::Close | Next::Drained => events.graceful_close_deadline(),
                     Next::Reopen { .. } => None,
-                }, diagnostic);
+                }, diagnostic, self.configured);
             // A configured answer also needs a zero exit and settled descendants. The
             // worker already consumed the close, so a failed verdict is reported here.
             let session = async {
-                if !self.configured {
-                    return session.await;
-                }
-                let (next, verdict) = process::one_turn_exit(stop, session).await?;
+                let (next, verdict) = match session.await? {
+                    closed if !self.configured => return Result::<Next>::Ok(closed.value),
+                    closed => closed.verdict(stop),
+                };
                 let clean = verdict.is_ok() && matches!(next, Next::Drained);
                 if let Some(trace) = diagnostic {
                     trace.record("close_verdict", Some(i32::from(!clean)));

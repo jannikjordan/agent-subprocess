@@ -7,7 +7,8 @@ use crate::system::claims::sha256 as digest;
 mod tests;
 
 use super::filesystem::{Identity, alias, folded_name, identity, open, resolve_nearest};
-use crate::{base::failure::Failure, system::platform::Environment, providers::Provider};
+use crate::system::platform::{Environment, is_plain_absolute};
+use crate::{base::failure::Failure, providers::Provider};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -343,14 +344,7 @@ impl Screen {
     /// Require an absolute, resolved directory with no loader aliases.
     pub(crate) fn directory(&mut self, path: &Path) -> Result<()> {
         self.time()?;
-        if !path.is_absolute()
-            || path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
-        {
+        if !is_plain_absolute(path) {
             return Err(self.error(Refusal::Discovery));
         }
         for parent in path.ancestors().take(MAX_ANCESTORS + 1) {
@@ -440,14 +434,7 @@ impl Screen {
     /// Read one source at most once, with bounded allocation and stability.
     pub(crate) fn read_bytes(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.time()?;
-        if !path.is_absolute()
-            || path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
-        {
+        if !is_plain_absolute(path) {
             return Err(self.error(Refusal::Discovery));
         }
         self.parents(path)?;

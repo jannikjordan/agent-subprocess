@@ -101,6 +101,12 @@ impl Images {
 }
 
 impl Route for Images {
+    const IMAGE_INPUT: bool = true;
+
+    fn record_limit(&self) -> usize {
+        RECORD_LIMIT
+    }
+
     fn refused(&self, message: String) -> Failure {
         refused(message)
     }

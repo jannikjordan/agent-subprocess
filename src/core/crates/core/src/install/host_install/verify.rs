@@ -96,6 +96,32 @@ pub(super) fn failure(code: &'static str) -> Failure {
     )
 }
 
+/// A refusal of the host, with the reason the inventory reports.
+pub(super) fn prerequisite(reason: &'static str, message: &'static str) -> Failure {
+    Failure::new("installer_unavailable", message).with_reason(reason)
+}
+
+/// The curl an install on this host needs, probed from `cwd`.
+#[cfg(any(target_os = "linux", windows))]
+pub(super) async fn require_host_curl(
+    cwd: &Path,
+    home: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    let ctx = Context {
+        cwd,
+        env: environment(home),
+        stop,
+        deadline,
+    };
+    ctx.require_bounded_curl(prerequisite(
+        "missing_prerequisite",
+        "The host needs curl 8.4 or newer.",
+    ))
+    .await
+}
+
 pub(super) fn destination_failure() -> Failure {
     failure("installer_verification_failed")
 }
@@ -324,6 +350,21 @@ impl Context<'_> {
         let argv = macos_file_limit(argv);
         let line = self.capture(&argv, transport::failed()).await?;
         Ok(transport::response(&line)?.to_owned())
+    }
+
+    /// Run the recipe's vendor command in this context.
+    pub(super) async fn run_installer(&self, argv: Vec<OsString>) -> Result<(), Failure> {
+        vendor_command(
+            Spec {
+                argv,
+                cwd: self.cwd.into(),
+                env: self.env.clone(),
+                label: hook_label!("installer-script"),
+            },
+            self.stop,
+            self.deadline,
+        )
+        .await
     }
 
     /// Refuse a curl that cannot hold the download limit on an unknown length.

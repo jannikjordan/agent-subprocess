@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.18.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Set `AGENT_SUBPROCESS_CORE_INHERIT_TERMINAL=1` for terminal sign-in and auth inventories if you start the core without an SDK. [Details](docs/protocol/transport.md#keep-the-terminal-for-sign-in)
+- Create stored pickles of `SessionError` and `WorkspaceTrustError` again. Those from older releases still fail to load.
+- Use `#subdirectory=src/sdks/python` and build the core from `src/core` when you install from Git. The old folders are gone.
+
+### Fixed
+
+- **Errors:** New pickles and copies of `SessionError` and `WorkspaceTrustError` can be loaded again.
+
+### Changed
+
+- **Core:** Started as a plain child on macOS and Linux, it leaves the host's terminal, except for terminal sign-in and auth inventories. (#269)
+
+### Maintenance
+
+- **Repository:** Clean code rules and a size check for Python and Rust guard later changes.
+- **Rust core:** The source files are sorted into folders by topic.
+- **Rust core:** Starting and ending child processes has one shared home in smaller files.
+- **Rust core:** The wire protocol is split into small files with one reader for request fields.
+- **Rust core:** The code for provider launches and event decoding is split into small files.
+- **Repository:** Source, tests, examples and docs moved into new folders. Installed wheels work as before.
+
 ## 0.17.0
 
 <!-- Generated from changes/ -->

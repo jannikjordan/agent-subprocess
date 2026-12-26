@@ -201,10 +201,6 @@ pub(crate) fn held_turn(
 }
 
 impl Generation {
-    pub(crate) fn record_limit(&self) -> usize {
-        if self.templates.is_some() { RAW_RECORD_LIMIT } else { RECORD_LIMIT }
-    }
-
     /// Whether a finished turn has images to publish.
     pub(crate) fn outcome(&mut self, staged: bool) -> Result<(), Failure> {
         if let Some(failure) = self.broken.take() {
@@ -362,6 +358,12 @@ impl Generation {
 }
 
 impl Route for Generation {
+    const IMAGE_INPUT: bool = false;
+
+    fn record_limit(&self) -> usize {
+        if self.templates.is_some() { RAW_RECORD_LIMIT } else { RECORD_LIMIT }
+    }
+
     fn refused(&self, message: String) -> Failure {
         missing_capability(format!("{message} {NOT_SENT}"))
     }

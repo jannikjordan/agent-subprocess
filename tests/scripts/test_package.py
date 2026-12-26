@@ -553,7 +553,7 @@ class PackageTest(unittest.TestCase):
         """A copy of the fake CLI in `directory` that answers any command line with `steps`."""
         core = (directory or self.root) / ("core.exe" if os.name == "nt" else "core")
         scenario = {"run": {"steps": list(steps)}, "observe": observe}
-        shutil.copy2(_binaries.fake_cli(), core)
+        _binaries.copy_binary(_binaries.fake_cli(), core)
         core.with_name(core.name + ".scenario.json").write_text(json.dumps(scenario), "utf-8")
         return core
 
