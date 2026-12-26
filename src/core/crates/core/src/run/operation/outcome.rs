@@ -15,27 +15,21 @@ use tokio::time::Instant;
 use super::is_python_space;
 
 pub(crate) struct RunCleanup<'a> {
-    pub(super) writer: &'a crate::wire::protocol::Writer,
-    pub(super) run_id: &'a str,
-    pub(super) provider: crate::providers::Provider,
-    pub(super) stop: &'a crate::system::process::Stop,
-    pub(super) reported: std::sync::atomic::AtomicBool,
+    writer: &'a Writer,
+    run_id: &'a str,
+    provider: Provider,
+    stop: &'a Stop,
+    reported: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> RunCleanup<'a> {
     pub(crate) fn new(
-        writer: &'a crate::wire::protocol::Writer,
+        writer: &'a Writer,
         run_id: &'a str,
-        provider: crate::providers::Provider,
-        stop: &'a crate::system::process::Stop,
+        provider: Provider,
+        stop: &'a Stop,
     ) -> Self {
-        Self {
-            writer,
-            run_id,
-            provider,
-            stop,
-            reported: false.into(),
-        }
+        Self { writer, run_id, provider, stop, reported: false.into() }
     }
 
     pub(crate) fn reported(&self) -> bool {
@@ -50,14 +44,14 @@ impl<'a> RunCleanup<'a> {
         self.publish(failure, false);
     }
 
-    pub(super) fn publish(&self, failure: Failure, image: bool) {
+    fn publish(&self, failure: Failure, image: bool) {
         if self
             .reported
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return;
         }
-        let failure = if self.stop.reason() == Some(crate::system::process::StopReason::Invalid) {
+        let failure = if self.stop.reason() == Some(StopReason::Invalid) {
             Failure::invalid_frame()
         } else {
             failure

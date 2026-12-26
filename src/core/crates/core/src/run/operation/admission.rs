@@ -5,15 +5,17 @@
 use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, usage_launches};
 use crate::account::auth::guard::{claude_state, preflight};
 use crate::base::failure::{Failure, Result};
-use crate::providers::{Launch, Provider, claude_session, codex_app_server};
+use crate::providers::{Provider, claude_session, codex_app_server};
+use crate::rules::run_rules::admission_evidence;
+use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
 use crate::system::platform;
 use crate::wire::protocol::RunFrame;
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use super::execute::Prepared;
 use super::record::RunState;
 use super::request::Checked;
 use super::outcome::generation_unavailable;
@@ -32,13 +34,12 @@ pub(super) struct Admitted {
 
 /// The readings a usage guard admits or refuses, for the result.
 pub(super) type Readings = Arc<Mutex<Vec<Window>>>;
-/// A usage guard with the preflight readings that admitted the run.
-pub(super) type Gate = (Guard, Arc<Snapshot>);
 
 /// Proof that a run without its own usage request may send: a preflight
 /// admitted it, or it has no guard. Only `Admitted::clear` makes one.
 pub(super) struct Settled {
-    pub(super) gate: Option<Gate>,
+    /// The usage guard with the preflight readings that admitted the run.
+    pub(super) gate: Option<(Guard, Arc<Snapshot>)>,
     pub(super) readings: Readings,
     _settled: (),
 }
@@ -62,17 +63,15 @@ pub(super) struct Cleared {
 pub(super) async fn admit(
     run: Run<'_>,
     checked: &Checked<'_>,
-    launch: &Launch,
-    probe: &Path,
-    guard: Option<&GuardRoute>,
-    image_route: Option<ImageRoute>,
+    prepared: &Prepared<'_>,
     state: &mut RunState<'_>,
 ) -> Result<Admitted> {
     let Run { request, stop, deadline, .. } = run;
     let platform = checked.platform;
+    let probe = prepared.probe.path();
     let account = account_launch(request.provider, probe)?;
     let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
-    let launches: Vec<_> = [&account, launch].into_iter().chain(&usage).collect();
+    let launches: Vec<_> = [&account, &prepared.launch].into_iter().chain(&usage).collect();
     let installation = find_installation(
         request.provider,
         platform,
@@ -87,13 +86,13 @@ pub(super) async fn admit(
         if request.max_turns.is_some()
             && matches!(error.code(), Some("unsupported_setting" | "protocol_error"))
         {
-            return crate::rules::turn_limit::unsupported(error.into_failure().message).into();
+            return turn_limit::unsupported(error.into_failure().message).into();
         }
         error
     })?;
     if let Some(problem) = &installation.problem {
         if request.max_turns.is_some() {
-            return Err(crate::rules::turn_limit::unsupported(problem.clone()).into());
+            return Err(turn_limit::unsupported(problem.clone()).into());
         }
         let failure = Failure::new("unsupported_setting", problem);
         return Err(if request.native_web_search {
@@ -116,9 +115,9 @@ pub(super) async fn admit(
         installation.require_version(minimum, "Image generation").await
             .map_err(|error| generation_unavailable(error.into_failure()))?;
     }
-    if let Some(route) = image_route {
+    if let Some(route) = prepared.image_route {
         installation.require_image_version(route.minimum).await?;
-    } else if let Some(route) = guard {
+    } else if let Some((_, route)) = &prepared.guard {
         installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
     }
     let mut plan = None;
@@ -137,13 +136,13 @@ impl Admitted {
         self,
         run: Run<'_>,
         checked: &Checked<'_>,
-        guard: Option<(&Guard, GuardRoute)>,
-        probe: &Path,
+        prepared: &Prepared<'_>,
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
         let Run { request, stop, deadline, cleanup } = run;
         let Admitted { argv, plan, .. } = self;
-        let usage = match guard {
+        let probe = prepared.probe.path();
+        let usage = match prepared.guard.clone() {
             Some((guard, route)) if reads_own_usage(request) => {
                 Usage::Claude(Box::new(claude_session::guarded::Policy {
                     guard: guard.clone(),
@@ -221,14 +220,14 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     }
     let platform = platform::current().ok_or_else(image_input::unsupported)?;
     let provider = request.provider.name();
-    let floor = crate::rules::run_rules::admission_evidence(image_input::FEATURE, provider, platform.name(), "")
+    let floor = admission_evidence(image_input::FEATURE, provider, platform.name(), "")
         .ok_or_else(image_input::unsupported)?;
     if let Some(guard) = &request.usage_guard {
-        let combined = crate::rules::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
+        let combined = admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
             .ok_or_else(image_input::unsupported)?;
         let mut minimum = floor.max(combined);
         for kind in crate::account::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
-            let window_floor = crate::rules::run_rules::admission_evidence(
+            let window_floor = admission_evidence(
                 usage_headroom::FEATURE, "claude", platform.name(), kind.name(),
             ).ok_or_else(image_input::unsupported)?;
             minimum = minimum.max(window_floor);
@@ -236,7 +235,7 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         return Ok(Some(ImageRoute { minimum }));
     }
     // The combination adds its floor once it has a live receipt.
-    let combined = templates.then(|| crate::rules::run_rules::admission_evidence(
+    let combined = templates.then(|| admission_evidence(
         "image_generation_with_images", provider, platform.name(), "")).flatten();
     Ok(Some(ImageRoute { minimum: combined.map_or(floor, |combined| floor.max(combined)) }))
 }

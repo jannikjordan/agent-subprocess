@@ -276,7 +276,6 @@ impl RouteChecks<'_, '_> {
     }
 }
 
-/// The installation that can hold an interactive session, if one can be selected.
 async fn interactive_candidate(probe: Probe<'_>) -> Option<Installation<'_>> {
     let provider = probe.provider;
     let requirements = match provider {
