@@ -1,0 +1,187 @@
+//! The stdin reader thread and its bounded lines.
+
+use super::frames::{Inbound, parse_frame, parse_operation_frame};
+use super::protocol::MAX_SDK_FRAME;
+use super::writer::Writer;
+use crate::base::failure::Failure;
+use crate::system::process::{StopHandle, StopReason};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Read};
+use tokio::sync::{mpsc, watch};
+
+/// Read one newline-terminated frame of at most [`MAX_SDK_FRAME`] bytes.
+/// Returns `Ok(None)` at a clean EOF and an error for an oversized or
+/// unterminated frame.
+pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
+    let mut line = Vec::new();
+    let read = input
+        .take(MAX_SDK_FRAME as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| ())?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() != Some(&b'\n') {
+        return Err(());
+    }
+    Ok(Some(line))
+}
+
+/// Read SDK frames on a dedicated thread and forward them in order.
+///
+/// After the first invalid frame or EOF the reader stops: later bytes have
+/// no effect on the operation.
+pub fn spawn_reader(
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+    writer: Writer,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("stdin".to_owned())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut input = stdin.lock();
+            read_frames(&mut input, sender, close, stop, writer);
+        })
+        .map(drop)
+}
+
+/// Shared bounded parser for stdin and pipe-based transport tests.
+pub(crate) fn read_frames(
+    input: &mut impl BufRead,
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+    writer: Writer,
+) {
+    let mut first = true;
+    let mut session = false;
+    let mut configured = false;
+    let mut auth = false;
+    let mut trust = false;
+    let mut overflow = false;
+    loop {
+        let mut frame = match read_line(input) {
+            Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
+            Ok(Some(line)) if auth => {
+                if std::str::from_utf8(&line)
+                    .ok()
+                    .and_then(|text| {
+                        crate::providers::parse_object(text, &crate::providers::Shape::Unique)
+                    })
+                    .is_some_and(|frame| {
+                        frame.len() == 1
+                            && frame.get("type").and_then(Value::as_str) == Some("cancel")
+                    })
+                {
+                    stop.request(StopReason::Cancel);
+                    Inbound::Cancel
+                } else {
+                    stop.request(StopReason::Invalid);
+                    Inbound::Invalid
+                }
+            }
+            Ok(Some(line)) => parse_frame(&line, first),
+            Ok(None) => Inbound::Eof,
+            Err(()) => Inbound::Invalid,
+        };
+        if first {
+            let selection = match &frame {
+                Inbound::OpenSession(id, Some(request)) => {
+                    Some((&id.run_id, request.get("event_window")))
+                }
+                Inbound::Run(request) if request.permissions == "user_cli" => {
+                    Some((&request.run_id, request.event_window.as_ref()))
+                }
+                _ => None,
+            };
+            if let Some((id, Some(window))) = selection {
+                let request = json!({"event_window":window});
+                if writer
+                    .configure_event_window(id, request.as_object().unwrap())
+                    .is_err()
+                    && let Inbound::Run(request) = &mut frame
+                {
+                    request.selector_failure = Some(Box::new(Failure::invalid_frame()));
+                }
+            }
+        }
+        if trust {
+            stop.request(match frame {
+                Inbound::Cancel | Inbound::Eof => StopReason::Cancel,
+                _ => StopReason::Invalid,
+            });
+            return;
+        }
+        if session {
+            if let Inbound::EventCredit(id, through) = &frame {
+                if writer.acknowledge(id, *through).is_err() {
+                    stop.request(StopReason::Invalid);
+                    return;
+                }
+                continue;
+            }
+            if configured
+                && matches!(&frame, Inbound::Command(_, command) if command.get("type").and_then(Value::as_str) != Some("approval_reply"))
+            {
+                stop.request(StopReason::Invalid);
+                return;
+            }
+            let reason = match frame {
+                Inbound::Cancel => Some(StopReason::Cancel),
+                Inbound::Eof => Some(StopReason::Eof),
+                Inbound::Invalid => Some(StopReason::Invalid),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                stop.request(reason);
+                return;
+            }
+            if let Inbound::Command(id, command) = &frame
+                && command.get("type").and_then(Value::as_str) == Some("close")
+                && close.send_if_modified(|first| {
+                    if first.is_some() {
+                        return false;
+                    }
+                    *first = Some(id.clone());
+                    true
+                })
+            {
+                continue;
+            }
+            // This is the sole producer. The final slot is reserved
+            // for the overflow marker, so neither write can block.
+            if !overflow {
+                overflow = sender.capacity() == 1;
+                let queued = if overflow {
+                    Inbound::SessionOverflow
+                } else {
+                    frame
+                };
+                if sender.try_send(queued).is_err() {
+                    return;
+                }
+            }
+            continue;
+        }
+        trust = matches!(
+            frame,
+            Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..)
+        );
+        first = false;
+        auth |= matches!(&frame, Inbound::Auth(..));
+        configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
+        session |= matches!(frame, Inbound::OpenSession(..)) || configured;
+        let last = matches!(
+            frame,
+            Inbound::Eof
+                | Inbound::Invalid
+                | Inbound::InvalidRun { .. }
+                | Inbound::InvalidInventory
+        );
+        if sender.blocking_send(frame).is_err() || last {
+            return;
+        }
+    }
+}

@@ -1,0 +1,147 @@
+//! One SDK frame, from its bytes to what the core does with it.
+
+mod inventory;
+mod run;
+mod session;
+
+pub use inventory::InventoryFrame;
+pub(crate) use run::REMOVED_ATTESTATION;
+pub use run::RunFrame;
+#[cfg(test)]
+pub(in crate::wire) use run::run_selector_failure;
+pub(in crate::wire) use session::parse_session_frame;
+
+use crate::providers::Provider;
+use crate::wire::fields::is_wire_id;
+use crate::wire::members::{Field, Members, members, plain};
+use inventory::{INVENTORY, parse_inventory};
+use run::parse_run_frame;
+use serde_json::{Map, Value};
+use session::SESSION_IDENTITY;
+pub(in crate::wire) use session::OPEN_SESSION;
+
+/// Run identity echoed in every event frame.
+#[derive(Clone, Debug)]
+pub struct RunIdentity {
+    pub run_id: String,
+    pub provider: Provider,
+}
+
+/// What the stdin reader saw.
+#[derive(Debug)]
+pub enum Inbound {
+    Run(RunFrame),
+    Inventory(InventoryFrame),
+    Auth(
+        crate::account::host_auth::Identity,
+        Option<crate::account::host_auth::Request>,
+    ),
+    WorkspaceTrust(RunIdentity, Option<crate::account::trust::Request>),
+    InstallCli(RunIdentity, Option<crate::install::host_install::Request>),
+    CliUpdate(RunIdentity, Option<crate::install::host_install::update::Request>),
+    OpenSession(RunIdentity, Option<Map<String, Value>>),
+    /// An empty map carries a rejected frame with a usable command ID.
+    Command(String, Map<String, Value>),
+    SessionOverflow,
+    EventCredit(String, u64),
+    Cancel,
+    /// A `run` frame that broke its schema but names a valid run and provider.
+    InvalidRun {
+        run_id: String,
+        provider: Provider,
+        scoped: bool,
+    },
+    /// A `list_providers` frame that broke its schema.
+    InvalidInventory,
+    /// Anything else that is not a valid frame.
+    Invalid,
+    Eof,
+}
+
+pub(super) fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
+    let id = frame.get(key)?.as_str()?.to_owned();
+    let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
+    is_wire_id(&id).then_some(RunIdentity {
+        run_id: id,
+        provider,
+    })
+}
+
+const AUTH_IDENTITY: &[Field] = &[
+    plain("type"),
+    plain("auth_id"),
+    plain("provider"),
+    plain("action"),
+];
+
+const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
+const TRUST_IDENTITY: &[Field] = &[plain("operation_id"), plain("provider")];
+
+pub(in crate::wire) const WINDOW: &[Field] = &[plain("frames"), plain("bytes")];
+
+/// Parse one SDK frame. `first` selects which frame types are in order.
+///
+/// The frame type and run identity are read first, so a malformed request
+/// member can still be attributed to its run.
+pub fn parse_frame(line: &[u8], first: bool) -> Inbound {
+    parse_operation_frame(line, first, false)
+}
+
+pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return Inbound::Invalid;
+    };
+    if session {
+        return parse_session_frame(text);
+    }
+    let Some(header) = members(text, HEADER) else {
+        return Inbound::Invalid;
+    };
+    match (header.get("type").and_then(Value::as_str), first) {
+        (Some("auth"), true) => {
+            let mut repeated = false;
+            let header = Members {
+                fields: AUTH_IDENTITY,
+                repeated: Some(&mut repeated),
+                presence_only: false,
+            }
+            .read(text);
+            if repeated {
+                return Inbound::Invalid;
+            }
+            header
+                .and_then(crate::account::host_auth::Identity::parse)
+                .map_or(Inbound::Invalid, |id| {
+                    let request =
+                        crate::providers::parse_object(text, &crate::providers::Shape::Unique)
+                            .and_then(|frame| crate::account::host_auth::Request::parse(&id, frame));
+                    Inbound::Auth(id, request)
+                })
+        }
+        (Some("run"), true) => parse_run_frame(text, header),
+        (Some("list_providers"), true) => members(text, INVENTORY)
+            .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("install_cli"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::InstallCli(id, serde_json::from_str(text).ok())
+            }),
+        (Some("cli_update"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::CliUpdate(id, serde_json::from_str(text).ok())
+            }),
+        (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::WorkspaceTrust(id, serde_json::from_str(text).ok())
+            }),
+        (Some("open_session"), true) => members(text, SESSION_IDENTITY)
+            .and_then(|header| identity(&header, "session_ref"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::OpenSession(id, members(text, OPEN_SESSION))
+            }),
+        (Some("cancel"), false) => Inbound::Cancel,
+        _ => Inbound::Invalid,
+    }
+}
