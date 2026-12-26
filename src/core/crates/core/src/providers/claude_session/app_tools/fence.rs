@@ -1,11 +1,12 @@
 //! The one revocation point between Claude's stdout reader and the app server's stdin.
 
-use crate::system::process::Stop;
-use crate::session::ProviderEvents;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
+use crate::base::time::at;
+use crate::session::ProviderEvents;
+use crate::system::process::Stop;
 
 #[derive(Default)]
 struct State {
@@ -85,7 +86,7 @@ impl Fence {
         }
         tokio::select! {
             () = self.stop.wait() => {}
-            () = sleep_until(self.deadline.unwrap_or_else(Instant::now)), if self.deadline.is_some() => {}
+            () = at(self.deadline) => {}
             () = ended => {}
         }
     }

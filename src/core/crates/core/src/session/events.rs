@@ -232,6 +232,20 @@ impl ProviderEvents {
         self.gate.lock().unwrap().graceful_close_deadline
     }
 
+    /// End a session whose provider process is not running yet. Only a close, or
+    /// the caller going away, ends it cleanly; any other control is `unexpected`.
+    pub(crate) async fn closed_before_spawn(
+        &self,
+        command: Option<Control>,
+        unexpected: Failure,
+    ) -> crate::base::failure::Result<()> {
+        if !matches!(command, Some(Control::Close) | None) {
+            return Err(unexpected.into());
+        }
+        self.close_input(|| {}).await?;
+        Ok(())
+    }
+
     // Keep input writable if a newly published instance still needs a refusal.
     // Once this succeeds, a later stdout request cannot reopen provider stdin.
     pub(crate) async fn close_input(&self, cutoff: impl FnOnce()) -> Result<bool> {
@@ -264,5 +278,29 @@ impl ProviderEvents {
 impl Drop for ProviderEvents {
     fn drop(&mut self) {
         self.gate.lock().unwrap().connected = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No host command reaches an adapter before its CLI runs, so only a direct call
+    /// can show that any control but a close fails the start.
+    #[tokio::test]
+    async fn only_a_close_ends_a_session_before_its_cli_runs() {
+        let unexpected = || Failure::new("core_error", "Synthetic unexpected control.");
+        for command in [Some(Control::Close), None] {
+            let (events, mut received) = ProviderEvents::for_test();
+            events.closed_before_spawn(command, unexpected()).await.unwrap();
+            assert!(matches!(received.try_recv(), Ok(ProviderEvent::InputClosed)));
+        }
+        let (events, mut received) = ProviderEvents::for_test();
+        let failed = events.closed_before_spawn(Some(Control::Interrupt(1)), unexpected());
+        let Err(crate::base::failure::Error::Fail(failure)) = failed.await else {
+            panic!("an unexpected control has to fail the start");
+        };
+        assert_eq!((failure.code, failure.message), ("core_error", unexpected().message));
+        assert!(received.try_recv().is_err());
     }
 }
