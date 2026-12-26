@@ -13,11 +13,10 @@ use crate::run::image_input::{self, validator};
 use crate::system::claims::Store;
 use crate::system::platform::TemporaryDirectory;
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
-use crate::system::process::{Invocation, RecordMode, check_deadline, command, restricted_environment};
+use crate::system::process::{InputGate, Invocation, RecordMode, check_deadline, command, restricted_environment};
 use crate::wire::protocol::RunEvent;
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::Arc;
 
 use super::admission::{Admitted, Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage};
 use super::held::{send_generation, send_images, send_own_usage};
@@ -155,7 +154,7 @@ async fn command_line(
         let store = Store::new(provider, provider.store(&restricted_environment(), cwd));
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
-    let mut command = command(&admitted.argv, prepared.launch.argv());
+    let mut command = command(admitted.argv(), prepared.launch.argv());
     if let (Some(schema), Some(operand)) = (&state.schema, prepared.schema_operand.take()) {
         let value = match request.provider {
             Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
@@ -165,7 +164,7 @@ async fn command_line(
                 .path_for_launch()?
                 .as_os_str(),
         };
-        operand.bind(&mut command[admitted.argv.len()..], value);
+        operand.bind(&mut command[admitted.argv().len()..], value);
     }
     Ok(command)
 }
@@ -179,7 +178,7 @@ async fn exchange(
     command: &[OsString],
     state: &mut RunState<'_>,
 ) -> Result<()> {
-    let Cleared { plan, usage, .. } = cleared;
+    let (plan, usage) = cleared.into_parts();
     let settled = match usage {
         Usage::Claude(policy) => {
             return Box::pin(send_own_usage(run, *policy, command, &checked.cwd, state)).await;
@@ -209,7 +208,7 @@ async fn send_plain(
     run: Run<'_>,
     command: &[OsString],
     cwd: &Path,
-    Settled { gate, readings, .. }: Settled,
+    settled: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { request, stop, deadline, .. } = run;
@@ -230,11 +229,9 @@ async fn send_plain(
             state.record(record)
         }
     };
-    let admitted = Arc::clone(&readings);
-    let gate = gate.map(|(guard, admission)| -> crate::system::process::InputGate {
-        // The readings must still hold when the process starts.
-        Box::new(move || admission.admit(&guard, &mut admitted.lock().unwrap()))
-    });
+    // The readings must still hold when the process starts.
+    let (gate, readings) = settled.into_gate();
+    let gate = gate.map(|gate| Box::new(gate) as InputGate);
     let exit = crate::system::process::run_child_gated(
         invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
     ).await;

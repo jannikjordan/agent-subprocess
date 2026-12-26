@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::Run;
-use super::admission::{Readings, Settled};
+use super::admission::{OwnUsage, Readings, Settled};
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -167,18 +167,16 @@ async fn run_held<H: HeldPrompt>(
 /// readings that still pass the guard.
 fn admit_prompt(
     run: Run<'_>,
-    Settled { gate, readings, .. }: Settled,
+    settled: Settled,
 ) -> (impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
-    let (stop, deadline, admitted) = (run.stop.clone(), run.deadline, Arc::clone(&readings));
+    let (stop, deadline) = (run.stop.clone(), run.deadline);
+    let (mut gate, readings) = settled.into_gate();
     let admit = move || {
         if stop.is_set() {
             return Err(Failure::cancelled());
         }
         check_deadline(deadline)?;
-        if let Some((guard, admission)) = &gate {
-            admission.admit(guard, &mut admitted.lock().unwrap())?;
-        }
-        Ok(())
+        gate.as_mut().map_or(Ok(()), |gate| gate())
     };
     (admit, readings)
 }
@@ -276,11 +274,12 @@ pub(super) async fn send_generation(
 /// The started event follows the delivery of the prompt, not the process start.
 pub(super) async fn send_own_usage(
     run: Run<'_>,
-    policy: claude_session::guarded::Policy,
+    proof: OwnUsage,
     argv: &[OsString],
     cwd: &Path,
     state: &mut RunState<'_>,
 ) -> Result<()> {
+    let policy = proof.into_policy();
     let readings = Arc::clone(&policy.readings);
     let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
     let env = claude_session::guarded::environment(restricted_environment());

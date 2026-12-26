@@ -29,6 +29,7 @@ mod request;
 
 use admission::new_admission;
 use execute::execute;
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) use inventory::provider_info_for;
 pub use inventory::{ProviderInfo, finish_inventory, inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;

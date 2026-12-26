@@ -75,16 +75,8 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
         .ok()
         .filter(|path| path.is_dir())
         .ok_or_else(|| Failure::new("invalid_request", "Choose an existing working directory."))?;
-    let prompt = &request.prompt;
-    if prompt.len() > MAX_PROMPT_BYTES {
-        return Err(Failure::new("invalid_request", "The prompt exceeds the 1 MiB limit.").into());
-    }
-    if prompt.chars().all(is_python_space) || prompt.contains('\0') {
-        return Err(Failure::new(
-            "invalid_request",
-            "Supply a nonempty prompt without NUL characters.",
-        )
-        .into());
+    if let Some(problem) = prompt_problem(&request.prompt) {
+        return Err(Failure::new("invalid_request", problem).into());
     }
     check_executable(request.executable.as_deref())?;
     // A selector failure returned above, so a destination means the tool is allowed.
@@ -95,6 +87,17 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
         })
     }).transpose()?;
     Ok(Checked { platform, cwd, settings, opt_in, generation, _checked: () })
+}
+
+/// Why the prompt cannot be sent, or None.
+pub(super) fn prompt_problem(prompt: &str) -> Option<&'static str> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        Some("The prompt exceeds the 1 MiB limit.")
+    } else if prompt.chars().all(is_python_space) || prompt.contains('\0') {
+        Some("Supply a nonempty prompt without NUL characters.")
+    } else {
+        None
+    }
 }
 
 fn requested_features(request: &RunFrame) -> Vec<&'static str> {
