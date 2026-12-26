@@ -1237,10 +1237,7 @@ async fn run_open(
     mut mode: Mode<'_>,
 ) {
     let prepared = async {
-        let mut request = request?;
-        if let Some(run) = mode.one_turn() {
-            run.bind_environment(&mut request);
-        }
+        let request = mode.bind_environment(request?);
         let startup = deadline_after(request.startup, start);
         let (adapter, claim, modes) = {
             let (cancel, prep_stop) = crate::system::process::stop_channel();
@@ -1334,14 +1331,11 @@ async fn run_open(
                 .await;
             let now = Instant::now();
             let drain_deadline = if outcome.is_ok() && !stop.is_set() {
-                let run = session.mode.one_turn();
-                run.and_then(|run| run.codex_drain_deadline(now)).unwrap_or(now + CLOSE_GRACE)
+                session.mode.codex_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
             } else {
                 now + CLOSE_GRACE
             };
-            if let Some(run) = session.mode.one_turn_mut() {
-                run.set_close_verdict_deadline(drain_deadline);
-            }
+            session.mode.set_close_verdict_deadline(drain_deadline);
             let outcome = session
                 .drain(
                     outcome,
@@ -1405,13 +1399,18 @@ async fn run_open(
         Ok(None) => (Ok(()), Value::Null, None),
         Err(error) => (Err(error), Value::Null, None),
     };
-    // A configured run holds its result until screening, stop and cleanup are done.
-    if let Some(run) = mode.one_turn_mut() {
-        if let Err(failure) = &outcome {
-            run.record_failure(failure);
-        }
+    if mode.complete(outcome.as_ref().err()) {
         return;
     }
+    write_session_result(writer, &id, outcome, native_id, auth_source);
+}
+fn write_session_result(
+    writer: &Writer,
+    id: &RunIdentity,
+    outcome: Result<()>,
+    native_id: Value,
+    auth_source: Option<crate::account::auth::AuthSource>,
+) {
     let status = match outcome.as_ref().err().map(|error| error.code) {
         None => "closed",
         Some("timeout") => "timed_out",
@@ -2398,9 +2397,7 @@ impl<'a> Session<'a> {
         self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
             ProviderEvent::RunToolInventory(inventory) => {
-                if let Some(run) = self.mode.one_turn_mut() {
-                    run.tool_inventory(self.writer, inventory);
-                }
+                self.mode.tool_inventory(self.writer, inventory);
             }
             ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
                 if pending {
@@ -2445,9 +2442,7 @@ impl<'a> Session<'a> {
                 }
             }
             ProviderEvent::RunUsage(summary) => {
-                if let Some(run) = self.mode.one_turn_mut() {
-                    run.usage(self.writer, summary);
-                }
+                self.mode.usage(self.writer, summary);
             }
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
@@ -2587,17 +2582,11 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
-            ProviderEvent::RunCloseConfirmed(at) => {
-                if let Some(run) = self.mode.one_turn_mut() {
-                    run.record_close_verdict(at);
-                }
-            }
+            ProviderEvent::RunCloseConfirmed(at) => self.mode.record_close_verdict(at),
             // Drain keeps its earlier error when shutdown itself fails.
             ProviderEvent::RunCloseFailed(error) => return Err(error),
             ProviderEvent::Failed(error) => {
-                if let Some(run) = self.mode.one_turn_mut() {
-                    run.record_failure(&error);
-                }
+                self.mode.complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.
                 if stop.is_none()
                     && let Some(turn) = &mut self.turn

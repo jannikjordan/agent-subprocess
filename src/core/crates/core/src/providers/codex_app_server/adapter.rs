@@ -4,7 +4,7 @@ use super::{
 };
 use crate::system::claims::Store;
 use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{Floor, check_executable, check_platform, find_installation_for};
+use crate::run::operation::{check_executable, check_platform, find_installation_for};
 use crate::session::one_turn::CodexSettings;
 use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
@@ -33,7 +33,6 @@ pub(super) struct AppServer {
     store: Store,
     /// A configured one-turn run: ordinary sources, existing trust and stricter attestation.
     configured: bool,
-    /// What a configured run brought with it; empty for a chat.
     settings: CodexSettings,
 }
 
@@ -69,13 +68,8 @@ async fn prepare_with(
     let platform = check_platform()?;
     let executable = request.executable.as_deref();
     check_executable(executable)?;
-    let floor = if configured {
-        Floor::Configured
-    } else {
-        Floor::Base
-    };
     let installation = find_installation_for(
-        floor,
+        configured,
         Provider::Codex,
         platform,
         executable,

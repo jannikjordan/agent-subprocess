@@ -178,8 +178,7 @@ impl Adapter for Script {
     ) -> Transport {
         #[cfg(test)]
         {
-            let run = self.one_turn.take();
-            self.one_turn_child = run.and_then(|run| super::one_turn::child_spec(run, request));
+            self.one_turn_child = self.one_turn.take().and_then(|run| super::one_turn::child_spec(run, request));
         }
         self.report = json!({
             "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
@@ -239,10 +238,7 @@ impl Adapter for Script {
             }
         });
         #[cfg(test)]
-        let native = self
-            .one_turn_child
-            .as_ref()
-            .map(|child| (self.native.clone(), child.completed.clone()));
+        let native = self.one_turn_child.as_ref().map(|child| (self.native.clone(), child.completed.clone()));
         let needs_cleanup = self.mark_cleanup || process_cleanup.is_some();
         #[cfg(test)]
         let needs_cleanup = needs_cleanup || native.is_some();
