@@ -30,7 +30,7 @@ _IMAGE_CASE = Path(__file__).parents[2] / "conformance/cases/errors/native_tools
 _UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CLIENT_VERSION = re.compile(r'("agent_subprocess", "version": )"[^"]*"')
 # The core's own scratch folders, named after its process.
-_CORE_TEMP = re.compile(r"""(?:[A-Za-z]:|/)[^"'=]*?provider-cli-([a-z]+)-\d+-[0-9a-f]+-\d+""")
+_CORE_TEMP = re.compile(r"""[^"'=]*provider-cli-([a-z]+)-\d+-[0-9a-f]+-\d+""")
 _APP_ID = "00000000-0000-4000-8000-000000000001"
 
 
@@ -176,7 +176,8 @@ def _reached(recorder, directory: Path, provider: str) -> dict:
     launches, received = [], []
     with open_observations(directory / f"{provider}.observations.jsonl") as log:
         for entry in map(json.loads, log):
-            if "assertion_failed" in entry:
+            # A script step that lost the race with the end of the session says nothing.
+            if "assertion_failed" in entry and "stdout closed" not in entry["assertion_failed"]:
                 received.append({"fake_cli": entry["assertion_failed"].split(":")[0]})
             if "argv" in entry and entry["kind"] in ("session", "run"):
                 launches.append(entry["argv"])

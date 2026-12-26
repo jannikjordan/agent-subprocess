@@ -11,6 +11,7 @@ from unittest.mock import patch
 from _binaries import fake_cli, real_core
 from _rule_values import CASES, PROVIDERS, executables, pair_cases, request_fields, single_cases
 from _scenarios import open_observations, workspace_directory
+from test_conformance import confined_environment
 from agent_subprocess import (
     Client,
     ProviderInfo,
@@ -25,9 +26,9 @@ from agent_subprocess import _protocol_tables
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
-_KEPT_ENVIRONMENT = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                     "LANG",
-                     "AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
+_KEPT_ENVIRONMENT = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG")
+# The built fixtures, where the caller names them.
+_FIXTURES = ("AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
 STATUS_FIELDS = ("name", "available", "code", "message", "minimum_version", "deferred_checks",
                   "reason", "remedy", "live_verified", "eligible_native_tools")
 
@@ -60,10 +61,13 @@ def synthetic_host():
         (home / ".claude" / "projects").mkdir(parents=True)
         (home / ".codex").mkdir()
         workspace.mkdir()
-        environment = {name: os.environ[name] for name in _KEPT_ENVIRONMENT if name in os.environ}
+        host = {name: os.environ[name] for name in _KEPT_ENVIRONMENT if name in os.environ}
+        # The core's own test hooks keep it away from this machine's provider
+        # folders, which it would else find past HOME (Windows).
+        environment = confined_environment(host, {}, root, host.get("PATH", ""))
         environment.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
-                           CODEX_HOME=str(home / ".codex"),
-                           CLAUDE_CONFIG_DIR=str(home / ".claude"))
+                           CODEX_HOME=str(home / ".codex"), CLAUDE_CONFIG_DIR=str(home / ".claude"))
+        environment.update({name: os.environ[name] for name in _FIXTURES if name in os.environ})
         with patch.dict(os.environ, environment, clear=True):
             yield root, workspace, fake
 
