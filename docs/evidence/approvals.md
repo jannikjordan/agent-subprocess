@@ -239,7 +239,7 @@ on Linux and Windows. The two builds differ in one Python test file only.
 | Codex: request from a follow-up task of the same sub-agent, accepted | Pass | Pass | Pass |
 
 - Every sub-agent request carried an `agent_id`. In the approval checks each approved
-  command wrote its file. The interrupted Claude command wrote none.
+  sub-agent command wrote its file. The interrupted Claude command wrote none.
 - Each stop ended the turn as `interrupted`. Claude's open request ended as
   `turn_ended`, and no file appeared in the next 50 seconds.
 - Note: the approved Codex shell command (`sleep 45`, then a write) went on
