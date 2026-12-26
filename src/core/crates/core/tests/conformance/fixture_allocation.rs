@@ -42,12 +42,7 @@ fn a_clean_private_fixture_needs_no_rename_source() {
         child.env(key, &source);
     }
     let output = child.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::common::child_test::assert_ran_one_test(&output);
 }
 
 #[cfg(windows)]

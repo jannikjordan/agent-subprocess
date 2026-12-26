@@ -733,7 +733,7 @@ mod tests {
                 )
                 .output()
                 .unwrap();
-            assert!(output.status.success());
+            crate::child_test::assert_ran_one_test(&output);
             let stdout = String::from_utf8(output.stdout).unwrap();
             stdout
                 .lines()

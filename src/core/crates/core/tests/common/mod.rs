@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 #[path = "../../src/hooks/names.rs"]
 pub mod hooks;
 
+pub mod child_test;
+pub mod record;
 pub mod workspace;
 
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
@@ -657,7 +659,12 @@ impl Core {
 
     fn receive(&self, limit: Duration) -> Option<ReceivedLine> {
         match self.lines.recv_timeout(limit) {
-            Ok(line) => Some(line),
+            Ok(line) => {
+                if let Line::Frame(frame) = &line.parsed {
+                    record::errors(frame);
+                }
+                Some(line)
+            }
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(ReceivedLine::new(Line::Eof, 0)),
         }

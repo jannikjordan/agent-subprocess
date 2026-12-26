@@ -624,8 +624,7 @@ async fn codex_images_keep_provider_text_out_of_stderr() {
         let text = String::from_utf8_lossy(bytes);
         assert!(!text.contains(SECRET) && !text.contains("data:image"), "{stream}: {text}");
     }
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child ran no test");
+    crate::child_test::assert_ran_one_test(&output);
 }
 
 #[tokio::test]

@@ -522,12 +522,7 @@ fn production_layout_child(test_name: &str) -> bool {
         .current_dir(&checkout.path)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    common::child_test::assert_ran_one_test(&output);
     false
 }
 
