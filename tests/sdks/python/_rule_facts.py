@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from _binaries import fake_core
 from _rule_answers import error_fields
+from _rule_public import reduce
 from _rule_values import CASES
 from _scenarios import install_sidecar, write_scenario
 from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core, _protocol_tables
@@ -24,8 +25,6 @@ _EOF = {"read_stdin": {}}
 _RUN_ID = "0" * 32
 _OBSERVED = "core.observations.jsonl"
 _APP_PARTS = ("app_tools_multi_server", "app_tools_system_prompt", "turn_usage", "text", "reports")
-# Result fields that differ on every call.
-_IDENTIFIERS = ("run_id", "auth_id", "operation_id", "session_ref")
 
 
 class FakeCore:
@@ -35,13 +34,22 @@ class FakeCore:
         self.path = root / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
         install_sidecar(fake_core(), self.path, {"stdin": "on_demand", "steps": []}, _OBSERVED)
 
+    def script(self, hello: dict, *steps: dict) -> None:
+        """Rewrite what this core answers."""
+        write_scenario(self.path.with_name(self.path.name + ".scenario.json"),
+                       {"stdin": "on_demand", "steps": [{"emit": hello}, *steps]}, _OBSERVED)
+
+    def client(self) -> Client:
+        """A client of this core. It reads which core to start when it is made. This
+        changes the environment, so no process may be starting at the same time."""
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.path)}):
+            return Client()
+
     @contextmanager
     def answering(self, hello: dict, *steps: dict):
         """Make this the core of every operation started inside."""
-        write_scenario(self.path.with_name(self.path.name + ".scenario.json"),
-                       {"stdin": "on_demand", "steps": [{"emit": hello}, *steps]}, _OBSERVED)
-        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.path)}):
-            yield Client()
+        self.script(hello, *steps)
+        yield self.client()
 
 
 def _entries(paths: list, auth: bool = False, only: str | None = None) -> list:
@@ -74,7 +82,9 @@ def _queries(operation: str):
     yield "legacy user_cli", {"permissions": "user_cli"}
     operation = "run" if operation == "models" else operation
     for permissions in ("prompt_only", "user_cli", "app_tools"):
-        for session, resume in ((None, False), ("persistent", True)):
+        # The app profile is verified for ephemeral runs and chats only.
+        only = (("ephemeral", False),) if permissions == "app_tools" else ()
+        for session, resume in ((None, False), ("persistent", True), *only):
             base = {"operation": operation, "permissions": permissions, "session": session, "resume": resume}
             key = f"{permissions}|{session}|{resume}"
             yield key, base
@@ -94,42 +104,37 @@ async def record_facts(recorder) -> dict:
     result = {}
     for operation, changes in facts["changes"].items():
         for name, paths, *only in changes:
-            # Auth facts carry the extension a request has to opt into.
-            auth = operation == "auth"
-            features = [*facts["hello"], *(("operation_facts_v1",) if auth else ())]
-            hello = dict(_HELLO, features=features)
-            finished = {"type": "finished", "providers": _entries(paths, auth, *only)}
-            options = {"include_models": True} if operation == "models" else {"operation": operation}
-            try:
-                with core.answering(hello, _READ, {"emit": finished}) as client:
-                    infos = await client.list_providers(**options)
-            except Exception as error:
-                result[f"{operation}/{name}"] = {"list_providers": recorder.outcomes.number(recorder.failure(error))}
-                continue
-            for info in infos:
-                answers = {key: recorder.status_outcome(info, query) for key, query in _queries(operation)}
-                # Invalid facts come back as an entry with an error instead of an exception.
-                answers["inventory"] = recorder.outcomes.number([
-                    info.version, info.compatible, None if info.error is None else error_fields(info.error)])
-                if operation == "models":
-                    answers["models"] = recorder.outcomes.number([
-                        None if info.models is None else [list(dataclasses.astuple(model)) for model in info.models],
-                        None if info.model_catalog_error is None else error_fields(info.model_catalog_error)])
-                result[f"{operation}/{name}/{info.provider}"] = answers
+            await _ask(recorder, core, result, operation, name, facts["hello"], paths, *only)
+    for bit in facts["hello_missing"]:
+        features = [name for name in facts["hello"] if name != bit]
+        await _ask(recorder, core, result, "run", f"core without {bit}", features, [])
     return result
 
 
-def _reduce(recorder, found):
-    """A public result or error as comparable JSON."""
-    if isinstance(found, BaseException):
-        inner = getattr(found, "result", None) or getattr(found, "failure", None)
-        return [type(found).__name__, _reduce(recorder, inner)] if inner is not None else recorder.failure(found)
-    if dataclasses.is_dataclass(found):
-        return {field.name: _reduce(recorder, getattr(found, field.name))
-                for field in dataclasses.fields(found) if field.name not in _IDENTIFIERS}
-    if isinstance(found, (list, tuple)):
-        return [_reduce(recorder, item) for item in found]
-    return recorder.scrub(found if found is None or isinstance(found, (str, int, float)) else str(found))
+async def _ask(recorder, core, result: dict, operation: str, name: str, features: list, paths: list,
+               only: str | None = None) -> None:
+    """Every query about the inventory of one changed fact, per provider."""
+    # Auth facts carry the extension a request has to opt into.
+    auth = operation == "auth"
+    hello = dict(_HELLO, features=[*features, *(("operation_facts_v1",) if auth else ())])
+    finished = {"type": "finished", "providers": _entries(paths, auth, only)}
+    options = {"include_models": True} if operation == "models" else {"operation": operation}
+    try:
+        with core.answering(hello, _READ, {"emit": finished}) as client:
+            infos = await client.list_providers(**options)
+    except Exception as error:
+        result[f"{operation}/{name}"] = {"list_providers": recorder.outcomes.number(recorder.failure(error))}
+        return
+    for info in infos:
+        answers = {key: recorder.status_outcome(info, query) for key, query in _queries(operation)}
+        # Invalid facts come back as an entry with an error instead of an exception.
+        answers["inventory"] = recorder.outcomes.number([
+            info.version, info.compatible, None if info.error is None else error_fields(info.error)])
+        if operation == "models":
+            answers["models"] = recorder.outcomes.number([
+                None if info.models is None else [list(dataclasses.astuple(model)) for model in info.models],
+                None if info.model_catalog_error is None else error_fields(info.model_catalog_error)])
+        result[f"{operation}/{name}/{info.provider}"] = answers
 
 
 def _operations(recorder) -> dict:
@@ -181,5 +186,5 @@ async def record_older_core(recorder) -> dict:
                     found = await call(client)
             except Exception as error:
                 found = error
-            result[name] = {"answer": recorder.outcomes.number(_reduce(recorder, found))}
+            result[name] = {"answer": recorder.outcomes.number(reduce(recorder, found))}
     return result

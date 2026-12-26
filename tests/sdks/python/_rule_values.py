@@ -7,13 +7,13 @@ from pathlib import Path
 from _repository import REPOSITORY
 from _scenarios import ANSWER, CODEX_ACCOUNT, READ_PROMPT, write_scenario
 from agent_subprocess import AppToolsConfig, AppToolsServers, ImageInput, Prompt, ReportSpec, ReportType
+from test_admission import png
 
 RULES = REPOSITORY / "tests" / "conformance" / "rules"
 CASES = json.loads((RULES / "cases.json").read_text("utf-8"))
 RECORDING = RULES / "recording.json"
 PROVIDERS = ("claude", "codex")
-# Any small valid bytes: the image is refused or forwarded, never decoded here.
-_IMAGE = b"\x89PNG\r\n\x1a\nsynthetic"
+_IMAGE = png()
 _INVALID = {"nan": float("nan"), "inf": float("inf"), "bigint": 10**400, "surrogate": "a\udc80"}
 _CLAUDE_ACCOUNT = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}
 
@@ -36,15 +36,29 @@ def value(spec, workspace: str):
     if kind == "$tuple":
         return tuple(value(item, workspace) for item in content)
     if kind == "$pairs":
-        return {key: value(item, workspace) for key, item in content}
+        return {value(key, workspace): value(item, workspace) for key, item in content}
     if kind == "$long":
         return "x" * content
+    if kind == "$wide":
+        # Two bytes each, so the byte limit is reached before the character one.
+        return "\u00e9" * content
+    if kind == "$odd":
+        # One byte more than `$wide`, to sit exactly one over a byte limit.
+        return "\u00e9" * content + "x"
     if kind == "$invalid":
         return _INVALID[content]
     if kind == "$path":
         return Path(value(content, workspace))
     if kind == "$image":
-        return Prompt.text(value(content, workspace), images=[ImageInput.from_bytes(_IMAGE)] * spec.get("$count", 1))
+        image = bytes(spec["$bytes"]) if "$bytes" in spec else _IMAGE
+        return Prompt.text(value(content, workspace), images=[ImageInput.from_bytes(image)] * spec.get("$count", 1))
+    if kind == "$names":
+        return tuple(f"name_{number}" for number in range(content))
+    if kind == "$tags":
+        return {f"k{number}": "x" * size for number, size in enumerate(content)}
+    if kind == "$many_servers":
+        server = {"allowed_tools": {"$tuple": ["ping"]}}
+        return AppToolsServers({f"app{number}": _app(server, workspace) for number in range(content)})
     if kind == "$reports":
         return ReportSpec((ReportType("done", {"ok": "boolean"}),) if content else ())
     if kind == "$app":
@@ -56,7 +70,11 @@ def value(spec, workspace: str):
 
 def _app(fields: dict, workspace: str) -> AppToolsConfig:
     command = fields.get("command", str(Path(workspace) / "synthetic-server"))
-    rest = {key: value(item, workspace) for key, item in fields.items() if key != "command"}
+    rest = {key: value(item, workspace) for key, item in fields.items() if key not in ("command", "$fill")}
+    if total := fields.get("$fill"):
+        # The command holds this machine's folder, so one argument fills up to the given size.
+        used = sum(len(text.encode()) for text in (command, *rest["allowed_tools"]))
+        rest["args"] = ("x" * (total - used),)
     return AppToolsConfig(command, **rest)
 
 
@@ -69,20 +87,34 @@ def request_fields(provider: str, base: dict, chosen: dict, workspace: str) -> d
     return result
 
 
+def values(operation: str, name: str) -> list:
+    """The values of one setting: its kinds, then the sizes around its limits."""
+    return [*CASES["settings"][operation][name], *CASES["limits"][operation].get(name, ())]
+
+
 def single_cases(operation: str, base: dict):
     """Each setting with each of its values, as (setting, index, chosen)."""
-    for name, values in CASES["settings"][operation].items():
-        for index, spec in enumerate(values):
+    for name in CASES["settings"][operation]:
+        for index, spec in enumerate(values(operation, name)):
             yield name, index, {name: spec}
 
 
 def pair_cases(operation: str):
-    """Every two settings with their representative values, as (key, row, column, chosen)."""
+    """Two settings at once, as (key, row, column, chosen).
+
+    A pair listed under `meeting` meets in a rule and takes every value of both.
+    Every other pair takes one refused value of each, which shows the order of the checks.
+    """
     settings = CASES["settings"][operation]
+    meeting = {frozenset((first, second)) for first, others in CASES["meeting"][operation].items() for second in others}
     for first, second in combinations(settings, 2):
-        for row, left in enumerate(settings[first][: CASES["pair_values"]]):
-            for column, right in enumerate(settings[second][: CASES["pair_values"]]):
-                yield f"{first}+{second}", row, column, {first: left, second: right}
+        if frozenset((first, second)) in meeting:
+            left, right = settings[first], settings[second]
+        else:
+            left, right = ([settings[name][CASES["refused"][operation].get(name, 0)]] for name in (first, second))
+        for row, one in enumerate(left):
+            for column, other in enumerate(right):
+                yield f"{first}+{second}", row, column, {first: one, second: other}
 
 
 def scenario(provider: str, cli: dict) -> dict:

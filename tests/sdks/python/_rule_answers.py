@@ -4,39 +4,30 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import chdir, contextmanager
-from operator import attrgetter
+from contextlib import chdir, contextmanager, suppress
 from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
+from _rule_status import StatusQueries
 from _rule_values import CASES, PROVIDERS, executables, pair_cases, request_fields, single_cases
 from _scenarios import open_observations, workspace_directory
-from test_conformance import confined_environment
+from test_conformance import confined_environment, discovery_problem
 from agent_subprocess import (
     Client,
-    ProviderInfo,
     RunRequest,
     RunSettingError,
     Session,
     SessionError,
     SessionRequest,
 )
-from agent_subprocess import _protocol_tables
 
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
-# Concurrent inventories; each probes both providers.
-_INVENTORIES = 2
-# Far above the default, which a slow machine can use up before the last probe.
-_PROBE_SECONDS = 120
-_KEPT_ENVIRONMENT = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG")
+_KEPT_ENVIRONMENT = ("PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG")
 # The built fixtures, where the caller names them.
 _FIXTURES = ("AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
-STATUS_FIELDS = ("name", "available", "code", "message", "minimum_version", "deferred_checks",
-                  "reason", "remedy", "live_verified", "eligible_native_tools")
-_STATUS_ROW = attrgetter(*STATUS_FIELDS)
 
 
 class Answers:
@@ -54,10 +45,26 @@ class Answers:
         return self._numbers[key]
 
 
+def _system_settings():
+    """Provider settings files of this machine that a configured run reads and no test can move."""
+    codex = Path("/private/etc/codex" if sys.platform == "darwin" else "/etc/codex")
+    claude = {"darwin": "/Library/Application Support/ClaudeCode",
+              "win32": os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "ClaudeCode")}
+    managed = Path(claude.get(sys.platform, "/etc/claude-code"))
+    if sys.platform != "win32":
+        yield codex / "config.toml"
+    yield managed / "managed-settings.json"
+    yield from sorted((managed / "managed-settings.d").glob("*.json"))
+
+
 @contextmanager
 def synthetic_host():
     """A workspace, a home and an environment that hold nothing of this machine."""
-    real_core()
+    if found := [str(path) for path in _system_settings() if path.exists()]:
+        raise RuntimeError(f"The recording needs a machine without provider system settings. Found {found[0]}.")
+    core = real_core()
+    if problem := discovery_problem(core):
+        raise RuntimeError(problem)
     fake = fake_cli()
     with workspace_directory() as directory:
         root = Path(directory).resolve()
@@ -67,12 +74,15 @@ def synthetic_host():
         (home / ".claude" / "projects").mkdir(parents=True)
         (home / ".codex").mkdir()
         workspace.mkdir()
+        temporary = root / "tmp"
+        temporary.mkdir()
         host = {name: os.environ[name] for name in _KEPT_ENVIRONMENT if name in os.environ}
         # The core's own test hooks keep it away from this machine's provider
         # folders, which it would else find past HOME (Windows).
-        environment = confined_environment(host, {}, root, host.get("PATH", ""))
+        environment = confined_environment(host, {}, root, "")
         environment.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
-                           CODEX_HOME=str(home / ".codex"), CLAUDE_CONFIG_DIR=str(home / ".claude"))
+                           CODEX_HOME=str(home / ".codex"), CLAUDE_CONFIG_DIR=str(home / ".claude"),
+                           TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
         environment.update({name: os.environ[name] for name in _FIXTURES if name in os.environ})
         if sys.platform == "win32":
             # Windows expands its ProgramData folder, where Codex reads system settings, from this.
@@ -82,12 +92,12 @@ def synthetic_host():
             yield root, workspace, fake
 
 
-class Recorder:
+class Recorder(StatusQueries):
     """Answer every case of the table on this system."""
 
     def __init__(self, root: Path, workspace: Path, fake: Path):
         self.root, self.workspace, self.fake = root, workspace, fake
-        self._paths = ((str(workspace), "$cwd"), (str(root), "$root"))
+        self._paths = [(str(workspace), "$cwd"), (str(root), "$root"), (str(fake.parent), "$fixtures")]
         self.outcomes = Answers()
         self.statuses = Answers()
         self._rows: dict[tuple, int] = {}
@@ -100,30 +110,38 @@ class Recorder:
             for slot in (f"slot{number}" for number in range(_SLOTS))
         }
 
-    async def record(self) -> dict:
-        """The sections of this system."""
-        # Imported here: both build on this class.
+    async def record(self, group: str) -> dict:
+        """The sections of one group: a provider's requests and launches, or `queries`."""
+        # Imported here: all of them build on this class.
         from _rule_facts import record_facts, record_older_core
+        from _rule_frames import record_replay
         from _rule_launches import record_launches
+        from _rule_operations import record_operations
+        from _rule_usage import record_usage
 
+        if group in PROVIDERS:
+            requests = {
+                "run": await self._requests("run", self._run, group),
+                "open_session": await self._requests("open_session", self._open, group),
+            }
+            return {**requests, **await record_launches(self, requests, group)}
         return {
-            "run": await self._requests("run", self._run),
-            "open_session": await self._requests("open_session", self._open),
-            "status": await self._status(),
+            "status": await self.status(),
             "facts": await record_facts(self),
-            **await record_launches(self),
             "older_core": await record_older_core(self),
+            "replay": await record_replay(self),
+            "usage": await record_usage(self),
+            "operations": await record_operations(self),
         }
 
-    async def _requests(self, operation: str, ask) -> dict:
+    async def _requests(self, operation: str, ask, provider: str) -> dict:
         jobs = {}
-        for provider in PROVIDERS:
-            for base_name, base in CASES["bases"][operation].items():
-                singles = [(name, index, self._job(ask, provider, base, chosen, True))
-                           for name, index, chosen in single_cases(operation, base)]
-                pairs = [(key, row, column, self._job(ask, provider, base, chosen, False))
-                         for key, row, column, chosen in pair_cases(operation)]
-                jobs[f"{provider}/{base_name}"] = (self._job(ask, provider, base, {}, True), singles, pairs)
+        for base_name, base in CASES["bases"][operation].items():
+            singles = [(name, index, self._job(ask, provider, base, chosen, True))
+                       for name, index, chosen in single_cases(operation, base)]
+            pairs = [(key, row, column, self._job(ask, provider, base, chosen, False))
+                     for key, row, column, chosen in pair_cases(operation)]
+            jobs[f"{provider}/{base_name}"] = (self._job(ask, provider, base, {}, True), singles, pairs)
         result = {}
         for key, (alone, singles, pairs) in jobs.items():
             section = {"base": await alone, "single": {}, "pairs": {}}
@@ -164,6 +182,10 @@ class Recorder:
             return 0
         self._observed(slot).unlink()
         return starts
+
+    def add_path(self, path: Path, label: str) -> None:
+        """Name one more folder of this run; a folder inside `root` goes first."""
+        self._paths.insert(0, (str(path), label))
 
     def scrub(self, item):
         if type(item) is str:
@@ -240,141 +262,10 @@ class Recorder:
                 await session.close()
                 events.append("closed_by_app")
                 break
+        # Settles the transport before the observations are read; a failed chat says so again.
+        with suppress(SessionError):
+            await session.close()
         return self.outcomes.number(["session", events, self._starts(slot)])
-
-    async def _status(self) -> dict:
-        """Every query on hand-built values and on inventories of each CLI variant."""
-        infos = {"hand_built": [ProviderInfo(provider) for provider in PROVIDERS]}
-
-        # Too many probes at once miss the core's deadlines on a slow machine,
-        # which then reports no version.
-        probes = asyncio.Semaphore(_INVENTORIES)
-
-        async def inventories(name, cli):
-            client = Client(executables=executables(self.root, self.fake, cli, f"inventory-{name}"))
-            for operation in CASES["inventories"]:
-                options = {"include_models": True} if operation == "models" else {"operation": operation}
-                options["deadline_seconds"] = _PROBE_SECONDS
-                async with probes:
-                    infos[f"{name}/{operation}"] = await client.list_providers(**options)
-
-        await asyncio.gather(*(inventories(name, cli) for name, cli in CASES["clis"].items()))
-        result = {}
-        for inventory, pair in sorted(infos.items()):
-            for info in pair:
-                result[f"{info.provider}/{inventory}"] = self._queries(info, inventory)
-        return result
-
-    def _queries(self, info, inventory: str) -> dict:
-        grouped = {}
-        for group, name, query in _queries(info, inventory):
-            grouped.setdefault(group, {})[name] = self.status_outcome(info, query)
-        return grouped
-
-    def _row(self, row: tuple) -> int:
-        """The number of one status row. The same rows recur many thousand
-        times, so each is scrubbed once."""
-        number = self._rows.get(row)
-        if number is None:
-            number = self._rows[row] = self.statuses.number(self.scrub(row))
-        return number
-
-    def status_outcome(self, info, query: dict) -> int:
-        """The answer of one `feature_status` call."""
-        try:
-            rows = info.feature_status(**query)
-            answer = [self._row(_STATUS_ROW(row)) for row in rows]
-        except Exception as error:
-            answer = self.failure(error)
-        return self.outcomes.number(answer)
-
-
-def _depth(inventory: str) -> str:
-    """How much to ask one inventory: facts of the current CLI get every query, the
-    others the queries whose answer their facts can change."""
-    if inventory in ("current/run", "current/interactive"):
-        return "full"
-    if inventory in ("hand_built", "current/models"):
-        return "grid"
-    return "brief"
-
-
-def _queries(info, inventory: str):
-    """(group, key inside it, keyword arguments) of each query."""
-    depth = _depth(inventory)
-    table = CASES["queries"]
-    registry = _protocol_tables.DISCOVERY_FEATURES
-    tools = sorted(_protocol_tables.NATIVE_TOOL_NAMES)
-    grid = table["operation"]
-    # A brief inventory is asked for the defaults only.
-    permissions_list, sessions, resumes = grid["permissions"], grid["session"], grid["resume"]
-    modes = ("ask", *table["approval_modes"])
-    if depth == "brief":
-        resumes, modes = [False], ("ask",)
-    if depth != "brief":
-        yield from _legacy_queries(info)
-    for operation in ("run", "interactive"):
-        if depth == "brief":
-            # A run's default session is the ephemeral one. An inventory without
-            # facts for this operation gives one answer for every profile.
-            sessions = [None] if operation == "run" else [None, "ephemeral"]
-            permissions_list = grid["permissions"] if inventory.endswith(f"/{operation}") else table["pair_permissions"]
-        for permissions in permissions_list:
-            for session in sessions:
-                for resume in resumes:
-                    if resume and session != "persistent" and not (operation == "interactive" and session is None):
-                        continue
-                    base = dict(operation=operation, permissions=permissions, session=session, resume=resume)
-                    group = f"{operation}|{permissions}|{session}|{resume}"
-                    for mode in modes:
-                        yield f"{group}|{mode}", "", dict(base, approval_mode=mode)
-                    for name in registry:
-                        yield f"{group}|ask", name, dict(base, selected=(name,))
-                    for tool in tools:
-                        yield f"{group}|tools", tool, dict(base, native_tools=(tool,))
-        for permissions in table["pair_permissions"]:
-            yield from _tool_queries(operation, permissions)
-        if depth == "full":
-            yield from _combined_queries(operation, registry, tools)
-    yield "auth", "", dict(operation="auth")
-    for index, query in enumerate(table["bad"]):
-        yield "bad", str(index), {name: tuple(item["$tuple"]) if isinstance(item, dict) else item
-                                  for name, item in query.items()}
-
-
-def _legacy_queries(info):
-    """The old form without an operation."""
-    table = CASES["queries"]["legacy"]
-    names = [row.name for row in info.feature_status()]
-    selections = [(), *((name,) for name in names), *((first, second) for first in names for second in names if first < second)]
-    for permissions in table["permissions"]:
-        for session in table["session"]:
-            for resume in table["resume"]:
-                for selected in selections:
-                    yield (f"legacy|{permissions}|{session}|{resume}", ",".join(selected),
-                           dict(permissions=permissions, session=session, resume=resume, selected=selected))
-
-
-def _tool_queries(operation: str, permissions: str):
-    """Two tools at once and images as templates for generation."""
-    base = dict(operation=operation, permissions=permissions)
-    group = f"{operation}|{permissions}|tool_pairs"
-    yield group, "web_search+web_fetch", dict(base, native_tools=("web_search", "web_fetch"))
-    yield group, "image_generation,image_input", dict(
-        base, selected=("image_input",), native_tools=("image_generation",))
-
-
-def _combined_queries(operation: str, registry, tools):
-    """Two settings at once: features in pairs, each feature with each native tool."""
-    for permissions in CASES["queries"]["pair_permissions"]:
-        base = dict(operation=operation, permissions=permissions)
-        group = f"{operation}|{permissions}|defaults"
-        for tool in tools:
-            for name in registry:
-                yield group, f"{name}/{tool}", dict(base, selected=(name,), native_tools=(tool,))
-        for index, first in enumerate(registry):
-            for second in registry[index + 1:]:
-                yield group, f"{first},{second}", dict(base, selected=(first, second))
 
 
 def error_fields(error) -> list:

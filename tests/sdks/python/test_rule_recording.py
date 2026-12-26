@@ -12,26 +12,55 @@ Usage:
 import argparse
 import asyncio
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from _rule_answers import SYSTEM, Recorder, synthetic_host
 from _rule_file import cases, inline, load, pack, write
-from _rule_values import RECORDING
+from _rule_values import PROVIDERS, RECORDING
+from test_conformance import json_equal
 
+GROUPS = (*PROVIDERS, "queries")
+_GROUP_SECONDS = 900
 # Differences listed per failure; the first ones show the cause.
 _SHOWN = 15
 
 
-def answer_this_system() -> dict:
-    """The inline sections of this system, asked anew."""
+def answer_group(group: str) -> dict:
+    """The inline sections of one group of this system, asked anew."""
     with synthetic_host() as (root, workspace, fake):
         async def ask():
             recorder = Recorder(root, workspace, fake)
-            sections = await recorder.record()
+            sections = await recorder.record(group)
             return inline(sections, recorder.outcomes.items, recorder.statuses.items)
 
         return asyncio.run(ask())
+
+
+def _worker(group: str, folder: Path) -> dict:
+    """One group asked in its own process, whose environment its cases may change."""
+    target = folder / f"{group}.json"
+    finished = subprocess.run([sys.executable, __file__, "group", group, str(target)], check=False,
+                              capture_output=True, text=True, errors="replace", timeout=_GROUP_SECONDS)
+    if finished.returncode:
+        raise RuntimeError(f"The {group} cases could not be asked.\n{finished.stderr[-4000:]}")
+    return json.loads(target.read_text("utf-8"))
+
+
+def answer_this_system(groups: tuple[str, ...] = GROUPS) -> dict:
+    """The inline sections of this system, the groups side by side."""
+    workers = max(1, min(len(groups), (os.cpu_count() or 2) // 2))
+    result: dict = {}
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(workers) as pool:
+        for sections in pool.map(lambda group: _worker(group, Path(folder)), groups):
+            for name, cases_of in sections.items():
+                result.setdefault(name, {}).update(cases_of)
+    return result
 
 
 def record() -> None:
@@ -53,7 +82,9 @@ class RuleRecordingTest(unittest.TestCase):
         expected = cases(inline(stored["systems"][SYSTEM], stored["outcomes"], stored["statuses"], stored["blocks"]))
         # Through JSON once, so tuples compare as the stored lists do.
         found = json.loads(json.dumps(cases(answer_this_system())))
-        different = sorted(key for key in expected.keys() | found.keys() if expected.get(key) != found.get(key))
+        # json_equal keeps True apart from 1; a missing case is not a null answer.
+        different = sorted(key for key in expected.keys() | found.keys()
+                           if key not in expected or key not in found or not json_equal(found[key], expected[key]))
         self.assertEqual(
             [], [(key, expected.get(key), found.get(key)) for key in different[:_SHOWN]],
             f"{len(different)} cases differ from {RECORDING.name}.",
@@ -68,9 +99,16 @@ def main(arguments: list[str]) -> None:
             return f"{summary}\n\nUsage:{super().format_help().removeprefix('usage:')}"
 
     parser = Parser(prog="test_rule_recording.py")
-    parser.add_subparsers(dest="command", required=True).add_parser("record", help="record this system's answers")
-    parser.parse_args(arguments)
-    record()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("record", help="record this system's answers")
+    group = commands.add_parser("group", help="write one group's answers, as the workers do")
+    group.add_argument("name", choices=GROUPS)
+    group.add_argument("target", type=Path)
+    options = parser.parse_args(arguments)
+    if options.command == "record":
+        record()
+    else:
+        options.target.write_text(json.dumps(answer_group(options.name)), "utf-8")
 
 
 if __name__ == "__main__":

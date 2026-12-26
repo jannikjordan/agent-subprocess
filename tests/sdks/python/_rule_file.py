@@ -10,7 +10,7 @@ so only what changed shows in a diff. A system's section names its groups:
   {"base": outcome, "single": {setting: [outcome per value]},
    "pairs": {"first+second": [[outcome per column] per row]}}
 - status: "provider/inventory" -> {query group: block of {query: outcome}}
-- facts, accepted, policy, older_core: case -> block of {question: outcome}
+- facts, accepted, policy, older_core, replay, usage, operations: case -> block of {question: outcome}
 
 Rows, columns and values count along the lists in cases.json. An outcome is
 ["raise", class, fields..., starts], ["result", status, five error fields,
@@ -20,13 +20,15 @@ per entry point where they differ.
 
 import json
 from itertools import count
+from pathlib import Path
 
-from _rule_answers import STATUS_FIELDS
+from _repository import REPOSITORY
+from _rule_status import STATUS_FIELDS
 from _rule_values import RECORDING
 
 _REQUESTS = ("run", "open_session")
 # Sections of {case: {question: answer}}.
-_GROUPED = ("facts", "accepted", "policy", "older_core")
+_GROUPED = ("facts", "accepted", "policy", "older_core", "replay", "usage", "operations")
 
 
 def _line(item) -> str:
@@ -61,16 +63,16 @@ def inline(sections: dict, outcomes: list, statuses: list, blocks: dict | None =
     def block(node):
         return node if blocks is None else blocks[node]
 
-    result = {name: {key: _map_request(block(node), answer) for key, node in sections[name].items()}
+    result = {name: {key: _map_request(block(node), answer) for key, node in sections.get(name, {}).items()}
               for name in _REQUESTS}
     result["status"] = {
         inventory: {group: {query: answer(item) for query, item in block(node).items()}
                     for group, node in groups.items()}
-        for inventory, groups in sections["status"].items()
+        for inventory, groups in sections.get("status", {}).items()
     }
     for name in _GROUPED:
         result[name] = {case: {question: answer(item) for question, item in block(node).items()}
-                        for case, node in sections[name].items()}
+                        for case, node in sections.get(name, {}).items()}
     return result
 
 
@@ -189,4 +191,9 @@ def write(data: dict) -> None:
     parts.append(f'"blocks":{{\n{blocks}\n}}')
     # system, section, case or inventory, query group
     parts.append(f'"systems":{spread(data["systems"], 4)}')
-    RECORDING.write_text("{\n" + ",\n".join(parts) + "\n}\n", "utf-8", newline="\n")
+    text = "{\n" + ",\n".join(parts) + "\n}\n"
+    # The file is public: no folder of the recording machine may reach it.
+    for folder in (str(Path.home()), str(REPOSITORY)):
+        if json.dumps(folder)[1:-1] in text:
+            raise SystemExit("The recording names a folder of this machine, which has to be replaced first.")
+    RECORDING.write_text(text, "utf-8", newline="\n")
