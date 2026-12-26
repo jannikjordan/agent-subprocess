@@ -204,7 +204,20 @@ async fn provider_info_with_models(
         facts["deferred"] = json!([]);
         info.feature_checks = Some(json!({operation: facts}));
     }
-    // Facts about the app profile only extend an operation that has its own.
+    app_tools_facts(&mut info, operation, executable, &help, stop, deadline).await;
+    info
+}
+
+/// Facts about the app profile only extend an operation that has its own.
+async fn app_tools_facts(
+    info: &mut ProviderInfo,
+    operation: Option<&str>,
+    executable: Option<&[String]>,
+    help: &HelpCache,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    let provider = info.provider;
     let route = match operation {
         Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
         Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
@@ -232,7 +245,6 @@ async fn provider_info_with_models(
         checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
         checks[operation][claude_session::app_tools::SYSTEM_PROMPT] = prompt;
     }
-    info
 }
 
 /// Probe both providers concurrently and return their entries.
