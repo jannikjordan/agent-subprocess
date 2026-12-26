@@ -5,7 +5,6 @@
     "src/core/crates/core/src/account/host_auth/codex.rs": [895],
     "src/core/crates/core/src/run/operation.rs": [2309],
     "src/core/crates/core/src/system/platform.rs": [783],
-    "src/core/crates/core/src/providers.rs": [3393],
     "src/core/crates/core/src/providers/claude_session/app_tools.rs": [1350],
     "src/core/crates/core/src/providers/claude_session/app_tools/calls.rs": [614],
     "src/core/crates/core/src/providers/claude_session/mod.rs": [1953],
