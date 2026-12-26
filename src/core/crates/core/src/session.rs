@@ -3019,7 +3019,7 @@ mod tests {
             else {
                 panic!("attributable request");
             };
-            let parsed = OpenSession::parse(id.provider, frame);
+            let parsed = OpenSession::parse(id.provider, frame, false);
             assert_eq!(parsed.is_ok(), accepted, "{field}");
         }
     }
@@ -3121,6 +3121,7 @@ mod tests {
             gate,
             &stop,
             Instant::now(),
+            Mode::Chat,
         );
         session.startup = None;
         provider.ledger(|ledger| ledger.turn_opened(1));
@@ -3953,7 +3954,7 @@ mod tests {
             .unwrap()
     }
 
-    fn fill_event_lane(session: &Session<'_>) {
+    fn fill_event_lane(session: &mut Session<'_>) {
         for _ in 0..protocol::WRITER_QUEUE {
             assert!(session.emit(
                 "answer_snapshot",
@@ -4140,7 +4141,7 @@ mod tests {
                         .unwrap();
                     session.pump(&mut events, &close, false).unwrap();
                     let issued = session.writer.take_session_event().unwrap();
-                    fill_event_lane(&session);
+                    fill_event_lane(&mut session);
                     session
                         .approval_reply(
                             Command {
@@ -4454,11 +4455,13 @@ mod tests {
     fn drain_cutoff_preserves_only_a_timely_close_confirmation() {
         for offset in [0, 1] {
             with_turn(|mut session, _controls, provider, mut events, _| {
-                runtime().block_on(one_turn::selection_scope(Provider::Codex, async {
+                let run = Box::leak(Box::new(one_turn::State::for_test(Provider::Codex)));
+                session.mode = Mode::OneTurn(run);
+                runtime().block_on(async {
                     let (_frames, mut frames) = mpsc::channel(1);
                     let (_close, close) = watch::channel(None);
                     let until = Instant::now() - Duration::from_secs(1);
-                    one_turn::set_close_verdict_deadline(until);
+                    session.mode.one_turn_mut().unwrap().set_close_verdict_deadline(until);
                     let send = provider.events.clone();
                     session.before_drain_wait = Some(Box::new(move || {
                         send.try_send(ProviderEvent::RunCloseConfirmed(until + Duration::from_millis(offset)))
@@ -4469,10 +4472,10 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(events.len(), 1, "the timer should win the select");
-                    assert!(!one_turn::close_confirmed());
+                    assert!(!session.mode.one_turn().unwrap().close_confirmed());
                     session.finish_provider(&mut events).unwrap();
-                    assert_eq!(one_turn::close_confirmed(), offset == 0);
-                }));
+                    assert_eq!(session.mode.one_turn().unwrap().close_confirmed(), offset == 0);
+                });
             });
         }
     }
@@ -4482,7 +4485,9 @@ mod tests {
         for mode in [None, Some(false), Some(true)] {
             for (input_closed, already_cancelled) in [(false, false), (true, false), (false, true)] {
                 with_turn(|mut session, _controls, provider, mut events, stop| {
-                    runtime().block_on(one_turn::selection_scope(Provider::Codex, async {
+                    let run = Box::leak(Box::new(one_turn::State::for_test(Provider::Codex)));
+                    session.mode = Mode::OneTurn(run);
+                    runtime().block_on(async {
                         tokio::time::pause();
                         let (_frames, mut frames) = mpsc::channel(1);
                         let (_close, close) = watch::channel(None);
@@ -4518,7 +4523,7 @@ mod tests {
                             drain.await
                         };
                         assert_eq!(error.code, "cancelled");
-                    }));
+                    });
                 });
             }
         }
@@ -4603,7 +4608,7 @@ mod tests {
                     ] {
                         provider.send(event).await.unwrap();
                     }
-                    fill_event_lane(&session);
+                    fill_event_lane(&mut session);
                     session.staged_provider_event = events.try_recv().ok();
                     // Both transitions occur after the outer stop check, before
                     // the driver takes the selected frame out of the buffer.

@@ -1055,14 +1055,14 @@ mod tests {
                     })).await;
                 }
                 for candidates in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
-                    TEST_DISCOVERY_CANDIDATES.scope(candidates, crate::session::one_turn::selection_scope(provider, async {
-                        let selected = find_installation(provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
+                    TEST_DISCOVERY_CANDIDATES.scope(candidates, async {
+                        let selected = find_installation_for(Floor::Configured, provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
                         assert_eq!(selected.compatible(), success, "{}", selected.problem.unwrap_or_default());
                         if success { assert_eq!(Path::new(&selected.argv[0]), b); }
                         let explicit = [a.to_str().unwrap().to_owned()];
-                        let rejected = find_installation(provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
+                        let rejected = find_installation_for(Floor::Configured, provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
                         assert!(matches!(rejected, Err(Error::Fail(failure)) if failure.code == "unsupported_setting"));
-                    })).await;
+                    }).await;
                 }
             }
         }
