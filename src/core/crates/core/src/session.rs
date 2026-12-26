@@ -669,6 +669,20 @@ mod tests {
         with_policy_turn(None, test);
     }
 
+    /// A configured Codex session whose run state the test owns.
+    fn with_codex_run(
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::system::process::StopHandle,
+        ),
+    ) {
+        let mut run = one_turn::State::for_test(Provider::Codex);
+        with_mode_turn(Mode::OneTurn(&mut run), None, None, test);
+    }
+
     fn with_policy_turn(
         policy: Option<&str>,
         test: impl FnOnce(
@@ -683,6 +697,21 @@ mod tests {
     }
 
     fn with_request_turn(
+        policy: Option<&str>,
+        app_tools: Option<Arc<claude_session::app_tools::Config>>,
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::system::process::StopHandle,
+        ),
+    ) {
+        with_mode_turn(Mode::Chat, policy, app_tools, test);
+    }
+
+    fn with_mode_turn(
+        mode: Mode<'_>,
         policy: Option<&str>,
         app_tools: Option<Arc<claude_session::app_tools::Config>>,
         test: impl FnOnce(
@@ -754,7 +783,7 @@ mod tests {
             gate,
             &stop,
             Instant::now(),
-            Mode::Chat,
+            mode,
         );
         session.startup = None;
         provider.ledger(|ledger| ledger.turn_opened(1));
@@ -2087,9 +2116,7 @@ mod tests {
     #[test]
     fn drain_cutoff_preserves_only_a_timely_close_confirmation() {
         for offset in [0, 1] {
-            with_turn(|mut session, _controls, provider, mut events, _| {
-                let run = Box::leak(Box::new(one_turn::State::for_test(Provider::Codex)));
-                session.mode = Mode::OneTurn(run);
+            with_codex_run(|mut session, _controls, provider, mut events, _| {
                 runtime().block_on(async {
                     let (_frames, mut frames) = mpsc::channel(1);
                     let (_close, close) = watch::channel(None);
@@ -2117,9 +2144,7 @@ mod tests {
     fn cancel_interrupts_every_close_mode_before_and_after_stdin_cutoff() {
         for mode in [None, Some(false), Some(true)] {
             for (input_closed, already_cancelled) in [(false, false), (true, false), (false, true)] {
-                with_turn(|mut session, _controls, provider, mut events, stop| {
-                    let run = Box::leak(Box::new(one_turn::State::for_test(Provider::Codex)));
-                    session.mode = Mode::OneTurn(run);
+                with_codex_run(|mut session, _controls, provider, mut events, stop| {
                     runtime().block_on(async {
                         tokio::time::pause();
                         let (_frames, mut frames) = mpsc::channel(1);
@@ -2431,4 +2456,3 @@ mod tests {
 #[cfg(all(test, debug_assertions))]
 #[path = "session/native_policy_tests.rs"]
 mod native_policy_tests;
-
