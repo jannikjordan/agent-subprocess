@@ -43,10 +43,10 @@ pub(super) struct RunState<'a> {
 
 pub(super) struct SchemaRun {
     pub(super) schema: Arc<Schema>,
-    pub(super) saw_record: bool,
-    pub(super) malformed: Option<Failure>,
-    pub(super) terminal_at: Option<Instant>,
-    pub(super) validation: Option<JoinHandle<std::result::Result<Box<RawValue>, Failure>>>,
+    saw_record: bool,
+    malformed: Option<Failure>,
+    terminal_at: Option<Instant>,
+    validation: Option<JoinHandle<std::result::Result<Box<RawValue>, Failure>>>,
 }
 
 impl SchemaRun {
@@ -60,7 +60,7 @@ impl SchemaRun {
         }
     }
 
-    pub(super) fn terminal(&mut self, payload: Option<String>, stop: &Stop, deadline: Instant) {
+    fn terminal(&mut self, payload: Option<String>, stop: &Stop, deadline: Instant) {
         self.terminal_at = Some(Instant::now());
         if let Some(payload) = payload {
             let schema = Arc::clone(&self.schema);
@@ -97,7 +97,7 @@ impl SchemaRun {
         }
     }
 
-    pub(super) async fn validation(
+    async fn validation(
         &mut self,
         stop: &Stop,
         deadline: Instant,
@@ -176,7 +176,7 @@ impl SchemaRun {
     }
 }
 
-pub(super) fn validate_output(
+fn validate_output(
     payload: &str,
     schema: &Schema,
     stop: &Stop,
@@ -285,7 +285,7 @@ impl RunState<'_> {
         Ok(Reply::Nothing)
     }
 
-    pub(super) fn publish_inventory(&self, had_inventory: bool) {
+    fn publish_inventory(&self, had_inventory: bool) {
         if self.inventory_events && !had_inventory
             && let Some(inventory) = &self.decoder.tool_inventory
         {
@@ -293,7 +293,7 @@ impl RunState<'_> {
         }
     }
 
-    pub(super) fn publish_usage(&self, before: Option<crate::run::run_usage::RunUsage>) {
+    fn publish_usage(&self, before: Option<crate::run::run_usage::RunUsage>) {
         if let Some(summary) = self.decoder.usage_summary
             && Some(summary) != before
         {
@@ -323,7 +323,7 @@ impl RunState<'_> {
         Ok(())
     }
 
-    pub(super) fn remember_partial(&mut self, kind: EventKind, value: &str) {
+    fn remember_partial(&mut self, kind: EventKind, value: &str) {
         if let Some(text) = &mut self.partial_text {
             if kind == EventKind::AnswerSnapshot {
                 text.clear();
@@ -332,7 +332,7 @@ impl RunState<'_> {
         }
     }
 
-    pub(super) fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
+    fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
         check_answer_bytes(bytes, MAX_ANSWER_BYTES - self.answer_bytes)?;
         self.answer_bytes += bytes;
         Ok(())

@@ -17,19 +17,18 @@ use std::sync::{Arc, Mutex};
 
 use super::execute::Prepared;
 use super::record::RunState;
-use super::request::Checked;
+use super::request::{Checked, prompt_problem};
 use super::outcome::generation_unavailable;
-use super::{MAX_PROMPT_BYTES, Run, find_installation, is_python_space};
+use super::{Run, find_installation};
 #[cfg(test)]
 use super::TEST_IMAGE_ROUTE;
 
 /// Proof that a CLI for this run is installed and current and, without a usage
 /// guard, signed in with a subscription. Only `admit` makes one.
 pub(super) struct Admitted {
-    pub(super) argv: Vec<OsString>,
+    argv: Vec<OsString>,
     /// The subscription plan, unknown when the usage guard checks the account.
     plan: Option<String>,
-    _admitted: (),
 }
 
 /// The readings a usage guard admits or refuses, for the result.
@@ -39,24 +38,55 @@ pub(super) type Readings = Arc<Mutex<Vec<Window>>>;
 /// admitted it, or it has no guard. Only `Admitted::clear` makes one.
 pub(super) struct Settled {
     /// The usage guard with the preflight readings that admitted the run.
-    pub(super) gate: Option<(Guard, Arc<Snapshot>)>,
-    pub(super) readings: Readings,
-    _settled: (),
+    gate: Option<(Guard, Arc<Snapshot>)>,
+    readings: Readings,
+}
+
+impl Settled {
+    /// The usage check to repeat before the prompt is written, if the run has a
+    /// guard, and the readings that check admits or refuses.
+    pub(super) fn into_gate(
+        self,
+    ) -> (Option<impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static>, Readings) {
+        let admitted = Arc::clone(&self.readings);
+        let gate = self.gate.map(|(guard, admission)| {
+            move || admission.admit(&guard, &mut admitted.lock().unwrap())
+        });
+        (gate, self.readings)
+    }
+}
+
+/// Proof that Claude's own usage check holds the prompt of an admitted run.
+/// Only `Admitted::clear` makes one.
+pub(super) struct OwnUsage {
+    policy: claude_session::guarded::Policy,
+}
+
+impl OwnUsage {
+    pub(super) fn into_policy(self) -> claude_session::guarded::Policy {
+        self.policy
+    }
 }
 
 /// How the usage guard of an admitted run holds the prompt.
 pub(super) enum Usage {
     /// Claude reports its usage in the process that answers the prompt.
-    Claude(Box<claude_session::guarded::Policy>),
+    Claude(Box<OwnUsage>),
     Open(Settled),
 }
 
 /// Proof that the account and usage checks of this run are settled, so its
 /// prompt may be sent. Only `Admitted::clear` makes one.
 pub(super) struct Cleared {
-    pub(super) plan: Option<String>,
-    pub(super) usage: Usage,
-    _cleared: (),
+    plan: Option<String>,
+    usage: Usage,
+}
+
+impl Cleared {
+    /// The subscription plan and how the usage guard holds the prompt.
+    pub(super) fn into_parts(self) -> (Option<String>, Usage) {
+        (self.plan, self.usage)
+    }
 }
 
 /// Find the CLI for the run, check its version and, without a guard, its account.
@@ -127,10 +157,15 @@ pub(super) async fn admit(
         plan = Some(subscription.plan);
         state.auth_source = Some(AuthSource::Subscription);
     }
-    Ok(Admitted { argv: installation.argv, plan, _admitted: () })
+    Ok(Admitted { argv: installation.argv, plan })
 }
 
 impl Admitted {
+    /// The command that starts the admitted CLI.
+    pub(super) fn argv(&self) -> &[OsString] {
+        &self.argv
+    }
+
     /// Settle the usage guard: preflight it, or prepare Claude's own check.
     pub(super) async fn clear(
         self,
@@ -140,18 +175,19 @@ impl Admitted {
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
         let Run { request, stop, deadline, cleanup } = run;
-        let Admitted { argv, plan, .. } = self;
+        let Admitted { argv, plan } = self;
         let probe = prepared.probe.path();
         let usage = match prepared.guard.clone() {
             Some((guard, route)) if reads_own_usage(request) => {
-                Usage::Claude(Box::new(claude_session::guarded::Policy {
+                let policy = claude_session::guarded::Policy {
                     guard: guard.clone(),
                     route,
                     state: claude_state(&argv, &checked.cwd, stop, deadline, cleanup).await?,
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,
-                }))
+                };
+                Usage::Claude(Box::new(OwnUsage { policy }))
             }
             guard => {
                 let gate = match guard {
@@ -166,10 +202,10 @@ impl Admitted {
                     None => None,
                 };
                 let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
-                Usage::Open(Settled { gate, readings, _settled: () })
+                Usage::Open(Settled { gate, readings })
             }
         };
-        Ok(Cleared { plan, usage, _cleared: () })
+        Ok(Cleared { plan, usage })
     }
 }
 
@@ -192,9 +228,7 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         }
         return Ok(None);
     }
-    if request.prompt.len() > MAX_PROMPT_BYTES || request.prompt.contains('\0')
-        || request.prompt.chars().all(is_python_space)
-    {
+    if prompt_problem(&request.prompt).is_some() {
         return Err(Failure::invalid_frame().into());
     }
     if request.selector_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
