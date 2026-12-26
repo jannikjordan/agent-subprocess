@@ -53,27 +53,8 @@ impl Decoder {
         };
         // A scope or replay defect must not defer an enforceable tool refusal.
         let persistent_schema = self.output_schema && (self.persistent || self.resume.is_some());
-        if persistent_schema
-            && let Some(authority) = &self.codex_authority
-        {
-            let ordered = match kind {
-                "thread.started" => self.native_session_id.is_none()
-                    && !authority.turn_started && !self.terminal
-                    && token(event.get("thread_id")).is_some_and(|id| {
-                        is_session_id(&id) && self.resume.as_ref().is_none_or(|resume| id == *resume)
-                    }),
-                "turn.started" | "turn.completed" => self.native_session_id.is_some()
-                    && (kind == "turn.started" || authority.turn_started),
-                "item.started" | "item.updated" | "item.completed"
-                    if item_type == Some("agent_message") =>
-                    authority.turn_started && !self.terminal,
-                _ => true,
-            };
-            if !ordered {
-                return Err(Failure::protocol(
-                    "Codex did not establish the current structured-output turn.",
-                ));
-            }
+        if persistent_schema {
+            self.check_schema_turn_order(kind, item_type, event)?;
         }
         if let Some(authority) = &mut self.codex_authority
             && observe_codex_exec(authority, kind, event, self.terminal, persistent_schema)?
@@ -100,55 +81,8 @@ impl Decoder {
                 self.start();
                 return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
             }
-            "turn.completed" => {
-                self.complete()?;
-                self.usage = usage(event.get("usage"));
-                if self.collect_usage {
-                    self.usage_summary = self.exec_scope.completed(event);
-                }
-                if let Some(authority) = &self.codex_authority {
-                    if self.output_schema {
-                        self.text = authority.final_text().map(str::to_owned);
-                        self.schema_payload = self.text.clone();
-                    }
-                    if !self.output_schema {
-                        let final_text = authority.final_completion().map(|completion| {
-                            completion
-                                .display
-                                .as_ref()
-                                .unwrap_or(&completion.text)
-                                .clone()
-                        });
-                        if self.text != final_text
-                            && let Some(text) = &final_text
-                        {
-                            self.report_record
-                                .events
-                                .push(ReportOutput::Snapshot(text.clone()));
-                        }
-                        self.text = final_text;
-                    }
-                }
-            }
-            "turn.failed" => {
-                let message = event
-                    .get("error")
-                    .and_then(Value::as_object)
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str);
-                if self.output_schema && message.is_none() {
-                    return Err(invalid_record());
-                }
-                self.complete()?;
-                if let Some(message) = message {
-                    self.error = self.recognize(message);
-                }
-                if self.error.is_none() {
-                    self.error = Some(self.hint.clone().unwrap_or_else(|| {
-                        Failure::new("provider_error", "Codex reported a failed turn.")
-                    }));
-                }
-            }
+            "turn.completed" => self.codex_turn_completed(event)?,
+            "turn.failed" => self.codex_turn_failed(event)?,
             "error" => {
                 if let Some(message) = event.get("message").and_then(Value::as_str)
                     && let Some(hint) = self.recognize(message)
@@ -156,37 +90,130 @@ impl Decoder {
                     self.hint = Some(hint);
                 }
             }
-            "item.started" | "item.completed" => {
-                if item_type == Some("agent_message") && kind == "item.completed" {
-                    if self.terminal {
-                        return Err(Failure::protocol(
-                            "Codex sent assistant text after the turn ended.",
-                        ));
-                    }
-                    let Some(text) = item
-                        .and_then(|item| item.get("text"))
-                        .and_then(Value::as_str)
-                    else {
-                        return Err(Failure::protocol(
-                            "Codex emitted a malformed assistant message.",
-                        ));
-                    };
-                    self.text = Some(text.to_owned());
-                    return Ok(Some((EventKind::AnswerSnapshot, text.to_owned())));
-                }
-                let Some(activity) = activity else {
-                    return Ok(None);
-                };
-                let suffix = if kind == "item.started" {
-                    "started"
-                } else {
-                    "completed"
-                };
-                return Ok(Some((EventKind::Activity, format!("{activity}_{suffix}"))));
-            }
+            "item.started" | "item.completed" => return self.codex_item(kind, item, item_type, activity),
             _ => {}
         }
         Ok(None)
+    }
+
+    /// A persistent structured run accepts records only in the order of its own turn.
+    fn check_schema_turn_order(
+        &self,
+        kind: &str,
+        item_type: Option<&str>,
+        event: &Map<String, Value>,
+    ) -> Result<(), Failure> {
+        let Some(authority) = &self.codex_authority else {
+            return Ok(());
+        };
+        let ordered = match kind {
+            "thread.started" => self.native_session_id.is_none()
+                && !authority.turn_started && !self.terminal
+                && token(event.get("thread_id")).is_some_and(|id| {
+                    is_session_id(&id) && self.resume.as_ref().is_none_or(|resume| id == *resume)
+                }),
+            "turn.started" | "turn.completed" => self.native_session_id.is_some()
+                && (kind == "turn.started" || authority.turn_started),
+            "item.started" | "item.updated" | "item.completed"
+                if item_type == Some("agent_message") =>
+                authority.turn_started && !self.terminal,
+            _ => true,
+        };
+        if !ordered {
+            return Err(Failure::protocol(
+                "Codex did not establish the current structured-output turn.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn codex_turn_completed(&mut self, event: &Map<String, Value>) -> Result<(), Failure> {
+        self.complete()?;
+        self.usage = usage(event.get("usage"));
+        if self.collect_usage {
+            self.usage_summary = self.exec_scope.completed(event);
+        }
+        let Some(authority) = &self.codex_authority else {
+            return Ok(());
+        };
+        if self.output_schema {
+            self.text = authority.final_text().map(str::to_owned);
+            self.schema_payload = self.text.clone();
+            return Ok(());
+        }
+        let final_text = authority.final_completion().map(|completion| {
+            completion
+                .display
+                .as_ref()
+                .unwrap_or(&completion.text)
+                .clone()
+        });
+        if self.text != final_text
+            && let Some(text) = &final_text
+        {
+            self.report_record
+                .events
+                .push(ReportOutput::Snapshot(text.clone()));
+        }
+        self.text = final_text;
+        Ok(())
+    }
+
+    fn codex_turn_failed(&mut self, event: &Map<String, Value>) -> Result<(), Failure> {
+        let message = event
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str);
+        if self.output_schema && message.is_none() {
+            return Err(invalid_record());
+        }
+        self.complete()?;
+        if let Some(message) = message {
+            self.error = self.recognize(message);
+        }
+        if self.error.is_none() {
+            self.error = Some(self.hint.clone().unwrap_or_else(|| {
+                Failure::new("provider_error", "Codex reported a failed turn.")
+            }));
+        }
+        Ok(())
+    }
+
+    /// The answer of a completed assistant item, or the activity of a tool item.
+    fn codex_item(
+        &mut self,
+        kind: &str,
+        item: Option<&Map<String, Value>>,
+        item_type: Option<&str>,
+        activity: Option<&'static str>,
+    ) -> Result<Decoded, Failure> {
+        if item_type == Some("agent_message") && kind == "item.completed" {
+            if self.terminal {
+                return Err(Failure::protocol(
+                    "Codex sent assistant text after the turn ended.",
+                ));
+            }
+            let Some(text) = item
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+            else {
+                return Err(Failure::protocol(
+                    "Codex emitted a malformed assistant message.",
+                ));
+            };
+            self.text = Some(text.to_owned());
+            return Ok(Some((EventKind::AnswerSnapshot, text.to_owned())));
+        }
+        let Some(activity) = activity else {
+            return Ok(None);
+        };
+        let suffix = if kind == "item.started" {
+            "started"
+        } else {
+            "completed"
+        };
+        Ok(Some((EventKind::Activity, format!("{activity}_{suffix}"))))
     }
 
     pub(in crate::providers) fn codex_tool_activity(

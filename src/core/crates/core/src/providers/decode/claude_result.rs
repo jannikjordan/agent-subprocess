@@ -44,34 +44,11 @@ impl Decoder {
         let text = event.get("result");
         let subtype = event.get("subtype");
         let is_error = event.get("is_error");
-        if let Some(max_turns) = self.max_turns {
-            let turns = event.get("num_turns").and_then(Value::as_u64);
-            let bound = max_turns as u64;
-            let subtype = subtype.and_then(Value::as_str);
-            // Claude can count one extra turn in the terminal cutoff record.
-            let cutoff_count = subtype == Some("error_max_turns")
-                && event.get("terminal_reason").and_then(Value::as_str) == Some("max_turns")
-                && turns == Some(bound + 1);
-            if turns.is_some_and(|turns| turns > bound) && !cutoff_count {
-                return Err(Failure::protocol("Claude reported more turns than the requested limit."));
-            }
-            match subtype {
-                Some("error_max_turns") => {
-                    if !attributable || is_error != Some(&Value::Bool(true))
-                        || (turns != Some(bound) && !cutoff_count)
-                    {
-                        return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
-                    }
-                    self.turn_cutoff = true;
-                    return Ok(None);
-                }
-                Some("success") if is_error == Some(&Value::Bool(false))
-                    && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
-                {
-                    return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
-                }
-                _ => {}
-            }
+        if let Some(max_turns) = self.max_turns
+            && is_turn_cutoff(event, attributable, max_turns)?
+        {
+            self.turn_cutoff = true;
+            return Ok(None);
         }
         let failed_subtype = subtype
             .and_then(Value::as_str)
@@ -170,4 +147,40 @@ impl Decoder {
             }
         })))
     }
+}
+
+/// Whether the result is the native cutoff at the requested turn limit; a
+/// result that contradicts the limit fails.
+fn is_turn_cutoff(
+    event: &Map<String, Value>,
+    attributable: bool,
+    max_turns: i32,
+) -> Result<bool, Failure> {
+    let turns = event.get("num_turns").and_then(Value::as_u64);
+    let bound = max_turns as u64;
+    let subtype = event.get("subtype").and_then(Value::as_str);
+    // Claude can count one extra turn in the terminal cutoff record.
+    let cutoff_count = subtype == Some("error_max_turns")
+        && event.get("terminal_reason").and_then(Value::as_str) == Some("max_turns")
+        && turns == Some(bound + 1);
+    if turns.is_some_and(|turns| turns > bound) && !cutoff_count {
+        return Err(Failure::protocol("Claude reported more turns than the requested limit."));
+    }
+    match subtype {
+        Some("error_max_turns") => {
+            if !attributable || event.get("is_error") != Some(&Value::Bool(true))
+                || (turns != Some(bound) && !cutoff_count)
+            {
+                return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
+            }
+            return Ok(true);
+        }
+        Some("success") if event.get("is_error") == Some(&Value::Bool(false))
+            && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
+        {
+            return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
+        }
+        _ => {}
+    }
+    Ok(false)
 }
