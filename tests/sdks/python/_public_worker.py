@@ -33,7 +33,6 @@ harness's own regressions: "never_publish", "absorb_cancel" or
 import asyncio
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import threading
@@ -43,6 +42,7 @@ from pathlib import Path
 from functools import partial
 from unittest.mock import patch
 
+from _binaries import copy_binary
 from _run_fixture_rules import fixture_preflight
 from _scenarios import wait_for_path, with_run_id, write_scenario
 from agent_subprocess import Client, Session, _core, _client
@@ -235,7 +235,7 @@ def _answer(answers: queue.Queue, pid: int, bound: float | None) -> str | None:
 async def _case(spec: dict):
     binary = Path(spec["core"])
     # Staging the executable is fixture setup, outside the operation budget.
-    shutil.copy2(spec["fake_core"], binary)
+    copy_binary(spec["fake_core"], binary)
     os.environ[_core.CORE_PATH_VARIABLE] = spec["core"]
     request = spec["request"]
     executable = str(Path(spec["root"]) / f"missing-{request.provider}")

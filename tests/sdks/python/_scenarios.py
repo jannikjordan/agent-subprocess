@@ -7,7 +7,6 @@ import contextlib
 import http.server
 import json
 import os
-import shutil
 import socketserver
 import sys
 import tempfile
@@ -16,7 +15,7 @@ import time
 from pathlib import Path
 from typing import TextIO
 
-from _binaries import fake_cli, real_core
+from _binaries import copy_binary, fake_cli, real_core
 
 CODEX_VERSION = "codex-cli 0.171.0"
 CODEX_ACCOUNT = {
@@ -76,7 +75,7 @@ def write_scenario(path: Path, scenario: dict, observe: str) -> None:
 
 def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> None:
     """Copy the fake to `binary`, where it reads the sidecar scenario next to it."""
-    shutil.copy2(fake, binary)
+    copy_binary(fake, binary)
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
 
 

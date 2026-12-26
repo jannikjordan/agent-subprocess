@@ -1,12 +1,11 @@
 """Fake CLIs laid out as the official installers leave them, for the update tests."""
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from _binaries import fake_cli
+from _binaries import copy_binary, fake_cli
 from _scenarios import install_sidecar, read_observations, write_scenario
 
 VERSIONS = {"codex": "codex-cli {}", "claude": "{} (Claude Code)"}
@@ -51,7 +50,7 @@ class FakeInstall:
     def stage_binary(self, version):
         """The steps that replace the executable itself, as the vendor's updater does."""
         new = self.directory / ("new-" + self.binary.name)
-        shutil.copy2(fake_cli(), new)
+        copy_binary(fake_cli(), new)
         if sys.platform == "darwin":
             # Appended bytes would break the signature, so sign it under another name.
             subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", "switched", str(new)],

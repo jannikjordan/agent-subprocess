@@ -64,6 +64,16 @@ class FixtureMissing(unittest.SkipTest):
     """A fixture is unavailable in optional mode; the runners report it as FIXTURE_SKIPPED."""
 
 
+def copy_binary(source: Path, target: Path) -> None:
+    """Copy an executable to `target` as a new file, even when one is already there.
+
+    macOS caches a code signature per file, so overwriting a program that already
+    ran can get the next start killed (SIGKILL, "Code Signature Invalid").
+    """
+    Path(target).unlink(missing_ok=True)
+    shutil.copy2(source, target)
+
+
 def fake_cli() -> Path:
     """The fake CLI: AGENT_SUBPROCESS_FAKE_CLI, else built with cargo, else skipped."""
     return _binary("fake-cli", FAKE_CLI_VARIABLE)
