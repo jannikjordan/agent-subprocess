@@ -16,7 +16,6 @@
     "run": [122],
     "run_auth_command": [145],
     "run_open": [144],
-    "run_step": [102],
     "serve": [220],
     "spawn": [153, 119],
     "start": [107]
