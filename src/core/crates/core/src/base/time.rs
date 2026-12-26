@@ -1,7 +1,8 @@
 //! UTC timestamps for rate limit resets, formatted like Python's
-//! `datetime.isoformat()` for an aware UTC value.
+//! `datetime.isoformat()` for an aware UTC value, and the optional timer.
 
 use serde_json::Value;
+use tokio::time::{Instant, sleep_until};
 
 const MIN_SECONDS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
 const MAX_SECONDS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
@@ -40,6 +41,14 @@ fn days_in_month(year: i64, month: i64) -> i64 {
         4 | 6 | 9 | 11 => 30,
         _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
         _ => 28,
+    }
+}
+
+/// Wait until `deadline`. Without one it never fires.
+pub(crate) async fn at(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -1,5 +1,6 @@
 //! Exchange records with a running CLI and drain its streams after its exit.
 
+use crate::base::time::at;
 use crate::base::failure::{Failure, Result};
 use crate::base::hooks;
 use std::future::Future;
@@ -242,12 +243,7 @@ pub(super) async fn drain_until_idle(
             () = stop.wait() => return Err(Failure::cancelled().into()),
             () = sleep_until(deadline) => return Ok(Some(Output::CutOff)),
             () = progress.changed.notified() => {}
-            () = async {
-                match idle_at {
-                    Some(at) => sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            () = at(idle_at) => {
                 // Polling a reader above may have consumed data or run a slow
                 // record callback while this timer was already ready.
                 if progress.idle_at(grace).is_some_and(|at| Instant::now() >= at) {

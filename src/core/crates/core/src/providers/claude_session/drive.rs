@@ -1,5 +1,6 @@
 //! The session loop: what the caller asks for and what the CLI says.
 
+use crate::base::time::at;
 use super::*;
 
 pub(super) enum ExchangeInput {
@@ -146,14 +147,14 @@ impl<'a> Connection<'a> {
                     }
                 }
                 // The sweep at the top of the loop does the rest.
-                () = sleep_until(place_by.unwrap_or_else(Instant::now)), if place_by.is_some() => {}
-                () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
+                () = at(place_by) => {}
+                () = at(attest_by) => {
                     self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.").into()).await?;
                 }
-                () = sleep_until(prompt_by.unwrap_or_else(Instant::now)), if prompt_by.is_some() => {
+                () = at(prompt_by) => {
                     self.fail(Failure::timeout().into()).await?;
                 }
-                () = sleep_until(rename_by.unwrap_or_else(Instant::now)), if rename_by.is_some() => {
+                () = at(rename_by) => {
                     self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
                 }
                 input = async { self.app.as_mut().unwrap().input().await }, if self.app.is_some() => {

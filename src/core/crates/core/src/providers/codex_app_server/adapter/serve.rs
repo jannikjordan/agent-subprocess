@@ -1,5 +1,6 @@
 //! The session loop: what the caller asks for and what the CLI says.
 
+use crate::base::time::at;
 use super::*;
 
 impl<'a> Connection<'a> {
@@ -86,7 +87,7 @@ impl<'a> Connection<'a> {
             let place_by = self.events.ledger(|ledger| ledger.deadline());
             tokio::select! {
                 // The sweep below does what is due. A wait for a start may be over.
-                () = tokio::time::sleep_until(place_by.unwrap_or_else(Instant::now)), if place_by.is_some() => {
+                () = at(place_by) => {
                     self.events.send(ProviderEvent::AgentsChanged).await?;
                 }
                 revoked = Turn::revocation(&mut turn) => {
@@ -99,7 +100,7 @@ impl<'a> Connection<'a> {
                 }
                 // A cancel or a stop can decide what waits.
                 Ok(()) = approval_changes.changed() => {}
-                () = tokio::time::sleep_until(control_by.unwrap_or_else(Instant::now)), if control_by.is_some() => {
+                () = at(control_by) => {
                     return Err(control_timeout().into());
                 }
                 control = controls.recv() => match control {
@@ -126,7 +127,7 @@ impl<'a> Connection<'a> {
                                 biased;
                                 Ok(()) = approval_changes.changed() => {}
                                 // A request that waits for its record is decided now.
-                                () = tokio::time::sleep_until(place_by.unwrap_or_else(Instant::now)), if place_by.is_some() => {
+                                () = at(place_by) => {
                                     self.events.send(ProviderEvent::AgentsChanged).await?;
                                 }
                                 control = controls.recv() => match control {

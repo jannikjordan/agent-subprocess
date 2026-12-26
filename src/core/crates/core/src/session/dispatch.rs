@@ -1,5 +1,6 @@
 //! Writing an approval reply to the provider, and withdrawing requests.
 
+use crate::base::time::at;
 use super::*;
 use tokio::time::Sleep;
 
@@ -168,7 +169,7 @@ impl ProviderEvents {
                     Ok(()) = changes.changed() => {},
                     Ok(()) = close_signal.changed() => {},
                     () = self.stop.wait(), if !stop_seen => stop_seen = true,
-                    () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => deadline = None,
+                    () = at(deadline) => deadline = None,
                 }
             }
         };
@@ -224,7 +225,7 @@ impl ProviderEvents {
                 biased;
                 result = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: false })) => Some(result),
                 () = reuse => None,
-                () = sleep_until(completion_deadline.unwrap_or_else(Instant::now)), if completion_deadline.is_some() => None,
+                () = at(completion_deadline) => None,
             };
             result = match completed {
                 Some(result) => result,
