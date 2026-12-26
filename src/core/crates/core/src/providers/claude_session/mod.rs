@@ -13,7 +13,7 @@ mod replay;
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::system::claims::Store;
 use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{Floor, check_executable, check_platform, find_installation_for};
+use crate::run::operation::{check_executable, check_platform, find_installation_for};
 use crate::system::process::{self, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
 use crate::session::approval::Owner;
@@ -158,7 +158,6 @@ fn launch(
 struct Claude {
     executable: Vec<OsString>,
     store: Store,
-    /// The managed-model guard of a configured run.
     policy: Option<configured::Policy>,
 }
 
@@ -183,13 +182,8 @@ pub(crate) async fn prepare(
         requirements_for(request.ephemeral, request.title.is_some())
     };
     let required = [&requirements];
-    let find = if policy.is_some() {
-        Floor::Configured
-    } else {
-        Floor::Base
-    };
     let discovery = find_installation_for(
-        find,
+        policy.is_some(),
         Provider::Claude,
         platform,
         executable,
@@ -211,23 +205,10 @@ pub(crate) async fn prepare(
         return Err(Failure::new("unsupported_setting", problem));
     }
     if let Some(policy) = &policy {
-        policy.check().await.map_err(Error::into_failure)?;
-        let env = request.environment.clone();
-        process::CHILD_ENVIRONMENT
-            .scope(
-                env,
-                crate::account::auth::check_subscription(
-                    Provider::Claude,
-                    &installation.argv,
-                    Path::new(&request.cwd),
-                    stop,
-                    startup,
-                    false,
-                ),
-            )
+        policy
+            .admit(&installation.argv, request, stop, startup)
             .await
             .map_err(Error::into_failure)?;
-        policy.check().await.map_err(Error::into_failure)?;
     }
     if request.ephemeral {
         installation

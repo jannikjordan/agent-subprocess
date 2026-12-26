@@ -148,7 +148,7 @@ pub(crate) async fn find_installation<'a>(
     deadline: Instant,
 ) -> Result<Installation<'a>> {
     find_installation_for(
-        Floor::Base,
+        false,
         provider,
         platform,
         executable,
@@ -160,17 +160,10 @@ pub(crate) async fn find_installation<'a>(
     .await
 }
 
-/// Which version floor a selected CLI has to meet besides its launches.
-#[derive(Clone, Copy)]
-pub(crate) enum Floor {
-    Base,
-    /// A configured run, which checks each candidate for its own floor.
-    Configured,
-}
-
+/// `configured` adds the version floor of configured runs, for each candidate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn find_installation_for<'a>(
-    floor: Floor,
+    configured: bool,
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
@@ -180,7 +173,7 @@ pub(crate) async fn find_installation_for<'a>(
     deadline: Instant,
 ) -> Result<Installation<'a>> {
     select_with_floor(
-        floor,
+        configured,
         provider,
         platform,
         executable,
@@ -203,7 +196,7 @@ pub(crate) async fn select_installation<'a>(
     deadline: Instant,
 ) -> Result<Installation<'a>> {
     select_with_floor(
-        Floor::Base,
+        false,
         provider,
         platform,
         executable,
@@ -217,7 +210,7 @@ pub(crate) async fn select_installation<'a>(
 
 #[allow(clippy::too_many_arguments)]
 async fn select_with_floor<'a>(
-    floor: Floor,
+    configured: bool,
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
@@ -243,7 +236,7 @@ async fn select_with_floor<'a>(
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
         installation.check(launches).await?;
-        if let Floor::Configured = floor {
+        if configured {
             configured_version(provider, &installation).await?;
         }
         return Ok(installation);
@@ -277,7 +270,7 @@ async fn select_with_floor<'a>(
             }
             Err(error) => return Err(error),
         }
-        if installation.compatible() && matches!(floor, Floor::Configured) {
+        if installation.compatible() && configured {
             match configured_version(provider, &installation).await {
                 Ok(()) => {}
                 Err(Error::Fail(failure)) if failure.code == "unsupported_setting" => {
@@ -1056,11 +1049,11 @@ mod tests {
                 }
                 for candidates in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
                     TEST_DISCOVERY_CANDIDATES.scope(candidates, async {
-                        let selected = find_installation_for(Floor::Configured, provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
+                        let selected = find_installation_for(true, provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
                         assert_eq!(selected.compatible(), success, "{}", selected.problem.unwrap_or_default());
                         if success { assert_eq!(Path::new(&selected.argv[0]), b); }
                         let explicit = [a.to_str().unwrap().to_owned()];
-                        let rejected = find_installation_for(Floor::Configured, provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
+                        let rejected = find_installation_for(true, provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
                         assert!(matches!(rejected, Err(Error::Fail(failure)) if failure.code == "unsupported_setting"));
                     }).await;
                 }

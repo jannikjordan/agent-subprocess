@@ -60,6 +60,55 @@ impl Mode<'_> {
         }
     }
 
+    /// Settings of a configured run that a chat does not have.
+    pub(super) fn bind_environment(&self, mut request: OpenSession) -> OpenSession {
+        if let Some(run) = self.one_turn() {
+            request.environment = run.environment.clone().into_iter().collect();
+        }
+        request
+    }
+
+    pub(super) fn codex_drain_deadline(&self, now: Instant) -> Option<Instant> {
+        self.one_turn().and_then(|run| run.codex_drain_deadline(now))
+    }
+
+    pub(super) fn set_close_verdict_deadline(&mut self, until: Instant) {
+        if let Some(run) = self.one_turn_mut() {
+            run.set_close_verdict_deadline(until);
+        }
+    }
+
+    // What only a configured run keeps of the provider events.
+    pub(super) fn record_close_verdict(&mut self, observed: Instant) {
+        if let Some(run) = self.one_turn_mut() {
+            run.record_close_verdict(observed);
+        }
+    }
+
+    pub(super) fn tool_inventory(&mut self, writer: &Writer, inventory: crate::rules::tool_inventory::ToolInventory) {
+        if let Some(run) = self.one_turn_mut() {
+            run.tool_inventory(writer, inventory);
+        }
+    }
+
+    pub(super) fn usage(&mut self, writer: &Writer, observation: UsageObservation) {
+        if let Some(run) = self.one_turn_mut() {
+            run.usage(writer, observation);
+        }
+    }
+
+    /// Record a failure of a configured run, which holds its result until
+    /// screening, stop and cleanup are done. False for a chat.
+    pub(super) fn complete(&mut self, failure: Option<&Failure>) -> bool {
+        let Some(run) = self.one_turn_mut() else {
+            return false;
+        };
+        if let Some(failure) = failure {
+            run.record_failure(failure);
+        }
+        true
+    }
+
     pub(super) fn configured_codex(&self) -> bool {
         self.one_turn().is_some_and(State::is_codex)
     }
@@ -176,10 +225,6 @@ impl State {
         }
         // Let the worker publish its verdict before the session's drain ends.
         Some((now + crate::system::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE).min(self.deadline))
-    }
-
-    pub(super) fn bind_environment(&self, request: &mut OpenSession) {
-        request.environment = self.environment.clone().into_iter().collect();
     }
 
     pub(super) fn initial_send(&mut self, writer: &Writer) -> Option<(Command, String)> {

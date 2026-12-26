@@ -162,8 +162,7 @@ async fn dispatch(
             {
                 request = None;
             }
-            let chat = session::one_turn::Mode::Chat;
-            session::run(id, request, writer, frames, close, &stop, start, chat).await;
+            session::run(id, request, writer, frames, close, &stop, start, session::one_turn::Mode::Chat).await;
             return 0;
         }
         other => other,
