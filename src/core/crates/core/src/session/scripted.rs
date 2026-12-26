@@ -28,6 +28,9 @@ pub(super) struct Script {
     mark_cleanup: bool,
     replies: Vec<Value>,
     interrupted: bool,
+    /// Set by the driver of a configured run.
+    #[cfg(test)]
+    pub(super) one_turn: Option<super::one_turn::ChildInputs>,
     #[cfg(test)]
     one_turn_child: Option<super::one_turn::Child>,
     #[cfg(test)]
@@ -154,6 +157,8 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         replies: Vec::new(),
         interrupted: false,
         #[cfg(test)]
+        one_turn: None,
+        #[cfg(test)]
         one_turn_child: None,
         #[cfg(test)]
         native: super::one_turn::Native::new(),
@@ -173,7 +178,7 @@ impl Adapter for Script {
     ) -> Transport {
         #[cfg(test)]
         {
-            self.one_turn_child = super::one_turn::child_spec(request);
+            self.one_turn_child = self.one_turn.take().and_then(|run| super::one_turn::child_spec(run, request));
         }
         self.report = json!({
             "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
@@ -233,7 +238,7 @@ impl Adapter for Script {
             }
         });
         #[cfg(test)]
-        let native = self.one_turn_child.as_ref().map(|_| self.native.clone());
+        let native = self.one_turn_child.as_ref().map(|child| (self.native.clone(), child.completed.clone()));
         let needs_cleanup = self.mark_cleanup || process_cleanup.is_some();
         #[cfg(test)]
         let needs_cleanup = needs_cleanup || native.is_some();
@@ -249,8 +254,8 @@ impl Adapter for Script {
                     cleanup.await;
                 }
                 #[cfg(test)]
-                if let Some(native) = native {
-                    return marked.and(native.finish().await);
+                if let Some((native, completed)) = native {
+                    return marked.and(native.finish(&completed).await);
                 }
                 marked
             }

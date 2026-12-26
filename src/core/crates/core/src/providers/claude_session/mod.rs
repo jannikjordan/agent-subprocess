@@ -158,10 +158,12 @@ fn launch(
 struct Claude {
     executable: Vec<OsString>,
     store: Store,
+    policy: Option<configured::Policy>,
 }
 
 pub(crate) async fn prepare(
     request: &OpenSession,
+    policy: Option<configured::Policy>,
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
@@ -174,13 +176,14 @@ pub(crate) async fn prepare(
     {
         return Err(invalid_title());
     }
-    let requirements = if crate::session::one_turn::active() {
+    let requirements = if policy.is_some() {
         configured_requirements()
     } else {
         requirements_for(request.ephemeral, request.title.is_some())
     };
     let required = [&requirements];
     let discovery = find_installation(
+        policy.is_some(),
         Provider::Claude,
         platform,
         executable,
@@ -189,7 +192,7 @@ pub(crate) async fn prepare(
         stop,
         startup,
     );
-    let discovered = if crate::session::one_turn::claude_policy().is_some() {
+    let discovered = if policy.is_some() {
         process::CHILD_ENVIRONMENT
             .scope(request.environment.clone(), discovery)
             .await
@@ -201,24 +204,11 @@ pub(crate) async fn prepare(
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
     }
-    if let Some(policy) = crate::session::one_turn::claude_policy() {
-        policy.check().await.map_err(Error::into_failure)?;
-        let env = request.environment.clone();
-        process::CHILD_ENVIRONMENT
-            .scope(
-                env,
-                crate::account::auth::check_subscription(
-                    Provider::Claude,
-                    &installation.argv,
-                    Path::new(&request.cwd),
-                    stop,
-                    startup,
-                    false,
-                ),
-            )
+    if let Some(policy) = &policy {
+        policy
+            .admit(&installation.argv, request, stop, startup)
             .await
             .map_err(Error::into_failure)?;
-        policy.check().await.map_err(Error::into_failure)?;
     }
     if request.ephemeral {
         installation
@@ -231,7 +221,7 @@ pub(crate) async fn prepare(
         Provider::Claude.store(&request.environment, cwd),
     );
     #[cfg(test)]
-    let store = if crate::session::one_turn::claude_policy().is_some() {
+    let store = if policy.is_some() {
         store.with_fixture_namespace(PathBuf::from(&request.cwd))
     } else {
         store
@@ -252,6 +242,7 @@ pub(crate) async fn prepare(
     Ok(Claude {
         executable: installation.argv,
         store,
+        policy,
     })
 }
 
@@ -307,7 +298,7 @@ impl Adapter for Claude {
         startup: Instant,
     ) -> Transport {
         let settings = Settings {
-            configured: crate::session::one_turn::claude_policy(),
+            configured: self.policy.clone(),
             child_requests: request.child_requests,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),

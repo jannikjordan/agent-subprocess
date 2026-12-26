@@ -5,7 +5,8 @@ use crate::wire::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
 use crate::run::run_usage::UsageObservation;
 use crate::screening::user_cli::screen::{self, Screen};
-use std::cell::RefCell;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::path::PathBuf;
 
@@ -29,7 +30,6 @@ tokio::task_local! {
     pub(crate) static FIXTURE: Fixture;
     #[cfg(test)]
     pub(crate) static TEST_CLOSE_DIAGNOSTIC: bool;
-    static STATE: RefCell<State>;
 }
 
 static CLOSE_DIAGNOSTIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -39,51 +39,73 @@ pub(crate) fn enable_close_diagnostic(wrapped: bool) {
     let _ = CLOSE_DIAGNOSTIC.set(wrapped);
 }
 
-pub(crate) fn close_diagnostic() -> Option<bool> {
-    if !configured_codex() {
-        return None;
+/// Which operation the session driver runs. Matched without a default arm, so
+/// a chat cannot get the behaviour of a run by omission.
+pub(crate) enum Mode<'a> {
+    Chat,
+    OneTurn(&'a mut State),
+}
+
+impl Mode<'_> {
+    pub(super) fn one_turn(&self) -> Option<&State> {
+        match self {
+            Self::Chat => None,
+            Self::OneTurn(state) => Some(state),
+        }
     }
-    #[cfg(test)]
-    if let Ok(wrapped) = TEST_CLOSE_DIAGNOSTIC.try_with(|wrapped| *wrapped) {
-        return Some(wrapped);
+
+    pub(super) fn one_turn_mut(&mut self) -> Option<&mut State> {
+        match self {
+            Self::Chat => None,
+            Self::OneTurn(state) => Some(state),
+        }
     }
-    CLOSE_DIAGNOSTIC.get().copied()
-}
 
-pub(super) fn set_close_verdict_deadline(until: Instant) {
-    let _ = STATE.try_with(|state| {
-        state.borrow_mut().close_verdict_by = Some(until);
-    });
-}
-
-pub(super) fn record_close_verdict(observed: Instant) {
-    let _ = STATE.try_with(|state| {
-        let mut state = state.borrow_mut();
-        state.close_confirmed |= state.close_verdict_by.is_some_and(|until| observed <= until);
-    });
-}
-
-#[cfg(test)]
-pub(super) fn close_confirmed() -> bool {
-    STATE.with(|state| state.borrow().close_confirmed)
-}
-
-pub(super) fn codex_drain_deadline(now: Instant) -> Option<Instant> {
-    if !configured_codex() {
-        return None;
+    /// Settings of a configured run that a chat does not have.
+    pub(super) fn bind_environment(&self, mut request: OpenSession) -> OpenSession {
+        if let Some(run) = self.one_turn() {
+            request.environment = run.environment.clone().into_iter().collect();
+        }
+        request
     }
-    if close_diagnostic().is_none() {
-        // Leave the run deadline to the enclosing cancellation guard.
-        return Some(now + crate::system::process::CODEX_ONE_TURN_CLOSE + CLOSE_GRACE);
+
+    /// Record a failure of a configured run, which holds its result until
+    /// screening, stop and cleanup are done. False for a chat.
+    pub(super) fn complete(&mut self, failure: Option<&Failure>) -> bool {
+        let Some(run) = self.one_turn_mut() else {
+            return false;
+        };
+        if let Some(failure) = failure {
+            run.record_failure(failure);
+        }
+        true
     }
-    // Let the worker publish its verdict before the session's drain ends.
-    Some(STATE.with(|state| {
-        (now + crate::system::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE)
-            .min(state.borrow().deadline)
-    }))
+
+    pub(super) fn configured_codex(&self) -> bool {
+        self.one_turn().is_some_and(State::is_codex)
+    }
+
+    pub(super) fn reborrow(&mut self) -> Mode<'_> {
+        match self {
+            Self::Chat => Mode::Chat,
+            Self::OneTurn(state) => Mode::OneTurn(state),
+        }
+    }
 }
 
-struct State {
+/// What the configured Codex adapter takes with it when it is created.
+#[derive(Default)]
+pub(crate) struct CodexSettings {
+    pub(crate) answer_deltas: bool,
+    pub(crate) family: Option<FamilySelection>,
+    /// Screened ordinary sources, rechecked immediately before the spawn.
+    pub(crate) screen: Option<Arc<Screen>>,
+    pub(crate) close_diagnostic: Option<bool>,
+}
+
+/// The state of one configured run. Only the session driver changes it; the
+/// adapters get copies of its settings when they are created.
+pub(crate) struct State {
     provider: Provider,
     answer_deltas: bool,
     collect_usage: bool,
@@ -100,6 +122,9 @@ struct State {
     family: Option<FamilySelection>,
     bytes: usize,
     completed: bool,
+    /// What the scripted child reads when its adapter finishes.
+    #[cfg(test)]
+    child_completed: Arc<AtomicBool>,
     close_verdict_by: Option<Instant>,
     close_confirmed: bool,
     interrupted: bool,
@@ -109,7 +134,171 @@ struct State {
 }
 
 impl State {
-    fn record_failure(&mut self, failure: &Failure) {
+    /// Driver tests run a configured session without the screening around it.
+    #[cfg(test)]
+    pub(super) fn for_test(provider: Provider) -> Self {
+        Self::new(provider, None, Instant::now() + FIXTURE_BUDGET)
+    }
+
+    pub(super) fn is_codex(&self) -> bool {
+        self.provider == Provider::Codex
+    }
+
+    pub(super) fn collect_usage(&self) -> bool {
+        self.collect_usage
+    }
+
+    pub(super) fn claude_policy(&self) -> Option<crate::providers::claude_session::configured::Policy> {
+        self.policy.clone()
+    }
+
+    pub(super) fn codex_settings(&self) -> CodexSettings {
+        CodexSettings {
+            answer_deltas: self.answer_deltas,
+            family: self.family.clone(),
+            screen: self.screen.clone(),
+            close_diagnostic: self.close_diagnostic(),
+        }
+    }
+
+    /// Record that this run uses a native subscription-admitting adapter.
+    pub(super) fn native_adapter_selected(&mut self) {
+        self.native_adapter = true;
+    }
+
+    pub(super) fn close_diagnostic(&self) -> Option<bool> {
+        if !self.is_codex() {
+            return None;
+        }
+        #[cfg(test)]
+        if let Ok(wrapped) = TEST_CLOSE_DIAGNOSTIC.try_with(|wrapped| *wrapped) {
+            return Some(wrapped);
+        }
+        CLOSE_DIAGNOSTIC.get().copied()
+    }
+
+    pub(super) fn set_close_verdict_deadline(&mut self, until: Instant) {
+        self.close_verdict_by = Some(until);
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_confirmed(&self) -> bool {
+        self.close_confirmed
+    }
+
+    pub(super) fn codex_drain_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.is_codex() {
+            return None;
+        }
+        if self.close_diagnostic().is_none() {
+            // Leave the run deadline to the enclosing cancellation guard.
+            return Some(now + crate::system::process::CODEX_ONE_TURN_CLOSE + CLOSE_GRACE);
+        }
+        // Let the worker publish its verdict before the session's drain ends.
+        Some((now + crate::system::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE).min(self.deadline))
+    }
+
+    pub(super) fn initial_send(&mut self, writer: &Writer) -> Option<(Command, String)> {
+        self.prompt.take().map(|text| {
+            (
+                Command {
+                    // Empty IDs cannot arrive over the wire, so callers cannot lose a receipt.
+                    id: String::new(),
+                    result: writer.reserve_command_slot(),
+                },
+                text,
+            )
+        })
+    }
+
+    /// What only a configured run keeps of the provider events. Native readings
+    /// are retained even when presentation frames overflow.
+    pub(super) fn observe(&mut self, writer: &Writer, event: ProviderEvent) {
+        match event {
+            ProviderEvent::RunToolInventory(inventory) => {
+                if self.inventory_events && self.tool_inventory.as_ref() != Some(&inventory) {
+                    writer.event(RunEvent::ToolInventory(inventory.clone()));
+                }
+                self.tool_inventory = Some(inventory);
+            }
+            ProviderEvent::RunUsage(observation) => {
+                if self.collect_usage
+                    && self.usage.replace(observation).map(|previous| previous.current)
+                        != Some(observation.current)
+                {
+                    writer.event(RunEvent::Usage(observation.current));
+                }
+            }
+            ProviderEvent::RunCloseConfirmed(observed) => {
+                self.close_confirmed |= self.close_verdict_by.is_some_and(|until| observed <= until);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn event(&mut self, writer: &Writer, frame: Value, capacity: SessionCapacity) -> bool {
+        match frame["kind"].as_str() {
+            Some("session") => {
+                self.model = frame["data"]["model"].as_str().map(str::to_owned);
+                // Native readiness follows Codex account/read or the Claude
+                // scoped status check and the provider's no-key init attestation.
+                if self.native_adapter
+                    && self.failure.is_none()
+                    && frame["data"]["state"] == "attested"
+                {
+                    self.auth_source = Some(crate::account::auth::AuthSource::Subscription);
+                }
+            }
+            Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
+            Some(kind @ ("answer_snapshot" | "answer_delta")) => {
+                let Some(text) = frame["data"]["text"].as_str() else {
+                    return false;
+                };
+                let final_answer = kind == "answer_snapshot" && frame["data"]["final"] == true;
+                let limit = crate::run::operation::MAX_ANSWER_BYTES;
+                // A final reconciliation replaces streamed previews, which have their own budget.
+                let remaining = if final_answer {
+                    limit
+                } else {
+                    limit - self.bytes
+                };
+                if let Err(failure) = crate::run::operation::check_answer_bytes(text.len(), remaining) {
+                    self.record_failure(&failure);
+                    return false;
+                }
+                if !final_answer {
+                    self.bytes += text.len();
+                }
+                // Snapshots are authoritative; forward only native deltas explicitly requested.
+                if kind == "answer_snapshot" {
+                    self.text = text.to_owned();
+                    writer.event(RunEvent::Plain(
+                        EventKind::AnswerSnapshot,
+                        Some(text.to_owned()),
+                    ));
+                } else if self.answer_deltas {
+                    return writer.session_event(json!({
+                        "type":"event", "run_id":frame["session_ref"], "provider":frame["provider"],
+                        "kind":"answer_delta", "text":text,
+                    }), SessionCapacity::Event);
+                }
+            }
+            Some("turn_finished") => {
+                self.completed = frame["data"]["outcome"] == "completed";
+                #[cfg(test)]
+                self.child_completed.store(self.completed, Ordering::Relaxed);
+                self.interrupted = frame["data"]["outcome"] == "interrupted";
+            }
+            Some("approval_request" | "approval_resolved") => {
+                // Reuse the session writer's protected permits and A1 receipts.
+                return writer.session_event(frame, capacity);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn record_failure(&mut self, failure: &Failure) {
         if crate::account::auth::invalidates_source(failure.code) {
             self.auth_source = None;
         }
@@ -134,6 +323,8 @@ impl State {
             family: None,
             bytes: 0,
             completed: false,
+            #[cfg(test)]
+            child_completed: Arc::default(),
             close_verdict_by: None,
             close_confirmed: false,
             interrupted: false,
@@ -142,20 +333,6 @@ impl State {
             environment: crate::system::platform::Environment::default(),
         }
     }
-}
-
-/// Exercise production discovery under the configured operation selector.
-#[cfg(test)]
-pub(crate) async fn selection_scope<T>(
-    provider: Provider,
-    work: impl std::future::Future<Output = T>,
-) -> T {
-    STATE
-        .scope(
-            RefCell::new(State::new(provider, None, Instant::now() + FIXTURE_BUDGET)),
-            work,
-        )
-        .await
 }
 
 pub(crate) fn fixture_enabled() -> bool {
@@ -171,171 +348,20 @@ pub(crate) struct FamilySelection {
     pub(crate) resolved: Arc<std::sync::OnceLock<String>>,
 }
 
-pub(crate) fn family_selection() -> Option<FamilySelection> {
-    STATE.try_with(|state| state.borrow().family.clone()).ok().flatten()
-}
-
-/// The immutable configured run selector, independent of chat's native stream.
-pub(crate) fn answer_deltas() -> bool {
-    STATE
-        .try_with(|state| state.borrow().answer_deltas)
-        .unwrap_or(false)
-}
-pub(super) fn collect_usage() -> bool {
-    STATE.try_with(|state| state.borrow().collect_usage).unwrap_or(false)
-}
-pub(crate) fn active() -> bool {
-    STATE.try_with(|_| ()).is_ok()
-}
 /// A scripted fixture path keeps the scripted adapter; an empty path selects the
 /// Claude configured adapter. Codex always uses its configured App Server adapter.
 #[cfg(test)]
-pub(super) fn adapter_path() -> Option<PathBuf> {
-    STATE
-        .try_with(|state| state.borrow().provider != Provider::Codex)
-        .unwrap_or(false)
+pub(super) fn adapter_path(provider: Provider) -> Option<PathBuf> {
+    (provider != Provider::Codex)
         .then(|| FIXTURE.with(|fixture| fixture.adapter.clone()))
         .filter(|p| !p.as_os_str().is_empty())
 }
-fn scripted_adapter() -> bool {
+fn scripted_adapter(_provider: Provider) -> bool {
     #[cfg(test)]
-    if adapter_path().is_some() {
+    if adapter_path(_provider).is_some() {
         return true;
     }
     false
-}
-pub(crate) fn claude_policy() -> Option<crate::providers::claude_session::configured::Policy> {
-    STATE
-        .try_with(|state| state.borrow().policy.clone())
-        .ok()
-        .flatten()
-}
-/// Record which configured runs use the native subscription-admitting adapters.
-pub(super) fn native_adapter_selected() {
-    let _ = STATE.try_with(|state| state.borrow_mut().native_adapter = true);
-}
-
-pub(super) fn configured_codex() -> bool {
-    STATE
-        .try_with(|state| state.borrow().provider == Provider::Codex)
-        .unwrap_or(false)
-}
-/// The screened sources of this operation, for a recheck right before a provider spawn.
-pub(crate) fn screened() -> Option<Arc<Screen>> {
-    STATE
-        .try_with(|state| state.borrow().screen.clone())
-        .ok()
-        .flatten()
-}
-pub(super) fn bind_environment(mut request: OpenSession) -> OpenSession {
-    if active() {
-        request.environment =
-            STATE.with(|state| state.borrow().environment.clone().into_iter().collect());
-    }
-    request
-}
-pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
-    STATE
-        .try_with(|state| {
-            state.borrow_mut().prompt.take().map(|text| {
-                (
-                    Command {
-                        // Empty IDs cannot arrive over the wire, so callers cannot lose a receipt.
-                        id: String::new(),
-                        result: writer.reserve_command_slot(),
-                    },
-                    text,
-                )
-            })
-        })
-        .ok()
-        .flatten()
-}
-
-/// Retain the native reading even when presentation frames overflow.
-pub(super) fn tool_inventory(writer: &Writer, inventory: crate::rules::tool_inventory::ToolInventory) {
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.inventory_events && state.tool_inventory.as_ref() != Some(&inventory) {
-            writer.event(RunEvent::ToolInventory(inventory.clone()));
-        }
-        state.tool_inventory = Some(inventory);
-    });
-}
-
-pub(super) fn usage(writer: &Writer, observation: UsageObservation) {
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.collect_usage
-            && state.usage.replace(observation).map(|previous| previous.current)
-                != Some(observation.current)
-        {
-            writer.event(RunEvent::Usage(observation.current));
-        }
-    });
-}
-
-pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) -> bool {
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        match frame["kind"].as_str() {
-            Some("session") => {
-                state.model = frame["data"]["model"].as_str().map(str::to_owned);
-                // Native readiness follows Codex account/read or the Claude
-                // scoped status check and the provider's no-key init attestation.
-                if state.native_adapter
-                    && state.failure.is_none()
-                    && frame["data"]["state"] == "attested"
-                {
-                    state.auth_source = Some(crate::account::auth::AuthSource::Subscription);
-                }
-            }
-            Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
-            Some(kind @ ("answer_snapshot" | "answer_delta")) => {
-                let Some(text) = frame["data"]["text"].as_str() else {
-                    return false;
-                };
-                let final_answer = kind == "answer_snapshot" && frame["data"]["final"] == true;
-                let limit = crate::run::operation::MAX_ANSWER_BYTES;
-                // A final reconciliation replaces streamed previews, which have their own budget.
-                let remaining = if final_answer {
-                    limit
-                } else {
-                    limit - state.bytes
-                };
-                if let Err(failure) = crate::run::operation::check_answer_bytes(text.len(), remaining) {
-                    state.record_failure(&failure);
-                    return false;
-                }
-                if !final_answer {
-                    state.bytes += text.len();
-                }
-                // Snapshots are authoritative; forward only native deltas explicitly requested.
-                if kind == "answer_snapshot" {
-                    state.text = text.to_owned();
-                    writer.event(RunEvent::Plain(
-                        EventKind::AnswerSnapshot,
-                        Some(text.to_owned()),
-                    ));
-                } else if state.answer_deltas {
-                    return writer.session_event(json!({
-                        "type":"event", "run_id":frame["session_ref"], "provider":frame["provider"],
-                        "kind":"answer_delta", "text":text,
-                    }), SessionCapacity::Event);
-                }
-            }
-            Some("turn_finished") => {
-                state.completed = frame["data"]["outcome"] == "completed";
-                state.interrupted = frame["data"]["outcome"] == "interrupted";
-            }
-            Some("approval_request" | "approval_resolved") => {
-                // Reuse the session writer's protected permits and A1 receipts.
-                return writer.session_event(frame, capacity);
-            }
-            _ => {}
-        }
-        true
-    })
 }
 
 /// Keep manual choices for complete previews and remove grants lasting beyond this turn.
@@ -358,17 +384,6 @@ pub(super) fn restrict_request(request: &mut approval::Request) {
     }
 }
 
-/// Hold terminal publication until the enclosing screening/stop guard has settled.
-pub(super) fn complete(failure: Option<&Failure>) -> bool {
-    STATE
-        .try_with(|state| {
-            if let Some(failure) = failure {
-                state.borrow_mut().record_failure(failure);
-            }
-        })
-        .is_ok()
-}
-
 /// Capture owned child inputs before the scripted adapter starts its task.
 #[cfg(test)]
 pub(super) struct Child {
@@ -376,13 +391,31 @@ pub(super) struct Child {
     deadline: Instant,
     screen: Arc<Screen>,
     environment: crate::system::platform::Environment,
+    pub(super) completed: Arc<AtomicBool>,
+}
+
+/// What the scripted adapter keeps of its configured run.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct ChildInputs {
+    deadline: Instant,
+    screen: Option<Arc<Screen>>,
+    completed: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
-pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
-    if !active() {
-        return None;
+impl State {
+    pub(super) fn child_inputs(&self) -> ChildInputs {
+        ChildInputs {
+            deadline: self.deadline,
+            screen: self.screen.clone(),
+            completed: self.child_completed.clone(),
+        }
     }
+}
+
+#[cfg(test)]
+pub(super) fn child_spec(run: ChildInputs, request: &OpenSession) -> Option<Child> {
     let mut argv: Vec<OsString> = request
         .executable
         .as_ref()?
@@ -390,7 +423,6 @@ pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
         .map(OsString::from)
         .collect();
     argv.push("exec".into());
-    let deadline = STATE.with(|state| state.borrow().deadline);
     Some(Child {
         spec: crate::system::process::Spec {
             argv,
@@ -398,9 +430,10 @@ pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
             env: request.environment.clone(),
             label: "configured",
         },
-        deadline,
-        screen: STATE.with(|state| state.borrow().screen.clone())?,
+        deadline: run.deadline,
+        screen: run.screen?,
         environment: request.environment.iter().cloned().collect(),
+        completed: run.completed,
     })
 }
 
@@ -448,11 +481,8 @@ impl Native {
     pub fn interrupt(&self) {
         self.cancel.request(StopReason::Cancel);
     }
-    pub async fn finish(&self) -> Result<()> {
-        if STATE
-            .try_with(|state| !state.borrow().completed)
-            .unwrap_or(false)
-        {
+    pub async fn finish(&self, completed: &AtomicBool) -> Result<()> {
+        if !completed.load(Ordering::Relaxed) {
             self.interrupt();
         }
         let task = self.task.lock().unwrap().take();
@@ -597,147 +627,135 @@ pub(crate) async fn run(
     start: Instant,
 ) {
     let deadline = deadline_after(request.deadline_seconds, start);
-    let state = RefCell::new(State::new(
-        request.provider,
-        Some(request.prompt.clone()),
-        deadline,
-    ));
-    let result = STATE.scope(state, async {
-        let diagnostic = close_diagnostic().is_some();
-        let execution = async {
-            crate::system::process::check_deadline(deadline)?;
-            if stop.is_set() { return Err(cancelled()); }
-            let consent = request.workspace_trusted;
+    let mut state = State::new(request.provider, Some(request.prompt.clone()), deadline);
+    let diagnostic = state.close_diagnostic().is_some();
+    let execution = async {
+        crate::system::process::check_deadline(deadline)?;
+        if stop.is_set() { return Err(cancelled()); }
+        let consent = request.workspace_trusted;
+        #[cfg(test)]
+        let consent = FIXTURE.try_with(|fixture| fixture.workspace_trusted).unwrap_or(consent);
+        if let Some(failure) = &request.selector_failure
+            && (request.max_turns.is_none() || failure.code != "unsupported_setting")
+        {
+            return Err((**failure).clone());
+        }
+        if request.max_turns.is_some() {
+            return Err(crate::rules::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
+        }
+        let route = crate::providers::RunLaunch::select(&request, consent)?;
+        if !crate::rules::evidence::configured(request.provider, crate::run::operation::check_platform()?) {
+            return Err(Failure::new("unsupported_setting", crate::rules::evidence::CONFIGURED_UNAVAILABLE));
+        }
+        if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
+        if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
+            return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
+        }
+        crate::run::operation::check_executable(request.executable.as_deref())?;
+        // This happens before adapter preparation, including help/version and account probes.
+        let (mut screen, environment) = screen(&request, deadline)?;
+        // The managed-model guard belongs to the Claude configured adapter only.
+        let policy = if request.provider == Provider::Claude && !scripted_adapter(request.provider) {
+            let sources = crate::providers::claude_session::configured::Sources::default();
             #[cfg(test)]
-            let consent = FIXTURE.try_with(|fixture| fixture.workspace_trusted).unwrap_or(consent);
-            if let Some(failure) = &request.selector_failure
-                && (request.max_turns.is_none() || failure.code != "unsupported_setting")
-            {
-                return Err((**failure).clone());
-            }
-            if request.max_turns.is_some() {
-                return Err(crate::rules::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
-            }
-            let route = crate::providers::RunLaunch::select(&request, consent)?;
-            if !crate::rules::evidence::configured(request.provider, crate::run::operation::check_platform()?) {
-                return Err(Failure::new("unsupported_setting", crate::rules::evidence::CONFIGURED_UNAVAILABLE));
-            }
-            if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
-            if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
-                return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
-            }
-            crate::run::operation::check_executable(request.executable.as_deref())?;
-            // This happens before adapter preparation, including help/version and account probes.
-            let (mut screen, environment) = screen(&request, deadline)?;
-            // The managed-model guard belongs to the Claude configured adapter only.
-            let policy = if request.provider == Provider::Claude && !scripted_adapter() {
-                let sources = crate::providers::claude_session::configured::Sources::default();
-                #[cfg(test)]
-                let sources = FIXTURE.try_with(|f| f.managed.clone()).unwrap_or(sources);
-                Some(crate::providers::claude_session::configured::Policy::resolve(&mut screen, &sources, &request.selection, &environment)?)
-            } else { None };
-            screen.check_async(environment.clone()).await?;
-            let screen = Arc::new(screen);
-            STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                state.family = request.model_family.clone().map(|name| FamilySelection {
-                    name, resolved: Arc::new(std::sync::OnceLock::new()),
-                });
-                state.answer_deltas = request.answer_deltas;
-                state.collect_usage = request.run_usage;
-                state.inventory_events = request.inventory_events;
-                state.environment = environment.clone();
-                state.screen = Some(screen.clone());
-                state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
-            });
-            let id = RunIdentity { run_id: request.run_id.clone(), provider: request.provider };
-            let mut frame = json!({
-                "permissions":"user_cli", "workspace_trusted":true, "approval_mode":"ask",
-                "cwd":request.cwd, "session":"ephemeral",
-                "startup_timeout_seconds":request.deadline_seconds,
-                "approval_timeout_seconds":request.approval_timeout_seconds.unwrap_or(CONTROL_TIMEOUT.as_secs_f64()).min(request.deadline_seconds),
-            }).as_object().unwrap().clone();
-            if let Some(policy) = &request.approval_policy { frame.insert("approval_policy".into(), json!(policy)); }
-            if let Some(argv) = &request.executable { frame.insert("executable".into(), json!(argv)); }
-            if let Some(model) = &request.selection.model { frame.insert("model".into(), json!(model)); }
-            if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }
-            let (cancel, local_stop) = crate::system::process::stop_channel();
-            // Keep the session driver's large parser future off the caller's stack.
-            let operation = Box::pin(crate::system::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start)));
-            tokio::pin!(operation);
-            let failure = tokio::select! {
-                biased;
-                () = stop.wait() => Some(if stop.reason() == Some(StopReason::Invalid) { invalid() } else { cancelled() }),
-                () = sleep_until(deadline) => Some(Failure::timeout()),
-                failure = screen.watch(|| environment.clone()) => Some(failure),
-                () = &mut operation => None,
-            };
-            if let Some(failure) = failure {
-                cancel.request(StopReason::Cancel);
-                operation.await;
-                return Err(failure);
-            }
-            screen.check_async(environment).await?;
-            Ok(())
-        }.await;
-        let cleanup = crate::system::process::settle_orphans(deadline).await;
-        let execution = execution.and(cleanup);
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            let failure = if stop.reason() == Some(StopReason::Invalid) {
-                Some(invalid())
-            } else if stop.is_set() {
+            let sources = FIXTURE.try_with(|f| f.managed.clone()).unwrap_or(sources);
+            Some(crate::providers::claude_session::configured::Policy::resolve(&mut screen, &sources, &request.selection, &environment)?)
+        } else { None };
+        screen.check_async(environment.clone()).await?;
+        let screen = Arc::new(screen);
+        state.family = request.model_family.clone().map(|name| FamilySelection {
+            name, resolved: Arc::new(std::sync::OnceLock::new()),
+        });
+        state.answer_deltas = request.answer_deltas;
+        state.collect_usage = request.run_usage;
+        state.inventory_events = request.inventory_events;
+        state.environment = environment.clone();
+        state.screen = Some(screen.clone());
+        state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
+        let id = RunIdentity { run_id: request.run_id.clone(), provider: request.provider };
+        let mut frame = json!({
+            "permissions":"user_cli", "workspace_trusted":true, "approval_mode":"ask",
+            "cwd":request.cwd, "session":"ephemeral",
+            "startup_timeout_seconds":request.deadline_seconds,
+            "approval_timeout_seconds":request.approval_timeout_seconds.unwrap_or(CONTROL_TIMEOUT.as_secs_f64()).min(request.deadline_seconds),
+        }).as_object().unwrap().clone();
+        if let Some(policy) = &request.approval_policy { frame.insert("approval_policy".into(), json!(policy)); }
+        if let Some(argv) = &request.executable { frame.insert("executable".into(), json!(argv)); }
+        if let Some(model) = &request.selection.model { frame.insert("model".into(), json!(model)); }
+        if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }
+        let (cancel, local_stop) = crate::system::process::stop_channel();
+        // Keep the session driver's large parser future off the caller's stack.
+        let operation = Box::pin(crate::system::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start, Mode::OneTurn(&mut state))));
+        tokio::pin!(operation);
+        let failure = tokio::select! {
+            biased;
+            () = stop.wait() => Some(if stop.reason() == Some(StopReason::Invalid) { invalid() } else { cancelled() }),
+            () = sleep_until(deadline) => Some(Failure::timeout()),
+            failure = screen.watch(|| environment.clone()) => Some(failure),
+            () = &mut operation => None,
+        };
+        if let Some(failure) = failure {
+            cancel.request(StopReason::Cancel);
+            operation.await;
+            return Err(failure);
+        }
+        screen.check_async(environment).await?;
+        Ok(())
+    }.await;
+    let cleanup = crate::system::process::settle_orphans(deadline).await;
+    let execution = execution.and(cleanup);
+    let failure = if stop.reason() == Some(StopReason::Invalid) {
+        Some(invalid())
+    } else if stop.is_set() {
+        Some(cancelled())
+    } else {
+        execution.err().or_else(|| state.failure.take()).or_else(|| {
+            if state.interrupted {
                 Some(cancelled())
+            } else if !state.completed {
+                Some(Failure::protocol("The CLI ended without a completed turn."))
+            } else if state.provider == Provider::Codex && !state.close_confirmed {
+                Some(Failure::protocol("Codex did not confirm a clean configured close."))
+            } else if state.provider == Provider::Codex && diagnostic {
+                Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
             } else {
-                execution.err().or_else(|| state.failure.take()).or_else(|| {
-                    if state.interrupted {
-                        Some(cancelled())
-                    } else if !state.completed {
-                        Some(Failure::protocol("The CLI ended without a completed turn."))
-                    } else if state.provider == Provider::Codex && !state.close_confirmed {
-                        Some(Failure::protocol("Codex did not confirm a clean configured close."))
-                    } else if state.provider == Provider::Codex && diagnostic {
-                        Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
-                    } else {
-                        None
-                    }
-                })
-            };
-            let usage_summary = state.usage.and_then(|usage| {
-                if failure.is_some() { usage.on_failure } else { usage.current }.known()
-            });
-            RunResult {
-                run_id: request.run_id, provider: request.provider.name(),
-                status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
-                text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-                error: failure.map(|f| {
-                    if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
-                        return f.to_json();
-                    }
-                    let mut error = json!({"code": f.code, "message": f.message});
-                    if request.provider == Provider::Codex
-                        && f.code == "unsupported_setting"
-                        && f.reason() == Some("workspace_untrusted")
-                    {
-                        error["reason"] = json!("workspace_untrusted");
-                    }
-                    error
-                }), native_session_id: None,
-                actual_model: state.model.take(), usage: None,
-                resolved_model: request.selection.model.or_else(|| {
-                    state.family.as_ref()?.resolved.get().cloned()
-                }),
-                usage_summary,
-                auth_source: state.auth_source,
-                tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
-                structured_output: None,
-                artifacts: Vec::new(),
-                partial_text: None,
-                usage_readings: Vec::new(),
-                image_cleanup_error: None,
+                None
             }
         })
-    }).await;
+    };
+    let usage_summary = state.usage.and_then(|usage| {
+        if failure.is_some() { usage.on_failure } else { usage.current }.known()
+    });
+    let result = RunResult {
+        run_id: request.run_id, provider: request.provider.name(),
+        status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
+        text: failure.is_none().then(|| std::mem::take(&mut state.text)),
+        error: failure.map(|f| {
+            if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
+                return f.to_json();
+            }
+            let mut error = json!({"code": f.code, "message": f.message});
+            if request.provider == Provider::Codex
+                && f.code == "unsupported_setting"
+                && f.reason() == Some("workspace_untrusted")
+            {
+                error["reason"] = json!("workspace_untrusted");
+            }
+            error
+        }), native_session_id: None,
+        actual_model: state.model.take(), usage: None,
+        resolved_model: request.selection.model.or_else(|| {
+            state.family.as_ref()?.resolved.get().cloned()
+        }),
+        usage_summary,
+        auth_source: state.auth_source,
+        tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
+        structured_output: None,
+        artifacts: Vec::new(),
+        partial_text: None,
+        usage_readings: Vec::new(),
+        image_cleanup_error: None,
+    };
     writer.finish_run(result);
 }
 

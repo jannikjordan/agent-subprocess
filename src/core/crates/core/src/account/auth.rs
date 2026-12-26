@@ -785,6 +785,9 @@ impl ClaudeAccount {
     }
 }
 
+#[cfg(test)]
+// Set around the account check of a configured Claude policy, whose fake CLI takes no globals.
+tokio::task_local! { pub(crate) static CONFIGURED_STATUS: (); }
 /// Read bounded status using the same restricted argv for every Claude caller.
 pub(crate) async fn claude_account(
     argv: &[OsString],
@@ -817,7 +820,7 @@ async fn claude_account_with(
         Ok(Reply::Nothing)
     };
     #[cfg(test)]
-    let status_launch = if crate::session::one_turn::claude_policy().is_some() {
+    let status_launch = if CONFIGURED_STATUS.try_with(|()| ()).is_ok() {
         {
             let mut launch = claude_status_launch();
             launch.globals.clear();

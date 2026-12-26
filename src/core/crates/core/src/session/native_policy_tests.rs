@@ -135,7 +135,7 @@ async fn stalled(provider: Provider) {
     let started = Instant::now();
     let driver = crate::system::claims::TEST_NAMESPACE.scope(
         home.clone(),
-        run_open(id, Ok(request), &writer, frames, close, &stop, started),
+        run_open(id, Ok(request), &writer, frames, close, &stop, started, one_turn::Mode::Chat),
     );
     let publication_lock = Mutex::new(None);
     let caller = async {

@@ -209,6 +209,32 @@ impl Policy {
         Ok(())
     }
 
+    /// Verify the subscription of a configured run, with the screened sources
+    /// rechecked before and after.
+    pub(super) async fn admit(
+        &self,
+        argv: &[std::ffi::OsString],
+        request: &crate::session::OpenSession,
+        stop: &crate::system::process::Stop,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.check().await?;
+        let account = crate::account::auth::check_subscription(
+            crate::providers::Provider::Claude,
+            argv,
+            std::path::Path::new(&request.cwd),
+            stop,
+            deadline,
+            false,
+        );
+        #[cfg(test)]
+        let account = crate::account::auth::CONFIGURED_STATUS.scope((), account);
+        crate::system::process::CHILD_ENVIRONMENT
+            .scope(request.environment.clone(), account)
+            .await?;
+        self.check().await
+    }
+
     pub(super) async fn check_prompt(&self) -> Result<()> {
         #[cfg(test)]
         if let Some(hold) = &self.prompt_check {
