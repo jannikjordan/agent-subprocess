@@ -1,5 +1,5 @@
 use super::verify::{
-    self, Context, Destination, SHA256SUM, destination_failure, environment, fixture,
+    self, Context, Destination, SHA256SUM, destination_failure, environment, fixture, prerequisite,
 };
 #[cfg(test)]
 use super::install::changed;
@@ -10,7 +10,7 @@ use super::verify::curl_can_bound_streams;
 use super::{Recipe, transport};
 use crate::base::failure::Failure;
 use crate::system::platform::{self, TemporaryDirectory};
-use crate::system::process::{self, Spec, Stop};
+use crate::system::process::{self, Stop};
 use crate::providers::Provider;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -123,19 +123,10 @@ pub(super) async fn preflight(
 
 impl Context<'_> {
     pub(super) async fn execute(&self, recipe: &Recipe, script: &Path) -> Result<(), Failure> {
-        verify::vendor_command(
-            Spec {
-                argv: vec![
-                    interpreter(recipe.shell).into_os_string(),
-                    script.as_os_str().into(),
-                ],
-                cwd: self.cwd.into(),
-                env: self.env.clone(),
-                label: hook_label!("installer-script"),
-            },
-            self.stop,
-            self.deadline,
-        )
+        self.run_installer(vec![
+            interpreter(recipe.shell).into_os_string(),
+            script.as_os_str().into(),
+        ])
         .await
     }
 }
@@ -247,10 +238,6 @@ impl Script {
         }
         Ok(open.len())
     }
-}
-
-fn prerequisite(reason: &'static str, message: &'static str) -> Failure {
-    Failure::new("installer_unavailable", message).with_reason(reason)
 }
 
 #[cfg(target_os = "macos")]
@@ -408,19 +395,7 @@ pub(super) async fn prerequisites(
     .await?
     .map_err(|error| error.into_failure())?;
     #[cfg(target_os = "linux")]
-    {
-        let ctx = Context {
-            cwd: Path::new("/"),
-            env: environment(&account.home),
-            stop,
-            deadline,
-        };
-        ctx.require_bounded_curl(prerequisite(
-            "missing_prerequisite",
-            "The host needs curl 8.4 or newer.",
-        ))
-        .await?;
-    }
+    verify::require_host_curl(Path::new("/"), &account.home, stop, deadline).await?;
     Ok(account)
 }
 
