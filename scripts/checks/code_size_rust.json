@@ -2,9 +2,7 @@
   "files": {
     "src/core/crates/core/src/account/auth.rs": [1005],
     "src/core/crates/core/src/install/compat.rs": [732],
-    "src/core/crates/core/src/account/host_auth/codex.rs": [895],
     "src/core/crates/core/src/run/operation.rs": [2309],
-    "src/core/crates/core/src/system/platform.rs": [783],
     "src/core/crates/core/src/providers/claude_session/app_tools.rs": [1350],
     "src/core/crates/core/src/providers/claude_session/app_tools/calls.rs": [614],
     "src/core/crates/core/src/providers/claude_session/mod.rs": [1953],
@@ -14,7 +12,7 @@
     "src/core/crates/core/src/session/authority.rs": [1127],
     "src/core/crates/core/src/session/transport.rs": [754],
     "src/core/crates/core/src/account/trust/native/codex.rs": [631],
-    "src/core/crates/core/src/screening/user_cli/screen.rs": [777],
+    "src/core/crates/core/src/screening/user_cli/screen.rs": [764],
     "src/core/crates/fake-cli/src/bin/fake-core.rs": [708],
     "src/core/crates/fake-cli/src/main.rs": [1067]
   },

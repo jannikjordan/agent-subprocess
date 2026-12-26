@@ -8,10 +8,12 @@ use crate::screening::user_cli::{
 use std::{
     collections::HashMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
 };
+#[cfg(windows)]
+use std::path::Component;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsupported {
@@ -370,10 +372,6 @@ fn observe(path: &Path) -> Result<Observation> {
     #[cfg(windows)]
     let (id, links) = {
         use crate::screening::user_cli::filesystem::{identity, open};
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
         // Resolve first; shared open refuses following a substituted reparse point.
         let file = open(&resolved).map_err(|_| Unsupported::Metadata)?;
         let current = file.metadata().map_err(|_| Unsupported::Metadata)?;
@@ -383,11 +381,8 @@ fn observe(path: &Path) -> Result<Observation> {
         {
             return Err(Unsupported::Metadata);
         }
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the live file handle and output buffer are valid for this call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(Unsupported::Metadata);
-        }
+        let info =
+            crate::system::platform::handle_info(&file).map_err(|_| Unsupported::Metadata)?;
         (
             identity(&file).map_err(|_| Unsupported::Metadata)?,
             u64::from(info.nNumberOfLinks),
@@ -412,11 +407,7 @@ fn observe(path: &Path) -> Result<Observation> {
 
 /// Refuse unqualified native spellings before filesystem access.
 pub(crate) fn validate_native_path(path: &Path) -> Result<()> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
+    if !crate::system::platform::is_plain_absolute(path) {
         return Err(Unsupported::PathForm);
     }
     #[cfg(windows)]
