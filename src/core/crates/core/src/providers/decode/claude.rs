@@ -1,7 +1,6 @@
 //! Interprets Claude's records and holds them to the requested profile.
 
-use super::TextMember;
-use super::{Decoded, Decoder, EventKind, invalid_record, token, tool_label};
+use super::{Decoded, Decoder, EventKind, TextMember, invalid_record, token, tool_label};
 use crate::base::failure::Failure;
 use crate::providers::launch::{CLAUDE_READ_TOOLS, CLAUDE_WEB_SEARCH};
 use crate::providers::{Permission, Provider, is_model_token, is_session_id};

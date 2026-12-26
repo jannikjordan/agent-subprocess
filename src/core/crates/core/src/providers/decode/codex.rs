@@ -1,8 +1,7 @@
 //! Interprets the records of `codex exec` and the App Server image turn.
 
-use super::TextMember;
 use super::codex_items::observe_codex_exec;
-use super::{Decoded, Decoder, EventKind, invalid_record, token, usage};
+use super::{Decoded, Decoder, EventKind, TextMember, invalid_record, token, usage};
 use crate::base::failure::Failure;
 use crate::providers::codex_app_server::held::TurnUpdate;
 use crate::providers::{Permission, is_session_id};

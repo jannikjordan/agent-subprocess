@@ -1,8 +1,7 @@
 //! Claude's terminal result record.
 
-use super::TextMember;
 use super::diagnostics::{claude_api_diagnostic, claude_api_status, output_invalid};
-use super::{Decoded, Decoder, EventKind, claude_turn_failed, invalid_record, nonempty_text, token, usage};
+use super::{Decoded, Decoder, EventKind, TextMember, claude_turn_failed, invalid_record, nonempty_text, token, usage};
 use crate::base::failure::Failure;
 use crate::providers::Permission;
 use crate::providers::launch::CLAUDE_WEB_SEARCH;
@@ -42,8 +41,8 @@ impl Decoder {
             self.error = Some(failure);
             return Ok(None);
         }
-        let text = event.get("result");
-        let subtype = event.get("subtype");
+        let text = event.str_at("result");
+        let subtype = event.str_at("subtype");
         let is_error = event.get("is_error");
         if let Some(max_turns) = self.max_turns
             && is_turn_cutoff(event, attributable, max_turns)?
@@ -51,13 +50,9 @@ impl Decoder {
             self.turn_cutoff = true;
             return Ok(None);
         }
-        let failed_subtype = subtype
-            .and_then(Value::as_str)
-            .is_some_and(|subtype| subtype != "success");
+        let failed_subtype = subtype.is_some_and(|subtype| subtype != "success");
         if is_error == Some(&Value::Bool(true)) || failed_subtype {
-            let mut hint = text
-                .and_then(Value::as_str)
-                .and_then(|text| self.recognize(text));
+            let mut hint = text.and_then(|text| self.recognize(text));
             if hint.is_none()
                 && let Some(errors) = event.get("errors").and_then(Value::as_array)
             {
@@ -69,8 +64,8 @@ impl Decoder {
             self.error = Some(hint.unwrap_or_else(claude_turn_failed));
             return Ok(None);
         }
-        let Some(text) = text.and_then(Value::as_str).filter(|_| {
-            subtype.and_then(Value::as_str) == Some("success")
+        let Some(text) = text.filter(|_| {
+            subtype == Some("success")
                 && is_error == Some(&Value::Bool(false))
         }) else {
             return Err(Failure::protocol(

@@ -1,7 +1,6 @@
 //! The lifecycle of Codex turn items, shared by exec records and App Server.
 
-use super::TextMember;
-use super::{invalid_record, nonempty_text};
+use super::{TextMember, invalid_record, nonempty_text};
 use crate::base::failure::Failure;
 use serde_json::{Map, Value};
 use std::collections::HashMap;

@@ -1,8 +1,7 @@
 //! Task reports and capped answers: the text blocks of one Claude answer and
 //! the records that change them.
 
-use super::TextMember;
-use super::{Decoded, Decoder, EventKind};
+use super::{Decoded, Decoder, EventKind, TextMember};
 use crate::base::failure::Failure;
 use crate::run::operation::check_answer_bytes;
 use crate::run::reports::{BlockId, Output as ReportOutput, Parser as ReportParser};
@@ -434,10 +433,11 @@ impl Decoder {
             }
             return Ok(());
         }
-        // A capped answer leaves out the CLI's own synthetic messages.
-        let synthetic = kind == "assistant"
-            && event.get("message").is_none_or(|message| message["model"] == "<synthetic>");
-        if synthetic {
+        // A capped answer leaves out the CLI's own synthetic messages, and
+        // assistant records without a message.
+        if kind == "assistant"
+            && event.get("message").is_none_or(|message| message["model"] == "<synthetic>")
+        {
             return Ok(());
         }
         answer.native_record(kind, event, record, remaining, true)

@@ -1,8 +1,8 @@
 //! A complete `assistant` record, matched against the blocks it was streamed as.
 
-use crate::providers::decode::TextMember;
 use super::{CappedClaudeCompletion, ClaudeCompletion, ClaudeEdit, ClaudeReports, ClaudeSlot, ReportRecord, message_id};
 use crate::base::failure::Failure;
+use crate::providers::decode::TextMember;
 use crate::providers::is_session_id;
 use crate::run::operation::check_answer_bytes;
 use crate::run::reports::{BlockId, Output as ReportOutput};
@@ -48,10 +48,6 @@ impl<'a> AssistantRecord<'a> {
                 == text_count,
             bytes: texts(blocks).map(|(_, text)| text.len()).sum(),
         })
-    }
-
-    fn texts(&self) -> impl Iterator<Item = (usize, &'a str)> {
-        texts(self.blocks)
     }
 }
 
@@ -104,7 +100,7 @@ impl ClaudeReports {
         if close_unmatched && seen.blocks.len() == 1 && seen.uuid.is_some() && seen.message != self.message.as_deref()
             && let Some((group, (_, text))) = seen.message
                 .and_then(|id| self.messages.get(id).copied())
-                .zip(seen.texts().next())
+                .zip(texts(seen.blocks).next())
         {
             let mut candidates = self.blocks.range((group, 0)..=(group, usize::MAX))
                 .filter(|(_, block)| block.streamed && !block.completed);
@@ -160,7 +156,7 @@ impl ClaudeReports {
             if prior.complete_text == seen.complete_text
                 && prior.message.as_deref() == seen.message && prior.width == seen.blocks.len()
                 && prior.text.len() == seen.text_count
-                && prior.text.iter().zip(seen.texts()).all(|((stored_index, stored), (index, text))| {
+                && prior.text.iter().zip(texts(seen.blocks)).all(|((stored_index, stored), (index, text))| {
                     *stored_index == index && stored == text
                 })
             {
@@ -178,7 +174,7 @@ impl ClaudeReports {
             message: seen.message.map(str::to_owned),
             width: seen.blocks.len(),
             complete_text: seen.complete_text,
-            text: seen.texts().map(|(index, text)| (index, text.to_owned())).collect(),
+            text: texts(seen.blocks).map(|(index, text)| (index, text.to_owned())).collect(),
         });
         Ok(false)
     }
@@ -189,7 +185,7 @@ impl ClaudeReports {
             && seen.message.and_then(|id| self.messages.get(id)) == Some(&prior.slot.0)
             && seen.blocks.len() == prior.width
             && seen.text_count == prior.text_count
-            && seen.texts().all(|(index, text)| {
+            && texts(seen.blocks).all(|(index, text)| {
                 let key = if seen.blocks.len() == 1 {
                     prior.slot
                 } else {
@@ -215,7 +211,7 @@ impl ClaudeReports {
             && seen.uuid.is_some()
             && (!singleton || singleton_index_known)
             && (singleton
-                || native_index.is_none_or(|index| seen.texts().any(|(i, _)| i == index)))
+                || native_index.is_none_or(|index| texts(seen.blocks).any(|(i, _)| i == index)))
     }
 
     /// Give every text block its final text; returns the first block's slot.
@@ -227,7 +223,7 @@ impl ClaudeReports {
         edit: &mut ClaudeEdit,
     ) -> Result<Option<ClaudeSlot>, Failure> {
         let mut completion = None;
-        for (index, text) in seen.texts() {
+        for (index, text) in texts(seen.blocks) {
             let block_id = seen.message.filter(|_| associated).map(|message| BlockId {
                 message: message.to_owned(),
                 index: if seen.blocks.len() == 1 {
