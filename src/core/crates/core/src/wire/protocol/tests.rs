@@ -1,4 +1,16 @@
 use super::*;
+use crate::base::failure::Failure;
+use crate::providers::EventKind;
+use crate::rules::run_rules::TITLE_PERMITS;
+use crate::wire::frames::{OPEN_SESSION, parse_operation_frame, parse_session_frame, run_selector_failure};
+use crate::wire::members::{Field, members, plain, raw_payload};
+use crate::wire::output::{write_frames, write_line};
+use crate::wire::queue::Pending;
+use serde_json::{Value, json};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
 
 #[test]
 fn model_family_wire_keeps_literal_values_and_rejects_ambiguous_frames() {
