@@ -3,6 +3,7 @@
 //! The [`Guard`] checks every frame first. The ordinary Claude [`Connection`]
 //! then handles prompts, turn events, interrupts and close.
 
+use crate::base::time::at;
 use super::super::{Connection, Settings, closed_before_spawn};
 use super::*;
 use crate::base::failure::Error;
@@ -208,7 +209,7 @@ impl App<'_> {
             reply = async { self.replies.as_mut().unwrap().recv().await }, if self.replies.is_some() => {
                 reply.map_or(Input::Lost, Input::Reply)
             }
-            () = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => Input::Due,
+            () = at(wake) => Input::Due,
         }
     }
 }

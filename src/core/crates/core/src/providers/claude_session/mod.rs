@@ -60,7 +60,7 @@ use std::sync::{
 use std::task::{Poll, ready};
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 const STORE_FAILURE: &str = "The Claude session store lookup failed.";
 const RENAME_NOTICE_IDS: usize = 4096;
