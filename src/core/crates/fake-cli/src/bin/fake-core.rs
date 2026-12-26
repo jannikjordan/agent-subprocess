@@ -90,10 +90,7 @@ const STDOUT_STEPS: [&str; 5] = ["emit", "emit_raw", "stdout", "stdout_hex", "fl
 /// Step keys that need the stdin reader to exist.
 const STDIN_STEPS: [&str; 1] = ["read_stdin"];
 fn main() {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let args = scenario::arguments();
     if args.first().map(String::as_str) == Some(HOLDER_FLAG) {
         process::exit(hold(&args[1..]));
     }
@@ -106,13 +103,7 @@ fn main() {
             }
         });
     }
-    let opened = match scenario::open(&args, USAGE) {
-        Ok(opened) => opened,
-        Err(message) => {
-            eprintln!("fake-core: {message}");
-            process::exit(2);
-        }
-    };
+    let opened = scenario::open_or_exit(&args, USAGE, "fake-core", |_| {});
     let on_demand = opened.scenario.get("stdin").and_then(Value::as_str) == Some("on_demand");
     let steps = opened
         .scenario

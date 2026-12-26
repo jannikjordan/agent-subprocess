@@ -70,24 +70,16 @@ const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 type Outcome = Result<i32, String>;
 
 fn main() {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let args = scenario::arguments();
     if args.first().map(String::as_str) == Some(GRANDCHILD_FLAG) {
         process::exit(grandchild(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("--package-paths-absent") {
         process::exit(package_paths_absent(&args[1..]));
     }
-    let opened = match scenario::open(&args, USAGE) {
-        Ok(opened) => opened,
-        Err(message) => {
-            scenario::note_unopened(&args, USAGE, &message);
-            eprintln!("fake-cli: {message}");
-            process::exit(2);
-        }
-    };
+    let opened = scenario::open_or_exit(&args, USAGE, "fake-cli", |message| {
+        scenario::note_unopened(&args, USAGE, message);
+    });
     let (scenario, base, cli_args) = (opened.scenario, opened.base, opened.args);
     let kind = classify(&scenario, cli_args);
     let observer = Observer::new(opened.observations, kind);
@@ -307,10 +299,19 @@ fn section<'a>(scenario: &'a Value, name: &str) -> Option<&'a Map<String, Value>
     scenario.get(name).and_then(Value::as_object)
 }
 
+/// The section an invocation is answered from. A scenario without it says so,
+/// and the caller exits with `UNCONFIGURED_EXIT`.
+fn configured<'a>(scenario: &'a Value, name: &str) -> Option<&'a Map<String, Value>> {
+    let found = section(scenario, name);
+    if found.is_none() {
+        eprintln!("fake-cli: no {name} configured");
+    }
+    found
+}
+
 /// Answer the Codex App Server `account/read` probe and the optional rate limit read.
 fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
-    let Some(account) = section(scenario, "account") else {
-        eprintln!("fake-cli: no account configured");
+    let Some(account) = configured(scenario, "account") else {
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(account.get("expect_argv"), args)?;
@@ -360,8 +361,7 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
 /// `result_if_env_set` models the macOS keychain, which Claude Code keys by
 /// `CLAUDE_CONFIG_DIR`: when the variable is set, the stored login is not found.
 fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
-    let Some(account) = section(scenario, "account") else {
-        eprintln!("fake-cli: no account configured");
+    let Some(account) = configured(scenario, "account") else {
         return Ok(UNCONFIGURED_EXIT);
     };
     let mut account = account.clone();
@@ -526,8 +526,7 @@ fn claude_usage(context: &Context, scenario: &Value, args: &[String]) -> Outcome
 
 /// Answer `claude agents --json`, the advisory list of live Claude sessions.
 fn claude_agents(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
-    let Some(agents) = section(scenario, "agents") else {
-        eprintln!("fake-cli: no agents configured");
+    let Some(agents) = configured(scenario, "agents") else {
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(agents.get("expect_argv"), args)?;
@@ -598,8 +597,7 @@ fn exit_code(section: &Map<String, Value>, default: i32) -> Result<i32, String> 
 }
 
 fn run(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
-    let Some(run) = section(scenario, "run") else {
-        eprintln!("fake-cli: no run configured");
+    let Some(run) = configured(scenario, "run") else {
         return Ok(UNCONFIGURED_EXIT);
     };
     check_argv(run.get("expect_argv"), args)?;
