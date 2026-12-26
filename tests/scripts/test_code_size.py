@@ -89,7 +89,7 @@ class CodeSizeTest(unittest.TestCase):
         self.write("tests/live/test_live.py", function("long", 700))
         self.write(SDK, '"""Generated. Do not edit."""\n' + function("long", 700))
         self.write(f"{CORE}/table.rs", "//! Do not edit.\n" + long)
-        for name in ("tests.rs", "tests/case.rs", "image_tests.rs", "test_cleanup.rs"):
+        for name in ("tests.rs", "tests/case.rs", "image_tests.rs", "test_cleanup.rs", "run_test.rs"):
             self.write(f"{CORE}/{name}", long)
         self.write(f"{CORE}/lib.rs", f"""#[cfg(test)]
 use crate::Thing;
@@ -106,6 +106,16 @@ async fn case() {{
 {long}}}
 """ + "const X: u8 = 1;\n" * 596)
         self.assertEqual(self.problems(), [])
+
+    def test_a_test_statement_over_several_lines_ends_at_its_semicolon(self):
+        statement = "    #[cfg(test)]\n    let gate = GATE\n        .ok()\n        .flatten();\n"
+        fields = "#[cfg(test)] gate: u8,\n#[cfg(test)] seen: u8,\n"
+        self.write(f"{CORE}/lib.rs", f"{fields}fn main() {{\n{statement}    step();\n}}\n" + "const X: u8 = 1;\n" * 598)
+        self.assertEqual(self.problems(), [f"{CORE}/lib.rs: 601 lines, the limit is 600"])
+
+    def test_a_rust_function_with_any_abi_is_measured(self):
+        self.write(f"{CORE}/lib.rs", 'unsafe extern "system" ' + rust_function("handler", 101))
+        self.assertEqual(self.problems(), ["handler: 101 lines, the limit is 100"])
 
     def test_a_rust_function_without_a_found_end_is_an_error(self):
         self.write(f"{CORE}/lib.rs", "fn open() {\n    step();\n")
