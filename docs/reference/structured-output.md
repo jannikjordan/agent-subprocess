@@ -163,7 +163,7 @@ directory outside the workspace:
 
 ```sh
 AGENT_SUBPROCESS_OVERLAY_TEST_BASE=/path/to/overlay-directory \
-  cargo test --locked --manifest-path core/Cargo.toml -p agent-subprocess-core \
+  cargo test --locked --manifest-path src/core/Cargo.toml -p agent-subprocess-core \
   platform::schema_file::tests::linux_real_overlay_base_refuses_without_residue --lib
 ```
 

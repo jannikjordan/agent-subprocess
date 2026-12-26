@@ -5,7 +5,7 @@ from 0.4. The [conformance suite](conformance.md#conformance-suite) took its ref
 behavior from the Python package 0.3, which ran the session logic in
 process.
 
-The JSON Schemas in [`protocol/schema`](../../protocol/schema) are the
+The JSON Schemas in [`src/protocol/schema`](../../src/protocol/schema) are the
 normative message definitions. These pages explain how the messages fit
 together. Where the two disagree, fix whichever is wrong in the same change.
 

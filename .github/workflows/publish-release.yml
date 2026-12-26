@@ -43,7 +43,7 @@ jobs:
             sha=$(git rev-list --first-parent -1 HEAD)
             args+=(--main-sha "$sha")
           fi
-          python scripts/release.py "${args[@]}"
+          python scripts/release/release.py "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.metadata.outputs.publish == 'true'
         with:
@@ -87,7 +87,7 @@ jobs:
           path: ${{ runner.temp }}/python
       - name: Collect the assets and write SHA256SUMS
         run: >-
-          python scripts/package.py assets --cores "$RUNNER_TEMP/cores"
+          python scripts/release/package.py assets --cores "$RUNNER_TEMP/cores"
           --python "$RUNNER_TEMP/python" --out "$RUNNER_TEMP/assets"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: github.workflow == 'Publish release'
@@ -96,7 +96,7 @@ jobs:
           path: ${{ runner.temp }}
       - name: Rehearse the release
         if: github.workflow == 'Publish release'
-        run: python scripts/release.py publish --plan "$RUNNER_TEMP/release.json" --assets "$RUNNER_TEMP/assets" --dry-run
+        run: python scripts/release/release.py publish --plan "$RUNNER_TEMP/release.json" --assets "$RUNNER_TEMP/assets" --dry-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
@@ -133,5 +133,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAIN_SHA: ${{ needs.plan.outputs.sha }}
         run: >-
-          python scripts/release.py publish --plan "$RUNNER_TEMP/release.json"
+          python scripts/release/release.py publish --plan "$RUNNER_TEMP/release.json"
           --assets "$RUNNER_TEMP/assets" --main-sha "$MAIN_SHA"

@@ -24,14 +24,14 @@ A peer advertising `interactive_event_credit` also supports the optional
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| SDK to core | commands | [session-command](../../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
-| SDK to core | `cancel` | [cancel](../../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
-| core to SDK | `session_event` | [session-event](../../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
-| core to SDK, last | `finished` | [finished](../../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](inventory.md#provider-inventory) |
+| SDK to core | commands | [session-command](../../src/protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
+| SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
+| core to SDK | `session_event` | [session-event](../../src/protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
+| core to SDK, last | `finished` | [finished](../../src/protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](inventory.md#provider-inventory) |
 
 ### Open session request
 
-Use the [open-session schema](../../protocol/schema/open-session.schema.json).
+Use the [open-session schema](../../src/protocol/schema/open-session.schema.json).
 
 | Field group | Members |
 | --- | --- |

@@ -40,7 +40,7 @@ identity in a request is no proof either: grants need the closed `item/started`
 frame, the attested environment of the connection and the path checks in
 `file_scope.rs`. The turns in `session/one_turn/tests/codex.rs` use the frame
 shapes recorded live on 2026-12-23. See the
-[verification guide](../../../../../../../../docs/evidence/approvals.md#codex-file-change-scope).
+[verification guide](../../../../../../../../../docs/evidence/approvals.md#codex-file-change-scope).
 
 References for a later source and live investigation:
 

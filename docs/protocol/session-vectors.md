@@ -23,7 +23,7 @@ test seam. The planned C# and Node.js runners will test the same behaviors.
 
 ### Session codec vectors
 
-`protocol/conformance/codec/session.json` covers:
+`tests/conformance/codec/session.json` covers:
 
 | Vector | Expectation |
 | --- | --- |

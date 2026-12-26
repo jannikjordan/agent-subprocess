@@ -645,7 +645,7 @@ mod tests {
     fn exact_readiness_spelling_retries_once_and_uses_no_quota_params() {
         let mut probe = codex(account());
         let hint = include_bytes!(
-            "../../../../../protocol/conformance/codex-workspace-routing-ready.json"
+            "../../../../../../tests/conformance/codex-workspace-routing-ready.json"
         );
         assert!(matches!(probe.handle(hint), Ok(Reply::Nothing)));
         assert!(matches!(

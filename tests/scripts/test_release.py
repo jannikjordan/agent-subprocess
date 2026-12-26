@@ -11,14 +11,14 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "release.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "release" / "release.py"
 SPEC = importlib.util.spec_from_file_location("release_script", SCRIPT)
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 
 BEFORE = "a" * 40
 AFTER = "b" * 40
-NEW_METADATA = "sdks/python/pyproject.toml"
+NEW_METADATA = "src/sdks/python/pyproject.toml"
 OLD_METADATA = "pyproject.toml"
 TAG = "v0.2.1"
 REPO = "example/agent-subprocess"
@@ -49,7 +49,7 @@ UPGRADE_GROUP = "### Upgrade notes\n\n- Remove `option`. Otherwise the call rais
 
 class ReleaseNotesTest(unittest.TestCase):
     def test_the_repository_changelog_opens_0_13_0_with_its_upgrade_notes(self):
-        changelog = (SCRIPT.parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
+        changelog = (SCRIPT.parents[2] / "CHANGELOG.md").read_text(encoding="utf-8")
         notes = release.release_notes(changelog, "0.13.0", REPO, AFTER)
         headings = [line for line in notes.splitlines() if line.startswith("### ")]
         self.assertEqual(
@@ -76,10 +76,10 @@ class ReleaseNotesTest(unittest.TestCase):
         )
 
     def test_migrated_usage_fragments_preserve_source_and_consumer_scope(self):
-        root = SCRIPT.parents[1]
+        root = SCRIPT.parents[2]
         body = (root / "CHANGELOG.md").read_text(encoding="utf-8")
         for name in ("250.added.md", "265.fixed.md"):
-            path = root / "changes" / name
+            path = root / "docs/changes" / name
             if path.exists():
                 body += path.read_text(encoding="utf-8")
         self.assertIn("One-shot runs expose typed `RunUsage` and terminal summaries", body)
@@ -180,8 +180,8 @@ class ChangelogTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.changelog = self.root / "CHANGELOG.md"
         self.changelog.write_text(CHANGELOG, encoding="utf-8", newline="\n")
-        self.fragments = self.root / "changes"
-        self.fragments.mkdir()
+        self.fragments = self.root / "docs/changes"
+        self.fragments.mkdir(parents=True)
         metadata = self.root / NEW_METADATA
         metadata.parent.mkdir(parents=True)
         metadata.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8", newline="\n")
@@ -290,10 +290,10 @@ class ChangelogTest(unittest.TestCase):
         fragment.write_text("Fix sign-in.\n", encoding="utf-8", newline="\n")
         preview = self.run_changelog("--dry-run")
         self.assertEqual((preview.returncode, preview.stdout), (0, "## Unreleased\n\n### Fixed\n\n- Fix sign-in.\n"))
-        self.assertIn("Warning: No upgrade notes. Add changes/<slug>.upgrade.md", preview.stderr)
+        self.assertIn("Warning: No upgrade notes. Add docs/changes/<slug>.upgrade.md", preview.stderr)
         collected = self.run_changelog()
         self.assertEqual((collected.returncode, collected.stdout), (1, ""))
-        self.assertIn("No upgrade notes. Add changes/<slug>.upgrade.md", collected.stderr)
+        self.assertIn("No upgrade notes. Add docs/changes/<slug>.upgrade.md", collected.stderr)
         self.assertEqual(self.changelog.read_text(encoding="utf-8"), CHANGELOG)
         self.assertTrue(fragment.is_file())
 
@@ -340,7 +340,7 @@ class ReleaseTest(unittest.TestCase):
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
-            ("ls-tree", "-r", "-z", AFTER, "--", "changes"): "",
+            ("ls-tree", "-r", "-z", AFTER, "--", "docs/changes/", "changes/"): "",
         }
         self.set_version(AFTER, "0.2.1")
         self.published_tags = ["v0.2.0"]
@@ -831,7 +831,7 @@ class RevisionVersionTest(unittest.TestCase):
 
     def test_rehearsal_prefers_pending_fragments_before_and_after_a_bump(self):
         self.commit("CHANGELOG.md", CHANGELOG)
-        self.commit("changes/412.fixed.md", 'Fixed [start](docs/start.md "Start. Here").\n')
+        self.commit("docs/changes/412.fixed.md", 'Fixed [start](docs/start.md "Start. Here").\n')
         for version in ("0.2.1", "0.3.0"):
             self.commit(NEW_METADATA, f'[project]\nversion="{version}"\n')
             result = self.release_cli("prepare", "--dry-run", "--plan", "plan", "--output", "output")
@@ -841,12 +841,23 @@ class RevisionVersionTest(unittest.TestCase):
             self.assertIn(f'/blob/{plan["commit"]}/docs/start.md "Start. Here"', plan["notes"])
             self.assertNotIn("Full changelog", plan["notes"])
 
+    def test_the_same_fragment_name_in_both_folders_is_refused(self):
+        self.commit("CHANGELOG.md", CHANGELOG)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+        self.commit("changes/412.fixed.md", "Fix one issue.\n")
+        self.commit("docs/changes/412.fixed.md", "Fix another issue.\n")
+        head = self.git("rev-parse", "HEAD")
+        result = self.changelog_check(base, head, head, target="dev", branch="fix/x")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Changelog fragment 412.fixed.md exists in both folders.", result.stderr)
+
     def test_ci_requires_exact_release_collection_and_prevents_regular_deletions(self):
         self.commit("CHANGELOG.md", CHANGELOG)
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         main = self.git("rev-parse", "HEAD")
-        path = "changes/412.fixed.md"
-        self.commit("changes/none.upgrade.md", NO_UPGRADE + "\n")
+        path = "docs/changes/412.fixed.md"
+        self.commit("docs/changes/none.upgrade.md", NO_UPGRADE + "\n")
         self.commit(path, "Fix the issue.\n")
         dev = self.git("rev-parse", "HEAD")
         self.assertEqual(self.changelog_check(main, dev, dev, target="dev", branch="fix/sign-in").returncode, 0)
@@ -878,8 +889,8 @@ class RevisionVersionTest(unittest.TestCase):
         self.commit("CHANGELOG.md", CHANGELOG.replace("\n", "\r\n"))
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         main = self.git("rev-parse", "HEAD")
-        self.commit("changes/none.upgrade.md", NO_UPGRADE + "\r\n")
-        self.commit("changes/412.fixed.md", "Fix the issue.\r\n")
+        self.commit("docs/changes/none.upgrade.md", NO_UPGRADE + "\r\n")
+        self.commit("docs/changes/412.fixed.md", "Fix the issue.\r\n")
         dev = self.git("rev-parse", "HEAD")
         self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
 
@@ -900,7 +911,7 @@ class RevisionVersionTest(unittest.TestCase):
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         base = self.git("rev-parse", "HEAD")
 
-        self.commit("changes/412.fixed.md", "Fix the issue.\n")
+        self.commit("docs/changes/412.fixed.md", "Fix the issue.\n")
         result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -927,15 +938,15 @@ class RevisionVersionTest(unittest.TestCase):
         self.commit("CHANGELOG.md", CHANGELOG)
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         main = self.git("rev-parse", "HEAD")
-        self.commit("changes/412.fixed.md", "Fix the issue.\n")
+        self.commit("docs/changes/412.fixed.md", "Fix the issue.\n")
         dev = self.git("rev-parse", "HEAD")
-        self.git("rm", "-q", "changes/412.fixed.md")
+        self.git("rm", "-q", "docs/changes/412.fixed.md")
         section = f"## 0.3.0\n\n{release.FRAGMENT_MARKER}\n\n### Fixed\n\n- Fix the issue.\n\n"
         self.commit("CHANGELOG.md", CHANGELOG.replace("## 0.2.10", section + "## 0.2.10"))
         self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
         result = self.changelog_check(main, "HEAD", dev)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("No upgrade notes. Add changes/<slug>.upgrade.md", result.stderr)
+        self.assertIn("No upgrade notes. Add docs/changes/<slug>.upgrade.md", result.stderr)
 
     def test_released_sections_can_only_gain_missing_upgrade_notes(self):
         self.commit("CHANGELOG.md", CHANGELOG)
@@ -977,7 +988,7 @@ class RevisionVersionTest(unittest.TestCase):
 
         # Main gets the section with the next release.
         self.git("checkout", "-q", "--detach", dev)
-        self.commit("changes/none.upgrade.md", NO_UPGRADE + "\n")
+        self.commit("docs/changes/none.upgrade.md", NO_UPGRADE + "\n")
         source = self.git("rev-parse", "HEAD")
         self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
         collected = self.release_cli("changelog")

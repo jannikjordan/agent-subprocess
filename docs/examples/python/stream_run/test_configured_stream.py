@@ -49,7 +49,7 @@ class ConfiguredStreamTest(unittest.TestCase):
         self.assertTrue(
             binary is not None and binary.is_absolute() and binary.is_file(),
             "Schema checks require AGENT_SUBPROCESS_FAKE_CORE. "
-            "Run scripts/check_examples.py to resolve or build it offline.",
+            "Run scripts/checks/check_examples.py to resolve or build it offline.",
         )
 
         async def frames(provider, decision):

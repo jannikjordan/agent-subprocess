@@ -26,13 +26,13 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 
 SUMMARY = __doc__
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 # The Python package, with its own pyproject.toml, README and LICENSE.
-PYTHON = ROOT / "sdks/python"
+PYTHON = ROOT / "src/sdks/python"
 PYTHON_METADATA = PYTHON / "pyproject.toml"
 # Where a revision keeps the package version, relative to the repository root:
-# the SDK, then the root file of revisions before the move.
-METADATA_PATHS = (PYTHON_METADATA.relative_to(ROOT).as_posix(), "pyproject.toml")
+# the SDK, then its folder and the root file of revisions before each move.
+METADATA_PATHS = (PYTHON_METADATA.relative_to(ROOT).as_posix(), "sdks/python/pyproject.toml", "pyproject.toml")
 CORE = "agent-subprocess-core"
 DISTRIBUTION = "agent_subprocess"
 # Strings that exist only in builds that read the test hooks or serve the
@@ -70,10 +70,10 @@ READ_CHUNK = 65536
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"
-WIRE_CASES = ROOT / "protocol/conformance/cases"
+WIRE_CASES = ROOT / "tests/conformance/cases"
 # The shared runner constants (docs/protocol/runner-contract.md#runner-constants).
-RUNNER_CONSTANTS = ROOT / "protocol/conformance/runner.json"
-CORE_FEATURES = ROOT / "protocol/conformance/core-features.json"
+RUNNER_CONSTANTS = ROOT / "tests/conformance/runner.json"
+CORE_FEATURES = ROOT / "tests/conformance/core-features.json"
 # The reasons of a runner's unpassed-case manifest (docs/protocol/runners.md).
 UNPASSED, FEATURE_SKIPPED = "unpassed", "feature_skipped"
 # The SDKs whose packaged smoke this script runs.
@@ -160,7 +160,7 @@ def asset_names(version: str) -> set[str]:
 def project_version() -> str:
     """The Python package version, which the bundled core must match."""
     python = tomllib.loads(PYTHON_METADATA.read_text("utf-8"))
-    core = tomllib.loads((ROOT / "core/crates/core/Cargo.toml").read_text("utf-8"))
+    core = tomllib.loads((ROOT / "src/core/crates/core/Cargo.toml").read_text("utf-8"))
     version, core_version = python["project"]["version"], core["package"]["version"]
     if version != core_version:
         raise ValueError(f"Package {version} and core {core_version} versions differ.")
@@ -662,7 +662,7 @@ def check_coreless(requirement: str) -> None:
         venv.create(temporary, with_pip=True)
         python = Path(temporary) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         pip = [str(python), "-m", "pip", "install"]
-        requirements = ROOT / "scripts/build-requirements.txt"
+        requirements = ROOT / "scripts/release/build-requirements.txt"
         subprocess.run([*pip, "--require-hashes", "-r", str(requirements)], check=True)
         subprocess.run([*pip, "--no-index", "--no-build-isolation", requirement], check=True)
         env = {key: value for key, value in os.environ.items() if key != CORE_PATH_VARIABLE}
@@ -778,7 +778,7 @@ def smoke(harness: Path, pre_feature: bool = False) -> None:
         }
         # The smoke scope (docs/maintain/ci-and-dependencies.md#release-assets): the packaged public
         # run of the wire cases; the unit and SDK suites ran in Release checks.
-        command = [sys.executable, "-m", "unittest", "discover", "-s", "sdks/python/tests", "-p", "test_conformance.py"]
+        command = [sys.executable, "-m", "unittest", "discover", "-s", "tests/sdks/python", "-p", "test_conformance.py"]
         print("+", " ".join(command[1:]), flush=True)
         subprocess.run(command, cwd=ROOT, env=env, check=True)
         names = deselected.read_text("utf-8").split() if deselected.exists() else []
@@ -854,7 +854,7 @@ def evidence_allows(case: dict, *, os_name: str | None = None, rows: list[dict] 
     if not (conditions := case.get("run_evidence")):
         return True
     if rows is None:
-        rows = json.loads((ROOT / "protocol/run-evidence.json").read_text("utf-8"))["routes"]
+        rows = json.loads((ROOT / "src/protocol/run-evidence.json").read_text("utf-8"))["routes"]
     if os_name is None:
         os_name = "linux" if sys.platform.startswith("linux") else sys.platform
     keys = ("feature", "provider", "permissions", "retention")
@@ -863,8 +863,8 @@ def evidence_allows(case: dict, *, os_name: str | None = None, rows: list[dict] 
 
 
 def supported_features(sdk: str) -> set[str]:
-    """The production features `sdks/<sdk>/supported-features.json` declares."""
-    return set(json.loads((ROOT / "sdks" / sdk / "supported-features.json").read_text("utf-8")))
+    """The production features `src/sdks/<sdk>/supported-features.json` declares."""
+    return set(json.loads((ROOT / "src" / "sdks" / sdk / "supported-features.json").read_text("utf-8")))
 
 
 def check_features(sdk: str, advertised: set[str], pre_feature: bool) -> None:

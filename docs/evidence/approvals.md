@@ -12,7 +12,7 @@
 
 ## Interactive approval policy qualification
 
-Run `SessionPolicyQualification` in `tests/test_live_session_policy.py` on
+Run `SessionPolicyQualification` in `tests/live/test_live_session_policy.py` on
 each provider and OS to qualify fresh ephemeral `ask` sessions with
 `auto_deny`. Set `AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to an absolute,
 disposable workspace already trusted by the CLI. Set
@@ -24,12 +24,12 @@ For Codex, grant native workspace trust first with
 the reason `workspace_untrusted`.
 
 Set `AGENT_SUBPROCESS_CORE_PATH` to the candidate core and `PYTHONPATH` to
-`sdks/python/src`. Run the provider's `test_<provider>_manual` method first.
+`src/sdks/python/src`. Run the provider's `test_<provider>_manual` method first.
 For the automatic check, stage the proposed evidence row on the local
 qualification candidate, regenerate the tables with
-`python3 scripts/gen_protocol_tables.py write`, and rebuild the core.
+`python3 scripts/checks/gen_protocol_tables.py write`, and rebuild the core.
 Select a method from the repository root
-with `python3 -m unittest tests.test_live_session_policy.SessionPolicyQualification.test_codex_auto_deny`,
+with `python3 -m unittest tests.live.test_live_session_policy.SessionPolicyQualification.test_codex_auto_deny`,
 substituting the method for the row under test.
 
 Each row must expose one approval card and one resolution. The manual
@@ -43,7 +43,7 @@ the tested CLI version and platform. Keep prompts, answers and account
 data out of the receipt.
 
 Keep the evidence row only after both methods pass for the same provider
-and OS. In `protocol/run-evidence.json` under `policy_routes`, use
+and OS. In `src/protocol/run-evidence.json` under `policy_routes`, use
 `feature="approval_policy"`, `operation="interactive"`, `mode="ask"`,
 `retention="ephemeral"`, `policy="auto_deny"`, `status="PASS"` and
 `enabled=true`. Set `provider` to `claude` or `codex`, `os` to `darwin`,
@@ -152,7 +152,7 @@ A chat session never qualifies. The Windows path forms run on Windows CI only.
 
 **Not established** by the probe: the sandbox state of the second try.
 
-`tests/test_live_codex_auto_files.py` holds the live rows. They send real turns with
+`tests/live/test_live_codex_auto_files.py` holds the live rows. They send real turns with
 `gpt-6-luna` at low effort through the public SDK. Build a release core from a
 commit whose cell for the OS is open, and use an empty scratch folder that Codex
 already trusts. One command runs every row of the OS:
@@ -161,7 +161,7 @@ already trusts. One command runs every row of the OS:
 AGENT_SUBPROCESS_CORE_PATH=/path/to/agent-subprocess-core \
 AGENT_SUBPROCESS_LIVE_CODEX_AUTO_FILES=/path/to/codex \
 AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE=/path/to/empty/trusted/folder \
-PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_codex_auto_files.CodexAutoFilesQualification
+PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_codex_auto_files.CodexAutoFilesQualification
 ```
 
 In PowerShell set the same variables with `$env:NAME = "value"`, use `;` between the

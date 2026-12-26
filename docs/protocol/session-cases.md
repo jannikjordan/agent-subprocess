@@ -9,10 +9,10 @@ Drive scripted interactive cases and raw wire checks.
 - The Rust runner checks wire-byte bounds through settlement.
 - The Python runner checks reserve and discard accounting in the SDK queue.
 
-Session cases live in `protocol/conformance/cases/session/` (operation
-`session`) and raw wire cases in `protocol/conformance/cases/frames/`
+Session cases live in `tests/conformance/cases/session/` (operation
+`session`) and raw wire cases in `tests/conformance/cases/frames/`
 (operation `frames`), defined by
-[`session-case.schema.json`](../../protocol/schema/session-case.schema.json).
+[`session-case.schema.json`](../../src/protocol/schema/session-case.schema.json).
 
 - `request` is the public `SessionRequest` without `cwd` and
   `permissions`: the runner opens the session in the case's workspace with
@@ -117,10 +117,10 @@ Session cases live in `protocol/conformance/cases/session/` (operation
 
 ## SDK cases
 
-- Public SDK session cases in `protocol/conformance/sdk/` use a scripted fake core.
+- Public SDK session cases in `tests/conformance/sdk/` use a scripted fake core.
 - An optional `script` drives public session commands and event waits using the same
   step format as the interactive cases.
 - When a script is present, `expect.events` can check the event sequence, counts, absent
   kinds and ordered patterns.
 - These cases check the SDK's wire contract.
-- [SDK case schema](../../protocol/schema/sdk-case.schema.json)
+- [SDK case schema](../../src/protocol/schema/sdk-case.schema.json)

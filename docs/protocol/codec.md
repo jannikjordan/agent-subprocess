@@ -2,8 +2,8 @@
 
 Use shared vectors to test an SDK's frame encoder and decoder.
 
-`protocol/conformance/codec/*.json` follow
-[`codec-vectors.schema.json`](../../protocol/schema/codec-vectors.schema.json).
+`tests/conformance/codec/*.json` follow
+[`codec-vectors.schema.json`](../../src/protocol/schema/codec-vectors.schema.json).
 
 | Field | Meaning |
 | --- | --- |

@@ -169,7 +169,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         from agent_subprocess._install import InstallOperation
         from agent_subprocess._wire import WireError
 
-        fixtures = REPOSITORY / "protocol/conformance/install-invalid-frames.json"
+        fixtures = REPOSITORY / "tests/conformance/install-invalid-frames.json"
         for result in json.loads(fixtures.read_text(encoding="utf-8")):
             with self.subTest(result=result):
                 decoder = InstallOperation("codex", 10, False, operation_id=_ID.hex)

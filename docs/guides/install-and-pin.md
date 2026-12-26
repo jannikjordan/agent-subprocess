@@ -48,7 +48,7 @@ chmod +x agent-subprocess-core-X.Y.Z-aarch64-apple-darwin
 ## Pin a version
 
 Pin the published wheel of your chosen tag from `v0.4.0` onward.
-The package version in `sdks/python/pyproject.toml` covers the Python API and core, released together.
+The version in the SDK's `pyproject.toml` covers the Python API and core, released together.
 
 The library checks options against installed CLI help.
 Ephemeral chat also needs a stable CLI version at or above the
@@ -66,6 +66,14 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
 
 1. Check out a release tag (`v0.4.0` or later) or a reviewed full commit SHA, including changes awaiting release.
 2. Install the SDK and build the core from that checkout with a [Rust toolchain](https://rustup.rs/).
+   The folders depend on the revision:
+
+   | Revision | SDK folder | Core folder |
+   | --- | --- | --- |
+   | With `sdks/python/`, such as `v0.4.0` to `v0.17.0` | `sdks/python` | `core` |
+   | With `src/sdks/python/`, all later releases | `src/sdks/python` | `src/core` |
+
+   For example, with the older folders:
 
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
@@ -76,17 +84,17 @@ cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subproce
 ```
 
 3. Set `AGENT_SUBPROCESS_CORE_PATH` to the absolute path of
-   `core/target/release/agent-subprocess-core` (`.exe` on Windows).
+   `target/release/agent-subprocess-core` in the core folder (`.exe` on Windows).
 
 Source, Git and sdist installs have no core.
 Operations needing it return `core_error` until you provide one.
 Invalid requests keep their [documented errors](../reference/errors.md).
 
-For Git dependencies, revisions containing `sdks/python/pyproject.toml`
-need `#subdirectory=sdks/python`. Build the core from the same revision.
+Git dependencies need `#subdirectory=` with the SDK folder of the revision.
+Build the core from the same revision.
 
 ```sh
-python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@<sha>#subdirectory=sdks/python"
+python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@<sha>#subdirectory=src/sdks/python"
 ```
 
 ## Report bugs and request changes

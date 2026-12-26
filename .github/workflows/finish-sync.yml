@@ -44,4 +44,4 @@ jobs:
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head_sha }}
           MAIN_SHA: ${{ inputs.main_sha }}
-        run: python3 scripts/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"
+        run: python3 scripts/ci/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"

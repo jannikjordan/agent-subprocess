@@ -47,7 +47,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 fn conformance_case(name: &str) -> Value {
-    let path = common::repository().join(format!("protocol/conformance/cases/errors/{name}.json"));
+    let path = common::repository().join(format!("tests/conformance/cases/errors/{name}.json"));
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 

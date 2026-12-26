@@ -62,8 +62,8 @@ The core can send a keepalive while waiting.
   inventory, session and trust result members.
 - The terminal `auth` result repeats the auth identity and carries `outcome`, `status`, `plan`, `error` and
   `cancellation`.
-- See the [request and result schema](../../protocol/schema/auth.schema.json) and the
-  [event schema](../../protocol/schema/auth-event.schema.json).
+- See the [request and result schema](../../src/protocol/schema/auth.schema.json) and the
+  [event schema](../../src/protocol/schema/auth-event.schema.json).
 
 ## Cancellation and frame errors
 

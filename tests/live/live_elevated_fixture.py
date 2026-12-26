@@ -12,7 +12,7 @@ import time
 import tomllib
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdks" / "python" / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "sdks" / "python" / "src"))
 from live_elevated import OPTIONS, QUESTION, bash_prompt, fixtures, question_prompt  # noqa: E402
 from live_evidence import Marker  # noqa: E402
 
@@ -423,7 +423,7 @@ def run_direct(provider, row, args):
     elif args[-1:] == ["--help"] and (provider, scope) in help_files:
         if claude_controlled and scope == ("auth", "status"):
             scope = ()
-        folder = Path(__file__).resolve().parents[1] / "protocol/conformance/help"
+        folder = Path(__file__).resolve().parents[2] / "tests/conformance/help"
         print((folder / help_files[provider, scope]).read_text(encoding="utf-8"), end="")
     elif provider == "claude" and args == ["--safe-mode", "--restricted", "auth", "status", "--json"]:
         assert not claude_controlled

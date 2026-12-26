@@ -34,13 +34,13 @@ included, is the [SDK runner contract](runner-contract.md).
 - Discovery cases describe files, environment and platform. They run
   through a test hook into discovery rather than the wire protocol. The
   Python runner patches the platform the way
-  `sdks/python/tests/test_discovery.py` does.
+  `tests/sdks/python/test_discovery.py` does.
 
 ## Release eligibility
 
 - Release cores honor no test hook. Hook-free eligibility:
   - `run` and `list_providers`: no `setup.path_executables`, and no `AGENT_SUBPROCESS_CORE_TEST_` variable in `setup.host_env`.
-  - `session` and `frames`: the same conditions, plus no `debug_only` feature from `protocol/conformance/core-features.json` (the test seam).
+  - `session` and `frames`: the same conditions, plus no `debug_only` feature from `tests/conformance/core-features.json` (the test seam).
   - On Windows, Codex fixtures marked `setup.resume_store` require a debug core to run
     against a scratch profile.
   - A core is hook-free when `AGENT_SUBPROCESS_RELEASE_CORE` names it or when cargo
@@ -61,8 +61,8 @@ included, is the [SDK runner contract](runner-contract.md).
 
 ## Python runner
 
-- The Python runner is `sdks/python/tests/test_conformance.py`.
-  - `sdks/python/tests/_binaries.py fixtures --github-env` builds the debug core, the
+- The Python runner is `tests/sdks/python/test_conformance.py`.
+  - `tests/sdks/python/_binaries.py fixtures --github-env` builds the debug core, the
     fake CLI and fake-core, writes their manifest and exports
     `AGENT_SUBPROCESS_CORE_PATH`, `AGENT_SUBPROCESS_FAKE_CLI`,
     `AGENT_SUBPROCESS_FAKE_CORE` and `AGENT_SUBPROCESS_FIXTURES_MANIFEST`.
@@ -72,15 +72,15 @@ included, is the [SDK runner contract](runner-contract.md).
   - At the end the runner requires the passed cases to equal exactly the cases without
     an exclusion reason (host, release, feature, scope or fixture skip); the release
     smoke compares its reason-coded unpassed cases with the Rust record through
-    `scripts/package.py`.
-  - The features a runner supports come from `sdks/<sdk>/supported-features.json`.
+    `scripts/release/package.py`.
+  - The features a runner supports come from `src/sdks/<sdk>/supported-features.json`.
 
 ## Schema validation
 
-`cargo test` in `core/` validates:
+`cargo test` in `src/core/` validates:
 
 - Every schema against JSON Schema 2020-12.
-- `protocol/conformance/codec` vectors against [`codec-vectors.schema.json`](../../protocol/schema/codec-vectors.schema.json). Accepted frames also match the message schema, outbound ones in compact form.
+- `tests/conformance/codec` vectors against [`codec-vectors.schema.json`](../../src/protocol/schema/codec-vectors.schema.json). Accepted frames also match the message schema, outbound ones in compact form.
 - Every `cases/` and `sdk/` file against its case schema.
 - Every `jsonl` frame sample in these protocol pages against the message schema.
 - It also asserts that no `sdk` case is read as a wire case.

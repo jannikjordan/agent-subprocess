@@ -1,6 +1,6 @@
-"""Run the cases of protocol/conformance/sdk: `transport` through `_core`, `public` through `Client`.
+"""Run the cases of tests/conformance/sdk: `transport` through `_core`, `public` through `Client`.
 
-Each case starts fake-core (core/crates/fake-cli) as the core. A `transport`
+Each case starts fake-core (src/core/crates/fake-cli) as the core. A `transport`
 case drives one `CoreTransport`; a `public` case runs through `Client` with
 fake-core as the deployment's core. The runner asserts every obligation the
 case declares, as docs/protocol/sdk-cases.md defines them, from the
@@ -8,7 +8,7 @@ transport's private trace, the stdin pipe's own `write` and `abort` calls,
 the sink's values, the public events and fake-core's observations, and fails
 on an obligation it does not know. The complete discovered set is checked
 once, at import and before any case is routed to a runner, against
-protocol/schema/sdk-case.schema.json by fake-core's validator (the one the
+src/protocol/schema/sdk-case.schema.json by fake-core's validator (the one the
 Rust schema tests use) and against what the runners exercise, so a member,
 value or scope either does not know fails every run of this module, a
 targeted one included, instead of being routed or skipped.

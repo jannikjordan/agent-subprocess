@@ -334,7 +334,7 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertIn(system, ("darwin", "linux", "win32"))
         machine = platform.machine().lower()
         architecture = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
-        evidence = json.loads((REPOSITORY / "protocol/run-evidence.json").read_text("utf-8"))
+        evidence = json.loads((REPOSITORY / "src/protocol/run-evidence.json").read_text("utf-8"))
         if any((row["os"], row["arch"]) == (system, architecture) for row in evidence["app_tools_session_routes"]):
             self.skipTest("this worker has passing evidence for the app session")
         core = real_core()

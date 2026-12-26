@@ -17,7 +17,7 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "live-run"
+SCRIPT = Path(__file__).with_name("live-run").resolve()
 LOADER = importlib.machinery.SourceFileLoader("live_run", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader("live_run", LOADER)
 live_run = importlib.util.module_from_spec(SPEC)
@@ -497,7 +497,7 @@ class StatusTest(ScratchTest):
         shutil.copy(SCRIPT.parent / "live_boundary.py", copy / "live_boundary.py")
         shutil.copy(SCRIPT.parent / "live_native.py", copy / "live_native.py")
         shutil.copy(SCRIPT.parent / "live_probe.py", copy / "live_probe.py")
-        shutil.copy(SCRIPT.parent / "package.py", copy / "package.py")
+        shutil.copy(SCRIPT.parents[2] / "scripts/release/package.py", copy / "package.py")
         self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = subprocess.run(
             [sys.executable, str(copy / "live-run"), "status", "--dry-run"],

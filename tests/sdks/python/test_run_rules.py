@@ -16,7 +16,7 @@ from agent_subprocess import _protocol_tables, Prompt, ReportSpec, ReportType, R
 from agent_subprocess._run_rules import preflight, verified
 from agent_subprocess._run_rules import FEATURES, RunMode, refusal
 
-SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "gen_protocol_tables.py")
+SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "checks" / "gen_protocol_tables.py")
 generator = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(generator)
 

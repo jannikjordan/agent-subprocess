@@ -100,7 +100,7 @@ class UnreadTurnsTest(unittest.TestCase):
 
 class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
     def fixture(self):
-        path = REPOSITORY / "protocol/conformance/cases/session/close_without_consumer.json"
+        path = REPOSITORY / "tests/conformance/cases/session/close_without_consumer.json"
         case = json.loads(path.read_text("utf-8"))
         root = Path(tempfile.mkdtemp())
         self.addAsyncCleanup(self.remove_fixture, root)

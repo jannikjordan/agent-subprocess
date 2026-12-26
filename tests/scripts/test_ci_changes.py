@@ -6,65 +6,65 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "ci"
 sys.path.insert(0, str(SCRIPTS))
 import ci_changes  # noqa: E402
 
 NONE = {"node": False, "dotnet": False, "packaging": False}
 SDKS = {"node": True, "dotnet": True, "packaging": False}
 
-# One row per rule of scripts/ci_changes.py: path, then the flags it sets.
+# One row per rule of scripts/ci/ci_changes.py: path, then the flags it sets.
 TABLE = (
     ("README.md", NONE),
     ("docs/protocol.md", NONE),
     ("docs/protocol/transport.md", NONE),
-    ("sdks/python/src/agent_subprocess/_client.py", NONE),
-    ("sdks/python/tests/test_wire.py", NONE),
-    ("examples/python/run/main.py", NONE),
+    ("src/sdks/python/src/agent_subprocess/_client.py", NONE),
+    ("tests/sdks/python/test_wire.py", NONE),
+    ("docs/examples/python/run/main.py", NONE),
     ("tests/test_package.py", NONE),
-    ("protocol/conformance/cases/argv/codex.json", SDKS),
-    ("core/crates/core/src/lib.rs", SDKS),
-    ("sdks/python/tests/_binaries.py", SDKS),
-    ("sdks/python/tests/public_api_snapshot.json", SDKS),
-    ("scripts/ci_changes.py", {**SDKS, "packaging": True}),
-    ("scripts/ci_validation.py", {**SDKS, "packaging": True}),
+    ("tests/conformance/cases/argv/codex.json", SDKS),
+    ("src/core/crates/core/src/lib.rs", SDKS),
+    ("tests/sdks/python/_binaries.py", SDKS),
+    ("tests/sdks/python/public_api_snapshot.json", SDKS),
+    ("scripts/ci/ci_changes.py", {**SDKS, "packaging": True}),
+    ("scripts/ci/ci_validation.py", {**SDKS, "packaging": True}),
     (".github/workflows/windows-tests.yml", {**SDKS, "packaging": True}),
     (".github/dependabot.yml", {**NONE, "packaging": True}),
     (".github/CODEOWNERS", {**NONE, "packaging": True}),
-    ("scripts/package.py", {**SDKS, "packaging": True}),
-    ("scripts/release.py", {**SDKS, "packaging": True}),
+    ("scripts/release/package.py", {**SDKS, "packaging": True}),
+    ("scripts/release/release.py", {**SDKS, "packaging": True}),
     (".github/workflows/release-checks.yml", {**SDKS, "packaging": True}),
     (".github/workflows/build-artifacts.yml", {**SDKS, "packaging": True}),
     (".github/workflows/publish-release.yml", {**SDKS, "packaging": True}),
-    ("core/Cargo.toml", {**SDKS, "packaging": True}),
-    ("core/Cargo.lock", {**SDKS, "packaging": True}),
-    ("core/crates/core/Cargo.toml", SDKS),
-    ("scripts/build-requirements.txt", {**NONE, "packaging": True}),
-    ("sdks/python/pyproject.toml", {**NONE, "packaging": True}),
-    ("sdks/python/supported-features.json", {**NONE, "packaging": True}),
-    ("sdks/node/src/index.ts", {**NONE, "node": True}),
-    ("sdks/node/package.json", {**NONE, "node": True, "packaging": True}),
-    ("sdks/node/package-lock.json", {**NONE, "node": True, "packaging": True}),
-    ("sdks/node/supported-features.json", {**NONE, "node": True, "packaging": True}),
-    ("sdks/node/tsconfig.build.json", {**NONE, "node": True, "packaging": True}),
+    ("src/core/Cargo.toml", {**SDKS, "packaging": True}),
+    ("src/core/Cargo.lock", {**SDKS, "packaging": True}),
+    ("src/core/crates/core/Cargo.toml", SDKS),
+    ("scripts/release/build-requirements.txt", {**NONE, "packaging": True}),
+    ("src/sdks/python/pyproject.toml", {**NONE, "packaging": True}),
+    ("src/sdks/python/supported-features.json", {**NONE, "packaging": True}),
+    ("src/sdks/nodejs/src/index.ts", {**NONE, "node": True}),
+    ("src/sdks/nodejs/package.json", {**NONE, "node": True, "packaging": True}),
+    ("src/sdks/nodejs/package-lock.json", {**NONE, "node": True, "packaging": True}),
+    ("src/sdks/nodejs/supported-features.json", {**NONE, "node": True, "packaging": True}),
+    ("src/sdks/nodejs/tsconfig.build.json", {**NONE, "node": True, "packaging": True}),
     ("package.json", {**NONE, "node": True}),
-    ("examples/node/tsconfig.json", {**NONE, "node": True}),
-    ("examples/node/tsconfig/other.json", NONE),
-    ("sdks/dotnet/src/AgentSubprocess/AgentSubprocess.csproj", {**NONE, "dotnet": True, "packaging": True}),
+    ("docs/examples/node/tsconfig.json", {**NONE, "node": True}),
+    ("docs/examples/node/tsconfig/other.json", NONE),
+    ("src/sdks/csharp/src/AgentSubprocess/AgentSubprocess.csproj", {**NONE, "dotnet": True, "packaging": True}),
     (
-        "sdks/dotnet/src/AgentSubprocess/buildTransitive/a.targets",
+        "src/sdks/csharp/src/AgentSubprocess/buildTransitive/a.targets",
         {**NONE, "dotnet": True, "packaging": True},
     ),
-    ("sdks/dotnet/global.json", {**NONE, "dotnet": True, "packaging": True}),
-    ("sdks/dotnet/NuGet.Config", {**NONE, "dotnet": True, "packaging": True}),
-    ("sdks/dotnet/Directory.Build.props", {**NONE, "dotnet": True, "packaging": True}),
-    ("sdks/dotnet/src/AgentSubprocess/packages.lock.json", {**NONE, "dotnet": True, "packaging": True}),
-    ("sdks/dotnet/tests/supported-features.json", {**NONE, "dotnet": True, "packaging": True}),
-    ("sdks/dotnet/src/AgentSubprocess/Client.cs", {**NONE, "dotnet": True}),
+    ("src/sdks/csharp/global.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("src/sdks/csharp/NuGet.Config", {**NONE, "dotnet": True, "packaging": True}),
+    ("src/sdks/csharp/Directory.Build.props", {**NONE, "dotnet": True, "packaging": True}),
+    ("src/sdks/csharp/src/AgentSubprocess/packages.lock.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("src/sdks/csharp/tests/supported-features.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("src/sdks/csharp/src/AgentSubprocess/Client.cs", {**NONE, "dotnet": True}),
     ("global.json", {**NONE, "dotnet": True}),
-    ("examples/dotnet/Directory.Build.targets", {**NONE, "dotnet": True}),
-    ("examples/dotnet/Run.csproj", {**NONE, "dotnet": True}),
-    ("examples/dotnet/Run.csproj.user", NONE),
+    ("docs/examples/dotnet/Directory.Build.targets", {**NONE, "dotnet": True}),
+    ("docs/examples/dotnet/Run.csproj", {**NONE, "dotnet": True}),
+    ("docs/examples/dotnet/Run.csproj.user", NONE),
 )
 
 
@@ -72,12 +72,12 @@ class WorkflowBaseTest(unittest.TestCase):
     """A pull request cannot steer its own classification."""
 
     def test_the_packaging_gate_uses_the_resolved_base_classifier(self):
-        workflow = (SCRIPTS.parent / ".github/workflows/release-checks.yml").read_text("utf-8")
+        workflow = (SCRIPTS.parents[1] / ".github/workflows/release-checks.yml").read_text("utf-8")
         self.assertIn("EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}", workflow)
         gate = workflow.split("  classify:\n")[1].split("  artifacts:\n")[0]
         self.assertIn("BASE_SHA: ${{ needs.candidate.outputs.base_sha }}", gate)
         self.assertIn('git worktree add --quiet --detach "$base_tree" "$BASE_SHA"', gate)
-        self.assertIn('python "$base_tree/scripts/ci_changes.py" --base "$BASE_SHA"', gate)
+        self.assertIn('python "$classifier" --base "$BASE_SHA"', gate)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -87,13 +87,13 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(ci_changes.classify([path]), flags)
 
     def test_flags_combine_over_paths(self):
-        flags = ci_changes.classify(["sdks/node/src/index.ts", "sdks/python/pyproject.toml"])
+        flags = ci_changes.classify(["src/sdks/nodejs/src/index.ts", "src/sdks/python/pyproject.toml"])
         self.assertEqual(flags, {"node": True, "dotnet": False, "packaging": True})
         self.assertEqual(ci_changes.classify([]), NONE)
 
     def test_a_star_stays_within_one_name(self):
         self.assertIsNone(
-            ci_changes.pattern("sdks/node/tsconfig*.json").fullmatch("sdks/node/tsconfig/a.json")
+            ci_changes.pattern("src/sdks/nodejs/tsconfig*.json").fullmatch("src/sdks/nodejs/tsconfig/a.json")
         )
         self.assertIsNotNone(ci_changes.pattern("**/package.json").fullmatch("package.json"))
         self.assertIsNone(ci_changes.pattern("**/package.json").fullmatch("my-package.json"))
@@ -107,7 +107,7 @@ class GitTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.repository = Path(temporary.name)
         self.git("init", "--quiet", "--initial-branch", "base")
-        self.commit({"sdks/node/a.ts": "a", "docs/b.md": "b", "core/c.rs": "c"})
+        self.commit({"src/sdks/nodejs/a.ts": "a", "docs/b.md": "b", "src/core/c.rs": "c"})
         self.base = self.git("rev-parse", "HEAD")
 
     def git(self, *arguments: str) -> str:
@@ -145,31 +145,31 @@ class GitTest(unittest.TestCase):
 
     def test_a_move_classifies_its_old_and_new_path(self):
         self.git("checkout", "--quiet", "-b", "head")
-        self.commit({"sdks/node/a.ts": None, "docs/a.ts": "a"})
-        self.assertEqual(sorted(self.changed()), ["docs/a.ts", "sdks/node/a.ts"])
+        self.commit({"src/sdks/nodejs/a.ts": None, "docs/a.ts": "a"})
+        self.assertEqual(sorted(self.changed()), ["docs/a.ts", "src/sdks/nodejs/a.ts"])
 
     def test_names_git_would_quote_classify_as_they_are(self):
         self.git("checkout", "--quiet", "-b", "head")
-        names = ["core/caf\u00e9.rs"]
+        names = ["src/core/caf\u00e9.rs"]
         # Windows file names cannot hold a tab or a newline; Git can on POSIX.
         if os.name != "nt":
-            names += ["core/tab\there.rs", "core/new\nline.rs"]
+            names += ["src/core/tab\there.rs", "src/core/new\nline.rs"]
         self.commit(dict.fromkeys(names, "x"))
         changed = self.changed()
         self.assertEqual(sorted(changed), sorted(names))
         for name in names:
             with self.subTest(name=name):
                 self.assertTrue(ci_changes.classify([name])["node"])
-        self.assertTrue(ci_changes.classify(["sdks/node/a\nb.ts"])["node"])
+        self.assertTrue(ci_changes.classify(["src/sdks/nodejs/a\nb.ts"])["node"])
 
     def test_a_deletion_classifies_and_the_base_side_is_ignored(self):
         self.git("checkout", "--quiet", "-b", "head")
-        self.commit({"core/c.rs": None})
+        self.commit({"src/core/c.rs": None})
         head = self.git("rev-parse", "HEAD")
         self.git("checkout", "--quiet", "base")
-        self.commit({"sdks/node/later.ts": "x"})
+        self.commit({"src/sdks/nodejs/later.ts": "x"})
         with patch.object(ci_changes, "ROOT", self.repository):
-            self.assertEqual(ci_changes.changed_paths(self.git("rev-parse", "HEAD"), head), ["core/c.rs"])
+            self.assertEqual(ci_changes.changed_paths(self.git("rev-parse", "HEAD"), head), ["src/core/c.rs"])
 
     def changed(self) -> list[str]:
         with patch.object(ci_changes, "ROOT", self.repository):

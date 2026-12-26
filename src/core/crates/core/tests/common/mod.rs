@@ -28,7 +28,7 @@ const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
 /// The shared runner constants (docs/protocol/runner-contract.md#runner-constants), read once.
 pub fn runner_constants() -> &'static Value {
     static CONSTANTS: OnceLock<Value> = OnceLock::new();
-    CONSTANTS.get_or_init(|| read_json(&repository().join("protocol/conformance/runner.json")))
+    CONSTANTS.get_or_init(|| read_json(&repository().join("tests/conformance/runner.json")))
 }
 
 /// Discovery roots besides PATH. Every process test points them into its own
@@ -51,7 +51,7 @@ pub fn runner_seconds(key: &str) -> f64 {
 /// Names a prebuilt release core to test instead of the one cargo built.
 /// Release smoke tests run the shipped core this way on hosts without Rust.
 pub const RELEASE_CORE: &str = "AGENT_SUBPROCESS_RELEASE_CORE";
-/// Names a checkout that holds `protocol/`, for a harness binary that runs
+/// Names a checkout that holds `src/protocol/` and `tests/conformance/`, for a harness binary that runs
 /// away from its source tree.
 pub const REPOSITORY: &str = "AGENT_SUBPROCESS_REPOSITORY";
 
@@ -59,7 +59,7 @@ pub const REPOSITORY: &str = "AGENT_SUBPROCESS_REPOSITORY";
 /// this harness was built from.
 pub fn repository() -> PathBuf {
     std::env::var_os(REPOSITORY).map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.."),
         PathBuf::from,
     )
 }
@@ -76,7 +76,7 @@ pub fn core_binary() -> PathBuf {
 /// Locate the fake CLI: `AGENT_SUBPROCESS_FAKE_CLI`, or build it with cargo.
 pub fn fake_cli() -> &'static Path {
     static FAKE: OnceLock<PathBuf> = OnceLock::new();
-    FAKE.get_or_init(|| canonical(fake_cli::executable::fake_cli(&repository().join("core"))))
+    FAKE.get_or_init(|| canonical(fake_cli::executable::fake_cli(&repository().join("src/core"))))
 }
 
 /// Resolve links and drop the Windows verbatim prefix, as the core does.
@@ -175,7 +175,7 @@ fn read_json(path: &Path) -> Value {
 pub fn message_validator() -> &'static Validator {
     static VALIDATOR: OnceLock<Validator> = OnceLock::new();
     VALIDATOR.get_or_init(|| {
-        let directory = repository().join("protocol/schema");
+        let directory = repository().join("src/protocol/schema");
         let mut registry = Registry::new();
         for entry in fs::read_dir(&directory).expect("schema directory") {
             let path = entry.expect("entry").path();
@@ -559,7 +559,7 @@ impl Core {
     pub fn start_fake(launch: Launch, scenario: &Path, capture_finished: bool) -> Self {
         static FAKE_CORE: OnceLock<PathBuf> = OnceLock::new();
         let binary = FAKE_CORE
-            .get_or_init(|| canonical(fake_cli::executable::fake_core(&repository().join("core"))));
+            .get_or_init(|| canonical(fake_cli::executable::fake_core(&repository().join("src/core"))));
         let mut command = Command::new(binary);
         command.arg(scenario);
         Self::spawn_command(command, launch, None, capture_finished)

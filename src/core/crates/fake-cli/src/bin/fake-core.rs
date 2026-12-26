@@ -4,7 +4,7 @@
 //! Usage: `fake-core <scenario.json>`, or a sidecar file named
 //! `<executable>.scenario.json` for a launcher that can pass no arguments
 //! (an SDK starts the core by path alone). The scenario format is
-//! `protocol/schema/fake-core-scenario.schema.json`.
+//! `src/protocol/schema/fake-core-scenario.schema.json`.
 //!
 //! The fake runs the scenario's steps in order, then exits with code 0.
 //! Everything it learns about stdin goes to the observations file. No fake can

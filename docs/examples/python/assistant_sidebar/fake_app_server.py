@@ -200,7 +200,7 @@ def serve(trace: Path | None, scenario: str) -> None:
 def main(trace: Path | None = None, scenario: str = "normal") -> int:
     """Handle help probes and the interactive connection."""
     if sys.argv[-1] == "--help":
-        help_dir = Path(__file__).resolve().parents[3] / "protocol/conformance/help"
+        help_dir = Path(__file__).resolve().parents[4] / "tests/conformance/help"
         name = "-".join(["codex", *sys.argv[1:-1]])
         print((help_dir / f"{name}.txt").read_text(encoding="utf-8"), end="")
     elif sys.argv[1:4] == ["app-server", "--listen", "stdio://"]:

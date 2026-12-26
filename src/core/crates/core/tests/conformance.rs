@@ -1,4 +1,4 @@
-//! Run every conformance case in protocol/conformance against the built core.
+//! Run every conformance case in tests/conformance against the built core.
 //!
 //! The harness acts as a minimal SDK: it starts the core, checks `hello`,
 //! sends the case's operation and turns frames into public events the way
@@ -16,7 +16,7 @@
 //! (`AGENT_SUBPROCESS_RELEASE_SKIP_RECORD`, `AGENT_SUBPROCESS_RELEASE_SKIP_EXPECT`).
 //!
 //! The harness runs every case whose `requires` its build ships
-//! (`protocol/conformance/core-features.json`, which the core's
+//! (`tests/conformance/core-features.json`, which the core's
 //! `hello.features` must equal) and skips the others, and checks that the core sends
 //! an opt-in value only for a request that opted in. `frames` cases write
 //! raw frames, for the wire rules no SDK can produce through its public API.
@@ -317,7 +317,7 @@ fn expected_inventory_features(provider: &str, run_capable: bool, interactive: &
 /// The wire and discovery cases. The `sdk` area next to them belongs to the
 /// SDK runners and is never read here.
 fn case_files() -> Vec<(String, PathBuf)> {
-    let root = repository().join("protocol/conformance/cases");
+    let root = repository().join("tests/conformance/cases");
     let mut files = Vec::new();
     for area in fs::read_dir(&root).expect("cases") {
         let area = area.expect("area").path();
@@ -531,7 +531,7 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
 fn session_only_codes() -> &'static [String] {
     static CODES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     CODES.get_or_init(|| {
-        let path = repository().join("protocol/schema/common.schema.json");
+        let path = repository().join("src/protocol/schema/common.schema.json");
         let schema: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         schema["$defs"]["session_error_code"]["anyOf"]
             .as_array()
@@ -1707,7 +1707,7 @@ struct SentCommand {
 fn is_session_command(kind: &Value) -> bool {
     static KINDS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
     let kinds = KINDS.get_or_init(|| {
-        let path = repository().join("protocol/schema/session-command.schema.json");
+        let path = repository().join("src/protocol/schema/session-command.schema.json");
         let schema: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         schema["oneOf"]
             .as_array()
@@ -2770,7 +2770,7 @@ fn expected_features(release: bool) -> Vec<String> {
 }
 
 fn expected_features_of(key: &str) -> Vec<String> {
-    let path = repository().join("protocol/conformance/core-features.json");
+    let path = repository().join("tests/conformance/core-features.json");
     let listed: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     serde_json::from_value(listed[key].clone()).unwrap()
 }
@@ -2944,7 +2944,7 @@ fn the_core_lists_the_features_of_its_build() {
 
 #[test]
 fn an_old_sdk_can_run_with_the_interactive_seam_present() {
-    let path = repository().join("protocol/conformance/cases/argv/codex_inline_prompt.json");
+    let path = repository().join("tests/conformance/cases/argv/codex_inline_prompt.json");
     let mut case: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let root = TempDir::new("old-sdk");
     // An ordinary run never reads the adapter file, including on a debug core.
@@ -2960,7 +2960,7 @@ fn an_old_sdk_can_run_with_the_interactive_seam_present() {
 
 #[test]
 fn ephemeral_sessions_check_the_complete_version_banner() {
-    let fixtures = repository().join("protocol/conformance/cases/session");
+    let fixtures = repository().join("tests/conformance/cases/session");
     let mut failures = Vec::new();
     for (provider, minimum, newer) in [
         ("claude", "2.1.346", "2.1.1000"),
@@ -3025,7 +3025,7 @@ fn a_seam_case_needs_the_debug_core() {
 
 #[test]
 fn windows_release_runs_rejected_resumes_without_a_scratch_profile() {
-    let path = repository().join("protocol/conformance/cases");
+    let path = repository().join("tests/conformance/cases");
     let case =
         |name| -> Value { serde_json::from_slice(&fs::read(path.join(name)).unwrap()).unwrap() };
     assert!(!needs_debug_core(
@@ -3231,7 +3231,7 @@ fn reserved_environment_names_match_case_insensitively_on_windows() {
 /// The `sdk` area is for the SDK runners: nothing under it may reach `run_case`.
 #[test]
 fn sdk_cases_are_never_wire_cases() {
-    let sdk = repository().join("protocol/conformance/sdk");
+    let sdk = repository().join("tests/conformance/sdk");
     assert!(
         fs::read_dir(&sdk).expect("the sdk area").next().is_some(),
         "the sdk area is empty, so this check proves nothing"
@@ -3241,7 +3241,7 @@ fn sdk_cases_are_never_wire_cases() {
     for (name, path) in routed {
         assert!(!path.starts_with(&sdk), "{name} is read from the sdk area");
         assert!(
-            path.starts_with(repository().join("protocol/conformance/cases")),
+            path.starts_with(repository().join("tests/conformance/cases")),
             "{name} is read from outside the cases area"
         );
     }
@@ -3508,9 +3508,9 @@ fn release_core_ignores_test_hooks() {
             .contains(&json!("output_schema"))
     );
     let help = concat!(
-        include_str!("../../../../protocol/conformance/help/claude.txt"),
+        include_str!("../../../../../tests/conformance/help/claude.txt"),
         "\n",
-        include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+        include_str!("../../../../../tests/conformance/help/claude-auth-status.txt"),
     );
     let scenario = json!({
         "help": { "raw": help },
@@ -3876,7 +3876,7 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
 #[test]
 fn exact_wire_fixtures_detect_rounding_and_duplicates() {
     let vectors: Value = serde_json::from_slice(
-        &fs::read(repository().join("protocol/conformance/exact-json.json")).unwrap(),
+        &fs::read(repository().join("tests/conformance/exact-json.json")).unwrap(),
     )
     .unwrap();
     let terminal = |payload: &str| format!(r#"{{"result":{{"structured_output":{payload}}}}}"#);
@@ -3987,7 +3987,7 @@ fn output_invalid_is_only_admitted_in_run_expectations() {
             false,
         ),
     ] {
-        let path = repository().join(format!("protocol/conformance/{file}.json"));
+        let path = repository().join(format!("tests/conformance/{file}.json"));
         let mut case: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let validator =
             fake_cli::schemas::validator(&registry, &format!("{schema}.schema.json")).unwrap();

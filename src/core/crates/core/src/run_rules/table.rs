@@ -1,5 +1,5 @@
-//! Generated from protocol/schema/run.schema.json and protocol/run-evidence.json.
-//! Do not edit. Regenerate with `python scripts/gen_protocol_tables.py write`.
+//! Generated from src/protocol/schema/run.schema.json and src/protocol/run-evidence.json.
+//! Do not edit. Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 
 use super::{Feature, NativeToolRoute, Rule, Route};
 

@@ -1320,7 +1320,7 @@ class EvidenceTest(unittest.TestCase):
         verify(base.FILE_PARAMS, started | {"item": started["item"] | {"completedAtMs": []}}, "decline")
 
     def test_verification_guide_lists_supported_matcher_outcomes(self):
-        guide = Path(harness.__file__).resolve().parents[1] / "docs" / "evidence" / "interactive.md"
+        guide = Path(harness.__file__).resolve().parents[2] / "docs" / "evidence" / "interactive.md"
         text = guide.read_text(encoding="utf-8")
         for outcome in ("allow_once", "decline_exact", "answer_exact"):
             self.assertIn(f"`{outcome}`", text)

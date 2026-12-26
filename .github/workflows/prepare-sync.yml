@@ -44,4 +44,4 @@ jobs:
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"
+        run: python3 scripts/ci/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"

@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import suppress
@@ -14,7 +15,8 @@ from pathlib import Path
 import live_boundary as boundary
 import live_native as native
 import live_probe as probe
-from package import ArgumentParser
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts/release"))
+from package import ArgumentParser  # noqa: E402
 
 SYSTEM_TARGETS = frozenset({
     "/System/Cryptexes/OS", "/System/Cryptexes/Rosetta",

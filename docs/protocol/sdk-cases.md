@@ -2,7 +2,7 @@
 
 Run scripted core scenarios against the SDK transport and public API.
 
-- `protocol/conformance/sdk/<area>/<name>.json` follow [`sdk-case.schema.json`](../../protocol/schema/sdk-case.schema.json).
+- `tests/conformance/sdk/<area>/<name>.json` follow [`sdk-case.schema.json`](../../src/protocol/schema/sdk-case.schema.json).
 - They test an SDK's side of protocol 1 against [fake core](fake-core.md#fake-core), so
   no real core and no provider takes part.
 - They sit outside `cases/`, which the wire harnesses and the Python runner read, and

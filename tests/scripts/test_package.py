@@ -23,12 +23,12 @@ from importlib import metadata
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "package.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "release" / "package.py"
 SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
 package = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package)
 # The SDK test helpers locate (or build) the debug core and the fake CLI.
-sys.path.insert(0, str(SCRIPT.parents[1] / "sdks" / "python" / "tests"))
+sys.path.insert(0, str(SCRIPT.parents[2] / "tests" / "sdks" / "python"))
 import _binaries  # noqa: E402
 
 INFO = "agent_subprocess-0.3.0.dist-info"
@@ -182,7 +182,7 @@ class PackageTest(unittest.TestCase):
             self.assertNotIn("fake-core", name)
             self.assertNotIn("fake-cli", name)
 
-    @unittest.skipUnless(pinned_backend(), "needs the backend in scripts/build-requirements.txt")
+    @unittest.skipUnless(pinned_backend(), "needs the backend in scripts/release/build-requirements.txt")
     def test_staged_test_binaries_never_reach_the_release_assets(self):
         # Each staged directory holds the core next to fake-cli, fake-core and
         # the harness, as `stage` leaves it; the wheels and the sdist are
@@ -347,8 +347,8 @@ class PackageTest(unittest.TestCase):
 
     def test_feature_skips_are_derived_from_the_case_files(self):
         root, cases = self.root / "repository", self.root / "repository" / "cases"
-        (root / "sdks" / "python").mkdir(parents=True)
-        (root / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
+        (root / "src" / "sdks" / "python").mkdir(parents=True)
+        (root / "src" / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
         other_host = "windows_only" if os.name == "posix" else "posix_only"
         HOOK = "AGENT_SUBPROCESS_CORE_TEST_X"
         files = {
@@ -458,8 +458,8 @@ class PackageTest(unittest.TestCase):
 
     def test_pre_feature_command_line_admits_a_derived_feature_skip(self):
         root, cases = self.root / "repository", self.root / "repository" / "cases"
-        (root / "sdks" / "python").mkdir(parents=True)
-        (root / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
+        (root / "src" / "sdks" / "python").mkdir(parents=True)
+        (root / "src" / "sdks" / "python" / "supported-features.json").write_text('["session"]', "utf-8")
         cases.mkdir()
         (cases / "reports.json").write_text(json.dumps({"operation": "run", "requires": ["reports"]}), "utf-8")
         hooked = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
@@ -852,11 +852,11 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(spec.platforms, ("win_arm64",))
 
     def test_package_license_is_the_root_license(self):
-        root = SCRIPT.parents[1]
+        root = SCRIPT.parents[2]
         self.assertEqual(
-            (root / "sdks/python/LICENSE").read_bytes(), (root / "LICENSE").read_bytes()
+            (root / "src/sdks/python/LICENSE").read_bytes(), (root / "LICENSE").read_bytes()
         )
-        self.assertTrue((root / "sdks/python/README.md").is_file())
+        self.assertTrue((root / "src/sdks/python/README.md").is_file())
 
 
 if __name__ == "__main__":

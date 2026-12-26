@@ -12,7 +12,7 @@
 //! it from the scenario and appends what it observed to a JSON-lines file next
 //! to the scenario. It records only the environment variables the scenario
 //! names in `record_env`. The scenario format is
-//! `protocol/schema/fake-cli-scenario.schema.json`.
+//! `src/protocol/schema/fake-cli-scenario.schema.json`.
 
 use fake_cli::lineage::parent;
 use fake_cli::scenario::{self, Observer};
@@ -34,19 +34,19 @@ use std::time::Duration;
 const HELP: [(&[&str], &str); 6] = [
     (
         &["exec"],
-        include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+        include_str!("../../../../../tests/conformance/help/codex-exec.txt"),
     ),
     (
         &["exec", "resume"],
-        include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"),
+        include_str!("../../../../../tests/conformance/help/codex-exec-resume.txt"),
     ),
     (
         &["app-server"],
-        include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+        include_str!("../../../../../tests/conformance/help/codex-app-server.txt"),
     ),
     (
         &[],
-        include_str!("../../../../protocol/conformance/help/claude.txt"),
+        include_str!("../../../../../tests/conformance/help/claude.txt"),
     ),
     (
         &["auth"],
@@ -54,7 +54,7 @@ const HELP: [(&[&str], &str); 6] = [
     ),
     (
         &["auth", "status"],
-        include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+        include_str!("../../../../../tests/conformance/help/claude-auth-status.txt"),
     ),
 ];
 /// Exit code when the scenario has no answer for this invocation.

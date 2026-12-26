@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
 import ci_validation as ci  # noqa: E402
 
 REPO = "example/agent-subprocess"
@@ -256,7 +256,7 @@ class ApprovalTest(unittest.TestCase):
 class BotPullRequestWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release-checks.yml"
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release-checks.yml"
         cls.workflow = json.loads(subprocess.check_output([
             "ruby", "-rpsych", "-rjson", "-e",
             'puts JSON.generate(Psych.safe_load(File.read(ARGV[0])))',
@@ -291,7 +291,7 @@ class BotPullRequestWorkflowTest(unittest.TestCase):
         self.assertIn("format('ci-ok ({0})'", jobs["verdict"]["name"])
 
     def test_bot_staging_base_is_excluded_from_open_and_synchronize_triggers(self):
-        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
         events = json.loads(subprocess.check_output([
             "ruby", "-rpsych", "-rjson", "-e",
             'puts JSON.generate(ARGV.map { |f| w = Psych.safe_load(File.read(f)); w["on"] || w[true] })',
@@ -306,7 +306,7 @@ class BotPullRequestWorkflowTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("ruby"), "workflow input detection uses Ruby on the runner")
 class RetargetInputTest(unittest.TestCase):
     def test_inspects_the_head_dispatch_input_declarations(self):
-        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows"
         router = (workflows / "retarget-release-checks.yml").read_text("utf-8")
         # Run the same parser shipped inside the metadata-only routing job.
         parser = router.split("ruby -rpsych -e '", 1)[1].split("'", 1)[0]
@@ -329,7 +329,7 @@ class RetargetInputTest(unittest.TestCase):
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "opener test uses Bash, jq, and Ruby")
 class OpenReleaseTest(unittest.TestCase):
     def test_dispatches_checks_before_recovering_review_requests(self):
-        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/open-release-pr.yml"
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/open-release-pr.yml"
         opener = subprocess.check_output([
             "ruby", "-rpsych", "-e",
             'puts Psych.safe_load(File.read(ARGV[0]))["jobs"]["open"]["steps"][0]["run"]',
@@ -747,7 +747,7 @@ class FastForwardTest(unittest.TestCase):
 class StatusWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
         cls.checks, cls.release = (json.loads(subprocess.check_output([
             "ruby", "-rpsych", "-rjson", "-e", "puts JSON.generate(Psych.safe_load(File.read(ARGV[0])))",
             str(workflows / name),
@@ -794,7 +794,7 @@ class StatusWorkflowTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
 class ScheduledRecoveryTest(unittest.TestCase):
     def test_scheduled_jobs_prepare_and_finish_sync_without_a_publication_path(self):
-        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
         recovery, release, reconcile, prepare_sync, finish_sync = json.loads(subprocess.check_output([
             "ruby", "-rpsych", "-rjson", "-e",
             'puts JSON.generate(ARGV.map { |f| Psych.safe_load(File.read(f)) })',
@@ -822,7 +822,7 @@ class ScheduledRecoveryTest(unittest.TestCase):
         self.assertEqual(prepare["concurrency"], {"group": "release-sync-prepare", "cancel-in-progress": False})
         self.assertEqual(prepare["steps"][0]["with"]["ref"], "refs/heads/main")
         self.assertEqual([step["run"] for step in prepare["steps"] if "run" in step],
-                         ['python3 scripts/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"'])
+                         ['python3 scripts/ci/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"'])
         for job in (jobs["recover-sync"], release["jobs"]["finish-sync"]):
             self.assertEqual(job["uses"], "./.github/workflows/finish-sync.yml")
         self.assertEqual(set(finish_sync["jobs"]), {"finish"})
@@ -830,7 +830,7 @@ class ScheduledRecoveryTest(unittest.TestCase):
         self.assertEqual(finish["steps"][0]["with"]["ref"], "refs/heads/main")
         self.assertEqual(finish["concurrency"], {"group": "release-sync-pr-${{ inputs.pr }}", "cancel-in-progress": False})
         self.assertEqual([step["run"] for step in finish["steps"] if "run" in step], [
-            'python3 scripts/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"',
+            'python3 scripts/ci/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"',
         ])
 
 

@@ -3164,9 +3164,9 @@ mod tests {
         let root = platform::TemporaryDirectory::for_test();
         let scenario = root.path().join("codex.json");
         let help = concat!(
-            include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+            include_str!("../../../../../tests/conformance/help/codex-exec.txt"),
             "\n",
-            include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+            include_str!("../../../../../tests/conformance/help/codex-app-server.txt"),
         );
         let account =
             json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true});
@@ -3300,17 +3300,17 @@ mod schema_tests {
         let (help, account) = match provider {
             Provider::Codex => (
                 concat!(
-                    include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+                    include_str!("../../../../../tests/conformance/help/codex-exec.txt"),
                     "\n",
-                    include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+                    include_str!("../../../../../tests/conformance/help/codex-app-server.txt"),
                 ),
                 json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}),
             ),
             Provider::Claude => (
                 concat!(
-                    include_str!("../../../../protocol/conformance/help/claude.txt"),
+                    include_str!("../../../../../tests/conformance/help/claude.txt"),
                     "\n",
-                    include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+                    include_str!("../../../../../tests/conformance/help/claude-auth-status.txt"),
                 ),
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
@@ -3318,7 +3318,7 @@ mod schema_tests {
         let session = WIRE_SESSION.try_with(|session| *session).unwrap_or(Session::Ephemeral);
         let max_turns = WIRE_TURN_VERSION.try_with(|_| WIRE_TURN_VALUE.try_with(|value| *value).unwrap_or(1)).ok();
         let help = if provider == Provider::Codex && matches!(session, Session::Resume(_)) {
-            format!("{}\n{help}", include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"))
+            format!("{}\n{help}", include_str!("../../../../../tests/conformance/help/codex-exec-resume.txt"))
         } else {
             help.to_owned()
         };

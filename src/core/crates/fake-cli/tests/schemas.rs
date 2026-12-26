@@ -35,7 +35,7 @@ fn the_embedded_schemas_are_the_schema_files() {
         .iter()
         .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
         .collect();
-    let on_disk: Vec<(String, String)> = files(&repository().join("protocol/schema"), "json")
+    let on_disk: Vec<(String, String)> = files(&repository().join("src/protocol/schema"), "json")
         .into_iter()
         .map(|path| {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -62,11 +62,11 @@ fn schemas_are_valid_2020_12() {
 #[test]
 fn case_features_match_the_hello_manifest() {
     let root = repository();
-    let manifest = read_json(&root.join("protocol/conformance/core-features.json"));
-    let schema = read_json(&root.join("protocol/schema/conformance-case.schema.json"));
+    let manifest = read_json(&root.join("tests/conformance/core-features.json"));
+    let schema = read_json(&root.join("src/protocol/schema/conformance-case.schema.json"));
     assert_eq!(
         schema["$defs"]["feature"]["enum"], manifest["debug"],
-        "Run python scripts/gen_protocol_tables.py write after changing hello features"
+        "Run python scripts/checks/gen_protocol_tables.py write after changing hello features"
     );
 }
 
@@ -74,7 +74,7 @@ fn case_features_match_the_hello_manifest() {
 fn conformance_cases_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");
-    let cases = files(&repository().join("protocol/conformance/cases"), "json");
+    let cases = files(&repository().join("tests/conformance/cases"), "json");
     assert!(
         cases.len() >= 50,
         "expected the full case set, found {}",
@@ -93,7 +93,7 @@ fn conformance_cases_match_the_schema() {
 fn control_gate_requires_an_adapter_backed_interactive_case() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");
-    let cases = repository().join("protocol/conformance/cases");
+    let cases = repository().join("tests/conformance/cases");
     let mut run = read_json(&cases.join("argv/codex_inline_prompt.json"));
     assert!(validator.is_valid(&run));
     run["requires"] = json!(["x_test_interactive_control"]);
@@ -112,7 +112,7 @@ fn control_gate_requires_an_adapter_backed_interactive_case() {
 
 #[test]
 fn interrupt_schema_describes_pending_send_rejection() {
-    let schemas = repository().join("protocol/schema");
+    let schemas = repository().join("src/protocol/schema");
     let commands = read_json(&schemas.join("session-command.schema.json"));
     let interrupt = commands["oneOf"]
         .as_array()
@@ -178,7 +178,7 @@ fn protocol_doc_frames_match_the_schema() {
 #[test]
 fn protocol_error_reference_lists_session_reasons() {
     let reference = fs::read_to_string(repository().join("docs/protocol/errors.md")).unwrap();
-    let schema = read_json(&repository().join("protocol/schema/common.schema.json"));
+    let schema = read_json(&repository().join("src/protocol/schema/common.schema.json"));
     for reason in schema["$defs"]["error_reason"]["enum"].as_array().unwrap() {
         let reason = reason.as_str().unwrap();
         assert!(
@@ -1260,12 +1260,12 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
     let registry = registry();
     let vectors_validator = validator(&registry, "codec-vectors.schema.json");
     let frames = validator(&registry, "message.schema.json");
-    let session_schema = read_json(&repository().join("protocol/schema/session-event.schema.json"));
-    let common_schema = read_json(&repository().join("protocol/schema/common.schema.json"));
+    let session_schema = read_json(&repository().join("src/protocol/schema/session-event.schema.json"));
+    let common_schema = read_json(&repository().join("src/protocol/schema/common.schema.json"));
     let exit_code = &session_schema["$defs"]["tool_call"]["properties"]["exit_code"];
     assert_eq!(exit_code["minimum"].as_i64(), Some(i64::MIN));
     assert_eq!(exit_code["maximum"].as_i64(), Some(i64::MAX));
-    let files = files(&repository().join("protocol/conformance/codec"), "json");
+    let files = files(&repository().join("tests/conformance/codec"), "json");
     assert!(!files.is_empty(), "no codec vectors");
     for path in &files {
         let document = read_json(path);
@@ -1545,7 +1545,7 @@ fn frames_cases_need_a_terminal_expectation() {
 fn runner_constants_match_their_schema() {
     let registry = registry();
     let validator = validator(&registry, "runner.schema.json");
-    let constants = read_json(&repository().join("protocol/conformance/runner.json"));
+    let constants = read_json(&repository().join("tests/conformance/runner.json"));
     let problems = errors(&validator, &constants);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     let mut small_reserve = constants.clone();
@@ -1714,7 +1714,7 @@ fn fake_core_shares_stdout_close_and_keeps_stdin_close_local() {
 
 /// The `sdk` conformance cases as (path below the area without extension, case).
 fn sdk_cases() -> Vec<(String, Value)> {
-    let root = repository().join("protocol/conformance/sdk");
+    let root = repository().join("tests/conformance/sdk");
     files(&root, "json")
         .into_iter()
         .map(|path| {

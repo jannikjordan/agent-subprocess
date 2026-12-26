@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 from agent_subprocess import Client
-from package import ArgumentParser
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts/release"))
+from package import ArgumentParser  # noqa: E402
 
 
 ROOTS = {

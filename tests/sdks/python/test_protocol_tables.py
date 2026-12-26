@@ -1,4 +1,4 @@
-"""The generated wire tables match protocol/schema (SI2 drift test)."""
+"""The generated wire tables match src/protocol/schema (SI2 drift test)."""
 
 import importlib.util
 import json

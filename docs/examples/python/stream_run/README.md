@@ -8,7 +8,7 @@ runs without a provider account or inference.
 ## Set up
 
 Create a virtual environment and install a
-[release wheel](../../../docs/guides/install-and-pin.md#install-a-release-wheel), which
+[release wheel](../../../guides/install-and-pin.md#install-a-release-wheel), which
 includes the core, with that environment's Python. Use the file name of the
 wheel you downloaded. On macOS (Apple Silicon):
 
@@ -37,13 +37,13 @@ From the repository root on macOS or Linux, with the virtual environment
 active:
 
 ```sh
-python examples/python/stream_run/stream.py
+python docs/examples/python/stream_run/stream.py
 ```
 
 In Windows PowerShell, use the virtual environment's Python directly.
 
 ```powershell
-.\.venv\Scripts\python.exe examples/python/stream_run/stream.py
+.\.venv\Scripts\python.exe docs/examples/python/stream_run/stream.py
 ```
 
 ## Expected output
@@ -63,21 +63,21 @@ the result and exits with code 130.
 | `status: cancelled` | Normal cancellation, provider processes cleaned up |
 | `core_error` | Core did not answer in time, cleanup may still be running |
 
-[Watchdog behavior](../../../docs/reference/run-lifecycle.md#run-and-cancellation)
+[Watchdog behavior](../../../reference/run-lifecycle.md#run-and-cancellation)
 
 ## Use an installed provider
 
 With the official CLI installed and signed in on a trusted host, `--live`
 sends the prompt to that provider under its existing account. See
-[personal use](../../../docs/guides/setup.md#personal-use). Use Haiku for live Claude
+[personal use](../../../guides/setup.md#personal-use). Use Haiku for live Claude
 tests.
 
 ```sh
-python examples/python/stream_run/stream.py --live --model haiku
+python docs/examples/python/stream_run/stream.py --live --model haiku
 ```
 
 ```powershell
-.\.venv\Scripts\python.exe examples/python/stream_run/stream.py --live --model haiku
+.\.venv\Scripts\python.exe docs/examples/python/stream_run/stream.py --live --model haiku
 ```
 
 ## Test
@@ -85,7 +85,7 @@ python examples/python/stream_run/stream.py --live --model haiku
 Run the full example suite:
 
 ```sh
-python scripts/check_examples.py --verbose
+python scripts/checks/check_examples.py --verbose
 ```
 
 The runner resolves the schema validator through the SDK fixture helper,
@@ -97,11 +97,11 @@ For standalone tests:
 2. Run the command for your platform. Missing schema validation fails the suite.
 
 ```sh
-python -m unittest discover -s examples/python/stream_run
+python -m unittest discover -s docs/examples/python/stream_run
 ```
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s examples/python/stream_run
+.\.venv\Scripts\python.exe -m unittest discover -s docs/examples/python/stream_run
 ```
 
 Windows runs the streaming tests and skips the console interrupt test.
@@ -139,13 +139,13 @@ authorization policy before acting on it.
 
 Use `ProviderInfo.feature_status(selected=("reports",))` to check the static
 eligibility of that selection. Availability does not establish installation,
-authentication or runtime success. See the [task report contract](../../../docs/reference/reports.md#task-reports) for report limits and excluded
+authentication or runtime success. See the [task report contract](../../../reference/reports.md#task-reports) for report limits and excluded
 feature combinations.
 
 ## Try configured runs
 
 ```sh
-python examples/python/stream_run/stream.py --configured
+python docs/examples/python/stream_run/stream.py --configured
 ```
 
 This prints the public `ProviderInfo.feature_status()` checks, then uses a
@@ -161,7 +161,7 @@ To request your own CLI setup, explicitly select live mode and acknowledge
 an existing workspace and its configuration:
 
 ```sh
-python examples/python/stream_run/stream.py --configured --live --model haiku --cwd /path/to/workspace --workspace-trusted
+python docs/examples/python/stream_run/stream.py --configured --live --model haiku --cwd /path/to/workspace --workspace-trusted
 ```
 
 With `--provider codex`, use a workspace Codex already trusts.
@@ -174,7 +174,7 @@ With `--provider codex`, use a workspace Codex already trusts.
 
 Eligibility never grants workspace consent.
 
-See [configured runs](../../../docs/guides/configured-runs.md) for the trust boundary, [configured run checks](../../../docs/maintain/configured-run-checks.md)
-for qualification, [manual approvals](../../../docs/reference/auto-approve-scope.md#manual-approvals)
-and [typed errors](../../../docs/reference/configured-run-behavior.md#compatibility-and-refusals). The example uses ordinary
+See [configured runs](../../../guides/configured-runs.md) for the trust boundary, [configured run checks](../../../maintain/configured-run-checks.md)
+for qualification, [manual approvals](../../../reference/auto-approve-scope.md#manual-approvals)
+and [typed errors](../../../reference/configured-run-behavior.md#compatibility-and-refusals). The example uses ordinary
 text with ephemeral retention and leaves automatic approval policies unset.

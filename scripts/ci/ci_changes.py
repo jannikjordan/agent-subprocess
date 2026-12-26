@@ -6,45 +6,48 @@ import subprocess
 import sys
 from pathlib import Path
 
-import package
+# The help format is shared with the release scripts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
+import package  # noqa: E402
 
 SUMMARY = __doc__
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 # Paths every SDK runner depends on: the shared cases and core, the fixture
 # builder, the Python API the parity maps follow, and the CI itself.
 SDK_COMMON = (
-    "protocol/**",
-    "core/**",
-    "sdks/python/tests/_binaries.py",
-    "sdks/python/tests/public_api_snapshot.json",
-    "scripts/package.py",
-    "scripts/release.py",
-    "scripts/ci_changes.py",
-    "scripts/ci_validation.py",
+    "src/protocol/**",
+    "tests/conformance/**",
+    "src/core/**",
+    "tests/sdks/python/_binaries.py",
+    "tests/sdks/python/public_api_snapshot.json",
+    "scripts/release/package.py",
+    "scripts/release/release.py",
+    "scripts/ci/ci_changes.py",
+    "scripts/ci/ci_validation.py",
     ".github/workflows/**",
 )
 # Each flag is true when any changed path matches one of its patterns.
 # `**` spans directories, `*` stays within one.
 FLAGS = {
     "node": (
-        "sdks/node/**", *SDK_COMMON,
+        "src/sdks/nodejs/**", "tests/sdks/nodejs/**", *SDK_COMMON,
         "**/package.json", "**/package-lock.json", "**/tsconfig*.json",
     ),
     "dotnet": (
-        "sdks/dotnet/**", *SDK_COMMON,
+        "src/sdks/csharp/**", "tests/sdks/csharp/**", *SDK_COMMON,
         "**/global.json", "**/NuGet.Config", "**/Directory.Build.*", "**/*.csproj",
         "**/packages.lock.json", "**/buildTransitive/**",
     ),
     "packaging": (
-        "scripts/package.py", "scripts/release.py", "scripts/build-requirements.txt",
-        ".github/**", "scripts/ci_changes.py", "scripts/ci_validation.py",
-        "core/Cargo.toml", "core/Cargo.lock",
-        "sdks/python/pyproject.toml", "sdks/python/supported-features.json",
-        "sdks/node/package.json", "sdks/node/package-lock.json", "sdks/node/supported-features.json",
-        "sdks/node/tsconfig*.json",
-        "sdks/dotnet/**/*.csproj", "sdks/dotnet/**/buildTransitive/**", "sdks/dotnet/global.json",
-        "sdks/dotnet/NuGet.Config", "sdks/dotnet/Directory.Build.*",
-        "sdks/dotnet/**/packages.lock.json", "sdks/dotnet/**/supported-features.json",
+        "scripts/release/package.py", "scripts/release/release.py", "scripts/release/build-requirements.txt",
+        ".github/**", "scripts/ci/ci_changes.py", "scripts/ci/ci_validation.py",
+        "src/core/Cargo.toml", "src/core/Cargo.lock",
+        "src/sdks/python/pyproject.toml", "src/sdks/python/supported-features.json",
+        "src/sdks/nodejs/package.json", "src/sdks/nodejs/package-lock.json", "src/sdks/nodejs/supported-features.json",
+        "src/sdks/nodejs/tsconfig*.json",
+        "src/sdks/csharp/**/*.csproj", "src/sdks/csharp/**/buildTransitive/**", "src/sdks/csharp/global.json",
+        "src/sdks/csharp/NuGet.Config", "src/sdks/csharp/Directory.Build.*",
+        "src/sdks/csharp/**/packages.lock.json", "src/sdks/csharp/**/supported-features.json",
     ),
 }  # fmt: skip
 

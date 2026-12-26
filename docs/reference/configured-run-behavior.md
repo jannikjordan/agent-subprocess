@@ -93,7 +93,7 @@ More: [provider routes](usage.md#provider-run-accounting) ·
 ⚠️ Service-tier preferences can use account credits. This profile adds no spending cap.
 
 These preferences do not enable a feature on any further OS.
-[Configuration screening](../reference/configuration-screening.md#ordinary-preferences-and-validation)
+[Configuration screening](configuration-screening.md#ordinary-preferences-and-validation)
 describes how Claude guarantee fields are validated and lists the exact environment
 allowlist.
 

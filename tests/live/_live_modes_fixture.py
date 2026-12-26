@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 PYTHON = Path(sys.executable).resolve()
 HERE = Path(__file__).resolve()
-SCRIPTS = HERE.parents[1] / "scripts"
+SCRIPTS = HERE.parent
 
 
 def auth(path):

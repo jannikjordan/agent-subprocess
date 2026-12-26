@@ -8,7 +8,7 @@ Each phase is one or more PRs into `dev` with independent review.
 
 ### Completed foundation
 
-1. **Protocol and conformance (done).** `protocol/schema`,
+1. **Protocol and conformance (done).** `src/protocol/schema`,
    `docs/protocol/overview.md` and conformance cases taken from the behavior of the
    0.3 Python package.
 2. **Rust core at parity (done).** `agent-subprocess-core` and `fake-cli`

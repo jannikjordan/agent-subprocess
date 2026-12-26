@@ -32,7 +32,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
 
     def test_live_cells_and_typed_refusals_match_generated_evidence(self):
         root = Path(__file__).resolve().parents[3]
-        rows = json.loads((root / 'protocol/run-evidence.json').read_text())['configured_routes']
+        rows = json.loads((root / 'src/protocol/run-evidence.json').read_text())['configured_routes']
         self.assertEqual(len(rows), 12)
         for row in rows:
             enabled = True
@@ -99,10 +99,10 @@ class ConfiguredSelectionTest(unittest.TestCase):
         import importlib.util
         import tempfile
         root = Path(__file__).resolve().parents[3]
-        spec = importlib.util.spec_from_file_location('configured_generator', root / 'scripts/gen_protocol_tables.py')
+        spec = importlib.util.spec_from_file_location('configured_generator', root / 'scripts/checks/gen_protocol_tables.py')
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        rows = json.loads((root / 'protocol/run-evidence.json').read_text())
+        rows = json.loads((root / 'src/protocol/run-evidence.json').read_text())
         rows['usage_routes'] = []
         for row in rows['configured_routes']:
             row.update(status='PROVISIONAL', enabled=False)

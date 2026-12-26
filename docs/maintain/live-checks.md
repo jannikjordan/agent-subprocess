@@ -24,8 +24,8 @@ A pass establishes an ephemeral file write and completed turn, with no containme
 2. Run the four elevated rows.
 
 ```sh
-cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
-scripts/live-elevated-direct --holder <session>
+cargo build --locked --manifest-path src/core/Cargo.toml -p agent-subprocess-core
+tests/live/live-elevated-direct --holder <session>
 ```
 
 See the [direct runner controls](../evidence/interactive.md#direct-elevated-checks)
@@ -37,9 +37,9 @@ before launching.
 2. Start the campaign, check status and finish after the checks.
 
 ```sh
-scripts/live-run start --holder <session> [--launches 20] [--minutes 20]
-scripts/live-run status
-scripts/live-run finish --holder <session>
+tests/live/live-run start --holder <session> [--launches 20] [--minutes 20]
+tests/live/live-run status
+tests/live/live-run finish --holder <session>
 ```
 
 Each command accepts `--dry-run` (no CLI or writes) and `--help`.
@@ -79,7 +79,7 @@ their checks pass. Record the results in the corresponding evidence page.
 ### Timing requirements
 
 - Use a local candidate build and the timing observer
-  (`sdks/python/tests/_report_timing.py`).
+  (`tests/sdks/python/_report_timing.py`).
 - A public report must arrive before the core receives the final answer's completion.
 - Codex must also complete an intermediate message with a different item ID first.
 - Claude requires passing fresh ephemeral, fresh persistent and resume witnesses on the
@@ -128,7 +128,7 @@ their checks pass. Record the results in the corresponding evidence page.
   Windows, or `workspace_read` on macOS, each with a fresh ephemeral run, a fresh
   persistent run and a persistent resume.
 - Use an unpublished candidate with only the tested evidence row enabled and the
-  calibrated observer in `sdks/python/tests/_report_timing.py`.
+  calibrated observer in `tests/sdks/python/_report_timing.py`.
 - Require public native text before forwarding completion of that same answer message,
   matching authoritative text, timely success and a separate cancel after a delta.
 - Commentary alone, snapshots alone or missing causal observations leave the cell off.

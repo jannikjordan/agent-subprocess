@@ -145,22 +145,22 @@ jobs:
       - name: Native IPC witnesses
         if: runner.os == 'macOS' && matrix.python == '3.11'
         env:
-          PYTHONPATH: scripts
-        run: python -B tests/live_native_witnesses.py
+          PYTHONPATH: tests/live
+        run: python -B tests/live/live_native_witnesses.py
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Core tests
         if: matrix.python == '3.11'
-        working-directory: core
+        working-directory: src/core
         run: cargo test --locked -- --show-output
       - name: Darwin configuration root on the real filesystem
         if: runner.os == 'macOS' && matrix.python == '3.11'
-        working-directory: core
+        working-directory: src/core
         run: cargo test --locked macscreen_darwin_real_filesystem -- --nocapture
       # The SDK and example tests start the debug core, as a deployment's
       # override would, and the fakes; the manifest is the core's identity.
       - name: Build the fixtures
-        run: python sdks/python/tests/_binaries.py fixtures --github-env
+        run: python tests/sdks/python/_binaries.py fixtures --github-env
       - run: python -m venv .venv
       - name: Select the Windows venv
         if: runner.os == 'Windows'
@@ -170,15 +170,16 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
-      # The asset test builds the wheels and the sdist through scripts/package.py.
-      - run: python -m pip install --require-hashes -r scripts/build-requirements.txt
-      - run: python -m pip install ./sdks/python
+      # The asset test builds the wheels and the sdist through scripts/release/package.py.
+      - run: python -m pip install --require-hashes -r scripts/release/build-requirements.txt
+      - run: python -m pip install ./src/sdks/python
       # A source or Git install ships no core and must fail closed.
-      - run: python scripts/package.py check-source
+      - run: python scripts/release/package.py check-source
       # Includes the conformance cases, which run against the fake CLI built above.
-      - run: python -m unittest discover -s sdks/python/tests -v
-      - run: python -m unittest discover -s tests -v
-      - run: python scripts/check_examples.py --verbose
+      - run: python -m unittest discover -s tests/sdks/python -v
+      - run: python -m unittest discover -s tests/scripts -v
+      - run: python -m unittest discover -s tests/live -v
+      - run: python scripts/checks/check_examples.py --verbose
       # After the Rust and Python steps, so they always run and report; the
       # fixture exercises the candidate classifier. The packaging decision uses
       # the base classifier.
@@ -190,7 +191,7 @@ jobs:
           HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
         run: |
           set -euo pipefail
-          python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+          python scripts/ci/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
       # Independent of the classifier's exit status: a missing or invalid
       # flag would silently skip the steps it gates.
       - name: Check the classifier outputs
@@ -199,7 +200,7 @@ jobs:
           NODE: ${{ steps.changes.outputs.node }}
           DOTNET: ${{ steps.changes.outputs.dotnet }}
           PACKAGING: ${{ steps.changes.outputs.packaging }}
-        run: python scripts/ci_validation.py classifier
+        run: python scripts/ci/ci_validation.py classifier
 
   # The base revision decides whether a dev candidate needs packaging.
   classify:
@@ -228,7 +229,10 @@ jobs:
           set -euo pipefail
           base_tree=$(mktemp -d)
           git worktree add --quiet --detach "$base_tree" "$BASE_SHA"
-          python "$base_tree/scripts/ci_changes.py" --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+          # TEMPORARY: main or the base may still have the layout before the folder move. Remove after the next release.
+          classifier="$base_tree/scripts/ci/ci_changes.py"
+          [[ -f "$classifier" ]] || classifier="$base_tree/scripts/ci_changes.py"
+          python "$classifier" --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
       # Independent of the classifier's exit status: a missing or invalid
       # flag would silently skip the steps it gates.
       - name: Check the classifier outputs
@@ -237,7 +241,7 @@ jobs:
           NODE: ${{ steps.changes.outputs.node }}
           DOTNET: ${{ steps.changes.outputs.dotnet }}
           PACKAGING: ${{ steps.changes.outputs.packaging }}
-        run: python scripts/ci_validation.py classifier
+        run: python scripts/ci/ci_validation.py classifier
 
   # The release pipeline itself: release cores, wheels and the packaged
   # smoke on every target, without uploading a release.
@@ -286,7 +290,7 @@ jobs:
           HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
           HEAD_BRANCH: ${{ needs.candidate.outputs.head_branch }}
         run: >-
-          python scripts/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA"
+          python scripts/release/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA"
           --base-branch "$BASE" --head-branch "$HEAD_BRANCH" --release-source refs/remotes/origin/dev
       - name: Verify the live PR and required jobs
         env:
@@ -302,7 +306,7 @@ jobs:
           FIXTURES: ${{ needs.fixtures.result }}
           CLASSIFY: ${{ needs.classify.result }}
           ARTIFACTS: ${{ needs.artifacts.result }}
-        run: python scripts/ci_validation.py verify-ci --pr "$PR" --base "$BASE" --sha "$HEAD_SHA"
+        run: python scripts/ci/ci_validation.py verify-ci --pr "$PR" --base "$BASE" --sha "$HEAD_SHA"
 
   # GitHub ignores dispatched checks on a PR; a commit status counts.
   mark-status-pending:
@@ -330,7 +334,7 @@ jobs:
           SYNC_HEAD: ${{ inputs.sync_head }}
           STATE: pending
         run: >-
-          python3 scripts/ci_validation.py publish-status
+          python3 scripts/ci/ci_validation.py publish-status
           --pr "$PR" --base "$BASE" --sha "$HEAD_SHA" --state "$STATE"
 
   publish-status:
@@ -362,5 +366,5 @@ jobs:
           SYNC_HEAD: ${{ inputs.sync_head }}
           STATE: ${{ needs.verdict.result == 'success' && 'success' || 'failure' }}
         run: >-
-          python3 scripts/ci_validation.py publish-status
+          python3 scripts/ci/ci_validation.py publish-status
           --pr "$PR" --base "$BASE" --sha "$HEAD_SHA" --state "$STATE"

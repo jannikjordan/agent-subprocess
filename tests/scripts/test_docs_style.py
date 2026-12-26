@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 FOLDERS = ("guides", "reference", "protocol", "architecture", "maintain")
 WORD_LIMIT = 45
 SENTENCE_LIMIT = 3
@@ -51,9 +51,9 @@ class DocsStyleTests(unittest.TestCase):
             ROOT / "README.md",
             ROOT / "VISION.md",
             ROOT / "docs/README.md",
-            ROOT / "sdks/python/README.md",
+            ROOT / "src/sdks/python/README.md",
         ]
-        pages.extend((ROOT / "examples/python").glob("*/README.md"))
+        pages.extend((ROOT / "docs/examples/python").glob("*/README.md"))
         for folder in FOLDERS:
             pages.extend((ROOT / "docs" / folder).rglob("*.md"))
         self.assertEqual([failure for page in sorted(pages) for failure in dense_blocks(page)], [])

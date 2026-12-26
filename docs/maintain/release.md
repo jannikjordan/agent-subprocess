@@ -5,7 +5,7 @@ Collect changes, obtain owner approval and publish the next version.
 ## Release notes
 
 1. Add one fragment per PR, or use the `no-changelog` label for a PR without a release note.
-2. Name it `changes/<issue-or-slug>.<group>.md`. Use lowercase letters, digits and hyphens for the issue or slug.
+2. Name it `docs/changes/<issue-or-slug>.<group>.md`. Use lowercase letters, digits and hyphens for the issue or slug.
 3. Write one fact per bullet in at most two short sentences, without a bullet marker in the fragment. Aim for under 90 visible characters, with a ceiling of 140.
 4. Start with the topic in bold, such as **Images:** or **Codex sign-in:**. Upgrade notes start with a verb instead.
 5. Link details in one issue, PR or docs page when needed. Write link paths from the repository root and count links by their label only.
@@ -41,7 +41,7 @@ Use one fragment with its own slug per change. Start with a verb and give one st
 Preview pending notes from the repository root:
 
 ```sh
-python scripts/release.py changelog --dry-run
+python scripts/release/release.py changelog --dry-run
 ```
 
 ## Cut the release
@@ -60,25 +60,25 @@ flowchart TD
 1. Check the upgrade fragments for completeness. Collection and release checks fail without one.
    If no adaptation is needed, add exactly "No changes needed in consuming projects."
 2. Cut a short-lived release branch from tested `dev`.
-3. Update the version in `sdks/python/pyproject.toml` and `core/crates/core/Cargo.toml`.
+3. Update the version in `src/sdks/python/pyproject.toml` and `src/core/crates/core/Cargo.toml`.
    During `0.x`, use a minor version for new API behavior or breaking changes and a patch for compatible fixes.
 4. Update the lockfile because CI builds with `--locked`. Wheel builds stop if core and package versions differ.
 
    ```sh
-   cargo update --manifest-path core/Cargo.toml --workspace
+   cargo update --manifest-path src/core/Cargo.toml --workspace
    ```
 
 5. From the repository root, collect the fragments. This writes the changelog section and deletes the fragments.
 
    ```sh
-   python scripts/release.py changelog
+   python scripts/release/release.py changelog
    ```
 
 6. Commit the version bump, new [changelog](../../CHANGELOG.md) section and consumed fragment deletions.
 7. Check these files against the new entry and update stale content:
    - `README.md` and `VISION.md` status sections
    - `docs/` and example READMEs
-   - `sdks/python/README.md`
+   - `src/sdks/python/README.md`
 
    The release reviewer checks the same files before approval.
 
@@ -88,7 +88,7 @@ flowchart TD
 - Upgrade notes appear first. Released sections are not validated against the new fragment length rule.
 - Without a version bump, leave `CHANGELOG.md` byte-identical except CRLF normalization.
   The exception adds an "Upgrade notes" list first to a released section that lacks one.
-- Add or edit release notes in `changes/`. Fragment deletions reach `dev` through verified sync.
+- Add or edit release notes in `docs/changes/`. Fragment deletions reach `dev` through verified sync.
 - If collection stops, restore the changelog and fragments from the pre-collection revision before retrying.
 
 ## Open the release PR

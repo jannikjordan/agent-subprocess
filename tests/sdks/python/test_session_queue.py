@@ -15,7 +15,7 @@ def _event(kind, turn_id="t1", **data):
 
 class SessionQueueTest(unittest.TestCase):
     def test_runner_supplies_the_default_reserve_limits(self):
-        runner = json.loads((REPOSITORY / "protocol/conformance/runner.json").read_text("utf-8"))
+        runner = json.loads((REPOSITORY / "tests/conformance/runner.json").read_text("utf-8"))
         queue = SessionQueue("s1", "codex")
         first = _event("answer_snapshot")
         for _ in range(runner["session_queue_frames"]):

@@ -11,7 +11,7 @@ from agent_subprocess._session_events import SessionEvent, public_event
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import InboundFrames, WireError
 
-_VECTORS = REPOSITORY / "protocol/conformance/codec"
+_VECTORS = REPOSITORY / "tests/conformance/codec"
 
 
 def _input(frame):

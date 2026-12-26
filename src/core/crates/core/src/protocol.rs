@@ -2710,7 +2710,7 @@ mod tests {
     #[test]
     fn session_queue_policy_matches_the_wire_contract() {
         let runner: Value =
-            serde_json::from_str(include_str!("../../../../protocol/conformance/runner.json"))
+            serde_json::from_str(include_str!("../../../../../tests/conformance/runner.json"))
                 .unwrap();
         assert_eq!(
             runner["close_grace_seconds"].as_f64(),

@@ -4,7 +4,7 @@ Usage: make_api_snapshot.py [--help]
 
 Run it with the checkout's SDK on the path, after test_public_api.py named
 the added, removed and changed members and the change was reviewed:
-PYTHONPATH=sdks/python/src python3 sdks/python/tests/make_api_snapshot.py
+PYTHONPATH=src/sdks/python/src python3 tests/sdks/python/make_api_snapshot.py
 """
 
 import sys

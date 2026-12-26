@@ -42,17 +42,17 @@ Code 2.1.354 and on a Windows 11 host (x64) with 2.1.353, with Haiku and a
 qualification build of `187c9634`. The configured inventory row did not run
 there, because it needs a prepared trusted workspace.
 
-`tests/test_live_app_tools.py` holds these rows and needs no supervisor or
+`tests/live/test_live_app_tools.py` holds these rows and needs no supervisor or
 manifest. The core refuses the route without passing evidence, so use a
 qualification build: add a temporary row for the host with its `os`, `arch`,
-`minimum` and `receipt` to `app_tools_routes` in `protocol/run-evidence.json`,
-run `python3 scripts/gen_protocol_tables.py write` and build the core. Do not
+`minimum` and `receipt` to `app_tools_routes` in `src/protocol/run-evidence.json`,
+run `python3 scripts/checks/gen_protocol_tables.py write` and build the core. Do not
 commit that row before every check passes. Then run:
 
 ```sh
 AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
 AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
-PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsQualification
+PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_app_tools.AppToolsQualification
 ```
 
 The harness starts Claude through a launcher that passes every byte through.
@@ -72,7 +72,7 @@ custom base URL.
 
 Set `AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD` to a trusted workspace for the
 configured inventory row. Its approved `.mcp.json` names a server `fixture`
-that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
+that runs `tests/live/_live_app_tools_fixture.py server <log> normal`. Ordinary
 test discovery skips all live rows and checks only the fixture.
 
 Named servers qualify separately for runs and sessions. The opt-in Haiku
@@ -103,20 +103,20 @@ never reached the app. Three repeats passed.
 
 Qualify sessions independently from one-shot runs. On each OS and architecture,
 use the existing qualification build procedure with the temporary row in
-`app_tools_session_routes` in `protocol/run-evidence.json`. Build from the
+`app_tools_session_routes` in `src/protocol/run-evidence.json`. Build from the
 candidate under review and run the seven session rows with Haiku.
 
 ```sh
 AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
 AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
-PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsSessionQualification
+PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_app_tools.AppToolsSessionQualification
 ```
 
 In PowerShell, set the two executable variables with `$env:` and use the
 Windows path separator in `PYTHONPATH`.
 
 ```powershell
-$env:PYTHONPATH = "sdks/python/src;tests"
+$env:PYTHONPATH = "src/sdks/python/src;tests/live"
 python -m unittest -v test_live_app_tools.AppToolsSessionQualification
 ```
 
@@ -151,7 +151,7 @@ workspace. The core and the SDK need a route row for the host, so qualify a
 new one in a local build with a provisional row.
 
 ```bash
-PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
+PYTHONPATH=src/sdks/python/src:tests/live python -m unittest -v test_live_image_input
 ```
 
 The Claude rows use Haiku. `AGENT_SUBPROCESS_LIVE_IMAGE_MODELS` chooses the
