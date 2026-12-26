@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use super::Run;
 use super::admission::{Gate, Readings};
 use super::record::RunState;
-use super::verdict::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
+use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
 /// What the run loop needs from a held turn.
 trait HeldPrompt: Send {

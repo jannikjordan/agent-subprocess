@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::verdict::{FailureOrder, missing_terminal, settle_provider};
+use super::outcome::{FailureOrder, missing_terminal, settle_provider};
 use super::{MAX_ANSWER_BYTES, check_answer_bytes};
 #[cfg(test)]
 use super::{

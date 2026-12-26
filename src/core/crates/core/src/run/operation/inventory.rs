@@ -37,32 +37,6 @@ pub struct ProviderInfo {
 }
 
 impl ProviderInfo {
-    fn new(provider: Provider, include_usage: bool) -> Self {
-        Self {
-            provider,
-            executable: None,
-            version: None,
-            compatible: false,
-            features: Vec::new(),
-            interactive: false,
-            feature_checks: None,
-            gui_sign_in_reason: Some("unsupported_provider"),
-            auth_status: "unknown",
-            auth_source: None,
-            plan: None,
-            limits: Vec::new(),
-            models: None,
-            model_catalog_error: None,
-            model_aliases: false,
-            usage_status: if include_usage {
-                "unavailable"
-            } else {
-                "not_requested"
-            },
-            error: None,
-        }
-    }
-
     pub(super) fn to_json(&self) -> Value {
         let auth_known = self.auth_status != "unknown";
         let mut entry = json!({
@@ -153,7 +127,29 @@ async fn provider_info_with_models(
     stop: &Stop,
     deadline: Instant,
 ) -> ProviderInfo {
-    let mut info = ProviderInfo::new(provider, include_usage);
+    let mut info = ProviderInfo {
+        provider,
+        executable: None,
+        version: None,
+        compatible: false,
+        features: Vec::new(),
+        interactive: false,
+        feature_checks: None,
+        gui_sign_in_reason: Some("unsupported_provider"),
+        auth_status: "unknown",
+        auth_source: None,
+        plan: None,
+        limits: Vec::new(),
+        models: None,
+        model_catalog_error: None,
+        model_aliases: false,
+        usage_status: if include_usage {
+            "unavailable"
+        } else {
+            "not_requested"
+        },
+        error: None,
+    };
     if matches!(
         operation,
         Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
@@ -208,20 +204,7 @@ async fn provider_info_with_models(
         facts["deferred"] = json!([]);
         info.feature_checks = Some(json!({operation: facts}));
     }
-    app_tools_facts(&mut info, operation, executable, &help, stop, deadline).await;
-    info
-}
-
-/// Facts about the app profile only extend an operation that has its own.
-async fn app_tools_facts(
-    info: &mut ProviderInfo,
-    operation: Option<&str>,
-    executable: Option<&[String]>,
-    help: &HelpCache,
-    stop: &Stop,
-    deadline: Instant,
-) {
-    let provider = info.provider;
+    // Facts about the app profile only extend an operation that has its own.
     let route = match operation {
         Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
         Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
@@ -249,6 +232,7 @@ async fn app_tools_facts(
         checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
         checks[operation][claude_session::app_tools::SYSTEM_PROMPT] = prompt;
     }
+    info
 }
 
 /// Probe both providers concurrently and return their entries.
