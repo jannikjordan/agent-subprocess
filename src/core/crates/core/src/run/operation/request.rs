@@ -16,13 +16,40 @@ use super::{MAX_PROMPT_BYTES, check_executable, check_platform, is_python_space}
 /// A frame whose settings, workspace and prompt passed. Only `check` makes one,
 /// so no later step can run without these checks.
 pub(super) struct Checked<'a> {
-    pub(super) platform: Platform,
-    pub(super) cwd: PathBuf,
-    pub(super) settings: Settings<'a>,
-    pub(super) opt_in: Option<((Permission, Session<'a>), OptIn)>,
+    platform: Platform,
+    cwd: PathBuf,
+    settings: Settings<'a>,
+    opt_in: Option<((Permission, Session<'a>), OptIn)>,
     /// Where image generation publishes its images.
-    pub(super) generation: Option<PathBuf>,
-    _checked: (),
+    generation: Option<PathBuf>,
+}
+
+impl<'a> Checked<'a> {
+    pub(super) fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    pub(super) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub(super) fn settings(&self) -> &Settings<'a> {
+        &self.settings
+    }
+
+    pub(super) fn generation(&self) -> Option<&Path> {
+        self.generation.as_deref()
+    }
+
+    /// The route of a run with an opt-in.
+    pub(super) fn selection(&self) -> Option<(Permission, Session<'a>)> {
+        self.opt_in.as_ref().map(|(selection, _)| *selection)
+    }
+
+    /// The compiled opt-in, which the launch consumes once.
+    pub(super) fn take_opt_in(&mut self) -> Option<OptIn> {
+        self.opt_in.take().map(|(_, opt_in)| opt_in)
+    }
 }
 
 /// Every check that needs no process and writes nothing.
@@ -86,7 +113,7 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
                 .with_native_tool("image_generation", "invalid", "Create the directory first.")
         })
     }).transpose()?;
-    Ok(Checked { platform, cwd, settings, opt_in, generation, _checked: () })
+    Ok(Checked { platform, cwd, settings, opt_in, generation })
 }
 
 /// Why the prompt cannot be sent, or None.

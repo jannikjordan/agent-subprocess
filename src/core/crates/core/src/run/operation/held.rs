@@ -168,9 +168,9 @@ async fn run_held<H: HeldPrompt>(
 fn admit_prompt(
     run: Run<'_>,
     settled: Settled,
-) -> (impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
+) -> (Vec<OsString>, impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
     let (stop, deadline) = (run.stop.clone(), run.deadline);
-    let (mut gate, readings) = settled.into_gate();
+    let (command, mut gate, readings) = settled.into_parts();
     let admit = move || {
         if stop.is_set() {
             return Err(Failure::cancelled());
@@ -178,7 +178,7 @@ fn admit_prompt(
         check_deadline(deadline)?;
         gate.as_mut().map_or(Ok(()), |gate| gate())
     };
-    (admit, readings)
+    (command, admit, readings)
 }
 
 /// Run an image turn that holds its prompt until the CLI has kept every image.
@@ -205,18 +205,17 @@ async fn run_image_turn<H: HeldPrompt>(
 pub(super) async fn send_images(
     run: Run<'_>,
     (plan, settings, media): (Option<String>, &Settings<'_>, &[validator::Media]),
-    argv: &[OsString],
     (cwd, probe): (&Path, &Path),
     settled: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { request, stop, deadline, .. } = run;
-    let (admit, readings) = admit_prompt(run, settled);
+    let (command, admit, readings) = admit_prompt(run, settled);
     let prompt = &request.prompt;
     let (released, exit) = match settings.provider {
         Provider::Claude => {
             let held = claude_session::images::HeldTurn::new(prompt, &request.images, media);
-            let (held, exit) = run_image_turn(run, held, (argv, cwd), &readings, state, |held, line, state| {
+            let (held, exit) = run_image_turn(run, held, (&command, cwd), &readings, state, |held, line, state| {
                 held.record(line, stop, deadline, admit.clone(), |line| state.record(line))
             }).await;
             (held.released(), exit)
@@ -226,7 +225,7 @@ pub(super) async fn send_images(
                 plan.ok_or_else(image_input::unsupported)?,
                 (settings.model, settings.effort), prompt, &request.images, media,
             );
-            let (held, exit) = run_image_turn(run, held, (argv, probe), &readings, state, |held, line, state| {
+            let (held, exit) = run_image_turn(run, held, (&command, probe), &readings, state, |held, line, state| {
                 held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
             }).await;
             (held.released(), exit)
@@ -239,14 +238,13 @@ pub(super) async fn send_images(
 pub(super) async fn send_generation(
     run: Run<'_>,
     held: codex_app_server::held::HeldTurn<codex_app_server::image_generation::Generation>,
-    argv: &[OsString],
     probe: &Path,
     settled: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { stop, deadline, .. } = run;
-    let (admit, readings) = admit_prompt(run, settled);
-    let (mut held, exit) = run_image_turn(run, held, (argv, probe), &readings, state, |held, line, state| {
+    let (command, admit, readings) = admit_prompt(run, settled);
+    let (mut held, exit) = run_image_turn(run, held, (&command, probe), &readings, state, |held, line, state| {
         held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
     }).await;
     // Whatever fails from here on also removes the staged images.
@@ -275,16 +273,15 @@ pub(super) async fn send_generation(
 pub(super) async fn send_own_usage(
     run: Run<'_>,
     proof: OwnUsage,
-    argv: &[OsString],
     cwd: &Path,
     state: &mut RunState<'_>,
 ) -> Result<()> {
-    let policy = proof.into_policy();
+    let (command, policy) = proof.into_parts();
     let readings = Arc::clone(&policy.readings);
     let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
     let env = claude_session::guarded::environment(restricted_environment());
     let writer = state.writer.clone();
-    let turn = run_held(run, &mut held, (argv, cwd), state, None, |held, line, state| {
+    let turn = run_held(run, &mut held, (&command, cwd), state, None, |held, line, state| {
         let writer = writer.clone();
         held.record(
             line,
