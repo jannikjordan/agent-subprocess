@@ -14,10 +14,9 @@ use crate::wire::protocol::RunEvent;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tokio::time::Instant;
 
 use super::Run;
-use super::admission::{Gate, Readings, Settled};
+use super::admission::{Readings, Settled};
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -41,7 +40,6 @@ trait HeldPrompt: Send {
         true
     }
 
-    /// Report a child that has not settled.
     fn unsettled(&self, run: Run<'_>, decoder: &Decoder, primary: Option<&Failure>, exit: Option<&Exit>) {
         if self.image_cleanup() {
             let expired = primary.and_then(|failure| self.limited(failure.code, decoder, run.stop));
@@ -168,21 +166,21 @@ async fn run_held<H: HeldPrompt>(
 /// The last check before a held prompt is written: no stop, no timeout, and
 /// readings that still pass the guard.
 fn admit_prompt(
-    gate: Option<Gate>,
-    readings: Readings,
-    stop: Stop,
-    deadline: Instant,
-) -> impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static {
-    move || {
+    run: Run<'_>,
+    Settled { gate, readings, .. }: Settled,
+) -> (impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static, Readings) {
+    let (stop, deadline, admitted) = (run.stop.clone(), run.deadline, Arc::clone(&readings));
+    let admit = move || {
         if stop.is_set() {
             return Err(Failure::cancelled());
         }
         check_deadline(deadline)?;
         if let Some((guard, admission)) = &gate {
-            admission.admit(guard, &mut readings.lock().unwrap())?;
+            admission.admit(guard, &mut admitted.lock().unwrap())?;
         }
         Ok(())
-    }
+    };
+    (admit, readings)
 }
 
 /// Run an image turn that holds its prompt until the CLI has kept every image.
@@ -211,11 +209,11 @@ pub(super) async fn send_images(
     (plan, settings, media): (Option<String>, &Settings<'_>, &[validator::Media]),
     argv: &[OsString],
     (cwd, probe): (&Path, &Path),
-    Settled { gate, readings, .. }: Settled,
+    settled: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { request, stop, deadline, .. } = run;
-    let admit = admit_prompt(gate, Arc::clone(&readings), stop.clone(), deadline);
+    let (admit, readings) = admit_prompt(run, settled);
     let prompt = &request.prompt;
     let (released, exit) = match settings.provider {
         Provider::Claude => {
@@ -245,11 +243,11 @@ pub(super) async fn send_generation(
     held: codex_app_server::held::HeldTurn<codex_app_server::image_generation::Generation>,
     argv: &[OsString],
     probe: &Path,
-    Settled { gate, readings, .. }: Settled,
+    settled: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { stop, deadline, .. } = run;
-    let admit = admit_prompt(gate, Arc::clone(&readings), stop.clone(), deadline);
+    let (admit, readings) = admit_prompt(run, settled);
     let (mut held, exit) = run_image_turn(run, held, (argv, probe), &readings, state, |held, line, state| {
         held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
     }).await;

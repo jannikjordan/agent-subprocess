@@ -13,8 +13,8 @@ use crate::run::image_input::{self, validator};
 use crate::system::claims::Store;
 use crate::system::platform::TemporaryDirectory;
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
-use crate::system::process::{Invocation, check_deadline, command, restricted_environment};
-use crate::wire::protocol::{RunEvent};
+use crate::system::process::{Invocation, RecordMode, check_deadline, command, restricted_environment};
+use crate::wire::protocol::RunEvent;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,15 +29,16 @@ use super::{Run, probe_directory};
 use super::TEST_RUN_DELAY;
 
 /// The launch of a run and everything it carries to the prompt.
-struct Prepared<'a> {
+pub(super) struct Prepared<'a> {
     session: Session<'a>,
-    guard: Option<(&'a Guard, GuardRoute)>,
+    pub(super) guard: Option<(&'a Guard, GuardRoute)>,
+    pub(super) image_route: Option<ImageRoute>,
     media: Option<Vec<validator::Media>>,
     /// Template images go to Codex without their ancillary chunks.
     templates: Option<Vec<image_input::Image>>,
     /// The private folder the probes and Codex image turns run in.
-    probe: TemporaryDirectory,
-    launch: Launch,
+    pub(super) probe: TemporaryDirectory,
+    pub(super) launch: Launch,
     schema_operand: Option<FileOperand>,
 }
 
@@ -67,18 +68,9 @@ pub(super) async fn execute(
         )).await;
     }
     let mut prepared = prepare(run, &mut checked, image_route, state).await?;
-    let admitted = admit(
-        run,
-        &checked,
-        &prepared.launch,
-        prepared.probe.path(),
-        prepared.guard.as_ref().map(|(_, route)| route),
-        image_route,
-        state,
-    )
-    .await?;
+    let admitted = admit(run, &checked, &prepared, state).await?;
     let command = command_line(run, &checked, &mut prepared, &admitted, state).await?;
-    let cleared = admitted.clear(run, &checked, prepared.guard.clone(), prepared.probe.path(), state).await?;
+    let cleared = admitted.clear(run, &checked, &prepared, state).await?;
     Box::pin(exchange(run, &checked, &prepared, cleared, &command, state)).await
 }
 
@@ -144,7 +136,7 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    Ok(Prepared { session, guard, media, templates, probe, launch, schema_operand })
+    Ok(Prepared { session, guard, image_route, media, templates, probe, launch, schema_operand })
 }
 
 /// Claim a resumed session and complete the command of the admitted CLI.
@@ -228,11 +220,7 @@ async fn send_plain(
         cwd,
         input: request.prompt.as_bytes().to_vec(),
         interactive: false,
-        records: if request.native_web_search {
-            crate::system::process::RecordMode::StrictJson
-        } else {
-            crate::system::process::RecordMode::Json
-        },
+        records: if request.native_web_search { RecordMode::StrictJson } else { RecordMode::Json },
         label: hook_label!("run"),
     };
     let mut on_record = |record: &[u8]| {

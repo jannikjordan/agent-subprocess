@@ -97,7 +97,6 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
     Ok(Checked { platform, cwd, settings, opt_in, generation, _checked: () })
 }
 
-/// The run opt-ins the frame selects, by feature name.
 fn requested_features(request: &RunFrame) -> Vec<&'static str> {
     [
         (request.output_schema.is_some(), "output_schema"),
