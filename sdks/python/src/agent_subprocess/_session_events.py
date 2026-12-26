@@ -28,6 +28,9 @@ class SessionError(Exception):
         super().__init__(failure.code)
         self.failure = failure
 
+    def __reduce__(self):
+        return type(self), (self.failure,), self.__dict__
+
     @property
     def code(self) -> str:
         """Return the stable error code."""
