@@ -11,7 +11,9 @@ use super::records::read_stderr;
 use super::test_cleanup;
 #[cfg(target_os = "linux")]
 use super::{POLL, poll_until, sys};
-use super::{ChildInput, ChildOutput, GRACE, ONE_TURN_CLOSE, Spec, Stop, before_stop, cleanup, start_child};
+use super::{
+    ChildInput, ChildOutput, GRACE, ONE_TURN_CLOSE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, start,
+};
 
 /// Timing-only observation of the child the core already owns.
 pub(crate) struct CloseDiagnostic {
@@ -54,7 +56,43 @@ impl Drop for CloseDiagnostic {
     }
 }
 
+/// How a session child closed, beside what its exchange returned.
+pub(crate) struct Closed<T> {
+    pub(crate) value: T,
+    /// The leader's exit status, seen within the close budget and only if asked for.
+    pub(super) exit: Option<i32>,
+    pub(super) settled: bool,
+}
+
+impl<T> Closed<T> {
+    /// Judge a one-turn child: a zero exit status and settled descendants within
+    /// the close budget. The value comes apart from the verdict, so a caller can
+    /// report the verdict after a clean close.
+    pub(crate) fn verdict(self, stop: &Stop) -> (T, Result<()>) {
+        let verdict = if stop.is_set() {
+            Err(Failure::cancelled())
+        } else if !self.settled {
+            Err(Failure::protocol(
+                "The CLI did not exit and settle within the close budget.",
+            ))
+        } else {
+            match self.exit {
+                Some(0) => Ok(()),
+                Some(_) => Err(Failure::new(
+                    "provider_error",
+                    "The CLI exited unsuccessfully after its answer.",
+                )),
+                None => Err(Failure::protocol(
+                    "The CLI ended without an observed exit status.",
+                )),
+            }
+        };
+        (self.value, verdict.map_err(Into::into))
+    }
+}
+
 /// Lend the managed child pipes to an adapter until it closes or is stopped.
+/// `observe_exit` also waits for the leader's status within the close budget.
 pub(crate) async fn with_session_child<T, F, Fut>(
     spec: Spec,
     stop: &Stop,
@@ -62,13 +100,13 @@ pub(crate) async fn with_session_child<T, F, Fut>(
     exchange: F,
     close_deadline: impl FnOnce(&T) -> Option<Instant>,
     diagnostic: Option<&CloseDiagnostic>,
-) -> Result<T>
+    observe_exit: bool,
+) -> Result<Closed<T>>
 where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_session_child_diagnostics(spec, stop, startup, exchange, close_deadline, diagnostic, |error, _| error)
-    .await
+    session_child(spec, stop, startup, exchange, close_deadline, diagnostic, observe_exit, |error, _| error).await
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.
@@ -85,12 +123,29 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    session_child(spec, stop, startup, exchange, close_deadline, diagnostic, false, classify)
+        .await
+        .map(|closed| closed.value)
+}
+
+async fn session_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+    close_deadline: impl FnOnce(&T) -> Option<Instant>,
+    diagnostic: Option<&CloseDiagnostic>,
+    observe_exit: bool,
+    classify: impl FnOnce(Error, &str) -> Error,
+) -> Result<Closed<T>>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
     #[cfg(test)]
     let cleanup_gate = test_cleanup::get(&spec.cwd);
-    let mut child = start_child(spec, stop, startup).await?;
-    let input = child.stdin.take().expect("the spawner supplies stdin");
-    let output = child.stdout.take().expect("the spawner supplies stdout");
-    let stderr = child.stderr.take();
+    let mut child = start(spec, stop, startup, StdioMode::Pipes, None, None).await?;
+    let Pipes { input, output, stderr } = Pipes::take(&mut child);
     let mut drain = tokio::spawn(async move {
         let mut sample = Vec::new();
         let _ = read_stderr(stderr, &mut sample, None, None, false).await;
@@ -114,7 +169,8 @@ where
         }
     };
     let tree = &mut child.tree;
-    let observe_exit = ONE_TURN_EXIT.try_with(|_| ()).is_ok();
+    let mut exit = None;
+    let seen = &mut exit;
     let close_deadline = outcome.as_ref().ok().and_then(close_deadline);
     let settled = wait_for_session_exit(
         stop,
@@ -130,9 +186,7 @@ where
                         }
                     }),
                 };
-                if let Some(code) = code {
-                    let _ = ONE_TURN_EXIT.try_with(|exit| exit.set(Some(code)));
-                }
+                *seen = code;
                 return tree
                     .wait_settled(until.saturating_duration_since(Instant::now()))
                     .await;
@@ -170,7 +224,6 @@ where
     } else {
         settled
     };
-    let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
     if let Some(trace) = diagnostic {
         trace.record("tree_reaped", None);
     }
@@ -182,12 +235,9 @@ where
             Vec::new()
         }
     };
-    outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
-}
-
-tokio::task_local! {
-    pub(super) static ONE_TURN_EXIT: std::cell::Cell<Option<i32>>;
-    pub(super) static ONE_TURN_SETTLED: std::cell::Cell<bool>;
+    outcome
+        .map(|value| Closed { value, exit, settled })
+        .map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
 }
 
 /// One-turn completion also requires a timely zero exit and settled descendants.
@@ -215,53 +265,19 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let session = with_session_child_diagnostics(
+    let closed = session_child(
         spec,
         stop,
         deadline,
         |input, output| async move { before_stop(Box::pin(exchange(input, output)), stop, deadline).await? },
         |_| Some(deadline.min(Instant::now() + ONE_TURN_CLOSE)),
         None,
+        true,
         classify,
-    );
-    let (value, verdict) = one_turn_exit(stop, session).await?;
+    )
+    .await?;
+    let (value, verdict) = closed.verdict(stop);
     verdict.map(|()| value)
-}
-
-/// Run a session helper and judge its child: a zero exit status and settled
-/// descendants within the helper's close budget. The session's own result comes
-/// first; the verdict is separate so a caller can report it after a clean close.
-pub(crate) async fn one_turn_exit<T>(
-    stop: &Stop,
-    session: impl Future<Output = Result<T>>,
-) -> Result<(T, Result<()>)> {
-    ONE_TURN_EXIT
-        .scope(
-            std::cell::Cell::new(None),
-            ONE_TURN_SETTLED.scope(std::cell::Cell::new(false), async {
-                let value = session.await?;
-                let verdict = if stop.is_set() {
-                    Err(Failure::cancelled())
-                } else if !ONE_TURN_SETTLED.with(|settled| settled.get()) {
-                    Err(Failure::protocol(
-                        "The CLI did not exit and settle within the close budget.",
-                    ))
-                } else {
-                    match ONE_TURN_EXIT.with(|exit| exit.get()) {
-                        Some(0) => Ok(()),
-                        Some(_) => Err(Failure::new(
-                            "provider_error",
-                            "The CLI exited unsuccessfully after its answer.",
-                        )),
-                        None => Err(Failure::protocol(
-                            "The CLI ended without an observed exit status.",
-                        )),
-                    }
-                };
-                Ok((value, verdict.map_err(Into::into)))
-            }),
-        )
-        .await
 }
 
 pub(super) async fn wait_for_session_exit<Fut: Future<Output = bool>>(

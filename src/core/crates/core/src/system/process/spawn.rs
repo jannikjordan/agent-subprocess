@@ -11,7 +11,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 use super::TEST_SPAWN_REPLY_DELAY;
 use super::{
-    AUTH_VERIFICATION_UNSAFE, CHECK_RUN_ARGUMENTS, Child, CleanupNotice, GRACE, InputGate, SPAWN_GATE, Spec,
+    AUTH_VERIFICATION_UNSAFE, CHECK_RUN_ARGUMENTS, Child, CleanupNotice, GRACE, InputGate, Spec,
     StartFailure, StdioMode, Stop, before_stop, check_deadline, cleanup_with_notice, sys,
 };
 
@@ -95,9 +95,9 @@ fn request_spawn(
     mode: StdioMode,
     stop: Stop,
     deadline: Instant,
+    gate: Option<InputGate>,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
-    let gate = SPAWN_GATE.try_with(std::cell::Cell::take).ok().flatten();
     let spawner = SPAWNER
         .get()
         .ok_or_else(|| io::Error::other("the spawner is not running"))?;
@@ -109,23 +109,15 @@ fn request_spawn(
     Ok(receiver)
 }
 
-pub(super) async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
-    start_child_in_mode(spec, stop, deadline, StdioMode::Pipes)
-        .await
-        .map_err(|failure| failure.error)
-}
-
-pub(super) async fn start_child_in_mode(
+/// Start a contained child and finish its start-up within the caller's budget.
+/// `gate` is asked on the spawner thread, right before the process starts.
+pub(super) async fn start(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
     mode: StdioMode,
-) -> std::result::Result<Child, StartFailure> {
-    start_child_with_notice(spec, stop, deadline, mode, None).await
-}
-
-pub(super) async fn start_child_with_notice(
-    spec: Spec, stop: &Stop, deadline: Instant, mode: StdioMode, notice: Option<&CleanupNotice<'_>>,
+    notice: Option<&CleanupNotice<'_>>,
+    gate: Option<InputGate>,
 ) -> std::result::Result<Child, StartFailure> {
     let report_spawn = || {
         let primary = if stop.is_set() {
@@ -148,7 +140,7 @@ pub(super) async fn start_child_with_notice(
     }
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
-    let mut child = spawn_contained_with_status(spec, stop, deadline, mode, report_spawn).await?;
+    let mut child = spawn_contained_with_status(spec, stop, deadline, mode, report_spawn, gate).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
@@ -179,6 +171,7 @@ pub(super) async fn spawn_contained_with_status(
     deadline: Instant,
     mode: StdioMode,
     unconfirmed: Option<&(dyn Fn() + Sync)>,
+    gate: Option<InputGate>,
 ) -> std::result::Result<Child, StartFailure> {
     let missing_confirmation = || {
         if mode == StdioMode::GuiAuth {
@@ -194,7 +187,7 @@ pub(super) async fn spawn_contained_with_status(
     let delay = TEST_SPAWN_REPLY_DELAY.try_with(|(label, ready, permit)| {
         (*label == spec.label).then(|| (ready.clone(), permit.clone()))
     }).ok().flatten();
-    let reply = request_spawn(spec, mode, stop.clone(), deadline)
+    let reply = request_spawn(spec, mode, stop.clone(), deadline, gate)
         .map_err(StartFailure::before_spawn)?;
     let spawn = async {
         let result = reply.await;

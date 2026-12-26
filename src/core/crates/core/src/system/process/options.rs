@@ -110,8 +110,6 @@ tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
     pub(crate) static CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
-    /// Asked on the spawner thread, right before the next process starts.
-    pub(crate) static SPAWN_GATE: std::cell::Cell<Option<InputGate>>;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]

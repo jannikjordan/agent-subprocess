@@ -15,8 +15,10 @@ use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute};
 use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE, profile_directory::ProfileDirectory};
 use crate::system::platform::{self, Platform};
 use crate::system::process::{
-    Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
+    Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment,
 };
+#[cfg(test)]
+use crate::system::process::run_child;
 use crate::wire::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
@@ -1058,9 +1060,8 @@ async fn execute(
         let readings = Arc::clone(&admitted_readings);
         Box::new(move || admission.admit(&guard, &mut readings.lock().unwrap()))
     });
-    let exit = crate::system::process::SPAWN_GATE.scope(
-        gate.into(),
-        run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)),
+    let exit = crate::system::process::run_child_gated(
+        invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
     ).await;
     state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
     let exit = exit?;

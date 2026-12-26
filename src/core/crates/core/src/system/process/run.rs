@@ -10,8 +10,8 @@ use tokio::time::Instant;
 #[cfg(test)]
 use super::observe_settlement;
 use super::{
-    CHECK_RUN_ARGUMENTS, Invocation, RecordHandler, Reply, Spec, StdioMode, Stop, cleanup_with_notice, interact,
-    map_argument_size_error, restricted_environment, start_child_with_notice,
+    CHECK_RUN_ARGUMENTS, InputGate, Invocation, RecordHandler, Reply, Spec, StdioMode, Stop, cleanup_with_notice, interact,
+    map_argument_size_error, restricted_environment, start,
 };
 
 /// How the output of a provider process ended.
@@ -69,16 +69,22 @@ pub async fn run_child(
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
 ) -> Result<Exit> {
-    run_child_in(
-        invocation,
-        on_record,
-        stop,
-        deadline,
-        on_started,
-        restricted_environment(),
-        std::convert::identity,
-    )
-    .await
+    run_child_gated(invocation, on_record, stop, deadline, on_started, None).await
+}
+
+/// [`run_child`] whose process only starts if `gate` still agrees.
+pub(crate) async fn run_child_gated(
+    invocation: Invocation<'_>,
+    on_record: &mut RecordHandler<'_>,
+    stop: &Stop,
+    deadline: Instant,
+    on_started: Option<&mut dyn FnMut()>,
+    gate: Option<InputGate>,
+) -> Result<Exit> {
+    Box::pin(run_child_observed(
+        invocation, on_record, stop, deadline, on_started,
+        restricted_environment(), std::convert::identity, None, gate,
+    )).await
 }
 
 pub(super) type CleanupNotice<'a> = dyn Fn(Option<&Failure>, Option<&Exit>) + Sync + 'a;
@@ -94,7 +100,7 @@ pub(crate) async fn run_child_with_settlement(
 ) -> Result<Exit> {
     run_child_observed(
         invocation, on_record, stop, deadline, on_started,
-        restricted_environment(), std::convert::identity, Some(notice),
+        restricted_environment(), std::convert::identity, Some(notice), None,
     ).await
 }
 
@@ -115,7 +121,7 @@ pub(crate) async fn run_child_in<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
 ) -> T {
-    Box::pin(run_child_observed(invocation, on_record, stop, deadline, on_started, env, on_exit, None)).await
+    Box::pin(run_child_observed(invocation, on_record, stop, deadline, on_started, env, on_exit, None, None)).await
 }
 
 async fn run_child_observed<T>(
@@ -127,6 +133,7 @@ async fn run_child_observed<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
     notice: Option<&CleanupNotice<'_>>,
+    gate: Option<InputGate>,
 ) -> T {
     let spec = Spec {
         argv: invocation.argv.to_vec(),
@@ -134,7 +141,7 @@ async fn run_child_observed<T>(
         env,
         label: invocation.label,
     };
-    let mut child = match start_child_with_notice(spec, stop, deadline, StdioMode::Pipes, notice).await.map_err(|failure| failure.error) {
+    let mut child = match start(spec, stop, deadline, StdioMode::Pipes, notice, gate).await.map_err(|failure| failure.error) {
         Ok(child) => child,
         Err(error) => {
             // Unix can report execve failures after a contained child was
