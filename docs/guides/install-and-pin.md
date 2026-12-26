@@ -73,14 +73,14 @@ python -m pip install "git+https://github.com/jannikjordan/agent-subprocess.git@
    | With `sdks/python/`, such as `v0.4.0` to `v0.17.0` | `sdks/python` | `core` |
    | With `src/sdks/python/`, all later releases | `src/sdks/python` | `src/core` |
 
-   For example, with the older folders:
+   For example:
 
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.17.0
-python -m pip install ./sdks/python
-cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
+git checkout v0.18.0
+python -m pip install ./src/sdks/python
+cargo build --release --locked --manifest-path src/core/Cargo.toml -p agent-subprocess-core
 ```
 
 3. Set `AGENT_SUBPROCESS_CORE_PATH` to the absolute path of
