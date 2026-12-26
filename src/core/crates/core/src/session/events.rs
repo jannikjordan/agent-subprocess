@@ -289,12 +289,18 @@ mod tests {
     /// can show that any control but a close fails the start.
     #[tokio::test]
     async fn only_a_close_ends_a_session_before_its_cli_runs() {
-        let (events, _received) = ProviderEvents::for_test();
         let unexpected = || Failure::new("core_error", "Synthetic unexpected control.");
-        let interrupted = events.closed_before_spawn(Some(Control::Interrupt(1)), unexpected());
-        assert!(interrupted.await.is_err());
         for command in [Some(Control::Close), None] {
-            assert!(events.closed_before_spawn(command, unexpected()).await.is_ok());
+            let (events, mut received) = ProviderEvents::for_test();
+            events.closed_before_spawn(command, unexpected()).await.unwrap();
+            assert!(matches!(received.try_recv(), Ok(ProviderEvent::InputClosed)));
         }
+        let (events, mut received) = ProviderEvents::for_test();
+        let failed = events.closed_before_spawn(Some(Control::Interrupt(1)), unexpected());
+        let Err(crate::base::failure::Error::Fail(failure)) = failed.await else {
+            panic!("an unexpected control has to fail the start");
+        };
+        assert_eq!((failure.code, failure.message), ("core_error", unexpected().message));
+        assert!(received.try_recv().is_err());
     }
 }
