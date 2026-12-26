@@ -1,0 +1,301 @@
+//! What the CLI's messages do to the turn.
+
+use super::*;
+
+impl<'a> Connection<'a> {
+    pub(super) async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
+        if !self.drifted()
+            && let Err(error) = self.observe_settings(&message)
+        {
+            self.events.send(ProviderEvent::Failed(error)).await?;
+            #[cfg(debug_assertions)]
+            if let Some(dir) = crate::base::hooks::exit_gate_directory("codex-turn-write") {
+                let _ = crate::base::hooks::touch(&dir.join("revoked"));
+            }
+            if let Some(turn) = turn {
+                for early in std::mem::take(&mut turn.early) {
+                    if matches!(early, Message::Request { .. }) {
+                        self.handle_confirmed(early, None).await?;
+                    } else {
+                        turn.early.push(early);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.drifted() && matches!(message, Message::Request { .. }) {
+            return self.handle_confirmed(message, None).await;
+        }
+        if let Some(turn) = turn.as_deref_mut().filter(|turn| turn.start.is_some()) {
+            let early = match &message {
+                Message::Request {
+                    method,
+                    params: Some(params),
+                    id,
+                } if params["threadId"] == self.thread => {
+                    Some(params.to_string().len() + method.len() + id.to_json().to_string().len())
+                }
+                Message::Notification {
+                    method,
+                    params: Some(params),
+                } if params["threadId"] == self.thread
+                    && !matches!(
+                        method.as_str(),
+                        "thread/name/updated" | SETTINGS_UPDATED | reviews::WARNING
+                    )
+                    && reviews::Phase::from_method(method).is_none_or(|phase| {
+                        self.settings.mode == PermissionMode::AutoReview
+                            && phase.keep_early(params, &turn.early)
+                    }) =>
+                {
+                    Some(params.to_string().len() + method.len())
+                }
+                _ => None,
+            };
+            if let Some(bytes) = early {
+                turn.early_bytes += bytes;
+                if turn.early_bytes > 2 * 1024 * 1024 || turn.early.len() == 32 {
+                    return Err(
+                        Failure::protocol("Too many Codex events before turn start.").into(),
+                    );
+                }
+                turn.early.push(message);
+                return Ok(());
+            }
+        }
+        self.handle_confirmed(message, turn.as_deref_mut()).await?;
+        if let Some(turn) = turn.filter(|turn| turn.start.is_none()) {
+            if let Some(native) = turn.native.as_deref() {
+                self.root_starts(native, turn.id);
+            }
+            for message in std::mem::take(&mut turn.early) {
+                self.handle_confirmed(message, Some(turn)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_idle_usage(&mut self, method: &str, params: &Value) {
+        if let Some(resume) = self.resume_usage.as_mut() {
+            resume.observe(method, params);
+        } else if !self.configured
+            && params["threadId"] == self.thread
+            && method == "thread/tokenUsage/updated"
+            && let Some(native) = usage_turn_id(params)
+        {
+            // Startup RPCs can read the replay before the session is ready.
+            self.interactive_usage.late(native, Totals::app_server(params));
+        }
+    }
+
+    async fn interactive_sample(&mut self, turn: Option<&Turn>, params: &Value) -> Result<()> {
+        let Some(native) = usage_turn_id(params) else {
+            return Ok(());
+        };
+        let total = Totals::app_server(params);
+        let active = turn.filter(|turn| !turn.ended());
+        if let Some(turn) = active.filter(|turn| turn.matches(params)) {
+            let summary = self.interactive_usage.sample(total);
+            self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        } else if let Some((id, summary)) = self.interactive_usage.late(native, total) {
+            let mut data = events::usage(&params["tokenUsage"]["total"]);
+            if let Some(summary) = summary {
+                data["usage_summary"] = json!(summary);
+            }
+            self.events.send(ProviderEvent::LateUsage(id, data)).await?;
+        } else if let Some(turn) = active {
+            let summary = self.interactive_usage.summary(false);
+            self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
+        match message {
+            Message::Request { id, method, params } => {
+                self.server_request(id, &method, params.unwrap_or(Value::Null), turn.as_deref())
+                    .await
+            }
+            Message::Response { id, result }
+                if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
+            {
+                name_ack(&result)?;
+                let rename = self.rename.take().expect("matching rename");
+                let title = self.update_title(json!(rename.title.trim()), true);
+                self.events
+                    .send(ProviderEvent::TitleResult(Ok(title)))
+                    .await?;
+                Ok(())
+            }
+            Message::Error { id, error }
+                if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
+            {
+                self.rename = None;
+                self.events
+                    .send(ProviderEvent::TitleResult(Err(remote_failure(
+                        &error, None,
+                    ))))
+                    .await?;
+                Ok(())
+            }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if params["threadId"] == self.thread => {
+                self.observe_spawn(&method, &params, None).await?;
+                match method.as_str() {
+                    SETTINGS_UPDATED => {}
+                    reviews::WARNING
+                        if self.settings.mode == PermissionMode::AutoReview && !self.drifted() =>
+                    {
+                        if let Some(data) = reviews::warning(&params) {
+                            self.events
+                                .send(ProviderEvent::SessionEvent("notice", data))
+                                .await?;
+                        }
+                    }
+                    "serverRequest/resolved" => self.resolved(&params).await?,
+                    "thread/name/updated"
+                        if params["threadName"].is_null() || params["threadName"].is_string() =>
+                    {
+                        let title = params["threadName"].clone();
+                        // The notification following a successful setter confirms the same name.
+                        if title != self.title {
+                            let data = self.update_title(title, false);
+                            self.events
+                                .send(ProviderEvent::SessionEvent("title", data))
+                                .await?;
+                        }
+                    }
+                    _ => {
+                        let interactive_sample = !self.configured && method == "thread/tokenUsage/updated";
+                        if interactive_sample && !self.drifted() {
+                            self.interactive_sample(turn.as_deref(), &params).await?;
+                        }
+                        if let Some(turn) = turn {
+                            self.turn_notification(turn, &method, params).await?;
+                        } else if !interactive_sample {
+                            self.observe_idle_usage(&method, &params);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if self.tracks_agents() && params["threadId"].is_string() => {
+                self.child_notification(method, params).await
+            }
+            Message::Notification { .. } => Ok(()),
+            Message::Response { id, .. } | Message::Error { id, .. }
+                if self.agents.interrupts.remove(&id) =>
+            {
+                Ok(())
+            }
+            message => {
+                let turn = turn.ok_or_else(unexpected_response)?;
+                turn.receive(message)
+            }
+        }
+    }
+
+    async fn turn_notification(
+        &mut self,
+        turn: &mut Turn,
+        method: &str,
+        params: Value,
+    ) -> Result<()> {
+        if self.configured
+            && turn.answer.is_none()
+            && let Some(native) = turn.native.as_deref()
+        {
+            turn.answer = Some(answer::Answer::new(
+                &self.thread,
+                native,
+                self.answer_deltas,
+            )?);
+        }
+        if self.configured && turn.ended() {
+            return turn.ended_notification(method, &params, self.events).await;
+        }
+        if method == "thread/tokenUsage/updated" {
+            turn.observe_usage(&params, self.events).await?;
+        }
+        if method == "turn/completed" {
+            if turn.native.as_deref() != Some(turn_id(&params)?) {
+                return Ok(());
+            }
+            let outcome = turn_outcome(&params)?;
+            // Interactive turns keep their first outcome while an interrupt is pending.
+            if turn.ended() {
+                return Ok(());
+            }
+            if self.configured && outcome == "completed" {
+                turn.check_success(&params["turn"]["error"])?;
+                if let Some(summary) = turn.usage.as_mut().and_then(ThreadUsage::complete) {
+                    self.events.send(ProviderEvent::RunUsage(summary)).await?;
+                }
+            }
+            turn.outcome = Some(outcome);
+            self.events.stop_grants(turn.id);
+            if !self.configured {
+                let completed = outcome == "completed" && params["turn"]["error"].is_null();
+                let summary = self.interactive_usage.summary(completed);
+                self.interactive_usage.finish(
+                    turn.id, turn.native.clone().expect("matching turn"), completed,
+                );
+                self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+            }
+            if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
+                answer.complete(turn.id, self.events).await?;
+            }
+            // One-turn results carry only failures the adapter reports, so a configured
+            // failed outcome is classified here and reported after the bare outcome.
+            if self.configured && outcome == "failed" {
+                turn.failure = Some(
+                    turn_failure(&params["turn"]["error"])
+                        .or_else(|| turn.failure.take())
+                        .unwrap_or_else(|| {
+                            Failure::new("provider_error", "Codex reported a failed turn.")
+                        }),
+                );
+            }
+        } else if self.configured && method == "error" {
+            // A retried error does not end the turn; a final one explains the failure.
+            turn.observe_error(&params)?;
+        } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
+            if self.settings.mode == PermissionMode::AutoReview
+                && let Some(phase) = reviews::Phase::from_method(method)
+            {
+                if let Some(event) = turn
+                    .reviews
+                    .project(self.generation, turn.id, phase, &params)
+                {
+                    self.events.send(event).await?;
+                }
+                return Ok(());
+            }
+            if let Some(answer) = turn.answer.as_mut()
+                && answer
+                    .notification(turn.id, method, &params, self.events, false)
+                    .await?
+            {
+                return Ok(());
+            }
+            if !self.configured
+                && matches!(method, "item/started" | "item/completed")
+                && params["item"]["type"] == "contextCompaction"
+            {
+                self.interactive_usage.ambiguous();
+                self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
+            }
+            self.patch_notification(&mut turn.patches, None, method, &params)
+                .await?;
+            turn.events
+                .notification(turn.id, method, &params, self.events)
+                .await?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,147 @@
+//! The title of a session and its rename.
+
+use super::*;
+
+pub(super) struct Rename {
+    pub(super) title: String,
+    pub(super) prompt_id: String,
+    pub(super) deadline: Instant,
+    pub(super) notified: bool,
+}
+
+pub(super) fn valid_title(title: &str) -> bool {
+    !title.is_empty()
+        && title == title.trim()
+        && title.len() <= super::session_events::TEXT
+        && !title.chars().any(char::is_control)
+}
+
+pub(super) fn rename_unavailable() -> Failure {
+    Failure::new(
+        "unsupported_operation",
+        "Claude did not advertise a local rename command.",
+    )
+}
+
+pub(super) fn invalid_title() -> Failure {
+    Failure::new(
+        "invalid_request",
+        "Choose a nonempty single-line Claude session title.",
+    )
+}
+
+impl<'a> Connection<'a> {
+    pub(super) fn observe_commands(&mut self, frame: &Value) {
+        let id = frame["session_id"].as_str().filter(|id| is_session_id(id));
+        let builtin = codec::supports_rename(&frame["commands"]);
+        if self.attested {
+            if id.is_some() && id == self.native_id.as_deref() {
+                self.rename_builtin &= builtin;
+            }
+        } else {
+            // Reconcile the latest list at attestation and retain any conflict.
+            let consistent = self
+                .pending_commands
+                .as_ref()
+                .is_none_or(|(previous, builtin)| previous.as_deref() == id && *builtin);
+            self.pending_commands = Some((id.map(str::to_owned), builtin && consistent));
+        }
+    }
+
+    pub(super) fn observe_title(&mut self, frame: &Value) {
+        let Ok(id) = codec::id(&frame["uuid"]) else {
+            return;
+        };
+        if self.rename_notice_ids.contains(id) {
+            return;
+        }
+        let can_record = self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        if can_record {
+            self.rename_notice_ids.insert(id.to_owned());
+        }
+        // A full history cannot vouch for a later notice.
+        self.rename_builtin &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        if let Some(rename) = &mut self.rename
+            && codec::prompt_match(frame, &rename.prompt_id) != Some(false)
+        {
+            rename.notified = can_record && frame["title"] == rename.title;
+        }
+    }
+
+    pub(super) async fn rename(&mut self, title: String) -> Result<()> {
+        let failure = if self.turn.is_some() || self.prompt.is_some() {
+            Failure::new(
+                "turn_active",
+                "Wait for the Claude turn to finish before renaming.",
+            )
+        } else if !self.attested || self.verification.is_some() {
+            Failure::new(
+                "unsupported_operation",
+                "Claude has not attested the session.",
+            )
+        } else if !self.rename_builtin {
+            rename_unavailable()
+        } else if !valid_title(&title) {
+            invalid_title()
+        } else {
+            self.queue_input(
+                Input::Rename(title),
+                hook_label!("claude-rename-store"),
+                hook_label!("claude-title"),
+            );
+            return Ok(());
+        };
+        self.events
+            .send(ProviderEvent::TitleResult(Err(failure)))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn finish_rename(&mut self, frame: &Value) -> Result<()> {
+        let Ok(id) = codec::id(&frame["uuid"]) else {
+            return Ok(());
+        };
+        if frame["session_id"].as_str() != self.native_id.as_deref()
+            || frame
+                .get("local_command")
+                .is_some_and(|name| !matches!(name.as_str(), Some("rename" | "/rename")))
+        {
+            return Ok(());
+        }
+        let rename = self.rename.as_ref().expect("pending rename");
+        let confirmed = rename.notified
+            && frame["subtype"] == "success"
+            && frame["is_error"] == false
+            && frame["result"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("Session renamed to: "))
+                == Some(&rename.title);
+        let local =
+            frame["duration_api_ms"].as_u64() == Some(0) && frame["num_turns"].as_u64() == Some(0);
+        match codec::prompt_match(frame, &rename.prompt_id) {
+            Some(false) => return Ok(()),
+            Some(true) if !local => return Err(codec::invalid().into()),
+            Some(true) => {}
+            // Older versions can confirm a title with both native signals.
+            // A refusal without an input echo leaves the stream fenced.
+            None if !(confirmed && local && frame["origin"].is_null()) => return Ok(()),
+            None => {}
+        }
+        let rename = self.rename.take().expect("pending rename");
+        self.result_ids.insert(id.to_owned());
+        let outcome = if confirmed {
+            let data = json!({"title":rename.title,"title_source":"set"});
+            self.title = Some(rename.title);
+            Ok(data)
+        } else {
+            Err(Failure::new(
+                "provider_error",
+                "Claude did not confirm the title change.",
+            ))
+        };
+        self.events
+            .send(ProviderEvent::TitleResult(outcome))
+            .await?;
+        Ok(())
+    }
+}
