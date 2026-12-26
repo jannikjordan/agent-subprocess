@@ -196,6 +196,10 @@ pub(super) async fn write_guarded(
     Ok(())
 }
 
+fn pipe_closed() -> Failure {
+    Failure::protocol("The held prompt's pipe closed.")
+}
+
 fn is_blank(record: &[u8]) -> bool {
     record.iter().all(u8::is_ascii_whitespace)
 }
@@ -296,11 +300,11 @@ fn handle_record(
             }
             Reply::SendGuarded(data, gate, delivered) => {
                 replies.send(Input::Guarded(data, gate, delivered))
-                    .map_err(|_| Failure::protocol("The held prompt's pipe closed."))?;
+                    .map_err(|_| pipe_closed())?;
             }
             Reply::Prepare(prepared, delivered) => {
                 replies.send(Input::Prepared(prepared, delivered))
-                    .map_err(|_| Failure::protocol("The held prompt's pipe closed."))?;
+                    .map_err(|_| pipe_closed())?;
             }
             Reply::Close => {
                 let _ = replies.send(Input::Close);

@@ -645,11 +645,11 @@ pub(crate) async fn run(
         }
         let route = crate::providers::RunLaunch::select(&request, consent)?;
         if !crate::rules::evidence::configured(request.provider, crate::run::operation::check_platform()?) {
-            return Err(Failure::new("unsupported_setting", crate::rules::evidence::CONFIGURED_UNAVAILABLE));
+            return Err(Failure::unsupported(crate::rules::evidence::CONFIGURED_UNAVAILABLE));
         }
         if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
         if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
-            return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
+            return Err(Failure::invalid_request("Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
         }
         crate::run::operation::check_executable(request.executable.as_deref())?;
         // This happens before adapter preparation, including help/version and account probes.

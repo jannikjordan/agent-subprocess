@@ -13,6 +13,10 @@ pub(crate) fn unsupported(message: impl Into<String>) -> Failure {
     Failure::new("limit_unsupported", message).with_remedy(REMEDY)
 }
 
+pub(crate) fn app_tools_conflict() -> Failure {
+    unsupported("Claude app_tools cannot be combined with max_turns.")
+}
+
 /// Add the native cap to a Claude print launch.
 pub(crate) fn add_to_launch(launch: &mut Launch, max_turns: i32) {
     launch.args.extend([FLAG.to_owned(), max_turns.to_string()]);
@@ -21,7 +25,7 @@ pub(crate) fn add_to_launch(launch: &mut Launch, max_turns: i32) {
 /// Check the request shape and packaged live evidence before probing a CLI.
 pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failure> {
     if request.permissions == "app_tools" || request.app_tools.is_some() {
-        return Err(unsupported("Claude app_tools cannot be combined with max_turns."));
+        return Err(app_tools_conflict());
     }
     let route = RunRoute {
         provider: request.provider,

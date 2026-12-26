@@ -156,7 +156,7 @@ pub(crate) async fn plist_json(
 ) -> std::result::Result<Vec<u8>, Failure> {
     use crate::system::process::{self, Invocation, RecordMode, Reply};
 
-    let failed = || Failure::new("core_error", "The preferences could not be read.");
+    let failed = Failure::preferences_unreadable;
     let argv = ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", "-"].map(Into::into);
     let mut json = Vec::new();
     let exit = process::run_child_in(

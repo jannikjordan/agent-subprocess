@@ -1,6 +1,7 @@
 //! What the CLI's messages do to the turn.
 
 use super::*;
+use crate::providers::turn_failed;
 
 impl<'a> Connection<'a> {
     pub(super) async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
@@ -256,9 +257,7 @@ impl<'a> Connection<'a> {
                 turn.failure = Some(
                     turn_failure(&params["turn"]["error"])
                         .or_else(|| turn.failure.take())
-                        .unwrap_or_else(|| {
-                            Failure::new("provider_error", "Codex reported a failed turn.")
-                        }),
+                        .unwrap_or_else(turn_failed),
                 );
             }
         } else if self.configured && method == "error" {

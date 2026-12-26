@@ -8,6 +8,17 @@ use crate::providers::{Permission, is_session_id};
 use crate::run::reports::Output as ReportOutput;
 use serde_json::{Map, Value};
 
+pub(crate) fn turn_failed() -> Failure {
+    Failure::new("provider_error", "Codex reported a failed turn.")
+}
+
+pub(crate) fn foreign_tool() -> Failure {
+    Failure::new(
+        "permission_denied",
+        "Codex used a tool outside the requested profile.",
+    )
+}
+
 impl Decoder {
     /// Take over what the App Server turn of an image run reported.
     pub(crate) fn codex_turn(&mut self, update: TurnUpdate) -> Result<Decoded, Failure> {
@@ -198,7 +209,7 @@ impl Decoder {
         }
         if self.error.is_none() {
             self.error = Some(self.hint.clone().unwrap_or_else(|| {
-                Failure::new("provider_error", "Codex reported a failed turn.")
+                turn_failed()
             }));
         }
         Ok(())
@@ -215,10 +226,7 @@ impl Decoder {
             Some("todo_list") => Ok(Some("plan")),
             Some("agent_message" | "reasoning" | "error") => Ok(None),
             Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => {
-                Err(Failure::new(
-                    "permission_denied",
-                    "Codex used a tool outside the requested profile.",
-                ))
+                Err(foreign_tool())
             }
             _ => Ok(None),
         }

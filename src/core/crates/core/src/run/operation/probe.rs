@@ -351,7 +351,7 @@ async fn account_info(
     deadline: Instant,
 ) -> Result<()> {
     if let Some(problem) = installation.problem.clone() {
-        return Err(Failure::new("unsupported_setting", problem).into());
+        return Err(Failure::unsupported(problem).into());
     }
     let usage = include_usage
         && installation

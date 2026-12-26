@@ -127,10 +127,7 @@ impl<'a> Session<'a> {
                 if self.request.approval_policy.is_some()
                     && !crate::rules::run_rules::POLICY_MODES.contains(&mode)
                 {
-                    return Err(Failure::new(
-                        "unsupported_setting",
-                        crate::rules::run_rules::POLICY_ELEVATED,
-                    ));
+                    return Err(Failure::unsupported(crate::rules::run_rules::POLICY_ELEVATED));
                 }
                 validate_mode(self.id.provider, mode, acknowledged)?;
                 require_mode_mapping(mode, self.permission_modes)?;

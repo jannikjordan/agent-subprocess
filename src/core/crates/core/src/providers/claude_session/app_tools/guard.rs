@@ -8,7 +8,7 @@ use super::relay::Relay;
 use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, app_failure, carries_turn,
     check_mode, check_provenance, codec, configured, mismatch, same_names, server, server_error,
-    status_limit, status_matches, unsupported,
+    startup_unattested, status_limit, status_matches,
 };
 use crate::base::failure::{Failure, Result};
 use crate::system::platform;
@@ -137,9 +137,7 @@ impl<'a> Guard<'a> {
         let now = Instant::now();
         match self.phase {
             Phase::Starting if now >= self.startup => {
-                return Err(unsupported(
-                    "Claude did not attest app_tools before the startup deadline.",
-                )
+                return Err(startup_unattested()
                 .into());
             }
             Phase::Prompted(by) if now >= by && !self.revoked => {
@@ -172,7 +170,7 @@ impl<'a> Guard<'a> {
             return Ok(());
         }
         Err(if !self.prompt_sent() {
-            unsupported("Claude did not return the required app_tools control reply.")
+            Failure::unsupported("Claude did not return the required app_tools control reply.")
         } else if self.deadline.is_some_and(|by| Instant::now() >= by) {
             Failure::timeout()
         } else if lost {

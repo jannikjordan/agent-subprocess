@@ -155,8 +155,7 @@ impl SchemaRun {
                 .stderr
                 .starts_with("Error: --json-schema is not a valid JSON Schema")
         {
-            return Err(Failure::new(
-                "unsupported_setting",
+            return Err(Failure::unsupported(
                 "Claude rejected output_schema. Use a schema accepted by --json-schema.",
             ));
         }

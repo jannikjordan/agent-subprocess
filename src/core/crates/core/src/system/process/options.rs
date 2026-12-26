@@ -89,10 +89,7 @@ impl Spec {
 }
 
 pub(super) fn argument_size_failure() -> Failure {
-    Failure::new(
-        "invalid_request",
-        "The provider launch arguments and environment exceed a host limit.",
-    )
+    Failure::invalid_request("The provider launch arguments and environment exceed a host limit.")
 }
 
 /// Keep an argument-size refusal from looking like a retryable discovery error.

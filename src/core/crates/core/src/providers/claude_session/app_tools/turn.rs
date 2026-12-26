@@ -58,7 +58,7 @@ impl Control {
                 )
                 .into());
             }
-            return Err(unsupported(
+            return Err(Failure::unsupported(
                 "Claude rejected the app_tools startup or inventory control request.",
             )
             .into());
@@ -98,9 +98,7 @@ impl Turn<'_> {
         loop {
             // An attested prompt still has to start before the startup deadline.
             if receipt.is_some() && Instant::now() >= startup {
-                return Err(unsupported(
-                    "Claude did not attest app_tools before the startup deadline.",
-                )
+                return Err(startup_unattested()
                 .into());
             }
             if let Some(request) = self.guard.tick(self.replies.is_closed())? {

@@ -74,10 +74,7 @@ pub(crate) fn refusal(provider: Provider, reason: Refusal) -> Failure {
             "uses an unverified profile or configuration source. Use a setup without that source or a clean run."
         }
     };
-    Failure::new(
-        "unsupported_setting",
-        format!("{name} user configuration {message}"),
-    )
+    Failure::unsupported(format!("{name} user configuration {message}"))
 }
 
 pub(crate) fn risky(provider: Provider, source: Source, key: &str) -> Failure {
@@ -85,8 +82,7 @@ pub(crate) fn risky(provider: Provider, source: Source, key: &str) -> Failure {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
     };
-    Failure::new(
-        "unsupported_setting",
+    Failure::unsupported(
         format!(
             "{name} user configuration contains unsupported {key} in {} settings. Remove that setting from this setup or use a clean run; the library will not change your files.",
             source.name()

@@ -100,8 +100,7 @@ impl<'a> Connection<'a> {
         attest_requirements(&requirements).map_err(AttestationRefusal::failure)?;
         let command_requirements_allow = command_requirements_allow(&requirements);
         if server.configured && !command_requirements_allow {
-            return Err(Failure::new(
-                "unsupported_setting",
+            return Err(Failure::unsupported(
                 "Codex requirements enable approval scopes that configured runs cannot verify.",
             )
             .into());
@@ -167,10 +166,7 @@ impl<'a> Connection<'a> {
             && (opened["thread"]["ephemeral"] != true
                 || opened["thread"].get("path") != Some(&Value::Null))
         {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex did not attest an ephemeral thread.",
-            )
+            return Err(Failure::unsupported("Codex did not attest an ephemeral thread.")
             .with_reason("session_retention_mismatch")
             .into());
         }
@@ -222,10 +218,7 @@ impl<'a> Connection<'a> {
             && request.selection.model.is_some()
             && request.selection.model != effective.model
         {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex reported a different effective model.",
-            )
+            return Err(Failure::unsupported("Codex reported a different effective model.")
             .with_reason("model_mismatch")
             .into());
         }
@@ -233,18 +226,12 @@ impl<'a> Connection<'a> {
             && request.selection.effort.is_some()
             && request.selection.effort != effective.effort
         {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex reported a different effective effort.",
-            )
+            return Err(Failure::unsupported("Codex reported a different effective effort.")
             .with_reason("effort_mismatch")
             .into());
         }
         if request.generation > 1 && request.selection != effective {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex changed the model or effort during reopen.",
-            )
+            return Err(Failure::unsupported("Codex changed the model or effort during reopen.")
             .into());
         }
         connection.model = json!(effective.model);
@@ -254,8 +241,7 @@ impl<'a> Connection<'a> {
         connection.command_scope_visible = command_requirements_allow && experimental;
         if server.configured && !experimental {
             let [major, minor, patch] = crate::install::compat::CODEX_CONFIGURED_MINIMUM;
-            return Err(Failure::new(
-                "unsupported_setting",
+            return Err(Failure::unsupported(
                 format!(
                     "Codex {CONFIGURED_FEATURE} requires experimentalApi on app-server. Use a compatible Codex CLI {major}.{minor}.{patch} or newer.",
                 ),
@@ -351,7 +337,7 @@ impl<'a> Connection<'a> {
             } else {
                 "Codex workspace trust is required."
             };
-            Failure::new("unsupported_setting", message).with_reason("workspace_untrusted")
+            Failure::unsupported(message).with_reason("workspace_untrusted")
         })?;
         Ok(sqlite_home)
     }

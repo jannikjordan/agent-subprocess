@@ -115,7 +115,7 @@ pub(crate) async fn prepare(
 
     let installation = discovered.map_err(Error::into_failure)?;
     if let Some(problem) = installation.problem {
-        return Err(Failure::new("unsupported_setting", problem));
+        return Err(Failure::unsupported(problem));
     }
     if let Some(policy) = &policy {
         policy

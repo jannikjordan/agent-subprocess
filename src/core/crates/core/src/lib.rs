@@ -252,7 +252,7 @@ async fn dispatch(
             let failure = if scoped {
                 base::failure::Failure::invalid_frame()
             } else {
-                base::failure::Failure::new("invalid_request", "The request frame is invalid.")
+                base::failure::Failure::unreadable_frame()
             };
             writer.finish_run(wire::protocol::failed_result(&run_id, provider, &failure));
         }

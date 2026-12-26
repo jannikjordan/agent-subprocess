@@ -87,7 +87,7 @@ pub(crate) fn native_tool_failure(
     let configured = permissions == "user_cli";
     let resume = retention == "resume";
     let invalid = || {
-        Failure::new("invalid_request", table::NATIVE_INVALID).with_native_tool(
+        Failure::invalid_request(table::NATIVE_INVALID).with_native_tool(
             "native_tools",
             "invalid",
             table::NATIVE_INVALID_REMEDY,
@@ -120,7 +120,7 @@ pub(crate) fn native_tool_failure(
                 .is_some_and(|path| !path.is_empty() && !path.contains('\0')))
     {
         return Some(
-            Failure::new("invalid_request", table::NATIVE_ARTIFACT_DIR).with_native_tool(
+            Failure::invalid_request(table::NATIVE_ARTIFACT_DIR).with_native_tool(
                 "image_generation",
                 "invalid",
                 table::NATIVE_ARTIFACT_REMEDY,
@@ -155,7 +155,7 @@ pub(crate) fn native_tool_failure(
         ("unverified", table::NATIVE_UNVERIFIED, table::NATIVE_REMEDY)
     };
     Some(
-        Failure::new("unsupported_setting", format!("{message} {remedy}"))
+        Failure::unsupported(format!("{message} {remedy}"))
             .with_native_tool(tool, reason, remedy),
     )
 }
@@ -257,7 +257,7 @@ pub(crate) fn feature_label(name: &str) -> &'static str {
 
 /// A selection failure whose safe wording comes from the schema table.
 pub(crate) fn validation_failure(name: &str) -> Failure {
-    Failure::new("invalid_request", label(table::VALIDATION_MESSAGES, name))
+    Failure::invalid_request(label(table::VALIDATION_MESSAGES, name))
 }
 
 /// A safe selector-domain error, with no supplied value in the message.

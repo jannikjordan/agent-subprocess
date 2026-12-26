@@ -126,10 +126,7 @@ impl PermissionMode {
             "plan" => Ok(Self::Plan),
             "auto_review" => Ok(Self::AutoReview),
             "full_access" => Ok(Self::FullAccess),
-            _ => Err(Failure::new(
-                "unsupported_setting",
-                "Unsupported Codex approval mode.",
-            )),
+            _ => Err(Failure::unsupported("Unsupported Codex approval mode.")),
         }
     }
 

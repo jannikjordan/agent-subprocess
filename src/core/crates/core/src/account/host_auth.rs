@@ -387,8 +387,7 @@ async fn select<'a, T>(
     operation::check_executable(executable)?;
     let candidates = if let Some(argv) = executable {
         if argv.len() != 1 {
-            return Err(Failure::new(
-                "unsupported_setting",
+            return Err(Failure::unsupported(
                 "Authentication requires an executable without argument prefixes.",
             )
             .into());
@@ -417,11 +416,7 @@ async fn select<'a, T>(
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
             {
-                return Err(Failure::new(
-                    "unsupported_setting",
-                    "Windows requires a native .exe provider launcher.",
-                )
-                .into());
+                return Err(Failure::native_launcher_required().into());
             }
             let installation = Installation::new(
                 provider,
@@ -470,10 +465,7 @@ async fn select<'a, T>(
         crate::system::process::settle_orphans(deadline).await?;
     }
     Err(first.unwrap_or_else(|| {
-        Failure::new(
-            "cli_missing",
-            "Install the requested official provider CLI.",
-        )
+        Failure::cli_missing()
         .into()
     }))
 }
@@ -496,7 +488,7 @@ pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
 
 pub(crate) fn legacy_failure(error: Failure) -> Failure {
     if matches!(error.code, "cli_too_old" | "auth_check_failed") {
-        Failure::new("unsupported_setting", error.message)
+        Failure::unsupported(error.message)
     } else {
         error
     }

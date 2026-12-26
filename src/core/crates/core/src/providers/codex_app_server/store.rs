@@ -12,10 +12,7 @@ pub(super) fn verify_sqlite_home(
     codex_home: &Path,
 ) -> Result<(), Failure> {
     let refused = || {
-        Failure::new(
-            "unsupported_setting",
-            "Codex SQLite home must resolve inside its claimed session store.",
-        )
+        Failure::unsupported("Codex SQLite home must resolve inside its claimed session store.")
     };
     // Managed requirements replace the configured value before Codex checks the
     // launch environment, which is already filtered by the core.

@@ -245,7 +245,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
         .transpose()?;
     let console = if terminal {
         let console = Console::open(true).map_err(|_| {
-            Failure::new("unsupported_setting", "The caller has no Windows console.")
+            Failure::unsupported("The caller has no Windows console.")
         })?;
         // SAFETY: handlers are process-local. Clearing the inheritable ignore
         // bit lets Claude receive Ctrl+C while the core keeps owning cleanup.

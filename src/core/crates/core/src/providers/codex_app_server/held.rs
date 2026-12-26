@@ -14,7 +14,7 @@ use crate::base::failure::{Error, Failure};
 use crate::rules::model_catalog::CodexCatalog;
 use crate::run::operation::{MAX_ANSWER_BYTES, check_answer_bytes};
 use crate::system::process::{Reply, Stop, check_deadline};
-use crate::providers::CodexTurnAnswer;
+use crate::providers::{CodexTurnAnswer, foreign_tool, other_turn, turn_failed};
 use crate::run::run_usage::{RunUsage, ThreadUsage, Totals};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -153,10 +153,6 @@ pub(crate) struct HeldTurn<R> {
     usage: ThreadUsage,
     /// A final turn error, which explains the outcome that follows it.
     turn_error: Option<Failure>,
-}
-
-fn turn_failed() -> Failure {
-    Failure::new("provider_error", "Codex reported a failed turn.")
 }
 
 impl<R: Route> HeldTurn<R> {
@@ -402,7 +398,7 @@ impl<R: Route> HeldTurn<R> {
         let id = turn_id(value).map_err(Error::into_failure)?;
         match &self.turn {
             Some(turn) if turn == id => {}
-            Some(_) => return Err(Failure::protocol("Codex started another turn.")),
+            Some(_) => return Err(other_turn()),
             None => {
                 self.answer = Some(CodexTurnAnswer::new(&self.thread, id)?);
                 self.turn = Some(id.to_owned());
@@ -454,10 +450,7 @@ impl<R: Route> HeldTurn<R> {
                     ));
                 }
                 _ => {
-                    return Err(Failure::new(
-                        "permission_denied",
-                        "Codex used a tool outside the requested profile.",
-                    ));
+                    return Err(foreign_tool());
                 }
             }
         }
