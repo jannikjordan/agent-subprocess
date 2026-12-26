@@ -100,15 +100,24 @@ impl Cleared {
     }
 }
 
+/// The usage guard of the frame and the route that checks it.
+pub(super) fn usage_guard(request: &RunFrame) -> Result<Option<(&Guard, GuardRoute)>> {
+    request
+        .usage_guard
+        .as_ref()
+        .map(|guard| Ok((guard, GuardRoute::select(request.provider).ok_or_else(usage_headroom::unsupported)?)))
+        .transpose()
+}
+
 /// Find the CLI for the run, check its version and, without a guard, its account.
 pub(super) async fn admit<'a>(
-    run: Run<'_>,
+    run: Run<'a>,
     checked: &Checked<'_>,
     prepared: &Prepared<'_>,
-    guard: Option<(&'a Guard, GuardRoute)>,
     state: &mut RunState<'_>,
 ) -> Result<Admitted<'a>> {
     let Run { request, stop, deadline, .. } = run;
+    let guard = usage_guard(request)?;
     let platform = checked.platform();
     let probe = prepared.probe.path();
     let account = account_launch(request.provider, probe)?;

@@ -8,14 +8,13 @@ use crate::providers::{
     config_path, run_launch,
 };
 use crate::rules::evidence::RunOptIn;
-use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute};
 use crate::run::image_input::{self, validator};
 use crate::system::platform::TemporaryDirectory;
 use crate::system::process::{InputGate, Invocation, RecordMode, check_deadline};
 use crate::wire::protocol::RunEvent;
 use std::path::Path;
 
-use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage};
+use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage, usage_guard};
 use super::held::{send_generation, send_images, send_own_usage};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
@@ -62,8 +61,8 @@ pub(super) async fn execute(
             state.writer, stop, deadline,
         )).await;
     }
-    let (mut prepared, guard) = prepare(run, &mut checked, image_route, state).await?;
-    let admitted = admit(run, &checked, &prepared, guard, state).await?;
+    let mut prepared = prepare(run, &mut checked, image_route, state).await?;
+    let admitted = admit(run, &checked, &prepared, state).await?;
     let cleared = admitted.clear(run, &checked, &mut prepared, state).await?;
     Box::pin(exchange(run, &checked, &prepared, cleared, state)).await
 }
@@ -74,7 +73,7 @@ async fn prepare<'a>(
     checked: &mut Checked<'a>,
     image_route: Option<ImageRoute>,
     state: &mut RunState<'_>,
-) -> Result<(Prepared<'a>, Option<(&'a Guard, GuardRoute)>)> {
+) -> Result<Prepared<'a>> {
     let Run { request, stop, deadline, cleanup } = run;
     let selection = match checked.selection() {
         Some(selection) => selection,
@@ -84,10 +83,8 @@ async fn prepare<'a>(
         },
     };
     let (_, session) = selection;
-    let guard = match &request.usage_guard {
-        Some(guard) => Some((guard, GuardRoute::select(request.provider).ok_or_else(usage_headroom::unsupported)?)),
-        None => None,
-    };
+    // A route without a usage check is refused before any image or launch work.
+    usage_guard(request)?;
     let generation = checked.generation().is_some();
     let media = if image_route.is_some() {
         Some(validator::validate(&request.images, generation, checked.cwd(), stop, deadline, cleanup).await?)
@@ -130,7 +127,7 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    Ok((Prepared { session, image_route, media, templates, probe, launch, schema_operand }, guard))
+    Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand })
 }
 
 /// Send the prompt the way the run holds it, and judge how the CLI ended.
