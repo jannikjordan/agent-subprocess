@@ -16,7 +16,7 @@ from _rule_answers import error_fields
 from _rule_public import reduce
 from _rule_values import CASES
 from _scenarios import install_sidecar, write_scenario
-from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core, _protocol_tables
+from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core
 
 _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.12.0"}
 # The request may come in several lines, and ends with the SDK's end of input.
@@ -35,7 +35,9 @@ class FakeCore:
         install_sidecar(fake_core(), self.path, {"stdin": "on_demand", "steps": []}, _OBSERVED)
 
     def script(self, hello: dict, *steps: dict) -> None:
-        """Rewrite what this core answers."""
+        """Rewrite what this core answers and forget what the last one was told."""
+        for name in (_OBSERVED, "challenge.seen"):
+            self.path.with_name(name).unlink(missing_ok=True)
         write_scenario(self.path.with_name(self.path.name + ".scenario.json"),
                        {"stdin": "on_demand", "steps": [{"emit": hello}, *steps]}, _OBSERVED)
 
@@ -89,7 +91,7 @@ def _queries(operation: str):
             key = f"{permissions}|{session}|{resume}"
             yield key, base
             # The app profile has one entry; only its parts can be asked for besides it.
-            names = _APP_PARTS if permissions == "app_tools" else _protocol_tables.DISCOVERY_FEATURES
+            names = _APP_PARTS if permissions == "app_tools" else CASES["queries"]["features"]
             for name in names:
                 yield f"{key}|{name}", dict(base, selected=(name,))
             for tool in ("web_search", "image_generation"):

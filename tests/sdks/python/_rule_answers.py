@@ -4,7 +4,9 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from contextlib import chdir, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,8 +23,11 @@ from agent_subprocess import (
     SessionError,
     SessionRequest,
 )
+from agent_subprocess._core import CoreTransport
 
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
+# How the fake reports a frame its dialogue does not script.
+_OTHER_FRAME = ("expected a frame", "method was")
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
 _KEPT_ENVIRONMENT = ("PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG")
@@ -45,6 +50,34 @@ class Answers:
         return self._numbers[key]
 
 
+# The core operations started by the case that runs, where one asks for them.
+_STARTED: ContextVar[list | None] = ContextVar("started", default=None)
+_start = CoreTransport.__init__
+
+
+def _tracked_start(transport, *args, **kwargs):
+    _start(transport, *args, **kwargs)
+    if (started := _STARTED.get()) is not None:
+        started.append(transport)
+
+
+@contextmanager
+def tracked():
+    """Note every core that starts inside, for `settle`."""
+    token = _STARTED.set([])
+    try:
+        yield
+    finally:
+        _STARTED.reset(token)
+
+
+async def settle() -> None:
+    """Wait for every noted core to exit. Only then is all that it and its
+    provider write on disk, and its scenario free to be rewritten."""
+    async with asyncio.timeout(120):
+        await asyncio.gather(*(core.closed() for core in _STARTED.get()))
+
+
 def _system_settings():
     """Provider settings files of this machine that a configured run reads and no test can move."""
     codex = Path("/private/etc/codex" if sys.platform == "darwin" else "/etc/codex")
@@ -55,6 +88,25 @@ def _system_settings():
         yield codex / "config.toml"
     yield managed / "managed-settings.json"
     yield from sorted((managed / "managed-settings.d").glob("*.json"))
+
+
+def _program_data() -> Path:
+    """The folder Windows names for system wide program data, asked as the core asks it."""
+    import ctypes
+    from ctypes import wintypes
+
+    folder_id = (ctypes.c_byte * 16).from_buffer_copy(
+        uuid.UUID("62ab5d82-fdc1-4dc3-a9dd-070d1d495d97").bytes_le)
+    found = ctypes.c_wchar_p()
+    # KF_FLAG_DONT_VERIFY: the folder need not exist.
+    status = ctypes.windll.shell32.SHGetKnownFolderPath(
+        ctypes.byref(folder_id), wintypes.DWORD(0x4000), None, ctypes.byref(found))
+    try:
+        if status:
+            raise RuntimeError(f"Windows did not name its ProgramData folder (status {status}).")
+        return Path(found.value)
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(found)
 
 
 @contextmanager
@@ -88,7 +140,12 @@ def synthetic_host():
             # Windows expands its ProgramData folder, where Codex reads system settings, from this.
             environment["SystemDrive"] = str(root)
         # Relative paths of a case resolve against the current directory, which must not be a checkout.
-        with patch.dict(os.environ, environment, clear=True), chdir(workspace):
+        with patch.dict(os.environ, environment, clear=True), chdir(workspace), \
+                patch.object(CoreTransport, "__init__", _tracked_start):
+            # The core reads Codex system settings from this folder, past any variable it gets.
+            if sys.platform == "win32" and not _program_data().resolve().is_relative_to(root):
+                raise RuntimeError("The recording needs Windows to name a ProgramData folder inside its test "
+                                   f"folder, where no Codex system settings are. It names {_program_data()}.")
             yield root, workspace, fake
 
 
@@ -102,6 +159,8 @@ class Recorder(StatusQueries):
         self.statuses = Answers()
         self._rows: dict[tuple, int] = {}
         self._resumes = asyncio.Lock()
+        # Cases of two bases can name the same request, which is asked once.
+        self._asked: dict[str, asyncio.Future] = {}
         self._slots: asyncio.Queue = asyncio.Queue()
         for number in range(_SLOTS):
             self._slots.put_nowait(f"slot{number}")
@@ -156,6 +215,13 @@ class Recorder(StatusQueries):
         return result
 
     async def _job(self, ask, provider, base, chosen, every_entry):
+        # The table's own spelling of a request tells two requests apart exactly.
+        key = json.dumps([ask.__name__, provider, {**base, **chosen}, every_entry], sort_keys=True)
+        if key not in self._asked:
+            self._asked[key] = asyncio.ensure_future(self._fresh(ask, provider, base, chosen, every_entry))
+        return await self._asked[key]
+
+    async def _fresh(self, ask, provider, base, chosen, every_entry):
         if "resume_session_id" in chosen:
             # One native session has one writer: two resumes at once would be busy.
             async with self._resumes:
@@ -165,23 +231,30 @@ class Recorder(StatusQueries):
     async def _in_slot(self, ask, provider, base, chosen, every_entry):
         slot = await self._slots.get()
         try:
-            return await ask(slot, provider, base, chosen, every_entry)
+            with tracked():
+                return await ask(slot, provider, base, chosen, every_entry)
         finally:
             self._slots.put_nowait(slot)
 
     def _observed(self, slot: str) -> Path:
         return self.root / f"{slot}.observations.jsonl"
 
-    def _starts(self, slot: str) -> int:
-        """CLI invocations of the last case. A refused run may close a probe early,
-        which the fake notes; only the count of starts is recorded."""
+    async def _observed_case(self, slot: str, answer: list) -> list:
+        """The answer of the last case and how often it invoked a CLI.
+
+        A refused run may close a probe early, which the fake notes. Where the fake
+        got another frame than its dialogue scripts, what followed says nothing about
+        the SDK: every setting had passed, and only that is recorded."""
+        await settle()
         try:
             with open_observations(self._observed(slot)) as log:
-                starts = sum("argv" in json.loads(line) for line in log)
+                entries = [json.loads(line) for line in log]
         except FileNotFoundError:
-            return 0
+            return [*answer, 0]
         self._observed(slot).unlink()
-        return starts
+        if any(entry.get("assertion_failed", "").startswith(_OTHER_FRAME) for entry in entries):
+            answer = ["provider dialogue not scripted"]
+        return [*answer, sum("argv" in entry for entry in entries)]
 
     def add_path(self, path: Path, label: str) -> None:
         """Name one more folder of this run; a folder inside `root` goes first."""
@@ -231,13 +304,14 @@ class Recorder(StatusQueries):
                 answer = await entry(request)
             except Exception as error:
                 answer = self.failure(error)
-            found[name] = [*answer, self._starts(slot)]
+            found[name] = await self._observed_case(slot, answer)
         return self.outcomes.number(_merge(found))
 
     async def _finished(self, session) -> list:
         events = []
         async for event in session.events():
-            events.append([event.kind, event.activity] if event.activity else event.kind)
+            named = [type(event).__name__, event.kind]
+            events.append([*named, event.activity] if event.activity else named)
         return [*self._result(await session.wait()), events]
 
     def _result(self, result) -> list:
@@ -250,14 +324,15 @@ class Recorder(StatusQueries):
             request = SessionRequest(**request_fields(provider, base, chosen, str(self.workspace)))
             session = await client.open_session(request)
         except Exception as error:
-            return self.outcomes.number([*self.failure(error), self._starts(slot)])
+            return self.outcomes.number(await self._observed_case(slot, self.failure(error)))
         events = []
         async for event in session.events():
             if event.kind == "finished":
                 error = event.result.error
-                events.append([event.kind, event.result.status, *(self.scrub(error_fields(error)) if error else [])])
+                events.append([type(event).__name__, event.kind, event.result.status,
+                               *(self.scrub(error_fields(error)) if error else [])])
                 break
-            events.append(event.kind)
+            events.append([type(event).__name__, event.kind])
             if event.kind == "session":
                 await session.close()
                 events.append("closed_by_app")
@@ -265,7 +340,7 @@ class Recorder(StatusQueries):
         # Settles the transport before the observations are read; a failed chat says so again.
         with suppress(SessionError):
             await session.close()
-        return self.outcomes.number(["session", events, self._starts(slot)])
+        return self.outcomes.number(await self._observed_case(slot, ["session", events]))
 
 
 def error_fields(error) -> list:

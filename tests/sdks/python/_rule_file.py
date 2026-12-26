@@ -19,6 +19,7 @@ per entry point where they differ.
 """
 
 import json
+import re
 from itertools import count
 from pathlib import Path
 
@@ -193,6 +194,10 @@ def write(data: dict) -> None:
     parts.append(f'"systems":{spread(data["systems"], 4)}')
     text = "{\n" + ",\n".join(parts) + "\n}\n"
     # The file is public: no folder of the recording machine may reach it.
+    # Nor may the version of the core under test, which changes with every release.
+    manifest = (REPOSITORY / "src" / "core" / "crates" / "core" / "Cargo.toml").read_text("utf-8")
+    if (version := re.search(r'^version = "([^"]+)"', manifest, re.MULTILINE)[1]) in text:
+        raise SystemExit(f"The recording names the core version {version}, which has to be masked.")
     for folder in (str(Path.home()), str(REPOSITORY)):
         if json.dumps(folder)[1:-1] in text:
             raise SystemExit("The recording names a folder of this machine, which has to be replaced first.")

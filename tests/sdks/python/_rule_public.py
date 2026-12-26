@@ -33,4 +33,5 @@ def reduce(recorder, found):
         value = getattr(found, name)
         # An identifier is random, but whether there is one is an answer.
         result[name] = value is not None if name in _IDENTIFIERS else reduce(recorder, value)
-    return result or {"type": type(found).__name__}
+    # The class is what an application matches on, so it is part of the answer.
+    return {"class": type(found).__name__, **result}

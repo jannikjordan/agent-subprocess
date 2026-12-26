@@ -103,7 +103,8 @@ def pair_cases(operation: str):
     """Two settings at once, as (key, row, column, chosen).
 
     A pair listed under `meeting` meets in a rule and takes every value of both.
-    Every other pair takes one refused value of each, which shows the order of the checks.
+    Every other pair takes the values under `refused`, one per check that can
+    refuse a setting, which shows the order of the checks.
     """
     settings = CASES["settings"][operation]
     meeting = {frozenset((first, second)) for first, others in CASES["meeting"][operation].items() for second in others}
@@ -111,7 +112,8 @@ def pair_cases(operation: str):
         if frozenset((first, second)) in meeting:
             left, right = settings[first], settings[second]
         else:
-            left, right = ([settings[name][CASES["refused"][operation].get(name, 0)]] for name in (first, second))
+            left, right = ([settings[name][index] for index in CASES["refused"][operation][name]]
+                           for name in (first, second))
         for row, one in enumerate(left):
             for column, other in enumerate(right):
                 yield f"{first}+{second}", row, column, {first: one, second: other}

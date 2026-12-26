@@ -5,7 +5,7 @@ from operator import attrgetter
 
 from _rule_public import reduce
 from _rule_values import CASES, PROVIDERS, executables
-from agent_subprocess import Client, ProviderInfo, _protocol_tables
+from agent_subprocess import Client, ProviderInfo
 
 # Inventories at once; more of them miss the core's deadlines on a slow machine,
 # which then reports no version.
@@ -82,8 +82,8 @@ def _queries(info, inventory: str):
     """(group, key inside it, keyword arguments) of each query."""
     depth = _depth(inventory)
     table = CASES["queries"]
-    registry = _protocol_tables.DISCOVERY_FEATURES
-    tools = sorted(_protocol_tables.NATIVE_TOOL_NAMES)
+    registry = table["features"]
+    tools = table["tools"]
     grid = table["operation"]
     # A brief inventory is asked for the defaults only.
     permissions_list, sessions, resumes = grid["permissions"], grid["session"], grid["resume"]

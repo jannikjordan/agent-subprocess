@@ -6,23 +6,28 @@ record holds what reached the provider and what the application was told.
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import re
 from pathlib import Path
 
 import test_native_sessions as scripts
-from _rule_answers import error_fields
+from _rule_answers import error_fields, settle, tracked
+from _rule_usage import _codex as usage_dialogue
 from _rule_values import _CLAUDE_ACCOUNT, CASES, CODEX_ACCOUNT, request_fields, values
 from _rule_values import scenario as provider_scenario
 from _scenarios import install_fake, open_observations, write_scenario
 from agent_subprocess import (
     AppToolsConfig,
+    AppToolsServers,
     ApprovalRequest,
     ApprovalResolved,
     Client,
     CommandResult,
     RunRequest,
     SessionRequest,
+    SessionState,
+    SessionFinished,
     TurnFinished,
 )
 from agent_subprocess._models import RunSettingError
@@ -35,12 +40,17 @@ _CLIENT_VERSION = re.compile(r'("agent_subprocess", "version": )"[^"]*"')
 _CORE_TEMP = re.compile(r"""[^"'=]*provider-cli-([a-z]+)-\d+-[0-9a-f]+-\d+""")
 _LONG = re.compile(r"(x{200,}|\\u0001{200,})")
 _APP_ID = "00000000-0000-4000-8000-000000000001"
+# What Claude calls each approval mode in its report.
+_CLAUDE_MODES = {"ask": "manual", "plan": "plan", "accept_edits": "acceptEdits", "auto_review": "auto",
+                 "full_access": "bypassPermissions"}
+# The ids the fixtures name. Any other UUID is one the SDK or the core made up.
+_KNOWN_IDS = frozenset({_APP_ID, scripts.CLAUDE_ID, scripts.CODEX_ID, scripts.CODEX_TURN,
+                        *(text for text in CASES["settings"]["open_session"]["resume_session_id"]
+                          if type(text) is str)})
 # Launches side by side; more of them miss the core's deadlines on a slow machine.
 _LAUNCHES = 6
 # What a script sees when the session ends before it does.
 _LATE = ("stdout closed", '"subtype":"interrupt"')
-# Accepted values of one setting whose launch is recorded; more only repeat it.
-_VALUES_SHOWN = 2
 
 
 def _app_tools(recorder, directory: Path) -> AppToolsConfig:
@@ -133,21 +143,28 @@ def _codex_approvals(workspace: Path, cards: list) -> list:
     return steps
 
 
-def _claude(recorder, mode: str, *turn, prompt: str = "Synthetic.", thread: str = "default") -> dict:
+def _claude(recorder, mode: str, *turn, prompt: str = "Synthetic.", resume: str | None = None) -> dict:
     """A signed-in Claude session; a chat gets its first message from the app."""
-    steps = [scripts.claude_input(prompt, thread), scripts.native("claude.system_init"), *turn,
+    steps = [scripts.claude_input(prompt, resume or "default"), scripts.native("claude.system_init"), *turn,
              scripts.native("claude.result")]
     scenario = scripts.claude_scenario(recorder.workspace, mode, *steps)
     store = str(recorder.root / "home" / ".claude")
     scenario["account"] = {"result": {**_CLAUDE_ACCOUNT, "configDirectory": store}}
     scenario["version"] = CASES["clis"]["current"]["claude"]
-    return scenario
+    return _resumed(scenario, scripts.CLAUDE_ID, resume) if resume else scenario
 
 
-def _codex(recorder, operation: str, turn: list, *, ephemeral: bool, prompt: str = "Synthetic.") -> dict:
-    """A Codex App Server session of a configured run or of a chat."""
+def _codex(recorder, operation: str, turn: list, *, ephemeral: bool, prompt: str = "Synthetic.",
+           resume: str | None = None, mode: str = "ask", chosen: dict | None = None) -> dict:
+    """A Codex App Server session of a configured run or of a chat, new or resumed."""
     workspace = recorder.workspace
-    opened = scripts.codex_opened(workspace)
+    opened = scripts.codex_opened(workspace, resume=bool(resume), mode=mode)
+    chosen = chosen or {}
+    # The reply repeats the model and effort the request chose.
+    if type(chosen.get("model")) is str:
+        opened["model"] = chosen["model"]
+    if type(chosen.get("effort")) is str:
+        opened["reasoningEffort"] = chosen["effort"]
     if ephemeral:
         opened["thread"].update(ephemeral=True, path=None)
     start = scripts.codex_preflight(recorder.root / "home" / ".codex")
@@ -163,13 +180,30 @@ def _codex(recorder, operation: str, turn: list, *, ephemeral: bool, prompt: str
             *scripts.codex_config(workspace, 6, "trusted"),
             *scripts.rpc("collaborationMode/list", 7, {"data": []}), *scripts.codex_turn(8, prompt), *end,
         ]
+    elif resume:
+        script = [
+            *start, *scripts.codex_config(workspace, 3, "trusted"),
+            *scripts.rpc("thread/resume", 4, opened), *scripts.codex_ready(workspace),
+            *scripts.codex_loaded(scripts.codex_thread(workspace)), *scripts.codex_turn(8, "Synthetic."), *end,
+        ]
     else:
+        # A chat with a title names its thread before the first turn.
+        naming = scripts.rpc("thread/name/set", 7, {}) if chosen.get("title") else []
         script = [
             *start, *scripts.codex_config(workspace, 3, "trusted"), *scripts.rpc("thread/start", 4, opened),
-            *scripts.codex_ready(workspace), *scripts.codex_turn(7, "Synthetic."), *end,
+            *scripts.codex_ready(workspace), *naming,
+            *scripts.codex_turn(8 if naming else 7, "Synthetic."), *end,
         ]
     scenario = scripts.codex_scenario(workspace, *script)
     scenario["version"] = CASES["clis"]["current"]["codex"]
+    return _resumed(scenario, scripts.CODEX_ID, resume) if resume else scenario
+
+
+def _resumed(scenario: dict, fixture_id: str, resume: str) -> dict:
+    """The fixture dialogue of the session the request resumes."""
+    scenario = json.loads(json.dumps(scenario).replace(fixture_id, resume))
+    # The templates of the provider's messages name the thread too.
+    scenario["session"]["vars"]["thread_id"] = resume
     return scenario
 
 
@@ -182,7 +216,8 @@ def _scrub(recorder, value):
             forms.append(json.dumps(forms[-1])[1:-1])
         for form in reversed(forms[1:]):
             text = text.replace(form, label)
-    text = _CLIENT_VERSION.sub(r'\1"$version"', _UUID.sub("$uuid", text))
+    text = _CLIENT_VERSION.sub(r'\1"$version"', _UUID.sub(
+        lambda found: found[0] if found[0] in _KNOWN_IDS else "$uuid", text))
     text = _CORE_TEMP.sub(r"$temp-\1", text)
     text = _LONG.sub(lambda found: f"$long {len(found[0])}", text)
     return json.loads(text)
@@ -195,8 +230,9 @@ def _reached(recorder, directory: Path, provider: str) -> dict:
     with open_observations(directory / f"{provider}.observations.jsonl") as log:
         for entry in map(json.loads, log):
             # A script step that lost the race with the end of the session says nothing.
+            # A broken fixture answers nothing about the SDK, so it is never recorded.
             if "assertion_failed" in entry and not any(late in entry["assertion_failed"] for late in _LATE):
-                received.append({"fake_cli": entry["assertion_failed"]})
+                raise RuntimeError(f"The fake CLI did not get what {directory.name} scripts: {entry['assertion_failed']}")
             if "argv" in entry and entry["kind"] in ("session", "run"):
                 launches.append(entry["argv"])
             message = entry.get("received")
@@ -205,16 +241,22 @@ def _reached(recorder, directory: Path, provider: str) -> dict:
     return {"argv": _scrub(recorder, launches), "received": _scrub(recorder, received)}
 
 
-def _told(event) -> list | str:
+def _told(event) -> list:
+    """The class of one event, which an application matches on, and what it says."""
+    named = [type(event).__name__, event.kind]
     if isinstance(event, ApprovalRequest):
-        return [event.kind, event.approval_kind, list(event.decisions), event.preview_complete]
+        return [*named, event.approval_kind, list(event.decisions), event.preview_complete]
     if isinstance(event, ApprovalResolved):
-        return [event.kind, event.reason, event.decision]
+        return [*named, event.reason, event.decision]
     if isinstance(event, CommandResult):
-        return [event.kind, event.outcome]
+        return [*named, event.outcome]
     if isinstance(event, TurnFinished):
-        return [event.kind, event.outcome]
-    return event.kind
+        return [*named, event.outcome]
+    if isinstance(event, SessionState):
+        return [*named, event.native_session_id]
+    if isinstance(event, SessionFinished):
+        return [*named, event.result.status, event.result.native_session_id]
+    return named
 
 
 async def _told_by(recorder, client, operation: str, fields: dict) -> list:
@@ -254,15 +296,17 @@ async def _told_by(recorder, client, operation: str, fields: dict) -> list:
 async def _launch(recorder, name: str, operation: str, provider: str, scenario: dict, fields: dict) -> dict:
     directory = recorder.root / name
     directory.mkdir()
+    if "app_tools" in fields:
+        fields = dict(fields, app_tools=_served(recorder, fields["app_tools"], directory))
     executable = install_fake(directory, provider, scenario)
     client = Client(executables=dict.fromkeys(("claude", "codex"), executable))
-    async with asyncio.timeout(60):
-        told = await _told_by(recorder, client, operation, fields)
+    with tracked():
+        async with asyncio.timeout(60):
+            told = await _told_by(recorder, client, operation, fields)
+        await settle()
     # Command receipts and usage updates race with the events around them, so they go last.
-    loose = [item for item in told if item == "usage" or item[0] == "command_result"]
-    # The scripts report their own session ID, so a resumed chat ends in a race; the launch is the answer there.
-    raced = operation == "open_session" and "resume_session_id" in fields
-    answer = {} if raced else {"told": recorder.scrub([item for item in told if item not in loose] + loose)}
+    loose = [item for item in told if item[1] in ("usage", "command_result")]
+    answer = {"told": recorder.scrub([item for item in told if item not in loose] + loose)}
     if (directory / f"{provider}.observations.jsonl").is_file():
         answer.update(_reached(recorder, directory, provider))
     return {key: recorder.outcomes.number(value) for key, value in answer.items()}
@@ -275,20 +319,14 @@ def _accepted(recorder, only: str):
         if provider != only:
             continue
         fields = request_fields(provider, CASES["bases"][operation][base], chosen, str(recorder.workspace))
-        directory = recorder.root / f"accepted-{operation}-{provider}-{base}"
-        if base == "app":
-            server = recorder.root / f"server-{operation}"
-            server.mkdir()
-            fields["app_tools"] = _app_tools(recorder, server)
-            scenario = _claude(recorder, "manual")
-            scenario["session"] = {"allow_unexpected": True, "script": _app_script(recorder.workspace)}
-        elif base == "image":
-            scenario = json.loads(_IMAGE_CASE.read_text("utf-8"))["fake"]["codex"]
+        if base in ("app", "image"):
+            scenario = _scenario_of(recorder, operation, provider, base, fields)
         elif provider == "claude":
             scenario = _claude(recorder, "manual")
         else:
             scenario = _codex(recorder, operation, [], ephemeral=operation == "run")
-        yield name, (directory.name, operation, provider, scenario, fields)
+        spec = {**CASES["bases"][operation][base], **chosen}
+        yield name, (f"accepted-{operation}-{provider}-{base}", operation, provider, scenario, fields, spec)
 
 
 def _filled(value, workspace: Path):
@@ -316,43 +354,91 @@ def _policies(recorder, provider: str):
                     scenario = _codex(recorder, operation, _codex_approvals(recorder.workspace, cards),
                                       ephemeral=True)
                 name = f"{operation}/{provider}/{choice}"
-                yield name, (name.replace("/", "-"), operation, provider, scenario, fields)
+                yield name, (name.replace("/", "-"), operation, provider, scenario, fields, {**base, **chosen})
+
+
+def _served(recorder, apps, directory: Path):
+    """The app's servers of a request, each one the fake CLI."""
+    fake = _app_tools(recorder, directory)
+
+    def served(app):
+        return dataclasses.replace(app, command=fake.command, args=fake.args)
+
+    if isinstance(apps, AppToolsServers):
+        return AppToolsServers({name: served(app) for name, app in apps.servers.items()})
+    return served(apps)
 
 
 def _singles(recorder, sections: dict, provider: str):
-    """(name, launch arguments) of the first accepted values of each single setting."""
-    for operation, base_name, settings in (
-        ("run", "plain", None), ("run", "configured", None), ("open_session", "chat", None),
-    ):
-        base = CASES["bases"][operation][base_name]
-        for provider in (provider,):
+    """(name, launch arguments) of every accepted value of each single setting on each base."""
+    for operation in ("run", "open_session"):
+        for base_name, base in CASES["bases"][operation].items():
             answers = sections[operation][f"{provider}/{base_name}"]["single"]
             for name, numbers in answers.items():
-                shown = 0
                 for index, number in enumerate(numbers):
                     outcome = recorder.outcomes.items[number]
                     # Entry points that differ are recorded per entry; `start` is one of them.
                     outcome = outcome["start"] if type(outcome) is dict else outcome
-                    # A value refused before any provider process has nothing to show.
-                    spec = json.dumps(values(operation, name)[index])
-                    # A fake CLI cannot take a prompt or an option of a mebibyte.
-                    if outcome[0] == "raise" or not outcome[-1] or shown == _VALUES_SHOWN or "$long" in spec or "$bytes" in spec:
+                    spec = values(operation, name)[index]
+                    # A value refused before any provider process has nothing to show,
+                    # and a fake CLI cannot take a prompt or an option of a mebibyte.
+                    text = json.dumps(spec)
+                    if outcome[0] == "raise" or not outcome[-1] or "$long" in text or "$bytes" in text:
                         continue
-                    shown += 1
-                    chosen = {name: values(operation, name)[index]}
-                    fields = request_fields(provider, base, chosen, str(recorder.workspace))
-                    prompt = fields["prompt"].content if operation == "run" else "Synthetic."
+                    fields = request_fields(provider, base, {name: spec}, str(recorder.workspace))
                     case = f"{operation}/{provider}/{base_name}/{name}={index}"
-                    if base_name == "plain":
-                        scenario = provider_scenario(provider, CASES["clis"]["current"])
-                    elif provider == "claude":
-                        scenario = _claude(recorder, "manual", prompt=prompt,
-                                           thread=fields.get("resume_session_id") or "default")
-                    else:
-                        scenario = _codex(recorder, operation, [], ephemeral=fields.get("session") != "persistent",
-                                          prompt=prompt)
                     directory = f"single-{operation}-{provider}-{base_name}-{name}-{index}"
-                    yield case, (directory, operation, provider, scenario, fields)
+                    yield case, (directory, operation, provider,
+                                 _scenario_of(recorder, operation, provider, base_name, fields), fields,
+                                 {**base, name: spec})
+
+
+def _refusing() -> dict:
+    """A Codex CLI that refuses the first request, for a route whose dialogue is not scripted."""
+    scenario = provider_scenario("codex", CASES["clis"]["current"])
+    scenario["session"] = {"script": [
+        {"expect": {"method": "initialize"}},
+        {"send": {"id": 1, "error": {"code": -32603, "message": "synthetic"}}},
+        {"expect_eof": True},
+    ]}
+    return scenario
+
+
+def _scenario_of(recorder, operation: str, provider: str, base_name: str, fields: dict) -> dict:
+    """The provider dialogue one request leads to."""
+    prompt = getattr(fields.get("prompt"), "content", "Synthetic.")
+    resume = fields.get("resume_session_id")
+    if base_name == "image" and "native_tools" in fields:
+        dialogue = _IMAGE_CASE.read_text("utf-8").replace("Synthetic task input.", json.dumps(prompt)[1:-1])
+        return json.loads(dialogue)["fake"]["codex"]
+    if provider == "codex" and fields.get("max_used_percent"):
+        return usage_dialogue(recorder.workspace, 40)
+    # An image reaches Codex through a dialogue no fixture scripts: its launch is the record.
+    if provider == "codex" and getattr(fields.get("prompt"), "images", ()):
+        return _refusing()
+    # A run without a configured profile asks the CLI once; the others hold a dialogue.
+    permissions = fields.get("permissions", "prompt_only" if operation == "run" else "user_cli")
+    if permissions in ("prompt_only", "workspace_read"):
+        return provider_scenario(provider, CASES["clis"]["current"])
+    if permissions == "app_tools":
+        apps = fields.get("app_tools")
+        # The app dialogue names one server, its one tool and no native tool. Other app
+        # settings end at the first control request: their launch is what differs.
+        if not (isinstance(apps, AppToolsConfig) and tuple(apps.allowed_tools) == ("ping",) and not apps.native_tools):
+            return provider_scenario(provider, CASES["clis"]["current"])
+        scenario = _claude(recorder, "manual")
+        scenario["session"] = {"allow_unexpected": True, "script": _app_script(recorder.workspace)}
+        return scenario
+    resume = resume if type(resume) is str and _UUID.fullmatch(resume) else None
+    mode = fields.get("approval_mode", "ask")
+    # Plan mode and a model alias take a Codex dialogue no fixture scripts either.
+    if provider == "codex" and (mode == "plan" or fields.get("model") == "gpt"):
+        return _refusing()
+    if provider == "claude":
+        return _claude(recorder, _CLAUDE_MODES.get(mode, "manual"), prompt=prompt, resume=resume)
+    return _codex(recorder, operation, [], ephemeral=fields.get("session") != "persistent" and not resume,
+                  prompt=prompt, resume=resume if operation == "open_session" else None, mode=mode,
+                  chosen=fields)
 
 
 async def record_launches(recorder, sections: dict, provider: str) -> dict:
@@ -361,10 +447,20 @@ async def record_launches(recorder, sections: dict, provider: str) -> dict:
     writer = asyncio.Lock()
     slots = asyncio.Semaphore(_LAUNCHES)
 
-    async def one(job):
-        _, _, _, scenario, _ = job
+    made: dict[str, asyncio.Future] = {}
+
+    async def fresh(job):
+        _, _, _, scenario, _, _ = job
         async with writer if "session" in scenario else contextlib.nullcontext(), slots:
-            return await _launch(recorder, *job)
+            return await _launch(recorder, *job[:-1])
+
+    async def one(job):
+        _, operation, provider, scenario, _, spec = job
+        # Two cases that ask the same of the same dialogue are one launch.
+        key = json.dumps([operation, provider, scenario, spec], sort_keys=True)
+        if key not in made:
+            made[key] = asyncio.ensure_future(fresh(job))
+        return await made[key]
 
     result = {}
     accepted = [*_accepted(recorder, provider), *_singles(recorder, sections, provider)]
