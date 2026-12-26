@@ -103,7 +103,7 @@ impl Claude {
             });
             tokio::select! {
                 biased;
-                command = controls.recv() => return closed_before_spawn(command, events).await,
+                command = controls.recv() => return events.closed_before_spawn(command, codec::invalid()).await,
                 () = stop.wait() => return Ok(()),
                 checked = process::bounded_fs(stage, startup, STORE_FAILURE, move || {
                     store.verify_launch_path()?;
@@ -117,7 +117,7 @@ impl Claude {
             if let Some(probe) = probe.take() {
                 let active = tokio::select! {
                     biased;
-                    command = controls.recv() => return closed_before_spawn(command, events).await,
+                    command = controls.recv() => return events.closed_before_spawn(command, codec::invalid()).await,
                     () = stop.wait() => return Ok(()),
                     active = probe.active(startup) => active,
                 };
@@ -235,12 +235,4 @@ impl Claude {
             }
         }
     }
-}
-
-pub(super) async fn closed_before_spawn(command: Option<Control>, events: &ProviderEvents) -> Result<()> {
-    if !matches!(command, Some(Control::Close) | None) {
-        return Err(codec::invalid().into());
-    }
-    events.close_input(|| {}).await?;
-    Ok(())
 }

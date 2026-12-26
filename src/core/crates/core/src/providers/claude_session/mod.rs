@@ -33,7 +33,6 @@ mod title;
 mod verify;
 
 pub(crate) use command::{configured_requirements, requirements, requirements_for, supported};
-use adapter::closed_before_spawn;
 #[cfg(test)]
 use drive::checked;
 use command::{check_mode, launch, OPT_IN_MODES, configured_overlay};

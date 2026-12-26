@@ -4,7 +4,7 @@
 //! then handles prompts, turn events, interrupts and close.
 
 use crate::base::time::at;
-use super::super::{Connection, Settings, closed_before_spawn};
+use super::super::{Connection, Settings};
 use super::*;
 use crate::base::failure::Error;
 use crate::run::operation::isolated_claude_environment;
@@ -127,7 +127,7 @@ impl AppSession {
         let claude = |links| async {
             let (relay, replies) = tokio::select! {
                 biased;
-                command = controls.recv() => return closed_before_spawn(command, events).await,
+                command = controls.recv() => return events.closed_before_spawn(command, codec::invalid()).await,
                 connected = connect(config, &fence, links, stop, ready_by) => connected?,
             };
             verify_store(store, ready_by).await?;
