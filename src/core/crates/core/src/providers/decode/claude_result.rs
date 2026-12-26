@@ -1,5 +1,6 @@
 //! Claude's terminal result record.
 
+use super::TextMember;
 use super::diagnostics::{claude_api_diagnostic, claude_api_status, output_invalid};
 use super::{Decoded, Decoder, EventKind, claude_turn_failed, invalid_record, nonempty_text, token, usage};
 use crate::base::failure::Failure;
@@ -24,7 +25,7 @@ impl Decoder {
         let attributable = self.claude_invocation_record(event, result_id.as_deref());
         if self.collect_usage
             && attributable
-            && event.get("subtype").and_then(Value::as_str).is_some()
+            && event.str_at("subtype").is_some()
             && event.get("is_error").and_then(Value::as_bool).is_some()
         {
             let mut summary = RunUsage::claude(event);
@@ -85,9 +86,7 @@ impl Decoder {
             });
         }
         if self.output_schema {
-            self.schema_payload = event
-                .get("structured_output")
-                .and_then(Value::as_str)
+            self.schema_payload = event.str_at("structured_output")
                 .map(str::to_owned);
         }
         self.text = Some(text.to_owned());
@@ -158,10 +157,10 @@ fn is_turn_cutoff(
 ) -> Result<bool, Failure> {
     let turns = event.get("num_turns").and_then(Value::as_u64);
     let bound = max_turns as u64;
-    let subtype = event.get("subtype").and_then(Value::as_str);
+    let subtype = event.str_at("subtype");
     // Claude can count one extra turn in the terminal cutoff record.
     let cutoff_count = subtype == Some("error_max_turns")
-        && event.get("terminal_reason").and_then(Value::as_str) == Some("max_turns")
+        && event.str_at("terminal_reason") == Some("max_turns")
         && turns == Some(bound + 1);
     if turns.is_some_and(|turns| turns > bound) && !cutoff_count {
         return Err(Failure::protocol("Claude reported more turns than the requested limit."));

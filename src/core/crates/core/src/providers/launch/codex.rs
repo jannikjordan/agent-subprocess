@@ -141,24 +141,23 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
     codex_app_server_stdio(codex_config_options(cwd, &codex_private_settings(cwd)))
 }
 
-/// An App Server in the private folder `cwd`, which also keeps its logs.
-pub(in crate::providers) fn codex_private_settings(cwd: &str) -> [String; 3] {
+/// What every App Server start outside a turn pins.
+fn codex_probe_settings() -> [String; 2] {
     [
         CODEX_PROBE_DISCOVERY.to_owned(),
         "features.shell_tool=false".to_owned(),
-        format!("log_dir={}", json_string(cwd)),
     ]
+}
+
+/// An App Server in the private folder `cwd`, which also keeps its logs.
+pub(in crate::providers) fn codex_private_settings(cwd: &str) -> [String; 3] {
+    let [discovery, shell] = codex_probe_settings();
+    [discovery, shell, format!("log_dir={}", json_string(cwd))]
 }
 
 /// Auth uses the restricted stdio route and Codex's own diagnostic locations.
 pub(crate) fn codex_auth_launch(cwd: &str) -> Launch {
-    codex_app_server_stdio(codex_config_options(
-        cwd,
-        &[
-            CODEX_PROBE_DISCOVERY.to_owned(),
-            "features.shell_tool=false".to_owned(),
-        ],
-    ))
+    codex_app_server_stdio(codex_config_options(cwd, &codex_probe_settings()))
 }
 
 /// Settings of the image generation run beyond the restricted ones: nothing

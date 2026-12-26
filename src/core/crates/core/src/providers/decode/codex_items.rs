@@ -1,5 +1,6 @@
 //! The lifecycle of Codex turn items, shared by exec records and App Server.
 
+use super::TextMember;
 use super::{invalid_record, nonempty_text};
 use crate::base::failure::Failure;
 use serde_json::{Map, Value};
@@ -50,6 +51,27 @@ pub(in crate::providers) enum CodexObservation<'a> {
 pub(in crate::providers) struct AssistantItem<'a> {
     pub(in crate::providers) phase: Option<&'a str>,
     pub(in crate::providers) completed_text: Option<&'a str>,
+}
+
+impl<'a> CodexObservation<'a> {
+    /// An item record. Only an item that is no assistant message may omit its ID.
+    fn item(id: Option<&'a Value>, assistant: Option<AssistantItem<'a>>) -> Result<Self, Failure> {
+        match id {
+            Some(id) => Ok(Self::Item {
+                id: nonempty_text(id)?,
+                assistant,
+            }),
+            None if assistant.is_none() => Ok(Self::Other),
+            None => Err(invalid_record()),
+        }
+    }
+}
+
+/// The text a completed assistant item has to carry.
+fn completed_text(item: &Map<String, Value>, completed: bool) -> Result<Option<&str>, Failure> {
+    completed
+        .then(|| item.str_at("text").ok_or_else(invalid_record))
+        .transpose()
 }
 
 pub(in crate::providers) struct AssistantCompletion {
@@ -281,7 +303,7 @@ impl CodexTurnAnswer {
             turn: scope_field("turnId")?,
         };
         let item = params["item"].as_object().ok_or_else(invalid_record)?;
-        let assistant = if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+        let assistant = if item.str_at("type") == Some("agentMessage") {
             Some(AssistantItem {
                 phase: match item.get("phase") {
                     None | Some(Value::Null) => None,
@@ -292,27 +314,12 @@ impl CodexTurnAnswer {
                     }
                     Some(_) => return Err(invalid_record()),
                 },
-                completed_text: if completed {
-                    Some(
-                        item.get("text")
-                            .and_then(Value::as_str)
-                            .ok_or_else(invalid_record)?,
-                    )
-                } else {
-                    None
-                },
+                completed_text: completed_text(item, completed)?,
             })
         } else {
             None
         };
-        let observation = match item.get("id") {
-            Some(id) => CodexObservation::Item {
-                id: nonempty_text(id)?,
-                assistant,
-            },
-            None if assistant.is_none() => CodexObservation::Other,
-            None => return Err(invalid_record()),
-        };
+        let observation = CodexObservation::item(item.get("id"), assistant)?;
         self.0.observe(scope, observation, terminal)
     }
 
@@ -380,30 +387,15 @@ pub(in crate::providers) fn observe_codex_exec(
                 .and_then(Value::as_object)
                 .ok_or_else(invalid_record)?;
             scope = scope.merge(CodexScope::read(item)?)?;
-            let assistant = if item.get("type").and_then(Value::as_str) == Some("agent_message") {
+            let assistant = if item.str_at("type") == Some("agent_message") {
                 Some(AssistantItem {
                     phase: item.get("phase").map(nonempty_text).transpose()?,
-                    completed_text: if kind == "item.completed" {
-                        Some(
-                            item.get("text")
-                                .and_then(Value::as_str)
-                                .ok_or_else(invalid_record)?,
-                        )
-                    } else {
-                        None
-                    },
+                    completed_text: completed_text(item, kind == "item.completed")?,
                 })
             } else {
                 None
             };
-            match item.get("id") {
-                Some(id) => CodexObservation::Item {
-                    id: nonempty_text(id)?,
-                    assistant,
-                },
-                None if assistant.is_none() => CodexObservation::Other,
-                None => return Err(invalid_record()),
-            }
+            CodexObservation::item(item.get("id"), assistant)?
         }
         _ => CodexObservation::Other,
     };

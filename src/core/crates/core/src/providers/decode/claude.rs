@@ -1,5 +1,6 @@
 //! Interprets Claude's records and holds them to the requested profile.
 
+use super::TextMember;
 use super::{Decoded, Decoder, EventKind, invalid_record, token, tool_label};
 use crate::base::failure::Failure;
 use crate::providers::launch::{CLAUDE_READ_TOOLS, CLAUDE_WEB_SEARCH};
@@ -49,7 +50,7 @@ impl Decoder {
     }
 
     pub(in crate::providers) fn claude(&mut self, kind: &str, event: &Map<String, Value>, attributed: bool) -> Result<Decoded, Failure> {
-        if kind == "system" && event.get("subtype").and_then(Value::as_str) == Some("init") {
+        if kind == "system" && event.str_at("subtype") == Some("init") {
             return self.claude_init(event);
         }
         if self.native_web_search {
@@ -88,7 +89,7 @@ impl Decoder {
                     .and_then(Value::as_array)
                     .is_some_and(|content| {
                         content.iter().any(|item| {
-                            item.get("type").and_then(Value::as_str) == Some("tool_result")
+                            item.str_at("type") == Some("tool_result")
                         })
                     })
             {
@@ -105,7 +106,7 @@ impl Decoder {
         event: &Map<String, Value>,
     ) -> Result<(), Failure> {
         if kind == "system"
-            && event.get("subtype").and_then(Value::as_str) == Some("status")
+            && event.str_at("subtype") == Some("status")
             && event
                 .get("permissionMode")
                 .is_some_and(|mode| mode != "dontAsk")
@@ -117,7 +118,7 @@ impl Decoder {
             ));
         }
         if kind == "tool_progress" {
-            let name = event.get("tool_name").and_then(Value::as_str);
+            let name = event.str_at("tool_name");
             if !name.is_some_and(|name| self.allows_claude_tool(name) || name == "web_search") {
                 return Err(self.restricted_tool_failure(
                     "Claude reported progress for an unrequested tool.",
@@ -127,11 +128,11 @@ impl Decoder {
             }
         }
         if kind == "system"
-            && event.get("subtype").and_then(Value::as_str) == Some("task_started")
+            && event.str_at("subtype") == Some("task_started")
         {
             return Err(self.restricted_tool_failure(
                 "Claude started an unrequested background task.",
-                event.get("task_type").and_then(Value::as_str),
+                event.str_at("task_type"),
                 "unexpected_tool",
             ));
         }
@@ -145,7 +146,7 @@ impl Decoder {
     ) -> Result<Decoded, Failure> {
         // Before init the CLI can still report a primary startup failure.
         if !attributed {
-            let reported_session = event.get("session_id").and_then(Value::as_str);
+            let reported_session = event.str_at("session_id");
             let foreign = self.resume.as_deref().zip(reported_session)
                 .is_some_and(|(requested, reported)| requested != reported);
             if self.claude_initialized || foreign || !run_usage::claude_invocation(event) {
@@ -170,7 +171,7 @@ impl Decoder {
                 Ok(None)
             };
         };
-        let stream_type = stream.get("type").and_then(Value::as_str);
+        let stream_type = stream.str_at("type");
         if self.native_web_search && stream_type == Some("message_start") {
             self.check_claude_message(stream.get("message"), false)?;
         }
@@ -199,8 +200,8 @@ impl Decoder {
         if primary && self.capped_answer.is_none()
             && stream_type == Some("content_block_delta")
             && let Some(delta) = stream.get("delta").and_then(Value::as_object)
-            && delta.get("type").and_then(Value::as_str) == Some("text_delta")
-            && let Some(text) = delta.get("text").and_then(Value::as_str)
+            && delta.str_at("type") == Some("text_delta")
+            && let Some(text) = delta.str_at("text")
         {
             return Ok(Some((EventKind::AnswerDelta, text.to_owned())));
         }
@@ -261,7 +262,7 @@ impl Decoder {
             ));
         }
         if self.native_web_search
-            && (event.get("permissionMode").and_then(Value::as_str) != Some("dontAsk")
+            && (event.str_at("permissionMode") != Some("dontAsk")
                 || tools
                     .iter()
                     .filter(|tool| *tool == CLAUDE_WEB_SEARCH)
@@ -278,9 +279,7 @@ impl Decoder {
         }
         self.start();
         self.native_session_id = id;
-        self.actual_model = event
-            .get("model")
-            .and_then(Value::as_str)
+        self.actual_model = event.str_at("model")
             .filter(|model| is_model_token(Provider::Claude, model))
             .map(str::to_owned);
         self.tool_inventory = crate::rules::tool_inventory::ToolInventory::from_init(&Value::Object(event.clone()));
@@ -290,6 +289,11 @@ impl Decoder {
 
     pub(in crate::providers) fn invalid_capabilities() -> Failure {
         Failure::protocol("Claude sent invalid tool capability metadata.")
+    }
+
+    /// [`Self::claude_invocation_record`] for the session the record names.
+    pub(in crate::providers) fn is_own_record(&self, event: &Map<String, Value>) -> bool {
+        self.claude_invocation_record(event, event.str_at("session_id"))
     }
 
     pub(in crate::providers) fn claude_invocation_record(&self, event: &Map<String, Value>, session: Option<&str>) -> bool {
@@ -327,14 +331,12 @@ impl Decoder {
         allow_tool_result: bool,
     ) -> Result<bool, Failure> {
         let block_type = block
-            .and_then(|block| block.get("type"))
-            .and_then(Value::as_str);
+            .and_then(|block| block.str_at("type"));
         if !self.native_web_search && !matches!(block_type, Some("tool_use" | "server_tool_use")) {
             return Ok(false);
         }
         let name = block
-            .and_then(|block| block.get("name"))
-            .and_then(Value::as_str);
+            .and_then(|block| block.str_at("name"));
         if matches!(block_type, Some("text" | "thinking" | "redacted_thinking"))
             || (self.native_web_search && block_type == Some("web_search_tool_result"))
             || (allow_tool_result && block_type == Some("tool_result"))

@@ -1,5 +1,6 @@
 //! Interprets the records of `codex exec` and the App Server image turn.
 
+use super::TextMember;
 use super::codex_items::observe_codex_exec;
 use super::{Decoded, Decoder, EventKind, invalid_record, token, usage};
 use crate::base::failure::Failure;
@@ -37,8 +38,7 @@ impl Decoder {
     pub(in crate::providers) fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let item = event.get("item").and_then(Value::as_object);
         let item_type = item
-            .and_then(|item| item.get("type"))
-            .and_then(Value::as_str);
+            .and_then(|item| item.str_at("type"));
         let check_item = matches!(kind, "item.started" | "item.completed")
             || (kind == "item.updated" && self.codex_authority.is_some());
         let activity = if check_item {
@@ -84,7 +84,7 @@ impl Decoder {
             "turn.completed" => self.codex_turn_completed(event)?,
             "turn.failed" => self.codex_turn_failed(event)?,
             "error" => {
-                if let Some(message) = event.get("message").and_then(Value::as_str)
+                if let Some(message) = event.str_at("message")
                     && let Some(hint) = self.recognize(message)
                 {
                     self.hint = Some(hint);
@@ -163,8 +163,7 @@ impl Decoder {
         let message = event
             .get("error")
             .and_then(Value::as_object)
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str);
+            .and_then(|error| error.str_at("message"));
         if self.output_schema && message.is_none() {
             return Err(invalid_record());
         }
@@ -195,8 +194,7 @@ impl Decoder {
                 ));
             }
             let Some(text) = item
-                .and_then(|item| item.get("text"))
-                .and_then(Value::as_str)
+                .and_then(|item| item.str_at("text"))
             else {
                 return Err(Failure::protocol(
                     "Codex emitted a malformed assistant message.",
