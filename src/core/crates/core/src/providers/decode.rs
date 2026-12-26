@@ -73,6 +73,24 @@ pub struct Decoder {
     resume: Option<String>,
 }
 
+/// A member that counts only as text. Missing, null and any other type all
+/// read as `None`; a caller that has to tell them apart reads the member itself.
+pub(in crate::providers) trait TextMember {
+    fn str_at(&self, name: &str) -> Option<&str>;
+}
+
+impl TextMember for Value {
+    fn str_at(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(Value::as_str)
+    }
+}
+
+impl TextMember for Map<String, Value> {
+    fn str_at(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(Value::as_str)
+    }
+}
+
 pub(in crate::providers) fn token(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
@@ -306,7 +324,7 @@ impl Decoder {
         else {
             return Err(invalid_record());
         };
-        let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
+        let Some(kind) = event.str_at("type").map(str::to_owned) else {
             return Err(invalid_record());
         };
         if native_tools
@@ -329,7 +347,7 @@ impl Decoder {
         }
         let attributed = self.provider != Provider::Claude
             || !(self.output_schema || self.reports.is_some())
-            || self.claude_invocation_record(&event, event.get("session_id").and_then(Value::as_str));
+            || self.is_own_record(&event);
         let decoded = match self.provider {
             Provider::Codex => self.codex(&kind, &event),
             Provider::Claude => self.claude(&kind, &event, attributed),

@@ -1,5 +1,6 @@
 //! A complete `assistant` record, matched against the blocks it was streamed as.
 
+use crate::providers::decode::TextMember;
 use super::{CappedClaudeCompletion, ClaudeCompletion, ClaudeEdit, ClaudeReports, ClaudeSlot, ReportRecord, message_id};
 use crate::base::failure::Failure;
 use crate::providers::is_session_id;
@@ -40,9 +41,7 @@ impl<'a> AssistantRecord<'a> {
             .filter(|block| block["type"] == "text")
             .count()
             == texts.len();
-        let uuid = event
-            .get("uuid")
-            .and_then(Value::as_str)
+        let uuid = event.str_at("uuid")
             .filter(|uuid| is_session_id(uuid))
             .and_then(|uuid| <[u8; 36]>::try_from(uuid.as_bytes()).ok());
         Some(Self {
@@ -222,7 +221,7 @@ impl ClaudeReports {
                 // This snapshot completes a closed message. Keep the active
                 // message's parser and draft open for its next stream record.
                 self.charge_source(text.len(), previous_bytes)?;
-                let block = self.blocks.get_mut(&slot).expect("known block");
+                let block = self.block(slot);
                 block.source = text.to_owned();
                 block.completed = true;
                 self.apply(slot, vec![ReportOutput::Snapshot(text.to_owned())], edit);
@@ -282,7 +281,7 @@ impl ClaudeReports {
             } else {
                 vec![ReportOutput::Snapshot(text.to_owned())]
             };
-            let block = self.blocks.get_mut(&slot).expect("known block");
+            let block = self.block(slot);
             block.source = text.to_owned();
             block.completed = true;
             self.apply(slot, parts, edit);

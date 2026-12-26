@@ -1,6 +1,7 @@
 //! Task reports and capped answers: the text blocks of one Claude answer and
 //! the records that change them.
 
+use super::TextMember;
 use super::{Decoded, Decoder, EventKind};
 use crate::base::failure::Failure;
 use crate::run::operation::check_answer_bytes;
@@ -148,12 +149,17 @@ impl ClaudeReports {
         record.events.append(&mut edit.record.events);
     }
 
+    /// The block of a slot that [`Self::slot`] returned.
+    fn block(&mut self, slot: ClaudeSlot) -> &mut ClaudeText {
+        self.blocks.get_mut(&slot).expect("known block")
+    }
+
     pub(in crate::providers) fn apply(&mut self, slot: ClaudeSlot, parts: Vec<ReportOutput>, edit: &mut ClaudeEdit) {
         let tail = self
             .blocks
             .last_key_value()
             .is_some_and(|(key, _)| *key == slot);
-        let shown = &mut self.blocks.get_mut(&slot).expect("known block").shown;
+        let shown = &mut self.block(slot).shown;
         for part in parts {
             match part {
                 ReportOutput::Delta(text) => {
@@ -181,9 +187,7 @@ impl ClaudeReports {
             let draft = open.draft.take().filter(|draft| !draft.is_empty());
             self.apply(slot, parts, edit);
             if let Some(draft) = draft {
-                self.blocks
-                    .get_mut(&slot)
-                    .expect("known block")
+                self.block(slot)
                     .source
                     .push_str(&draft);
                 self.apply(slot, vec![ReportOutput::Delta(draft)], edit);
@@ -216,9 +220,7 @@ impl ClaudeReports {
                 return Ok(());
             }
             let parts = self.parser.append(text)?;
-            self.blocks
-                .get_mut(&slot)
-                .expect("known block")
+            self.block(slot)
                 .source
                 .push_str(text);
             self.apply(slot, parts, edit);
@@ -252,7 +254,7 @@ impl ClaudeReports {
                 self.freeze(edit);
             }
             let slot = self.slot(id.clone())?;
-            self.blocks.get_mut(&slot).expect("known block").streamed = true;
+            self.block(slot).streamed = true;
             if !self.frozen {
                 if self.blocks[&slot].source.is_empty() {
                     self.parser.begin(id);
@@ -278,7 +280,7 @@ impl ClaudeReports {
             .get("index")
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok());
-        match event.get("type").and_then(Value::as_str) {
+        match event.str_at("type") {
             Some("message_start" | "message_stop") => {
                 if event["type"] == "message_start"
                     && self.open.as_ref().is_some_and(|open| !open.ended)
@@ -386,7 +388,7 @@ impl Decoder {
         event: &Map<String, Value>,
         remaining: usize,
     ) -> Result<(), Failure> {
-        if !self.claude_invocation_record(event, event.get("session_id").and_then(Value::as_str)) {
+        if !self.is_own_record(event) {
             return Ok(());
         }
         let answer = self.capped_answer.as_mut().expect("capped Claude run");
