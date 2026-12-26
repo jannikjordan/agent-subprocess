@@ -147,7 +147,40 @@ pub(crate) async fn find_installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    select_installation(
+    find_installation_for(
+        Floor::Base,
+        provider,
+        platform,
+        executable,
+        launches,
+        cwd,
+        stop,
+        deadline,
+    )
+    .await
+}
+
+/// Which version floor a selected CLI has to meet besides its launches.
+#[derive(Clone, Copy)]
+pub(crate) enum Floor {
+    Base,
+    /// A configured run, which checks each candidate for its own floor.
+    Configured,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn find_installation_for<'a>(
+    floor: Floor,
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+    launches: &[&Launch],
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+) -> Result<Installation<'a>> {
+    select_with_floor(
+        floor,
         provider,
         platform,
         executable,
@@ -161,6 +194,30 @@ pub(crate) async fn find_installation<'a>(
 
 /// Select a CLI for these launches using the supplied operation probe cache.
 pub(crate) async fn select_installation<'a>(
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+    probes: (&[&Launch], HelpCache),
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+) -> Result<Installation<'a>> {
+    select_with_floor(
+        Floor::Base,
+        provider,
+        platform,
+        executable,
+        probes,
+        cwd,
+        stop,
+        deadline,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_with_floor<'a>(
+    floor: Floor,
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
@@ -186,7 +243,7 @@ pub(crate) async fn select_installation<'a>(
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
         installation.check(launches).await?;
-        if crate::session::one_turn::active() {
+        if let Floor::Configured = floor {
             configured_version(provider, &installation).await?;
         }
         return Ok(installation);
@@ -220,7 +277,7 @@ pub(crate) async fn select_installation<'a>(
             }
             Err(error) => return Err(error),
         }
-        if installation.compatible() && crate::session::one_turn::active() {
+        if installation.compatible() && matches!(floor, Floor::Configured) {
             match configured_version(provider, &installation).await {
                 Ok(()) => {}
                 Err(Error::Fail(failure)) if failure.code == "unsupported_setting" => {

@@ -13,7 +13,7 @@ mod replay;
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
 use crate::system::claims::Store;
 use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{check_executable, check_platform, find_installation};
+use crate::run::operation::{Floor, check_executable, check_platform, find_installation_for};
 use crate::system::process::{self, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
 use crate::session::approval::Owner;
@@ -158,10 +158,13 @@ fn launch(
 struct Claude {
     executable: Vec<OsString>,
     store: Store,
+    /// The managed-model guard of a configured run.
+    policy: Option<configured::Policy>,
 }
 
 pub(crate) async fn prepare(
     request: &OpenSession,
+    policy: Option<configured::Policy>,
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
@@ -174,13 +177,19 @@ pub(crate) async fn prepare(
     {
         return Err(invalid_title());
     }
-    let requirements = if crate::session::one_turn::active() {
+    let requirements = if policy.is_some() {
         configured_requirements()
     } else {
         requirements_for(request.ephemeral, request.title.is_some())
     };
     let required = [&requirements];
-    let discovery = find_installation(
+    let find = if policy.is_some() {
+        Floor::Configured
+    } else {
+        Floor::Base
+    };
+    let discovery = find_installation_for(
+        find,
         Provider::Claude,
         platform,
         executable,
@@ -189,7 +198,7 @@ pub(crate) async fn prepare(
         stop,
         startup,
     );
-    let discovered = if crate::session::one_turn::claude_policy().is_some() {
+    let discovered = if policy.is_some() {
         process::CHILD_ENVIRONMENT
             .scope(request.environment.clone(), discovery)
             .await
@@ -201,7 +210,7 @@ pub(crate) async fn prepare(
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
     }
-    if let Some(policy) = crate::session::one_turn::claude_policy() {
+    if let Some(policy) = &policy {
         policy.check().await.map_err(Error::into_failure)?;
         let env = request.environment.clone();
         process::CHILD_ENVIRONMENT
@@ -231,7 +240,7 @@ pub(crate) async fn prepare(
         Provider::Claude.store(&request.environment, cwd),
     );
     #[cfg(test)]
-    let store = if crate::session::one_turn::claude_policy().is_some() {
+    let store = if policy.is_some() {
         store.with_fixture_namespace(PathBuf::from(&request.cwd))
     } else {
         store
@@ -252,6 +261,7 @@ pub(crate) async fn prepare(
     Ok(Claude {
         executable: installation.argv,
         store,
+        policy,
     })
 }
 
@@ -307,7 +317,7 @@ impl Adapter for Claude {
         startup: Instant,
     ) -> Transport {
         let settings = Settings {
-            configured: crate::session::one_turn::claude_policy(),
+            configured: self.policy.clone(),
             child_requests: request.child_requests,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),

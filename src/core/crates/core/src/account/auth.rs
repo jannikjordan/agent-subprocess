@@ -817,7 +817,7 @@ async fn claude_account_with(
         Ok(Reply::Nothing)
     };
     #[cfg(test)]
-    let status_launch = if crate::session::one_turn::claude_policy().is_some() {
+    let status_launch = if crate::session::one_turn::fixture_enabled() {
         {
             let mut launch = claude_status_launch();
             launch.globals.clear();
