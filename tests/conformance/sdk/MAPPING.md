@@ -65,9 +65,9 @@ One stream consumer: B5 `test_a_second_event_iterator_raises`. Waiter independen
 | posix_npm_payloads | cases discovery/posix_npm_payload_codex, _claude |
 | relative_path_entries_do_not_create_candidates | cases discovery/relative_path_entries_linux, _windows |
 | symlinks_are_resolved_and_broken_links_skipped | case discovery/symlinks_resolved |
-| compat: only_declaration_columns_of_the_options_block_count | unit `compat::tests::only_declaration_columns_of_the_options_block_count`; cases errors/missing_option_*, errors/help_unreadable |
+| compat: only_declaration_columns_of_the_options_block_count | unit `install::compat::tests::only_declaration_columns_of_the_options_block_count`; cases errors/missing_option_*, errors/help_unreadable |
 | compat: requirements_are_the_literal_launched_options | cases errors/missing_option_codex_workspace_read, errors/missing_option_claude_workspace_read, errors/missing_option_claude_description_only; argv cases show the launched flags |
-| compat: only_a_cancellation_fails_the_probe | unit `compat::tests::a_failed_metadata_probe_is_only_reported_when_stopped`; cases inventory/version_hangs, inventory/version_cannot_launch |
+| compat: only_a_cancellation_fails_the_probe | unit `install::compat::tests::a_failed_metadata_probe_is_only_reported_when_stopped`; cases inventory/version_hangs, inventory/version_cannot_launch |
 
 ### test_process.py (22)
 
@@ -78,14 +78,14 @@ One stream consumer: B5 `test_a_second_event_iterator_raises`. Waiter independen
 | refused_signals_neither_raise_nor_end_cleanup | faults `finished_waits_for_a_confirmed_cleanup_past_failed_stops_and_queries`, `the_tree_keeps_running_while_its_stop_fails` |
 | unknown_members_never_confirm_gone | units `unix::tests::a_scan_decides_unreadable_processes_by_their_group`, `an_unreadable_member_counts_as_exited_only_by_waitid`; fault `a_non_dumpable_helper_adopted_by_the_core_completes_cleanup` |
 | release_kills_and_reaps_a_running_leader | cases lifecycle/cancel_after_started, lifecycle/deadline_kills_grandchild; fault `stdin_eof_stops_the_provider_tree_and_finishes_cancelled` |
-| exit_status_keeps_its_low_byte (test_process.py:139, 300 to 44) | case lifecycle/exit_status_low_byte (zero after masking 256) and NEW unit `process::tests::posix_exit_status_keeps_its_low_byte` (the fake CLI's `exit` step with 300 through the runner reports 44) |
+| exit_status_keeps_its_low_byte (test_process.py:139, 300 to 44) | case lifecycle/exit_status_low_byte (zero after masking 256) and NEW unit `system::process::tests::posix_exit_status_keeps_its_low_byte` (the fake CLI's `exit` step with 300 through the runner reports 44) |
 | StatTest x3 (parenthesis names, zombie with live thread, garbled lines) | units `unix::tests::stat_fields_follow_the_last_parenthesis_of_any_name` (also short and garbled lines), `a_zombie_with_a_live_thread_has_not_exited` |
 | VisibilityTest: this_host_can_see_its_own_group | NEW unit `unix::tests::this_host_can_see_its_own_group` (`processes_visible()` is true on the test host; every process test also passes through it in `spawn`) |
 | VisibilityTest: a_proc_of_another_namespace_is_not_visible, nstgid_must_name_only_the_own_pid | unit `unix::tests::a_status_from_another_pid_namespace_is_rejected` |
 | LinuxMembersTest: unreadable_stat_falls_back_to_getpgid | unit `a_scan_decides_unreadable_processes_by_their_group` |
 | LaunchErrorTest: missing_executable_is_not_found | case errors/cli_missing |
 | LinuxMembersTest: test_unparsable_stat_makes_the_scan_unknown, test_refused_getpgid_makes_the_scan_unknown | NEW units `unix::tests::an_unparsable_stat_makes_the_scan_fail`, `a_refused_group_lookup_makes_the_scan_fail` (through `members_in` with a fixture directory and an injected group lookup) |
-| LaunchErrorTest: any_exit_code_belongs_to_the_provider (Windows, test_process.py:255, 0x5AF00002) | NEW unit `process::tests::windows_exit_code_keeps_all_32_bits` (exact value through the runner) and NEW case errors/windows_exit_code_beyond_a_byte (windows_only): status 0x5AF00100 has a zero low byte, so a status cut to 8 bits would look like success; it must be a provider error. The unit test is the exact check, the case the wire-level one |
+| LaunchErrorTest: any_exit_code_belongs_to_the_provider (Windows, test_process.py:255, 0x5AF00002) | NEW unit `system::process::tests::windows_exit_code_keeps_all_32_bits` (exact value through the runner) and NEW case errors/windows_exit_code_beyond_a_byte (windows_only): status 0x5AF00100 has a zero low byte, so a status cut to 8 bits would look like success; it must be a provider error. The unit test is the exact check, the case the wire-level one |
 
 Retired mechanisms (the Python mechanism disappears; nothing to port):
 - reaped_leader_is_never_signalled_or_waited, leader_taken_by_another_reaper_is_never_signalled, failed_pipe_setup_closes_every_pipe, LaunchStatusTest (Windows bootstrap pipe): retired, approved by Orchestrator: behavior covered by fault `a_core_that_dies_before_the_exec_gate_opens_never_runs_the_cli` and `a_rejected_job_assignment_fails_closed_before_any_launch` for the nearest Rust behavior (the Python thread reaper and asyncio pipe wiring have no Rust counterpart).

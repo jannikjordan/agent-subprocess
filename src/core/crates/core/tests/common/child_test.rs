@@ -7,7 +7,7 @@ pub fn assert_ran_one_test(output: &std::process::Output) {
     let report = format!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{report}");
     assert!(
-        stdout.contains(" 1 passed;"),
+        stdout.contains("test result: ok. 1 passed; 0 failed;"),
         "the child ran no test: {report}"
     );
 }

@@ -18,13 +18,29 @@ pub fn case(name: &str) {
     CASE.set(Some(name.to_owned()));
 }
 
+/// Where `src/protocol/schema` puts an error object in a core frame.
+const PLACES: [&str; 9] = [
+    "/result/error",
+    "/session/error",
+    "/data/error",
+    "/providers/0/error",
+    "/providers/1/error",
+    "/auth/error",
+    "/workspace_trust/error",
+    "/install_cli/error",
+    "/cli_update/error",
+];
+
 /// Append each `error` object of `frame`, with run IDs and fixture paths masked.
 pub fn errors(frame: &Value) {
     let Some(folder) = std::env::var_os(ERRORS) else {
         return;
     };
-    let mut found = Vec::new();
-    collect(frame, &mut found);
+    let found: Vec<&Value> = PLACES
+        .iter()
+        .filter_map(|place| frame.pointer(place))
+        .filter(|error| !error.is_null())
+        .collect();
     if found.is_empty() {
         return;
     }
@@ -58,22 +74,6 @@ pub fn errors(frame: &Value) {
         .open(std::path::Path::new(&folder).join(file))
         .and_then(|mut file| file.write_all(lines.as_bytes()))
         .expect("record the errors");
-}
-
-fn collect<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
-    match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                if key == "error" && !value.is_null() {
-                    found.push(value);
-                } else {
-                    collect(value, found);
-                }
-            }
-        }
-        Value::Array(values) => values.iter().for_each(|value| collect(value, found)),
-        _ => {}
-    }
 }
 
 /// Hide the process, serial and time parts of a fixture directory name.
