@@ -48,6 +48,7 @@ impl Failure {
         Self::unsupported("Windows requires a native .exe provider launcher.")
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn preferences_unreadable() -> Self {
         Self::new("core_error", "The preferences could not be read.")
     }

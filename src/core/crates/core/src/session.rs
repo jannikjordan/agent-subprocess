@@ -94,7 +94,6 @@ pub(crate) trait Adapter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TitleControl {
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Unsupported,
     Independent,
     Prompt,

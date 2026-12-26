@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) enum Control {
     Send { turn: u64, text: String },
     Interrupt(u64),
@@ -53,7 +52,6 @@ pub(crate) struct ProviderEvents {
     pub(super) close: watch::Receiver<Option<String>>,
 }
 
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 impl ProviderEvents {
     #[cfg(test)]
     pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {

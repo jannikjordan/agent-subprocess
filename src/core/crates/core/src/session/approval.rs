@@ -43,7 +43,6 @@ impl Key {
     }
 }
 
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) struct Request {
     pub evidence: Option<Evidence>,
     pub key: Key,
