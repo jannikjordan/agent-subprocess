@@ -19,7 +19,7 @@ from _scenarios import install_sidecar, launches, observations, read_observation
 
 from _windows_console import run_consoleless_worker
 
-from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
+from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
 from agent_subprocess._auth import AuthOperation
 from agent_subprocess._wire import WireError
 
@@ -115,6 +115,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             pickle.dumps(events[1])
         with self.assertRaises(TypeError):
             events[1].__getstate__()
+        with self.assertRaises(TypeError):
+            pickle.dumps(AuthBrowserChallenge(2, "https://example.invalid"))
         self.assertEqual((result.outcome, result.status, result.plan), ("succeeded", "signed_in_eligible", "plus"))
         entries = observations(self.root)
         self.assertNotIn(self.sentinel, repr((events, result, entries)))

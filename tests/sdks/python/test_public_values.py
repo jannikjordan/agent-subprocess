@@ -47,21 +47,21 @@ def sample(cls: type):
     return value
 
 
-def round_trip(value, protocol: int = pickle.DEFAULT_PROTOCOL):
-    """A loaded copy: some classes normalize their fields on load."""
-    return pickle.loads(pickle.dumps(value, protocol))
-
-
 def placement(cls: type) -> dict:
     return {"module": cls.__module__, "bases": [f"{base.__module__}.{base.__name__}" for base in cls.__bases__]}
+
+
+def state(value) -> dict:
+    """What a loaded value holds, including the fields its repr hides."""
+    hidden = {f.name: repr(getattr(value, f.name)) for f in dataclasses.fields(value) if not f.repr}
+    return {"repr": repr(value), "hidden": hidden}
 
 
 def describe(cls: type) -> dict:
     entry = placement(cls)
     if is_value(cls):
-        value = sample(cls)
-        entry["repr"] = repr(value)
-        entry["pickle"] = base64.b64encode(pickle.dumps(value, protocol=4)).decode("ascii")
+        payload = pickle.dumps(sample(cls), protocol=4)
+        entry.update(state(pickle.loads(payload)), pickle=base64.b64encode(payload).decode("ascii"))
     return entry
 
 
@@ -76,27 +76,18 @@ class PublicValueTest(unittest.TestCase):
         recorded = {name: {key: entry[key] for key in ("module", "bases")} for name, entry in self.recorded.items()}
         self.assertEqual(current, recorded)
 
-    def test_stored_pickles_load_unchanged(self):
+    def test_stored_and_current_pickles_load_every_field(self):
         for name, cls in public_classes().items():
             if not is_value(cls):
                 continue
-            with self.subTest(name=name):
-                restored = pickle.loads(base64.b64decode(self.recorded[name]["pickle"]))
-                self.assertIs(type(restored), cls)
-                # Equality also covers the fields that repr hides.
-                self.assertEqual(restored, round_trip(sample(cls)))
-                self.assertEqual(repr(restored), self.recorded[name]["repr"])
-
-    def test_values_survive_every_pickle_protocol(self):
-        for name, cls in public_classes().items():
-            if not is_value(cls):
-                continue
-            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
-                with self.subTest(name=name, protocol=protocol):
-                    restored = round_trip(sample(cls), protocol)
+            expected = {key: self.recorded[name][key] for key in ("repr", "hidden")}
+            payloads = [base64.b64decode(self.recorded[name]["pickle"])]
+            payloads += [pickle.dumps(sample(cls), protocol) for protocol in range(pickle.HIGHEST_PROTOCOL + 1)]
+            for number, payload in enumerate(payloads):
+                with self.subTest(name=name, payload=number):
+                    restored = pickle.loads(payload)
                     self.assertIs(type(restored), cls)
-                    self.assertEqual(restored, round_trip(sample(cls)))
-                    self.assertEqual(repr(restored), self.recorded[name]["repr"])
+                    self.assertEqual(state(restored), expected)
 
 
 def add_missing() -> None:
@@ -104,7 +95,8 @@ def add_missing() -> None:
     recorded = json.loads(RECORDED.read_text("utf-8")) if RECORDED.exists() else {}
     for name, cls in public_classes().items():
         recorded.setdefault(name, describe(cls))
-    RECORDED.write_text(json.dumps(recorded, indent=2) + "\n", "utf-8")
+    lines = (f"  {json.dumps(name)}: {json.dumps(entry)}" for name, entry in recorded.items())
+    RECORDED.write_text("{\n" + ",\n".join(lines) + "\n}\n", "utf-8")  # one line per class
 
 
 if __name__ == "__main__":
