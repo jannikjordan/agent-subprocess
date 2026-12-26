@@ -1,8 +1,8 @@
 //! Explicit installation from the qualified official bootstrap recipes.
-use crate::claims::LockedFile;
-use crate::failure::Failure;
+use crate::system::claims::LockedFile;
+use crate::base::failure::Failure;
 use crate::providers::Provider;
-use crate::{operation, process, protocol};
+use crate::{run::operation, system::process, wire::protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -87,7 +87,7 @@ fn unavailable(provider: Provider, custom: bool, windows_install: bool) -> Optio
     }
     #[cfg(target_os = "macos")]
     if cfg!(target_arch = "aarch64")
-        && (crate::evidence::macos_installer(provider) || unix::macos_test_route())
+        && (crate::rules::evidence::macos_installer(provider) || unix::macos_test_route())
     {
         return unix::unavailable(&recipe(provider));
     }
@@ -253,7 +253,7 @@ fn settled(outcome: Result<(), Failure>, stop: &process::Stop) -> Result<(), Fai
             "installer_execution_failed",
             "An installer descendant may still be running. The install destination could not be verified.",
         )),
-        _ if stop.is_set() => Err(crate::host_auth::interruption(stop)),
+        _ if stop.is_set() => Err(crate::account::host_auth::interruption(stop)),
         _ => outcome,
     }
 }
@@ -281,7 +281,7 @@ fn claim(home: &Path) -> Result<LockedFile, Failure> {
     #[cfg(windows)]
     let file = {
         let _ = home;
-        crate::claims::open_claim("installer.lock")
+        crate::system::claims::open_claim("installer.lock")
     };
     LockedFile::try_lock(file.map_err(|_| verify::destination_failure())?).map_err(|error| {
         match error {

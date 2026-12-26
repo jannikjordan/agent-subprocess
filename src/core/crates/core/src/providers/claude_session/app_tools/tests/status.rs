@@ -30,7 +30,7 @@ impl Rig {
             tools: Vec::new(),
             next_id: 3,
         };
-        let selection = crate::protocol::ModelSelection {
+        let selection = crate::wire::protocol::ModelSelection {
             model: None,
             effort: None,
         };

@@ -1,6 +1,6 @@
 use super::*;
-use crate::platform::TemporaryDirectory;
-use crate::protocol::Inbound;
+use crate::system::platform::TemporaryDirectory;
+use crate::wire::protocol::Inbound;
 use std::fs;
 use std::path::PathBuf;
 
@@ -40,10 +40,10 @@ struct Fake {
 impl Fake {
     fn new(script: Vec<Value>) -> Self {
         let root = TemporaryDirectory::for_test();
-        let directory = crate::platform::resolve(root.path()).unwrap();
+        let directory = crate::system::platform::resolve(root.path()).unwrap();
         let workspace = directory.join("workspace");
         fs::create_dir(&workspace).unwrap();
-        let binary = crate::platform::resolve(crate::evidence::schema_fake_cli()).unwrap();
+        let binary = crate::system::platform::resolve(crate::rules::evidence::schema_fake_cli()).unwrap();
         let scenario = directory.join("scenario.json");
         fs::write(&scenario, json!({
             "version": "2.1.400 (Claude Code)",
@@ -95,7 +95,7 @@ impl Fake {
             *script = with_notices(script.as_array().unwrap()).into();
         });
         let Inbound::Run(request) =
-            crate::protocol::parse_frame(self.request.to_string().as_bytes(), true)
+            crate::wire::protocol::parse_frame(self.request.to_string().as_bytes(), true)
         else {
             panic!("run frame");
         };
@@ -107,7 +107,7 @@ impl Fake {
             Ok((writer.clone(), move || drop(sender)))
         });
         let (code, ()) = tokio::join!(
-            crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
+            crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope(
                 [2, 1, 353],
                 process::CHILD_ENVIRONMENT.scope(
                     self.environment(),
@@ -713,7 +713,7 @@ fn app_tools_calls_ignore_unknown_stream_events() {
     let config: Config = Config::single(
         serde_json::from_value(json!({"command":"app", "allowed_tools":["ping"]})).unwrap(),
     );
-    let writer = crate::protocol::Writer::new();
+    let writer = crate::wire::protocol::Writer::new();
     let observe = |event: Value| {
         calls::Calls::default().observe(
             &json!({"type":"stream_event", "event":event}),
@@ -778,7 +778,7 @@ fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
             r#"{},"app_tools":{{"command":{command},"allowed_tools":["ping"],"args":["{escaped}"]}}}}"#,
             &base[..base.len() - 1]
         );
-        let Inbound::Run(parsed) = crate::protocol::parse_frame(text.as_bytes(), true) else {
+        let Inbound::Run(parsed) = crate::wire::protocol::parse_frame(text.as_bytes(), true) else {
             panic!("attributable request");
         };
         assert_eq!(parsed.selector_failure.is_none(), accepted, "{length}");
@@ -790,7 +790,7 @@ fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
         format!(r#"{{"command":{command},"allowed_tools":["ping"],"args":["${{HOME}}"]}}"#),
     ] {
         let text = format!(r#"{},"app_tools":{config}}}"#, &base[..base.len() - 1]);
-        let Inbound::Run(parsed) = crate::protocol::parse_frame(text.as_bytes(), true) else {
+        let Inbound::Run(parsed) = crate::wire::protocol::parse_frame(text.as_bytes(), true) else {
             panic!("{text}");
         };
         assert_eq!(parsed.selector_failure.unwrap().code, "invalid_request");
@@ -1005,7 +1005,7 @@ async fn app_tools_discovery_probes_without_a_session() {
     let argv: Vec<String> = serde_json::from_value(fake.request["executable"].clone()).unwrap();
     let (_handle, stop) = process::stop_channel();
     let query = || {
-        crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
+        crate::rules::evidence::APP_TOOLS_TEST_MINIMUM.scope(
             [2, 1, 353],
             process::CHILD_ENVIRONMENT.scope(
                 fake.environment(),
@@ -1240,7 +1240,7 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
                     json!([{"write_pid":"server.pid"}, {"wait_for_file":"leave"}, {"touch":"leaving"}, {"exit":0}])
             },
         );
-        let binary = crate::evidence::schema_fake_cli();
+        let binary = crate::rules::evidence::schema_fake_cli();
         let spec = Spec {
             argv: vec![
                 binary.into(),

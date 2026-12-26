@@ -1,5 +1,5 @@
 use super::*;
-use crate::platform::TemporaryDirectory;
+use crate::system::platform::TemporaryDirectory;
 use std::fs;
 
 struct Case {
@@ -11,11 +11,11 @@ struct Case {
 impl Case {
     fn new(turn: Vec<Value>) -> Self {
         let root = TemporaryDirectory::for_test();
-        let base = crate::platform::resolve(root.path()).unwrap();
+        let base = crate::system::platform::resolve(root.path()).unwrap();
         let cwd = base.join("workspace");
         let home = base.join("home");
-        crate::platform::create_private_directory(&cwd).unwrap();
-        crate::platform::create_private_directory(&home).unwrap();
+        crate::system::platform::create_private_directory(&cwd).unwrap();
+        crate::system::platform::create_private_directory(&home).unwrap();
         fs::write(base.join("native.json"), json!({"observe":"native-observed.jsonl", "run":{"steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}}]}}).to_string()).unwrap();
         let adapter = base.join("adapter.json");
         fs::write(
@@ -39,7 +39,7 @@ impl Case {
             adapter: self.adapter.clone(),
             workspace_trusted: true,
             managed: Default::default(),
-            environment: crate::auth::configured_environment(
+            environment: crate::account::auth::configured_environment(
                 &[
                     ("HOME".into(), self.home.clone().into_os_string()),
                     ("USERPROFILE".into(), self.home.clone().into_os_string()),
@@ -56,13 +56,13 @@ impl Case {
     }
     fn request(&self) -> RunFrame {
         // S2a's typed serve seam is the only way past the public configured refusal.
-        let Inbound::Run(mut request) = crate::protocol::parse_frame(json!({
+        let Inbound::Run(mut request) = crate::wire::protocol::parse_frame(json!({
             "type":"run", "run_id":"configured", "provider":"claude", "cwd":self.cwd,
             "prompt":"Synthetic\n\"escaped\"", "permissions":"prompt_only", "deadline_seconds":FIXTURE_BUDGET.as_secs_f64(),
         }).to_string().as_bytes(), true) else { panic!("run frame"); };
         request.permissions = "user_cli".into();
         request.executable = Some(vec![
-            crate::evidence::schema_fake_cli().to_str().unwrap().into(),
+            crate::rules::evidence::schema_fake_cli().to_str().unwrap().into(),
             self.root
                 .path()
                 .join("native.json")
@@ -92,18 +92,18 @@ impl Case {
         observe: F,
     ) -> (Value, Vec<Value>)
     where
-        F: FnOnce(Writer, crate::process::StopHandle, mpsc::Sender<Inbound>) -> Fut,
+        F: FnOnce(Writer, crate::system::process::StopHandle, mpsc::Sender<Inbound>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let output = Writer::new();
         let writer = output.clone();
         let (ready, receive) = tokio::sync::oneshot::channel();
         let (inbound, inbound_ready) = tokio::sync::oneshot::channel();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let finished = count.clone();
-        let evidence = vec![(request.provider, crate::platform::current().unwrap())];
-        let serve = Box::pin(crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+        let evidence = vec![(request.provider, crate::system::platform::current().unwrap())];
+        let serve = Box::pin(crate::rules::evidence::TEST_CONFIGURED_ROUTES.scope(
             evidence,
             crate::run_test_hooks::BEFORE_FINISHED.scope(
                 Box::new(move || finished.set(finished.get() + 1)),
@@ -161,7 +161,7 @@ async fn wire_run_mode(
     expected_error: Option<&str>,
 ) -> Vec<Value> {
     use std::io::{BufRead, BufReader, Write};
-    crate::process::start_test_spawner();
+    crate::system::process::start_test_spawner();
     let (input, mut send) = std::io::pipe().unwrap();
     let (output, sink) = std::io::pipe().unwrap();
     let (events, mut receive) = mpsc::channel(128);
@@ -179,21 +179,21 @@ async fn wire_run_mode(
         "event_window":{"frames":1,"bytes":33554432}, "answer_deltas":request.answer_deltas,
         "model":request.selection.model,"effort":request.selection.effort,"executable":request.executable});
     let marker = case.root.path().join("wire-startup");
-    let serve = Box::pin(crate::evidence::TEST_CONFIGURED_DELTA_ROUTES.scope(
+    let serve = Box::pin(crate::rules::evidence::TEST_CONFIGURED_DELTA_ROUTES.scope(
         if request.answer_deltas {
-            vec![(provider, crate::platform::current().unwrap())]
+            vec![(provider, crate::system::platform::current().unwrap())]
         } else {
             vec![]
         },
-        crate::evidence::TEST_CONFIGURED_ROUTES.scope(
-            vec![(provider, crate::platform::current().unwrap())],
+        crate::rules::evidence::TEST_CONFIGURED_ROUTES.scope(
+            vec![(provider, crate::system::platform::current().unwrap())],
             FIXTURE.scope(
                 fixture,
                 crate::serve(move |identity, sender, close, stop| {
                     let (writer, thread) = Writer::start_sink(identity, move || sink)?;
                     let reader_writer = writer.clone();
                     std::thread::spawn(move || {
-                        crate::protocol::read_frames(
+                        crate::wire::protocol::read_frames(
                             &mut BufReader::new(input),
                             sender,
                             close,
@@ -321,7 +321,7 @@ fn candidate_pair(case: &Case, provider: &str, old: &str, scenario: &Path) -> Ve
             let root = case.root.path().join(slot);
             fs::create_dir(&root).unwrap();
             let executable = root.join(format!("{provider}.exe"));
-            fake_cli::executable::copy(crate::evidence::schema_fake_cli(), &executable).unwrap();
+            fake_cli::executable::copy(crate::rules::evidence::schema_fake_cli(), &executable).unwrap();
             let mut script = source.clone();
             script["observe"] = json!("candidate.jsonl");
             if slot == "a" {
@@ -368,9 +368,9 @@ async fn configured_serve_sends_one_prompt_and_settles_before_finished() {
         let mut request = case.request();
         request.answer_deltas = answer_deltas;
         if answer_deltas {
-            assert!(crate::evidence::configured_deltas(
+            assert!(crate::rules::evidence::configured_deltas(
                 request.provider,
-                crate::platform::current().unwrap()
+                crate::system::platform::current().unwrap()
             ));
         }
         let (result, events) = case.run(request, case.fixture()).await;
@@ -481,8 +481,8 @@ async fn configured_native_exit_and_record_limits_are_authoritative() {
 #[tokio::test]
 async fn configured_answer_limit_boundary_and_overflow() {
     for bytes in [
-        crate::operation::MAX_ANSWER_BYTES,
-        crate::operation::MAX_ANSWER_BYTES + 1,
+        crate::run::operation::MAX_ANSWER_BYTES,
+        crate::run::operation::MAX_ANSWER_BYTES + 1,
     ] {
         let case = Case::new(vec![
             json!({"event":{"kind":"answer_snapshot","data":{"text":"x".repeat(bytes)}}}),
@@ -491,7 +491,7 @@ async fn configured_answer_limit_boundary_and_overflow() {
         let (result, _) = case.run(case.request(), case.fixture()).await;
         assert_eq!(
             result["result"]["status"],
-            if bytes == crate::operation::MAX_ANSWER_BYTES {
+            if bytes == crate::run::operation::MAX_ANSWER_BYTES {
                 "succeeded"
             } else {
                 "failed"
@@ -562,7 +562,7 @@ async fn typed_routes_preserve_restricted_permissions() {
     ));
     request.permissions = "workspace_read".into();
     let selected = crate::providers::RunLaunch::select(&request, false);
-    if crate::platform::current() == Some(crate::platform::Platform::Darwin) {
+    if crate::system::platform::current() == Some(crate::system::platform::Platform::Darwin) {
         assert!(matches!(
             selected.unwrap(),
             crate::providers::RunLaunch::Restricted(
@@ -584,7 +584,7 @@ async fn configured_ordinary_overflow_keeps_the_final_snapshot() {
     assert_eq!(result["result"]["status"], "succeeded", "{result}");
     assert_eq!(result["result"]["text"], "Final");
     assert_eq!(events.iter().filter(|e| e["kind"] == "started").count(), 1);
-    assert!(events.len() <= crate::protocol::WRITER_QUEUE + 2);
+    assert!(events.len() <= crate::wire::protocol::WRITER_QUEUE + 2);
 }
 
 fn card(name: &str) -> Value {
@@ -948,7 +948,7 @@ async fn configured_argument_budget_refuses_before_native_exec() {
 
 #[test]
 fn configured_sdk_frame_boundary_including_newline_and_escaped_data() {
-    use crate::protocol::{MAX_SDK_FRAME, read_line};
+    use crate::wire::protocol::{MAX_SDK_FRAME, read_line};
     let prefix = b"{\"type\":\"cancel\",\"ignored\":\"";
     let suffix = b"\"}\n";
     let mut frame = prefix.to_vec();
@@ -962,7 +962,7 @@ fn configured_sdk_frame_boundary_including_newline_and_escaped_data() {
     frame.extend_from_slice(suffix);
     assert_eq!(frame.len(), MAX_SDK_FRAME);
     assert!(matches!(
-        crate::protocol::parse_frame(
+        crate::wire::protocol::parse_frame(
             &read_line(&mut std::io::Cursor::new(&frame))
                 .unwrap()
                 .unwrap(),
@@ -1101,7 +1101,7 @@ mod claude_configured {
     const ID: &str = "00000000-0000-4000-8000-000000000c1a";
     pub(super) fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
         let case = Case::new(vec![]);
-        crate::platform::create_private_directory(&case.home.join(".claude")).unwrap();
+        crate::system::platform::create_private_directory(&case.home.join(".claude")).unwrap();
         let mut fixture = case.fixture();
         fixture.adapter = PathBuf::new();
         let policy = case.home.join("managed-settings.json");
@@ -1318,7 +1318,7 @@ mod claude_configured {
         for (size, terminal_text) in [
             (256 * 1024 + 4, true),
             (256 * 1024 + 4, false),
-            (crate::operation::MAX_ANSWER_BYTES - 64 * 1024, false),
+            (crate::run::operation::MAX_ANSWER_BYTES - 64 * 1024, false),
         ] {
             let text = format!("{}tail", "x".repeat(size - 4));
             let (case, request, fixture) = setup(None, None);
@@ -1568,7 +1568,7 @@ mod claude_configured {
             &case.root.path().join("native.json"),
         );
         request.executable = None;
-        let (result, _) = crate::operation::TEST_DISCOVERY_CANDIDATES
+        let (result, _) = crate::run::operation::TEST_DISCOVERY_CANDIDATES
             .scope(candidates, case.run(request, fixture))
             .await;
         assert_eq!(result["result"]["text"], "Answer", "{result}");
@@ -2727,7 +2727,7 @@ fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
 async fn configured_deltas_public_python_native_barrier() {
     use std::io::BufReader;
     use std::process::{Command, Stdio};
-    crate::process::start_test_spawner();
+    crate::system::process::start_test_spawner();
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(4)
@@ -2764,11 +2764,11 @@ async fn configured_deltas_public_python_native_barrier() {
                 .expect("Python SDK test interpreter");
             let input = child.stdout.take().unwrap();
             let output = child.stdin.take().unwrap();
-            let scope = vec![(provider, crate::platform::current().unwrap())];
-            let code = crate::evidence::TEST_CONFIGURED_DELTA_ROUTES
+            let scope = vec![(provider, crate::system::platform::current().unwrap())];
+            let code = crate::rules::evidence::TEST_CONFIGURED_DELTA_ROUTES
                 .scope(
                     scope.clone(),
-                    crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+                    crate::rules::evidence::TEST_CONFIGURED_ROUTES.scope(
                         scope,
                         FIXTURE.scope(
                             fixture,
@@ -2777,7 +2777,7 @@ async fn configured_deltas_public_python_native_barrier() {
                                     Writer::start_sink(identity, move || output)?;
                                 let read_writer = writer.clone();
                                 std::thread::spawn(move || {
-                                    crate::protocol::read_frames(
+                                    crate::wire::protocol::read_frames(
                                         &mut BufReader::new(input),
                                         sender,
                                         close,

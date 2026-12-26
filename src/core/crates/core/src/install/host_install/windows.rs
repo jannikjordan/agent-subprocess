@@ -4,11 +4,11 @@ use super::verify::{
     self, Context, Destination, destination_failure, fixture, system_tool,
 };
 use super::{Recipe, transport};
-use crate::failure::Failure;
-use crate::platform::{self, TemporaryDirectory};
-use crate::process::{Spec, Stop};
+use crate::base::failure::Failure;
+use crate::system::platform::{self, TemporaryDirectory};
+use crate::system::process::{Spec, Stop};
 use crate::providers::Provider;
-use crate::user_cli::filesystem::{Identity, identity};
+use crate::screening::user_cli::filesystem::{Identity, identity};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -110,7 +110,7 @@ fn elevated() -> bool {
     // CI runners are elevated, so a debug fixture states the elevation itself.
     #[cfg(debug_assertions)]
     if fixture().is_some() {
-        return crate::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_ELEVATED");
+        return crate::base::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_ELEVATED");
     }
     token_elevated().unwrap_or(true)
 }

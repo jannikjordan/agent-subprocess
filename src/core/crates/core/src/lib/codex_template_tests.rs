@@ -4,7 +4,7 @@
 use super::*;
 use crate::providers::codex_app_server::held::Route;
 use crate::providers::codex_app_server::image_generation::{held_turn, launch};
-use crate::run_rules::TEST_ADMISSION_ROUTES;
+use crate::rules::run_rules::TEST_ADMISSION_ROUTES;
 use std::path::Path;
 use crate::providers::{codex_app_server_launch, codex_image_generation_settings};
 
@@ -129,7 +129,7 @@ async fn codex_generation_reads_the_template_pins_back() {
 
 #[tokio::test]
 async fn codex_generation_takes_the_floor_of_the_combination() {
-    let row = |feature, minimum| (feature, "codex", crate::platform::current().unwrap().name(),
+    let row = |feature, minimum| (feature, "codex", crate::system::platform::current().unwrap().name(),
         "prompt_only", "ephemeral", "", Some(minimum));
     let rows = vec![row("image_input", [0, 180, 0]), row("image_generation_with_images", [9, 0, 0])];
     let outcome = TEST_ADMISSION_ROUTES.scope(rows, templates(&["AAAA"]).run()).await;

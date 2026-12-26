@@ -1,7 +1,7 @@
 //! Compilation and bounded validation for the common output schema subset.
 
-use crate::exact_json::{ExactValue, MAX_SCHEMA_BYTES, Payload, ReadError, Scalar, ScalarKind};
-use crate::process::{Stop, StopReason, check_deadline};
+use crate::base::exact_json::{ExactValue, MAX_SCHEMA_BYTES, Payload, ReadError, Scalar, ScalarKind};
+use crate::system::process::{Stop, StopReason, check_deadline};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Instant;
 
@@ -304,8 +304,8 @@ fn in_enum(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exact_json::MAX_OUTPUT_BYTES;
-    use crate::process::{StopHandle, stop_channel};
+    use crate::base::exact_json::MAX_OUTPUT_BYTES;
+    use crate::system::process::{StopHandle, stop_channel};
     use serde_json::{Value, json};
     use std::time::Duration;
 

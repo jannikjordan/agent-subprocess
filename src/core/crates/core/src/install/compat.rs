@@ -4,8 +4,8 @@
 //! The binary's help must declare the options of every launch, except for
 //! hidden options with separate qualification.
 
-use crate::failure::{Error, Failure, Result};
-use crate::process::{Exit, Invocation, Reply, Stop, command, run_child};
+use crate::base::failure::{Error, Failure, Result};
+use crate::system::process::{Exit, Invocation, Reply, Stop, command, run_child};
 use crate::providers::{Launch, Provider};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -444,7 +444,7 @@ impl<'a> Installation<'a> {
         let feature = launches
             .iter()
             .find_map(|launch| launch.run_feature)
-            .map(|feature| crate::run_rules::feature_label(feature.name()))
+            .map(|feature| crate::rules::run_rules::feature_label(feature.name()))
             .unwrap_or("requested operation");
         for required in launches.iter().flat_map(|launch| launch.required()) {
             let scope = required.scope;
@@ -459,7 +459,7 @@ impl<'a> Installation<'a> {
                 return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
             }
             let hidden_turn_limit = self.provider == Provider::Claude
-                && required.options.contains(&crate::turn_limit::FLAG);
+                && required.options.contains(&crate::rules::turn_limit::FLAG);
             if hidden_turn_limit
                 && !(help.has_usage && help.options.contains("--print") && help.names(scope, &[]))
             {
@@ -472,7 +472,7 @@ impl<'a> Installation<'a> {
                     .into_iter()
                     .filter(|&option| {
                         !(help.options.contains(option)
-                            || hidden_turn_limit && option == crate::turn_limit::FLAG
+                            || hidden_turn_limit && option == crate::rules::turn_limit::FLAG
                             // The help names the file form in prose only. A CLI
                             // without it exits with an unknown option error.
                             || option == crate::providers::SYSTEM_PROMPT_FILE_FLAG
@@ -487,8 +487,8 @@ impl<'a> Installation<'a> {
             return Ok(version_failure(
                 self.provider,
                 &version,
-                crate::turn_limit::MINIMUM,
-                crate::turn_limit::FEATURE,
+                crate::rules::turn_limit::MINIMUM,
+                crate::rules::turn_limit::FEATURE,
                 BuildMetadata::Allow,
             )
             .map(|failure| failure.message));
@@ -504,7 +504,7 @@ impl<'a> Installation<'a> {
 
     /// Reserve both cleanup grace periods plus one grace period for the reply.
     pub(crate) fn limit_discovery_budget(&mut self) {
-        let reserve = crate::process::GRACE * 3;
+        let reserve = crate::system::process::GRACE * 3;
         self.deadline = self.deadline.checked_sub(reserve).unwrap_or(self.deadline);
     }
 
@@ -641,11 +641,11 @@ impl<'a> Installation<'a> {
     /// Enforce the selected image route's floor without leaking an ordinary
     /// compatibility error in place of its input refusal.
     pub(crate) async fn require_image_version(&self, minimum: [u32; 3]) -> Result<()> {
-        self.require_version(minimum, crate::image_input::FEATURE).await.map_err(|error| {
+        self.require_version(minimum, crate::run::image_input::FEATURE).await.map_err(|error| {
             if matches!(error.code(), Some("timeout" | "cancelled")) {
                 error
             } else {
-                crate::image_input::unsupported().into()
+                crate::run::image_input::unsupported().into()
             }
         })
     }
@@ -726,7 +726,7 @@ impl<'a> Installation<'a> {
             cwd: self.cwd,
             input: Vec::new(),
             interactive: false,
-            records: crate::process::RecordMode::Text,
+            records: crate::system::process::RecordMode::Text,
             label: hook_label!(if args == ["--version"] {
                 "version"
             } else {
@@ -746,8 +746,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn version_probe_policy_and_failed_cache() {
-        let root = crate::platform::TemporaryDirectory::for_test();
-        let (_handle, stop) = crate::process::stop_channel();
+        let root = crate::system::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let now = Instant::now();
         let optional_deadline = now + VERSION_TIME;
         let deadline = now + Duration::from_secs(12);
@@ -810,8 +810,8 @@ mod tests {
 
     #[tokio::test]
     async fn version_probe_required_errors_remain_typed() {
-        let root = crate::platform::TemporaryDirectory::for_test();
-        let (_handle, stop) = crate::process::stop_channel();
+        let root = crate::system::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::system::process::stop_channel();
         for code in ["timeout", "cancelled", "cli_missing", "permission_denied"] {
             let installation = Installation::new(
                 Provider::Codex,
@@ -838,9 +838,9 @@ mod tests {
 
     #[tokio::test]
     async fn version_probe_unusable_output_refuses_without_a_prompt() {
-        crate::process::start_test_spawner();
-        let root = crate::platform::TemporaryDirectory::for_test();
-        let (_handle, stop) = crate::process::stop_channel();
+        crate::system::process::start_test_spawner();
+        let root = crate::system::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::system::process::stop_channel();
         for banner in [
             serde_json::Value::Null,
             serde_json::json!("unknown"),
@@ -857,7 +857,7 @@ mod tests {
             let installation = Installation::new(
                 Provider::Codex,
                 vec![
-                    crate::evidence::schema_fake_cli().into(),
+                    crate::rules::evidence::schema_fake_cli().into(),
                     scenario.into_os_string(),
                 ],
                 root.path(),
@@ -980,7 +980,7 @@ mod tests {
                 meets_minimum(
                     Provider::Claude,
                     banner.as_bytes(),
-                    crate::turn_limit::MINIMUM,
+                    crate::rules::turn_limit::MINIMUM,
                     BuildMetadata::Allow,
                 ),
                 allowed,

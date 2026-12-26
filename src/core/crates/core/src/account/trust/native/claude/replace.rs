@@ -180,7 +180,7 @@ fn creation_mode_is_acceptable(error: &io::Error) -> bool {
 
 fn rename(parent: &File, from: &CStr, to: &CStr, replace: bool) -> io::Result<()> {
     // Without `replace`, a writer outside our lock may have just created the initial store.
-    crate::platform::rename_at(Some(parent), from, to, replace)
+    crate::system::platform::rename_at(Some(parent), from, to, replace)
 }
 
 #[test]

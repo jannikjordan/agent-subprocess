@@ -1,29 +1,29 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::artifacts::{Artifact, Staging};
-use crate::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
-use crate::claims::{Claim, Store};
-use crate::compat::{HelpCache, Installation};
-use crate::discovery;
+use crate::run::artifacts::{Artifact, Staging};
+use crate::account::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
+use crate::system::claims::{Claim, Store};
+use crate::install::compat::{HelpCache, Installation};
+use crate::install::discovery;
 #[cfg(test)]
-use crate::evidence::Retention;
-use crate::evidence::{self, RunOptIn, RunRoute};
-use crate::exact_json::Payload;
-use crate::failure::{Error, Failure, Result, os_failure};
-use crate::image_input::{self, validator};
-use crate::usage_headroom::{self, Guard, Route as GuardRoute};
-use crate::platform::schema_file::{PrivateFile, SCHEMA_FILE, profile_directory::ProfileDirectory};
-use crate::platform::{self, Platform};
-use crate::process::{
+use crate::rules::evidence::Retention;
+use crate::rules::evidence::{self, RunOptIn, RunRoute};
+use crate::base::exact_json::Payload;
+use crate::base::failure::{Error, Failure, Result, os_failure};
+use crate::run::image_input::{self, validator};
+use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute};
+use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE, profile_directory::ProfileDirectory};
+use crate::system::platform::{self, Platform};
+use crate::system::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
 };
-use crate::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
+use crate::wire::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
     claude_session, codex_app_server, codex_run_launch, config_path, run_launch, select_run,
 };
-use crate::reports::{Output as ReportOutput, ReportSpec};
-use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
+use crate::run::reports::{Output as ReportOutput, ReportSpec};
+use crate::base::schema_subset::{Schema, ValidationBudget, ValidationError};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 #[cfg(test)]
-#[path = "../tests/conformance/run_producer_barrier.rs"]
+#[path = "../../tests/conformance/run_producer_barrier.rs"]
 mod run_producer_barrier;
 
 const MAX_PROMPT_BYTES: usize = 1_048_576;
@@ -206,8 +206,8 @@ fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>)
 async fn configured_version(provider: Provider, installation: &Installation<'_>) -> Result<()> {
     installation
         .require_version(
-            crate::compat::configured_minimum(provider),
-            crate::compat::CONFIGURED_FEATURE,
+            crate::install::compat::configured_minimum(provider),
+            crate::install::compat::CONFIGURED_FEATURE,
         )
         .await
 }
@@ -249,7 +249,7 @@ fn run_mode_refusal(
     (permission, session): (Permission, Session<'_>),
     executable: Option<&[String]>,
 ) -> Option<Failure> {
-    let mode = crate::run_rules::RunMode {
+    let mode = crate::rules::run_rules::RunMode {
         provider: provider.name(),
         os: platform.name(),
         permissions: permission.name(),
@@ -279,7 +279,7 @@ pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> 
     .collect();
     let platform = check_platform().ok()?;
     run_feature_refusal(
-        crate::run_rules::RunMode {
+        crate::rules::run_rules::RunMode {
             provider: request.provider.name(),
             os: platform.name(),
             permissions: "user_cli",
@@ -299,12 +299,12 @@ pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> 
 }
 
 fn run_feature_refusal(
-    mode: crate::run_rules::RunMode<'_>,
+    mode: crate::rules::run_rules::RunMode<'_>,
     provider: Provider,
     platform: Platform,
     executable: Option<&[String]>,
 ) -> Option<Failure> {
-    crate::run_rules::refusal(mode, &|feature, target| {
+    crate::rules::run_rules::refusal(mode, &|feature, target| {
         let opt_in = RunOptIn::ALL
             .into_iter()
             .find(|entry| entry.name() == feature)
@@ -442,7 +442,7 @@ impl SchemaRun {
         };
         // A ready worker already checked the clock at completion. Cleanup or
         // a late poll of its result does not debit the budget a second time.
-        crate::process::before_stop(pending, stop, deadline)
+        crate::system::process::before_stop(pending, stop, deadline)
             .await?
             .map_err(|_| {
                 Failure::new(
@@ -456,7 +456,7 @@ impl SchemaRun {
         &mut self,
         provider: Provider,
         decoder: &Decoder,
-        exit: crate::process::Exit,
+        exit: crate::system::process::Exit,
         stop: &Stop,
         deadline: Instant,
     ) -> std::result::Result<Box<RawValue>, Failure> {
@@ -465,7 +465,7 @@ impl SchemaRun {
         #[cfg(test)]
         let _ = OBSERVE_VALIDATION.try_with(|observed| {
             observed.drain_cut_off.store(
-                matches!(exit.output, crate::process::Output::CutOff),
+                matches!(exit.output, crate::system::process::Output::CutOff),
                 std::sync::atomic::Ordering::Relaxed,
             );
         });
@@ -628,7 +628,7 @@ impl RunState<'_> {
         }
     }
 
-    fn publish_usage(&self, before: Option<crate::run_usage::RunUsage>) {
+    fn publish_usage(&self, before: Option<crate::run::run_usage::RunUsage>) {
         if let Some(summary) = self.decoder.usage_summary
             && Some(summary) != before
         {
@@ -645,7 +645,7 @@ impl RunState<'_> {
             return Ok(());
         };
         #[cfg(debug_assertions)]
-        if kind == EventKind::Activity && crate::hooks::enabled(crate::hooks::PANIC_ON_ACTIVITY) {
+        if kind == EventKind::Activity && crate::base::hooks::enabled(crate::base::hooks::PANIC_ON_ACTIVITY) {
             panic!("test hook: panic during a run");
         }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
@@ -688,7 +688,7 @@ async fn execute(
     #[cfg(test)]
     if let Ok(delay) = TEST_RUN_DELAY.try_with(|delay| *delay) {
         // Exercise the real run deadline without depending on a child process clock.
-        return crate::process::before_stop(tokio::time::sleep(delay), stop, deadline)
+        return crate::system::process::before_stop(tokio::time::sleep(delay), stop, deadline)
             .await
             .map_err(Into::into);
     }
@@ -699,15 +699,15 @@ async fn execute(
     }
     if request.model_family.is_some() {
         return Err(Failure::new(
-            crate::model_catalog::UNAVAILABLE,
+            crate::rules::model_catalog::UNAVAILABLE,
             "Codex family selectors require a configured ephemeral run. Use a literal model ID for restricted runs.",
         ).into());
     }
     let platform = check_platform()?;
     if request.max_turns.is_some() {
-        crate::turn_limit::check(request, platform)?;
+        crate::rules::turn_limit::check(request, platform)?;
         if let Some(failure) = &request.selector_failure {
-            return Err(crate::turn_limit::unsupported(failure.message.clone()).into());
+            return Err(crate::rules::turn_limit::unsupported(failure.message.clone()).into());
         }
     }
     let settings = Settings {
@@ -761,7 +761,7 @@ async fn execute(
     check_executable(request.executable.as_deref())?;
     // A selector failure returned above, so a destination means the tool is allowed.
     let generation = request.artifact_dir.as_deref().map(|path| {
-        crate::artifacts::destination(Path::new(path)).ok_or_else(|| {
+        crate::run::artifacts::destination(Path::new(path)).ok_or_else(|| {
             Failure::new("invalid_request", "Choose an existing artifact_dir with an absolute path.")
                 .with_native_tool("image_generation", "invalid", "Create the directory first.")
         })
@@ -805,7 +805,7 @@ async fn execute(
         run_launch(&settings, &cwd, selection)?
     };
     if let Some(max_turns) = request.max_turns {
-        crate::turn_limit::add_to_launch(&mut run, max_turns);
+        crate::rules::turn_limit::add_to_launch(&mut run, max_turns);
     }
     if request.native_web_search {
         run.enable_claude_web_search(selection.0);
@@ -847,13 +847,13 @@ async fn execute(
             if request.max_turns.is_some()
                 && matches!(error.code(), Some("unsupported_setting" | "protocol_error"))
             {
-                return crate::turn_limit::unsupported(error.into_failure().message).into();
+                return crate::rules::turn_limit::unsupported(error.into_failure().message).into();
             }
             error
         })?;
         if let Some(problem) = &installation.problem {
             if request.max_turns.is_some() {
-                return Err(crate::turn_limit::unsupported(problem.clone()).into());
+                return Err(crate::rules::turn_limit::unsupported(problem.clone()).into());
             }
             let failure = Failure::new("unsupported_setting", problem);
             return Err(if request.native_web_search {
@@ -870,7 +870,7 @@ async fn execute(
             .into());
         }
         if generation.is_some()
-            && let Some(minimum) = crate::run_rules::native_tool_minimum(
+            && let Some(minimum) = crate::rules::run_rules::native_tool_minimum(
                 codex_app_server::image_generation::TOOL, request.provider.name(), platform.name())
         {
             installation.require_version(minimum, "Image generation").await
@@ -924,7 +924,7 @@ async fn execute(
         let policy = claude_session::guarded::Policy {
             guard: (*guard).clone(),
             route: route.clone(),
-            state: crate::auth::guard::claude_state(&argv, &cwd, stop, deadline, cleanup).await?,
+            state: crate::account::auth::guard::claude_state(&argv, &cwd, stop, deadline, cleanup).await?,
             readings: Arc::default(),
             stop: stop.clone(),
             deadline,
@@ -932,7 +932,7 @@ async fn execute(
         return Box::pin(run_guarded_claude(policy, &run_command, &cwd, prompt, state, cleanup)).await;
     }
     let guard = if let Some((guard, route)) = guard {
-        let admission = crate::auth::guard::preflight(
+        let admission = crate::account::auth::guard::preflight(
             request.provider, &argv, probe.path(), &cwd, guard, &route, stop, deadline, cleanup,
         ).await?;
         state.auth_source = Some(AuthSource::Subscription);
@@ -966,9 +966,9 @@ async fn execute(
         input: held.as_ref().map_or_else(|| prompt.as_bytes().to_vec(), HeldTurn::start),
         interactive: held.is_some(),
         records: match &held {
-            Some(held) => crate::process::RecordMode::LongJson(held.record_limit()),
-            None if request.native_web_search => crate::process::RecordMode::StrictJson,
-            None => crate::process::RecordMode::Json,
+            Some(held) => crate::system::process::RecordMode::LongJson(held.record_limit()),
+            None if request.native_web_search => crate::system::process::RecordMode::StrictJson,
+            None => crate::system::process::RecordMode::Json,
         },
         label: hook_label!("run"),
     };
@@ -998,7 +998,7 @@ async fn execute(
         };
         // The cleanup report belongs to image input; a generation run settles
         // like any other run and then publishes nothing on a failure.
-        let settle = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
+        let settle = |primary: Option<&Failure>, exit: Option<&crate::system::process::Exit>| {
             let turn = turn.lock().unwrap();
             if matches!(turn.0, HeldTurn::CodexGeneration(_)) {
                 return;
@@ -1007,8 +1007,8 @@ async fn execute(
             let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
             cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
         };
-        let (hold, held_stop) = crate::process::stop_channel();
-        let child = Box::pin(crate::process::run_child_with_settlement(
+        let (hold, held_stop) = crate::system::process::stop_channel();
+        let child = Box::pin(crate::system::process::run_child_with_settlement(
             invocation, &mut on_record, &held_stop, deadline, Some(&mut started), &settle,
         ));
         let exit = image_input::within_acceptance(
@@ -1053,12 +1053,12 @@ async fn execute(
             state.record(record)
         }
     };
-    let gate = guard.map(|(guard, admission)| -> crate::process::InputGate {
+    let gate = guard.map(|(guard, admission)| -> crate::system::process::InputGate {
         // The readings must still hold when the process starts.
         let readings = Arc::clone(&admitted_readings);
         Box::new(move || admission.admit(&guard, &mut readings.lock().unwrap()))
     });
-    let exit = crate::process::SPAWN_GATE.scope(
+    let exit = crate::system::process::SPAWN_GATE.scope(
         gate.into(),
         run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)),
     ).await;
@@ -1121,7 +1121,7 @@ async fn run_guarded_claude(
         cwd,
         input: GuardedTurn::start(),
         interactive: true,
-        records: crate::process::RecordMode::StrictJson,
+        records: crate::system::process::RecordMode::StrictJson,
         label: hook_label!("run"),
     };
     let turn = std::sync::Mutex::new((GuardedTurn::new(policy, prompt), &mut *state));
@@ -1135,15 +1135,15 @@ async fn run_guarded_claude(
             |record| state.record(record),
         )
     };
-    let settle = |primary: Option<&Failure>, _: Option<&crate::process::Exit>| {
+    let settle = |primary: Option<&Failure>, _: Option<&crate::system::process::Exit>| {
         if !turn.lock().unwrap().0.released() {
-            cleanup.probe_unsettled(primary.cloned().unwrap_or_else(crate::auth::guard::probe_failed));
+            cleanup.probe_unsettled(primary.cloned().unwrap_or_else(crate::account::auth::guard::probe_failed));
         }
     };
-    let (hold, held_stop) = crate::process::stop_channel();
+    let (hold, held_stop) = crate::system::process::stop_channel();
     let env = claude_session::guarded::environment(restricted_environment());
-    let child = crate::process::CHILD_ENVIRONMENT.scope(env, Box::pin(
-        crate::process::run_child_with_settlement(
+    let child = crate::system::process::CHILD_ENVIRONMENT.scope(env, Box::pin(
+        crate::system::process::run_child_with_settlement(
             invocation, &mut on_record, &held_stop, deadline, None, &settle,
         ),
     ));
@@ -1156,11 +1156,11 @@ async fn run_guarded_claude(
         state.auth_source = Some(AuthSource::Subscription);
     }
     if held.expired() {
-        return Err(crate::auth::guard::probe_failed().into());
+        return Err(crate::account::auth::guard::probe_failed().into());
     }
     let exit = exit?;
     if !held.released() {
-        return Err(crate::auth::guard::probe_failed().into());
+        return Err(crate::account::auth::guard::probe_failed().into());
     }
     if let Some(failure) = exit.incomplete() {
         return Err(failure.into());
@@ -1169,7 +1169,7 @@ async fn run_guarded_claude(
         .map_err(Into::into)
 }
 
-fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
+fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::system::process::Exit) -> std::result::Result<(), Failure> {
     let answer = if !released {
         Err(exit.incomplete().unwrap_or_else(|| ended_before_release(exit.code)))
     } else if let Some(failure) = exit.incomplete() {
@@ -1184,7 +1184,7 @@ fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Ex
 fn generation_run_result(
     decoder: &Decoder,
     released: bool,
-    exit: &crate::process::Exit,
+    exit: &crate::system::process::Exit,
 ) -> std::result::Result<(), Failure> {
     if let Some(failure) = exit.incomplete() {
         return Err(failure);
@@ -1241,7 +1241,7 @@ enum FailureOrder {
 
 fn settle_provider(
     decoder: &Decoder,
-    exit: &crate::process::Exit,
+    exit: &crate::system::process::Exit,
     terminal_problem: Option<Failure>,
     answer: std::result::Result<(), Failure>,
     order: FailureOrder,
@@ -1288,19 +1288,19 @@ fn unsuccessful_exit() -> Failure {
 }
 
 pub(crate) struct RunCleanup<'a> {
-    writer: &'a crate::protocol::Writer,
+    writer: &'a crate::wire::protocol::Writer,
     run_id: &'a str,
     provider: crate::providers::Provider,
-    stop: &'a crate::process::Stop,
+    stop: &'a crate::system::process::Stop,
     reported: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> RunCleanup<'a> {
     pub(crate) fn new(
-        writer: &'a crate::protocol::Writer,
+        writer: &'a crate::wire::protocol::Writer,
         run_id: &'a str,
         provider: crate::providers::Provider,
-        stop: &'a crate::process::Stop,
+        stop: &'a crate::system::process::Stop,
     ) -> Self {
         Self {
             writer,
@@ -1330,12 +1330,12 @@ impl<'a> RunCleanup<'a> {
         {
             return;
         }
-        let failure = if self.stop.reason() == Some(crate::process::StopReason::Invalid) {
+        let failure = if self.stop.reason() == Some(crate::system::process::StopReason::Invalid) {
             Failure::invalid_frame()
         } else {
             failure
         };
-        let mut result = crate::protocol::failed_result(self.run_id, self.provider, &failure);
+        let mut result = crate::wire::protocol::failed_result(self.run_id, self.provider, &failure);
         result.status = match failure.code {
             "cancelled" => "cancelled",
             "timeout" => "timed_out",
@@ -1370,9 +1370,9 @@ pub struct RunOutcome {
 impl RunOutcome {
     pub(crate) async fn settle(&mut self, writer: &Writer, stop: &Stop, deadline: Instant) -> Option<Failure> {
         if !self.image_run {
-            return crate::process::settle_orphans(deadline).await.err();
+            return crate::system::process::settle_orphans(deadline).await.err();
         }
-        while crate::process::settle_orphans(deadline.min(Instant::now())).await.is_err() {
+        while crate::system::process::settle_orphans(deadline.min(Instant::now())).await.is_err() {
             if !self.early_reported {
                 let report = RunCleanup::new(writer, &self.run_id, self.provider, stop);
                 report.image_unsettled(self.error.as_ref());
@@ -1450,7 +1450,7 @@ impl RunOutcome {
             actual_model: decoder.actual_model,
             resolved_model: self.resolved_model,
             usage: decoder.usage,
-            usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
+            usage_summary: decoder.usage_summary.and_then(crate::run::run_usage::RunUsage::known),
             partial_text: self.partial_text.filter(|_| {
                 error.as_ref().is_some_and(|failure| failure.code == "limit_turns")
             }),
@@ -1478,10 +1478,10 @@ fn publish(staging: &mut Staging, stop: &Stop, deadline: Instant) -> std::result
             // A core that dies here leaves the partial folder, and after the
             // rename a complete one.
             #[cfg(debug_assertions)]
-            crate::hooks::exit_gate("image-publish");
+            crate::base::hooks::exit_gate("image-publish");
             let published = staging.publish().map_err(|_| codex_app_server::image_generation::artifact_write());
             #[cfg(debug_assertions)]
-            crate::hooks::exit_gate("image-published");
+            crate::base::hooks::exit_gate("image-published");
             published
         }
     })
@@ -1646,14 +1646,14 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     }
     let platform = platform::current().ok_or_else(image_input::unsupported)?;
     let provider = request.provider.name();
-    let floor = crate::run_rules::admission_evidence(image_input::FEATURE, provider, platform.name(), "")
+    let floor = crate::rules::run_rules::admission_evidence(image_input::FEATURE, provider, platform.name(), "")
         .ok_or_else(image_input::unsupported)?;
     if let Some(guard) = &request.usage_guard {
-        let combined = crate::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
+        let combined = crate::rules::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
             .ok_or_else(image_input::unsupported)?;
         let mut minimum = floor.max(combined);
-        for kind in crate::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
-            let window_floor = crate::run_rules::admission_evidence(
+        for kind in crate::account::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
+            let window_floor = crate::rules::run_rules::admission_evidence(
                 usage_headroom::FEATURE, "claude", platform.name(), kind.name(),
             ).ok_or_else(image_input::unsupported)?;
             minimum = minimum.max(window_floor);
@@ -1661,7 +1661,7 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         return Ok(Some(ImageRoute { minimum }));
     }
     // The combination adds its floor once it has a live receipt.
-    let combined = templates.then(|| crate::run_rules::admission_evidence(
+    let combined = templates.then(|| crate::rules::run_rules::admission_evidence(
         "image_generation_with_images", provider, platform.name(), "")).flatten();
     Ok(Some(ImageRoute { minimum: combined.map_or(floor, |combined| floor.max(combined)) }))
 }
@@ -1712,12 +1712,12 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             let (name, value) = claude_session::images::NO_COMPACTION;
             env.push((name.into(), value.into()));
         }
-        crate::process::CHILD_ENVIRONMENT
+        crate::system::process::CHILD_ENVIRONMENT
             .scope(env, Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)))
             .await
     };
     let outcome = if guarded {
-        crate::process::CHECK_RUN_ARGUMENTS
+        crate::system::process::CHECK_RUN_ARGUMENTS
             .scope((), execution)
             .await
     } else {
@@ -1730,7 +1730,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     let early_reported = cleanup.reported();
     // A guarded drain can time out after the decoder received an auth failure.
     let auth_source = state.auth_source.filter(|_| {
-        !state.decoder.error.as_ref().is_some_and(|failure| crate::auth::invalidates_source(failure.code))
+        !state.decoder.error.as_ref().is_some_and(|failure| crate::account::auth::invalidates_source(failure.code))
     });
     RunOutcome {
         run_id: request.run_id,
@@ -1770,7 +1770,7 @@ pub struct ProviderInfo {
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
-    models: Option<Vec<crate::model_catalog::Model>>,
+    models: Option<Vec<crate::rules::model_catalog::Model>>,
     model_catalog_error: Option<Failure>,
     model_aliases: bool,
     pub(crate) error: Option<Failure>,
@@ -1796,13 +1796,13 @@ impl ProviderInfo {
         let mut features = self.features.clone();
         if let Some(models) = &self.models {
             entry["models"] = json!(models);
-            features.push(crate::model_catalog::FEATURE);
+            features.push(crate::rules::model_catalog::FEATURE);
         }
         if let Some(error) = &self.model_catalog_error {
             entry["model_catalog_error"] = error.to_json();
         }
         if self.model_aliases {
-            features.push(crate::model_catalog::ALIASES);
+            features.push(crate::rules::model_catalog::ALIASES);
         }
         if self.interactive {
             features.push(evidence::INTERACTIVE);
@@ -1919,7 +1919,7 @@ async fn probe_provider(
             )
             .await;
             if include_models && outcome.is_ok() {
-                match crate::auth::inventory_models(provider, &installation.argv, check.path(), stop, deadline).await {
+                match crate::account::auth::inventory_models(provider, &installation.argv, check.path(), stop, deadline).await {
                     Ok(models) => info.models = Some(models),
                     Err(error) => info.model_catalog_error = Some(error.into_failure()),
                 }
@@ -1936,7 +1936,7 @@ async fn probe_provider(
                 let usage_check: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
                 route_checks.insert("prompt_only/ephemeral/usage_headroom".to_owned(),
                     json!(installation.missing(&usage_check).await?));
-                let qualified = crate::run_rules::admission_evidence(
+                let qualified = crate::rules::run_rules::admission_evidence(
                     image_input::FEATURE, provider.name(), platform.name(), "",
                 ).is_some();
                 let problem = if qualified {
@@ -1961,13 +1961,13 @@ async fn probe_provider(
                         let route = RunRoute::new(provider, platform, permission, session);
                         if evidence::supports_turn_limit(route, executable) {
                             let mut capped = base_run(permission, session)?;
-                            crate::turn_limit::add_to_launch(&mut capped, 1);
+                            crate::rules::turn_limit::add_to_launch(&mut capped, 1);
                             route_checks.insert(
                                 format!("{}/{retention}/max_turns", permission.name()),
                                 json!(installation.missing(&[&account, &capped]).await?),
                             );
                         }
-                        if crate::run_rules::native_tool_candidate(
+                        if crate::rules::run_rules::native_tool_candidate(
                             "web_search",
                             provider.name(),
                             platform.name(),
@@ -1981,7 +1981,7 @@ async fn probe_provider(
                                 json!(installation.missing(&[&account, &launch]).await?),
                             );
                         }
-                        if crate::run_rules::native_tool_candidate(
+                        if crate::rules::run_rules::native_tool_candidate(
                             codex_app_server::image_generation::TOOL,
                             provider.name(),
                             platform.name(),
@@ -2047,7 +2047,7 @@ async fn probe_provider(
                     claude_session::requirements()
                 }
                 Provider::Codex
-                    if crate::evidence::supports(provider, crate::evidence::INTERACTIVE) =>
+                    if crate::rules::evidence::supports(provider, crate::rules::evidence::INTERACTIVE) =>
                 {
                     codex_app_server::launch()
                 }
@@ -2080,7 +2080,7 @@ async fn probe_provider(
                 "source": if same { "base" } else { "fallback" },
                 "version": if same { info.version.clone() } else { None }, "compatible": candidate.compatible(),
                 "problem": candidate.problem.clone(),
-                "minimum_version": crate::compat::ephemeral_minimum(provider),
+                "minimum_version": crate::install::compat::ephemeral_minimum(provider),
                 "ephemeral_error": null,
                 "evidence": evidence::inventory_interactive(provider),
                 "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
@@ -2194,7 +2194,7 @@ async fn provider_info_with_models(
         operation,
         Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
     ) {
-        crate::host_auth::inventory(
+        crate::account::host_auth::inventory(
             operation == Some("auth_sign_in_probe"),
             operation == Some("auth_with_gui"),
             &mut info,
@@ -2232,7 +2232,7 @@ async fn provider_info_with_models(
         }
     }
     if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
-        info.model_catalog_error = Some(crate::model_catalog::unavailable());
+        info.model_catalog_error = Some(crate::rules::model_catalog::unavailable());
     }
     if let Some(operation) = operation {
         if info.feature_checks.is_none() {
@@ -2246,7 +2246,7 @@ async fn provider_info_with_models(
                 facts["session"] = json!(evidence::supports(provider, evidence::SESSION));
                 facts["evidence"] = json!(evidence::inventory_routes(provider));
             } else {
-                facts["minimum_version"] = json!(crate::compat::ephemeral_minimum(provider));
+                facts["minimum_version"] = json!(crate::install::compat::ephemeral_minimum(provider));
                 facts["ephemeral_error"] = Value::Null;
                 facts["evidence"] = json!(evidence::inventory_interactive(provider));
             }
@@ -2344,13 +2344,13 @@ pub fn finish_inventory(
                 }
             }
             let facts = installer_facts.as_ref().map(|installers| {
-                let mut facts = crate::host_auth::inventory_facts(&info);
+                let mut facts = crate::account::host_auth::inventory_facts(&info);
                 facts["install_cli"] = installers[index].clone();
                 facts
             });
             if let Some(error) = &mut info.error {
                 if error.code == "cli_too_old" {
-                    *error = crate::host_auth::legacy_failure(error.clone());
+                    *error = crate::account::host_auth::legacy_failure(error.clone());
                 } else if error.code == "auth_flow_failed" {
                     *error = Failure::new("auth_check_failed", error.message.clone());
                 }
@@ -2448,7 +2448,7 @@ mod tests {
             (None, Instant::now(), Some("timeout")),
             (None, later, None),
         ] {
-            let (request, stop) = crate::process::stop_channel();
+            let (request, stop) = crate::system::process::stop_channel();
             if let Some(reason) = reason {
                 request.request(reason);
             }
@@ -2463,7 +2463,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_inventory_status_omits_auth_source_and_plan() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         let binary = inventory_candidate(root.path(), "inventory", "2.1.352 (Claude Code)", &[]);
         let directory = binary.parent().unwrap();
@@ -2473,7 +2473,7 @@ mod tests {
         let executable = [binary.to_str().unwrap().to_owned()];
         let deadline = || Instant::now() + Duration::from_secs(15);
         for invalid in [false, true] {
-            let (handle, stop) = crate::process::stop_channel();
+            let (handle, stop) = crate::system::process::stop_channel();
             let info = provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()).await;
             assert_eq!(info.to_json()["auth_source"], "subscription");
             assert_eq!(info.to_json()["plan"], "pro");
@@ -2494,7 +2494,7 @@ mod tests {
         fixture["version"] = json!({"hang":true});
         fixture["observe"] = json!("observed.jsonl");
         std::fs::write(&scenario, fixture.to_string()).unwrap();
-        let (handle, stop) = crate::process::stop_channel();
+        let (handle, stop) = crate::system::process::stop_channel();
         let during_version = async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -2521,7 +2521,7 @@ mod tests {
 
     #[tokio::test]
     async fn max_turns_discovery_and_inventory_check_the_same_candidates() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         // The default fake help has no --max-turns.
         let old = inventory_candidate(root.path(), "old", "2.1.352+build.9 (Claude Code)", &[]);
@@ -2529,8 +2529,8 @@ mod tests {
         let missing_print = inventory_candidate(root.path(), "missing-print", newer_version, &["--print"]);
         let newer = inventory_candidate(root.path(), "newer", newer_version, &[]);
         let mut launch = claude_launch(Permission::WorkspaceRead, None, None, "text", Session::Ephemeral);
-        crate::turn_limit::add_to_launch(&mut launch, 1);
-        let (_handle, stop) = crate::process::stop_channel();
+        crate::rules::turn_limit::add_to_launch(&mut launch, 1);
+        let (_handle, stop) = crate::system::process::stop_channel();
         let platform = platform::current().unwrap();
         let deadline = || Instant::now() + Duration::from_secs(8);
         let route = RunRoute::new(Provider::Claude, platform, Permission::WorkspaceRead, Session::Ephemeral);
@@ -2568,7 +2568,7 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_keeps_the_base_candidate_when_its_reader_is_slow() {
-        crate::process::TEST_RECORD_PAUSE
+        crate::system::process::TEST_RECORD_PAUSE
             .scope(
                 std::cell::RefCell::new(vec![Duration::from_millis(750); 2]),
                 inventory_opt_in_belongs_to_the_base_candidate(RunOptIn::OutputSchema),
@@ -2578,7 +2578,7 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_keeps_candidates_when_the_first_read_is_delayed_after_exit() {
-        crate::process::TEST_FIRST_READ_DELAY
+        crate::system::process::TEST_FIRST_READ_DELAY
             .scope(
                 std::cell::RefCell::new(Some(Duration::from_millis(750))),
                 inventory_opt_in_belongs_to_the_base_candidate(RunOptIn::OutputSchema),
@@ -2588,7 +2588,7 @@ mod tests {
 
     async fn inventory_opt_in_belongs_to_the_base_candidate(opt_in: RunOptIn) {
         let feature = opt_in.name();
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let provider = Provider::Claude;
         let platform = platform::current().unwrap();
         let a_version = "2.1.350 (Claude Code)";
@@ -2619,7 +2619,7 @@ mod tests {
             let root = platform::TemporaryDirectory::for_test();
             let a = inventory_candidate(root.path(), "a", a_version, &a_options);
             let b = inventory_candidate(root.path(), "b", b_version, &b_options);
-            let (_handle, stop) = crate::process::stop_channel();
+            let (_handle, stop) = crate::system::process::stop_channel();
             // Each independent operation gets its own request budget.
             let deadline = || Instant::now() + Duration::from_secs(15);
             TEST_DISCOVERY_CANDIDATES
@@ -2712,11 +2712,11 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_chat_fallback_keeps_its_own_minimum_remedy() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         let a = inventory_candidate(root.path(), "a", "2.1.350 (Claude Code)", &["--resume"]);
         let b = inventory_candidate(root.path(), "b", "2.1.345 (Claude Code)", &[]);
-        let (_handle, stop) = crate::process::stop_channel();
+        let (_handle, stop) = crate::system::process::stop_channel();
         TEST_DISCOVERY_CANDIDATES
             .scope(vec![a.clone(), b], async {
                 let info = provider_info_for(
@@ -2748,9 +2748,9 @@ mod tests {
 
     #[tokio::test]
     async fn version_probe_run_inventory_does_not_repeat_optional_failure() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
-        let (_handle, stop) = crate::process::stop_channel();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let platform = platform::current().unwrap();
         let binary = inventory_candidate(root.path(), "inventory", "2.1.351 (Claude Code)", &[]);
         let argv = [binary.to_str().unwrap().to_owned()];
@@ -2773,7 +2773,7 @@ mod tests {
                 "{json}"
             );
         };
-        crate::compat::VERSION_CAPTURE.scope(Box::new(move |_| {
+        crate::install::compat::VERSION_CAPTURE.scope(Box::new(move |_| {
             seen.set(seen.get() + 1);
             Err(Failure::timeout().into())
         }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)],
@@ -2784,9 +2784,9 @@ mod tests {
 
     #[tokio::test]
     async fn app_tools_run_inventory_reuses_successful_probes_and_checks_requirements() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
-        let (_handle, stop) = crate::process::stop_channel();
+        let (_handle, stop) = crate::system::process::stop_channel();
         for (slot, version, omit, expected) in [
             ("ready", "2.1.353 (Claude Code)", &[][..], None),
             (
@@ -2848,7 +2848,7 @@ mod tests {
 
     #[tokio::test]
     async fn app_tools_run_inventory_checks_the_candidate_selected_for_the_route() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         let missing = inventory_candidate(
             root.path(),
@@ -2858,7 +2858,7 @@ mod tests {
         );
         let old = inventory_candidate(root.path(), "old", "2.1.352 (Claude Code)", &[]);
         let ready = inventory_candidate(root.path(), "ready", "2.1.353 (Claude Code)", &[]);
-        let (_handle, stop) = crate::process::stop_channel();
+        let (_handle, stop) = crate::system::process::stop_channel();
         for (candidates, expected) in [
             (vec![missing.clone(), ready.clone()], None),
             (vec![missing.clone(), old, ready], Some("Detected 2.1.352.")),
@@ -2942,11 +2942,11 @@ mod tests {
 
     #[tokio::test]
     async fn public_configured_discovery_uses_the_provider_floor_and_flags() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         for provider in [Provider::Claude, Provider::Codex] {
             let platform = platform::current().unwrap();
             let root = platform::TemporaryDirectory::for_test();
-            let (_handle, stop) = crate::process::stop_channel();
+            let (_handle, stop) = crate::system::process::stop_channel();
             let (old, floor, newer, missing) = match provider {
                 Provider::Claude => (
                     "2.1.347 (Claude Code)",
@@ -3026,11 +3026,11 @@ mod tests {
     async fn private_configured_selection_uses_its_own_floor_and_help() {
         // Future configured routes remain private synthetic selectors. They do
         // not activate worker evidence, inference or any public feature name.
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let provider = Provider::Claude;
         let platform = platform::current().unwrap();
         let root = platform::TemporaryDirectory::for_test();
-        let (_handle, stop) = crate::process::stop_channel();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let floor = [9, 0, 10];
         #[rustfmt::skip]
         let cases = [
@@ -3111,8 +3111,8 @@ mod tests {
                 for feature in RunOptIn::ALL {
                     let features = [feature.name()];
                     // Fixture evidence can satisfy a missing receipt, not a static exclusion.
-                    let expected = crate::run_rules::refusal(
-                        crate::run_rules::RunMode {
+                    let expected = crate::rules::run_rules::refusal(
+                        crate::rules::run_rules::RunMode {
                             provider: provider.name(),
                             os: platform.name(),
                             permissions: selection.0.name(),
@@ -3121,7 +3121,7 @@ mod tests {
                         },
                         &|feature, mode| {
                             mode.permissions != "user_cli"
-                                || crate::run_rules::EVIDENCE.contains(&(
+                                || crate::rules::run_rules::EVIDENCE.contains(&(
                                     feature,
                                     mode.provider,
                                     mode.os,
@@ -3133,7 +3133,7 @@ mod tests {
                     let refusal = |executable| {
                         run_mode_refusal(&features, provider, platform, selection, executable)
                     };
-                    let packaged = crate::run_rules::EVIDENCE.contains(&(
+                    let packaged = crate::rules::run_rules::EVIDENCE.contains(&(
                         feature.name(),
                         provider.name(),
                         platform.name(),
@@ -3160,13 +3160,13 @@ mod tests {
 
     #[tokio::test]
     async fn codex_inventory_never_lists_unprobeable_reports() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         let scenario = root.path().join("codex.json");
         let help = concat!(
-            include_str!("../../../../../tests/conformance/help/codex-exec.txt"),
+            include_str!("../../../../../../tests/conformance/help/codex-exec.txt"),
             "\n",
-            include_str!("../../../../../tests/conformance/help/codex-app-server.txt"),
+            include_str!("../../../../../../tests/conformance/help/codex-app-server.txt"),
         );
         let account =
             json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true});
@@ -3183,7 +3183,7 @@ mod tests {
             Permission::PromptOnly,
             Session::Ephemeral,
         );
-        let (_handle, stop) = crate::process::stop_channel();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let deadline = Instant::now() + Duration::from_secs(15);
         let info = evidence::TEST_RUN_ROUTES
             .scope(vec![route], async {
@@ -3220,7 +3220,7 @@ mod tests {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
-    use crate::protocol::{Inbound, ModelSelection, parse_frame, read_line};
+    use crate::wire::protocol::{Inbound, ModelSelection, parse_frame, read_line};
     use std::cell::RefCell;
     use std::future::{Future, ready};
     use std::io::{self, BufReader, Read, Write};
@@ -3300,17 +3300,17 @@ mod schema_tests {
         let (help, account) = match provider {
             Provider::Codex => (
                 concat!(
-                    include_str!("../../../../../tests/conformance/help/codex-exec.txt"),
+                    include_str!("../../../../../../tests/conformance/help/codex-exec.txt"),
                     "\n",
-                    include_str!("../../../../../tests/conformance/help/codex-app-server.txt"),
+                    include_str!("../../../../../../tests/conformance/help/codex-app-server.txt"),
                 ),
                 json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}),
             ),
             Provider::Claude => (
                 concat!(
-                    include_str!("../../../../../tests/conformance/help/claude.txt"),
+                    include_str!("../../../../../../tests/conformance/help/claude.txt"),
                     "\n",
-                    include_str!("../../../../../tests/conformance/help/claude-auth-status.txt"),
+                    include_str!("../../../../../../tests/conformance/help/claude-auth-status.txt"),
                 ),
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
@@ -3318,7 +3318,7 @@ mod schema_tests {
         let session = WIRE_SESSION.try_with(|session| *session).unwrap_or(Session::Ephemeral);
         let max_turns = WIRE_TURN_VERSION.try_with(|_| WIRE_TURN_VALUE.try_with(|value| *value).unwrap_or(1)).ok();
         let help = if provider == Provider::Codex && matches!(session, Session::Resume(_)) {
-            format!("{}\n{help}", include_str!("../../../../../tests/conformance/help/codex-exec-resume.txt"))
+            format!("{}\n{help}", include_str!("../../../../../../tests/conformance/help/codex-exec-resume.txt"))
         } else {
             help.to_owned()
         };
@@ -3376,7 +3376,7 @@ mod schema_tests {
             app_tools: None,
         };
         let (output, sink) = io::pipe().unwrap();
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         let (opened, input) = oneshot::channel();
         let serve = crate::serve(|identity, sender, _, _| {
             let (writer, thread) = Writer::start_sink(identity, || wrap_sink(sink))?;
@@ -3404,8 +3404,8 @@ mod schema_tests {
             let bytes = control(input.clone(), root.path().to_path_buf(), output).await;
             (input, bytes)
         };
-        let serve = Box::pin(crate::process::CHILD_ENVIRONMENT.scope(environment,
-            crate::claims::TEST_NAMESPACE.scope(claims,
+        let serve = Box::pin(crate::system::process::CHILD_ENVIRONMENT.scope(environment,
+            crate::system::claims::TEST_NAMESPACE.scope(claims,
                 evidence::TEST_RUN_ROUTES.scope(routes, Box::pin(serve)))));
         let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(serve, control)
@@ -3419,7 +3419,7 @@ mod schema_tests {
     pub(super) fn terminal(wire: &[u8]) -> Value {
         let body = wire.strip_suffix(b"\n").expect("newline terminated frames");
         let mut frames = body.split(|byte| *byte == b'\n').map(|line| {
-            assert!(line.len() < crate::protocol::MAX_CORE_FRAME);
+            assert!(line.len() < crate::wire::protocol::MAX_CORE_FRAME);
             serde_json::from_slice::<Value>(line).unwrap()
         });
         assert_eq!(frames.next().unwrap()["type"], "hello");
@@ -3681,7 +3681,7 @@ mod schema_tests {
             )).await;
             let result = terminal(&bytes);
             assert_error(&result, "limit_unsupported");
-            assert_eq!(result["error"]["remedy"], crate::turn_limit::REMEDY);
+            assert_eq!(result["error"]["remedy"], crate::rules::turn_limit::REMEDY);
             assert!(!bytes.windows(b"\"kind\":\"started\"".len()).any(|part| part == b"\"kind\":\"started\""));
         }
     }
@@ -3834,7 +3834,7 @@ mod schema_tests {
             auth_source: None,
             staging: None,
         };
-        for _ in 0..crate::protocol::WRITER_QUEUE {
+        for _ in 0..crate::wire::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();
         }
         for (kind, text) in [
@@ -4536,7 +4536,7 @@ mod schema_tests {
 
     #[tokio::test]
     async fn schema_precedence_survives_pending_iocp_completions() {
-        crate::process::TEST_COMPLETION_READ
+        crate::system::process::TEST_COMPLETION_READ
             .scope((), assert_delayed_preflight_reads())
             .await;
     }
@@ -4546,10 +4546,10 @@ mod schema_tests {
         // windows. Buffered preflight output must still reach the decoder.
         let mut results = Vec::new();
         for label in ["help", "account"] {
-            let bytes = crate::process::TEST_DELAYED_READ_LABEL
+            let bytes = crate::system::process::TEST_DELAYED_READ_LABEL
                 .scope(
                     label,
-                    crate::process::TEST_FIRST_READ_DELAY.scope(
+                    crate::system::process::TEST_FIRST_READ_DELAY.scope(
                         RefCell::new(Some(Duration::from_millis(750))),
                         wire(
                             Provider::Claude,
@@ -4706,7 +4706,7 @@ mod schema_tests {
     #[cfg(debug_assertions)]
     #[test]
     fn timely_validation_survives_late_provider_drain_once() {
-        let Some(gate) = crate::hooks::exit_gate_directory("run") else {
+        let Some(gate) = crate::base::hooks::exit_gate_directory("run") else {
             // The debug hook reads the environment. Isolate it from other tests.
             let gate = platform::TemporaryDirectory::for_test();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4715,7 +4715,7 @@ mod schema_tests {
                     "operation::schema_tests::timely_validation_survives_late_provider_drain_once",
                 ])
                 .env(
-                    crate::hooks::EXIT_GATE,
+                    crate::base::hooks::EXIT_GATE,
                     format!("run:{}", gate.path().display()),
                 )
                 .output()
@@ -4811,11 +4811,11 @@ mod schema_tests {
 
     #[cfg(debug_assertions)]
     fn assert_run_rejects_incomplete_drain(test: &str, capped: bool) {
-        let Some(gate) = crate::hooks::exit_gate_directory("run") else {
+        let Some(gate) = crate::base::hooks::exit_gate_directory("run") else {
             let gate = platform::TemporaryDirectory::for_test();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test])
-                .env(crate::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
+                .env(crate::base::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
                 .output()
                 .unwrap();
             crate::child_test::assert_ran_one_test(&output);
@@ -4906,7 +4906,7 @@ mod schema_tests {
             .as_str()
             .unwrap()
             .len();
-        let blob_bytes = crate::process::MAX_RECORD - overhead;
+        let blob_bytes = crate::system::process::MAX_RECORD - overhead;
         for extra in [0, 1] {
             let steps = vec![
                 claude_init(),
@@ -4958,8 +4958,8 @@ mod report_tests {
     use super::run_producer_barrier::RunProducerBarrier;
     use super::schema_tests::{WIRE_REPORTS, WIRE_SESSION, codex_item, emit, run_wire_with, terminal, wire};
     use super::*;
-    use crate::protocol::Inbound;
-    use crate::reports::Output;
+    use crate::wire::protocol::Inbound;
+    use crate::run::reports::Output;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::sync::mpsc as thread_channel;
 
@@ -5501,15 +5501,15 @@ mod report_tests {
             .collect();
         let root = platform::TemporaryDirectory::for_test();
         let argv = fake_reports_command(root.path(), json!({"run":{"steps":steps}}));
-        crate::process::start_test_spawner();
-        let (_handle, stop) = crate::process::stop_channel();
+        crate::system::process::start_test_spawner();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let exit = run_child(
             Invocation {
                 argv: &argv,
                 cwd: root.path(),
                 input: Vec::new(),
                 interactive: false,
-                records: crate::process::RecordMode::Json,
+                records: crate::system::process::RecordMode::Json,
                 label: "run",
             },
             &mut |record: &[u8]| seen.read(&mut decoder, record),
@@ -6264,8 +6264,8 @@ mod report_tests {
         let fixture = json!({"run":{"steps":[{"read_stdin":{"expect":"Synthetic prompt"}}]}});
         let prefix = fake_reports_command(cwd, fixture);
         let argv = command(&prefix, launch.argv());
-        crate::process::start_test_spawner();
-        let (_handle, stop) = crate::process::stop_channel();
+        crate::system::process::start_test_spawner();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let run = async |argv: &[std::ffi::OsString]| {
             run_child(
                 Invocation {
@@ -6273,7 +6273,7 @@ mod report_tests {
                     cwd,
                     input: b"Synthetic prompt".to_vec(),
                     interactive: false,
-                    records: crate::process::RecordMode::Json,
+                    records: crate::system::process::RecordMode::Json,
                     label: "run",
                 },
                 &mut |_| Ok(Reply::Nothing),
@@ -6284,7 +6284,7 @@ mod report_tests {
             .await
         };
         let guarded = async |argv: &[std::ffi::OsString]| {
-            crate::process::CHECK_RUN_ARGUMENTS
+            crate::system::process::CHECK_RUN_ARGUMENTS
                 .scope((), run(argv))
                 .await
         };
@@ -6295,7 +6295,7 @@ mod report_tests {
         let unchanged = report_argv(Provider::Codex, Session::Ephemeral, cwd, None).unwrap();
         assert!(!unchanged.argv().any(|arg| arg.starts_with(key)));
         let fits = |count| {
-            crate::process::Spec {
+            crate::system::process::Spec {
                 argv: command(&padded(count), unchanged.argv()),
                 cwd: cwd.to_owned(),
                 env: restricted_environment(),
@@ -6328,8 +6328,8 @@ mod report_tests {
         let baseline = report_argv(Provider::Claude, Session::Ephemeral, cwd, None).unwrap();
         let opted_in = report_argv(Provider::Claude, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
         let argv = fake_reports_command(cwd, json!({"help":{"omit":["--append-system-prompt"]}}));
-        crate::process::start_test_spawner();
-        let (_handle, stop) = crate::process::stop_channel();
+        crate::system::process::start_test_spawner();
+        let (_handle, stop) = crate::system::process::stop_channel();
         let mut installation = Installation::new(
             Provider::Claude,
             argv,
@@ -6350,9 +6350,9 @@ mod report_tests {
 /// Private preflight seam. Public selectors still refuse every configured run.
 #[cfg(test)]
 pub(crate) async fn screened_fixture<T>(
-    screen: &crate::user_cli::screen::Screen,
-    environment: &crate::platform::Environment,
-    handle: &crate::process::StopHandle,
+    screen: &crate::screening::user_cli::screen::Screen,
+    environment: &crate::system::platform::Environment,
+    handle: &crate::system::process::StopHandle,
     stop: &Stop,
     launch: impl std::future::Future<Output = std::result::Result<T, Failure>>,
 ) -> std::result::Result<T, Failure> {

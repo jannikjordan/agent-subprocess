@@ -1,7 +1,7 @@
-use crate::evidence::{self, Retention, RunRoute};
-use crate::platform::{self, Platform, TemporaryDirectory};
-use crate::process::{self, Spec};
-use crate::protocol::{Inbound, ModelSelection, RunFrame, Writer};
+use crate::rules::evidence::{self, Retention, RunRoute};
+use crate::system::platform::{self, Platform, TemporaryDirectory};
+use crate::system::process::{self, Spec};
+use crate::wire::protocol::{Inbound, ModelSelection, RunFrame, Writer};
 use crate::providers::{
     Permission, Provider, Session, Settings, claude_launch, codex_run_launch, run_launch,
     select_run,
@@ -277,7 +277,7 @@ async fn schema_wire_request_reaches_the_provider_and_settles() {
             r#"{}, "output_schema":{SCHEMA}}}"#,
             &frame[..frame.len() - 1]
         );
-        let Inbound::Run(parsed) = super::protocol::parse_frame(line.as_bytes(), true) else {
+        let Inbound::Run(parsed) = crate::wire::protocol::parse_frame(line.as_bytes(), true) else {
             panic!("the core did not accept the wire form of the run");
         };
         let result = drive(parsed, only_route(provider), |_, _| ready(())).await;
@@ -638,7 +638,7 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
                 "run_schema_tests::codex_schema_resume_checks_parent_and_nested_help_separately",
             ])
             .env(CHILD, "1")
-            .env(crate::hooks::CONFINE, root.path())
+            .env(crate::base::hooks::CONFINE, root.path())
             .output()
             .unwrap();
         crate::child_test::assert_ran_one_test(&output);
@@ -962,7 +962,7 @@ async fn e2big_is_terminal_for_discovery_but_an_ordinary_spawn_error_falls_back(
         let (_handle, stop) = process::stop_channel();
         let launch = crate::providers::claude_status_launch();
         let launches = [&launch];
-        let selection = crate::operation::find_installation(
+        let selection = crate::run::operation::find_installation(
             provider,
             platform::current().unwrap(),
             None,
@@ -971,7 +971,7 @@ async fn e2big_is_terminal_for_discovery_but_an_ordinary_spawn_error_falls_back(
             &stop,
             tokio::time::Instant::now() + Duration::from_secs(10),
         );
-        let result = crate::operation::TEST_DISCOVERY_CANDIDATES
+        let result = crate::run::operation::TEST_DISCOVERY_CANDIDATES
             .scope(
                 vec![first, second.clone()],
                 BEFORE_SPAWN.scope(hook, process::CHECK_RUN_ARGUMENTS.scope((), selection)),
@@ -1145,7 +1145,7 @@ async fn windows_quote_heavy_schema_is_guarded_before_inference() {
 }
 
 fn image_fixture(hold_result: bool) -> (Fake, RunFrame) {
-    use crate::image_input::Image;
+    use crate::run::image_input::Image;
     use crate::providers::claude_session::images::native;
     let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
     let path = fake.root.path().join("scenario.json");
@@ -1204,8 +1204,8 @@ async fn wait_fixture(path: &std::path::Path) {
 
 #[tokio::test]
 async fn image_run_entry_validates_then_releases_and_reports_private_residue() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     for private_residue in [false, true] {
         let (fake, request) = image_fixture(private_residue);
         let root = fake.root.path();
@@ -1243,7 +1243,7 @@ async fn image_run_entry_validates_then_releases_and_reports_private_residue() {
 
 #[tokio::test]
 async fn image_run_accepts_cli_model_selectors_and_ignores_catalog_resolution() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::providers::claude_session::images::native;
     let cases = [
         (Some("sonnet"), "claude-sonnet-synthetic", json!([{"value":"sonnet"}])),
@@ -1293,7 +1293,7 @@ async fn image_discovery_checks_claude_without_a_model() {
     process::start_test_spawner();
     let executable = fake.request(None, Permission::PromptOnly).executable;
     let (_handle, stop) = process::stop_channel();
-    let info = crate::operation::provider_info_for(Provider::Claude, executable.as_deref(), false,
+    let info = crate::run::operation::provider_info_for(Provider::Claude, executable.as_deref(), false,
         Some("run"), &stop, tokio::time::Instant::now() + Duration::from_secs(15)).await;
     let checks = info.feature_checks.expect("run discovery reports feature checks");
     assert_eq!(checks["run"]["route_checks"].get("prompt_only/ephemeral/image_input"), Some(&Value::Null), "{checks}");
@@ -1301,7 +1301,7 @@ async fn image_discovery_checks_claude_without_a_model() {
 
 #[tokio::test]
 async fn image_run_checks_held_model_and_images_and_preserves_provider_errors() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::providers::claude_session::images::native;
     type Change = fn(&mut Vec<Value>);
     let cases: [(&str, Change, &str, usize); 8] = [
@@ -1351,9 +1351,9 @@ async fn image_run_checks_held_model_and_images_and_preserves_provider_errors() 
 
 #[tokio::test]
 async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_deadline() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
-    use crate::image_input::TEST_ACCEPTANCE_LIMIT;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::TEST_ACCEPTANCE_LIMIT;
     for (limit, deadline, cancel, expected) in [
         (300, 18.0, false, "unsupported_input"),
         (60_000, 18.0, true, "cancelled"),
@@ -1385,9 +1385,9 @@ async fn image_run_stops_a_cli_that_never_accepts_and_keeps_a_cancel_and_the_dea
 /// The limit still ends a CLI that reported a failure and then ignores EOF.
 #[tokio::test]
 async fn image_run_keeps_a_native_failure_when_the_limit_stops_the_cli() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
-    use crate::image_input::TEST_ACCEPTANCE_LIMIT;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::TEST_ACCEPTANCE_LIMIT;
     use crate::providers::claude_session::images::native;
     for (cancel, expected) in [(false, "auth_required"), (true, "cancelled")] {
         let (fake, mut request) = image_fixture(false);
@@ -1419,8 +1419,8 @@ async fn image_run_keeps_a_native_failure_when_the_limit_stops_the_cli() {
 /// What the CLI reports about itself during the hold decides the result.
 #[tokio::test]
 async fn image_run_reports_a_native_failure_before_the_release() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     use crate::providers::claude_session::images::native;
     let refused = |text: &str| {
         let mut result = native::result(json!({"$var":"held"}), 1, text);
@@ -1461,8 +1461,8 @@ async fn image_run_reports_a_native_failure_before_the_release() {
 
 #[tokio::test]
 async fn image_run_entry_handles_validator_crash_exhaustion_bad_reply_and_spawn_failure() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     for action in ["crash", "budget", "malformed", "bad_reply", "spawn"] {
         let (fake, request) = image_fixture(false);
         let root = fake.root.path();
@@ -1484,8 +1484,8 @@ async fn image_run_entry_handles_validator_crash_exhaustion_bad_reply_and_spawn_
 
 #[tokio::test]
 async fn image_run_entry_cancels_validator_on_cancel_and_disconnect() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     for action in [Inbound::Cancel, Inbound::Eof] {
         let (fake, request) = image_fixture(false);
         let root = fake.root.path();
@@ -1502,8 +1502,8 @@ async fn image_run_entry_cancels_validator_on_cancel_and_disconnect() {
 
 #[tokio::test]
 async fn image_run_reports_unsettled_descendant_before_release_of_ownership() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     let (fake, request) = image_fixture(false);
     let root = fake.root.path();
     let argv = validator_fixture(root, vec![
@@ -1547,7 +1547,7 @@ async fn image_run_reports_unsettled_descendant_before_release_of_ownership() {
 
 #[tokio::test]
 async fn guard_threshold_refusal_at_run_entry_prevents_inference() {
-    use crate::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
+    use crate::account::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
     let fake = Fake::new(Provider::Codex, true, Vec::new(), Vec::new());
     let mut request = fake.request(None, Permission::PromptOnly);
     request.usage_guard = guard(r#"{"session":80,"weekly":100}"#, "refuse");
@@ -1562,9 +1562,9 @@ async fn guard_threshold_refusal_at_run_entry_prevents_inference() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn combined_image_guard_rechecks_expired_usage_before_release() {
-    use crate::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::account::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     for expires in [false, true] {
         let (fake, mut request) = image_fixture(false);
         let root = fake.root.path();
@@ -1574,7 +1574,7 @@ async fn combined_image_guard_rechecks_expired_usage_before_release() {
             scenario["session"]["script"].as_array_mut().unwrap().insert(3, json!({"sleep_ms":1000}));
             fs::write(path, scenario.to_string()).unwrap();
         }
-        request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+        request.usage_guard = crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
         let sample = Window {kind: LimitKind::Session, used_percent: 70.0, resets_at: Some("2030-01-01T00:00:00Z".into())};
         let lifetime = Duration::from_millis(if expires { 600 } else { 5000 });
         let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
@@ -1596,8 +1596,8 @@ async fn combined_image_guard_rechecks_expired_usage_before_release() {
 
 #[tokio::test]
 async fn image_run_keeps_the_run_deadline_when_validation_is_interrupted() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     let (fake, mut request) = image_fixture(false);
     request.deadline_seconds = 3.0;
     let root = fake.root.path();
@@ -1653,8 +1653,8 @@ async fn result_during_cleanup(
 
 #[tokio::test]
 async fn delayed_image_cleanup_preserves_validation_and_native_errors() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     for (label, expected) in [("image-validator", "image_validation_failed"), ("run", "auth_required")] {
         let (fake, request) = image_fixture(false);
         let root = fake.root.path();
@@ -1682,7 +1682,7 @@ async fn delayed_image_cleanup_preserves_validation_and_native_errors() {
 async fn guarded_account_probe_reports_unsettled_before_releasing_ownership() {
     let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
     let mut request = fake.request(None, Permission::PromptOnly);
-    request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+    request.usage_guard = crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
     let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
     assert_eq!(result["error"]["code"], "usage_probe_failed", "{result}");
     assert!(result.get("image_cleanup_error").is_none());
@@ -1708,7 +1708,7 @@ async fn guarded_account_probe_preserves_diagnosis_during_delayed_cleanup() {
         fs::write(path, scenario.to_string()).unwrap();
         let mut request = fake.request(None, Permission::PromptOnly);
         request.usage_guard =
-            crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+            crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
         let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
@@ -1717,8 +1717,8 @@ async fn guarded_account_probe_preserves_diagnosis_during_delayed_cleanup() {
 
 #[tokio::test]
 async fn image_run_reports_stalled_spawn_before_receiving_the_handle() {
-    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
-    use crate::operation::TEST_IMAGE_ROUTE;
+    use crate::run::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::run::operation::TEST_IMAGE_ROUTE;
     let (fake, request) = image_fixture(false);
     let root = fake.root.path();
     let helper = validator_fixture(root, vec![json!({"touch":"helper-ready"}), json!({"sleep_ms":10000})]);
@@ -1732,20 +1732,20 @@ async fn image_run_reports_stalled_spawn_before_receiving_the_handle() {
 #[tokio::test]
 async fn windows_refuses_combined_run_before_any_provider_launch() {
     let (fake, mut request) = image_fixture(false);
-    request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-    let result = crate::operation::TEST_IMAGE_ROUTE.scope((), drive(request, vec![], |_, _| ready(()))).await;
+    request.usage_guard = crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+    let result = crate::run::operation::TEST_IMAGE_ROUTE.scope((), drive(request, vec![], |_, _| ready(()))).await;
     assert_eq!(result["error"]["code"], "unsupported_input");
     assert!(fake.observations().is_empty());
 }
 
-fn guard(thresholds: &str, policy: &str) -> Option<crate::usage_headroom::Guard> {
-    crate::usage_headroom::Guard::parse(Some(&json!(thresholds)), Some(&json!(policy))).unwrap()
+fn guard(thresholds: &str, policy: &str) -> Option<crate::rules::usage_headroom::Guard> {
+    crate::rules::usage_headroom::Guard::parse(Some(&json!(thresholds)), Some(&json!(policy))).unwrap()
 }
 
 async fn with_guard_route<T>(run: impl Future<Output = T>) -> T {
-    let windows = crate::auth::LimitKind::ALL.to_vec();
+    let windows = crate::account::auth::LimitKind::ALL.to_vec();
     // The run futures are large for the stack of a test thread.
-    crate::usage_headroom::TEST_GUARD_ROUTE.scope(windows, Box::pin(run)).await
+    crate::rules::usage_headroom::TEST_GUARD_ROUTE.scope(windows, Box::pin(run)).await
 }
 
 /// App Server's replies by request ID. The configuration stands for a user
@@ -1846,7 +1846,7 @@ async fn guarded_codex_run_follows_the_account_and_its_quota() {
 
 #[tokio::test]
 async fn usage_that_expires_after_its_admission_stops_the_run() {
-    use crate::usage_headroom::TEST_READS_BEFORE_EXPIRY;
+    use crate::rules::usage_headroom::TEST_READS_BEFORE_EXPIRY;
     // The first read admits Codex, the second one is at the process start.
     // Claude is read for its record, for its admission and at the delivery.
     for (policy, provider, reads) in [
@@ -1881,7 +1881,7 @@ async fn a_guard_without_live_evidence_starts_nothing() {
     for policy in ["refuse", "allow"] {
         let (fake, mut request) = guarded_codex(&codex_quota_replies());
         request.usage_guard = guard(r#"{"weekly":80}"#, policy);
-        let result = crate::usage_headroom::TEST_GUARD_ROUTE
+        let result = crate::rules::usage_headroom::TEST_GUARD_ROUTE
             .scope(Vec::new(), drive(request, vec![], |_, _| ready(()))).await;
         assert_eq!(result["error"]["code"], "limit_unsupported", "{result}");
         assert!(fake.observations().is_empty());
@@ -2079,7 +2079,7 @@ async fn guarded_claude_run_stops_on_records_that_break_the_admission() {
 
 #[tokio::test]
 async fn guarded_claude_run_ends_a_cli_that_never_reports_and_keeps_a_cancel() {
-    use crate::image_input::TEST_ACCEPTANCE_LIMIT;
+    use crate::run::image_input::TEST_ACCEPTANCE_LIMIT;
     for (limit, cancel, expected) in [(300, false, "usage_probe_failed"), (15_000, true, "cancelled")] {
         let (fake, mut request) = guarded_claude(|script| {
             script.insert(4, json!({"touch":"usage-asked"}));

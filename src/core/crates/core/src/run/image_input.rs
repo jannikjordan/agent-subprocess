@@ -1,7 +1,7 @@
 //! Image request envelopes are checked before any route or media probe.
 
-use crate::failure::Failure;
-use crate::process::{Stop, StopHandle};
+use crate::base::failure::Failure;
+use crate::system::process::{Stop, StopHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -143,7 +143,7 @@ pub(crate) async fn within_acceptance<T>(
         if !requested {
             stop.wait().await;
         }
-        hold.request(stop.reason().unwrap_or(crate::process::StopReason::Cancel));
+        hold.request(stop.reason().unwrap_or(crate::system::process::StopReason::Cancel));
         std::future::pending::<std::convert::Infallible>().await
     };
     tokio::select! {

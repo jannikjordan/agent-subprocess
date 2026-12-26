@@ -1,6 +1,6 @@
 //! Synthetic documented requests, not captured native frames or live qualification.
 use super::*;
-use crate::{platform::TemporaryDirectory, providers::Provider};
+use crate::{system::platform::TemporaryDirectory, providers::Provider};
 use serde_json::json;
 use std::{fs, path::PathBuf};
 use tokio::time::{Duration, Instant};
@@ -14,7 +14,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = TemporaryDirectory::for_test();
-        let root = crate::platform::resolve(temp.path()).unwrap();
+        let root = crate::system::platform::resolve(temp.path()).unwrap();
         let workspace = Workspace::retain(&root).unwrap();
         let screen = Screen::new(
             Provider::Claude,
@@ -501,7 +501,7 @@ fn synthetic_fake_cli_observes_one_use_reply_and_effect_controls() {
         }
         let scenario = f.root.join("scenario.json");
         fs::write(&scenario, json!({"run":{"steps":steps}}).to_string()).unwrap();
-        let mut child = Command::new(crate::evidence::schema_fake_cli())
+        let mut child = Command::new(crate::rules::evidence::schema_fake_cli())
             .arg(&scenario)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

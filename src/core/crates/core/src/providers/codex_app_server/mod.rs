@@ -2,8 +2,8 @@
 
 use super::CODEX_ROUTING_CONFIG;
 use super::{CODEX_COMMON_CONFIG, Launch, codex_app_server_stdio, config_path};
-use crate::failure::Failure;
-use crate::platform;
+use crate::base::failure::Failure;
+use crate::system::platform;
 use serde_json::{Value, json};
 use std::path::Path;
 

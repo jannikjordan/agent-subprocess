@@ -1,7 +1,7 @@
 //! Private Anthropic profile roots held until restricted process settlement.
 
 use super::{Access, Base, Kind, Namespace, Node, os, refused};
-use crate::failure::Failure;
+use crate::base::failure::Failure;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -175,7 +175,7 @@ impl ProfileDirectory {
 }
 
 fn random_name() -> std::ffi::OsString {
-    format!("agent-subprocess-claude-profiles-{}", crate::platform::random_hex()).into()
+    format!("agent-subprocess-claude-profiles-{}", crate::system::platform::random_hex()).into()
 }
 
 fn candidates() -> Vec<PathBuf> {
@@ -192,7 +192,7 @@ fn candidates() -> Vec<PathBuf> {
     bases.extend(["/tmp", "/var/tmp", "/dev/shm"].map(PathBuf::from));
     #[cfg(windows)]
     bases.extend(
-        crate::platform::account_known_folder(
+        crate::system::platform::account_known_folder(
             &windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData,
         )
         .map(|path| path.join("Temp")),
@@ -210,7 +210,7 @@ fn cleanup_diagnostic() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::TemporaryDirectory;
+    use crate::system::platform::TemporaryDirectory;
     use std::fs;
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
             run.path = path.join(PROFILE_NAME);
             (run, path)
         };
-        crate::platform::create_private_directory(&path).unwrap();
+        crate::system::platform::create_private_directory(&path).unwrap();
         fs::write(path.join(MARKER_NAME), MARKER_CONTENT).unwrap();
         fs::write(path.join("sentinel"), b"unrelated").unwrap();
         assert!(run.cleanup().is_err());
@@ -269,7 +269,7 @@ mod tests {
         let sentinel = original.join("sentinel");
         let result = run.remove(|| {
             fs::rename(&original, &moved).unwrap();
-            crate::platform::create_private_directory(&original).unwrap();
+            crate::system::platform::create_private_directory(&original).unwrap();
             fs::write(&sentinel, b"preserve").unwrap();
             Ok(())
         });
@@ -329,8 +329,8 @@ mod tests {
         let temp = TemporaryDirectory::for_test();
         let target = temp.path().join("target");
         let nested = target.join("nested");
-        crate::platform::create_private_directory(&target).unwrap();
-        crate::platform::create_private_directory(&nested).unwrap();
+        crate::system::platform::create_private_directory(&target).unwrap();
+        crate::system::platform::create_private_directory(&nested).unwrap();
         let linked = temp.path().join("link");
         symlink(&target, &linked).unwrap();
         let name = OsStr::new("owned");

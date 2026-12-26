@@ -41,8 +41,8 @@
 //! group before it starts any provider.
 
 use super::{Child, ChildInput, ChildOutput, INHERIT_TERMINAL, Spec, StdioMode, poll_until};
-use crate::failure::Failure;
-use crate::hooks;
+use crate::base::failure::Failure;
+use crate::base::hooks;
 use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -470,7 +470,7 @@ pub(crate) fn argument_limit() -> Result<usize, Failure> {
     launch_limit(libc::_SC_ARG_MAX)
 }
 
-pub(super) fn check_argument_size(spec: &Spec) -> crate::failure::Result<()> {
+pub(super) fn check_argument_size(spec: &Spec) -> crate::base::failure::Result<()> {
     let arg_max = argument_limit()?;
     Ok(ExecArguments::encode(spec)?.check_size(arg_max)?)
 }
@@ -1011,7 +1011,7 @@ pub fn auth_terminal_available() -> bool {
     auth_console().is_ok()
 }
 
-pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
+pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child> {
     let terminal = if mode == StdioMode::Terminal {
         Some(auth_console().map_err(|_| {
             Failure::new(
@@ -1670,7 +1670,7 @@ impl Tree {
     /// Cancel safe. A start-up that fails or is abandoned leaves a tree that
     /// the cleanup ends: by PID before the gate opened, as a confirmed group
     /// after.
-    pub async fn start(&mut self) -> crate::failure::Result<()> {
+    pub async fn start(&mut self) -> crate::base::failure::Result<()> {
         let Some(status) = self.status.as_mut() else {
             return Ok(());
         };
@@ -1844,7 +1844,7 @@ mod tests {
     #[cfg(all(target_os = "linux", debug_assertions))]
     #[test]
     fn denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock() {
-        use crate::claims::{Store, auth_mutation};
+        use crate::system::claims::{Store, auth_mutation};
         use crate::providers::Provider;
         use std::process::Command;
         use std::time::{Duration, Instant};
@@ -1853,13 +1853,13 @@ mod tests {
         let marker = std::env::var_os(WORKER);
         if marker.is_none() {
             // The orphan drain is process-wide. Isolate it from other tests.
-            let directory = crate::platform::TemporaryDirectory::new().unwrap();
+            let directory = crate::system::platform::TemporaryDirectory::new().unwrap();
             let done = directory.path().join("pidfd-denial-verified");
             let mut worker = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "process::unix::tests::denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock"])
                 .env(WORKER, &done)
-                .env(crate::hooks::CONFINE, directory.path())
-                .env_remove(crate::hooks::CLAIM_ACCOUNT_HOME)
+                .env(crate::base::hooks::CONFINE, directory.path())
+                .env_remove(crate::base::hooks::CLAIM_ACCOUNT_HOME)
                 .spawn().unwrap();
             let cutoff = Instant::now() + Duration::from_secs(8);
             loop {
@@ -1882,10 +1882,10 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let directory = crate::platform::TemporaryDirectory::new().unwrap();
+            let directory = crate::system::platform::TemporaryDirectory::new().unwrap();
             let store = Store::new(Provider::Claude, Some(directory.path().to_owned()));
             store.bind(false, false).unwrap();
-            let (_handle, stop) = crate::process::stop_channel();
+            let (_handle, stop) = crate::system::process::stop_channel();
             let lock = || {
                 auth_mutation(
                     &store,
@@ -1911,7 +1911,7 @@ mod tests {
                 assert_eq!(lock().await.unwrap_err().into_failure().code, "auth_busy");
                 super::PIDFD_DENIAL.with(|denial| denial.set(stage));
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-                crate::process::settle_orphans(deadline).await.unwrap();
+                crate::system::process::settle_orphans(deadline).await.unwrap();
                 assert!(tokio::time::Instant::now() < deadline);
                 assert_eq!(super::PIDFD_DENIAL.with(|denial| denial.get()), 0);
                 assert!(!super::own_children().unwrap().contains(&pid));
@@ -2049,7 +2049,7 @@ mod tests {
     /// through, so the error tells which side of the guard spawn ended on.
     fn spawn_after(
         scan: impl FnOnce(i32) -> std::io::Result<Vec<(i32, bool)>> + 'static,
-    ) -> crate::failure::Error {
+    ) -> crate::base::failure::Error {
         super::SCAN_OVERRIDE.set(Some(Box::new(scan)));
         let spec = super::Spec {
             argv: Vec::new(),
@@ -2089,9 +2089,9 @@ mod tests {
         });
     }
 
-    fn assert_passed(error: crate::failure::Error) {
+    fn assert_passed(error: crate::base::failure::Error) {
         assert!(
-            matches!(&error, crate::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::InvalidInput),
+            matches!(&error, crate::base::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::InvalidInput),
             "{error:?}"
         );
     }

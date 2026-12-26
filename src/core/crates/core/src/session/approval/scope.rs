@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn production_construction_defaults_missing_and_rechecks_held_native_write() {
         use super::super::filesystem::Workspace;
-        use crate::platform::TemporaryDirectory;
+        use crate::system::platform::TemporaryDirectory;
         let temp = TemporaryDirectory::for_test();
         let workspace = Workspace::retain(temp.path()).unwrap();
         let path = temp.path().join("file");

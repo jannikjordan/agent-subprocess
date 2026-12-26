@@ -1,7 +1,7 @@
 //! Advisory workspace trust preflight. The App Server owns any trust write.
 
-use crate::failure::Failure;
-use crate::platform;
+use crate::base::failure::Failure;
+use crate::system::platform;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -303,7 +303,7 @@ fn saved_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::TemporaryDirectory;
+    use crate::system::platform::TemporaryDirectory;
     use std::{fs, path::PathBuf};
 
     fn resolve(result: &Value, cwd: &Path) -> Result<WorkspaceTrust, TrustReadError> {

@@ -9,8 +9,8 @@ use super::server::{
     self, Catalog, Job, MAX_FRAME, MAX_PENDING, MAX_PENDING_TOTAL, Outcome, PROTOCOL_VERSIONS, Reply,
 };
 use super::{Config, Events, ToolEvent, codec, qualified};
-use crate::failure::{Failure, Result};
-use crate::tool_inventory::label;
+use crate::base::failure::{Failure, Result};
+use crate::rules::tool_inventory::label;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::sync::mpsc;

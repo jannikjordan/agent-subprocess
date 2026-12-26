@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::providers::claude_context_selector;
-use crate::user_cli::screen::Screen;
+use crate::screening::user_cli::screen::Screen;
 
 const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
 const CONFLICT: &str = "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.";
@@ -104,7 +104,7 @@ impl Sources {
         }
         #[cfg(windows)]
         {
-            crate::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
+            crate::system::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
                 .map(|p| p.join("ClaudeCode"))
         }
         #[cfg(target_os = "macos")]
@@ -138,7 +138,7 @@ impl Policy {
         screen: &mut Screen,
         sources: &Sources,
         selection: &ModelSelection,
-        environment: &crate::platform::Environment,
+        environment: &crate::system::platform::Environment,
     ) -> std::result::Result<Option<String>, Failure> {
         let unresolved = || Failure::new("unsupported_setting", UNRESOLVED);
         let source_failure = |failure: Failure| {
@@ -159,12 +159,12 @@ impl Policy {
         for path in paths {
             if let Some(bytes) = screen.read(&path).map_err(source_failure)? {
                 let object =
-                    crate::user_cli::screen::claude::parse(&bytes).map_err(source_failure)?;
-                crate::user_cli::screen::claude::effort_caps(
+                    crate::screening::user_cli::screen::claude::parse(&bytes).map_err(source_failure)?;
+                crate::screening::user_cli::screen::claude::effort_caps(
                     &object,
                     selection.model.as_deref(),
                     selection.effort.as_deref(),
-                    crate::user_cli::screen::Source::System,
+                    crate::screening::user_cli::screen::Source::System,
                 )?;
                 if let Some(value) = object.get("model") {
                     model = Some(
@@ -192,7 +192,7 @@ impl Policy {
     pub(crate) fn new(
         model: Option<String>,
         screen: Arc<Screen>,
-        environment: &crate::platform::Environment,
+        environment: &crate::system::platform::Environment,
     ) -> Self {
         Self {
             model,
@@ -297,13 +297,13 @@ impl<'a> UsageAuthority<'a> {
                 .is_some_and(|id| codec::prompt_match(frame, id) == Some(true))
             && let Some(result) = frame
                 .as_object()
-                .filter(|result| crate::run_usage::claude_invocation(result))
+                .filter(|result| crate::run::run_usage::claude_invocation(result))
             && result.get("subtype").and_then(Value::as_str).is_some()
             && result.get("is_error").and_then(Value::as_bool).is_some()
         {
             turn.usage_observed = true;
             self.events
-                .send(ProviderEvent::RunUsage(crate::run_usage::RunUsage::claude(result).into()))
+                .send(ProviderEvent::RunUsage(crate::run::run_usage::RunUsage::claude(result).into()))
                 .await?;
         }
         Ok(())
@@ -343,7 +343,7 @@ impl Turn {
         if !matches!(frame["type"].as_str(), Some("assistant" | "result")) {
             return Ok(false);
         }
-        if frame.as_object().is_some_and(|record| !crate::run_usage::claude_top_level(record)) {
+        if frame.as_object().is_some_and(|record| !crate::run::run_usage::claude_top_level(record)) {
             return Ok(true);
         }
         if frame["type"] == "result" {

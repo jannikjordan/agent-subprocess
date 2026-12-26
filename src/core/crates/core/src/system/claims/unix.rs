@@ -1,4 +1,4 @@
-use crate::platform;
+use crate::system::platform;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io;

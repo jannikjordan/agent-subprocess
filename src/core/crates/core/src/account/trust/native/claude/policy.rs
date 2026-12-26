@@ -1,8 +1,8 @@
 use super::*;
-use crate::user_cli::screen::{MAX_FILE, MAX_PATHS, MAX_TOTAL, claude::parse, json_entries};
+use crate::screening::user_cli::screen::{MAX_FILE, MAX_PATHS, MAX_TOTAL, claude::parse, json_entries};
 use crate::providers::claude_session::configured::Sources;
 #[cfg(target_os = "macos")]
-use crate::failure::Failure;
+use crate::base::failure::Failure;
 use std::io;
 
 // https://code.claude.com/docs/en/managed-settings
@@ -19,7 +19,7 @@ pub(super) async fn convert_preferences(
     // The caller's cancel must not end the readback after a commit, so the
     // conversion is bounded by its deadline alone. The transaction checks for
     // a cancel before it dispatches.
-    let (_handle, stop) = crate::process::stop_channel();
+    let (_handle, stop) = crate::system::process::stop_channel();
     let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
     let mut converted = Converted::new();
     for path in preference_paths(fixture)? {
@@ -154,7 +154,7 @@ pub(crate) async fn plist_json(
     stop: &Stop,
     deadline: Instant,
 ) -> std::result::Result<Vec<u8>, Failure> {
-    use crate::process::{self, Invocation, RecordMode, Reply};
+    use crate::system::process::{self, Invocation, RecordMode, Reply};
 
     let failed = || Failure::new("core_error", "The preferences could not be read.");
     let argv = ["/usr/bin/plutil", "-convert", "json", "-o", "-", "--", "-"].map(Into::into);

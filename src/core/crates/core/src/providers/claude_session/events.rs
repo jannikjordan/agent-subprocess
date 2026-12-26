@@ -1,6 +1,6 @@
 use super::codec;
 use super::replay::ReplayWindow;
-use crate::failure::Result;
+use crate::base::failure::Result;
 use crate::providers::session_events::{
     DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
 };

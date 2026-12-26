@@ -4,7 +4,7 @@
 //! No I/O, no await, no clock: `now` is a parameter.
 
 use super::CONTROL_QUEUE;
-use crate::failure::Failure;
+use crate::base::failure::Failure;
 use crate::providers::Provider;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};

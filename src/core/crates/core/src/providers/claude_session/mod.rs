@@ -11,11 +11,11 @@ mod handoff;
 mod replay;
 
 use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
-use crate::claims::Store;
-use crate::failure::{Error, Failure, Result};
-use crate::operation::{check_executable, check_platform, find_installation};
-use crate::process::{self, ChildOutput, Spec, Stop};
-use crate::protocol::ModelSelection;
+use crate::system::claims::Store;
+use crate::base::failure::{Error, Failure, Result};
+use crate::run::operation::{check_executable, check_platform, find_installation};
+use crate::system::process::{self, ChildOutput, Spec, Stop};
+use crate::wire::protocol::ModelSelection;
 use crate::session::approval::Owner;
 use crate::session::authority::{Asker, ChildRequests};
 
@@ -73,7 +73,7 @@ fn check_mode(requested: &str, effective: &Value) -> Result<()> {
 /// The recorded Claude support decision used before probing or opening a session.
 pub(crate) fn supported(provider: Provider) -> bool {
     provider == Provider::Claude
-        && crate::evidence::supports(provider, crate::evidence::INTERACTIVE)
+        && crate::rules::evidence::supports(provider, crate::rules::evidence::INTERACTIVE)
 }
 
 /// Visible options for open and reopen, shared by inventory and launch.
@@ -207,7 +207,7 @@ pub(crate) async fn prepare(
         process::CHILD_ENVIRONMENT
             .scope(
                 env,
-                crate::auth::check_subscription(
+                crate::account::auth::check_subscription(
                     Provider::Claude,
                     &installation.argv,
                     Path::new(&request.cwd),
@@ -398,7 +398,7 @@ impl Claude {
                     store.verify_launch_path()?;
                     #[cfg(debug_assertions)]
                     if stage == "claude-store-reopen" {
-                        crate::hooks::exit_gate("claude-reopen-config-checked");
+                        crate::base::hooks::exit_gate("claude-reopen-config-checked");
                     }
                     Ok(())
                 }) => checked?,
@@ -540,7 +540,7 @@ struct Turn {
     interrupt: Option<String>,
     interrupt_ack: bool,
     outcome: Option<&'static str>,
-    pending_usage: Option<crate::run_usage::RunUsage>,
+    pending_usage: Option<crate::run::run_usage::RunUsage>,
 }
 
 struct Rename {
@@ -1186,8 +1186,8 @@ impl<'a> Connection<'a> {
         self.events.stop_grants(u64::MAX);
         self.observe_prompt_start().await?;
         #[cfg(debug_assertions)]
-        if let Some(directory) = crate::hooks::exit_gate_directory("claude-prompt-write") {
-            let _ = crate::hooks::touch(&directory.join("prompt-revoked"));
+        if let Some(directory) = crate::base::hooks::exit_gate_directory("claude-prompt-write") {
+            let _ = crate::base::hooks::touch(&directory.join("prompt-revoked"));
         }
         if self.settings.configured.is_some() && !self.failed {
             self.deferred.clear();
@@ -1407,7 +1407,7 @@ impl<'a> Connection<'a> {
                     && (frame["session_id"].as_str() == self.native_id.as_deref()
                         && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id))
                         || self.settings.configured.is_none()
-                            && frame.as_object().is_some_and(|result| !crate::run_usage::claude_invocation(result))) => {}
+                            && frame.as_object().is_some_and(|result| !crate::run::run_usage::claude_invocation(result))) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result")
                 if self.turn.as_ref().is_some_and(|turn| {
@@ -1465,8 +1465,8 @@ impl<'a> Connection<'a> {
                     && codec::prompt_match(&frame, &turn.prompt_id) == Some(true)
                 {
                     frame.as_object()
-                        .filter(|result| crate::run_usage::claude_invocation(result))
-                        .and_then(crate::run_usage::RunUsage::claude_turn)
+                        .filter(|result| crate::run::run_usage::claude_invocation(result))
+                        .and_then(crate::run::run_usage::RunUsage::claude_turn)
                 } else {
                     None
                 };
@@ -1656,7 +1656,7 @@ impl<'a> Connection<'a> {
 
     async fn publish_inventory(&mut self, frame: &Value) -> Result<()> {
         if self.settings.configured.is_some()
-            && let Some(inventory) = crate::tool_inventory::ToolInventory::from_init(frame)
+            && let Some(inventory) = crate::rules::tool_inventory::ToolInventory::from_init(frame)
         {
             self.events
                 .send(ProviderEvent::RunToolInventory(inventory))
@@ -1688,7 +1688,7 @@ impl<'a> Connection<'a> {
             configured::init_metadata(frame)?;
         }
         if frame["cwd"].as_str().is_none_or(|cwd| {
-            crate::platform::simplify(cwd.into()) != Path::new(&self.settings.cwd)
+            crate::system::platform::simplify(cwd.into()) != Path::new(&self.settings.cwd)
         }) {
             return Err(Failure::new(
                 "unsupported_setting",
@@ -1891,7 +1891,7 @@ impl<'a> Connection<'a> {
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
-            .filter(|name| crate::protocol::is_wire_id(name))
+            .filter(|name| crate::wire::protocol::is_wire_id(name))
             .unwrap_or("control_request")
             .to_owned();
         let tool = data["tool_name"].as_str().filter(|tool| {

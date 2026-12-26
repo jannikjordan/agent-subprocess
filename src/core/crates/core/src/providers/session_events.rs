@@ -1,6 +1,6 @@
 //! Bounded wire fields shared by the interactive provider adapters.
 
-use crate::failure::Result;
+use crate::base::failure::Result;
 use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -293,7 +293,7 @@ pub(super) struct IdFilter {
 impl IdFilter {
     pub(super) fn new() -> Self {
         #[cfg(debug_assertions)]
-        let word = if crate::hooks::enabled(crate::hooks::SATURATE_ID_FILTER) {
+        let word = if crate::base::hooks::enabled(crate::base::hooks::SATURATE_ID_FILTER) {
             u64::MAX
         } else {
             0

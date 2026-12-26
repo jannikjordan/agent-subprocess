@@ -16,19 +16,19 @@ use guard::{Guard, Step};
 use relay::Relay;
 
 use super::{STORE_FAILURE, codec, configured, read_failure, result_failure};
-use crate::auth::Evidence;
-use crate::claims::Store;
-use crate::compat::{HelpCache, Installation};
-use crate::failure::{Failure, Result};
-use crate::platform;
-use crate::platform::schema_file::{PrivateFile, SYSTEM_PROMPT_FILE};
-use crate::process::{self, Spec, Stop};
-use crate::protocol::{ModelSelection, RunEvent, RunFrame, Writer};
+use crate::account::auth::Evidence;
+use crate::system::claims::Store;
+use crate::install::compat::{HelpCache, Installation};
+use crate::base::failure::{Failure, Result};
+use crate::system::platform;
+use crate::system::platform::schema_file::{PrivateFile, SYSTEM_PROMPT_FILE};
+use crate::system::process::{self, Spec, Stop};
+use crate::wire::protocol::{ModelSelection, RunEvent, RunFrame, Writer};
 use crate::providers::{
     CLAUDE_READ_TOOLS, Decoder, EventKind, FileOperand, Launch, Permission, Provider, Session,
 };
 use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
-use crate::tool_inventory::ToolInventory;
+use crate::rules::tool_inventory::ToolInventory;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
@@ -124,7 +124,7 @@ impl SystemPrompt {
             .filter(|text| {
                 text.len() <= MAX_SYSTEM_PROMPT_BYTES
                     && !text.contains('\0')
-                    && !text.chars().all(crate::operation::is_python_space)
+                    && !text.chars().all(crate::run::operation::is_python_space)
             })
             .map(|text| Self(text.to_owned()))
             .ok_or_else(|| {
@@ -214,7 +214,7 @@ fn qualified(server: &str, tool: &str) -> String {
 
 fn server_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
-        && !crate::run_rules::table::APP_SERVER_RESERVED_NAMES.contains(&name)
+        && !crate::rules::run_rules::table::APP_SERVER_RESERVED_NAMES.contains(&name)
         && name.split(['-', '_']).all(|word| {
             !word.is_empty()
                 && word
@@ -265,8 +265,8 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
         return outside_profile(frame);
     }
-    if frame.contains_key(crate::turn_limit::FEATURE) {
-        return Err(crate::turn_limit::unsupported(
+    if frame.contains_key(crate::rules::turn_limit::FEATURE) {
+        return Err(crate::rules::turn_limit::unsupported(
             "Claude app_tools cannot be combined with max_turns.",
         ));
     }
@@ -532,7 +532,7 @@ fn minimum(
     machine: &str,
     needs: Needs,
 ) -> std::result::Result<[u32; 3], Failure> {
-    use crate::run_rules::table;
+    use crate::rules::run_rules::table;
     require_claude(Some(provider))?;
     let (base, named, system_prompt) = match needs.route {
         Route::Run => (
@@ -556,7 +556,7 @@ fn minimum(
         }),
     ] {
         if needed {
-            let version = crate::evidence::app_tools_minimum(platform, machine, registry)
+            let version = crate::rules::evidence::app_tools_minimum(platform, machine, registry)
                 .ok_or_else(|| unsupported(pending))?;
             minimum = minimum.max(version);
         }
@@ -588,9 +588,9 @@ async fn installation<'a>(
     deadline: Instant,
 ) -> Result<Installation<'a>> {
     let minimum = minimum(provider, platform, platform::machine(), needs)?;
-    let account = crate::auth::account_launch(provider, probe)?;
+    let account = crate::account::auth::account_launch(provider, probe)?;
     let inventory = inventory_help.is_some();
-    let installation = crate::operation::select_installation(
+    let installation = crate::run::operation::select_installation(
         provider,
         platform,
         executable,
@@ -625,12 +625,12 @@ pub(crate) async fn discovery(
     let minimum = minimum(provider, platform, platform::machine(), needs);
     let probe = async {
         minimum.clone()?;
-        let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
+        let profiles = crate::system::platform::schema_file::profile_directory::ProfileDirectory::new()?;
         let result = process::CHILD_ENVIRONMENT
             .scope(
-                crate::operation::isolated_claude_environment(&profiles),
+                crate::run::operation::isolated_claude_environment(&profiles),
                 async {
-                    let probe = crate::operation::probe_directory(provider)?;
+                    let probe = crate::run::operation::probe_directory(provider)?;
                     installation(
                         provider,
                         needs,
@@ -646,7 +646,7 @@ pub(crate) async fn discovery(
                 },
             )
             .await;
-        result.and(profiles.cleanup().map_err(crate::failure::Error::from))
+        result.and(profiles.cleanup().map_err(crate::base::failure::Error::from))
     };
     json!({
         "problem": probe.await.err().map(|error| error.into_failure().message),
@@ -674,11 +674,11 @@ async fn prepare(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Prepared> {
-    let platform = crate::operation::check_platform()?;
+    let platform = crate::run::operation::check_platform()?;
     let (model, effort) = (selection.model.as_deref(), selection.effort.as_deref());
     crate::providers::validate_model_effort(provider, model, effort)?;
     let (launch, operand) = launch(config, model, effort);
-    let probe = crate::operation::probe_directory(Provider::Claude)?;
+    let probe = crate::run::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
         provider,
         config.needs(route),
@@ -702,7 +702,7 @@ async fn prepare(
         move || binding.bind_claude_auth(true, true),
     );
     process::before_stop(bind, stop, deadline).await??;
-    crate::auth::check_app_tools_subscription(
+    crate::account::auth::check_app_tools_subscription(
         &installation.argv,
         probe.path(),
         stop,
@@ -861,7 +861,7 @@ pub(crate) async fn run(
     // The caller drops the file after it has settled every process of the run.
     (decoder, auth_source, private_file): (
         &mut Decoder,
-        &mut Option<crate::auth::AuthSource>,
+        &mut Option<crate::account::auth::AuthSource>,
         &mut Option<PrivateFile>,
     ),
     writer: &Writer,
@@ -940,7 +940,7 @@ pub(crate) async fn run(
         (Err(_), Ok(())) => Err(server_error(true).into()),
         // Claude's later complaint is then only a consequence. A server that
         // exits while Claude is cleaned up does not replace Claude's failure.
-        (Err(_), Err(crate::failure::Error::Fail(failure)))
+        (Err(_), Err(crate::base::failure::Error::Fail(failure)))
             if lost.get()
                 && failure.reason().is_none()
                 && matches!(failure.code, "provider_error" | "protocol_error") =>
@@ -963,7 +963,7 @@ async fn verify_store(store: &Store, deadline: Instant) -> Result<()> {
     .await
 }
 
-fn classify_policy_conflict(error: crate::failure::Error, stderr: &str) -> crate::failure::Error {
+fn classify_policy_conflict(error: crate::base::failure::Error, stderr: &str) -> crate::base::failure::Error {
     if !matches!(
         error.code(),
         Some("unsupported_setting" | "provider_error" | "protocol_error")
@@ -1196,9 +1196,9 @@ impl Turn<'_> {
         let raw = serde_json::to_vec(frame).map_err(|_| codec::invalid())?;
         if let Some((kind, value)) = self.decoder.decode(&raw)? {
             if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
-                crate::operation::check_answer_bytes(
+                crate::run::operation::check_answer_bytes(
                     value.len(),
-                    crate::operation::MAX_ANSWER_BYTES - *answer_bytes,
+                    crate::run::operation::MAX_ANSWER_BYTES - *answer_bytes,
                 )?;
                 *answer_bytes += value.len();
             }
@@ -1268,7 +1268,7 @@ fn contradicts_account(frame: &Value) -> bool {
         Some("result") if frame["is_error"] == true => result_failure(frame),
         _ => None,
     };
-    failure.is_some_and(|failure| crate::auth::invalidates_source(failure.code))
+    failure.is_some_and(|failure| crate::account::auth::invalidates_source(failure.code))
 }
 
 /// Whether a record takes part in the turn or controls it. Claude adds other

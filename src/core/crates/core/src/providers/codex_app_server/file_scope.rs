@@ -9,7 +9,7 @@ use crate::session::approval::{
     Qualification,
     filesystem::{FileUse, Pass, Workspace},
 };
-use crate::user_cli::screen::Screen;
+use crate::screening::user_cli::screen::Screen;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
 

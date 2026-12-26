@@ -5,8 +5,8 @@ mod scope;
 pub(crate) use scope::{Evidence, Qualification};
 
 use super::{Command, Result, identifier, invalid};
-use crate::failure::Failure;
-use crate::protocol::is_wire_id;
+use crate::base::failure::Failure;
+use crate::wire::protocol::is_wire_id;
 use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -647,7 +647,7 @@ pub(crate) fn check_policy(
     mode: &str,
     retention: &str,
 ) -> Result<Option<String>> {
-    use crate::run_rules::*;
+    use crate::rules::run_rules::*;
     let Some(value) = value else { return Ok(None) };
     let policy = value
         .as_str()
@@ -656,7 +656,7 @@ pub(crate) fn check_policy(
     if !POLICY_MODES.contains(&mode) {
         return Err(Failure::new("unsupported_setting", POLICY_ELEVATED));
     }
-    let os = crate::platform::current()
+    let os = crate::system::platform::current()
         .map(|os| os.name())
         .unwrap_or("unknown");
     if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
@@ -823,7 +823,7 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
 #[test]
 fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() {
     use serde_json::json;
-    let os = crate::platform::current().map_or("unknown", |os| os.name());
+    let os = crate::system::platform::current().map_or("unknown", |os| os.name());
     for provider in ["claude", "codex"] {
         for operation in ["run", "interactive"] {
             for mode in ["ask", "accept_edits", "plan", "auto_review", "full_access"] {
@@ -833,7 +833,7 @@ fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() 
                             matches!(os, "darwin" | "linux" | "win32")
                                 && (mode, retention, policy) == ("ask", "ephemeral", "auto_deny")
                         } else {
-                            crate::run_rules::POLICY_EVIDENCE
+                            crate::rules::run_rules::POLICY_EVIDENCE
                                 .contains(&(operation, provider, os, mode, retention, policy))
                         };
                         if enabled {
@@ -862,9 +862,9 @@ fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() 
                         assert_eq!(
                             failure.message,
                             if matches!(mode, "auto_review" | "full_access") {
-                                crate::run_rules::POLICY_ELEVATED
+                                crate::rules::run_rules::POLICY_ELEVATED
                             } else {
-                                crate::run_rules::policy_unavailable(
+                                crate::rules::run_rules::policy_unavailable(
                                     operation,
                                     provider,
                                     os,
@@ -895,9 +895,9 @@ pub(crate) fn policy_fixture(_frame: &Map<String, Value>) -> bool {
     if let Some(argv) = _frame["executable"].as_array()
         && let [binary, scenario] = argv.as_slice()
         && let (Some(binary), Some(scenario)) = (binary.as_str(), scenario.as_str())
-        && crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref()
+        && crate::base::hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref()
             == Some(std::ffi::OsStr::new(binary))
-        && let Some(root) = crate::hooks::get(crate::hooks::CONFINE)
+        && let Some(root) = crate::base::hooks::get(crate::base::hooks::CONFINE)
     {
         return std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root));
     }

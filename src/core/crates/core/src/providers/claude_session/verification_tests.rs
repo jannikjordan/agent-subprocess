@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::session::authority::ChildRequests;
-use crate::process::ChildInput;
-use crate::user_cli::screen::Screen;
+use crate::system::process::ChildInput;
+use crate::screening::user_cli::screen::Screen;
 use std::io;
 use std::task::Context;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, Lines};
@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 
 fn settings() -> Settings {
-    let environment = crate::platform::Environment::default();
+    let environment = crate::system::platform::Environment::default();
     Settings {
         child_requests: ChildRequests::AsBefore,
         configured: Some(configured::Policy::new(
@@ -126,8 +126,8 @@ enum PromptCase {
 }
 
 async fn prompt_exchange<const OVERLAPPED: bool>(case: PromptCase) {
-    let dir = crate::platform::TemporaryDirectory::for_test();
-    let cwd = crate::platform::resolve(dir.path()).unwrap();
+    let dir = crate::system::platform::TemporaryDirectory::for_test();
+    let cwd = crate::system::platform::resolve(dir.path()).unwrap();
     let store = Store::new(Provider::Claude, Some(cwd.clone()))
         .with_fixture_namespace(dir.path().to_owned());
     store.bind(false, false).unwrap();
@@ -499,7 +499,7 @@ async fn macscreen_omitted_native_effort_is_not_attested() {
 async fn configured_stdout_eof_before_close_uses_the_delayed_exit_verdict() {
     process::start_test_spawner();
     for code in [7, 0] {
-        let directory = crate::platform::TemporaryDirectory::for_test();
+        let directory = crate::system::platform::TemporaryDirectory::for_test();
         let scenario = directory.path().join("eof.json");
         std::fs::write(
             &scenario,
@@ -511,7 +511,7 @@ async fn configured_stdout_eof_before_close_uses_the_delayed_exit_verdict() {
         .unwrap();
         let spec = process::Spec {
             argv: vec![
-                crate::evidence::schema_fake_cli().into(),
+                crate::rules::evidence::schema_fake_cli().into(),
                 scenario.into(),
                 "--input-format".into(),
                 "stream-json".into(),
@@ -571,7 +571,7 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
             if kind == "non_configured" {
                 settings.configured = None;
             }
-            let directory = crate::platform::TemporaryDirectory::for_test();
+            let directory = crate::system::platform::TemporaryDirectory::for_test();
             let store = Store::new(Provider::Claude, Some(directory.path().to_owned()))
                 .with_fixture_namespace(directory.path().to_owned());
             store.bind(false, false).unwrap();

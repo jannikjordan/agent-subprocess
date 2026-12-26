@@ -214,7 +214,7 @@ impl Gen {
         scenario["session"] = json!({"select_argv":{"contains":[PIN]}, "script":self.replaced.clone().unwrap_or_else(|| self.script()),
             "exit_code":self.exit_code});
         fs::write(path, scenario.to_string()).unwrap();
-        let artifacts = crate::platform::resolve(fake.root.path()).unwrap().join("artifacts");
+        let artifacts = crate::system::platform::resolve(fake.root.path()).unwrap().join("artifacts");
         fs::create_dir(&artifacts).unwrap();
         let mut request = fake.request(None, Permission::PromptOnly);
         request.selection = ModelSelection { model: Some("gpt-vision".to_owned()), effort: Some("low".to_owned()) };
@@ -625,7 +625,7 @@ async fn codex_generation_counts_calls_when_they_start() {
 #[tokio::test]
 async fn codex_generation_never_replaces_what_has_its_name() {
     let destination = TemporaryDirectory::for_test();
-    let folder = crate::platform::resolve(destination.path()).unwrap();
+    let folder = crate::system::platform::resolve(destination.path()).unwrap();
     let taken = folder.join("images-taken");
     fs::create_dir(&taken).unwrap();
     fs::write(taken.join("kept"), "kept").unwrap();
@@ -633,7 +633,7 @@ async fn codex_generation_never_replaces_what_has_its_name() {
     let server = Gen::default();
     let run = server.run_with(move |mut request, _| { request.artifact_dir = Some(shared); request },
         |_| vec![json!({"read_stdin":{}}), json!({"emit":["image/png"]})], |_, _| ready(()));
-    let outcome = crate::artifacts::TEST_FOLDER_NAME.scope("taken".to_owned(), Box::pin(run)).await;
+    let outcome = crate::run::artifacts::TEST_FOLDER_NAME.scope("taken".to_owned(), Box::pin(run)).await;
     outcome.failed("name collision", "image_generation_failed", "artifact_write");
     assert_eq!(fs::read(taken.join("kept")).unwrap(), b"kept");
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
@@ -691,7 +691,7 @@ async fn codex_generation_needs_a_usable_destination() {
 #[tokio::test]
 async fn codex_generation_runs_in_one_folder_stay_apart() {
     let destination = TemporaryDirectory::for_test();
-    let folder = crate::platform::resolve(destination.path()).unwrap();
+    let folder = crate::system::platform::resolve(destination.path()).unwrap();
     let run = || async {
         let shared = folder.to_str().unwrap().to_owned();
         Gen::default().run_with(move |mut request, _| { request.artifact_dir = Some(shared); request },

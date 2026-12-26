@@ -3,11 +3,11 @@ use super::*;
 
 #[tokio::test]
 async fn codex_auto_approve_refused_raw_wire_never_loads_adapter() {
-    let os = crate::platform::current().unwrap().name();
-    let open = crate::run_rules::CODEX_AUTO_APPROVE_OS.contains(&os);
+    let os = crate::system::platform::current().unwrap().name();
+    let open = crate::rules::run_rules::CODEX_AUTO_APPROVE_OS.contains(&os);
     for trusted in [false, true] {
         let case = Case::new(success());
-        let Inbound::Run(request) = crate::protocol::parse_frame(
+        let Inbound::Run(request) = crate::wire::protocol::parse_frame(
             json!({
                 "type":"run", "run_id":"configured", "provider":"codex",
                 "cwd":case.cwd, "prompt":"Synthetic", "permissions":"user_cli",

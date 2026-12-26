@@ -1,5 +1,5 @@
 use super::rpc::Message;
-use crate::protocol::is_wire_id;
+use crate::wire::protocol::is_wire_id;
 use crate::providers::session_events::prefix;
 use crate::session::{ProviderEvent, approval};
 use serde_json::{Value, json};

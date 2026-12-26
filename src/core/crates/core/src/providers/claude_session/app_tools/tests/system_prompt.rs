@@ -193,7 +193,7 @@ fn app_tools_system_prompt_is_checked_before_a_launch() {
         let mut request = fake.request.clone();
         request["system_prompt"] = json!(TEXT);
         edit(&mut request);
-        let Inbound::Run(run) = crate::protocol::parse_frame(request.to_string().as_bytes(), true)
+        let Inbound::Run(run) = crate::wire::protocol::parse_frame(request.to_string().as_bytes(), true)
         else {
             panic!("attributable request");
         };
@@ -202,7 +202,7 @@ fn app_tools_system_prompt_is_checked_before_a_launch() {
         request["session_ref"] = json!("chat");
         request["session"] = json!("ephemeral");
         let Inbound::OpenSession(_, Some(session)) =
-            crate::protocol::parse_frame(request.to_string().as_bytes(), true)
+            crate::wire::protocol::parse_frame(request.to_string().as_bytes(), true)
         else {
             panic!("attributable request");
         };

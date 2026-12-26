@@ -92,8 +92,8 @@ fn configured_init_errors_name_fields_without_native_values() {
 #[test]
 fn configured_model_errors_name_both_identifiers() {
     use super::*;
-    use crate::user_cli::screen::Screen;
-    let environment = crate::platform::Environment::default();
+    use crate::screening::user_cli::screen::Screen;
+    let environment = crate::system::platform::Environment::default();
     let policy = configured::Policy::new(
         None,
         Arc::new(Screen::new(

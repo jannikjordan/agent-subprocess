@@ -1,8 +1,8 @@
 //! Opt-in guard selection and admission. Only bound, current readings reach the result.
 
-use crate::auth::{LimitKind, Window};
-use crate::failure::Failure;
-use crate::protocol::RunFrame;
+use crate::account::auth::{LimitKind, Window};
+use crate::base::failure::Failure;
+use crate::wire::protocol::RunFrame;
 use crate::providers::Provider;
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,7 +16,7 @@ fn percent<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<f64>, D:
     let token = raw.get();
     let value = token.parse::<f64>().map_err(serde::de::Error::custom)?;
     let boundary_in_range = if value == 100.0 {
-        crate::exact_json::Decimal::read(token).is_some_and(|decimal| decimal.at_most(100))
+        crate::base::exact_json::Decimal::read(token).is_some_and(|decimal| decimal.at_most(100))
     } else if value == 0.0 && token.starts_with('-') {
         !token
             .split(['e', 'E'])
@@ -139,9 +139,9 @@ impl Route {
         if let Ok(windows) = TEST_GUARD_ROUTE.try_with(Clone::clone) {
             return (!windows.is_empty()).then_some(Self { minimum: [0, 1, 0], windows });
         }
-        let platform = crate::platform::current()?;
+        let platform = crate::system::platform::current()?;
         let floors: Vec<_> = LimitKind::ALL.into_iter().filter_map(|kind| {
-            crate::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
+            crate::rules::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
                 .map(|minimum| (kind, minimum))
         }).collect();
         Some(Self {
@@ -267,7 +267,7 @@ impl Snapshot {
             let Some(reset) = window
                 .resets_at
                 .as_ref()
-                .and_then(|reset| crate::time::from_iso_micros(&Value::String(reset.clone())))
+                .and_then(|reset| crate::base::time::from_iso_micros(&Value::String(reset.clone())))
                 .and_then(|micros| u64::try_from(micros).ok())
                 .and_then(|micros| UNIX_EPOCH.checked_add(Duration::from_micros(micros)))
                 .and_then(|reset| reset.checked_sub(MAX_SKEW))

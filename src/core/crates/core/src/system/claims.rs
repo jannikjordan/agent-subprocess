@@ -15,9 +15,9 @@ pub(crate) use windows::Namespace;
 #[cfg(windows)]
 pub(crate) use windows::{Container, drive_letter, verified_drive, verified_volume_root};
 
-use crate::failure::Failure;
-use crate::platform::{self, Identity};
-use crate::process::{self, Stop};
+use crate::base::failure::Failure;
+use crate::system::platform::{self, Identity};
+use crate::system::process::{self, Stop};
 use crate::providers::{Provider, is_session_id};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -283,7 +283,7 @@ impl Store {
         resume: bool,
         stop: &Stop,
         deadline: Instant,
-    ) -> crate::failure::Result<Claim> {
+    ) -> crate::base::failure::Result<Claim> {
         let store = self.clone();
         let id = id.to_owned();
         let worker_stop = stop.clone();
@@ -344,7 +344,7 @@ impl Store {
         };
         let file = open().map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
-        crate::hooks::exit_gate("session-claim-file-open");
+        crate::base::hooks::exit_gate("session-claim-file-open");
         lock_claim(file, id, check)
     }
 }
@@ -354,7 +354,7 @@ pub(crate) async fn auth_mutation(
     store: &Store,
     stop: &Stop,
     deadline: Instant,
-) -> crate::failure::Result<Vec<LockedFile>> {
+) -> crate::base::failure::Result<Vec<LockedFile>> {
     let store = store.clone();
     let task = process::bounded_fs(
         "auth-claim",
@@ -552,11 +552,11 @@ fn namespace_error() -> Failure {
 
 fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
     #[cfg(all(debug_assertions, target_os = "linux"))]
-    if let Some(home) = crate::hooks::get(crate::hooks::CLAIM_ACCOUNT_HOME) {
+    if let Some(home) = crate::base::hooks::get(crate::base::hooks::CLAIM_ACCOUNT_HOME) {
         return Namespace::home_paths(PathBuf::from(home));
     }
     #[cfg(debug_assertions)]
-    if let Some(path) = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from) {
+    if let Some(path) = crate::base::hooks::get(crate::base::hooks::CONFINE).map(PathBuf::from) {
         return Some((path.clone(), path));
     }
     Namespace::account_paths()
@@ -671,7 +671,7 @@ mod tests {
 
     #[test]
     fn claude_auth_can_bind_a_missing_store_under_a_directory() {
-        let directory = crate::platform::TemporaryDirectory::new().unwrap();
+        let directory = crate::system::platform::TemporaryDirectory::new().unwrap();
         let missing = directory.path().join("first-use").join("store");
         let store = super::Store::new(super::Provider::Claude, Some(missing.clone()));
         store.bind(false, true).unwrap();
@@ -717,9 +717,9 @@ mod tests {
         let probe = |home: &std::path::Path| {
             let mut command = Command::new(std::env::current_exe().unwrap());
             #[cfg(debug_assertions)]
-            command.env_remove(crate::hooks::CONFINE);
+            command.env_remove(crate::base::hooks::CONFINE);
             #[cfg(all(debug_assertions, target_os = "linux"))]
-            command.env_remove(crate::hooks::CLAIM_ACCOUNT_HOME);
+            command.env_remove(crate::base::hooks::CLAIM_ACCOUNT_HOME);
             let output = command
                 .args([
                     "--exact",

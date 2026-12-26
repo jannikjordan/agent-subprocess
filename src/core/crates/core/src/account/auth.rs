@@ -1,14 +1,14 @@
 //! Sign-in and usage probes. They read account state without sending a
 //! user prompt, and keep identities and raw status out of results.
 
-use crate::failure::{Error, Failure, Result};
-use crate::process::{Invocation, Reply, Stop, command, run_child};
+use crate::base::failure::{Error, Failure, Result};
+use crate::system::process::{Invocation, Reply, Stop, command, run_child};
 use crate::providers::codex_app_server::rpc::{initialize_request, initialized_notification};
 use crate::providers::{
     Launch, Permission, Provider, Session, Shape, claude_launch, claude_status_launch,
     codex_account_launch, config_path, parse_object,
 };
-use crate::time;
+use crate::base::time;
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
 use std::path::Path;
@@ -466,7 +466,7 @@ impl ControlProbe for CodexAccountRead {
 
 /// Keep provider-controlled plan text out of public auth results.
 pub(crate) fn public_codex_plan(plan: &str) -> Option<&'static str> {
-    crate::run_rules::AUTH_PLANS
+    crate::rules::run_rules::AUTH_PLANS
         .iter()
         .copied()
         .find(|known| *known == plan)
@@ -551,7 +551,7 @@ async fn run_control_probe(
         cwd,
         input: initial,
         interactive: true,
-        records: crate::process::RecordMode::Json,
+        records: crate::system::process::RecordMode::Json,
         label,
     };
     let code = run_child(invocation, &mut reply, stop, deadline, None)
@@ -568,8 +568,8 @@ struct CatalogProbe {
     provider: Provider,
     bytes: usize,
     request_id: u64,
-    catalog: crate::model_catalog::CodexCatalog,
-    models: Option<Vec<crate::model_catalog::Model>>,
+    catalog: crate::rules::model_catalog::CodexCatalog,
+    models: Option<Vec<crate::rules::model_catalog::Model>>,
 }
 
 impl ControlProbe for CatalogProbe {
@@ -581,9 +581,9 @@ impl ControlProbe for CatalogProbe {
     }
 
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        use crate::model_catalog::{CodexCatalog, claude_models, unavailable};
+        use crate::rules::model_catalog::{CodexCatalog, claude_models, unavailable};
         self.bytes += record.len();
-        if self.bytes > crate::model_catalog::REPLY_BUDGET {
+        if self.bytes > crate::rules::model_catalog::REPLY_BUDGET {
             return Err(unavailable());
         }
         let message = object(record, &Shape::Unique).map_err(|_| unavailable())?;
@@ -631,7 +631,7 @@ pub(crate) async fn inventory_models(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-) -> Result<Vec<crate::model_catalog::Model>> {
+) -> Result<Vec<crate::rules::model_catalog::Model>> {
     let launch = match provider {
         Provider::Codex => account_launch(provider, cwd)?,
         Provider::Claude => claude_usage_launch(),
@@ -640,9 +640,9 @@ pub(crate) async fn inventory_models(
     let mut probe = CatalogProbe { provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None };
     let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
     match run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget).await {
-        Ok(0) => probe.models.ok_or_else(|| crate::model_catalog::unavailable().into()),
+        Ok(0) => probe.models.ok_or_else(|| crate::rules::model_catalog::unavailable().into()),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
-        _ => Err(crate::model_catalog::unavailable().into()),
+        _ => Err(crate::rules::model_catalog::unavailable().into()),
     }
 }
 
@@ -791,7 +791,7 @@ pub(crate) async fn claude_account(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    bound_store: Option<&crate::claims::Store>,
+    bound_store: Option<&crate::system::claims::Store>,
 ) -> Result<ClaudeAccount> {
     claude_account_with(argv, cwd, stop, deadline, bound_store, None).await
 }
@@ -801,8 +801,8 @@ async fn claude_account_with(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    bound_store: Option<&crate::claims::Store>,
-    cleanup: Option<&crate::operation::RunCleanup<'_>>,
+    bound_store: Option<&crate::system::claims::Store>,
+    cleanup: Option<&crate::run::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
     let usage_guard = cleanup.is_some();
     // The record handler and the cleanup observer run in sequence, but both
@@ -834,11 +834,11 @@ async fn claude_account_with(
         cwd,
         input: Vec::new(),
         interactive: false,
-        records: if usage_guard { crate::process::RecordMode::BoundedJson(MAX_STATUS_BYTES) } else { crate::process::RecordMode::Json },
+        records: if usage_guard { crate::system::process::RecordMode::BoundedJson(MAX_STATUS_BYTES) } else { crate::system::process::RecordMode::Json },
         label: hook_label!("account"),
     };
     let exit_code = if let Some(cleanup) = cleanup {
-        let diagnose = |exit: &crate::process::Exit| {
+        let diagnose = |exit: &crate::system::process::Exit| {
             let status = status.lock().unwrap();
             match decode_guarded_claude_status(&status, exit.code) {
                 Ok((_, ClaudeAccount::Out)) => Some(signed_out(Provider::Claude)),
@@ -870,8 +870,8 @@ async fn claude_account_with(
             .ok_or_else(unverified)?;
         let store = store.clone();
         let path = std::path::PathBuf::from(path);
-        crate::process::before_stop(
-            crate::process::bounded_fs(
+        crate::system::process::before_stop(
+            crate::system::process::bounded_fs(
                 "claude-auth-reported-store",
                 deadline,
                 "Claude Code's credential store could not be verified.",
@@ -947,7 +947,7 @@ pub(crate) async fn check_app_tools_subscription(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    store: &crate::claims::Store,
+    store: &crate::system::claims::Store,
 ) -> Result<()> {
     let account = claude_account(argv, cwd, stop, deadline, Some(store)).await?;
     claude_subscription_plan(account).map(|_| ())
@@ -1016,13 +1016,13 @@ mod tests {
             let mut probe = CatalogProbe {
                 provider, bytes: 0, request_id: id, catalog: Default::default(), models: None,
             };
-            assert!(matches!(probe.handle(record), Err(error) if error.code == crate::model_catalog::UNAVAILABLE));
+            assert!(matches!(probe.handle(record), Err(error) if error.code == crate::rules::model_catalog::UNAVAILABLE));
         }
     }
 
     #[tokio::test]
     async fn model_catalog_probes_close_without_a_prompt() {
-        crate::process::start_test_spawner();
+        crate::system::process::start_test_spawner();
         for (provider, script, expected) in [
             (Provider::Codex, vec![
                 json!({"expect":{"id":1,"method":"initialize"}}),
@@ -1043,11 +1043,11 @@ mod tests {
                 json!({"expect_eof": true}),
             ], "claude-sonnet-test[1m]"),
         ] {
-            let directory = crate::operation::probe_directory(provider).unwrap();
+            let directory = crate::run::operation::probe_directory(provider).unwrap();
             let scenario = directory.path().join("catalog.json");
             std::fs::write(&scenario, json!({"session":{"script":script}}).to_string()).unwrap();
-            let argv = [crate::evidence::schema_fake_cli().as_os_str().to_owned(), scenario.into_os_string()];
-            let (_cancel, stop) = crate::process::stop_channel();
+            let argv = [crate::rules::evidence::schema_fake_cli().as_os_str().to_owned(), scenario.into_os_string()];
+            let (_cancel, stop) = crate::system::process::stop_channel();
             let models = inventory_models(provider, &argv, directory.path(), &stop,
                 Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
             let models = json!(models);
@@ -1156,10 +1156,10 @@ mod tests {
 
 /// Configured auth and inference must share this exact environment binding.
 pub(crate) fn configured_environment(
-    source: &crate::platform::Environment,
-) -> std::result::Result<crate::platform::Environment, Failure> {
-    let mut environment: crate::platform::Environment =
-        crate::user_cli::launch_environment(source, &[])?
+    source: &crate::system::platform::Environment,
+) -> std::result::Result<crate::system::platform::Environment, Failure> {
+    let mut environment: crate::system::platform::Environment =
+        crate::screening::user_cli::launch_environment(source, &[])?
             .into_iter()
             .collect();
     environment.remove(std::ffi::OsStr::new("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"));

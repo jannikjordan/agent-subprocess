@@ -1,5 +1,5 @@
 use super::*;
-use crate::{platform::TemporaryDirectory, providers::Provider};
+use crate::{system::platform::TemporaryDirectory, providers::Provider};
 use tokio::time::{Duration, Instant};
 
 fn fixture() -> (TemporaryDirectory, Workspace, PathBuf) {

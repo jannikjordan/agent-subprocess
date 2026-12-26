@@ -1,5 +1,5 @@
 use super::*;
-use crate::host_install::recipe;
+use crate::install::host_install::recipe;
 use fake_cli::executable::link_directory;
 
 fn arguments(provider: Provider) -> (String, Vec<String>) {

@@ -21,37 +21,25 @@ macro_rules! hook_label {
     }};
 }
 
-mod artifacts;
-mod auth;
-mod claims;
-mod compat;
-pub mod discovery;
-mod evidence;
-mod exact_json;
-mod failure;
+mod account;
+mod base;
 #[cfg(debug_assertions)]
-pub mod hooks;
-#[cfg(not(debug_assertions))]
-#[path = "hooks/disabled.rs"]
-mod hooks;
-mod host_auth;
-mod host_install;
-mod image_input;
+pub use base::hooks;
+mod install;
+pub use install::discovery;
 #[doc(hidden)]
-pub use image_input::{
+pub use run::image_input::{
     DecoderAllocator, OUTPUT_VALIDATOR_FLAG, TEMPLATE_VALIDATOR_FLAG, VALIDATOR_FLAG,
     output_validator_entry, template_validator_entry, validator_entry,
 };
-mod model_catalog;
-mod operation;
-pub mod platform;
-mod process;
-mod protocol;
 pub mod providers;
-mod reports;
-mod run_rules;
-mod run_usage;
-mod turn_limit;
+mod rules;
+mod run;
+mod screening;
+mod session;
+mod system;
+pub use system::platform;
+mod wire;
 #[cfg(test)]
 #[path = "../tests/common/child_test.rs"]
 mod child_test;
@@ -59,18 +47,11 @@ mod child_test;
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
 #[cfg(test)]
-#[path = "hooks/run_test.rs"]
+#[path = "base/hooks/run_test.rs"]
 mod run_test_hooks;
-mod schema_subset;
-mod session;
-mod time;
-mod tool_inventory;
-mod trust;
-mod user_cli;
-mod usage_headroom;
 
-use process::{Stop, StopHandle, StopReason, stop_channel};
-use protocol::{Inbound, RunIdentity, Writer};
+use system::process::{Stop, StopHandle, StopReason, stop_channel};
+use wire::protocol::{Inbound, RunIdentity, Writer};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
@@ -86,7 +67,7 @@ const STARTUP_EXIT: i32 = 70;
 pub fn observe_codex_close(wrapped: bool) -> ! {
     leave_host();
     #[cfg(target_os = "linux")]
-    if !process::diagnostic_adoption_available() {
+    if !system::process::diagnostic_adoption_available() {
         eprintln!("The Codex close diagnostic requires Linux child subreaping and readable child lists.");
         std::process::exit(STARTUP_EXIT);
     }
@@ -96,7 +77,7 @@ pub fn observe_codex_close(wrapped: bool) -> ! {
 
 /// Leave the host's group and terminal, or exit: a provider must not start there.
 fn leave_host() {
-    if process::lead_own_group().is_err() {
+    if system::process::lead_own_group().is_err() {
         std::process::exit(STARTUP_EXIT);
     }
 }
@@ -108,7 +89,7 @@ pub fn main_entry() -> ! {
 }
 
 fn serve_stdio() -> ! {
-    process::install_panic_cleanup();
+    system::process::install_panic_cleanup();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -127,8 +108,8 @@ fn start_stdio(
     stop: StopHandle,
 ) -> io::Result<(Writer, impl FnOnce())> {
     let (writer, output) = Writer::start(identity)?;
-    process::start_spawner(tokio::runtime::Handle::current())?;
-    protocol::spawn_reader(sender, close, stop, writer.clone())?;
+    system::process::start_spawner(tokio::runtime::Handle::current())?;
+    wire::protocol::spawn_reader(sender, close, stop, writer.clone())?;
     // A stalled reader keeps the core here until the SDK watchdog closes its pipe.
     Ok((writer, move || {
         let _ = output.join();
@@ -147,7 +128,7 @@ pub(crate) async fn serve<F: FnOnce()>(
 ) -> i32 {
     let identity = Arc::new(Mutex::new(None));
     // The stdin reader reserves one slot for an ordered overflow marker.
-    let (sender, frames) = mpsc::channel(protocol::WRITER_QUEUE + 1);
+    let (sender, frames) = mpsc::channel(wire::protocol::WRITER_QUEUE + 1);
     let (stop_handle, stop) = stop_channel();
     let (close_tx, close) = watch::channel(None);
     let Ok((writer, finish_output)) =
@@ -218,33 +199,33 @@ async fn dispatch(
     });
     match first {
         Inbound::Run(request) => {
-            let deadline = operation::deadline_after(request.deadline_seconds, start);
-            let mut outcome = operation::run(request, writer, &stop, deadline).await;
+            let deadline = run::operation::deadline_after(request.deadline_seconds, start);
+            let mut outcome = run::operation::run(request, writer, &stop, deadline).await;
             let cleanup = outcome.settle(writer, &stop, deadline).await;
             outcome.finish(writer, &stop, cleanup, deadline);
         }
-        Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
+        Inbound::Auth(id, request) => account::host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {
-            writer.finish_trust(trust::run(id, request, &stop, start).await)
+            writer.finish_trust(account::trust::run(id, request, &stop, start).await)
         }
         Inbound::InstallCli(id, request) => {
-            writer.finish_install(host_install::run(id, request, &stop, start).await)
+            writer.finish_install(install::host_install::run(id, request, &stop, start).await)
         }
         Inbound::CliUpdate(id, request) => {
-            writer.finish_update(host_install::update::run(id, request, &stop, start).await)
+            writer.finish_update(install::host_install::update::run(id, request, &stop, start).await)
         }
         Inbound::Inventory(request) => {
-            let deadline = operation::deadline_after(request.deadline_seconds, start);
+            let deadline = run::operation::deadline_after(request.deadline_seconds, start);
             let overrides = [request.codex.is_some(), request.claude.is_some()];
             let operation_facts = request.operation_facts_v1;
             let windows_install = request.windows_install;
-            let entries = operation::inventory(request, &stop, start).await;
+            let entries = run::operation::inventory(request, &stop, start).await;
             let installer_facts = if operation_facts {
                 // Prerequisites are optional inventory facts. Leave time to
                 // settle probes and deliver completed auth discovery to the SDK.
                 let now = Instant::now();
                 let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-                let facts = host_install::inventory(
+                let facts = install::host_install::inventory(
                     overrides,
                     windows_install,
                     &entries,
@@ -255,8 +236,8 @@ async fn dispatch(
             } else {
                 None
             };
-            let cleanup = process::settle_orphans(deadline).await;
-            writer.finish_inventory(operation::finish_inventory(
+            let cleanup = system::process::settle_orphans(deadline).await;
+            writer.finish_inventory(run::operation::finish_inventory(
                 entries,
                 &stop,
                 cleanup.err(),
@@ -269,13 +250,13 @@ async fn dispatch(
             scoped,
         } => {
             let failure = if scoped {
-                failure::Failure::invalid_frame()
+                base::failure::Failure::invalid_frame()
             } else {
-                failure::Failure::new("invalid_request", "The request frame is invalid.")
+                base::failure::Failure::new("invalid_request", "The request frame is invalid.")
             };
-            writer.finish_run(protocol::failed_result(&run_id, provider, &failure));
+            writer.finish_run(wire::protocol::failed_result(&run_id, provider, &failure));
         }
-        Inbound::InvalidInventory => writer.finish_inventory(operation::invalid_inventory()),
+        Inbound::InvalidInventory => writer.finish_inventory(run::operation::invalid_inventory()),
         Inbound::Eof => writer.close(),
         _ => return INVALID_FRAME_EXIT,
     }
@@ -299,7 +280,7 @@ mod tests {
             "type": "run", "run_id": "r1", "provider": "codex", "cwd": "/w",
             "prompt": "Hi", "permissions": "prompt_only", "deadline_seconds": budget.as_secs_f64(),
         });
-        let frame = protocol::parse_frame(frame.to_string().as_bytes(), true);
+        let frame = wire::protocol::parse_frame(frame.to_string().as_bytes(), true);
         let start_io = |_, sender: mpsc::Sender<Inbound>, _, _| {
             let writer = Writer::new();
             let output = writer.clone();
@@ -318,7 +299,7 @@ mod tests {
             hello
         };
 
-        let run = operation::TEST_RUN_DELAY.scope(Duration::from_millis(1500), serve(start_io));
+        let run = run::operation::TEST_RUN_DELAY.scope(Duration::from_millis(1500), serve(start_io));
         let (code, hello) = tokio::join!(biased; run, send);
         assert_eq!(code, 0);
         let finished = Instant::now();

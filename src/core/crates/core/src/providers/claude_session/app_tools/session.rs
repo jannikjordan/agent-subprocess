@@ -5,9 +5,9 @@
 
 use super::super::{Connection, Settings, closed_before_spawn};
 use super::*;
-use crate::failure::Error;
-use crate::operation::isolated_claude_environment;
-use crate::platform::schema_file::profile_directory::ProfileDirectory;
+use crate::base::failure::Error;
+use crate::run::operation::isolated_claude_environment;
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use crate::providers::session_events;
 use crate::session::{
     Adapter, Control as Command, OpenSession, ProviderEvents, TitleControl, Transport,
@@ -37,7 +37,7 @@ pub(crate) async fn prepare(
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
     let profiles = ProfileDirectory::new()?;
     let environment = isolated_claude_environment(&profiles);
-    crate::operation::check_executable(request.executable.as_deref())?;
+    crate::run::operation::check_executable(request.executable.as_deref())?;
     let prepared = process::CHILD_ENVIRONMENT
         .scope(
             environment.clone(),

@@ -5,8 +5,8 @@
 use super::adapter::remote_failure;
 use super::held::{Call, HeldTurn, Rejected, Route};
 use super::rpc::RemoteError;
-use crate::failure::Failure;
-use crate::image_input::{Image, refused, validator::Media};
+use crate::base::failure::Failure;
+use crate::run::image_input::{Image, refused, validator::Media};
 use crate::providers::session_events::PromptIds;
 use crate::providers::{
     CODEX_HOOKS_DISABLED, CODEX_SUBAGENTS_DISABLED, Launch, codex_app_server_stdio, codex_config_settings,

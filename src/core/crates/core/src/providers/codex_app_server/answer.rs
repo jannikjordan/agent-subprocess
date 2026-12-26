@@ -1,7 +1,7 @@
 //! Configured one-turn answers: bound to one thread and turn, with the exec final-item rule.
 
-use crate::failure::{Failure, Result};
-use crate::operation::MAX_ANSWER_BYTES;
+use crate::base::failure::{Failure, Result};
+use crate::run::operation::MAX_ANSWER_BYTES;
 use crate::providers::CodexTurnAnswer;
 use crate::providers::session_events::{deltas, emit};
 use crate::session::ProviderEvents;
