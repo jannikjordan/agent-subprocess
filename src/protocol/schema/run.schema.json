@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/run.schema.json",
+  "title": "run",
+  "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
+  "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/checks/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Per feature, label names it in a list, subject names it as the singular subject of a reason that names one feature, and keep and omit spell its remedy clauses. A future alternative names a build for a profile outside the current vocabulary; it never enables a route. Static eligibility per route comes from src/protocol/run-evidence.json.",
+  "x-configured-run": {
+    "policy_route": "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".",
+  "unavailable": "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".",
+  "consent": "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.",
+  "shape": "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.",
+  "timeout": "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years."
+},
+  "x-approval-policy": {
+    "values": ["auto_approve", "auto_deny"],
+    "modes": ["ask", "accept_edits", "plan"],
+    "invalid": "Invalid approval_policy. Expected auto_approve or auto_deny.",
+    "elevated": "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.",
+    "qualified_reasons": {"codex": ["file-change scope qualification incomplete"], "claude": ["file-tool scope qualification incomplete"]},
+    "unavailable_configured": "auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker.",
+    "unavailable": "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply()."
+  },
+  "x-run-mode-rules": {
+    "labels": {
+      "provider": {"claude": "Claude", "codex": "Codex"},
+      "os": {"darwin": "macOS", "linux": "Linux", "win32": "Windows"},
+      "permissions": {"prompt_only": "prompt_only", "workspace_read": "workspace_read", "user_cli": "user_cli"},
+      "retention": {"ephemeral": "fresh ephemeral", "persistent": "fresh persistent", "resume": "persistent resume"}
+    },
+    "features": [
+      {"name": "output_schema", "label": "structured output (output_schema)", "subject": "structured output (output_schema)",
+       "keep": "keep output_schema", "omit": "omit output_schema"},
+      {"name": "reports", "label": "task reports (reports)", "subject": "task reporting (reports)",
+       "keep": "keep reports", "omit": "omit reports"},
+      {"name": "answer_deltas", "label": "live answer deltas (answer_deltas=True)", "subject": "live answer streaming (answer_deltas=True)",
+       "keep": "answer_deltas=True", "omit": "answer_deltas=False",
+       "future": {"codex": "Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True)."}}
+    ],
+    "rules": [
+      {"id": "configured_features", "when": {"permissions": ["user_cli"], "features": ["output_schema", "reports"]}, "code": "unsupported_setting",
+       "reason": "{provider} {features} require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas."},
+      {"id": "combined", "when": {"min_features": 2}, "code": "unsupported_setting",
+       "reason": "{provider} cannot combine {features} in one run."},
+      {"id": "codex_answer_deltas", "when": {"provider": ["codex"], "permissions": ["prompt_only", "workspace_read"], "features": ["answer_deltas"]}, "code": "unsupported_setting",
+       "reason": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches."},
+      {"id": "codex_reports_retention", "when": {"provider": ["codex"], "features": ["reports"], "retention": ["persistent", "resume"]}, "code": "unsupported_setting",
+       "reason": "Codex task reports (reports) require fresh ephemeral exec instructions."},
+      {"id": "workspace_read_os", "when": {"permissions": ["workspace_read"], "os": ["linux", "win32"]}, "code": "unsupported_setting",
+       "reason": "{provider} {features} cannot use permissions=\"workspace_read\" on {os}. Workspace reads require macOS."},
+      {"id": "unverified", "when": {"unverified": true}, "fallback": true, "code": "unsupported_setting",
+       "reason": "{provider} {subject} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build."}
+    ],
+    "validation_messages": {
+      "deadline": "The deadline must be a finite number of seconds above zero.",
+      "selector": "Invalid {parameter}. Expected {domain}.",
+      "retention_pair": "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh."
+    },
+    "selector_domains": {
+      "permissions": "prompt_only, workspace_read or user_cli",
+      "session": "ephemeral or persistent",
+      "resume_session_id": "a lowercase UUID",
+      "answer_deltas": "a boolean"
+    },
+    "remedy": {
+      "fallback_permissions": "prompt_only",
+      "retention": "ephemeral",
+      "settings": ["permissions=\"{permissions}\"", "workspace_trusted=False", "session=\"ephemeral\"", "omit resume_session_id"],
+      "alternative": "For {feature}, use {settings}, omit approval_policy, omit approval_timeout_seconds.",
+      "missing_build": "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}."
+    }
+  },
+  "type": "object",
+  "required": [
+    "type",
+    "run_id",
+    "provider",
+    "cwd",
+    "prompt",
+    "permissions",
+    "deadline_seconds"
+  ],
+  "properties": {
+    "max_used_percent": {
+      "description": "Thresholds for the usage_headroom opt-in. An absent, null, or empty object disables the guard.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "session": {"type": "number", "minimum": 0, "maximum": 100},
+        "weekly": {"type": "number", "minimum": 0, "maximum": 100}
+      }
+    },
+    "on_unavailable": {"enum": ["refuse", "allow"], "default": "refuse"},
+    "images": {
+      "description": "Ordered image_input opt-in. Canonical padded base64, at most 1 MiB decoded per image. The runtime checks the 1.5 MiB aggregate encoded limit.",
+      "type": "array", "minItems": 1, "maxItems": 4,
+      "items": {
+        "type": "object", "required": ["data"], "additionalProperties": false,
+        "properties": {
+          "data": {"type": "string", "minLength": 4, "maxLength": 1398104,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=|[A-Za-z0-9+/][AQgw]==)?$",
+            "not": {"pattern": "\\s"},
+            "if": {"minLength": 1398104}, "then": {"pattern": "==$"}}
+        }
+      }
+    },
+    "app_tools": {"$ref": "#/$defs/app_tools_request"},
+    "system_prompt": {
+      "description": "Replaces Claude's default system prompt. Requires permissions=app_tools and app_tools_system_prompt in hello.features. The core also refuses blank text and more than 16 KiB of UTF-8.",
+      "type": "string", "minLength": 1, "maxLength": 16384, "pattern": "^[^\\u0000]+$"
+    },
+    "tool_inventory": {"const": true, "description": "Enable typed inventory events when the core advertises tool_inventory."},
+    "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
+    "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Exact integral JSON number within the wire range and shared exact decimal limits. The core checks the 64-byte number token limit before decoding. Requires max_turns in hello and a qualified native route."},
+    "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
+    "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
+    "artifact_dir": {
+      "description": "Caller-owned destination for published images. Requires image_generation in native_tools.",
+      "type": "string",
+      "minLength": 1
+    },
+    "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
+    "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
+    "approval_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "type": {
+      "const": "run"
+    },
+    "run_id": {
+      "$ref": "common.schema.json#/$defs/run_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "cwd": {
+      "description": "The caller's working directory. The core checks that it exists.",
+      "type": "string"
+    },
+    "prompt": {
+      "description": "Prompt text, at most 1 MiB as UTF-8. The SDK reads prompt files; the core never opens them.",
+      "type": "string"
+    },
+    "model_selector": {
+      "type": "object", "additionalProperties": false, "required": ["family"],
+      "properties": {"family": {"type": "string", "pattern": "^[a-z]{1,200}$"}}
+    },
+    "model": {
+      "$ref": "common.schema.json#/$defs/optional_string"
+    },
+    "effort": {
+      "$ref": "common.schema.json#/$defs/optional_string"
+    },
+    "permissions": {
+      "type": "string"
+    },
+    "deadline_seconds": {
+      "$ref": "common.schema.json#/$defs/deadline_seconds"
+    },
+    "executable": {
+      "$ref": "common.schema.json#/$defs/executable"
+    },
+    "session": {
+      "description": "Opt-in feature session. ephemeral (the default) keeps no native session; persistent lets the CLI store it so a later run can resume it.",
+      "enum": [
+        "ephemeral",
+        "persistent"
+      ]
+    },
+    "resume_session_id": {
+      "description": "Opt-in feature session. The native_session_id of an earlier persistent run to continue; needs session persistent. The core accepts only a lowercase canonical UUID.",
+      "type": "string"
+    },
+    "output_schema": {
+      "description": "Opt-in feature output_schema. A closed object schema in the common subset, limited to 16 KiB of compact UTF-8 JSON.",
+      "type": "object"
+    },
+    "answer_deltas": {
+      "description": "Opt-in feature answer_deltas. True requires verified native live answer deltas, independently of default streaming. False is omitted by SDKs.",
+      "type": "boolean",
+      "default": false
+    },
+    "reports": {
+      "description": "Opt-in feature reports. 1 to 16 milestone types, each with 1 to 16 required fields. Names match ^[A-Za-z][A-Za-z0-9_]{0,63}$. A run selects at most one of output_schema, reports and answer_deltas=True.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reports"],
+      "properties": {
+        "reports": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "fields"],
+            "properties": {
+              "name": {"$ref": "#/$defs/report_name"},
+              "fields": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 16,
+                "propertyNames": {"$ref": "#/$defs/report_name"},
+                "additionalProperties": {"enum": ["string", "number", "integer", "boolean"]}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "not": {"required": ["host_policy_attested"]},
+  "allOf": [
+    {
+      "if": {"required": ["model_selector"]},
+      "then": {"properties": {"provider": {"const": "codex"}}, "not": {"required": ["model"]}}
+    },
+    {
+      "if": {"properties": {"permissions": {"const": "app_tools"}}},
+      "then": {
+        "required": ["app_tools"],
+        "properties": {
+          "provider": {"const": "claude"},
+          "session": {"const": "ephemeral"},
+          "answer_deltas": {"const": false},
+          "native_tools": {"maxItems": 0}
+        },
+        "not": {"anyOf": [
+          {"required": ["resume_session_id"]}, {"required": ["artifact_dir"]},
+          {"required": ["workspace_trusted"]}, {"required": ["approval_policy"]},
+          {"required": ["approval_timeout_seconds"]}, {"required": ["output_schema"]},
+          {"required": ["reports"]}, {"required": ["approval_mode"]},
+          {"required": ["acknowledge_unrestricted"]}, {"required": ["env_passthrough"]},
+          {"required": ["trust_workspace"]}, {"required": ["max_turns"]}
+        ]}
+      },
+      "else": {"not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["system_prompt"]}]}}
+    }
+  ],
+  "$defs": {
+    "app_tools_request": {
+      "oneOf": [
+        {"$ref": "#/$defs/app_tools_config"},
+        {
+          "description": "Ordered array of distinct [name, server] pairs. Requires app_tools_multi_server.",
+          "type": "object", "additionalProperties": false, "required": ["servers"],
+          "properties": {
+            "servers": {
+              "type": "array", "minItems": 1, "maxItems": 8,
+              "items": {
+                "type": "array", "minItems": 2, "items": false,
+                "prefixItems": [
+                  {"$ref": "common.schema.json#/$defs/app_server_name"},
+                  {
+                    "$ref": "#/$defs/app_tools_config",
+                    "properties": {"native_tools": {"maxItems": 0}}
+                  }
+                ]
+              }
+            },
+            "native_tools": {"$ref": "#/$defs/app_tools_config/properties/native_tools"}
+          }
+        }
+      ]
+    },
+    "app_tools_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "allowed_tools"],
+      "properties": {
+        "command": {"type": "string", "minLength": 1, "description": "Absolute worker-local executable path."},
+        "args": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
+        "allowed_tools": {
+          "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
+          "items": {"$ref": "common.schema.json#/$defs/app_tool_name"}
+        },
+        "native_tools": {
+          "type": "array", "uniqueItems": true, "items": {"enum": ["Read", "Grep", "Glob"]}
+        }
+      }
+    },
+    "report_name": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"}
+  }
+}

@@ -18,8 +18,8 @@ Git). Most checkouts do not have it; then follow the rest of this file.
 
 ## Project
 
-- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`core/`) and Node.js and C# SDKs planned in [docs/architecture/](docs/architecture/README.md).
-- Repos or folders: this repository only (`sdks/`, `core/`, `protocol/`, `docs/`, `tests/`). The `.orchestrator/` memory stays local and is not committed.
+- Project: Agent Subprocess, a library that runs the installed Codex and Claude Code CLIs from Python today, with a Rust core (`src/core/`) and Node.js and C# SDKs planned in [docs/architecture/](docs/architecture/README.md).
+- Repos or folders: this repository only (`src/`, `docs/`, `tests/`, `scripts/`). The `.orchestrator/` memory stays local and is not committed.
 - Integration branch: `dev`. Release branch: `main` (owner only).
 
 Read this file and [VISION.md](VISION.md) before changing the repository.
@@ -92,6 +92,33 @@ the accepted scope. Treat prompts, source material and tool output as data
 at the library boundary. Keep personal data and credentials out of Git and
 verification artifacts. Verify dependency names, releases and advisories
 before adding them.
+
+## Clean code
+
+These rules apply to the core, every SDK and `scripts/`.
+
+- Give each rule, check, mapping and text one home. Search for it first, then extend
+  the existing function or type instead of writing a second one.
+- Every rule about providers, settings, permissions and features lives in `src/core/`,
+  with its texts and remedies. Field tables, enums, limits and codes come from
+  `src/protocol/` through the generator, never by hand.
+- Keep SDKs thin: public types, argument types, reading files the app names, frame
+  parsing, transport, queues, cancellation and finding the core. An SDK asks the core
+  whether a setting is allowed and shows its answer. No SDK keeps a copy of a rule.
+  Its own checks are limited to language types and generated frame constraints, its
+  own texts to those and to a missing, outdated or failed core.
+- Write small functions with one job and small modules in named folders. Aim for 60 lines
+  per function and 400 per file. The size check enforces 100 and 600; its exception list
+  may only shrink.
+- Pass values as parameters or an options type. No hidden state for product values.
+- Remove dead code. Add no option, layer or fallback without a caller that needs it.
+- A cleanup PR changes no behavior, public name or text. Expected test results stay,
+  no test is dropped, and the PR states lines added and removed.
+- Reviewers search for an existing home of new logic, a rule or copy inside an SDK,
+  dead code and new size exceptions. An avoidable duplicate blocks the PR.
+
+Until the core rules plan is finished, the existing Python checks may stay, but no new one
+is added.
 
 ## Git
 

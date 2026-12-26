@@ -10,7 +10,7 @@ Open a session and render turns in your own application.
 4. End the startup indicator on readiness or a terminal result.
 
 The app owns the UI, transcript and chat access. Try the
-[console example](../../examples/python/assistant_sidebar/README.md) with a fake Codex App Server.
+[console example](../examples/python/assistant_sidebar/README.md) with a fake Codex App Server.
 
 ## Choose the workspace
 

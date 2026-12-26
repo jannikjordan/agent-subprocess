@@ -27,7 +27,7 @@ Security. The user can open the Codex verification page on any device and
 enter the displayed code there. Codex manages credentials on the CLI host.
 
 Create one `DeviceSignIn` per dialog on the host's asyncio event loop. The
-[sidebar example](../../examples/python/assistant_sidebar/device_sign_in.py)
+[sidebar example](../examples/python/assistant_sidebar/device_sign_in.py)
 calls `client.start_sign_in("codex", method="device")` and drains the event
 stream while awaiting `session.wait()`. Its callbacks update the dialog
 synchronously so the loop can keep processing events.

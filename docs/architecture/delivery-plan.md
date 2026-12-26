@@ -8,7 +8,7 @@ Each phase is one or more PRs into `dev` with independent review.
 
 ### Completed foundation
 
-1. **Protocol and conformance (done).** `protocol/schema`,
+1. **Protocol and conformance (done).** `src/protocol/schema`,
    `docs/protocol/overview.md` and conformance cases taken from the behavior of the
    0.3 Python package.
 2. **Rust core at parity (done).** `agent-subprocess-core` and `fake-cli`
@@ -102,6 +102,11 @@ the approval requests of sub-agents, and `interrupt` stops them. Restricted
 Codex runs offer no sub-agent tools.
 [Image generation](../reference/native-tools.md#codex-image-generation),
 [sub-agents](../reference/chat-events.md#sub-agents)
+
+**0.18.0.** Moved the repository to `src/core`, `src/protocol` and `src/sdks`
+and sorted the core source by topic. On macOS and Linux the core leaves the
+host's terminal by itself.
+[Starting the core](../protocol/transport.md#starting-the-core)
 
 Claude reports are supported on macOS for fresh ephemeral, fresh
 persistent and resumed `prompt_only` runs. Both providers support schemas

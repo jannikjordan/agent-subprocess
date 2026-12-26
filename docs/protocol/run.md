@@ -6,18 +6,18 @@ Encode one-shot run requests and interpret the terminal result.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| core to SDK, first | `hello` | [hello](../../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
-| SDK to core | `list_providers` | [list-providers](../../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
-| SDK to core | `cancel` | [cancel](../../protocol/schema/cancel.schema.json) | No fields |
-| core to SDK | `event` | [event](../../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
-| core to SDK, last | `finished` | [finished](../../protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
+| core to SDK, first | `hello` | [hello](../../src/protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
+| SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
+| SDK to core | `list_providers` | [list-providers](../../src/protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
+| SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | No fields |
+| core to SDK | `event` | [event](../../src/protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
+| core to SDK, last | `finished` | [finished](../../src/protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
 
 The frames of an [interactive session](sessions.md#interactive-sessions) are listed
 there.
 
-[`message.schema.json`](../../protocol/schema/message.schema.json) accepts any
-single frame. [`common.schema.json`](../../protocol/schema/common.schema.json)
+[`message.schema.json`](../../src/protocol/schema/message.schema.json) accepts any
+single frame. [`common.schema.json`](../../src/protocol/schema/common.schema.json)
 holds the shared types.
 
 ### Run
@@ -76,7 +76,7 @@ The core validates the remaining request fields. Each failure produces a `finish
 ## Example run
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.17.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.18.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}

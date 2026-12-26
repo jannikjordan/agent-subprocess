@@ -1,8 +1,8 @@
 # Keep fixture bytes stable when core.autocrlf is enabled.
-protocol/conformance/** text eol=lf
-protocol/schema/** text eol=lf
-protocol/run-evidence.json text eol=lf
-core/crates/fake-cli/src/templates.json text eol=lf
+tests/conformance/** text eol=lf
+src/protocol/schema/** text eol=lf
+src/protocol/run-evidence.json text eol=lf
+src/core/crates/fake-cli/src/templates.json text eol=lf
 
 # Rust tests embed these documents and compare multiline text.
 docs/protocol/*.md text eol=lf
@@ -10,4 +10,4 @@ docs/reference/*.md text eol=lf
 
 # Packaging tests compare these copies byte for byte.
 LICENSE text eol=lf
-sdks/python/LICENSE text eol=lf
+src/sdks/python/LICENSE text eol=lf

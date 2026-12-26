@@ -41,28 +41,34 @@ jobs:
       # runner uses the cases (docs/protocol/runners.md#schema-validation).
       - name: Schema tests
         if: matrix.python == '3.11'
-        working-directory: core
+        working-directory: src/core
         run: cargo test --locked -p fake-cli --test schemas
       - name: Claude trust replacement tests
         if: matrix.python == '3.11'
-        working-directory: core
+        working-directory: src/core
         run: |
-          cargo test --locked -p agent-subprocess-core --lib trust::native::claude::tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p agent-subprocess-core --lib trust::tests::scope_denies_subfolders_registrations_managed_and_last_boundary_drift
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p agent-subprocess-core --lib trust::tests::windows_
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p agent-subprocess-core --lib trust::tests::sidecar_serializes_processes_even_after_config_replacement
+          # A filter that names no test runs nothing and still succeeds.
+          $filters = @(
+            'account::trust::native::claude::tests'
+            'account::trust::native::claude::replace::tests'
+            'account::trust::tests::scope_denies_subfolders_registrations_managed_and_last_boundary_drift'
+            'account::trust::tests::windows_'
+            'account::trust::tests::sidecar_serializes_processes_even_after_config_replacement'
+          )
+          foreach ($filter in $filters) {
+            $report = cargo test --locked -p agent-subprocess-core --lib $filter
+            $report
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($report -match 'test result: ok\. [1-9]\d* passed')) { throw "no test ran for $filter" }
+          }
       # The SDK and example tests start the debug core, as a deployment's
       # override would, and the fakes; the manifest is the core's identity.
       - name: Build the fixtures
-        run: python sdks/python/tests/_binaries.py fixtures --github-env
+        run: python tests/sdks/python/_binaries.py fixtures --github-env
       - run: python -m venv .venv
-      - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\build-requirements.txt
-      - run: .\.venv\Scripts\python.exe -m pip install .\sdks\python
-      - run: .\.venv\Scripts\python.exe -m unittest discover -s sdks/python/tests -v
-      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
-      - run: .\.venv\Scripts\python.exe scripts\check_examples.py --verbose
+      - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\release\build-requirements.txt
+      - run: .\.venv\Scripts\python.exe -m pip install .\src\sdks\python
+      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests/sdks/python -v
+      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests/scripts -v
+      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests/live -v
+      - run: .\.venv\Scripts\python.exe scripts\checks\check_examples.py --verbose

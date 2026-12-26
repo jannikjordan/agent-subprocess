@@ -1,0 +1,550 @@
+//! Claude authentication delegates sign-in to the native CLI.
+
+use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status};
+use crate::account::auth::{self, ClaudeAccount};
+use crate::system::claims::{self, Store};
+use crate::base::failure::{Failure, Result};
+use crate::run::operation::{self, ProviderInfo};
+use crate::system::process::{self, AuthProgress, Spec, Stop};
+use crate::providers::Provider;
+use serde_json::json;
+use std::ffi::OsString;
+use std::time::Duration;
+use tokio::time::Instant;
+
+const TERMINAL_REFUSAL: &str =
+    "A foreground terminal with supported process containment is unavailable.";
+const STORE: &str = "CLAUDE_CONFIG_DIR";
+
+const TERMINAL_REMEDY: &str =
+    "Run `claude auth login` once in a terminal on this host, then try again.";
+
+fn gui_platform() -> Result<()> {
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        Ok(())
+    } else {
+        Err(Failure::new("unqualified_platform", TERMINAL_REMEDY).into())
+    }
+}
+
+fn gui_desktop() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let headless = ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()));
+    #[cfg(windows)]
+    let headless = process::auth_in_session_zero();
+    #[cfg(target_os = "macos")]
+    let headless = !caller_has_graphic_session();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let headless = false;
+    if headless {
+        return Err(terminal_required().into());
+    }
+    #[cfg(target_os = "linux")]
+    if !process::auth_gui_containment_available() {
+        return Err(
+            unsupported("The core cannot supervise the Claude Code sign-in process tree.").into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn caller_has_graphic_session() -> bool {
+    const CALLER_SECURITY_SESSION: u32 = u32::MAX;
+    const SESSION_HAS_GRAPHIC_ACCESS: u32 = 0x0010;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> i32;
+    }
+
+    #[cfg(debug_assertions)]
+    if crate::base::hooks::enabled(crate::base::hooks::AUTH_HEADLESS) {
+        return false;
+    }
+    // Query the caller's login session even if another user owns the console.
+    // SAFETY: The session ID output is optional and attributes is writable.
+    let mut attributes = 0;
+    let status = unsafe {
+        SessionGetInfo(
+            CALLER_SECURITY_SESSION,
+            std::ptr::null_mut(),
+            &mut attributes,
+        )
+    };
+    status == 0 && attributes & SESSION_HAS_GRAPHIC_ACCESS != 0
+}
+
+fn terminal_required() -> Failure {
+    Failure::new("auth_terminal_required", TERMINAL_REMEDY)
+}
+
+fn unsupported(message: &'static str) -> Failure {
+    Failure::new("unsupported_setting", message)
+}
+
+fn failed() -> Failure {
+    Failure::new(
+        "auth_flow_failed",
+        "Claude Code could not verify the authentication operation. Check the CLI and try again.",
+    )
+}
+
+struct Context {
+    directory: crate::system::platform::TemporaryDirectory,
+    store: Store,
+    env: Vec<(OsString, OsString)>,
+}
+
+struct Bound<'a> {
+    context: &'a Context,
+    argv: Vec<OsString>,
+    login: bool,
+    logout: bool,
+}
+
+impl Context {
+    async fn new(action: Action, stop: &Stop, deadline: Instant) -> Result<Self> {
+        let directory = operation::probe_directory(Provider::Claude)?;
+        let host_cwd = std::env::current_dir()?;
+        let mut env = process::restricted_environment();
+        let configured = std::env::var_os(STORE).filter(|path| !path.is_empty());
+        let explicit = configured.is_some();
+        if let Some(path) = configured {
+            env.push((STORE.into(), path));
+        }
+        let home = Provider::Claude.store(&env, &host_cwd).ok_or_else(failed)?;
+        let store = Store::new(Provider::Claude, Some(home.clone()));
+        let prepare = process::bounded_fs(
+            "claude-auth-store",
+            deadline,
+            "Claude Code's credential store could not be bound.",
+            {
+                let store = store.clone();
+                let home = home.clone();
+                move || {
+                    if !explicit
+                        && action != Action::Status
+                        && std::fs::symlink_metadata(&home)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        crate::system::platform::create_private_directory(&home)
+                            .or_else(|error| {
+                                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                    Ok(())
+                                } else {
+                                    Err(error)
+                                }
+                            })
+                            .map_err(|_| {
+                                unsupported("Claude Code's credential store could not be created.")
+                            })?;
+                    }
+                    store.bind_claude_auth(action != Action::SignOut, explicit)
+                }
+            },
+        );
+        process::before_stop(prepare, stop, deadline).await??;
+        let home = store.bound_path().unwrap_or(&home);
+        if home.to_str().is_none() {
+            return Err(unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
+        }
+        env.retain(|(key, _)| !key.eq_ignore_ascii_case(STORE));
+        // The default store is not exported: on macOS Claude Code keys its keychain
+        // entry by CLAUDE_CONFIG_DIR, so forcing it would hide the user's login and
+        // make sign-in write an entry the plain CLI never reads. The CLI resolves
+        // ~/.claude itself; the reported configDirectory is still checked.
+        if explicit {
+            env.push((STORE.into(), home.as_os_str().into()));
+        }
+        Ok(Self {
+            directory,
+            store,
+            env,
+        })
+    }
+
+    async fn select(
+        &self,
+        executable: Option<&[String]>,
+        action: Action,
+        stop: &Stop,
+        deadline: Instant,
+        detected: &mut super::Detection,
+    ) -> Result<(Bound<'_>, Snapshot)> {
+        process::CHILD_ENVIRONMENT
+            .scope(
+                self.env.clone(),
+                super::select(
+                    Provider::Claude,
+                    executable,
+                    self.directory.path(),
+                    stop,
+                    deadline,
+                    detected,
+                    async |installation, candidate_deadline| {
+                        let commands = installation.declared_commands("auth").await?;
+                        let bound = Bound {
+                            context: self,
+                            argv: installation.argv,
+                            login: commands.contains("login"),
+                            logout: commands.contains("logout"),
+                        };
+                        if (action == Action::SignIn && !bound.login)
+                            || (action == Action::SignOut && !bound.logout)
+                        {
+                            return Err(unsupported(
+                                "Claude Code does not declare the requested auth command.",
+                            )
+                            .into());
+                        }
+                        // Restricted status also works when host-session checks intercept subcommand help.
+                        let snapshot = bound.snapshot(stop, candidate_deadline).await;
+                        process::settle_orphans(candidate_deadline).await?;
+                        Ok((bound, snapshot?))
+                    },
+                ),
+            )
+            .await
+    }
+}
+
+impl Bound<'_> {
+    async fn snapshot(&self, stop: &Stop, deadline: Instant) -> Result<Snapshot> {
+        let account = auth::claude_account(
+            &self.argv,
+            self.context.directory.path(),
+            stop,
+            deadline,
+            Some(&self.context.store),
+        )
+        .await?;
+        let auth_source = account.auth_source();
+        Ok(match account {
+            ClaudeAccount::Out => Snapshot {
+                status: Status::Out,
+                auth_source,
+                plan: None,
+            },
+            ClaudeAccount::Eligible(plan) => Snapshot {
+                status: Status::Eligible,
+                auth_source,
+                plan: crate::rules::run_rules::AUTH_PLANS
+                    .iter()
+                    .copied()
+                    .find(|known| *known == plan),
+            },
+            ClaudeAccount::Ineligible(_) => Snapshot {
+                status: Status::Ineligible,
+                auth_source,
+                plan: None,
+            },
+        })
+    }
+
+    async fn verify_launch(&self, stop: &Stop, deadline: Instant) -> Result<()> {
+        let store = self.context.store.clone();
+        let verify = process::bounded_fs(
+            "claude-auth-verify-launch",
+            deadline,
+            "Claude Code's credential store could not be verified.",
+            move || store.verify_launch_path(),
+        );
+        process::before_stop(verify, stop, deadline).await??;
+        Ok(())
+    }
+
+    fn command(&self, action: Action, gui: bool) -> Spec {
+        let (command, label) = if gui {
+            ("login", "claude-auth-gui")
+        } else if action == Action::SignIn {
+            ("login", "claude-auth-terminal")
+        } else {
+            ("logout", "claude-auth-logout")
+        };
+        let env = self.context.env.clone();
+        #[cfg(target_os = "linux")]
+        let env = {
+            let mut env = env;
+            if gui {
+                // These are the session variables exercised by the qualified desktop.
+                env.extend(
+                    ["DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]
+                        .into_iter()
+                        .filter_map(|name| {
+                            std::env::var_os(name).map(|value| (name.into(), value))
+                        }),
+                );
+            }
+            env
+        };
+        Spec {
+            argv: process::command(&self.argv, ["auth", command]),
+            cwd: self.context.directory.path().to_owned(),
+            env,
+            label,
+        }
+    }
+}
+
+pub(super) async fn execute(
+    id: &Identity,
+    request: Request,
+    events: &Event<'_>,
+    deadline: Instant,
+    snapshot: &mut Snapshot,
+) -> Result<()> {
+    let gui = request.method == Some(Method::Gui);
+    match request.method {
+        Some(Method::Gui) => gui_platform()?,
+        Some(Method::Browser | Method::Device) => {
+            return Err(unsupported("Claude Code sign-in requires its terminal route.").into());
+        }
+        Some(Method::Terminal) if !process::native_auth_terminal() => {
+            return Err(unsupported(TERMINAL_REFUSAL).into());
+        }
+        _ => {}
+    }
+    let stop = events.stop;
+    let context = Context::new(id.action, stop, deadline).await?;
+    let _locks = if id.action != Action::Status {
+        Some(claims::auth_mutation(&context.store, stop, deadline).await?)
+    } else {
+        None
+    };
+    let (bound, initial) = context
+        .select(
+            request.executable.as_deref(),
+            id.action,
+            stop,
+            deadline,
+            &mut super::Detection::default(),
+        )
+        .await?;
+    process::CHILD_ENVIRONMENT
+        .scope(context.env.clone(), async {
+            if gui {
+                bound.verify_launch(stop, deadline).await?;
+                let desktop = gui_desktop();
+                if desktop
+                    .as_ref()
+                    .err()
+                    .is_none_or(|error| error.code() == Some("auth_terminal_required"))
+                {
+                    *snapshot = initial;
+                }
+                desktop?;
+                events.emit(Progress::Started, deadline)?;
+                return bound.gui_login(events, deadline, snapshot).await;
+            }
+            events.emit(Progress::Started, deadline)?;
+            if id.action == Action::Status {
+                *snapshot = initial;
+                return Ok(());
+            }
+            bound.verify_launch(stop, deadline).await?;
+            let terminal_started = || events.emit(Progress::Terminal, deadline);
+            let progress = if id.action == Action::SignIn {
+                AuthProgress::Terminal(&terminal_started)
+            } else {
+                AuthProgress::Quiet
+            };
+            let result = process::run_auth_command(
+                bound.command(id.action, false),
+                stop,
+                deadline,
+                progress,
+            )
+            .await;
+            if matches!(&result, Err(crate::base::failure::Error::Fail(failure))
+                if failure.message == process::AUTH_VERIFICATION_UNSAFE)
+            {
+                return result;
+            }
+            let (_handle, clean_stop) = process::stop_channel();
+            let verification_deadline = Instant::now() + Duration::from_secs(3);
+            let fresh = bound.snapshot(&clean_stop, verification_deadline).await;
+            process::settle_orphans(verification_deadline).await?;
+            let verification = fresh.map(|state| *snapshot = state);
+            result?;
+            process::check_deadline(deadline)?;
+            verification?;
+            if (id.action == Action::SignIn && snapshot.status == Status::Eligible)
+                || (id.action == Action::SignOut && snapshot.status == Status::Out)
+            {
+                return Ok(());
+            }
+            Err(failed().into())
+        })
+        .await
+}
+
+impl Bound<'_> {
+    async fn gui_login(
+        &self,
+        events: &Event<'_>,
+        deadline: Instant,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
+        let launched = std::cell::Cell::new(false);
+        let execution_possible = std::cell::Cell::new(false);
+        let confirmed = || {
+            launched.set(true);
+            events.emit(Progress::Gui, deadline)
+        };
+        let report_unsafe = |error| events.finish(Snapshot::default(), None, Some(error));
+        let result = process::run_auth_command(
+            self.command(Action::SignIn, true),
+            events.stop,
+            deadline,
+            AuthProgress::Gui {
+                confirmed: &confirmed,
+                execution_possible: &execution_possible,
+                cleanup_unsafe: &report_unsafe,
+            },
+        )
+        .await;
+        if result.as_ref().err().and_then(crate::base::failure::Error::code)
+            == Some("auth_cleanup_unsafe")
+        {
+            *snapshot = Snapshot::default();
+            return result;
+        }
+        if !execution_possible.get() {
+            return result;
+        }
+        // Verify even when the caller cancelled or the outer deadline expired:
+        // the CLI may already have committed its account change.
+        let (_handle, clean_stop) = process::stop_channel();
+        let verify_until = Instant::now() + Duration::from_secs(3);
+        let verified = self.snapshot(&clean_stop, verify_until).await;
+        *snapshot = Snapshot::default();
+        if process::settle_orphans(verify_until).await.is_ok()
+            && let Ok(fresh) = verified
+            && Instant::now() < verify_until
+        {
+            *snapshot = fresh;
+        }
+        match snapshot.status {
+            Status::Ineligible => Err(Failure::new(
+                "subscription_required",
+                "Sign in with an eligible Claude subscription.",
+            )
+            .into()),
+            Status::Unknown => Err(Failure::new(
+                "auth_check_failed",
+                "Verify Claude Code's authentication status and try again.",
+            )
+            .into()),
+            Status::Out if launched.get() => Err(terminal_required().into()),
+            Status::Out | Status::Eligible => result,
+        }
+    }
+}
+
+fn gui_probe_reason(error: &crate::base::failure::Error) -> &'static str {
+    match error {
+        crate::base::failure::Error::Fail(failure) => match failure.code {
+            code @ ("unqualified_platform"
+            | "cli_missing"
+            | "cli_too_old"
+            | "unsupported_setting") => code,
+            "auth_terminal_required" => "desktop_unavailable",
+            _ => "auth_check_failed",
+        },
+        crate::base::failure::Error::Os(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "cli_missing"
+        }
+        _ => "auth_check_failed",
+    }
+}
+
+pub(super) async fn inventory(
+    sign_in: bool,
+    gui_facts: bool,
+    info: &mut ProviderInfo,
+    executable: Option<&[String]>,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    let mut login = false;
+    let mut logout = false;
+    let mut detected = super::Detection::default();
+    if gui_facts {
+        info.gui_sign_in_reason = Some(
+            gui_platform()
+                .err()
+                .as_ref()
+                .map_or("auth_check_failed", gui_probe_reason),
+        );
+    }
+    let outcome = async {
+        let context = Context::new(Action::Status, stop, deadline).await?;
+        let selected = context
+            .select(
+                executable,
+                if sign_in {
+                    Action::SignIn
+                } else {
+                    Action::Status
+                },
+                stop,
+                deadline,
+                &mut detected,
+            )
+            .await;
+        if gui_facts {
+            let check = async {
+                gui_platform()?;
+                match &selected {
+                    Ok((bound, _)) if !bound.login => {
+                        context
+                            .select(
+                                executable,
+                                Action::SignIn,
+                                stop,
+                                deadline,
+                                &mut super::Detection::default(),
+                            )
+                            .await?;
+                    }
+                    Err(error) => {
+                        return Ok::<_, crate::base::failure::Error>(Some(gui_probe_reason(error)));
+                    }
+                    _ => {}
+                }
+                gui_desktop()?;
+                Ok(None)
+            }
+            .await;
+            info.gui_sign_in_reason = check.unwrap_or_else(|error| Some(gui_probe_reason(&error)));
+        }
+        let (bound, snapshot) = selected?;
+        login = bound.login;
+        logout = bound.logout;
+        Ok::<_, crate::base::failure::Error>(snapshot)
+    }
+    .await;
+    if let Ok(snapshot) = &outcome {
+        info.compatible = true;
+        info.plan = snapshot.plan.map(str::to_owned);
+        info.auth_source = snapshot.auth_source;
+        info.auth_status = match snapshot.status {
+            Status::Out => "signed_out",
+            Status::Eligible => "signed_in",
+            Status::Ineligible => "subscription_required",
+            Status::Unknown => "unknown",
+        };
+    }
+    detected.apply(info, outcome.err());
+    let unavailable = info.error.as_ref().map(|error| error.message.as_str());
+    info.feature_checks = Some(json!({"auth":{
+        "auth_status":unavailable,
+        "browser_sign_in":"Claude Code owns the browser flow from its terminal.",
+        "device_sign_in":"This provider has no device sign-in route.",
+        "terminal_sign_in":if !process::native_auth_terminal() { TERMINAL_REFUSAL } else { unavailable.unwrap_or(if login { "not live-verified" } else { "The CLI does not declare auth login." }) },
+        "sign_out":unavailable.unwrap_or(if logout { "not live-verified" } else { "The CLI does not declare auth logout." }),
+    }}));
+}

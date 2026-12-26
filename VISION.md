@@ -136,6 +136,7 @@ MCP servers and plugins.
 | 0.15.0 | Configured Codex `auto_approve` for new files and edits inside the workspace |
 | 0.16.0 | CLI update check and update for official installs, CLI installation on Windows, Claude image input with every model |
 | 0.17.0 | Codex image generation with template images, sub-agent approvals and stop in chats, restricted Codex runs without sub-agent tools |
+| 0.18.0 | New repository layout with `src/core` and `src/sdks`, core source sorted by topic, the core leaves the host's terminal by itself on macOS and Linux |
 
 ### Verification goals and limits
 

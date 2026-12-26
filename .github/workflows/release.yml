@@ -60,7 +60,11 @@ jobs:
           persist-credentials: false
       - name: Wait for the latest verdict for the approved head
         id: wait
-        run: python3 scripts/ci_validation.py wait --pr "$PR" --sha "$SHA" --review "$REVIEW"
+        run: |
+          # TEMPORARY: main or the base may still have the layout before the folder move. Remove after the next release.
+          script=scripts/ci/ci_validation.py
+          [[ -f "$script" ]] || script=scripts/ci_validation.py
+          python3 "$script" wait --pr "$PR" --sha "$SHA" --review "$REVIEW"
 
   merge:
     name: Merge the approved release
@@ -88,7 +92,11 @@ jobs:
           ref: refs/heads/main
           persist-credentials: false
       - name: Recheck approval and merge the exact head
-        run: python3 scripts/ci_validation.py merge --pr "$PR" --sha "$SHA" --review "$REVIEW"
+        run: |
+          # TEMPORARY: main or the base may still have the layout before the folder move. Remove after the next release.
+          script=scripts/ci/ci_validation.py
+          [[ -f "$script" ]] || script=scripts/ci_validation.py
+          python3 "$script" merge --pr "$PR" --sha "$SHA" --review "$REVIEW"
 
   report:
     name: Report an unsuccessful approval merge

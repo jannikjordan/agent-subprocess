@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/readme/agent-subprocess.png" width="900" alt="Ink-and-paper illustration of a terminal receiving a prompt and returning output.">
+  <img src="docs/assets/readme/agent-subprocess.png" width="900" alt="Ink-and-paper illustration of a terminal receiving a prompt and returning output.">
 </p>
 
 # Agent Subprocess
@@ -65,7 +65,7 @@ A job queue holds tasks until a worker is ready to process them.
 The wording of the answer varies.
 
 > 💡 No account at hand? The
-> [offline example](examples/python/analysis_job/README.md) uses a fake CLI.
+> [offline example](docs/examples/python/analysis_job/README.md) uses a fake CLI.
 
 ## What works
 
@@ -125,8 +125,8 @@ The wording of the answer varies.
 | Use file prompts, streams or workers | [One-shot runs](docs/guides/one-shot.md) · [Streaming](docs/guides/streaming.md) · [Job queue](docs/guides/job-queue.md) |
 | Look up request fields, events and errors | [Requests](docs/reference/requests.md) · [Events](docs/reference/results-and-events.md) · [Errors](docs/reference/errors.md) |
 | Check features, permissions and sign-in per provider | [Provider guide](docs/reference/support-table.md#feature-support) |
-| Build a chat with approvals and resume | [Console chat example](examples/python/assistant_sidebar/README.md) |
-| Stream events and handle Ctrl-C | [Streaming example](examples/python/stream_run/README.md) |
+| Build a chat with approvals and resume | [Console chat example](docs/examples/python/assistant_sidebar/README.md) |
+| Stream events and handle Ctrl-C | [Streaming example](docs/examples/python/stream_run/README.md) |
 | Pin a release or report a bug | [Install and pin](docs/guides/install-and-pin.md) |
 | Understand the core, protocol and SDK layout | [Architecture](docs/architecture/README.md) |
 

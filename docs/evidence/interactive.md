@@ -13,7 +13,7 @@ Version 0.5.1 ships all four provider and mode pairs. Version 0.5.0 kept
 them out of release inventory and refused them with `unsupported_setting`.
 On 2026-12-14, all four rows passed on macOS. Each launched one ephemeral
 session and completed one file-writing turn with zero manual approvals. The run used
-revision `45db5c8`. [`scripts/live-elevated-direct`](../../scripts/live-elevated-direct)
+revision `45db5c8`. [`tests/live/live-elevated-direct`](../../tests/live/live-elevated-direct)
 
 | Row | Provider CLI | Model | Mode | Result |
 | --- | --- | --- | --- | --- |
@@ -105,7 +105,7 @@ from revision `1db7acc`. Codex used a process-local workspace trust entry.
 
 ### Direct elevated checks
 
-`scripts/live-elevated-direct` runs the four elevated rows through the
+`tests/live/live-elevated-direct` runs the four elevated rows through the
 public Python SDK on an authorized maintainer Mac, using the default
 signed-in accounts. `isolation=none` means the runner adds no isolation,
 including Seatbelt. `X-A` still uses Codex's native `workspace-write`
@@ -114,8 +114,8 @@ write and complete a turn in an ephemeral session. It provides no
 containment evidence.
 
 ```sh
-cargo build --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
-scripts/live-elevated-direct --holder <session>
+cargo build --locked --manifest-path src/core/Cargo.toml -p agent-subprocess-core
+tests/live/live-elevated-direct --holder <session>
 ```
 
 The runner takes the shared `live-cli` campaign lock. It defaults to all
@@ -186,12 +186,12 @@ version, result, session launch count and manual approvals.
 
 ### Sandboxed campaign
 
-`scripts/live-run` prepares and cleans up a run:
+`tests/live/live-run` prepares and cleans up a run:
 
 ```sh
-scripts/live-run start --holder <session> [--launches 20] [--minutes 20]
-scripts/live-run status
-scripts/live-run finish --holder <session>
+tests/live/live-run start --holder <session> [--launches 20] [--minutes 20]
+tests/live/live-run status
+tests/live/live-run finish --holder <session>
 ```
 
 Each command accepts `--dry-run`, which runs no CLI and writes nothing, and
@@ -262,7 +262,7 @@ other path.
 Run the Claude help diagnostic from the checkout on the macOS host.
 
 ```sh
-python3 -B scripts/live-claude-probe help --all
+python3 -B tests/live/live-claude-probe help --all
 ```
 
 Both modes run under Seatbelt with a disposable home. `--all` compares the
@@ -295,7 +295,7 @@ its own process:
 
 ```python
 import importlib.machinery, importlib.util
-loader = importlib.machinery.SourceFileLoader("live_run", "scripts/live-run")
+loader = importlib.machinery.SourceFileLoader("live_run", "tests/live/live-run")
 live_run = importlib.util.module_from_spec(importlib.util.spec_from_loader("live_run", loader))
 loader.exec_module(live_run)
 ```

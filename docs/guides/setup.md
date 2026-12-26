@@ -2,7 +2,7 @@
 
 Prepare the library, the provider CLI and trusted application settings.
 
-Run the [offline example](../../examples/python/analysis_job/README.md) to see a
+Run the [offline example](../examples/python/analysis_job/README.md) to see a
 complete request before connecting your own script, local web app or job
 worker. These examples use the [public Python API](../reference/requests.md#request).
 Follow the [personal-use scope](#personal-use) for

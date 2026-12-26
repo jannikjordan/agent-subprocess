@@ -4,7 +4,7 @@ Process ownership and cleanup guarantees by operating system.
 
 ## Process containment in the Rust core
 
-The `agent-subprocess-core` binary in `core/crates/core` implements protocol version 1 and holds the adapters, compatibility checks and discovery. The Python SDK runs every operation on it.
+The `agent-subprocess-core` binary in `src/core/crates/core` implements protocol version 1 and holds the adapters, compatibility checks and discovery. The Python SDK runs every operation on it.
 
 It cleans up every provider process on the paths it controls: completion, cancellation,
 deadline, protocol errors, stdin EOF (the SDK host died) and a Rust panic, which aborts
@@ -43,6 +43,14 @@ runs in its own process group:
     the listing and the fork would still be inherited.
   - The core's own code opens every descriptor close-on-exec, so only descriptors the
     SDK passed in at start-up need the listing.
+- **Terminal:**
+  - The core starts its own session, so no provider, probe or installer can open the
+    host's terminal.
+  - Terminal sign-in and the sign-in inventory keep the caller's session.
+  - ⚠️ A core that already leads a process group when it starts cannot start a session and
+    keeps the terminal. Examples are a job of an interactive shell or a launcher that sets
+    the group.
+  - The Python SDK starts the core in a new session itself.
 - **Visibility:**
   - Before launch, the core checks it can list its own process group (`/proc` on Linux, `proc_listpids` on macOS).
   - Linux checks that `/proc` belongs to its PID namespace: `/proc/self` names its PID. On Linux 4.1 and later, `NStgid` in `/proc/self/status` must list that PID alone when reported.

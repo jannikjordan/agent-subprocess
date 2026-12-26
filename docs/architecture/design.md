@@ -37,25 +37,29 @@ See [interactive sessions](protocol.md#interactive-sessions).
 | Core (Rust), runtime | Event decoding, answer and record caps, deadlines, cancellation, process containment. |
 | SDK (Python today, C# and Node.js planned), API | Public types and API, `Prompt.from_file`, locating the bundled core. |
 | SDK, runtime | Operation deadline, draining core stdout, 128-event queue with `stream_truncated`, cancellation and 30 second watchdog. |
-| Protocol (`protocol/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
+| Protocol (`src/protocol/`, cases in `tests/conformance/`) | JSON Schema for every message, the protocol version, and the conformance cases every SDK and the core must pass. |
 
 ## Repository layout
 
 ```
-core/              Rust workspace
-  crates/core/     the agent-subprocess-core binary
-  crates/fake-cli/ scripted stand-in for codex and claude, used by tests
-protocol/
-  schema/          JSON Schema 2020-12 for every message
-  conformance/     cases: request, fake CLI script, expected events and result
-sdks/python/       agent_subprocess
-sdks/node/         planned: TypeScript ESM package and platform packages
-sdks/dotnet/       planned: AgentSubprocess, net8.0
-examples/python/   Python example projects
-docs/              shared docs and the Python API contract
+src/core/              Rust workspace
+  crates/core/         the agent-subprocess-core binary
+  crates/fake-cli/     scripted stand-in for codex and claude, used by tests
+src/protocol/
+  schema/              JSON Schema 2020-12 for every message
+src/sdks/python/       agent_subprocess
+src/sdks/nodejs/       planned: TypeScript ESM package and platform packages
+src/sdks/csharp/       planned: AgentSubprocess, net8.0
+tests/conformance/     cases: request, fake CLI script, expected events and result
+tests/sdks/python/     tests of the Python SDK
+tests/live/            opt-in live checks and their harness
+tests/scripts/         tests of the scripts, docs and workflows
+scripts/               release, CI and check scripts
+docs/                  shared docs and the Python API contract
+docs/examples/python/  Python example projects
 ```
 
-The Python package lives in `sdks/python/src/agent_subprocess`.
+The Python package lives in `src/sdks/python/src/agent_subprocess`.
 
 ## Owner decisions
 

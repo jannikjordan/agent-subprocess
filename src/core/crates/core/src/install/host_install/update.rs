@@ -1,0 +1,467 @@
+//! Report and run the CLI's own update for the two official layouts.
+
+use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
+use super::{channel, claim, offer_manual_route, report_error, settled, transport};
+use crate::install::compat::{self, HelpCache, Installation};
+use crate::install::discovery;
+use crate::base::failure::Failure;
+use crate::system::platform::{self, Environment, TemporaryDirectory};
+use crate::system::process::{self, Spec, Stop};
+use crate::providers::Provider;
+use crate::{run::operation, wire::protocol};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use tokio::time::Instant;
+
+const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
+const CODEX_LATEST: &str = "https://releases.openai.com/codex/channels/latest";
+/// Set for the update process only, so `codex update` leaves its managed
+/// background server alone instead of restarting it inside our process tree.
+const SKIP_SERVER_RESTART: (&str, &str) = ("CODEX_EXEC_SERVER_URL", "none");
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Check,
+    Update,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    #[serde(rename = "type")]
+    _kind: String,
+    #[serde(rename = "operation_id")]
+    _id: String,
+    #[serde(rename = "provider")]
+    _provider: String,
+    action: Action,
+    deadline_seconds: f64,
+    #[serde(default)]
+    custom_executable: bool,
+}
+
+pub(crate) async fn run(
+    id: protocol::RunIdentity,
+    request: Option<Request>,
+    stop: &Stop,
+    start: Instant,
+) -> Value {
+    let mut result = json!({"operation_id": id.run_id, "provider": id.provider.name()});
+    // A request the core cannot read ran no stage and names no action.
+    let Some(request) = request else {
+        report_error(&mut result, id.provider, &Failure::invalid_frame());
+        return result;
+    };
+    result["action"] = json!(request.action);
+    let outcome = async {
+        if !(request.deadline_seconds.is_finite() && request.deadline_seconds > 0.0) {
+            return Err(Failure::invalid_frame());
+        }
+        let deadline = operation::deadline_after(request.deadline_seconds, start);
+        process::check_deadline(deadline)?;
+        if request.custom_executable {
+            return Err(refusal("custom_executable"));
+        }
+        let operation = Operation {
+            provider: id.provider,
+            stop,
+            deadline,
+        };
+        match request.action {
+            Action::Check => operation.check(&mut result).await,
+            Action::Update => operation.update(&mut result).await,
+        }
+    }
+    .await;
+    if let Err(error) = settled(outcome, stop) {
+        report_error(&mut result, id.provider, &error);
+        // A failed check still names the installed CLI, and a failed update
+        // the version it started from.
+        let kept: &[&str] = match error.code {
+            "update_check_failed" => &["installed"],
+            "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
+            "installer_unavailable" => &["setup_url", "remedy"],
+            _ => &["before"],
+        };
+        result.as_object_mut().unwrap().retain(|name, _| {
+            ["operation_id", "provider", "action", "outcome", "error"].contains(&name.as_str())
+                || kept.contains(&name.as_str())
+        });
+    }
+    result
+}
+
+fn refusal(reason: &'static str) -> Failure {
+    Failure::new("installer_unavailable", "Use the official setup instructions.")
+        .with_reason(reason)
+}
+
+/// The CLI discovery offers first, whatever its compatibility or sign-in.
+struct Selected {
+    launcher: PathBuf,
+    binary: PathBuf,
+    version: String,
+}
+
+struct Operation<'a> {
+    provider: Provider,
+    stop: &'a Stop,
+    deadline: Instant,
+}
+
+/// The account home and the CLI's effective configuration folder, both absolute.
+struct Account {
+    home: PathBuf,
+    store: PathBuf,
+}
+
+impl Operation<'_> {
+    async fn check(&self, result: &mut Value) -> Result<(), Failure> {
+        let account = self.account().await?;
+        let selected = self.select("update-discovery").await?;
+        result["installed"] = artifact(&selected.binary, &selected.version)?;
+        result["outcome"] = json!("checked");
+        if self.official_root(&account, &selected).await?.is_none() {
+            let reason = "package_managed_installation";
+            result["reason"] = json!(reason);
+            offer_manual_route(result, self.provider, reason);
+            return Ok(());
+        }
+        let source = match self.provider {
+            Provider::Codex => CODEX_LATEST.to_owned(),
+            Provider::Claude => {
+                let channel = channel::read(&account.store, self.stop, self.deadline).await?;
+                let Some(channel) = channel else {
+                    result["reason"] = json!("update_channel_unknown");
+                    return Ok(());
+                };
+                format!("{CLAUDE_RELEASES}/{channel}")
+            }
+        };
+        let available = self.available_version(&account.home, &source).await?;
+        let newer = compat::is_newer_release(self.provider, &available, &selected.version)
+            .ok_or_else(check_failed)?;
+        result["available_version"] = json!(available);
+        result["update_available"] = json!(newer);
+        Ok(())
+    }
+
+    async fn update(&self, result: &mut Value) -> Result<(), Failure> {
+        let account = self.account().await?;
+        let home = account.home.clone();
+        let _claim = self.bounded("update-claim", move || claim(&home)).await?;
+        let selected = self.select("update-discovery").await?;
+        // The launcher and the root are bound here for the whole operation.
+        let destination = Destination {
+            launcher: selected.launcher.clone(),
+            root: self
+                .official_root(&account, &selected)
+                .await?
+                .ok_or_else(|| refusal("package_managed_installation"))?,
+        };
+        self.in_folder(
+            "update-work-removal",
+            destination_failure,
+            TemporaryDirectory::new,
+            async |folder| self.apply(&account, &destination, folder, result).await,
+        )
+        .await
+    }
+
+    /// Bind the CLI, run its update and verify what it left behind.
+    async fn apply(
+        &self,
+        account: &Account,
+        destination: &Destination,
+        folder: &Path,
+        result: &mut Value,
+    ) -> Result<(), Failure> {
+        let ctx = Context {
+            cwd: folder,
+            env: verify::environment(&account.home),
+            stop: self.stop,
+            deadline: self.deadline,
+        };
+        let bound = destination
+            .fingerprint("update-bind", &ctx)
+            .await?
+            .ok_or_else(destination_failure)?;
+        let before = self
+            .version(&bound.binary)
+            .await?
+            .ok_or_else(destination_failure)?;
+        result["before"] = artifact(&bound.binary, &before)?;
+
+        // Nothing runs unless the launcher still reaches the bound binary. The
+        // update starts that file itself, so a later switch changes nothing.
+        if destination.fingerprint("update-revalidate", &ctx).await?.as_ref() != Some(&bound) {
+            return Err(destination_failure());
+        }
+        self.launch(account, &bound.binary, folder).await?;
+
+        let after = destination
+            .fingerprint("update-verify", &ctx)
+            .await?
+            .ok_or_else(destination_failure)?;
+        let version = self
+            .version(&after.binary)
+            .await
+            .map_err(|error| stage_failure(error, destination_failure()))?
+            .ok_or_else(destination_failure)?;
+        let selection = match self.select("update-reselect").await {
+            Ok(selection) => Some(selection),
+            Err(error) if error.code == "cli_missing" => None,
+            Err(error) => return Err(stage_failure(error, destination_failure())),
+        };
+        if destination.fingerprint("update-recheck", &ctx).await?.as_ref() != Some(&after) {
+            return Err(destination_failure());
+        }
+        result["after"] = artifact(&after.binary, &version)?;
+        let matches = selection.as_ref().is_some_and(|selection| {
+            selection.binary == after.binary && selection.version == version
+        });
+        if !matches {
+            if let Some(selection) = selection {
+                result["selected"] = artifact(&selection.binary, &selection.version)?;
+            }
+            result["remedy"] = json!("use_verified_executable");
+            return Err(failure("installer_selection_mismatch"));
+        }
+        result["outcome"] = json!(if version == before {
+            "unchanged"
+        } else {
+            "updated"
+        });
+        Ok(())
+    }
+
+    async fn bounded<T: Send + 'static>(
+        &self,
+        stage: &'static str,
+        work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        verify::bounded(stage, self.stop, self.deadline, work).await
+    }
+
+    async fn account(&self) -> Result<Account, Failure> {
+        let provider = self.provider;
+        self.bounded("update-home", move || {
+            let home = platform::home_directory()
+                .and_then(|path| platform::resolve(&path).ok())
+                .ok_or_else(destination_failure)?;
+            let variables: Vec<(OsString, OsString)> =
+                platform::environment().into_iter().collect();
+            // A relative setting counts from the working directory, as it does
+            // for the CLI, and every later stage gets the resolved folder.
+            let cwd = std::env::current_dir().map_err(|_| destination_failure())?;
+            let store = provider
+                .store(&variables, &cwd)
+                .ok_or_else(destination_failure)?;
+            Ok(Account { home, store })
+        })
+        .await
+    }
+
+    /// Work in a private folder that is made and removed like every other file
+    /// access. A stopped removal finishes on its own thread.
+    async fn in_folder<T>(
+        &self,
+        removal_stage: &'static str,
+        fallback: fn() -> Failure,
+        make: impl FnOnce() -> std::io::Result<TemporaryDirectory> + Send + 'static,
+        work: impl AsyncFnOnce(&Path) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let folder = self
+            .bounded("update-folder", move || make().map_err(|_| fallback()))
+            .await?;
+        let outcome = work(folder.path()).await;
+        let removal = self
+            .bounded(removal_stage, move || {
+                drop(folder);
+                Ok(())
+            })
+            .await;
+        // An earlier error keeps precedence over a removal that timed out.
+        outcome.and_then(|value| removal.map(|()| value))
+    }
+
+    fn check_running(&self) -> Result<(), Failure> {
+        if self.stop.is_set() {
+            return Err(crate::account::host_auth::interruption(self.stop));
+        }
+        process::check_deadline(self.deadline)
+    }
+
+    /// The version banner of one binary, None when it reports none.
+    async fn version(&self, binary: &Path) -> Result<Option<String>, Failure> {
+        let provider = self.provider;
+        let make = move || operation::probe_directory(provider);
+        let removal = "update-probe-removal";
+        self.in_folder(removal, destination_failure, make, async |folder| {
+            let version = Installation::new(
+                self.provider,
+                vec![binary.as_os_str().into()],
+                folder,
+                self.stop,
+                self.deadline,
+                HelpCache::default(),
+            )
+            .version_facts()
+            .await
+            .map(|facts| facts.version())
+            .map_err(|error| error.into_failure());
+            process::settle_orphans(self.deadline).await?;
+            // A probe that was stopped says nothing about the binary.
+            self.check_running()?;
+            version
+        })
+        .await
+    }
+
+    /// The CLI discovery offers first that reports a version.
+    async fn select(&self, stage: &'static str) -> Result<Selected, Failure> {
+        let platform = operation::check_platform()?;
+        let provider = self.provider;
+        let candidates = self
+            .bounded(stage, move || {
+                Ok(discovery::host_launchers(provider, platform))
+            })
+            .await?;
+        for (launcher, binary) in candidates {
+            if let Some(version) = self.version(&binary).await? {
+                return Ok(Selected {
+                    launcher,
+                    binary,
+                    version,
+                });
+            }
+        }
+        Err(crate::base::failure::os_failure(
+            &std::io::ErrorKind::NotFound.into(),
+        ))
+    }
+
+    /// The official installer's root, when the selected file lies inside it.
+    async fn official_root(
+        &self,
+        account: &Account,
+        selected: &Selected,
+    ) -> Result<Option<PathBuf>, Failure> {
+        let single_file = self.provider == Provider::Claude && cfg!(windows);
+        let root = verify::official_root(self.provider, &account.home, &account.store);
+        let binary = selected.binary.clone();
+        self.bounded("update-root", move || {
+            let root = verify::bound_root(&root, single_file);
+            Ok(verify::holds(&root, &binary).then_some(root))
+        })
+        .await
+    }
+
+    /// Ask the vendor's release host which version it offers.
+    async fn available_version(&self, home: &Path, source: &str) -> Result<String, Failure> {
+        let (removal, make) = ("update-source-removal", TemporaryDirectory::new);
+        self.in_folder(removal, check_failed, make, async |folder| {
+            let ctx = Context {
+                cwd: folder,
+                env: verify::environment(home),
+                stop: self.stop,
+                deadline: self.deadline,
+            };
+            let keep_interruption = |error| stage_failure(error, check_failed());
+            #[cfg(any(target_os = "linux", windows))]
+            ctx.require_bounded_curl(check_failed())
+                .await
+                .map_err(keep_interruption)?;
+            let output = folder.join("version");
+            let response = ctx
+                .request(source, &output)
+                .await
+                .map_err(keep_interruption)?;
+            let body = self
+                .bounded("update-response", move || {
+                    let mut body = Vec::new();
+                    File::open(&output)
+                        .and_then(|file| file.take(transport::MAX_BYTES + 1).read_to_end(&mut body))
+                        .map_err(|_| check_failed())?;
+                    Ok(body)
+                })
+                .await?;
+            if response != "200 " || body.len() as u64 > transport::MAX_BYTES {
+                return Err(check_failed());
+            }
+            match self.provider {
+                Provider::Claude => std::str::from_utf8(&body).ok().and_then(claude_version),
+                Provider::Codex => codex_version(&body),
+            }
+            .ok_or_else(check_failed)
+        })
+        .await
+    }
+
+    async fn launch(&self, account: &Account, binary: &Path, cwd: &Path) -> Result<(), Failure> {
+        self.check_running()?;
+        let env = update_environment(self.provider, platform::environment(), &account.store);
+        let spec = Spec {
+            argv: vec![binary.as_os_str().into(), "update".into()],
+            cwd: cwd.into(),
+            env,
+            label: hook_label!("update-command"),
+        };
+        verify::vendor_command(spec, self.stop, self.deadline).await
+    }
+}
+
+fn artifact(binary: &Path, version: &str) -> Result<Value, Failure> {
+    let executable = binary.to_str().ok_or_else(destination_failure)?;
+    Ok(json!({"executable": executable, "version": version}))
+}
+
+/// The core's environment, with the settings that apply to an update only.
+fn update_environment(
+    provider: Provider,
+    mut env: Environment,
+    store: &Path,
+) -> Vec<(OsString, OsString)> {
+    // The updater runs in a private folder, where a relative setting would
+    // name another store.
+    let variable = OsString::from(provider.store_variable());
+    if env.contains_key(&variable) {
+        env.insert(variable, store.into());
+    }
+    // The SDK's instruction to the core, not a setting of the CLI.
+    env.remove(OsStr::new(process::INHERIT_TERMINAL));
+    let mut set = |name: &str, value: &str| env.insert(name.into(), value.into());
+    set("DO_NOT_TRACK", "1");
+    if provider == Provider::Codex {
+        set("CODEX_NON_INTERACTIVE", "1");
+        set(SKIP_SERVER_RESTART.0, SKIP_SERVER_RESTART.1);
+    }
+    env.into_iter().collect()
+}
+
+fn check_failed() -> Failure {
+    Failure::new(
+        "update_check_failed",
+        "The available version could not be read from the official source.",
+    )
+}
+
+/// The Claude channel file holds one version and nothing else.
+fn claude_version(text: &str) -> Option<String> {
+    compat::is_release(text).then(|| text.to_owned())
+}
+
+/// The Codex channel names one release tag, `rust-vX.Y.Z`.
+fn codex_version(body: &[u8]) -> Option<String> {
+    let latest = crate::screening::user_cli::screen::claude::parse(body).ok()?;
+    let version = latest.get("tag_name")?.as_str()?.strip_prefix("rust-v")?;
+    compat::is_release(version).then(|| version.to_owned())
+}
+
+#[cfg(test)]
+mod tests;

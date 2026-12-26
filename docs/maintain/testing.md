@@ -2,23 +2,24 @@
 
 Run offline fixture suites before qualifying live provider routes.
 
-Use the checkout's `core/target` directory for local Cargo builds and tests.
+Use the checkout's `src/core/target` directory for local Cargo builds and tests.
 Build scripts that set `CARGO_TARGET_DIR` must reuse a stable directory
 outside temporary storage across runs. The dev and test profiles keep
 debug line tables and disable incremental compilation to save disk space.
 
 1. Install the package in an isolated environment using the [README](../../README.md#quick-start).
 2. In a checkout, build the debug core with its test fixtures and set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the example tests that start a core are skipped.
-   - The script needs `cargo` on `PATH` and copies the core to `core/target/fixtures`, where a plain `cargo build` does not replace it.
+   - The script needs `cargo` on `PATH` and copies the core to `src/core/target/fixtures`, where a plain `cargo build` does not replace it.
    - With the variable already set, the script builds nothing. The recipe clears it first.
 3. Run the library, repository script and example suites:
 
 ```sh
 unset AGENT_SUBPROCESS_CORE_PATH
-export AGENT_SUBPROCESS_CORE_PATH="$(python sdks/python/tests/_binaries.py debug-core)"
-python -m unittest discover -s sdks/python/tests
-python -m unittest discover -s tests
-python scripts/check_examples.py
+export AGENT_SUBPROCESS_CORE_PATH="$(python tests/sdks/python/_binaries.py debug-core)"
+python -m unittest discover -s tests/sdks/python
+python -m unittest discover -s tests/scripts
+python -m unittest discover -s tests/live
+python scripts/checks/check_examples.py
 ```
 
 Set `AGENT_SUBPROCESS_REQUIRE_CASES=1`, as CI does, to fail instead of skip
@@ -26,7 +27,7 @@ when a case or the core is missing.
 
 - The library suite includes the shared [conformance cases](../protocol/conformance.md#conformance-suite).
 - They need the Rust fake CLI: with `cargo` on `PATH` the suite builds it, otherwise set `AGENT_SUBPROCESS_FAKE_CLI` to a built binary or the process cases are skipped.
-- Run `cargo test` in `core/` to check the fake CLI, the protocol schemas and every case file.
+- Run `cargo test` in `src/core/` to check the fake CLI, the protocol schemas and every case file.
 
 The [provider guide](../reference/support-table.md#feature-support) records the versions exercised in live
 smoke tests. The checks below describe the evidence a release needs.
@@ -76,7 +77,7 @@ manual dispatch, or on the exact pull request head when the
 
 Pull requests targeting `dev` or `main` automatically run the core tests,
 the installed-package suite with the conformance cases, the example suite
-and `scripts/package.py check-source` on Linux, Windows and macOS 26
+and `scripts/release/package.py check-source` on Linux, Windows and macOS 26
 (Apple Silicon). These jobs use fake executables and synthetic account
 responses.
 
@@ -97,7 +98,7 @@ Both tests must pass to establish the real-host coverage required by #107.
 Run the witness tests from a checkout on macOS:
 
 ```sh
-PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py
+python3 -B tests/live/live_native_witnesses.py
 ```
 
 ### Provider audits
@@ -117,36 +118,36 @@ PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py
 
 ### Console chat tests
 
-- The [console chat tests](../../examples/python/assistant_sidebar/README.md#tests) run through `scripts/check_examples.py`.
+- The [console chat tests](../examples/python/assistant_sidebar/README.md#tests) run through `scripts/checks/check_examples.py`.
 - They exercise a fake App Server through the example's CLI, covering approval replies, withdrawal, provider exit with stdin open and resume.
 - On POSIX they also send Ctrl-C at the approval prompt, check the native decline and verify provider exit.
 
 ### Core tests
 
-Run the core tests from `core/` with `cargo test --locked`. They build the
+Run the core tests from `src/core/` with `cargo test --locked`. They build the
 core and the fake CLI and cover:
 
 - the unit tests.
 
-- every conformance case in `protocol/conformance`, run through a Rust
+- every conformance case in `tests/conformance`, run through a Rust
   harness that acts as a minimal SDK.
 
 - whole runs and sessions on a core with a 768 KiB main thread stack, because
   Windows reserves only 1 MiB and debug builds use far more than release builds.
 
-- the fault tests in `core/crates/core/tests/faults.rs`, which also cover
+- the fault tests in `src/core/crates/core/tests/faults.rs`, which also cover
   handshake and frame cap cases.
 
 Set `CONFORMANCE_FILTER` to a substring of a case name to run a subset, and
 `AGENT_SUBPROCESS_FAKE_CLI` to reuse a fake CLI you built. The tests steer
 the core through `AGENT_SUBPROCESS_CORE_TEST_*` variables (see
-`core/crates/core/src/hooks.rs`). Only debug builds read them, so a release
+`src/core/crates/core/src/base/hooks.rs`). Only debug builds read them, so a release
 core ignores them.
 
 - To test a prebuilt release core, set `AGENT_SUBPROCESS_RELEASE_CORE` to it and run the conformance tests (`cargo test --release --test conformance`).
 - They then also run `release_core_ignores_test_hooks`, which sets hooks that would fail the run and expects a normal result.
 - The fault tests need a debug core.
-- `AGENT_SUBPROCESS_REPOSITORY` points a harness binary that runs away from its checkout at the `protocol/` files.
+- `AGENT_SUBPROCESS_REPOSITORY` points a harness binary that runs away from its checkout at the `src/protocol/` and `tests/conformance/` files.
 - The release smoke tests use both with the harness from the build job, on runners without Rust; see [release assets](ci-and-dependencies.md#release-assets).
 
 - Release automation tests use synthetic GitHub responses.
@@ -176,7 +177,7 @@ Use fake provider events for [Codex GUI sign-in](../guides/sign-in.md#codex-devi
 - Delay cleanup and trigger both actions on the same attempt. Verify
   one cancellation request and check that retry stays disabled until
   the attempt settles.
-- Use the existing [Python host auth tests](../../sdks/python/tests/test_host_auth.py)
+- Use the existing [Python host auth tests](../../tests/sdks/python/test_host_auth.py)
   as fixture references. `test_discovery_and_static_refusals` verifies that
   the guarded Codex `chatgpt` browser route returns `unsupported_setting`
   without launching the CLI.

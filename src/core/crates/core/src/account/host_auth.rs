@@ -1,0 +1,568 @@
+//! Dedicated host authentication operations for the installed provider.
+use crate::install::compat::{HelpCache, Installation};
+use crate::base::failure::{Error, Failure, Result};
+use crate::run::operation;
+use crate::system::process::{Stop, StopReason};
+use crate::wire::protocol::{self, Writer};
+use crate::providers::Provider;
+use serde_json::{Map, Value, json};
+use std::path::Path;
+use tokio::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Status,
+    SignIn,
+    SignOut,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::SignIn => "sign_in",
+            Self::SignOut => "sign_out",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    Browser,
+    Device,
+    Gui,
+    Terminal,
+}
+
+#[derive(Debug)]
+pub struct Identity {
+    id: String,
+    provider: Provider,
+    action: Action,
+}
+
+impl Identity {
+    pub(crate) fn parse(frame: Map<String, Value>) -> Option<Self> {
+        let id = frame.get("auth_id")?.as_str()?;
+        let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
+        let action = match frame.get("action")?.as_str()? {
+            "status" => Action::Status,
+            "sign_in" => Action::SignIn,
+            "sign_out" => Action::SignOut,
+            _ => return None,
+        };
+        protocol::is_wire_id(id).then(|| Self {
+            id: id.into(),
+            provider,
+            action,
+        })
+    }
+
+    fn envelope(&self) -> Value {
+        json!({"auth_id":self.id, "provider":self.provider.name(), "action":self.action.name()})
+    }
+}
+
+#[derive(Debug)]
+pub struct Request {
+    seconds: f64,
+    executable: Option<Vec<String>>,
+    method: Option<Method>,
+}
+
+impl Request {
+    pub(crate) fn parse(id: &Identity, frame: Map<String, Value>) -> Option<Self> {
+        let keys = [
+            "type",
+            "auth_id",
+            "provider",
+            "action",
+            "method",
+            "deadline_seconds",
+            "executable",
+        ];
+        if !frame.keys().all(|key| keys.contains(&key.as_str())) {
+            return None;
+        }
+        let method = match (id.action, frame.get("method")) {
+            (Action::SignIn, Some(value)) => Some(match value.as_str()? {
+                "browser" => Method::Browser,
+                "device" => Method::Device,
+                "gui" => Method::Gui,
+                "terminal" => Method::Terminal,
+                _ => return None,
+            }),
+            (Action::SignIn, None) | (_, Some(_)) => return None,
+            (_, None) => None,
+        };
+        Some(Self {
+            seconds: protocol::deadline(&frame).ok()?,
+            executable: protocol::executable(frame.get("executable")).ok()?,
+            method,
+        })
+    }
+}
+
+/// Sensitive progress has one encoder and no debug or generic serialization.
+pub(crate) enum Progress {
+    Started,
+    Browser(String),
+    Device(String, String),
+    Terminal,
+    Gui,
+}
+
+pub(crate) struct Event<'a> {
+    identity: &'a Identity,
+    writer: &'a Writer,
+    stop: &'a Stop,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl Event<'_> {
+    fn finish(&self, snapshot: Snapshot, cancellation: Option<&str>, error: Option<Failure>) {
+        if self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut result = self.identity.envelope();
+        result["status"] = json!(snapshot.status.name());
+        result["plan"] = json!(snapshot.plan);
+        result["cancellation"] = json!(cancellation);
+        set_outcome(&mut result, error);
+        self.writer.finish_auth(result);
+    }
+
+    fn emit(&self, progress: Progress, deadline: Instant) -> Result<()> {
+        if self.writer.auth_event(
+            self.identity.envelope(),
+            progress,
+            self.stop.clone(),
+            deadline,
+        ) {
+            return Ok(());
+        }
+        crate::system::process::check_deadline(deadline)?;
+        if self.stop.is_set() {
+            return Err(interruption(self.stop).into());
+        }
+        Err(Failure::new(
+            "auth_flow_failed",
+            "The sign-in challenge could not be delivered.",
+        )
+        .into())
+    }
+}
+
+impl Progress {
+    pub(crate) fn encode(self, mut envelope: Value, sequence: u64) -> Value {
+        let (kind, data) = match self {
+            Self::Terminal => ("terminal_started", json!({})),
+            Self::Gui => ("gui_started", json!({})),
+            Self::Started => ("started", json!({})),
+            Self::Browser(url) => ("browser_challenge", json!({"url":url})),
+            Self::Device(url, code) => ("device_challenge", json!({"url":url, "code":code})),
+        };
+        envelope["type"] = json!("auth_event");
+        envelope["kind"] = json!(kind);
+        envelope["data"] = data;
+        envelope["sequence"] = json!(sequence);
+        envelope
+    }
+
+    pub(crate) fn timeout_failure(&self) -> Failure {
+        auth_timeout(matches!(self, Self::Device(..)))
+    }
+
+    pub(crate) fn is_challenge(&self) -> bool {
+        !matches!(self, Self::Started | Self::Gui)
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    status: Status,
+    auth_source: Option<crate::account::auth::AuthSource>,
+    plan: Option<&'static str>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+enum Status {
+    Out,
+    Eligible,
+    Ineligible,
+    #[default]
+    Unknown,
+}
+
+impl Status {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Out => "signed_out",
+            Self::Eligible => "signed_in_eligible",
+            Self::Ineligible => "signed_in_ineligible",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+pub(crate) fn interruption(stop: &Stop) -> Failure {
+    match stop.reason() {
+        Some(StopReason::Invalid) => Failure::invalid_frame(),
+        _ => Failure::cancelled(),
+    }
+}
+
+fn auth_timeout(device: bool) -> Failure {
+    if device {
+        return Failure::new(
+            "timeout",
+            "The authentication operation exceeded its deadline. If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
+        );
+    }
+    Failure::timeout()
+}
+
+pub(crate) async fn run(
+    id: Identity,
+    request: Option<Request>,
+    writer: &Writer,
+    stop: &Stop,
+    start: Instant,
+) {
+    let events = Event {
+        identity: &id,
+        writer,
+        stop,
+        finished: std::sync::atomic::AtomicBool::new(false),
+    };
+    let mut snapshot = Snapshot::default();
+    let mut cancellation = None;
+    let device = id.provider == Provider::Codex
+        && request
+            .as_ref()
+            .is_some_and(|request| request.method == Some(Method::Device));
+    let gui = id.provider == Provider::Claude
+        && request
+            .as_ref()
+            .is_some_and(|request| request.method == Some(Method::Gui));
+    let deadline = request
+        .as_ref()
+        .map(|request| operation::deadline_after(request.seconds, start));
+    let result = match request {
+        Some(request) => {
+            let deadline = deadline.expect("parsed requests have a deadline");
+            match id.provider {
+                Provider::Codex => {
+                    codex::execute(
+                        &id,
+                        request,
+                        &events,
+                        deadline,
+                        &mut snapshot,
+                        &mut cancellation,
+                    )
+                    .await
+                }
+                Provider::Claude => {
+                    claude::execute(&id, request, &events, deadline, &mut snapshot).await
+                }
+            }
+        }
+        None => Err(Failure::invalid_frame().into()),
+    };
+    let error = finish_error(
+        result,
+        gui,
+        stop.reason(),
+        deadline.is_some_and(|end| Instant::now() >= end),
+    );
+    let error = error.map(|error| {
+        let error = if gui { error } else { legacy_failure(error) };
+        if device && error.code == "timeout" {
+            auth_timeout(true)
+        } else {
+            error
+        }
+    });
+    events.finish(snapshot, cancellation, error);
+}
+
+fn finish_error(
+    result: Result<()>,
+    gui: bool,
+    reason: Option<StopReason>,
+    expired: bool,
+) -> Option<Failure> {
+    match (result, reason) {
+        (Err(error), _) if gui && error.code() == Some("auth_cleanup_unsafe") => {
+            Some(error.into_failure())
+        }
+        (_, Some(reason)) if gui => Some(match reason {
+            StopReason::Invalid => Failure::invalid_frame(),
+            _ => Failure::cancelled(),
+        }),
+        (_, None) if gui && expired => Some(Failure::timeout()),
+        (_, Some(StopReason::Invalid)) => Some(Failure::invalid_frame()),
+        (Err(error), _) => Some(error.into_failure()),
+        (Ok(()), Some(_)) => Some(Failure::cancelled()),
+        (Ok(()), None) => None,
+    }
+}
+
+pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
+    result["outcome"] = json!(match error.as_ref().map(|error| error.code) {
+        None => "succeeded",
+        Some("cancelled") => "cancelled",
+        Some("timeout") => "timed_out",
+        _ => "failed",
+    });
+    result["error"] = error.map_or(Value::Null, |error| error.to_json());
+}
+
+mod claude;
+mod codex;
+
+fn minimum(provider: Provider) -> [u32; 3] {
+    match provider {
+        Provider::Claude => [2, 1, 351],
+        Provider::Codex => [0, 178, 0],
+    }
+}
+
+#[derive(Default)]
+struct Detection {
+    executable: Option<String>,
+    version: Option<String>,
+}
+
+impl Detection {
+    fn apply(self, info: &mut operation::ProviderInfo, error: Option<Error>) {
+        info.error = error.map(Error::into_failure);
+        info.executable = self.executable;
+        info.version = self.version;
+    }
+}
+
+/// Keep trying discovery candidates until one passes the version and operation probes.
+/// Retain the first detected candidate's facts if every candidate fails.
+async fn select<'a, T>(
+    provider: Provider,
+    executable: Option<&[String]>,
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+    detected: &mut Detection,
+    mut qualify: impl AsyncFnMut(Installation<'a>, Instant) -> Result<T>,
+) -> Result<T> {
+    let platform = operation::check_platform()?;
+    operation::check_executable(executable)?;
+    let candidates = if let Some(argv) = executable {
+        if argv.len() != 1 {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Authentication requires an executable without argument prefixes.",
+            )
+            .into());
+        }
+        vec![Path::new(&argv[0]).to_path_buf()]
+    } else {
+        crate::install::discovery::host_candidates(provider, platform)
+    };
+    let mut first = None;
+    for binary in candidates {
+        crate::system::process::check_deadline(deadline)?;
+        if stop.is_set() {
+            return Err(interruption(stop).into());
+        }
+        let candidate_deadline = if executable.is_some() {
+            deadline
+        } else {
+            deadline.min(Instant::now() + Duration::from_secs(5))
+        };
+        let mut facts = Detection::default();
+        let result = async {
+            let binary = crate::system::platform::resolve(&binary)?;
+            facts.executable = Some(binary.to_string_lossy().into_owned());
+            if platform == crate::system::platform::Platform::Win32
+                && !binary
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                return Err(Failure::new(
+                    "unsupported_setting",
+                    "Windows requires a native .exe provider launcher.",
+                )
+                .into());
+            }
+            let installation = Installation::new(
+                provider,
+                vec![binary.into_os_string()],
+                cwd,
+                stop,
+                candidate_deadline,
+                HelpCache::default(),
+            );
+            let (version, failure) = installation.auth_version(minimum(provider)).await?;
+            facts.version = version;
+            if let Some(failure) = failure {
+                return Err(failure.into());
+            }
+            qualify(installation, candidate_deadline).await
+        }
+        .await;
+        // A resolved launcher can still yield NotFound when its interpreter is missing.
+        let result = result.map_err(|error| {
+            if facts.executable.is_some()
+                && matches!(&error, Error::Os(os) if os.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Failure::new("provider_error", "The detected CLI could not be started.")
+                    .into();
+            }
+            error
+        });
+        match result {
+            Ok(value) => {
+                *detected = facts;
+                return Ok(value);
+            }
+            Err(error) if stop.is_set() || executable.is_some() => {
+                *detected = facts;
+                return Err(error);
+            }
+            Err(Error::Os(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                if first.is_none() {
+                    *detected = facts;
+                    first = Some(error);
+                }
+            }
+        }
+        // Never start another candidate while the preceding probe may still be alive.
+        crate::system::process::settle_orphans(deadline).await?;
+    }
+    Err(first.unwrap_or_else(|| {
+        Failure::new(
+            "cli_missing",
+            "Install the requested official provider CLI.",
+        )
+        .into()
+    }))
+}
+
+pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
+    let [a, b, c] = minimum(info.provider);
+    let code = info.error.as_ref().map(|error| error.code);
+    let reason = match code {
+        None => None,
+        Some("cli_missing") => Some("cli_missing"),
+        Some("cli_too_old") => Some("cli_too_old"),
+        Some("unsupported_setting") => Some("unsupported_setting"),
+        Some(_) => Some("auth_check_failed"),
+    };
+    json!({"auth": {
+        "reason": reason,
+        "minimum_version": format!("{a}.{b}.{c}"),
+    }, "gui_sign_in": {"reason": info.gui_sign_in_reason}})
+}
+
+pub(crate) fn legacy_failure(error: Failure) -> Failure {
+    if matches!(error.code, "cli_too_old" | "auth_check_failed") {
+        Failure::new("unsupported_setting", error.message)
+    } else {
+        error
+    }
+}
+
+pub(crate) async fn inventory(
+    sign_in: bool,
+    gui_facts: bool,
+    info: &mut operation::ProviderInfo,
+    executable: Option<&[String]>,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    match info.provider {
+        Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
+        Provider::Claude => {
+            claude::inventory(sign_in, gui_facts, info, executable, stop, deadline).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_auth_cleanup_protocol_and_cancel_win_in_order() {
+        for (error, stop, expired, expected) in [
+            (
+                "auth_cleanup_unsafe",
+                Some(StopReason::Invalid),
+                true,
+                "auth_cleanup_unsafe",
+            ),
+            (
+                "auth_cleanup_unsafe",
+                Some(StopReason::Cancel),
+                true,
+                "auth_cleanup_unsafe",
+            ),
+            (
+                "auth_flow_failed",
+                Some(StopReason::Invalid),
+                true,
+                "invalid_request",
+            ),
+            (
+                "auth_flow_failed",
+                Some(StopReason::Cancel),
+                true,
+                "cancelled",
+            ),
+            (
+                "auth_check_failed",
+                Some(StopReason::Eof),
+                false,
+                "cancelled",
+            ),
+            ("subscription_required", None, true, "timeout"),
+            ("cli_too_old", None, false, "cli_too_old"),
+        ] {
+            let failure = finish_error(
+                Err(Failure::new(error, "synthetic").into()),
+                true,
+                stop,
+                expired,
+            );
+            assert_eq!(failure.unwrap().code, expected);
+        }
+        assert!(finish_error(Ok(()), true, None, false).is_none());
+    }
+
+    #[test]
+    fn auth_inventory_facts_require_an_explicit_auth_opt_in() {
+        for (fields, expected) in [
+            (r#","operation":"auth""#, Some(false)),
+            (
+                r#","operation":"auth","operation_facts_v1":true"#,
+                Some(true),
+            ),
+            (r#","operation":"run","operation_facts_v1":true"#, None),
+            (r#","operation":"auth","operation_facts_v1":"true""#, None),
+        ] {
+            let frame = format!(
+                r#"{{"type":"list_providers","include_usage":false,"deadline_seconds":1{fields}}}"#
+            );
+            let actual = match protocol::parse_frame(frame.as_bytes(), true) {
+                protocol::Inbound::Inventory(request) => Some(request.operation_facts_v1),
+                protocol::Inbound::InvalidInventory => None,
+                frame => panic!("unexpected inventory frame: {frame:?}"),
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+}

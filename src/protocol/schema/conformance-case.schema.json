@@ -1,0 +1,1299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/conformance-case.schema.json",
+  "title": "Conformance case",
+  "description": "One scenario every SDK and the core must reproduce. See docs/protocol/conformance.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "description",
+    "operation",
+    "request",
+    "expect"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tags": {
+      "description": "Platform limits. A runner skips a case whose tags exclude its host.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "posix_only",
+          "windows_only",
+          "macos_only",
+          "linux_only",
+          "non_macos"
+        ]
+      }
+    },
+    "run_evidence": {
+      "description": "Run this case only when every condition matches src/protocol/run-evidence.json for the runner's OS. Use tags for inherent platform limits. A remedy condition describes the alternative route, not the refused request.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["feature", "provider", "permissions", "retention", "present"],
+        "properties": {
+          "feature": {"enum": ["output_schema", "reports", "answer_deltas"]},
+          "provider": {"enum": ["claude", "codex"]},
+          "permissions": {"enum": ["prompt_only", "workspace_read"]},
+          "retention": {"enum": ["ephemeral", "persistent", "resume"]},
+          "present": {"type": "boolean"}
+        }
+      }
+    },
+    "requires": {
+      "description": "Opt-in features the case needs (docs/protocol/versioning.md). The Rust harness skips a case whose features its build does not ship (tests/conformance/core-features.json); an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/feature"
+      }
+    },
+    "operation": {
+      "enum": [
+        "run",
+        "list_providers",
+        "discover",
+        "session",
+        "frames"
+      ]
+    },
+    "setup": {
+      "$ref": "#/$defs/setup"
+    },
+    "request": {
+      "type": "object"
+    },
+    "control": {
+      "$ref": "#/$defs/control"
+    },
+    "fake": {
+      "description": "One fake-cli scenario per provider. A provider without one gets a missing absolute executable.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codex": {
+          "$ref": "fake-cli-scenario.schema.json"
+        },
+        "claude": {
+          "$ref": "fake-cli-scenario.schema.json"
+        }
+      }
+    },
+    "expect": {
+      "type": "object"
+    },
+    "script": {
+      "description": "session only: the steps the runner performs (docs/protocol/session-cases.md).",
+      "$ref": "session-case.schema.json#/$defs/script"
+    },
+    "adapter": {
+      "description": "session and frames cases of the debug seam (requires x_test_interactive, never interactive): the scripted adapter that stands in for the provider CLI, handed to the debug core as docs/protocol/session-cases.md describes.",
+      "$ref": "session-case.schema.json#/$defs/adapter"
+    }
+  },
+  "allOf": [
+    {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["answer_deltas"], "properties": {"answer_deltas": {"const": true}}}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "answer_deltas"}}}}
+    },
+    {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["run_usage"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "run_usage"}}}}
+    },
+    {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["max_turns"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "max_turns"}}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "run"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "request": {
+            "$ref": "#/$defs/run_request"
+          },
+          "expect": {
+            "$ref": "#/$defs/run_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "list_providers"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "control"
+          ]
+        },
+        "properties": {
+          "request": {
+            "$ref": "#/$defs/inventory_request"
+          },
+          "expect": {
+            "$ref": "#/$defs/inventory_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "discover"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "control"
+              ]
+            },
+            {
+              "required": [
+                "fake"
+              ]
+            },
+            {
+              "required": [
+                "setup"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "request": {
+            "$ref": "#/$defs/discover_request"
+          },
+          "expect": {
+            "$ref": "#/$defs/discover_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "session"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires",
+          "script"
+        ],
+        "not": {
+          "required": [
+            "control"
+          ]
+        },
+        "properties": {
+          "requires": {
+            "contains": {
+              "enum": [
+                "interactive",
+                "x_test_interactive"
+              ]
+            }
+          },
+          "request": {
+            "$ref": "session-case.schema.json#/$defs/session_request"
+          },
+          "expect": {
+            "$ref": "session-case.schema.json#/$defs/session_expect"
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "script"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "frames"
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "control"
+              ]
+            },
+            {
+              "required": [
+                "setup"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "request": {
+            "$ref": "session-case.schema.json#/$defs/frames_request"
+          },
+          "expect": {
+            "$ref": "session-case.schema.json#/$defs/frames_expect"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "adapter"
+        ]
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "x_test_interactive"
+            },
+            "not": {
+              "contains": {
+                "const": "interactive"
+              }
+            }
+          },
+          "operation": {
+            "enum": [
+              "session",
+              "frames"
+            ]
+          }
+        },
+        "not": {
+          "required": [
+            "fake"
+          ]
+        }
+      }
+    },
+    {
+      "$comment": "A raw seam case drives the session loop: its operation frame is open_session, never a run.",
+      "if": {
+        "required": [
+          "adapter"
+        ],
+        "properties": {
+          "operation": {
+            "const": "frames"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "request": {
+            "properties": {
+              "frames": {
+                "prefixItems": [
+                  {
+                    "properties": {
+                      "type": {
+                        "const": "open_session"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "output_schema"
+                ]
+              },
+              {
+                "required": [
+                  "output_schema_json"
+                ]
+              },
+              {
+                "required": ["output_schema_members"]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "output_schema"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "session"
+                ]
+              },
+              {
+                "required": [
+                  "resume_session_id"
+                ]
+              }
+            ]
+          },
+          "operation": {"const": "run"}
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "session"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["request"],
+        "properties": {
+          "operation": {"const": "session"},
+          "request": {
+            "required": ["session"],
+            "properties": {"session": {"const": "ephemeral"}}
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "requires": {"contains": {"const": "interactive_ephemeral"}}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "required": [
+                  "reports"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "const": "reports"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "requires"
+        ],
+        "properties": {
+          "requires": {
+            "contains": {
+              "enum": ["x_test_interactive", "x_test_interactive_control"]
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "adapter"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "observed_path": {
+      "description": "What each path_executables entry recorded, by position.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/observed_provider"
+      }
+    },
+    "provider": {
+      "enum": [
+        "codex",
+        "claude"
+      ]
+    },
+    "strings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "setup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "description": "Whether the run's working directory exists. Defaults to present.",
+          "enum": [
+            "present",
+            "missing"
+          ]
+        },
+        "resume_store": {
+          "description": "A resume fixture that reaches the session store. Codex requires a debug scratch profile on Windows.",
+          "type": "boolean"
+        },
+        "codex_config_in_parent": {
+          "description": "Create a .codex directory in the workspace's parent.",
+          "type": "boolean"
+        },
+        "host_env": {
+          "description": "Variables added to the SDK host's environment for the case.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "path_executables": {
+          "description": "Run without an executable override. Each entry becomes one directory on PATH, in order, holding the provider binary: a copy of the fake CLI with a sidecar scenario, an unusable file, or (batch_shim) only a Windows batch file named after the provider. HOME and the install roots point into the case directory.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "provider",
+            "entries"
+          ],
+          "properties": {
+            "provider": {
+              "$ref": "#/$defs/provider"
+            },
+            "entries": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  {
+                    "description": "A launcher whose start fails with this error.",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "launch_error"
+                    ],
+                    "properties": {
+                      "launch_error": {
+                        "enum": [
+                          "permission_denied",
+                          "cli_missing"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "description": "Only <provider>.cmd, a batch file that would leave the shell marker if anything ran it. Discovery launches native programs only, so the entry offers no candidate.",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "batch_shim"
+                    ],
+                    "properties": {
+                      "batch_shim": {
+                        "const": true
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "unusable"
+                    ],
+                    "properties": {
+                      "unusable": {
+                        "const": true
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "scenario"
+                    ],
+                    "properties": {
+                      "scenario": {
+                        "$ref": "fake-cli-scenario.schema.json"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "control": {
+      "description": "How the runner consumes the run. Defaults to streaming every event.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "consume": {
+          "description": "stream reads events while the run is live; after_result waits for the result first.",
+          "enum": [
+            "stream",
+            "after_result"
+          ]
+        },
+        "cancel_after_events": {
+          "description": "Cancel explicitly after reading this many events.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "leave_after_events": {
+          "description": "Leave the session scope (context manager, using or finally block) after this many events.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "run_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "not": {
+        "anyOf": [
+          {"required": ["output_schema", "output_schema_json"]},
+          {"required": ["output_schema", "output_schema_members"]},
+          {"required": ["output_schema_json", "output_schema_members"]}
+        ]
+      },
+      "required": [
+        "provider",
+        "prompt"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/provider"
+        },
+        "prompt": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "text"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "description": "Written to a file in the workspace and loaded with the SDK's prompt file API.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file"
+              ],
+              "properties": {
+                "file": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "permissions": {
+          "enum": [
+            "prompt_only",
+            "workspace_read",
+            "app_tools"
+          ]
+        },
+        "deadline_seconds": {
+          "description": "Defaults to 10. Invalid values test request validation.",
+          "type": "number"
+        },
+        "output_schema": {
+          "description": "Opt-in output_schema: a JSON Schema for the final object.",
+          "type": "object"
+        },
+        "output_schema_json": {
+          "$ref": "#/$defs/output_schema_json"
+        },
+        "output_schema_members": {
+          "description": "Rust wire runner only. A literal JSON object containing only output_schema members, including repetitions and escaped spellings. The runner inserts those members into its own attributable run frame.",
+          "type": "string",
+          "pattern": "^[^\\r\\n]+$"
+        },
+        "session": {
+          "description": "Opt-in session.",
+          "enum": [
+            "ephemeral",
+            "persistent"
+          ]
+        },
+        "resume_session_id": {
+          "description": "Opt-in session: the provider session to resume. null is sent as is, to test its refusal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
+        "run_usage": {"$ref": "run.schema.json#/properties/run_usage"},
+        "max_turns": {"$ref": "run.schema.json#/properties/max_turns"},
+        "max_used_percent": {"$ref": "run.schema.json#/properties/max_used_percent"},
+        "on_unavailable": {"$ref": "run.schema.json#/properties/on_unavailable"},
+        "images": {"$ref": "run.schema.json#/properties/images"},
+        "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
+        "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
+        "system_prompt": {"$ref": "run.schema.json#/properties/system_prompt"},
+        "native_tools": {"type": "array", "items": {"type": "string"}},
+        "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
+        "reports": {
+          "description": "Opt-in reports: the report types the run may send.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reports"
+          ],
+          "properties": {
+            "reports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "fields"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "enum": [
+                        "string",
+                        "number",
+                        "integer",
+                        "boolean"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "event_match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "started",
+            "activity",
+            "answer_delta",
+            "answer_snapshot",
+            "finished",
+            "report",
+            "usage",
+            "tool_inventory",
+            "app_tool"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "activity": {
+          "type": "string"
+        },
+        "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+        "tool_inventory": {"$ref": "common.schema.json#/$defs/tool_inventory"},
+        "app_tool": {"$ref": "common.schema.json#/$defs/app_tool"},
+        "report": {
+          "description": "A report event's report: its name and typed fields.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "fields"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "fields": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "event_matches": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/event_match"
+      }
+    },
+    "error_match": {
+      "allOf": [
+        {"$ref": "#/$defs/run_error_match"},
+        {"properties": {"code": {"$ref": "common.schema.json#/$defs/error_code"}}}
+      ]
+    },
+    "run_error_match": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "$ref": "common.schema.json#/$defs/run_error_code"
+            },
+            "tool": {"type": "string"},
+            "reason": {"type": "string"},
+            "remedy": {"type": "string"},
+            "resets_at": {"type": "string"},
+            "message": {"type": "string"},
+            "message_contains": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "optional_string": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "observed": {
+      "description": "What each provider's fake CLI recorded.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codex": {
+          "$ref": "#/$defs/observed_provider"
+        },
+        "claude": {
+          "$ref": "#/$defs/observed_provider"
+        }
+      }
+    },
+    "observed_provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invocations": {
+          "description": "Invocation kinds in launch order.",
+          "type": "array",
+          "items": {
+            "enum": [
+              "version",
+              "help",
+              "account",
+              "usage",
+              "run",
+              "session"
+            ]
+          }
+        },
+        "env": {
+          "description": "Variables every invocation must see, null meaning absent. Each name must be listed in the scenario's record_env.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/optional_string"
+          }
+        },
+        "run_cwd": {
+          "description": "The run invocation's working directory.",
+          "const": "workspace"
+        },
+        "run_stdin": {
+          "type": "string"
+        },
+        "usage_requested": {
+          "type": "boolean"
+        },
+        "control_eof": {
+          "description": "The account or usage probe saw stdin close after its last answer.",
+          "type": "boolean"
+        },
+        "recorded_file": {
+          "description": "What the run invocation recorded for its scenario's record_file_arg.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "not": {"required": ["json", "json_text"]},
+          "properties": {
+            "json": {
+              "description": "The file's content, parsed as JSON, equals this value."
+            },
+            "json_text": {
+              "description": "The file's content, compared to this literal JSON as exact typed values.",
+              "type": "string"
+            },
+            "absent_after": {
+              "description": "The recorded path no longer exists when the run has finished.",
+              "const": true
+            }
+          }
+        }
+      }
+    },
+    "output_schema_json": {
+      "description": "A literal JSON Schema object. The wire runner inserts the original token text and the SDK runners decode it with exact JSON numbers.",
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[^\\r\\n]+$"
+    },
+    "structured_output_json": {
+      "description": "The expected structured_output as a literal JSON object, compared as exact typed values. Fixture null requires an absent wire member or None in a public result.",
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "pattern": "^[ \\t\\r\\n]*\\{"}
+      ]
+    },
+    "redacted": {
+      "description": "Strings that must not appear in any public event, result or provider entry.",
+      "$ref": "#/$defs/strings"
+    },
+    "run_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result"
+      ],
+      "properties": {
+        "events": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kinds": {
+              "description": "The exact kind sequence, finished included.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/event_match/properties/kind"
+              }
+            },
+            "head": {
+              "$ref": "#/$defs/event_matches"
+            },
+            "tail": {
+              "$ref": "#/$defs/event_matches"
+            },
+            "texts": {
+              "description": "Text of every event that carries text, in order.",
+              "$ref": "#/$defs/strings"
+            },
+            "contains_kinds": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/event_match/properties/kind"
+              }
+            },
+            "min_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_count": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "not": {"required": ["structured_output", "structured_output_json"]},
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "$ref": "common.schema.json#/$defs/run_status"
+            },
+            "error": {
+              "$ref": "#/$defs/run_error_match"
+            },
+            "text": {
+              "$ref": "#/$defs/optional_string"
+            },
+            "native_session_id": {
+              "$ref": "#/$defs/optional_string"
+            },
+            "actual_model": {
+              "$ref": "#/$defs/optional_string"
+            },
+            "usage": {
+              "$ref": "common.schema.json#/$defs/usage"
+            },
+            "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+            "auth_source": {"enum": ["subscription", "api_key", null]},
+            "tool_inventory": {"anyOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/tool_inventory"}]},
+            "structured_output": {
+              "description": "Opt-in output_schema: the provider-validated object, or null.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "structured_output_json": {
+              "$ref": "#/$defs/structured_output_json"
+            }
+          }
+        },
+        "redacted": {
+          "$ref": "#/$defs/redacted"
+        },
+        "observed": {
+          "$ref": "#/$defs/observed"
+        },
+        "released_locks": {
+          "description": "Lock files, relative to the scenario directory, that no process may hold once the run is over.",
+          "$ref": "#/$defs/strings"
+        },
+        "observed_path": {
+          "$ref": "#/$defs/observed_path"
+        }
+      }
+    },
+    "inventory_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "operation": {"type": "string", "pattern": "^(run|interactive)$"},
+        "include_usage": {
+          "type": "boolean"
+        },
+        "deadline_seconds": {
+          "type": "number"
+        }
+      }
+    },
+    "provider_match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/provider"
+        },
+        "executable": {
+          "description": "fake means the resolved fake-cli path, path-N the copy in that path_executables entry.",
+          "oneOf": [
+            {
+              "const": "fake"
+            },
+            {
+              "type": "string",
+              "pattern": "^path-[0-9]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/optional_string"
+        },
+        "compatible": {
+          "type": "boolean"
+        },
+        "features": {
+          "$ref": "#/$defs/strings"
+        },
+        "auth_source": {"enum": ["subscription", "api_key", null]},
+        "auth_status": {
+          "enum": [
+            "signed_in",
+            "signed_out",
+            "subscription_required",
+            "unknown"
+          ]
+        },
+        "plan": {
+          "$ref": "#/$defs/optional_string"
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/rate_limit_window"
+          }
+        },
+        "usage_status": {
+          "enum": [
+            "not_requested",
+            "available",
+            "unavailable"
+          ]
+        },
+        "error": {
+          "$ref": "#/$defs/error_match"
+        }
+      }
+    },
+    "inventory_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "providers"
+      ],
+      "properties": {
+        "providers": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/provider_match",
+              "properties": {
+                "provider": {
+                  "const": "codex"
+                }
+              }
+            },
+            {
+              "$ref": "#/$defs/provider_match",
+              "properties": {
+                "provider": {
+                  "const": "claude"
+                }
+              }
+            }
+          ]
+        },
+        "redacted": {
+          "$ref": "#/$defs/redacted"
+        },
+        "observed": {
+          "$ref": "#/$defs/observed"
+        },
+        "observed_path": {
+          "$ref": "#/$defs/observed_path"
+        }
+      }
+    },
+    "discover_request": {
+      "description": "Simulated host for the discovery search order. {root} in values is the case's temporary directory.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "platform"
+      ],
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/provider"
+        },
+        "platform": {
+          "enum": [
+            "darwin",
+            "linux",
+            "win32"
+          ]
+        },
+        "machine": {
+          "description": "Defaults to x64.",
+          "enum": [
+            "x64",
+            "arm64"
+          ]
+        },
+        "env": {
+          "description": "The trusted discovery environment. A list value joins with the host path separator.",
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/strings"
+              }
+            ]
+          }
+        },
+        "files": {
+          "description": "Executable files to create, relative to {root}.",
+          "$ref": "#/$defs/strings"
+        },
+        "directories": {
+          "description": "Empty directories to create, relative to {root}.",
+          "$ref": "#/$defs/strings"
+        },
+        "symlinks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "target"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "system_bin_dirs": {
+          "description": "Replaces the platform's fixed system directories. Defaults to none.",
+          "$ref": "#/$defs/strings"
+        }
+      }
+    },
+    "discover_expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidates"
+      ],
+      "properties": {
+        "candidates": {
+          "description": "Resolved candidates in search order, relative to {root}.",
+          "$ref": "#/$defs/strings"
+        }
+      }
+    },
+    "feature": {
+      "enum": [
+        "auth",
+        "claude_gui_auth",
+        "operation_facts_v1",
+        "install_cli",
+        "cli_update",
+        "windows_install",
+        "run_user_cli",
+        "run_usage",
+        "turn_usage",
+        "max_turns",
+        "usage_headroom",
+        "image_input",
+        "session",
+        "interactive",
+        "interactive_event_credit",
+        "interactive_permission_modes",
+        "interactive_ephemeral",
+        "interactive_app_tools",
+        "agent_approvals",
+        "app_tools_multi_server",
+        "app_tools_system_prompt",
+        "output_schema",
+        "reports",
+        "answer_deltas",
+        "workspace_trust",
+        "approval_policy",
+        "native_tools",
+        "image_generation",
+        "tool_inventory",
+        "app_tools",
+        "auth_source",
+        "model_catalog",
+        "codex_model_aliases",
+        "x_test_interactive",
+        "x_test_interactive_control"
+      ],
+      "description": "Wire features of hello.features. The x_test_interactive and x_test_interactive_control features belong to the debug seam (docs/protocol/runner-contract.md#feature-vocabulary)."
+    }
+  }
+}

@@ -88,13 +88,13 @@ fixtures exercise the boundary in `dispatch_reattests_policy_installation_and_wr
 `scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
 `cancellation_separates_readback_from_cleanup` and
 `cleanup_cancellation_keeps_verified_write_and_teardown`.
-[Rust trust fixtures](../../core/crates/core/src/trust/tests.rs)
+[Rust trust fixtures](../../src/core/crates/core/src/account/trust/tests.rs)
 
 The refusal and preview fixtures check that trust stays at its prior
 state in
 `test_native_codex_whole_layer_preview_grant_revoke_and_inverse` and
 `test_native_claude_lossless_edit_refusals_and_no_change`.
-[Python trust fixtures](../../sdks/python/tests/test_workspace_trust.py)
+[Python trust fixtures](../../tests/sdks/python/test_workspace_trust.py)
 
 ### Follow-up trust checks (2026-12-18)
 

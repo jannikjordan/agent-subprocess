@@ -66,8 +66,8 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
 ## Release assets
 
 - **Build artifacts** (`.github/workflows/build-artifacts.yml`) is a reusable workflow with no trigger of its own.
-- **Release checks** calls it for every PR into `main` and for PRs into `dev` whose changes set `packaging` in `scripts/ci_changes.py`.
-- The flag covers `.github/`, the classifier, packaging scripts, `core/Cargo.*`, and SDK packaging files.
+- **Release checks** calls it for every PR into `main` and for PRs into `dev` whose changes set `packaging` in `scripts/ci/ci_changes.py`.
+- The flag covers `.github/`, the classifier, packaging scripts, `src/core/Cargo.*`, and SDK packaging files.
 - A failed classification fails the verdict.
 - **Publish release** calls it before it publishes:
 
@@ -76,7 +76,7 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
 
    | Staging check | Required behavior |
    | --- | --- |
-   | `scripts/package.py stage` | Check core format, architecture, minimum macOS version, static linking, absence of test hook text and refusal of command line before `hello`. |
+   | `scripts/release/package.py stage` | Check core format, architecture, minimum macOS version, static linking, absence of test hook text and refusal of command line before `hello`. |
    | macOS and Linux | Hide fixed provider discovery roots. |
    | Linux (PRoot required) | Verify fake `/usr/local/bin/codex` is visible in the control filesystem and absent in the filesystem running the core. |
    | Linux fake CLI | Verify static linking and a normal `--version` invocation records itself in that filesystem before launching the core. |
@@ -91,13 +91,13 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
    | Usage | Linux staging in CI only |
    | License | [GPL-2.0-or-later](https://github.com/proot-me/proot/blob/v5.5.0/README.rst#license) |
 
-2. Build the sdist with the pinned setuptools in `scripts/build-requirements.txt`.
-   Repack the pure wheel once per target with core and platform tags using `scripts/package.py wheels`.
-   - `sdks/python/MANIFEST.in` excludes repository tests from the sdist.
-   - `scripts/package.py check-sdist` installs the sdist in a fresh venv and checks that it fails with `core_error`.
+2. Build the sdist with the pinned setuptools in `scripts/release/build-requirements.txt`.
+   Repack the pure wheel once per target with core and platform tags using `scripts/release/package.py wheels`.
+   - `src/sdks/python/MANIFEST.in` excludes repository tests from the sdist.
+   - `scripts/release/package.py check-sdist` installs the sdist in a fresh venv and checks that it fails with `core_error`.
 
 3. On a clean runner of each OS and architecture, remove the preinstalled Rust toolchain.
-   Install the matching wheel from the built files into a fresh venv and run `scripts/package.py smoke`.
+   Install the matching wheel from the built files into a fresh venv and run `scripts/release/package.py smoke`.
    - Run library and example suites, then conformance against the installed core.
    - Deselect cases needing a debug core and list them by name.
    - Release conformance must skip exactly the cases recorded in `release-skips.txt` by `cargo test --release` on the build runner. Missing record fails smoke.
@@ -105,7 +105,7 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
    - Linux jobs also install the wheel and launch the core in a glibc 2.17 (`manylinux2014`) and an Alpine (musl) container.
 
 **Publish release** collects the five cores, five wheels and the sdist with
-`scripts/package.py assets`, writes `SHA256SUMS`, and `scripts/release.py`
+`scripts/release/package.py assets`, writes `SHA256SUMS`, and `scripts/release/release.py`
 requires exactly that set for the version and checks every file against it
 before the upload.
 
@@ -113,8 +113,8 @@ before the upload.
 
 - The pinned setuptools 84.2.1 is covered by [CVE-2026-145817](https://osv.dev/vulnerability/CVE-2026-145817): exclusion patterns can miss file names that differ in Unicode normalization.
 - It lists every release up to 84.2.1, and no later release existed on 2026-12-08.
-- It does not apply to this build: `sdks/python/pyproject.toml` sets no `exclude` or `exclude-package-data` patterns, and the one `sdks/python/MANIFEST.in` rule and all package file names are ASCII.
-- Bump the pin in `sdks/python/pyproject.toml` and `scripts/build-requirements.txt` once a fixed release exists, and check this again before adding an exclusion pattern.
+- It does not apply to this build: `src/sdks/python/pyproject.toml` sets no `exclude` or `exclude-package-data` patterns, and the one `src/sdks/python/MANIFEST.in` rule and all package file names are ASCII.
+- Bump the pin in `src/sdks/python/pyproject.toml` and `scripts/release/build-requirements.txt` once a fixed release exists, and check this again before adding an exclusion pattern.
 
 | Target | Runner |
 | --- | --- |
@@ -126,14 +126,14 @@ before the upload.
 
 ## Dependency updates
 
-Dependabot (`.github/dependabot.yml`) checks Cargo (`core/`), the Python
-build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
+Dependabot (`.github/dependabot.yml`) checks Cargo (`src/core/`), the Python
+build backend (`src/sdks/python`, `scripts/release`) and GitHub Actions every week.
 
 | Update | Target and grouping |
 | --- | --- |
 | Minor and patch versions | `dev`, one pull request per ecosystem |
 | Major versions | `dev`, one pull request per update |
-| setuptools pin | `sdks/python/pyproject.toml` and `scripts/build-requirements.txt` always update together, majors included |
+| setuptools pin | `src/sdks/python/pyproject.toml` and `scripts/release/build-requirements.txt` always update together, majors included |
 
 - Security updates target `main`, the default branch, by GitHub design.
 
@@ -206,6 +206,6 @@ After preparation, a job keyed to the sync PR recreates the expected child of th
 
 ## Dependency advisories
 
-- The `OSV scan` workflow scans `core/Cargo.lock` and
-  `scripts/build-requirements.txt` against osv.dev every day. A finding fails
+- The `OSV scan` workflow scans `src/core/Cargo.lock` and
+  `scripts/release/build-requirements.txt` against osv.dev every day. A finding fails
   the run and appears under code scanning.

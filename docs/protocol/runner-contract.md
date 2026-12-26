@@ -9,9 +9,9 @@ Use the same feature and timing contract in each language SDK.
 
 ## Feature vocabulary
 
-- The [case schema](../../protocol/schema/conformance-case.schema.json) defines
+- The [case schema](../../src/protocol/schema/conformance-case.schema.json) defines
   the feature names allowed in `requires`. The
-  [core feature manifest](../../protocol/conformance/core-features.json) lists
+  [core feature manifest](../../tests/conformance/core-features.json) lists
   the `hello.features` expected from release and debug builds.
 - Provider inventory flags never appear in `requires`.
   - `interactive_auto_review` and `interactive_full_access` indicate verified modes for
@@ -20,7 +20,7 @@ Use the same feature and timing contract in each language SDK.
     either mode.
   - [Core feature negotiation](versioning.md#versioning)
 - A runner keeps one supported set, read from
-  `sdks/<sdk>/supported-features.json`, with the features available in the
+  `src/sdks/<sdk>/supported-features.json`, with the features available in the
   SDK's public API. A case whose `requires` is
   not a subset is `FEATURE_SKIPPED` and named.
 - Test-only features start with `x_test_`.
@@ -31,7 +31,7 @@ Use the same feature and timing contract in each language SDK.
   - Against a release core such a case is not a feature skip: it needs the debug core,
     like a hook case, and joins the release skip set ([release rule](runners.md#release-eligibility)), so a
     strict release comparison still admits no feature skip of a production feature.
-- [`protocol/conformance/core-features.json`](../../protocol/conformance/core-features.json) lists the features each core build (`release`, `debug`) must advertise,
+- [`tests/conformance/core-features.json`](../../tests/conformance/core-features.json) lists the features each core build (`release`, `debug`) must advertise,
   and in `debug_only` the test seam features no release build lists.
   - Runners check the core under test against it and skip by it, never by the core's own
     `hello.features`, so a core that stops listing a shipped feature fails instead of
@@ -80,8 +80,8 @@ runners adapt the case's `reports.reports` array to the SDK's public types.
 
 ## Runner constants
 
-- [`protocol/conformance/runner.json`](../../protocol/conformance/runner.json), schema
-  [`runner.schema.json`](../../protocol/schema/runner.schema.json), holds the values
+- [`tests/conformance/runner.json`](../../tests/conformance/runner.json), schema
+  [`runner.schema.json`](../../src/protocol/schema/runner.schema.json), holds the values
   every runner reads instead of copying: `slack_seconds`, `epsilon_seconds`,
   `reap_bound_seconds`, `close_bound_seconds`, `run_deadline_seconds`,
   `inventory_deadline_seconds`, `discovery_roots`, `trace_names` and

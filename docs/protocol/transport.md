@@ -54,6 +54,35 @@ rows guard against SDK defects and protect the provider processes.
 - Unknown members remain ignored.
 - The Python encoder never emits repeated run members.
 
+## Starting the core
+
+On macOS and Linux the core calls `setsid` when it starts. An SDK can therefore start it
+as a plain child, and no provider can open the host's terminal.
+
+If the core already leads a process group or session, the call has no effect:
+
+| How the SDK starts the core | Result |
+| --- | --- |
+| Plain child | The core leaves the host's session and terminal |
+| In a new session | Same result |
+| Only in a new process group, also through a launcher | ⚠️ The core and its providers keep the host's session and terminal |
+
+- Until the core has made this call it is still in the host's process group, so a terminal
+  Ctrl-C can end it.
+- The call is done before `hello`, and no provider has started by then.
+- A core that cannot leave the host's session for any other reason exits before `hello`.
+
+### Keep the terminal for sign-in
+
+Terminal sign-in and the auth inventory need the caller's session. An SDK that starts the
+core as a plain child sets `AGENT_SUBPROCESS_CORE_INHERIT_TERMINAL=1` in the core's
+environment for these two operations. The core then leaves only the host's process group.
+
+- ⚠️ For every other operation the SDK removes the variable from the core's environment.
+  A value set in the host would give providers the terminal.
+- The variable is internal to SDKs: `env_passthrough` refuses it and no provider receives it.
+- Windows ignores it.
+
 ## Handshake
 
 The SDK sends nothing until it has read and checked `hello`. The handshake

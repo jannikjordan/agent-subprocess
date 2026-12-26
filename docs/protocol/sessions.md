@@ -24,14 +24,14 @@ A peer advertising `interactive_event_credit` also supports the optional
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| SDK to core | commands | [session-command](../../protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
-| SDK to core | `cancel` | [cancel](../../protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
-| core to SDK | `session_event` | [session-event](../../protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
-| core to SDK, last | `finished` | [finished](../../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](inventory.md#provider-inventory) |
+| SDK to core | commands | [session-command](../../src/protocol/schema/session-command.schema.json) | `command_id` and the command's fields |
+| SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | Drains like `close`, without a `command_result` |
+| core to SDK | `session_event` | [session-event](../../src/protocol/schema/session-event.schema.json) | `session_ref`, `provider`, `sequence`, `kind`, `turn_id`, `data` |
+| core to SDK, last | `finished` | [finished](../../src/protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](inventory.md#provider-inventory) |
 
 ### Open session request
 
-Use the [open-session schema](../../protocol/schema/open-session.schema.json).
+Use the [open-session schema](../../src/protocol/schema/open-session.schema.json).
 
 | Field group | Members |
 | --- | --- |
@@ -46,7 +46,7 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 ### Example session
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.17.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.18.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -78,9 +78,9 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 - With `user_cli`, missing or false `workspace_trusted` returns `invalid_request`.
 - A `resume_session_id` that isn't a lowercase canonical UUID, a missing working
   directory or a reserved name in `env_passthrough` also returns `invalid_request`.
-- The core reserves its telemetry variables and
-  `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`.
-- The core excludes `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` from the child environment.
+- The core reserves its telemetry variables, `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`
+  and its own [terminal variable](transport.md#keep-the-terminal-for-sign-in).
+- The core excludes the last two from the child environment.
 - Unknown or unavailable approval modes and a provider without interactive support
   return `unsupported_setting`.
 - Another library writer on the same native session returns `session_busy`.

@@ -1,2 +1,0 @@
-# The repository tests need protocol/, scripts/ and the fake CLI.
-prune tests

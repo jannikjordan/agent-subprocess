@@ -26,7 +26,7 @@ See the [example session](sessions.md#example-session) for real event frames in 
 - Frame limits apply to identifiers, paths, titles and messages.
 - The core caps a `guardian_warning` notice's `message` at 4096 UTF-8 bytes.
 - The aggregate cap sums the UTF-8 bytes of the JSON values listed in `x-tool-data` in
-  the [session event schema](../../protocol/schema/session-event.schema.json).
+  the [session event schema](../../src/protocol/schema/session-event.schema.json).
 - Count JSON syntax inside each value and omit its enclosing member name and surrounding
   whitespace.
 - Structured values count in full without a separate nesting limit.
@@ -53,7 +53,7 @@ See the [example session](sessions.md#example-session) for real event frames in 
 | `turn_finished` | no | `outcome`, `error`, `next_mode` |
 
 The droppable set is the schema annotation `x-droppable`; each SDK
-generates its table from it with `scripts/gen_protocol_tables.py`.
+generates its table from it with `scripts/checks/gen_protocol_tables.py`.
 
 ## Automatic review events
 
