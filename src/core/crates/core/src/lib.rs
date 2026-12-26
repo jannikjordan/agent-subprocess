@@ -53,6 +53,9 @@ mod run_rules;
 mod run_usage;
 mod turn_limit;
 #[cfg(test)]
+#[path = "../tests/common/child_test.rs"]
+mod child_test;
+#[cfg(test)]
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
 #[cfg(test)]

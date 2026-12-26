@@ -333,13 +333,8 @@ mod tests {
         if let Some(stage) = env::var_os(STAGE) {
             assert_eq!(env::var_os(SECRET).is_some(), env::var_os(EXPECT).is_some());
             if stage == "provider" {
-                assert!(
-                    child
-                        .env(STAGE, "descendant")
-                        .output()
-                        .unwrap()
-                        .status
-                        .success()
+                crate::child_test::assert_ran_one_test(
+                    &child.env(STAGE, "descendant").output().unwrap(),
                 );
             }
             return;
@@ -355,7 +350,7 @@ mod tests {
                 child.env(EXPECT, "1");
             }
             let output = child.output().unwrap();
-            assert!(output.status.success());
+            crate::child_test::assert_ran_one_test(&output);
             for stream in [&output.stdout, &output.stderr] {
                 let stream = String::from_utf8_lossy(stream);
                 assert!(!stream.contains("synthetic-secret-value"));

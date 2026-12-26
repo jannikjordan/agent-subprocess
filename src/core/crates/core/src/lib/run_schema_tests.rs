@@ -641,11 +641,7 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
             .env(crate::hooks::CONFINE, root.path())
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        crate::child_test::assert_ran_one_test(&output);
         return;
     }
     let provider = Provider::Codex;

@@ -4720,11 +4720,7 @@ mod schema_tests {
                 )
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            crate::child_test::assert_ran_one_test(&output);
             return;
         };
         tokio::runtime::Builder::new_current_thread()
@@ -4822,11 +4818,7 @@ mod schema_tests {
                 .env(crate::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            crate::child_test::assert_ran_one_test(&output);
             return;
         };
         use std::io::BufRead;

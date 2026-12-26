@@ -583,11 +583,7 @@ fn sidecar_serializes_processes_even_after_config_replacement() {
         .env(CHILD, dir.path())
         .output()
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stdout)
-    );
+    crate::child_test::assert_ran_one_test(&result);
     drop(lock);
     assert!(paths.lock().is_ok());
 }

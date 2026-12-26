@@ -3068,6 +3068,7 @@ fn conformance_cases() {
                     let Some((name, case)) = pending.lock().unwrap().next() else {
                         return;
                     };
+                    common::record::case(&name);
                     let verdict = run_case(&case, release);
                     verdicts.lock().unwrap().push((name, verdict));
                 }
