@@ -1,6 +1,7 @@
 """Build requests and provider fakes from tests/conformance/rules/cases.json."""
 
 import json
+import time
 from itertools import combinations
 from pathlib import Path
 
@@ -22,11 +23,25 @@ class Text(str):
     """A str subclass, which some settings accept and others refuse."""
 
 
+_READS = 50
+
+
 def _write_once(path: Path, data: bytes) -> None:
     """Every case of one size names the same file: writing it again would truncate
     it under a reader, which Windows refuses."""
     if not path.exists():
         path.write_bytes(data)
+
+
+def _image_of(path: Path, written: bool) -> ImageInput:
+    """The image of a file, asked again where Windows refused to open it because
+    another case's process was writing into one of its folders at that moment."""
+    for _ in range(_READS - 1 if written else 0):
+        try:
+            return ImageInput.from_path(path)
+        except OSError:
+            time.sleep(0.1)
+    return ImageInput.from_path(path)
 
 
 def value(spec, workspace: str):
@@ -71,7 +86,7 @@ def value(spec, workspace: str):
         path = Path(workspace) / f"image-{content}.png"
         if content is not None:
             _write_once(path, _IMAGE if content == 1 else b"x" * content)
-        return Prompt.text("x", images=[ImageInput.from_path(path)])
+        return Prompt.text("x", images=[_image_of(path, content is not None)])
     if kind == "$prompt_file":
         path = Path(workspace) / f"prompt-{content}.txt"
         if content is not None:

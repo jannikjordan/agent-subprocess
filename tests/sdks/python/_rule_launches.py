@@ -52,6 +52,7 @@ _KNOWN_IDS = frozenset({_APP_ID, scripts.CLAUDE_ID, scripts.CODEX_ID, scripts.CO
                           if type(text) is str)})
 # Launches side by side; more of them miss the core's deadlines on a slow machine.
 _LAUNCHES = 6
+_EITHER = "$either message"
 # What a script sees when the session ends before it does.
 _LATE = ("stdout closed", '"subtype":"interrupt"')
 
@@ -292,7 +293,12 @@ async def _told_by(recorder, client, operation: str, fields: dict) -> list:
         error = result.error
         told.append([result.status, error_fields(error) if error else None])
     except (RunSettingError, SessionError) as error:
+        failed = any(item[1:] == ["turn_finished", "failed"] for item in told)
         told.append(recorder.failure(error))
+        if failed:
+            # Closing after a failed turn races with the end of the session: the message
+            # is the turn's or "The session has ended.". The run of the case records it.
+            told[-1][3] = _EITHER
     return told
 
 
