@@ -71,17 +71,20 @@ def block_end(lines: list[str], start: int, indent: str) -> int | None:
     first = lines[start].rstrip()
     if first.endswith((";", "}")):
         return start
+    previous = start  # the last line that is not blank
     for index in range(start + 1, len(lines)):
         line = lines[index].strip()
         depth = len(lines[index]) - len(lines[index].lstrip())
-        if not line or depth > len(indent):
+        if not line:
             continue
-        if depth == len(indent) and line[0] in "})]":
-            if line.endswith((";", ",")) or (line[0] == "}" and not line.endswith("{")):
-                return index
-        elif not first.endswith("{") and (depth == len(indent) or line[0] == "}"):
-            if lines[index - 1].rstrip().endswith(";"):
-                return index - 1
+        if depth <= len(indent):
+            if depth == len(indent) and line[0] in "})]":
+                if line.endswith((";", ",")) or (line[0] == "}" and not line.endswith("{")):
+                    return index
+            elif not first.endswith("{") and (depth == len(indent) or line[0] == "}"):
+                if lines[previous].rstrip().endswith(";"):
+                    return previous
+        previous = index
     return None
 
 
