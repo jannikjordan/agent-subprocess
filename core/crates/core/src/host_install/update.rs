@@ -11,7 +11,7 @@ use crate::providers::Provider;
 use crate::{operation, protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -433,6 +433,8 @@ fn update_environment(
     if env.contains_key(&variable) {
         env.insert(variable, store.into());
     }
+    // The SDK's instruction to the core, not a setting of the CLI.
+    env.remove(OsStr::new(process::INHERIT_TERMINAL));
     let mut set = |name: &str, value: &str| env.insert(name.into(), value.into());
     set("DO_NOT_TRACK", "1");
     if provider == Provider::Codex {
