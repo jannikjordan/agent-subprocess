@@ -444,8 +444,9 @@ def _scenario_of(recorder, operation: str, provider: str, base_name: str, fields
                   chosen=fields)
 
 
-async def record_launches(recorder, sections: dict, provider: str) -> dict:
-    """The sections accepted and policy. `sections` holds the answers to the settings."""
+async def record_launches(recorder, sections: dict, provider: str, shard: tuple[int, int]) -> dict:
+    """The sections accepted and policy. `sections` holds the answers to the settings.
+    `shard` is (which part, of how many) of the launches this process asks."""
     # The session scripts share one native session id, which has one writer.
     writer = asyncio.Lock()
     slots = asyncio.Semaphore(_LAUNCHES)
@@ -468,7 +469,7 @@ async def record_launches(recorder, sections: dict, provider: str) -> dict:
     result = {}
     accepted = [*_accepted(recorder, provider), *_singles(recorder, sections, provider)]
     for section, cases in (("accepted", accepted), ("policy", list(_policies(recorder, provider)))):
-        jobs = dict(cases)
+        jobs = dict(list(dict(cases).items())[shard[0]::shard[1]])
         answers = await asyncio.gather(*(one(job) for job in jobs.values()))
         result[section] = dict(zip(jobs, answers, strict=True))
     return result

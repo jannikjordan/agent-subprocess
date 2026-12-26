@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
 from _rule_status import StatusQueries
+from _rule_selection import SKIPPED, Selection
 from _rule_values import CASES, PROVIDERS, executables, observations_name, pair_cases, request_fields, single_cases
 from _scenarios import open_observations, workspace_directory
 from test_conformance import confined_environment, discovery_problem
@@ -149,15 +150,22 @@ def synthetic_host():
             yield root, workspace, fake
 
 
+# The provider groups, each a process of its own.
+SHARDS = ("claude", "claude/2", "codex")
+# The queries, apart from the chats and shared out the same way.
+QUERY_SHARDS = ("queries", "queries/2")
+
+
 class Recorder(StatusQueries):
     """Answer every case of the table on this system."""
 
-    def __init__(self, root: Path, workspace: Path, fake: Path):
+    def __init__(self, root: Path, workspace: Path, fake: Path, selection: Selection = Selection()):
         self.root, self.workspace, self.fake = root, workspace, fake
         self._paths = [(str(workspace), "$cwd"), (str(root), "$root"), (str(fake.parent), "$fixtures")]
         self.outcomes = Answers()
         self.statuses = Answers()
         self._rows: dict[tuple, int] = {}
+        self.selection = selection
         self._resumes = asyncio.Lock()
         # Cases of two bases can name the same request, which is asked once.
         self._asked: dict[str, asyncio.Future] = {}
@@ -170,7 +178,11 @@ class Recorder(StatusQueries):
         }
 
     async def record(self, group: str) -> dict:
-        """The sections of one group: a provider's requests and launches, or `queries`."""
+        """The sections of one group: a provider's requests and launches, or `queries`.
+
+        `claude/2` is the second half of Claude's launches, in a process of its own:
+        a session dialogue has one native session id, so launches of one host wait
+        for each other."""
         # Imported here: all of them build on this class.
         from _rule_facts import record_facts, record_older_core
         from _rule_frames import record_replay
@@ -178,29 +190,48 @@ class Recorder(StatusQueries):
         from _rule_operations import record_operations
         from _rule_usage import record_usage
 
-        if group in PROVIDERS:
+        provider, _, part = group.partition("/")
+        if provider in PROVIDERS:
+            second = bool(part)
             requests = {
-                "run": await self._requests("run", self._run, group),
-                "open_session": await self._requests("open_session", self._open, group),
+                "run": await self._requests("run", self._run, provider, pairs=not second),
+                "open_session": await self._requests("open_session", self._open, provider, pairs=not second),
             }
-            return {**requests, **await record_launches(self, requests, group)}
-        return {
-            "status": await self.status(),
-            "facts": await record_facts(self),
-            "older_core": await record_older_core(self),
-            "replay": await record_replay(self),
-            "usage": await record_usage(self),
-            "operations": await record_operations(self),
-        }
+            halves = SHARDS.count(provider) + SHARDS.count(f"{provider}/2")
+            launches = await record_launches(self, requests, provider, (int(second), halves))
+            self._refuse_broken_fixture()
+            return launches if second else {**requests, **launches}
+        if part:
+            found = {
+                "replay": await record_replay(self),
+                "usage": await record_usage(self),
+                "operations": await record_operations(self),
+            }
+        else:
+            found = {
+                "status": await self.status(),
+                "facts": await record_facts(self),
+                "older_core": await record_older_core(self),
+            }
+        self._refuse_broken_fixture()
+        return found
 
-    async def _requests(self, operation: str, ask, provider: str) -> dict:
+    def _refuse_broken_fixture(self) -> None:
+        """A fake CLI that could not open or write its log left a note. What it
+        answered says nothing about the SDK, so nothing of the group is kept."""
+        if notes := sorted(self.root.rglob(".fake-observations/failed-*")):
+            raise RuntimeError(f"{len(notes)} fake CLI processes failed. The first, {notes[0].relative_to(self.root)}: "
+                               f"{notes[0].read_text('utf-8', errors='replace')}")
+
+    async def _requests(self, operation: str, ask, provider: str, pairs: bool) -> dict:
         jobs = {}
         for base_name, base in CASES["bases"][operation].items():
             singles = [(name, index, self._job(ask, provider, base, chosen, True))
                        for name, index, chosen in single_cases(operation, base)]
-            pairs = [(key, row, column, self._job(ask, provider, base, chosen, False))
-                     for key, row, column, chosen in pair_cases(operation)]
-            jobs[f"{provider}/{base_name}"] = (self._job(ask, provider, base, {}, True), singles, pairs)
+            prefix = f"{operation} {provider}/{base_name}"
+            doubles = [(key, row, column, self._pair(ask, provider, base, chosen, f"{prefix} {key}={row},{column}"))
+                       for key, row, column, chosen in pair_cases(operation) if pairs]
+            jobs[f"{provider}/{base_name}"] = (self._job(ask, provider, base, {}, True), singles, doubles)
         result = {}
         for key, (alone, singles, pairs) in jobs.items():
             section = {"base": await alone, "single": {}, "pairs": {}}
@@ -213,6 +244,11 @@ class Recorder(StatusQueries):
                 rows[row].append(answer)
             result[key] = section
         return result
+
+    async def _pair(self, ask, provider, base, chosen, case: str):
+        if not self.selection.asks(case, chosen):
+            return self.outcomes.number(SKIPPED)
+        return await self._job(ask, provider, base, chosen, False)
 
     async def _job(self, ask, provider, base, chosen, every_entry):
         # The table's own spelling of a request tells two requests apart exactly.

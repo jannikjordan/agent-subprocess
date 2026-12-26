@@ -4,6 +4,7 @@ import asyncio
 from operator import attrgetter
 
 from _rule_public import reduce
+from _rule_selection import SKIPPED
 from _rule_values import CASES, PROVIDERS, executables
 from agent_subprocess import Client, ProviderInfo
 
@@ -61,7 +62,9 @@ class StatusQueries:
     def _queries(self, info, inventory: str) -> dict:
         grouped = {}
         for group, name, query in _queries(info, inventory):
-            grouped.setdefault(group, {})[name] = self.status_outcome(info, query)
+            asked = self.selection.asks(f"status {info.provider}/{inventory} {group} {name}", query)
+            grouped.setdefault(group, {})[name] = (
+                self.status_outcome(info, query) if asked else self.outcomes.number(SKIPPED))
         return grouped
 
     def _row(self, row: tuple) -> int:

@@ -22,6 +22,13 @@ class Text(str):
     """A str subclass, which some settings accept and others refuse."""
 
 
+def _write_once(path: Path, data: bytes) -> None:
+    """Every case of one size names the same file: writing it again would truncate
+    it under a reader, which Windows refuses."""
+    if not path.exists():
+        path.write_bytes(data)
+
+
 def value(spec, workspace: str):
     """One table value as the Python object an app would pass."""
     if isinstance(spec, list):
@@ -63,12 +70,12 @@ def value(spec, workspace: str):
         # Read from disk as an app's own file: the size limits of that reader.
         path = Path(workspace) / f"image-{content}.png"
         if content is not None:
-            path.write_bytes(_IMAGE if content == 1 else b"x" * content)
+            _write_once(path, _IMAGE if content == 1 else b"x" * content)
         return Prompt.text("x", images=[ImageInput.from_path(path)])
     if kind == "$prompt_file":
         path = Path(workspace) / f"prompt-{content}.txt"
         if content is not None:
-            path.write_bytes(b"x" * content)
+            _write_once(path, b"x" * content)
         return Prompt.from_file(path)
     if kind == "$report_spec":
         return ReportSpec(content)
