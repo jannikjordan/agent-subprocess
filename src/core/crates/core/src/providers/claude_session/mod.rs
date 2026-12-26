@@ -1,52 +1,32 @@
 //! Claude Code's persistent stream-json adapter.
 
-pub(crate) mod app_tools;
-pub(crate) mod guarded;
-pub(crate) mod images;
-pub(crate) mod codec;
-pub(crate) mod configured;
-mod events;
-mod file_scope;
-mod handoff;
-mod replay;
-
-use super::{Launch, Provider, is_session_id, missing_session_failure, recognized_error};
-use crate::system::claims::Store;
-use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{check_executable, check_platform, find_installation};
-use crate::system::process::{self, ChildOutput, Spec, Stop};
-use crate::wire::protocol::ModelSelection;
-use crate::session::approval::Owner;
-use crate::session::authority::{Asker, ChildRequests};
-
-use super::{is_model_token, is_token, session_events, usage};
-mod agents;
 mod adapter;
+mod agents;
+pub(crate) mod app_tools;
 mod approvals;
+pub(crate) mod codec;
 mod command;
+pub(crate) mod configured;
+#[cfg(test)]
+mod configured_tests;
 mod connection;
 mod control;
 mod drive;
+mod events;
+mod file_scope;
+pub(crate) mod guarded;
+mod handoff;
+pub(crate) mod images;
 mod prompt;
 mod receive;
+mod replay;
 mod title;
+#[cfg(test)]
+mod verification_tests;
 mod verify;
 
 pub(crate) use command::{configured_requirements, requirements, requirements_for, supported};
-#[cfg(test)]
-use drive::checked;
-use command::{check_mode, launch, OPT_IN_MODES, configured_overlay};
-use connection::{connection_closed, read_failure, result_failure};
-use prompt::{Input, Prompt, check_prompt_policy, verify_child_store};
-use title::{Rename, invalid_title, rename_unavailable, valid_title};
-use crate::session::{
-    control_deadline,
-    Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
-    Replacement, TitleControl, Transport, transport,
-};
-use codec::Approval;
-use super::session_events::PromptIds;
-use serde_json::{Value, json};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
@@ -57,9 +37,33 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::task::{Poll, ready};
+use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
+use crate::base::failure::{Error, Failure, Result};
+use crate::run::operation::{check_executable, check_platform, find_installation};
+use crate::session::approval::Owner;
+use crate::session::authority::{Asker, ChildRequests};
+use crate::session::{
+    Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
+    Replacement, TitleControl, Transport, control_deadline, transport,
+};
+use crate::system::claims::Store;
+use crate::system::process::{self, ChildOutput, Spec, Stop};
+use crate::wire::protocol::ModelSelection;
+use super::session_events::PromptIds;
+use super::{
+    Launch, Provider, is_model_token, is_session_id, is_token, missing_session_failure,
+    recognized_error, session_events, usage,
+};
+use codec::Approval;
+use command::{OPT_IN_MODES, check_mode, configured_overlay, launch};
+use connection::{connection_closed, read_failure, result_failure};
+#[cfg(test)]
+use drive::checked;
+use prompt::{Input, Prompt, check_prompt_policy, verify_child_store};
+use title::{Rename, invalid_title, rename_unavailable, valid_title};
 
 const STORE_FAILURE: &str = "The Claude session store lookup failed.";
 const RENAME_NOTICE_IDS: usize = 4096;
@@ -239,10 +243,6 @@ struct Connection<'a> {
     failed: bool,
 }
 
-impl<'a> Connection<'a> {
-
-}
-
 /// The driver sends a mode change once no run is open. A record read at the
 /// same time can still report one, which the new process would never end.
 #[cfg(all(test, unix))]
@@ -352,9 +352,3 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         ]
     );
 }
-
-#[cfg(test)]
-mod verification_tests;
-
-#[cfg(test)]
-mod configured_tests;

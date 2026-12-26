@@ -109,7 +109,7 @@ pub(super) fn minimum(
     Ok(minimum)
 }
 
-pub(super) fn requirements(needs: Needs) -> Launch {
+fn requirements(needs: Needs) -> Launch {
     let mut example = Config::single(ServerConfig {
         command: String::new(),
         args: Vec::new(),

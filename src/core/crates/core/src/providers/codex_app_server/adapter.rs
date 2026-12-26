@@ -1,31 +1,57 @@
-use super::{
-    AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, answer, approvals,
-    attest_requirements, events, file_scope, launch, matches_cwd, reviews, rpc, trust,
+mod account;
+mod children;
+mod close;
+mod exchange;
+mod failures;
+mod messages;
+mod open;
+mod requests;
+mod resume;
+mod serve;
+mod title;
+mod turn;
+
+pub(super) use account::{account_changed, account_drift};
+pub(super) use failures::{
+    remote_failure, turn_failure, turn_outcome, typed_turn_failure, unexpected_response,
 };
-use crate::system::claims::Store;
-use crate::base::failure::{Error, Failure, Result};
-use crate::run::operation::{check_executable, check_platform, find_installation};
-use crate::session::one_turn::CodexSettings;
-use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
-use crate::wire::protocol::ModelSelection;
-use crate::providers::{Provider, is_session_id, missing_session_failure};
-use crate::run::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
-use crate::session::approval::Owner;
-use crate::session::control_deadline;
-use crate::session::{
-    Adapter, CLOSE_GRACE, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent,
-    ProviderEvents, Transport, approval, transport,
-};
-use approvals::{Kind, Pending};
-use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
-use serde_json::{Value, json};
+pub(super) use turn::turn_id;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, Instant, timeout_at};
+use crate::base::failure::{Error, Failure, Result};
+use crate::providers::{Provider, is_session_id, missing_session_failure};
+use crate::run::operation::{check_executable, check_platform, find_installation};
+use crate::run::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
+use crate::session::approval::Owner;
+use crate::session::one_turn::CodexSettings;
+use crate::session::{
+    Adapter, CLOSE_GRACE, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent,
+    ProviderEvents, Transport, approval, control_deadline, transport,
+};
+use crate::system::claims::Store;
+use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
+use crate::wire::protocol::ModelSelection;
+use super::{
+    AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, answer, approvals,
+    attest_requirements, events, file_scope, launch, matches_cwd, openai_route, reviews, rpc, store,
+    trust,
+};
+use account::ChatAccount;
+use approvals::{Kind, Pending};
+use close::{Late, drain, one_turn_close};
+use failures::*;
+use requests::request_key;
+use resume::ResumeUsage;
+use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
+use title::Rename;
+use turn::{Turn, usage_turn_id};
 
 pub(super) struct AppServer {
     argv: Vec<OsString>,
@@ -338,16 +364,6 @@ struct Connection<'a> {
     agents: children::Children,
 }
 
-struct Rename {
-    id: RequestId,
-    title: String,
-    deadline: Instant,
-}
-
-impl<'a> Connection<'a> {
-
-}
-
 async fn bounded_fs<T: Send + 'static>(
     stage: &'static str,
     deadline: Instant,
@@ -361,26 +377,3 @@ async fn bounded_fs<T: Send + 'static>(
     )
     .await
 }
-
-mod account;
-mod children;
-mod close;
-mod exchange;
-mod failures;
-mod messages;
-mod open;
-mod requests;
-mod resume;
-mod serve;
-mod turn;
-
-use account::ChatAccount;
-use requests::request_key;
-use super::{openai_route, store};
-use close::{Late, drain, one_turn_close};
-use resume::ResumeUsage;
-use turn::{Turn, usage_turn_id};
-pub(super) use account::{account_changed, account_drift};
-pub(super) use failures::{remote_failure, typed_turn_failure, turn_failure, turn_outcome, unexpected_response};
-use failures::*;
-pub(super) use turn::turn_id;

@@ -3,7 +3,7 @@
 use crate::base::time::at;
 use super::*;
 
-pub(super) enum ExchangeInput {
+enum ExchangeInput {
     Frame(std::result::Result<Option<Value>, transport::ReadError>),
     Checked(Result<()>),
     Written(bool),

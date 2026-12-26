@@ -364,20 +364,6 @@ impl<'a> Connection<'a> {
         })
     }
 
-    pub(super) fn title_source(&self) -> &'static str {
-        if self.title_set {
-            "set"
-        } else if self.title.is_null() {
-            "unknown"
-        } else {
-            "provider"
-        }
-    }
-
-    pub(super) fn name_params(&self, title: &str) -> Value {
-        json!({"threadId":self.thread,"name":title})
-    }
-
     async fn resolve_family(&mut self, family: &str, effort: Option<&str>, startup: Instant) -> Result<String> {
         self.reader.set_budget(Some(crate::rules::model_catalog::REPLY_BUDGET));
         let result = self.read_family_catalog(family, effort, startup).await;

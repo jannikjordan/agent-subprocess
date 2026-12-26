@@ -1,8 +1,8 @@
 //! Exchange records with a running CLI and drain its streams after its exit.
 
-use crate::base::time::at;
 use crate::base::failure::{Failure, Result};
 use crate::base::hooks;
+use crate::base::time::at;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;

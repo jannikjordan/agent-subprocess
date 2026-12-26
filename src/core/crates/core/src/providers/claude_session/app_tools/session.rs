@@ -3,17 +3,17 @@
 //! The [`Guard`] checks every frame first. The ordinary Claude [`Connection`]
 //! then handles prompts, turn events, interrupts and close.
 
-use crate::base::time::at;
-use super::super::{Connection, Settings};
-use super::*;
+use std::sync::atomic::AtomicBool;
 use crate::base::failure::Error;
-use crate::run::operation::isolated_claude_environment;
-use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use crate::base::time::at;
 use crate::providers::session_events;
+use crate::run::operation::isolated_claude_environment;
 use crate::session::{
     Adapter, Control as Command, OpenSession, ProviderEvents, TitleControl, Transport,
 };
-use std::sync::atomic::AtomicBool;
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use super::*;
+use super::super::{Connection, Settings};
 
 impl Events for mpsc::UnboundedSender<ToolEvent> {
     fn app_tool(&self, event: ToolEvent) {

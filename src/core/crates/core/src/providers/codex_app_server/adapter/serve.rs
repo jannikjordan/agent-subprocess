@@ -246,20 +246,4 @@ impl<'a> Connection<'a> {
             .approval(Arc::clone(self.events), dispatch, pending)
             .map_err(write_failure)
     }
-
-    fn rename(&mut self, title: String) -> Result<()> {
-        let id = self.request("thread/name/set", self.name_params(&title))?;
-        self.rename = Some(Rename {
-            id,
-            title,
-            deadline: Instant::now() + CONTROL_TIMEOUT,
-        });
-        Ok(())
-    }
-
-    pub(super) fn update_title(&mut self, title: Value, set: bool) -> Value {
-        self.title = title;
-        self.title_set = set;
-        json!({"title":self.title,"title_source":self.title_source()})
-    }
 }
