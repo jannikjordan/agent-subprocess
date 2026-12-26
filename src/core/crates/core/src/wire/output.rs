@@ -4,7 +4,10 @@ use super::events::Finished;
 use super::frames::RunIdentity;
 use super::protocol::{FEATURES, MAX_CORE_FRAME, PROTOCOL};
 use super::queue::{Pending, Queue, SessionCapacity};
+use crate::account::host_auth::Progress;
+use crate::base::failure::Failure;
 use crate::rules::run_rules::RECEIPT_BYTES;
+use crate::system::process::Stop;
 use serde::ser::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -95,6 +98,29 @@ fn numbered(
     Some(frame)
 }
 
+/// The frame of a sign-in step. None for a challenge that came too late to be
+/// shown; `undelivered` then names why the sign-in cannot succeed.
+fn auth_frame(
+    (identity, progress, stop, deadline): (Value, Progress, Stop, Instant),
+    sequence: &mut u64,
+    undelivered: &mut Option<Failure>,
+) -> Option<Value> {
+    if progress.is_challenge() {
+        *undelivered = if stop.is_set() {
+            Some(crate::account::host_auth::interruption(&stop))
+        } else if Instant::now() >= deadline {
+            Some(progress.timeout_failure())
+        } else {
+            None
+        };
+        if undelivered.is_some() {
+            return None;
+        }
+    }
+    *sequence += 1;
+    Some(progress.encode(identity, *sequence))
+}
+
 pub(super) fn write_frames(
     output: &mut impl Write,
     shared: &(Mutex<Queue>, Condvar),
@@ -113,20 +139,11 @@ pub(super) fn write_frames(
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
             (Some(Pending::Auth(identity, progress, stop, deadline)), _) => {
-                if progress.is_challenge() {
-                    undelivered_auth = if stop.is_set() {
-                        Some(crate::account::host_auth::interruption(&stop))
-                    } else if Instant::now() >= deadline {
-                        Some(progress.timeout_failure())
-                    } else {
-                        None
-                    };
-                    if undelivered_auth.is_some() {
-                        continue;
-                    }
-                }
-                sequence += 1;
-                progress.encode(identity, sequence)
+                let auth = (identity, progress, stop, deadline);
+                let Some(frame) = auth_frame(auth, &mut sequence, &mut undelivered_auth) else {
+                    continue;
+                };
+                frame
             }
             (Some(Pending::Barrier(frame)), _) => frame,
             (Some(Pending::Session(frame, capacity)), _) => {
