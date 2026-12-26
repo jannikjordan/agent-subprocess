@@ -100,6 +100,19 @@ impl CodexAuthority {
         observation: CodexObservation<'_>,
         terminal: bool,
     ) -> Result<bool, Failure> {
+        self.adopt_scope(scope)?;
+        match observation {
+            CodexObservation::TurnStarted => self.begin_turn(terminal),
+            CodexObservation::Item { id, assistant } if !id.is_empty() => {
+                self.record_item(id, assistant, terminal)
+            }
+            CodexObservation::Item { .. } => Err(invalid_record()),
+            CodexObservation::Other => Ok(false),
+        }
+    }
+
+    /// Hold every record to the thread and turn seen first.
+    fn adopt_scope(&mut self, scope: CodexScope<'_>) -> Result<(), Failure> {
         if self.requires_scope && (scope.thread.is_none() || scope.turn.is_none()) {
             return Err(Failure::protocol(
                 "Codex omitted the assistant item's turn scope.",
@@ -119,24 +132,30 @@ impl CodexAuthority {
         if self.turn.is_none() {
             self.turn = scope.turn.map(str::to_owned);
         }
-        let (id, assistant) = match observation {
-            CodexObservation::TurnStarted => {
-                if terminal
-                    || self.turn_started
-                    || self
-                        .items
-                        .values()
-                        .any(|item| matches!(item, CodexItem::Assistant { .. }))
-                {
-                    return Err(Failure::protocol("Codex started another turn."));
-                }
-                self.turn_started = true;
-                return Ok(false);
-            }
-            CodexObservation::Item { id, assistant } if !id.is_empty() => (id, assistant),
-            CodexObservation::Item { .. } => return Err(invalid_record()),
-            CodexObservation::Other => return Ok(false),
-        };
+        Ok(())
+    }
+
+    fn begin_turn(&mut self, terminal: bool) -> Result<bool, Failure> {
+        if terminal
+            || self.turn_started
+            || self
+                .items
+                .values()
+                .any(|item| matches!(item, CodexItem::Assistant { .. }))
+        {
+            return Err(Failure::protocol("Codex started another turn."));
+        }
+        self.turn_started = true;
+        Ok(false)
+    }
+
+    /// Track one item through its lifecycle; true for an identical replay.
+    fn record_item(
+        &mut self,
+        id: &str,
+        assistant: Option<AssistantItem<'_>>,
+        terminal: bool,
+    ) -> Result<bool, Failure> {
         let existing = self.items.get(id);
         let mut item_bytes = self.item_bytes;
         let phase = match (existing, &assistant) {

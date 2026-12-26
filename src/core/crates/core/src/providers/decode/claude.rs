@@ -52,53 +52,11 @@ impl Decoder {
         if kind == "system" && event.get("subtype").and_then(Value::as_str) == Some("init") {
             return self.claude_init(event);
         }
-        if self.native_web_search
-            && kind == "system"
-            && event.get("subtype").and_then(Value::as_str) == Some("status")
-            && event
-                .get("permissionMode")
-                .is_some_and(|mode| mode != "dontAsk")
-        {
-            return Err(self.restricted_tool_failure(
-                "Claude changed the requested permission mode.",
-                Some(CLAUDE_WEB_SEARCH),
-                "capability_mismatch",
-            ));
-        }
-        if self.native_web_search && kind == "tool_progress" {
-            let name = event.get("tool_name").and_then(Value::as_str);
-            if !name.is_some_and(|name| self.allows_claude_tool(name) || name == "web_search") {
-                return Err(self.restricted_tool_failure(
-                    "Claude reported progress for an unrequested tool.",
-                    name,
-                    "unexpected_tool",
-                ));
-            }
-        }
-        if self.native_web_search
-            && kind == "system"
-            && event.get("subtype").and_then(Value::as_str) == Some("task_started")
-        {
-            return Err(self.restricted_tool_failure(
-                "Claude started an unrequested background task.",
-                event.get("task_type").and_then(Value::as_str),
-                "unexpected_tool",
-            ));
+        if self.native_web_search {
+            self.check_native_claude_event(kind, event)?;
         }
         if kind == "result" {
-            // Before init the CLI can still report a primary startup failure.
-            if !attributed {
-                let reported_session = event.get("session_id").and_then(Value::as_str);
-                let foreign = self.resume.as_deref().zip(reported_session)
-                    .is_some_and(|(requested, reported)| requested != reported);
-                if self.claude_initialized || foreign || !run_usage::claude_invocation(event) {
-                    return Ok(None);
-                }
-                if event.get("is_error") == Some(&Value::Bool(false)) {
-                    return Err(invalid_record());
-                }
-            }
-            return self.claude_result(event);
+            return self.claude_terminal(event, attributed);
         }
         // A plain legacy run only checks tool records after the registry arrives.
         if !(self.native_web_search
@@ -113,47 +71,7 @@ impl Decoder {
         let primary = attributed
             && self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
         if kind == "stream_event" {
-            let Some(stream) = event.get("event").and_then(Value::as_object) else {
-                return if self.native_web_search {
-                    Err(invalid_record())
-                } else {
-                    Ok(None)
-                };
-            };
-            let stream_type = stream.get("type").and_then(Value::as_str);
-            if self.native_web_search && stream_type == Some("message_start") {
-                self.check_claude_message(stream.get("message"), false)?;
-            }
-            if stream_type == Some("content_block_start") {
-                self.claude_tool_use(stream.get("content_block"), false)?;
-            }
-            if self.native_web_search
-                && !matches!(
-                    stream_type,
-                    Some(
-                        "message_start"
-                            | "message_delta"
-                            | "message_stop"
-                            | "content_block_start"
-                            | "content_block_delta"
-                            | "content_block_stop"
-                    )
-                )
-            {
-                return Err(self.restricted_tool_failure(
-                    "Claude reported an unknown stream event.",
-                    stream_type,
-                    "unexpected_tool",
-                ));
-            }
-            if primary && self.capped_answer.is_none()
-                && stream_type == Some("content_block_delta")
-                && let Some(delta) = stream.get("delta").and_then(Value::as_object)
-                && delta.get("type").and_then(Value::as_str) == Some("text_delta")
-                && let Some(text) = delta.get("text").and_then(Value::as_str)
-            {
-                return Ok(Some((EventKind::AnswerDelta, text.to_owned())));
-            }
+            return self.claude_stream(event, primary);
         }
         if kind == "assistant" {
             if self.check_claude_message(event.get("message"), false)? && primary {
@@ -176,6 +94,115 @@ impl Decoder {
             {
                 return Ok(Some((EventKind::Activity, "tool_completed".to_owned())));
             }
+        }
+        Ok(None)
+    }
+
+    /// The extra records a native tool run has to refuse.
+    fn check_native_claude_event(
+        &self,
+        kind: &str,
+        event: &Map<String, Value>,
+    ) -> Result<(), Failure> {
+        if kind == "system"
+            && event.get("subtype").and_then(Value::as_str) == Some("status")
+            && event
+                .get("permissionMode")
+                .is_some_and(|mode| mode != "dontAsk")
+        {
+            return Err(self.restricted_tool_failure(
+                "Claude changed the requested permission mode.",
+                Some(CLAUDE_WEB_SEARCH),
+                "capability_mismatch",
+            ));
+        }
+        if kind == "tool_progress" {
+            let name = event.get("tool_name").and_then(Value::as_str);
+            if !name.is_some_and(|name| self.allows_claude_tool(name) || name == "web_search") {
+                return Err(self.restricted_tool_failure(
+                    "Claude reported progress for an unrequested tool.",
+                    name,
+                    "unexpected_tool",
+                ));
+            }
+        }
+        if kind == "system"
+            && event.get("subtype").and_then(Value::as_str) == Some("task_started")
+        {
+            return Err(self.restricted_tool_failure(
+                "Claude started an unrequested background task.",
+                event.get("task_type").and_then(Value::as_str),
+                "unexpected_tool",
+            ));
+        }
+        Ok(())
+    }
+
+    fn claude_terminal(
+        &mut self,
+        event: &Map<String, Value>,
+        attributed: bool,
+    ) -> Result<Decoded, Failure> {
+        // Before init the CLI can still report a primary startup failure.
+        if !attributed {
+            let reported_session = event.get("session_id").and_then(Value::as_str);
+            let foreign = self.resume.as_deref().zip(reported_session)
+                .is_some_and(|(requested, reported)| requested != reported);
+            if self.claude_initialized || foreign || !run_usage::claude_invocation(event) {
+                return Ok(None);
+            }
+            if event.get("is_error") == Some(&Value::Bool(false)) {
+                return Err(invalid_record());
+            }
+        }
+        self.claude_result(event)
+    }
+
+    fn claude_stream(
+        &self,
+        event: &Map<String, Value>,
+        primary: bool,
+    ) -> Result<Decoded, Failure> {
+        let Some(stream) = event.get("event").and_then(Value::as_object) else {
+            return if self.native_web_search {
+                Err(invalid_record())
+            } else {
+                Ok(None)
+            };
+        };
+        let stream_type = stream.get("type").and_then(Value::as_str);
+        if self.native_web_search && stream_type == Some("message_start") {
+            self.check_claude_message(stream.get("message"), false)?;
+        }
+        if stream_type == Some("content_block_start") {
+            self.claude_tool_use(stream.get("content_block"), false)?;
+        }
+        if self.native_web_search
+            && !matches!(
+                stream_type,
+                Some(
+                    "message_start"
+                        | "message_delta"
+                        | "message_stop"
+                        | "content_block_start"
+                        | "content_block_delta"
+                        | "content_block_stop"
+                )
+            )
+        {
+            return Err(self.restricted_tool_failure(
+                "Claude reported an unknown stream event.",
+                stream_type,
+                "unexpected_tool",
+            ));
+        }
+        if primary && self.capped_answer.is_none()
+            && stream_type == Some("content_block_delta")
+            && let Some(delta) = stream.get("delta").and_then(Value::as_object)
+            && delta.get("type").and_then(Value::as_str) == Some("text_delta")
+            && let Some(text) = delta.get("text").and_then(Value::as_str)
+        {
+            return Ok(Some((EventKind::AnswerDelta, text.to_owned())));
         }
         Ok(None)
     }
