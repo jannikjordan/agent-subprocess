@@ -106,7 +106,13 @@ impl Case {
         let serve = Box::pin(crate::rules::evidence::TEST_CONFIGURED_ROUTES.scope(
             evidence,
             crate::run_test_hooks::BEFORE_FINISHED.scope(
-                Box::new(move || finished.set(finished.get() + 1)),
+                Box::new(move || {
+                    let _ = crate::run_test_hooks::SCREENED.try_with(|probe| {
+                        let held = probe.screen.borrow().upgrade().is_some();
+                        probe.held_at_finish.set(Some(held));
+                    });
+                    finished.set(finished.get() + 1)
+                }),
                 FIXTURE.scope(
                     fixture,
                     crate::serve(|_, sender, _, stop| {
@@ -373,7 +379,10 @@ async fn configured_serve_sends_one_prompt_and_settles_before_finished() {
                 crate::system::platform::current().unwrap()
             ));
         }
-        let (result, events) = case.run(request, case.fixture()).await;
+        let probe = std::rc::Rc::new(crate::run_test_hooks::ScreenProbe::default());
+        let run = case.run(request, case.fixture());
+        let (result, events) = crate::run_test_hooks::SCREENED.scope(probe.clone(), run).await;
+        assert_eq!(probe.held_at_finish.get(), Some(true), "screening released before publication");
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
         assert_eq!(result["result"]["text"], "Answer");
         assert_eq!(result["result"]["native_session_id"], Value::Null);
