@@ -1894,7 +1894,7 @@ async fn configured_codex_diagnostic_contains_detached_linux_children() {
         assert!(verified.is_file(), "the isolated test did not execute");
         return;
     };
-    crate::process::lead_own_group();
+    crate::process::lead_own_group().unwrap();
     assert!(crate::process::diagnostic_adoption_available());
     for (case, expected) in [
         ("clean", "protocol_error"), ("cancel", "cancelled"),

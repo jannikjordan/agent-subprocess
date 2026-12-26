@@ -62,7 +62,9 @@ use windows_sys::Win32::System::Threading::{
 
 /// The core is never a POSIX group leader on Windows; its job ties
 /// provider lifetime to the core instead.
-pub fn lead_own_group() {}
+pub fn lead_own_group() -> io::Result<()> {
+    Ok(())
+}
 
 /// Windows has no orphans: every descendant stays in its invocation's job.
 pub fn orphans_gone() -> bool {

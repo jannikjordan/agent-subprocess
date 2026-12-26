@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import shutil
+import socketserver
 import sys
 import tempfile
 import threading
@@ -36,10 +37,22 @@ ANSWER = [
 ]
 
 
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    """An HTTP server that skips the reverse lookup of its own address.
+
+    The first lookup in a process can wait for name servers, on some macOS
+    hosts longer than a terminal worker may run. Nothing here reads the name.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 @contextlib.contextmanager
 def serve(handler, tls=None):
     """Serve the synthetic provider or proxy only on loopback."""
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with LoopbackServer(("127.0.0.1", 0), handler) as server:
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})

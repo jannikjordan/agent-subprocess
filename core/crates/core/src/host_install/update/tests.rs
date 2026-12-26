@@ -132,6 +132,16 @@ fn only_the_codex_update_process_skips_the_server_restart() {
 }
 
 #[test]
+fn the_terminal_variable_never_reaches_the_update_command() {
+    let name = crate::process::INHERIT_TERMINAL;
+    for provider in [Provider::Codex, Provider::Claude] {
+        let environment = [(name.into(), "1".into())].into();
+        let env = update_environment(provider, environment, Path::new("/home/store"));
+        assert!(env.iter().all(|(key, _)| key != name));
+    }
+}
+
+#[test]
 fn a_held_claim_makes_the_next_operation_busy() {
     let home = TemporaryDirectory::new().unwrap();
     let held = claim(home.path()).unwrap();

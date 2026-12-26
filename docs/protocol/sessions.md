@@ -78,9 +78,9 @@ Use the [open-session schema](../../protocol/schema/open-session.schema.json).
 - With `user_cli`, missing or false `workspace_trusted` returns `invalid_request`.
 - A `resume_session_id` that isn't a lowercase canonical UUID, a missing working
   directory or a reserved name in `env_passthrough` also returns `invalid_request`.
-- The core reserves its telemetry variables and
-  `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`.
-- The core excludes `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` from the child environment.
+- The core reserves its telemetry variables, `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`
+  and its own [terminal variable](transport.md#keep-the-terminal-for-sign-in).
+- The core excludes the last two from the child environment.
 - Unknown or unavailable approval modes and a provider without interactive support
   return `unsupported_setting`.
 - Another library writer on the same native session returns `session_busy`.
