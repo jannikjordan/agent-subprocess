@@ -176,18 +176,7 @@ fn append_record(
     path: &Path,
     write_record: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let parent = fs::canonicalize(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    let state = parent.join(OBSERVATION_STATE);
-    match fs::create_dir(&state) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    if !state.symlink_metadata()?.is_dir() || fs::canonicalize(&state)? != state {
-        return Err(io::Error::other(
-            "the reserved observation directory must be a regular directory",
-        ));
-    }
+    let state = state_directory(path)?;
 
     // The lock serializes all logs in this directory, including across replacements.
     let _lock = observation_lock(&state.join("lock"))?;
@@ -241,9 +230,9 @@ fn past_foreign_handle<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result
 /// written. A runner that finds one must not trust what the fake answered.
 /// Best effort: there is nowhere left to report a failure of this.
 fn leave_failure_note(observations: &Path, message: &str) {
-    let parent = observations.parent().unwrap_or_else(|| Path::new("."));
-    let state = parent.join(OBSERVATION_STATE);
-    let _ = fs::create_dir(&state);
+    let Ok(state) = state_directory(observations) else {
+        return;
+    };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -259,6 +248,24 @@ pub fn note_unopened(args: &[String], usage: &str, message: &str) {
         return;
     };
     leave_failure_note(&path, message);
+}
+
+/// The reserved directory beside a log, created where it is missing. It must be a
+/// directory of its own, so nothing written there lands elsewhere.
+fn state_directory(observations: &Path) -> io::Result<PathBuf> {
+    let parent = observations.parent().unwrap_or_else(|| Path::new("."));
+    let state = fs::canonicalize(parent)?.join(OBSERVATION_STATE);
+    match fs::create_dir(&state) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !state.symlink_metadata()?.is_dir() || fs::canonicalize(&state)? != state {
+        return Err(io::Error::other(
+            "the reserved observation directory must be a regular directory",
+        ));
+    }
+    Ok(state)
 }
 
 fn observation_lock(path: &Path) -> io::Result<File> {
@@ -386,6 +393,18 @@ mod tests {
         release.join().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_note_follows_no_link_out_of_the_scenario() {
+        let directory = private_directory();
+        let elsewhere = private_directory();
+        std::os::unix::fs::symlink(&elsewhere, directory.join(OBSERVATION_STATE)).unwrap();
+        leave_failure_note(&directory.join("observations.jsonl"), "lost");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(elsewhere).unwrap();
     }
 
     #[test]
