@@ -1,1 +1,1 @@
-Handle the `image_generation_failed` error code if you request `image_generation`.
+Handle `image_generation_failed` and `quota_exceeded` (reason `image_limit`) if you request `image_generation`.
