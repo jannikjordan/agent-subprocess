@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio::time::Instant;
 
 use super::Run;
-use super::admission::{Gate, Readings};
+use super::admission::{Gate, Readings, Settled};
 use super::record::RunState;
 use super::outcome::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
 
@@ -211,7 +211,7 @@ pub(super) async fn send_images(
     (plan, settings, media): (Option<String>, &Settings<'_>, &[validator::Media]),
     argv: &[OsString],
     (cwd, probe): (&Path, &Path),
-    (gate, readings): (Option<Gate>, Readings),
+    Settled { gate, readings, .. }: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { request, stop, deadline, .. } = run;
@@ -245,7 +245,7 @@ pub(super) async fn send_generation(
     held: codex_app_server::held::HeldTurn<codex_app_server::image_generation::Generation>,
     argv: &[OsString],
     probe: &Path,
-    (gate, readings): (Option<Gate>, Readings),
+    Settled { gate, readings, .. }: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { stop, deadline, .. } = run;
@@ -279,11 +279,11 @@ pub(super) async fn send_generation(
 pub(super) async fn send_own_usage(
     run: Run<'_>,
     policy: claude_session::guarded::Policy,
-    readings: Readings,
     argv: &[OsString],
     cwd: &Path,
     state: &mut RunState<'_>,
 ) -> Result<()> {
+    let readings = Arc::clone(&policy.readings);
     let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
     let env = claude_session::guarded::environment(restricted_environment());
     let writer = state.writer.clone();

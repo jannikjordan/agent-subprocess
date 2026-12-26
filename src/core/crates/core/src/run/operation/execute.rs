@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::admission::{Admitted, Cleared, Gate, ImageRoute, Readings, Usage, admit, reads_own_usage};
+use super::admission::{Admitted, Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage};
 use super::held::{send_generation, send_images, send_own_usage};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
@@ -187,12 +187,12 @@ async fn exchange(
     command: &[OsString],
     state: &mut RunState<'_>,
 ) -> Result<()> {
-    let Cleared { plan, usage, readings, .. } = cleared;
-    let gate = match usage {
+    let Cleared { plan, usage, .. } = cleared;
+    let settled = match usage {
         Usage::Claude(policy) => {
-            return Box::pin(send_own_usage(run, *policy, readings, command, &checked.cwd, state)).await;
+            return Box::pin(send_own_usage(run, *policy, command, &checked.cwd, state)).await;
         }
-        Usage::Open(gate) => gate,
+        Usage::Open(settled) => settled,
     };
     let probe = prepared.probe.path();
     match (&checked.generation, prepared.media.as_deref()) {
@@ -202,13 +202,13 @@ async fn exchange(
                 (checked.settings.model, checked.settings.effort), &run.request.prompt, config_path(probe)?,
                 destination, prepared.templates.as_deref().zip(media),
             );
-            Box::pin(send_generation(run, held, command, probe, (gate, readings), state)).await
+            Box::pin(send_generation(run, held, command, probe, settled, state)).await
         }
         (None, Some(media)) => {
             let turn = (plan, &checked.settings, media);
-            Box::pin(send_images(run, turn, command, (&checked.cwd, probe), (gate, readings), state)).await
+            Box::pin(send_images(run, turn, command, (&checked.cwd, probe), settled, state)).await
         }
-        (None, None) => send_plain(run, command, &checked.cwd, (gate, readings), state).await,
+        (None, None) => send_plain(run, command, &checked.cwd, settled, state).await,
     }
 }
 
@@ -217,7 +217,7 @@ async fn send_plain(
     run: Run<'_>,
     command: &[OsString],
     cwd: &Path,
-    (gate, readings): (Option<Gate>, Readings),
+    Settled { gate, readings, .. }: Settled,
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let Run { request, stop, deadline, .. } = run;
