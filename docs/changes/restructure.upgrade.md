@@ -1,1 +1,1 @@
-Use `#subdirectory=src/sdks/python` when you install this release or a later commit from Git.
+Use `#subdirectory=src/sdks/python` and build the core from `src/core` when you install from Git. The old folders are gone.
