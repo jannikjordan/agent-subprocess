@@ -18,7 +18,8 @@ pub(crate) use home::{account_name, account_shell};
 use home::{Lookup, windows_home_text};
 #[cfg(windows)]
 pub(crate) use win32::{
-    SecurityDescriptor, account_known_folder, known_folder, process_token, wide_path, wide_string,
+    SecurityDescriptor, account_known_folder, handle_class, handle_info, known_folder, process_token,
+    wide_path, wide_string,
 };
 
 /// A platform the discovery rules know, named as in the reference package.
@@ -162,6 +163,28 @@ fn raw_temp_bases_from(var: Lookup, cwd: Option<PathBuf>) -> Vec<PathBuf> {
     }
     bases.push(cwd.unwrap_or_else(|| ".".into()));
     bases
+}
+
+/// The path with each `..` applied to the text before it, without asking the
+/// file system. `..` at a root stays there.
+pub(crate) fn fold_parents(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            folded.pop();
+        } else {
+            folded.push(component.as_os_str());
+        }
+    }
+    folded
+}
+
+/// Absolute, with no `.` or `..` among its components.
+pub(crate) fn is_plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
 }
 
 /// An absolute path with `.` and `..` removed lexically, as Python's
@@ -335,23 +358,16 @@ impl Identity {
     #[cfg(windows)]
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         let file = std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        // SAFETY: zero is a valid value for the plain struct the call fills.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: the handle is open and the out pointer is valid.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let info = handle_info(&file)?;
         let attributes = info.dwFileAttributes;
         if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
             || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0

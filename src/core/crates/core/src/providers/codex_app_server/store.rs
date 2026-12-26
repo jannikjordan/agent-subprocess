@@ -1,7 +1,7 @@
 use crate::{base::failure::Failure, system::platform, providers::Provider};
 use serde_json::Value;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Keep the database that indexes native rollouts within the claimed home.
 pub(super) fn verify_sqlite_home(
@@ -63,14 +63,7 @@ fn environment_path(
         cwd.join(path)
     };
     // Codex folds components before resolving links, including relative env paths.
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        if component == Component::ParentDir {
-            normalized.pop();
-        } else {
-            normalized.push(component.as_os_str());
-        }
-    }
+    let normalized = platform::fold_parents(&path);
     normalized.is_absolute().then_some(normalized)
 }
 

@@ -1,8 +1,14 @@
 //! Win32 calls the platform helpers and their callers share.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_INFO_BY_HANDLE_CLASS, GetFileInformationByHandle,
+    GetFileInformationByHandleEx,
+};
 
 /// Read a folder from the current Windows user profile.
 pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
@@ -130,5 +136,40 @@ impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
         // SAFETY: the descriptor came from the conversion above.
         unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
+/// The attributes, link count and 64 bit identity of an open handle.
+pub(crate) fn handle_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file handle and output buffer are live for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// One information class of an open handle.
+///
+/// # Safety
+/// `T` must be the output type of `class`.
+pub(crate) unsafe fn handle_class<T: Default>(
+    file: &File,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+) -> io::Result<T> {
+    let mut info = T::default();
+    // SAFETY: the caller pairs the class with its output type and the handle is live.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            class,
+            (&mut info as *mut T).cast(),
+            size_of::<T>() as u32,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(info)
     }
 }
