@@ -19,7 +19,7 @@ pub(super) struct Connection<R> {
     pub(super) early: VecDeque<(String, Completion)>,
 }
 
-pub(super) enum ReplyFor {
+enum ReplyFor {
     Login(Method),
     Logout,
     Other,
@@ -223,7 +223,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         result
     }
 
-    pub(super) async fn completion(&mut self, expected: &str) -> Result<Completion> {
+    async fn completion(&mut self, expected: &str) -> Result<Completion> {
         if let Some((_, completion)) = self.early.drain(..).find(|(id, _)| id == expected) {
             return Ok(completion);
         }
@@ -254,7 +254,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
     }
 }
 
-pub(super) fn login_id(value: Option<&Value>) -> Option<&str> {
+fn login_id(value: Option<&Value>) -> Option<&str> {
     let value = value?.as_str()?;
     crate::providers::is_session_id(value).then_some(value)
 }
@@ -266,7 +266,7 @@ pub(super) enum Completion {
     Invalid,
 }
 
-pub(super) fn completed<'a>(method: &str, params: Option<&'a Value>) -> Option<(&'a str, Completion)> {
+fn completed<'a>(method: &str, params: Option<&'a Value>) -> Option<(&'a str, Completion)> {
     if method != "account/login/completed" {
         return None;
     }
@@ -283,7 +283,7 @@ pub(super) fn completed<'a>(method: &str, params: Option<&'a Value>) -> Option<(
     Some((id, completion))
 }
 
-pub(super) fn challenge(method: Method, answer: &Value) -> Option<Progress> {
+fn challenge(method: Method, answer: &Value) -> Option<Progress> {
     match method {
         Method::Browser => {
             let url = answer["authUrl"].as_str()?;
@@ -363,7 +363,7 @@ fn valid_query_value(value: &str) -> bool {
     true
 }
 
-pub(super) fn parse_snapshot(data: &Value) -> Option<Snapshot> {
+fn parse_snapshot(data: &Value) -> Option<Snapshot> {
     use crate::account::auth::AuthSource;
     let required = data["requiresOpenaiAuth"].as_bool()?;
     let account = data.get("account")?;
