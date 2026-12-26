@@ -5,6 +5,7 @@ use crate::base::hooks;
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use super::records::read_stderr;
 #[cfg(test)]
@@ -146,7 +147,7 @@ where
     let cleanup_gate = test_cleanup::get(&spec.cwd);
     let mut child = start(spec, stop, startup, StdioMode::Pipes, None, None).await?;
     let Pipes { input, output, stderr } = Pipes::take(&mut child);
-    let mut drain = tokio::spawn(async move {
+    let drain = tokio::spawn(async move {
         let mut sample = Vec::new();
         let _ = read_stderr(stderr, &mut sample, None, None, false).await;
         sample
@@ -207,37 +208,53 @@ where
     }
     cleanup(&mut child).await;
     #[cfg(target_os = "linux")]
-    let settled = if let Some(trace) = diagnostic {
-        // The group leader must be reaped before checking the adopted
-        // children. Keep the same close deadline for their natural exit.
-        let settled = settled && wait_for_session_exit(stop, close_deadline, |limit| {
-            poll_until(limit, sys::orphans_settled)
-        }).await;
-        if settled {
-            trace.record("tree_settled", None);
-        }
-        // Keep ownership even when cancellation or expiry ends observation.
-        while !sys::orphans_gone() {
-            tokio::time::sleep(POLL).await;
-        }
-        settled
-    } else {
-        settled
+    let settled = match diagnostic {
+        Some(trace) => settle_adopted(stop, close_deadline, settled, trace).await,
+        None => settled,
     };
     if let Some(trace) = diagnostic {
         trace.record("tree_reaped", None);
     }
-    let sample = match timeout(GRACE, &mut drain).await {
+    let sample = sample_within_grace(drain).await;
+    outcome
+        .map(|value| Closed { value, exit, settled })
+        .map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+}
+
+/// Watch the orphans the core adopted, within the same close deadline, and hold
+/// them until they are gone.
+#[cfg(target_os = "linux")]
+async fn settle_adopted(
+    stop: &Stop,
+    close_deadline: Option<Instant>,
+    settled: bool,
+    trace: &CloseDiagnostic,
+) -> bool {
+    // The group leader must be reaped before checking the adopted
+    // children. Keep the same close deadline for their natural exit.
+    let settled = settled && wait_for_session_exit(stop, close_deadline, |limit| {
+        poll_until(limit, sys::orphans_settled)
+    }).await;
+    if settled {
+        trace.record("tree_settled", None);
+    }
+    // Keep ownership even when cancellation or expiry ends observation.
+    while !sys::orphans_gone() {
+        tokio::time::sleep(POLL).await;
+    }
+    settled
+}
+
+/// The stderr sample, unless the stream stays open for longer than `GRACE`.
+async fn sample_within_grace(mut drain: JoinHandle<Vec<u8>>) -> Vec<u8> {
+    match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
         Err(_) => {
             drain.abort();
             let _ = drain.await;
             Vec::new()
         }
-    };
-    outcome
-        .map(|value| Closed { value, exit, settled })
-        .map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+    }
 }
 
 /// One-turn completion also requires a timely zero exit and settled descendants.
