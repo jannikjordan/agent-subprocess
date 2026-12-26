@@ -220,22 +220,10 @@ impl Context {
             {
                 let store = store.clone();
                 move || {
-                    if !explicit_home
-                        && action != Action::Status
-                        && std::fs::symlink_metadata(&home)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        crate::system::platform::create_private_directory(&home)
-                            .or_else(|error| {
-                                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                                    Ok(())
-                                } else {
-                                    Err(error)
-                                }
-                            })
-                            .map_err(|_| {
-                                unsupported("The Codex credential store could not be created.")
-                            })?;
+                    if !explicit_home && action != Action::Status {
+                        super::create_missing_home(&home).map_err(|_| {
+                            unsupported("The Codex credential store could not be created.")
+                        })?;
                     }
                     store
                         .bind(false, !explicit_home && action == Action::Status)
@@ -343,12 +331,7 @@ pub(crate) async fn inventory(
         "terminal_sign_in":"This provider has no terminal sign-in route.",
         "sign_out":unavailable.unwrap_or("not live-verified"),
     }}));
-    info.auth_status = match snapshot.status {
-        Status::Eligible => "signed_in",
-        Status::Ineligible => "subscription_required",
-        Status::Out => "signed_out",
-        Status::Unknown => "unknown",
-    };
+    info.auth_status = snapshot.status.inventory_name();
     info.plan = snapshot.plan.map(str::to_owned);
     if info.compatible {
         info.auth_source = snapshot.auth_source;

@@ -125,22 +125,10 @@ impl Context {
                 let store = store.clone();
                 let home = home.clone();
                 move || {
-                    if !explicit
-                        && action != Action::Status
-                        && std::fs::symlink_metadata(&home)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        crate::system::platform::create_private_directory(&home)
-                            .or_else(|error| {
-                                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                                    Ok(())
-                                } else {
-                                    Err(error)
-                                }
-                            })
-                            .map_err(|_| {
-                                unsupported("Claude Code's credential store could not be created.")
-                            })?;
+                    if !explicit && action != Action::Status {
+                        super::create_missing_home(&home).map_err(|_| {
+                            unsupported("Claude Code's credential store could not be created.")
+                        })?;
                     }
                     store.bind_claude_auth(action != Action::SignOut, explicit)
                 }
@@ -531,12 +519,7 @@ pub(super) async fn inventory(
         info.compatible = true;
         info.plan = snapshot.plan.map(str::to_owned);
         info.auth_source = snapshot.auth_source;
-        info.auth_status = match snapshot.status {
-            Status::Out => "signed_out",
-            Status::Eligible => "signed_in",
-            Status::Ineligible => "subscription_required",
-            Status::Unknown => "unknown",
-        };
+        info.auth_status = snapshot.status.inventory_name();
     }
     detected.apply(info, outcome.err());
     let unavailable = info.error.as_ref().map(|error| error.message.as_str());
