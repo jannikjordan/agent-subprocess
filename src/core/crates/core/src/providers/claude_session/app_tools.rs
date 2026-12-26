@@ -116,12 +116,12 @@ impl Events for Writer {
     }
 }
 
-pub(crate) fn unsupported(message: &'static str) -> Failure {
-    Failure::new("unsupported_setting", message)
+fn startup_unattested() -> Failure {
+    Failure::unsupported("Claude did not attest app_tools before the startup deadline.")
 }
 
 fn policy_failure(reason: &'static str, message: &'static str) -> Failure {
-    unsupported(message).with_reason(reason)
+    Failure::unsupported(message).with_reason(reason)
 }
 
 fn mismatch(message: &'static str) -> Failure {

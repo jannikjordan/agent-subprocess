@@ -77,7 +77,7 @@ pub(crate) fn launch_environment(
 }
 
 fn passthrough_names(input: &[String]) -> Result<HashSet<String>, Failure> {
-    let invalid = |message| Failure::new("invalid_request", message);
+    let invalid = |message| Failure::invalid_request(message);
     if input.len() > 64 {
         return Err(invalid("env_passthrough accepts at most 64 names."));
     }

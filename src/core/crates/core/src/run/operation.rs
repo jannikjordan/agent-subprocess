@@ -131,10 +131,7 @@ tokio::task_local! { pub(crate) static TEST_IMAGE_ROUTE: (); }
 
 pub(crate) fn check_platform() -> std::result::Result<Platform, Failure> {
     platform::current().ok_or_else(|| {
-        Failure::new(
-            "unsupported_setting",
-            "Provider processes require macOS, Windows or Linux.",
-        )
+        Failure::unsupported("Provider processes require macOS, Windows or Linux.")
     })
 }
 
@@ -182,11 +179,7 @@ pub(crate) async fn select_installation<'a>(
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
         {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Windows requires a native .exe provider launcher.",
-            )
-            .into());
+            return Err(Failure::native_launcher_required().into());
         }
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
@@ -247,10 +240,7 @@ pub(super) fn without_compatible<T>(incompatible: Option<T>, error: Option<std::
     match (incompatible, error) {
         (Some(installation), _) => Ok(installation),
         (None, Some(error)) => Err(error.into()),
-        (None, None) => Err(Failure::new(
-            "cli_missing",
-            "Install the requested official provider CLI.",
-        )
+        (None, None) => Err(Failure::cli_missing()
         .into()),
     }
 }
@@ -282,8 +272,7 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
     if valid {
         Ok(())
     } else {
-        Err(Failure::new(
-            "invalid_request",
+        Err(Failure::invalid_request(
             "Use a trusted provider command with an absolute executable path.",
         ))
     }

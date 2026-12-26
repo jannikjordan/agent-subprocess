@@ -23,10 +23,7 @@ pub(super) fn check_mode(requested: &str, effective: &Value) -> Result<()> {
     if effective == native_mode(requested) || (requested == "ask" && effective == "default") {
         return Ok(());
     }
-    Err(Failure::new(
-        "unsupported_setting",
-        "Claude reported a different permission mode.",
-    )
+    Err(Failure::unsupported("Claude reported a different permission mode.")
     .into())
 }
 

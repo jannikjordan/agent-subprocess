@@ -39,8 +39,7 @@ pub(super) fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) 
     if !evidence::permission_mode_feature(mode)
         .is_some_and(|feature| evidence::supports(provider, feature))
     {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             "The provider does not offer the requested approval mode.",
         ));
     }
@@ -56,8 +55,7 @@ pub(super) fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) 
 
 pub(super) fn require_mode_mapping(mode: &str, mapped: &[&str]) -> Result<()> {
     if evidence::permission_mode_feature(mode).is_some() && !mapped.contains(&mode) {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             "The adapter does not implement the requested approval mode.",
         ));
     }
@@ -201,9 +199,7 @@ impl OpenSession {
             .and_then(Value::as_str)
             .and_then(|path| crate::system::platform::resolve(Path::new(path)).ok())
             .filter(|path| path.is_dir())
-            .ok_or_else(|| {
-                Failure::new("invalid_request", "Choose an existing working directory.")
-            })?;
+            .ok_or_else(Failure::missing_directory)?;
         Ok(Self {
             cwd: cwd.into_os_string().into_string().map_err(|_| invalid())?,
             executable,

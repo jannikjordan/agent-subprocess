@@ -22,10 +22,7 @@ impl ReportSpec {
     /// Compile the raw opt-in value before a provider is selected.
     pub(crate) fn read(input: &[u8]) -> Result<Self, Failure> {
         Self::compile(input).ok_or_else(|| {
-            Failure::new(
-                "invalid_request",
-                "The task report specification is invalid.",
-            )
+            Failure::invalid_request("The task report specification is invalid.")
         })
     }
 

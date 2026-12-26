@@ -36,7 +36,7 @@ impl Ids {
         bytes: usize,
     ) -> Result<()> {
         if id.is_empty() || id.len() > MAX_ID_LEN || id.chars().any(char::is_control) {
-            return Err(Failure::protocol("Claude sent malformed app_tools call metadata.").into());
+            return Err(malformed_call().into());
         }
         if self.owners.contains_key(id) {
             return Ok(());
@@ -48,6 +48,10 @@ impl Ids {
         self.bytes += id.len();
         Ok(())
     }
+}
+
+fn malformed_call() -> Failure {
+    Failure::protocol("Claude sent malformed app_tools call metadata.")
 }
 
 fn tracking_limit() -> Error {
@@ -287,7 +291,7 @@ impl Calls {
         writer: &dyn Events,
     ) -> Result<()> {
         let kind = frame["type"].as_str().unwrap_or_default();
-        let bad = || Failure::protocol("Claude sent malformed app_tools call metadata.");
+        let bad = malformed_call;
         if let Some(id) = record_id(frame) {
             self.ids.remember(id, self.turn)?;
         }
@@ -477,7 +481,7 @@ impl Calls {
         denied: bool,
     ) -> Result<&mut Call> {
         if name.len() > MAX_ID_LEN {
-            return Err(Failure::protocol("Claude sent malformed app_tools call metadata.").into());
+            return Err(malformed_call().into());
         }
         let app = Self::tool(name, config)?;
         if !self.items.contains_key(id) {

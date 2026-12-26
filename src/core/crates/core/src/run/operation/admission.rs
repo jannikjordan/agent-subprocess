@@ -146,7 +146,7 @@ pub(super) async fn admit<'a>(
         if request.max_turns.is_some() {
             return Err(turn_limit::unsupported(problem.clone()).into());
         }
-        let failure = Failure::new("unsupported_setting", problem);
+        let failure = Failure::unsupported(problem);
         return Err(if request.native_web_search {
             failure.with_native_tool(
                 "web_search",

@@ -341,7 +341,7 @@ pub fn invalid_inventory() -> Vec<Value> {
                 "plan": null,
                 "limits": [],
                 "usage_status": "not_requested",
-                "error": Failure::new("invalid_request", "The request frame is invalid.").to_json(),
+                "error": Failure::unreadable_frame().to_json(),
             })
         })
         .collect()

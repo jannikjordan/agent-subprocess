@@ -712,10 +712,7 @@ impl<'a> Installation<'a> {
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
             if output.len() + record.len() > limit {
-                return Err(Failure::new(
-                    "unsupported_setting",
-                    "The CLI sent too much output.",
-                ));
+                return Err(Failure::unsupported("The CLI sent too much output."));
             }
             output.extend_from_slice(record);
             Ok(Reply::Nothing)

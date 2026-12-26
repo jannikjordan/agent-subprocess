@@ -44,7 +44,7 @@ fn gui_desktop() -> Result<()> {
     #[cfg(target_os = "linux")]
     if !process::auth_gui_containment_available() {
         return Err(
-            unsupported("The core cannot supervise the Claude Code sign-in process tree.").into(),
+            Failure::unsupported("The core cannot supervise the Claude Code sign-in process tree.").into(),
         );
     }
     Ok(())
@@ -79,10 +79,6 @@ fn caller_has_graphic_session() -> bool {
 
 fn terminal_required() -> Failure {
     Failure::new("auth_terminal_required", TERMINAL_REMEDY)
-}
-
-fn unsupported(message: &'static str) -> Failure {
-    Failure::new("unsupported_setting", message)
 }
 
 fn failed() -> Failure {
@@ -127,7 +123,7 @@ impl Context {
                 move || {
                     if !explicit && action != Action::Status {
                         super::create_missing_home(&home).map_err(|_| {
-                            unsupported("Claude Code's credential store could not be created.")
+                            Failure::unsupported("Claude Code's credential store could not be created.")
                         })?;
                     }
                     store.bind_claude_auth(action != Action::SignOut, explicit)
@@ -137,7 +133,7 @@ impl Context {
         process::before_stop(prepare, stop, deadline).await??;
         let home = store.bound_path().unwrap_or(&home);
         if home.to_str().is_none() {
-            return Err(unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
+            return Err(Failure::unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
         }
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(STORE));
         // The default store is not exported: on macOS Claude Code keys its keychain
@@ -183,7 +179,7 @@ impl Context {
                         if (action == Action::SignIn && !bound.login)
                             || (action == Action::SignOut && !bound.logout)
                         {
-                            return Err(unsupported(
+                            return Err(Failure::unsupported(
                                 "Claude Code does not declare the requested auth command.",
                             )
                             .into());
@@ -288,10 +284,10 @@ pub(super) async fn execute(
     match request.method {
         Some(Method::Gui) => gui_platform()?,
         Some(Method::Browser | Method::Device) => {
-            return Err(unsupported("Claude Code sign-in requires its terminal route.").into());
+            return Err(Failure::unsupported("Claude Code sign-in requires its terminal route.").into());
         }
         Some(Method::Terminal) if !process::native_auth_terminal() => {
-            return Err(unsupported(TERMINAL_REFUSAL).into());
+            return Err(Failure::unsupported(TERMINAL_REFUSAL).into());
         }
         _ => {}
     }

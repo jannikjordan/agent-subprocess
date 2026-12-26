@@ -33,12 +33,8 @@ fn failed() -> Failure {
     )
 }
 
-fn unsupported(message: &'static str) -> Failure {
-    Failure::new("unsupported_setting", message)
-}
-
 fn account_method_missing() -> Failure {
-    unsupported("The Codex App Server does not support the requested account method.")
+    Failure::unsupported("The Codex App Server does not support the requested account method.")
 }
 
 pub(super) async fn execute(
@@ -50,10 +46,10 @@ pub(super) async fn execute(
     cancellation: &mut Option<&'static str>,
 ) -> Result<()> {
     if matches!(request.method, Some(Method::Terminal | Method::Gui)) {
-        return Err(unsupported("This provider authentication route is unavailable.").into());
+        return Err(Failure::unsupported("This provider authentication route is unavailable.").into());
     }
     if request.method == Some(Method::Browser) {
-        return Err(unsupported(BROWSER_REFUSAL).into());
+        return Err(Failure::unsupported(BROWSER_REFUSAL).into());
     }
     let context = Context::new(id.action, events.stop, deadline).await?;
     let _locks = if id.action != Action::Status {
@@ -206,7 +202,7 @@ impl Context {
         let host_cwd = std::env::current_dir()?;
         if let Some(home) = configured {
             if home.to_str().is_none() {
-                return Err(unsupported("CODEX_HOME must be valid Unicode.").into());
+                return Err(Failure::unsupported("CODEX_HOME must be valid Unicode.").into());
             }
             env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
             env.push(("CODEX_HOME".into(), home));
@@ -222,12 +218,12 @@ impl Context {
                 move || {
                     if !explicit_home && action != Action::Status {
                         super::create_missing_home(&home).map_err(|_| {
-                            unsupported("The Codex credential store could not be created.")
+                            Failure::unsupported("The Codex credential store could not be created.")
                         })?;
                     }
                     store
                         .bind(false, !explicit_home && action == Action::Status)
-                        .map_err(|_| unsupported("The Codex credential store could not be bound."))
+                        .map_err(|_| Failure::unsupported("The Codex credential store could not be bound."))
                 }
             },
         );
@@ -266,7 +262,7 @@ impl Context {
                     async |mut installation, probe_deadline| {
                         installation.check(&[&launch]).await?;
                         if !installation.compatible() {
-                            return Err(unsupported(
+                            return Err(Failure::unsupported(
                                 "The Codex App Server command is incompatible.",
                             )
                             .into());
@@ -385,7 +381,7 @@ async fn exchange(
                 probe_deadline,
             )
             .await?
-            .map_err(|_| unsupported("The Codex App Server handshake is incompatible."))?;
+            .map_err(|_| Failure::unsupported("The Codex App Server handshake is incompatible."))?;
             let store = bound.context.store.clone();
             probe
                 .verify_store("auth-verify-reported", move || {

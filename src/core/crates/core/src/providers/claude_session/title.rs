@@ -9,6 +9,10 @@ pub(super) struct Rename {
     pub(super) notified: bool,
 }
 
+pub(super) fn unconfirmed_title() -> Failure {
+    Failure::new("provider_error", "Claude did not confirm the title change.")
+}
+
 pub(super) fn valid_title(title: &str) -> bool {
     !title.is_empty()
         && title == title.trim()
@@ -24,10 +28,7 @@ pub(super) fn rename_unavailable() -> Failure {
 }
 
 pub(super) fn invalid_title() -> Failure {
-    Failure::new(
-        "invalid_request",
-        "Choose a nonempty single-line Claude session title.",
-    )
+    Failure::invalid_request("Choose a nonempty single-line Claude session title.")
 }
 
 impl<'a> Connection<'a> {
@@ -134,10 +135,7 @@ impl<'a> Connection<'a> {
             self.title = Some(rename.title);
             Ok(data)
         } else {
-            Err(Failure::new(
-                "provider_error",
-                "Claude did not confirm the title change.",
-            ))
+            Err(unconfirmed_title())
         };
         self.events
             .send(ProviderEvent::TitleResult(outcome))

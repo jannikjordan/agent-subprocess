@@ -199,10 +199,7 @@ impl Store {
         if let Some(binding) = self.binding.get()
             && Identity::of(&binding.path).ok().as_ref() != Some(&binding.identity)
         {
-            return Err(Failure::new(
-                "core_error",
-                "The provider's session store changed.",
-            ));
+            return Err(store_changed());
         }
         Ok(())
     }
@@ -220,10 +217,7 @@ impl Store {
                     .is_ok_and(|current| current.identity == binding.identity)
             };
             if !matches {
-                return Err(Failure::new(
-                    "core_error",
-                    "The provider's session store changed.",
-                ));
+                return Err(store_changed());
             }
         }
         self.verify()
@@ -239,10 +233,7 @@ impl Store {
                 .ok()
                 .is_none_or(|home| home.identity != binding.identity)
         {
-            return Err(Failure::new(
-                "core_error",
-                "The provider reported a different session store.",
-            ));
+            return Err(foreign_store());
         }
         Ok(())
     }
@@ -255,10 +246,7 @@ impl Store {
             if reported.is_absolute() && binding.matches_first_use(reported, target) {
                 return self.verify();
             }
-            return Err(Failure::new(
-                "core_error",
-                "The provider reported a different session store.",
-            ));
+            return Err(foreign_store());
         }
         if reported.is_absolute()
             && self.bound_path().is_none()
@@ -390,18 +378,14 @@ fn lock_auth_keys(
     keys.iter()
         .map(|key| {
             let file = open(key).map_err(|_| {
-                Failure::new(
-                    "unsupported_setting",
-                    "The credential-store lock namespace is unavailable.",
-                )
+                Failure::unsupported("The credential-store lock namespace is unavailable.")
             })?;
             LockedFile::try_lock(file).map_err(|error| match error {
                 TryLockError::WouldBlock => Failure::new(
                     "auth_busy",
                     "Another operation is changing this provider's credentials.",
                 ),
-                TryLockError::Error(_) => Failure::new(
-                    "unsupported_setting",
+                TryLockError::Error(_) => Failure::unsupported(
                     "The credential store cannot be locked.",
                 ),
             })
@@ -524,6 +508,17 @@ fn resolve_error(error: io::Error, provider: Provider, resume: bool) -> Failure 
     } else {
         store_error()
     }
+}
+
+fn store_changed() -> Failure {
+    Failure::new("core_error", "The provider's session store changed.")
+}
+
+fn foreign_store() -> Failure {
+    Failure::new(
+        "core_error",
+        "The provider reported a different session store.",
+    )
 }
 
 fn store_error() -> Failure {

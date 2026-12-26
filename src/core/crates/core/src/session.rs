@@ -217,10 +217,7 @@ async fn adapter(
         }
         return Ok(Box::new(adapter));
     }
-    Err(Failure::new(
-        "unsupported_setting",
-        "The provider does not support interactive sessions.",
-    ))
+    Err(Failure::unsupported("The provider does not support interactive sessions."))
 }
 
 pub(crate) async fn run(
@@ -469,7 +466,7 @@ async fn settle_preparation_close(
                 let slot = writer
                     .command_slot()
                     .await
-                    .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
+                    .ok_or_else(output_closed)?;
                 let error = if frame.is_empty() {
                     invalid()
                 } else {
@@ -483,6 +480,10 @@ async fn settle_preparation_close(
         }
     }
     Ok(())
+}
+
+fn output_closed() -> Failure {
+    Failure::new("core_error", "The SDK output closed.")
 }
 
 fn provider_exit() -> Failure {
@@ -593,7 +594,7 @@ async fn receive(
     let slot = writer
         .command_slot()
         .await
-        .ok_or_else(|| Failure::new("core_error", "The SDK output closed."))?;
+        .ok_or_else(output_closed)?;
     Ok((frames.recv().await, slot))
 }
 

@@ -151,8 +151,7 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
         return Some(crate::rules::run_rules::validation_failure("deadline"));
     }
     if fields.has(REMOVED_ATTESTATION) {
-        return Some(Failure::new(
-            "unsupported_setting",
+        return Some(Failure::unsupported(
             "This core no longer runs app tools under an attested supervisor. Update the SDK.",
         ));
     }
@@ -166,7 +165,7 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     if fields.has(crate::rules::turn_limit::FEATURE)
         && fields.get("workspace_trusted").is_some_and(|value| !value.is_boolean())
     {
-        return Some(Failure::new("invalid_request", "Invalid workspace_trusted. Expected a boolean."));
+        return Some(Failure::invalid_request("Invalid workspace_trusted. Expected a boolean."));
     }
     let native_tool_failure = crate::rules::run_rules::native_tool_failure(
         fields.get("native_tools"),
@@ -181,20 +180,14 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     }
     if permissions == Some("user_cli") {
         if !fields.is_true("workspace_trusted") {
-            return Some(Failure::new(
-                "invalid_request",
-                crate::rules::run_rules::CONFIGURED_CONSENT,
-            ));
+            return Some(Failure::invalid_request(crate::rules::run_rules::CONFIGURED_CONSENT));
         }
         if fields.has("approval_timeout_seconds")
             && !fields
                 .seconds("approval_timeout_seconds")
                 .is_ok_and(|seconds| seconds <= 315360000.0)
         {
-            return Some(Failure::new(
-                "invalid_request",
-                crate::rules::run_rules::CONFIGURED_TIMEOUT,
-            ));
+            return Some(Failure::invalid_request(crate::rules::run_rules::CONFIGURED_TIMEOUT));
         }
     }
     let Ok(persistent) = fields.persistent() else {
@@ -217,7 +210,7 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
             .err()
             .or_else(|| {
                 (permissions != Some("user_cli")).then(|| {
-                    Failure::new("unsupported_setting", crate::rules::run_rules::CONFIGURED_POLICY_ROUTE)
+                    Failure::unsupported(crate::rules::run_rules::CONFIGURED_POLICY_ROUTE)
                 })
             })
     } else {
@@ -228,13 +221,11 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     }
     let bounds_failure = if fields.has("approval_timeout_seconds") && permissions != Some("user_cli") {
         if fields.seconds("approval_timeout_seconds").is_err() {
-            return Some(Failure::new(
-                "invalid_request",
+            return Some(Failure::invalid_request(
                 "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.",
             ));
         }
-        Some(Failure::new(
-            "unsupported_setting",
+        Some(Failure::unsupported(
             "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.",
         ))
     } else {
