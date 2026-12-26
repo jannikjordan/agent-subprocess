@@ -6,7 +6,7 @@ use crate::base::failure::Failure;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(in crate::providers) struct CodexScope<'a> {
     pub(in crate::providers) thread: Option<&'a str>,
     pub(in crate::providers) turn: Option<&'a str>,
@@ -74,13 +74,13 @@ fn completed_text(item: &Map<String, Value>, completed: bool) -> Result<Option<&
         .transpose()
 }
 
-pub(in crate::providers) struct AssistantCompletion {
+pub(super) struct AssistantCompletion {
     reported_phase: Option<String>,
-    pub(in crate::providers) text: String,
-    pub(in crate::providers) display: Option<String>,
+    pub(super) text: String,
+    pub(super) display: Option<String>,
 }
 
-pub(in crate::providers) enum CodexItem {
+enum CodexItem {
     Other,
     Assistant {
         phase: Option<String>,
@@ -92,16 +92,24 @@ pub(in crate::providers) enum CodexItem {
 /// while App Server must supply both IDs from the acknowledged turn.
 #[derive(Default)]
 pub(in crate::providers) struct CodexAuthority {
-    pub(in crate::providers) thread: Option<String>,
-    pub(in crate::providers) turn: Option<String>,
-    pub(in crate::providers) requires_scope: bool,
-    pub(in crate::providers) turn_started: bool,
-    pub(in crate::providers) has_phase: bool,
-    pub(in crate::providers) items: HashMap<String, CodexItem>,
-    pub(in crate::providers) item_bytes: usize,
+    thread: Option<String>,
+    turn: Option<String>,
+    requires_scope: bool,
+    pub(super) turn_started: bool,
+    has_phase: bool,
+    items: HashMap<String, CodexItem>,
+    item_bytes: usize,
 }
 
 impl CodexAuthority {
+    /// An exec turn, which knows at most the thread it resumes.
+    pub(super) fn resuming(thread: Option<String>) -> Self {
+        Self {
+            thread,
+            ..Self::default()
+        }
+    }
+
     pub(in crate::providers) fn acknowledged(thread: &str, turn: &str) -> Result<Self, Failure> {
         if thread.is_empty() || turn.is_empty() {
             return Err(Failure::protocol(
@@ -124,7 +132,19 @@ impl CodexAuthority {
     ) -> Result<bool, Failure> {
         self.adopt_scope(scope)?;
         match observation {
-            CodexObservation::TurnStarted => self.begin_turn(terminal),
+            CodexObservation::TurnStarted => {
+                if terminal
+                    || self.turn_started
+                    || self
+                        .items
+                        .values()
+                        .any(|item| matches!(item, CodexItem::Assistant { .. }))
+                {
+                    return Err(Failure::protocol("Codex started another turn."));
+                }
+                self.turn_started = true;
+                Ok(false)
+            }
             CodexObservation::Item { id, assistant } if !id.is_empty() => {
                 self.record_item(id, assistant, terminal)
             }
@@ -144,10 +164,7 @@ impl CodexAuthority {
             thread: self.thread.as_deref(),
             turn: self.turn.as_deref(),
         }
-        .merge(CodexScope {
-            thread: scope.thread,
-            turn: scope.turn,
-        })?;
+        .merge(scope)?;
         if self.thread.is_none() {
             self.thread = scope.thread.map(str::to_owned);
         }
@@ -155,20 +172,6 @@ impl CodexAuthority {
             self.turn = scope.turn.map(str::to_owned);
         }
         Ok(())
-    }
-
-    fn begin_turn(&mut self, terminal: bool) -> Result<bool, Failure> {
-        if terminal
-            || self.turn_started
-            || self
-                .items
-                .values()
-                .any(|item| matches!(item, CodexItem::Assistant { .. }))
-        {
-            return Err(Failure::protocol("Codex started another turn."));
-        }
-        self.turn_started = true;
-        Ok(false)
     }
 
     /// Track one item through its lifecycle; true for an identical replay.
@@ -252,7 +255,7 @@ impl CodexAuthority {
         })
     }
 
-    pub(in crate::providers) fn final_completion(&self) -> Option<&AssistantCompletion> {
+    pub(super) fn final_completion(&self) -> Option<&AssistantCompletion> {
         let mut candidates = self.final_candidates().flatten();
         let answer = candidates.next()?;
         candidates.next().is_none().then_some(answer)
@@ -263,7 +266,7 @@ impl CodexAuthority {
             .map(|completion| completion.text.as_str())
     }
 
-    pub(in crate::providers) fn set_display(&mut self, id: &str, display: String) {
+    pub(super) fn set_display(&mut self, id: &str, display: String) {
         let Some(CodexItem::Assistant {
             completion: Some(completion),
             ..
@@ -330,7 +333,7 @@ impl CodexTurnAnswer {
         terminal: bool,
     ) -> Result<Option<(&'a str, &'a str)>, Failure> {
         let id = nonempty_text(&params["itemId"])?;
-        let text = params["delta"].as_str().ok_or_else(invalid_record)?;
+        let text = params.str_at("delta").ok_or_else(invalid_record)?;
         if terminal {
             return Err(invalid_record());
         }
@@ -371,7 +374,7 @@ impl CodexTurnAnswer {
     }
 }
 
-pub(in crate::providers) fn observe_codex_exec(
+pub(super) fn observe_codex_exec(
     authority: &mut CodexAuthority,
     kind: &str,
     event: &Map<String, Value>,

@@ -35,7 +35,7 @@ impl Decoder {
         Ok(None)
     }
 
-    pub(in crate::providers) fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+    pub(super) fn codex(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let item = event.get("item").and_then(Value::as_object);
         let item_type = item
             .and_then(|item| item.str_at("type"));
@@ -90,7 +90,33 @@ impl Decoder {
                     self.hint = Some(hint);
                 }
             }
-            "item.started" | "item.completed" => return self.codex_item(kind, item, item_type, activity),
+            "item.started" | "item.completed" => {
+                if item_type == Some("agent_message") && kind == "item.completed" {
+                    if self.terminal {
+                        return Err(Failure::protocol(
+                            "Codex sent assistant text after the turn ended.",
+                        ));
+                    }
+                    let Some(text) = item
+                        .and_then(|item| item.str_at("text"))
+                    else {
+                        return Err(Failure::protocol(
+                            "Codex emitted a malformed assistant message.",
+                        ));
+                    };
+                    self.text = Some(text.to_owned());
+                    return Ok(Some((EventKind::AnswerSnapshot, text.to_owned())));
+                }
+                let Some(activity) = activity else {
+                    return Ok(None);
+                };
+                let suffix = if kind == "item.started" {
+                    "started"
+                } else {
+                    "completed"
+                };
+                return Ok(Some((EventKind::Activity, format!("{activity}_{suffix}"))));
+            }
             _ => {}
         }
         Ok(None)
@@ -179,42 +205,7 @@ impl Decoder {
         Ok(())
     }
 
-    /// The answer of a completed assistant item, or the activity of a tool item.
-    fn codex_item(
-        &mut self,
-        kind: &str,
-        item: Option<&Map<String, Value>>,
-        item_type: Option<&str>,
-        activity: Option<&'static str>,
-    ) -> Result<Decoded, Failure> {
-        if item_type == Some("agent_message") && kind == "item.completed" {
-            if self.terminal {
-                return Err(Failure::protocol(
-                    "Codex sent assistant text after the turn ended.",
-                ));
-            }
-            let Some(text) = item
-                .and_then(|item| item.str_at("text"))
-            else {
-                return Err(Failure::protocol(
-                    "Codex emitted a malformed assistant message.",
-                ));
-            };
-            self.text = Some(text.to_owned());
-            return Ok(Some((EventKind::AnswerSnapshot, text.to_owned())));
-        }
-        let Some(activity) = activity else {
-            return Ok(None);
-        };
-        let suffix = if kind == "item.started" {
-            "started"
-        } else {
-            "completed"
-        };
-        Ok(Some((EventKind::Activity, format!("{activity}_{suffix}"))))
-    }
-
-    pub(in crate::providers) fn codex_tool_activity(
+    fn codex_tool_activity(
         &self,
         item_type: Option<&str>,
     ) -> Result<Option<&'static str>, Failure> {

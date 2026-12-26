@@ -11,13 +11,13 @@ use reports::{ClaudeReports, ReportAdapter, ReportRecord};
 use serde_json::{Map, Value};
 use shape::*;
 
-pub(in crate::providers) mod claude;
+mod claude;
 mod claude_result;
-pub(in crate::providers) mod codex;
-pub(in crate::providers) mod codex_items;
-pub(in crate::providers) mod diagnostics;
-pub(in crate::providers) mod reports;
-pub(in crate::providers) mod shape;
+mod codex;
+pub(super) mod codex_items;
+pub(super) mod diagnostics;
+pub(super) mod reports;
+pub(super) mod shape;
 
 /// The kind of a decoded live event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,13 +75,13 @@ pub struct Decoder {
 
 /// A member that counts only as text. Missing, null and any other type all
 /// read as `None`; a caller that has to tell them apart reads the member itself.
-pub(in crate::providers) trait TextMember {
+trait TextMember {
     fn str_at(&self, name: &str) -> Option<&str>;
 }
 
 impl TextMember for Value {
     fn str_at(&self, name: &str) -> Option<&str> {
-        self.get(name).and_then(Value::as_str)
+        self.as_object()?.str_at(name)
     }
 }
 
@@ -91,14 +91,14 @@ impl TextMember for Map<String, Value> {
     }
 }
 
-pub(in crate::providers) fn token(value: Option<&Value>) -> Option<String> {
+fn token(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .filter(|text| is_token(text))
         .map(str::to_owned)
 }
 
-pub(in crate::providers) fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
+pub(super) fn usage(value: Option<&Value>) -> Option<Map<String, Value>> {
     let counts: Map<String, Value> = value?
         .as_object()?
         .iter()
@@ -108,16 +108,14 @@ pub(in crate::providers) fn usage(value: Option<&Value>) -> Option<Map<String, V
     (!counts.is_empty()).then_some(counts)
 }
 
-/// The part of a provider's JSON message the core reads. The parser builds
-
-pub(in crate::providers) fn nonempty_text(value: &Value) -> Result<&str, Failure> {
+fn nonempty_text(value: &Value) -> Result<&str, Failure> {
     value
         .as_str()
         .filter(|text| !text.is_empty())
         .ok_or_else(invalid_record)
 }
 
-pub(in crate::providers) fn tool_label(name: Option<&str>) -> &str {
+fn tool_label(name: Option<&str>) -> &str {
     name.filter(|name| {
         name.len() <= 64
             && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -128,11 +126,11 @@ pub(in crate::providers) fn tool_label(name: Option<&str>) -> &str {
     .unwrap_or("unknown_tool")
 }
 
-pub(in crate::providers) fn invalid_record() -> Failure {
+fn invalid_record() -> Failure {
     Failure::protocol("The CLI sent an invalid event record.")
 }
 
-pub(in crate::providers) fn claude_turn_failed() -> Failure {
+fn claude_turn_failed() -> Failure {
     Failure::new("provider_error", "Claude reported a failed turn.")
 }
 
@@ -200,12 +198,9 @@ impl Decoder {
         self.enable_codex_authority();
     }
 
-    pub(in crate::providers) fn enable_codex_authority(&mut self) {
+    fn enable_codex_authority(&mut self) {
         if self.provider == Provider::Codex {
-            self.codex_authority = Some(CodexAuthority {
-                thread: self.resume.clone(),
-                ..CodexAuthority::default()
-            });
+            self.codex_authority = Some(CodexAuthority::resuming(self.resume.clone()));
         }
     }
 
@@ -239,7 +234,7 @@ impl Decoder {
             .or_else(|| recognized_error(diagnostic))
     }
 
-    pub(in crate::providers) fn recognize_missing_session(&self, diagnostic: &str) -> Option<Failure> {
+    fn recognize_missing_session(&self, diagnostic: &str) -> Option<Failure> {
         self.resume
             .as_deref()
             .filter(|_| !self.started)
@@ -256,7 +251,7 @@ impl Decoder {
 
     /// Record that the session started. A not-found hint from before the
     /// start no longer describes this run.
-    pub(in crate::providers) fn start(&mut self) {
+    fn start(&mut self) {
         self.started = true;
         if self.hint.as_ref().map(|hint| hint.code) == Some("session_not_found") {
             self.hint = None;
@@ -280,35 +275,17 @@ impl Decoder {
         self.decode_record(record, remaining)
     }
 
-    pub(in crate::providers) fn decode_record(&mut self, record: &[u8], remaining: usize) -> Result<Decoded, Failure> {
+    fn decode_record(&mut self, record: &[u8], remaining: usize) -> Result<Decoded, Failure> {
         let text = std::str::from_utf8(record).map_err(|_| invalid_record())?;
-        let shape = match self.provider {
-            Provider::Codex => &CODEX_EVENT,
-            Provider::Claude => &CLAUDE_EVENT,
-        };
-        let shape = if self.output_schema {
-            match self.provider {
-                Provider::Codex => &IDENTIFIED_CODEX_EVENT,
-                Provider::Claude => &SCHEMA_CLAUDE_EVENT,
-            }
-        } else {
-            shape
-        };
-        let shape = if self.reports.is_some() {
-            match self.provider {
-                Provider::Codex => &IDENTIFIED_CODEX_EVENT,
-                Provider::Claude => &REPORT_CLAUDE_EVENT,
-            }
-        } else {
-            shape
-        };
         let native_tools = self.provider == Provider::Claude && self.native_web_search;
-        let shape = if native_tools {
-            &NATIVE_CLAUDE_EVENT
-        } else if self.capped_answer.is_some() {
-            &CAPPED_CLAUDE_EVENT
-        } else {
-            shape
+        let shape = match self.provider {
+            _ if native_tools => &NATIVE_CLAUDE_EVENT,
+            _ if self.capped_answer.is_some() => &CAPPED_CLAUDE_EVENT,
+            Provider::Codex if self.reports.is_some() || self.output_schema => &IDENTIFIED_CODEX_EVENT,
+            Provider::Codex => &CODEX_EVENT,
+            Provider::Claude if self.reports.is_some() => &REPORT_CLAUDE_EVENT,
+            Provider::Claude if self.output_schema => &SCHEMA_CLAUDE_EVENT,
+            Provider::Claude => &CLAUDE_EVENT,
         };
         let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
             (false, _) => &[],
@@ -361,7 +338,7 @@ impl Decoder {
         Ok(decoded)
     }
 
-    pub(in crate::providers) fn complete(&mut self) -> Result<(), Failure> {
+    fn complete(&mut self) -> Result<(), Failure> {
         if self.terminal {
             return Err(Failure::protocol(
                 "The CLI sent more than one terminal result.",

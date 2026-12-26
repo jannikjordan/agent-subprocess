@@ -5,9 +5,9 @@ use crate::rules::evidence::RunOptIn;
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 
-pub(in crate::providers) mod claude;
-pub(in crate::providers) mod codex;
-pub(in crate::providers) mod select;
+pub(super) mod claude;
+pub(super) mod codex;
+pub(super) mod select;
 
 /// One CLI invocation. It drives both the argv and the options to verify.
 pub struct Launch {
@@ -37,7 +37,7 @@ pub struct Requirement<'a> {
 }
 
 /// The option tokens among launch arguments, exactly as they are passed.
-pub(in crate::providers) fn options(args: &[String]) -> Vec<&str> {
+fn options(args: &[String]) -> Vec<&str> {
     args.iter()
         .map(String::as_str)
         .filter(|arg| arg.starts_with('-') && *arg != "-")
@@ -45,7 +45,7 @@ pub(in crate::providers) fn options(args: &[String]) -> Vec<&str> {
 }
 
 impl Launch {
-    pub(in crate::providers) fn new(scope: &[&str], args: Vec<String>) -> Self {
+    pub(super) fn new(scope: &[&str], args: Vec<String>) -> Self {
         Self {
             globals: Vec::new(),
             scope: scope.iter().map(|&word| word.to_owned()).collect(),
@@ -181,9 +181,9 @@ impl FileOperand {
 
 pub(crate) const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
-pub(in crate::providers) const CLAUDE_WEB_SEARCH: &str = "WebSearch";
+pub(super) const CLAUDE_WEB_SEARCH: &str = "WebSearch";
 
 /// JSON string syntax, which TOML accepts for basic strings.
-pub(in crate::providers) fn json_string(value: &str) -> String {
+fn json_string(value: &str) -> String {
     Value::String(value.to_owned()).to_string()
 }

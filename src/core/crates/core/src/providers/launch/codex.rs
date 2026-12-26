@@ -36,12 +36,12 @@ pub(in crate::providers) const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
 ];
-pub(in crate::providers) const CODEX_SEARCH_DISABLED: &str = "web_search='disabled'";
+const CODEX_SEARCH_DISABLED: &str = "web_search='disabled'";
 /// Codex refuses an isolated thread with this pin as soon as one managed hook exists
 /// (`validate_explicit_enablement` in
 /// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/registry.rs).
 pub(in crate::providers) const CODEX_HOOKS_DISABLED: &str = "features.hooks=false";
-pub(in crate::providers) const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
+const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     CODEX_SEARCH_DISABLED,
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
@@ -75,7 +75,7 @@ pub(in crate::providers) const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = 
 /// `codex exec` refuses it on resume and App Server does not have it.
 pub(in crate::providers) const CODEX_SUBAGENTS_DISABLED: [&str; 2] = ["agents.enabled=false", "features.multi_agent_v2=false"];
 
-pub(in crate::providers) fn workspace_has_codex_config(cwd: &Path) -> bool {
+pub(super) fn workspace_has_codex_config(cwd: &Path) -> bool {
     // The user's default CLI configuration is suppressed by --ignore-user-config.
     let home = platform::home_directory().map(|home| platform::resolve_lenient(&home));
     cwd.ancestors()
@@ -126,7 +126,7 @@ pub(in crate::providers) fn codex_config_settings(cwd: &str, extra: &[String]) -
 /// Codex's own catalog routing and cache; a catalog URL in the user's
 /// Codex home is limited to ChatGPT hosts by Codex
 /// (`merge_configured_model_providers` in model-provider-info/src/lib.rs).
-pub(in crate::providers) const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
+const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
 
 /// Build the App Server launch that reads account status. It opens the user's
 /// Codex databases, as every normal `codex` start does: Codex can migrate them,
@@ -141,7 +141,7 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
     codex_app_server_stdio(codex_config_options(cwd, &codex_private_settings(cwd)))
 }
 
-/// What every App Server start outside a turn pins.
+/// The restricted settings the account and sign-in launches share.
 fn codex_probe_settings() -> [String; 2] {
     [
         CODEX_PROBE_DISCOVERY.to_owned(),
@@ -162,7 +162,7 @@ pub(crate) fn codex_auth_launch(cwd: &str) -> Launch {
 
 /// Settings of the image generation run beyond the restricted ones: nothing
 /// else that could act stays on, and Codex keeps the image bytes inline.
-pub(in crate::providers) const CODEX_IMAGE_GENERATION_PINS: [&str; 10] = [
+const CODEX_IMAGE_GENERATION_PINS: [&str; 10] = [
     "features.plugins=false",
     "features.sleep_tool=false",
     "features.skill_mcp_dependency_install=false",
