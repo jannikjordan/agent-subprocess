@@ -280,3 +280,21 @@ impl Drop for ProviderEvents {
         self.gate.lock().unwrap().connected = false;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No host command reaches an adapter before its CLI runs, so only a direct call
+    /// can show that any control but a close fails the start.
+    #[tokio::test]
+    async fn only_a_close_ends_a_session_before_its_cli_runs() {
+        let (events, _received) = ProviderEvents::for_test();
+        let unexpected = || Failure::new("core_error", "Synthetic unexpected control.");
+        let interrupted = events.closed_before_spawn(Some(Control::Interrupt(1)), unexpected());
+        assert!(interrupted.await.is_err());
+        for command in [Some(Control::Close), None] {
+            assert!(events.closed_before_spawn(command, unexpected()).await.is_ok());
+        }
+    }
+}
