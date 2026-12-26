@@ -9,7 +9,7 @@ Check a language SDK's queue, control reserve and generated protocol tables.
   SDK's table into its source; a drift test per SDK runs its `check`.
 - The run-mode rules (`x-run-mode-rules` in `run.schema.json`) and the static run
   evidence (`src/protocol/run-evidence.json`) go through the same generator into each SDK
-  and into the core (`run_rules/table.rs`).
+  and into the core (`rules/run_rules/table.rs`).
   - The generator refuses:
     - Unknown selector, feature, code or message field.
     - Feature missing label, subject or remedy clauses.
