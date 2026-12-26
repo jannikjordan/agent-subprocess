@@ -4,7 +4,7 @@ use super::{Inbound, RunIdentity, WINDOW, identity};
 use crate::base::failure::Failure;
 use crate::providers::Provider;
 use crate::run::run_usage::RUN_USAGE;
-use crate::wire::fields::{ModelSelection, deadline, executable, persistent, string_if_present};
+use crate::wire::fields::{Fields, ModelSelection, deadline, executable, string_if_present};
 use crate::wire::members::{Field, Members, Projection, consent, members, payload, plain, raw_payload};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -136,106 +136,80 @@ pub(super) fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound
 /// Validate only the selection, before any opt-in payload is compiled.
 pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     let invalid = crate::rules::run_rules::invalid_selector;
+    let fields = Fields(frame);
+    let permissions = fields.str("permissions");
+    let provider = fields.str("provider").unwrap_or_default();
+    let retention = fields.retention();
     if deadline(frame).is_err() {
         return Some(crate::rules::run_rules::validation_failure("deadline"));
     }
-    if frame.contains_key(REMOVED_ATTESTATION) {
+    if fields.has(REMOVED_ATTESTATION) {
         return Some(Failure::new(
             "unsupported_setting",
             "This core no longer runs app tools under an attested supervisor. Update the SDK.",
         ));
     }
-    if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
-        || frame.contains_key("app_tools")
-        || frame.contains_key("system_prompt")
+    if permissions == Some("app_tools") || fields.has("app_tools") || fields.has("system_prompt")
     {
         return crate::providers::claude_session::app_tools::config(frame).err();
     }
-    if !matches!(
-        frame.get("permissions").and_then(Value::as_str),
-        Some("prompt_only" | "workspace_read" | "user_cli")
-    ) {
+    if !matches!(permissions, Some("prompt_only" | "workspace_read" | "user_cli")) {
         return Some(invalid("permissions"));
     }
-    if frame.contains_key(crate::rules::turn_limit::FEATURE)
-        && frame.get("workspace_trusted").is_some_and(|value| !value.is_boolean())
+    if fields.has(crate::rules::turn_limit::FEATURE)
+        && fields.get("workspace_trusted").is_some_and(|value| !value.is_boolean())
     {
         return Some(Failure::new("invalid_request", "Invalid workspace_trusted. Expected a boolean."));
     }
     let native_tool_failure = crate::rules::run_rules::native_tool_failure(
-        frame.get("native_tools"),
-        frame.get("artifact_dir"),
-        frame
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        frame
-            .get("permissions")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        if frame.contains_key("resume_session_id") {
-            "resume"
-        } else {
-            frame
-                .get("session")
-                .and_then(Value::as_str)
-                .unwrap_or("ephemeral")
-        },
-        frame.contains_key("output_schema")
-            || frame.contains_key("reports")
-            || frame.get("answer_deltas") == Some(&Value::Bool(true)),
+        fields.get("native_tools"),
+        fields.get("artifact_dir"),
+        provider,
+        permissions.unwrap_or_default(),
+        retention,
+        fields.has("output_schema") || fields.has("reports") || fields.is_true("answer_deltas"),
     );
     if native_tool_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
         return native_tool_failure;
     }
-    if frame.get("permissions").and_then(Value::as_str) == Some("user_cli") {
-        if frame.get("workspace_trusted") != Some(&Value::Bool(true)) {
+    if permissions == Some("user_cli") {
+        if !fields.is_true("workspace_trusted") {
             return Some(Failure::new(
                 "invalid_request",
                 crate::rules::run_rules::CONFIGURED_CONSENT,
             ));
         }
-        if frame.get("approval_timeout_seconds").is_some_and(|x| {
-            !x.as_f64()
-                .is_some_and(|n| n.is_finite() && n > 0.0 && n <= 315360000.0)
-        }) {
+        if fields.has("approval_timeout_seconds")
+            && !fields
+                .seconds("approval_timeout_seconds")
+                .is_ok_and(|seconds| seconds <= 315360000.0)
+        {
             return Some(Failure::new(
                 "invalid_request",
                 crate::rules::run_rules::CONFIGURED_TIMEOUT,
             ));
         }
     }
-    if persistent(frame).is_err() {
+    if fields.persistent().is_err() {
         return Some(invalid("session"));
     }
-    if frame
+    if fields
         .get("resume_session_id")
         .is_some_and(|value| !value.as_str().is_some_and(crate::providers::is_session_id))
     {
         return Some(invalid("resume_session_id"));
     }
-    if frame
+    if fields
         .get("answer_deltas")
         .is_some_and(|value| !value.is_boolean())
     {
         return Some(invalid("answer_deltas"));
     }
-    let approval_failure = if let Some(policy) = frame.get("approval_policy") {
-        let provider = frame
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let retention = if frame.contains_key("resume_session_id") {
-            "resume"
-        } else if persistent(frame) == Ok(true) {
-            "persistent"
-        } else {
-            "ephemeral"
-        };
+    let approval_failure = if let Some(policy) = fields.get("approval_policy") {
         crate::session::approval::check_policy(Some(policy), "run", provider, "ask", retention)
             .err()
             .or_else(|| {
-                (frame.get("permissions").and_then(Value::as_str) != Some("user_cli")).then(|| {
+                (permissions != Some("user_cli")).then(|| {
                     Failure::new("unsupported_setting", crate::rules::run_rules::CONFIGURED_POLICY_ROUTE)
                 })
             })
@@ -245,10 +219,8 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     if approval_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
         return approval_failure;
     }
-    let bounds_failure = if let Some(timeout) = frame.get("approval_timeout_seconds")
-        && frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
-    {
-        if !timeout.as_f64().is_some_and(|x| x.is_finite() && x > 0.0) {
+    let bounds_failure = if fields.has("approval_timeout_seconds") && permissions != Some("user_cli") {
+        if fields.seconds("approval_timeout_seconds").is_err() {
             return Some(Failure::new(
                 "invalid_request",
                 "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.",
@@ -261,7 +233,7 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     } else {
         None
     };
-    if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
+    if fields.has("resume_session_id") && fields.persistent() == Ok(false) {
         return Some(crate::rules::run_rules::validation_failure("retention_pair"));
     }
     native_tool_failure.or(approval_failure).or(bounds_failure)
@@ -288,20 +260,22 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
-    let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
-        || frame.contains_key("app_tools")
-        || frame.contains_key("system_prompt")
-        || frame.contains_key(REMOVED_ATTESTATION)
-        || frame.contains_key(crate::rules::turn_limit::FEATURE)
-        || frame
+    let fields = Fields(frame);
+    let permissions = fields.str("permissions");
+    let scoped = matches!(permissions, Some("user_cli" | "app_tools"))
+        || fields.has("app_tools")
+        || fields.has("system_prompt")
+        || fields.has(REMOVED_ATTESTATION)
+        || fields.has(crate::rules::turn_limit::FEATURE)
+        || fields
             .get("native_tools")
             .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
-        || frame.contains_key("artifact_dir")
-        || frame.contains_key("approval_policy")
-        || frame.contains_key("approval_timeout_seconds")
-        || frame.contains_key("output_schema")
-        || frame.contains_key("reports")
-        || frame
+        || fields.has("artifact_dir")
+        || fields.has("approval_policy")
+        || fields.has("approval_timeout_seconds")
+        || fields.has("output_schema")
+        || fields.has("reports")
+        || fields
             .get("answer_deltas")
             .is_some_and(|value| value != &Value::Bool(false));
     // Keep selector errors attributable until the operation applies stop precedence.
@@ -310,38 +284,19 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         Ok::<_, ()>(RunFrame {
             run_id: run_id.clone(),
             provider,
-            cwd: frame
-                .get("cwd")
-                .and_then(Value::as_str)
-                .ok_or(())?
-                .to_owned(),
-            prompt: frame
-                .get("prompt")
-                .and_then(Value::as_str)
-                .ok_or(())?
-                .to_owned(),
+            cwd: fields.string("cwd").ok_or(())?,
+            prompt: fields.string("prompt").ok_or(())?,
             selection: ModelSelection::parse(frame)?,
             model_family: family_selection(frame, provider)?,
             permissions: if scoped {
-                frame
-                    .get("permissions")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
+                permissions.unwrap_or_default().to_owned()
             } else {
-                frame
-                    .get("permissions")
-                    .and_then(Value::as_str)
-                    .ok_or(())?
-                    .to_owned()
+                permissions.ok_or(())?.to_owned()
             },
-            event_window: frame.get("event_window").cloned(),
-            workspace_trusted: frame.get("workspace_trusted") == Some(&Value::Bool(true)),
-            approval_policy: frame
-                .get("approval_policy")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            approval_timeout_seconds: frame
+            event_window: fields.get("event_window").cloned(),
+            workspace_trusted: fields.is_true("workspace_trusted"),
+            approval_policy: fields.string("approval_policy"),
+            approval_timeout_seconds: fields
                 .get("approval_timeout_seconds")
                 .and_then(Value::as_f64),
             selector_failure: scoped
@@ -353,50 +308,36 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             } else {
                 deadline(frame)?
             },
-            executable: executable(frame.get("executable"))?,
+            executable: executable(fields.get("executable"))?,
             persistent: if scoped {
-                persistent(frame).unwrap_or(false)
+                fields.persistent().unwrap_or(false)
             } else {
-                persistent(frame)?
+                fields.persistent()?
             },
             resume_session_id: if scoped {
-                frame
-                    .get("resume_session_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                fields.string("resume_session_id")
             } else {
                 string_if_present(frame, "resume_session_id")?
             },
             output_schema: raw_object(frame, "output_schema")?,
             reports: raw_object(frame, "reports")?,
-            inventory_events: match frame.get("tool_inventory") {
-                None => false,
-                Some(Value::Bool(true)) => true,
-                _ => return Err(()),
-            },
+            inventory_events: fields.bool_flag("tool_inventory")?,
             app_tools: crate::providers::claude_session::app_tools::config(frame).ok().flatten(),
-            run_usage: match frame.get(RUN_USAGE) {
-                None => false,
-                Some(Value::Bool(true)) => true,
-                _ => return Err(()),
-            },
-            max_turns: frame.get(crate::rules::turn_limit::FEATURE).map(|value| {
+            run_usage: fields.bool_flag(RUN_USAGE)?,
+            max_turns: fields.get(crate::rules::turn_limit::FEATURE).map(|value| {
                 value.as_str().and_then(crate::base::exact_json::Decimal::read)
                     .and_then(crate::base::exact_json::Decimal::as_i64)
                     .and_then(|turns| i32::try_from(turns).ok())
                     .filter(|&turns| turns > 0).ok_or(())
             }).transpose()?,
-            usage_guard: crate::rules::usage_headroom::Guard::parse(frame.get("max_used_percent"), frame.get("on_unavailable"))?,
-            images: crate::run::image_input::parse(frame.get("images"))?,
-            native_web_search: frame
+            usage_guard: crate::rules::usage_headroom::Guard::parse(fields.get("max_used_percent"), fields.get("on_unavailable"))?,
+            images: crate::run::image_input::parse(fields.get("images"))?,
+            native_web_search: fields
                 .get("native_tools")
                 .and_then(Value::as_array)
                 .is_some_and(|tools| tools.iter().any(|tool| tool == "web_search")),
-            artifact_dir: frame
-                .get("artifact_dir")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            answer_deltas: frame
+            artifact_dir: fields.string("artifact_dir"),
+            answer_deltas: fields
                 .get("answer_deltas")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
