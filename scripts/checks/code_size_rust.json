@@ -3,7 +3,7 @@
     "src/core/crates/core/src/auth.rs": [1005],
     "src/core/crates/core/src/compat.rs": [732],
     "src/core/crates/core/src/host_auth/codex.rs": [895],
-    "src/core/crates/core/src/operation.rs": [2295],
+    "src/core/crates/core/src/operation.rs": [2310],
     "src/core/crates/core/src/platform.rs": [783],
     "src/core/crates/core/src/process/mod.rs": [1933],
     "src/core/crates/core/src/process/unix.rs": [1726],

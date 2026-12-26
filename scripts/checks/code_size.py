@@ -25,9 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 LIMITS = {"files": 600, "functions": 100}
 PYTHON_SOURCES = ("src/sdks/python/src/**/*.py", "scripts/**/*.py", "tests/live/*")
 RUST_SOURCES = "src/core/crates/*/src/**/*.rs"
-RUST_TEST_FILE = re.compile(r"/(tests?|test_\w+|\w+_tests)(/|\.rs$)")
+RUST_TEST_FILE = re.compile(r"/(tests?|test_\w+|\w+_tests?)(/|\.rs$)")
 RUST_TEST_ITEM = re.compile(r"( *)#\[(?:cfg\((?:test\)|all\(test\b)|(?:tokio::)?test\b)")
-RUST_FN = re.compile(r'( *)(?:pub(?:\([^)]*\))? )?(?:(?:default|const|async|unsafe|extern "C") )*fn (?:r#)?(\w+)')
+RUST_FN = re.compile(r'( *)(?:pub(?:\([^)]*\))? )?(?:(?:default|const|async|unsafe|extern "[^"]*") )*fn (?:r#)?(\w+)')
 
 
 def generated(text: str) -> bool:
@@ -63,15 +63,25 @@ def python_functions(node: ast.AST, scope: tuple = ()):
 
 
 def block_end(lines: list[str], start: int, indent: str) -> int | None:
-    """Index of the last line of the item at `start`: a one-liner, or up to its closing line."""
-    if lines[start].rstrip().endswith((";", "}")):
+    """Index of the last line of the item at `start`.
+
+    It is a one-liner, ends with a closing bracket at its own indentation, or,
+    unless its first line opens a block, with the ";" before the code returns there.
+    """
+    first = lines[start].rstrip()
+    if first.endswith((";", "}")):
         return start
     for index in range(start + 1, len(lines)):
-        line = lines[index].rstrip()
-        if line.startswith(indent + "}") and not line.endswith("{"):
-            return index
-        if line.startswith(indent + ")") and line.endswith(";"):
-            return index  # a declaration without a body
+        line = lines[index].strip()
+        depth = len(lines[index]) - len(lines[index].lstrip())
+        if not line or depth > len(indent):
+            continue
+        if depth == len(indent) and line[0] in "})]":
+            if line.endswith((";", ",")) or (line[0] == "}" and not line.endswith("{")):
+                return index
+        elif not first.endswith("{") and (depth == len(indent) or line[0] == "}"):
+            if lines[index - 1].rstrip().endswith(";"):
+                return index - 1
     return None
 
 
@@ -85,9 +95,11 @@ def measure_rust(text: str, path: str) -> tuple[int, list]:
             continue
         if test:
             indent = test[1]
-            item = index + 1
-            while lines[item].startswith((indent + "#", indent + "//")):
+            item = index
+            if line.rstrip().endswith("]"):  # else the attribute shares its line with the item
                 item += 1
+                while lines[item].startswith((indent + "#", indent + "//")):
+                    item += 1
             # A field or match arm ends with a comma.
             end = item if lines[item].rstrip().endswith(",") else block_end(lines, item, indent)
         else:
