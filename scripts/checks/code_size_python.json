@@ -1,0 +1,27 @@
+{
+  "files": {
+    "scripts/checks/gen_protocol_tables.py": 775,
+    "scripts/ci/ci_validation.py": 841,
+    "scripts/release/package.py": 1007,
+    "scripts/release/release.py": 810,
+    "src/sdks/python/src/agent_subprocess/_core.py": 2092,
+    "src/sdks/python/src/agent_subprocess/_run_rules.py": 1136,
+    "src/sdks/python/src/agent_subprocess/_session_wire.py": 619,
+    "src/sdks/python/src/agent_subprocess/_wire.py": 1971,
+    "tests/live/live-run": 2686,
+    "tests/live/live_boundary.py": 834,
+    "tests/live/live_elevated.py": 671,
+    "tests/live/live_native.py": 917,
+    "tests/live/live_probe.py": 793
+  },
+  "functions": {
+    "ElevatedLaunch.watch": [101],
+    "ElevatedWatchdog._provider": [236],
+    "ElevatedWatchdog.watch": [113],
+    "operation_status": [424],
+    "operation_status.evaluate": [120],
+    "preflight": [105],
+    "run_mode": [174],
+    "stream_ipc_events": [152]
+  }
+}

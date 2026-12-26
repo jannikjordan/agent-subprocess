@@ -180,6 +180,7 @@ jobs:
       - run: python -m unittest discover -s tests/scripts -v
       - run: python -m unittest discover -s tests/live -v
       - run: python scripts/checks/check_examples.py --verbose
+      - run: python scripts/checks/code_size.py check
       # After the Rust and Python steps, so they always run and report; the
       # fixture exercises the candidate classifier. The packaging decision uses
       # the base classifier.
