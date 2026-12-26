@@ -10,15 +10,12 @@ use crate::providers::{
 use crate::rules::evidence::RunOptIn;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute};
 use crate::run::image_input::{self, validator};
-use crate::system::claims::Store;
 use crate::system::platform::TemporaryDirectory;
-use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
-use crate::system::process::{InputGate, Invocation, RecordMode, check_deadline, command, restricted_environment};
+use crate::system::process::{InputGate, Invocation, RecordMode, check_deadline};
 use crate::wire::protocol::RunEvent;
-use std::ffi::OsString;
 use std::path::Path;
 
-use super::admission::{Admitted, Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage};
+use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage};
 use super::held::{send_generation, send_images, send_own_usage};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
@@ -29,8 +26,7 @@ use super::TEST_RUN_DELAY;
 
 /// The launch of a run and everything it carries to the prompt.
 pub(super) struct Prepared<'a> {
-    session: Session<'a>,
-    pub(super) guard: Option<(&'a Guard, GuardRoute)>,
+    pub(super) session: Session<'a>,
     pub(super) image_route: Option<ImageRoute>,
     media: Option<Vec<validator::Media>>,
     /// Template images go to Codex without their ancillary chunks.
@@ -38,7 +34,7 @@ pub(super) struct Prepared<'a> {
     /// The private folder the probes and Codex image turns run in.
     pub(super) probe: TemporaryDirectory,
     pub(super) launch: Launch,
-    schema_operand: Option<FileOperand>,
+    pub(super) schema_operand: Option<FileOperand>,
 }
 
 pub(super) async fn execute(
@@ -61,16 +57,15 @@ pub(super) async fn execute(
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
         return Box::pin(claude_session::app_tools::run(
-            request, config, &checked.cwd,
+            request, config, checked.cwd(),
             (&mut state.decoder, &mut state.auth_source, &mut state.private_file),
             state.writer, stop, deadline,
         )).await;
     }
-    let mut prepared = prepare(run, &mut checked, image_route, state).await?;
-    let admitted = admit(run, &checked, &prepared, state).await?;
-    let command = command_line(run, &checked, &mut prepared, &admitted, state).await?;
-    let cleared = admitted.clear(run, &checked, &prepared, state).await?;
-    Box::pin(exchange(run, &checked, &prepared, cleared, &command, state)).await
+    let (mut prepared, guard) = prepare(run, &mut checked, image_route, state).await?;
+    let admitted = admit(run, &checked, &prepared, guard, state).await?;
+    let cleared = admitted.clear(run, &checked, &mut prepared, state).await?;
+    Box::pin(exchange(run, &checked, &prepared, cleared, state)).await
 }
 
 /// Select the launch, validate the images and set up the opt-in of the run.
@@ -79,10 +74,10 @@ async fn prepare<'a>(
     checked: &mut Checked<'a>,
     image_route: Option<ImageRoute>,
     state: &mut RunState<'_>,
-) -> Result<Prepared<'a>> {
+) -> Result<(Prepared<'a>, Option<(&'a Guard, GuardRoute)>)> {
     let Run { request, stop, deadline, cleanup } = run;
-    let selection = match &checked.opt_in {
-        Some((selection, _)) => *selection,
+    let selection = match checked.selection() {
+        Some(selection) => selection,
         None => match RunLaunch::select(request, false)? {
             RunLaunch::Restricted(permission, session) => (permission, session),
             RunLaunch::Configured => return Err(Failure::invalid_frame().into()),
@@ -93,15 +88,15 @@ async fn prepare<'a>(
         Some(guard) => Some((guard, GuardRoute::select(request.provider).ok_or_else(usage_headroom::unsupported)?)),
         None => None,
     };
-    let generation = checked.generation.is_some();
+    let generation = checked.generation().is_some();
     let media = if image_route.is_some() {
-        Some(validator::validate(&request.images, generation, &checked.cwd, stop, deadline, cleanup).await?)
+        Some(validator::validate(&request.images, generation, checked.cwd(), stop, deadline, cleanup).await?)
     } else {
         None
     };
     let templates = (generation && media.is_some()).then(|| validator::without_ancillary(&request.images));
     let probe = probe_directory(request.provider)?;
-    let settings = &checked.settings;
+    let settings = checked.settings();
     let mut launch = if generation {
         codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
     } else if image_route.is_some() {
@@ -109,7 +104,7 @@ async fn prepare<'a>(
     } else if reads_own_usage(request) {
         claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
     } else {
-        run_launch(settings, &checked.cwd, selection)?
+        run_launch(settings, checked.cwd(), selection)?
     };
     if let Some(max_turns) = request.max_turns {
         crate::rules::turn_limit::add_to_launch(&mut launch, max_turns);
@@ -118,55 +113,24 @@ async fn prepare<'a>(
         launch.enable_claude_web_search(selection.0);
         state.decoder.require_web_search();
     }
-    let schema_operand = match checked.opt_in.take() {
-        Some((_, OptIn::Schema(schema))) => {
+    let schema_operand = match checked.take_opt_in() {
+        Some(OptIn::Schema(schema)) => {
             state.schema = Some(SchemaRun::new(schema));
             state.decoder.enable_output_schema();
             Some(launch.add_output_schema(request.provider))
         }
-        Some((_, OptIn::Reports(spec))) => {
+        Some(OptIn::Reports(spec)) => {
             launch.add_reports(request.provider, &spec);
             state.decoder.enable_reports(spec);
             None
         }
-        Some((_, OptIn::AnswerDeltas)) => {
+        Some(OptIn::AnswerDeltas) => {
             launch.add_opt_in_option(request.provider, RunOptIn::AnswerDeltas);
             None
         }
         None => None,
     };
-    Ok(Prepared { session, guard, image_route, media, templates, probe, launch, schema_operand })
-}
-
-/// Claim a resumed session and complete the command of the admitted CLI.
-async fn command_line(
-    run: Run<'_>,
-    checked: &Checked<'_>,
-    prepared: &mut Prepared<'_>,
-    admitted: &Admitted,
-    state: &mut RunState<'_>,
-) -> Result<Vec<OsString>> {
-    let Run { request, stop, deadline, .. } = run;
-    let cwd = &checked.cwd;
-    if let Session::Resume(id) = prepared.session {
-        let provider = request.provider;
-        // run_child uses the same cached restricted launch environment.
-        let store = Store::new(provider, provider.store(&restricted_environment(), cwd));
-        state.claim = Some(store.claim(id, true, stop, deadline).await?);
-    }
-    let mut command = command(admitted.argv(), prepared.launch.argv());
-    if let (Some(schema), Some(operand)) = (&state.schema, prepared.schema_operand.take()) {
-        let value = match request.provider {
-            Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
-            Provider::Codex => state
-                .private_file
-                .insert(PrivateFile::new(&SCHEMA_FILE, cwd, schema.schema.compact().as_bytes())?)
-                .path_for_launch()?
-                .as_os_str(),
-        };
-        operand.bind(&mut command[admitted.argv().len()..], value);
-    }
-    Ok(command)
+    Ok((Prepared { session, image_route, media, templates, probe, launch, schema_operand }, guard))
 }
 
 /// Send the prompt the way the run holds it, and judge how the CLI ended.
@@ -175,38 +139,36 @@ async fn exchange(
     checked: &Checked<'_>,
     prepared: &Prepared<'_>,
     cleared: Cleared,
-    command: &[OsString],
     state: &mut RunState<'_>,
 ) -> Result<()> {
     let (plan, usage) = cleared.into_parts();
     let settled = match usage {
         Usage::Claude(policy) => {
-            return Box::pin(send_own_usage(run, *policy, command, &checked.cwd, state)).await;
+            return Box::pin(send_own_usage(run, *policy, checked.cwd(), state)).await;
         }
         Usage::Open(settled) => settled,
     };
     let probe = prepared.probe.path();
-    match (&checked.generation, prepared.media.as_deref()) {
+    match (checked.generation(), prepared.media.as_deref()) {
         (Some(destination), media) => {
             let held = codex_app_server::image_generation::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
-                (checked.settings.model, checked.settings.effort), &run.request.prompt, config_path(probe)?,
+                (checked.settings().model, checked.settings().effort), &run.request.prompt, config_path(probe)?,
                 destination, prepared.templates.as_deref().zip(media),
             );
-            Box::pin(send_generation(run, held, command, probe, settled, state)).await
+            Box::pin(send_generation(run, held, probe, settled, state)).await
         }
         (None, Some(media)) => {
-            let turn = (plan, &checked.settings, media);
-            Box::pin(send_images(run, turn, command, (&checked.cwd, probe), settled, state)).await
+            let turn = (plan, checked.settings(), media);
+            Box::pin(send_images(run, turn, (checked.cwd(), probe), settled, state)).await
         }
-        (None, None) => send_plain(run, command, &checked.cwd, settled, state).await,
+        (None, None) => send_plain(run, checked.cwd(), settled, state).await,
     }
 }
 
 /// The prompt is the CLI's whole input.
 async fn send_plain(
     run: Run<'_>,
-    command: &[OsString],
     cwd: &Path,
     settled: Settled,
     state: &mut RunState<'_>,
@@ -214,8 +176,11 @@ async fn send_plain(
     let Run { request, stop, deadline, .. } = run;
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
+    let (command, gate, readings) = settled.into_parts();
+    // The readings must still hold when the process starts.
+    let gate = gate.map(|gate| Box::new(gate) as InputGate);
     let invocation = Invocation {
-        argv: command,
+        argv: &command,
         cwd,
         input: request.prompt.as_bytes().to_vec(),
         interactive: false,
@@ -229,9 +194,6 @@ async fn send_plain(
             state.record(record)
         }
     };
-    // The readings must still hold when the process starts.
-    let (gate, readings) = settled.into_gate();
-    let gate = gate.map(|gate| Box::new(gate) as InputGate);
     let exit = crate::system::process::run_child_gated(
         invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
     ).await;

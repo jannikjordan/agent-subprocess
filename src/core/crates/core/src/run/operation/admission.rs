@@ -5,12 +5,15 @@
 use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, usage_launches};
 use crate::account::auth::guard::{claude_state, preflight};
 use crate::base::failure::{Failure, Result};
-use crate::providers::{Provider, claude_session, codex_app_server};
+use crate::providers::{Provider, Session, claude_session, codex_app_server};
 use crate::rules::run_rules::admission_evidence;
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
+use crate::system::claims::Store;
 use crate::system::platform;
+use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE};
+use crate::system::process::{command, restricted_environment};
 use crate::wire::protocol::RunFrame;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
@@ -25,10 +28,11 @@ use super::TEST_IMAGE_ROUTE;
 
 /// Proof that a CLI for this run is installed and current and, without a usage
 /// guard, signed in with a subscription. Only `admit` makes one.
-pub(super) struct Admitted {
+pub(super) struct Admitted<'a> {
     argv: Vec<OsString>,
     /// The subscription plan, unknown when the usage guard checks the account.
     plan: Option<String>,
+    guard: Option<(&'a Guard, GuardRoute)>,
 }
 
 /// The readings a usage guard admits or refuses, for the result.
@@ -37,34 +41,41 @@ pub(super) type Readings = Arc<Mutex<Vec<Window>>>;
 /// Proof that a run without its own usage request may send: a preflight
 /// admitted it, or it has no guard. Only `Admitted::clear` makes one.
 pub(super) struct Settled {
+    command: Vec<OsString>,
     /// The usage guard with the preflight readings that admitted the run.
     gate: Option<(Guard, Arc<Snapshot>)>,
     readings: Readings,
 }
 
 impl Settled {
-    /// The usage check to repeat before the prompt is written, if the run has a
-    /// guard, and the readings that check admits or refuses.
-    pub(super) fn into_gate(
+    /// The command to start, the usage check to repeat before the prompt is
+    /// written, if the run has a guard, and the readings that check admits or
+    /// refuses.
+    pub(super) fn into_parts(
         self,
-    ) -> (Option<impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static>, Readings) {
+    ) -> (
+        Vec<OsString>,
+        Option<impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static>,
+        Readings,
+    ) {
         let admitted = Arc::clone(&self.readings);
         let gate = self.gate.map(|(guard, admission)| {
             move || admission.admit(&guard, &mut admitted.lock().unwrap())
         });
-        (gate, self.readings)
+        (self.command, gate, self.readings)
     }
 }
 
 /// Proof that Claude's own usage check holds the prompt of an admitted run.
 /// Only `Admitted::clear` makes one.
 pub(super) struct OwnUsage {
+    command: Vec<OsString>,
     policy: claude_session::guarded::Policy,
 }
 
 impl OwnUsage {
-    pub(super) fn into_policy(self) -> claude_session::guarded::Policy {
-        self.policy
+    pub(super) fn into_parts(self) -> (Vec<OsString>, claude_session::guarded::Policy) {
+        (self.command, self.policy)
     }
 }
 
@@ -90,14 +101,15 @@ impl Cleared {
 }
 
 /// Find the CLI for the run, check its version and, without a guard, its account.
-pub(super) async fn admit(
+pub(super) async fn admit<'a>(
     run: Run<'_>,
     checked: &Checked<'_>,
     prepared: &Prepared<'_>,
+    guard: Option<(&'a Guard, GuardRoute)>,
     state: &mut RunState<'_>,
-) -> Result<Admitted> {
+) -> Result<Admitted<'a>> {
     let Run { request, stop, deadline, .. } = run;
-    let platform = checked.platform;
+    let platform = checked.platform();
     let probe = prepared.probe.path();
     let account = account_launch(request.provider, probe)?;
     let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
@@ -131,14 +143,14 @@ pub(super) async fn admit(
                 "capability_missing",
                 "Select a Claude CLI with --tools and --allowedTools.",
             )
-        } else if checked.generation.is_some() {
+        } else if checked.generation().is_some() {
             generation_unavailable(failure)
         } else {
             failure
         }
         .into());
     }
-    if checked.generation.is_some()
+    if checked.generation().is_some()
         && let Some(minimum) = crate::rules::run_rules::native_tool_minimum(
             codex_app_server::image_generation::TOOL, request.provider.name(), platform.name())
     {
@@ -147,7 +159,7 @@ pub(super) async fn admit(
     }
     if let Some(route) = prepared.image_route {
         installation.require_image_version(route.minimum).await?;
-    } else if let Some((_, route)) = &prepared.guard {
+    } else if let Some((_, route)) = &guard {
         installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
     }
     let mut plan = None;
@@ -157,43 +169,40 @@ pub(super) async fn admit(
         plan = Some(subscription.plan);
         state.auth_source = Some(AuthSource::Subscription);
     }
-    Ok(Admitted { argv: installation.argv, plan })
+    Ok(Admitted { argv: installation.argv, plan, guard })
 }
 
-impl Admitted {
-    /// The command that starts the admitted CLI.
-    pub(super) fn argv(&self) -> &[OsString] {
-        &self.argv
-    }
-
-    /// Settle the usage guard: preflight it, or prepare Claude's own check.
+impl Admitted<'_> {
+    /// Build the command of the admitted CLI, then settle the usage guard:
+    /// preflight it, or prepare Claude's own check.
     pub(super) async fn clear(
         self,
         run: Run<'_>,
         checked: &Checked<'_>,
-        prepared: &Prepared<'_>,
+        prepared: &mut Prepared<'_>,
         state: &mut RunState<'_>,
     ) -> Result<Cleared> {
         let Run { request, stop, deadline, cleanup } = run;
-        let Admitted { argv, plan } = self;
+        let Admitted { argv, plan, guard } = self;
+        let command = command_line(run, checked, prepared, &argv, state).await?;
         let probe = prepared.probe.path();
-        let usage = match prepared.guard.clone() {
+        let usage = match guard {
             Some((guard, route)) if reads_own_usage(request) => {
                 let policy = claude_session::guarded::Policy {
                     guard: guard.clone(),
                     route,
-                    state: claude_state(&argv, &checked.cwd, stop, deadline, cleanup).await?,
+                    state: claude_state(&argv, checked.cwd(), stop, deadline, cleanup).await?,
                     readings: Arc::default(),
                     stop: stop.clone(),
                     deadline,
                 };
-                Usage::Claude(Box::new(OwnUsage { policy }))
+                Usage::Claude(Box::new(OwnUsage { command, policy }))
             }
             guard => {
                 let gate = match guard {
                     Some((guard, route)) => {
                         let admission = preflight(
-                            request.provider, &argv, probe, &checked.cwd, guard, &route, stop, deadline, cleanup,
+                            request.provider, &argv, probe, checked.cwd(), guard, &route, stop, deadline, cleanup,
                         ).await?;
                         state.auth_source = Some(AuthSource::Subscription);
                         admission.admit(guard, &mut state.usage_readings)?;
@@ -202,11 +211,42 @@ impl Admitted {
                     None => None,
                 };
                 let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
-                Usage::Open(Settled { gate, readings })
+                Usage::Open(Settled { command, gate, readings })
             }
         };
         Ok(Cleared { plan, usage })
     }
+}
+
+/// Claim a resumed session and complete the command of the admitted CLI.
+async fn command_line(
+    run: Run<'_>,
+    checked: &Checked<'_>,
+    prepared: &mut Prepared<'_>,
+    argv: &[OsString],
+    state: &mut RunState<'_>,
+) -> Result<Vec<OsString>> {
+    let Run { request, stop, deadline, .. } = run;
+    let cwd = checked.cwd();
+    if let Session::Resume(id) = prepared.session {
+        let provider = request.provider;
+        // run_child uses the same cached restricted launch environment.
+        let store = Store::new(provider, provider.store(&restricted_environment(), cwd));
+        state.claim = Some(store.claim(id, true, stop, deadline).await?);
+    }
+    let mut command = command(argv, prepared.launch.argv());
+    if let (Some(schema), Some(operand)) = (&state.schema, prepared.schema_operand.take()) {
+        let value = match request.provider {
+            Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
+            Provider::Codex => state
+                .private_file
+                .insert(PrivateFile::new(&SCHEMA_FILE, cwd, schema.schema.compact().as_bytes())?)
+                .path_for_launch()?
+                .as_os_str(),
+        };
+        operand.bind(&mut command[argv.len()..], value);
+    }
+    Ok(command)
 }
 
 /// Claude reports its usage in the process that answers the prompt.
