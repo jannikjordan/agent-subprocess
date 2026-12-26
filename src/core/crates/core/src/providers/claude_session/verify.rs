@@ -186,7 +186,7 @@ impl<'a> Connection<'a> {
     }
 }
 
-pub(super) fn selection_mismatch() -> Failure {
+fn selection_mismatch() -> Failure {
     Failure::new(
         "unsupported_setting",
         "Claude reported a model or effort that differs from the session's selection.",

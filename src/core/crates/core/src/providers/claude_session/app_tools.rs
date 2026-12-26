@@ -10,42 +10,15 @@ mod guard;
 mod launch;
 mod relay;
 mod server;
-mod turn;
 pub(crate) mod session;
+#[cfg(test)]
+mod tests;
+mod turn;
 
 pub(crate) use calls::ToolEvent;
-use fence::Fence;
-use guard::{Guard, Step};
-use relay::Relay;
-use config::{ServerConfig, SystemPrompt, app_name, qualified, require_claude, same_names};
-use launch::{installation, launch};
-#[cfg(test)]
-use launch::minimum;
-#[cfg(test)]
-use turn::count_informational;
-use turn::{
-    Control, Turn, carries_turn, check_mode, check_provenance, contradicts_account,
-    observe_account, status_matches,
-};
 pub(crate) use config::{Config, config, session_config};
 pub(crate) use launch::{Needs, Route, discovery};
 
-use super::{STORE_FAILURE, codec, configured, read_failure, result_failure};
-use crate::account::auth::Evidence;
-use crate::system::claims::Store;
-use crate::install::compat::{HelpCache, Installation};
-use crate::base::failure::{Failure, Result};
-use crate::system::platform;
-use crate::system::platform::schema_file::{PrivateFile, SYSTEM_PROMPT_FILE};
-use crate::system::process::{self, Spec, Stop};
-use crate::wire::protocol::{ModelSelection, RunEvent, RunFrame, Writer};
-use crate::providers::{
-    CLAUDE_READ_TOOLS, Decoder, EventKind, FileOperand, Launch, Permission, Provider, Session,
-};
-use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
-use crate::rules::tool_inventory::ToolInventory;
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -54,9 +27,38 @@ use std::path::Path;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
+use crate::account::auth::Evidence;
+use crate::base::failure::{Failure, Result};
+use crate::install::compat::{HelpCache, Installation};
+use crate::providers::{
+    CLAUDE_READ_TOOLS, Decoder, EventKind, FileOperand, Launch, Permission, Provider, Session,
+};
+use crate::rules::tool_inventory::ToolInventory;
+use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
+use crate::system::claims::Store;
+use crate::system::platform;
+use crate::system::platform::schema_file::{PrivateFile, SYSTEM_PROMPT_FILE};
+use crate::system::process::{self, Spec, Stop};
+use crate::wire::protocol::{ModelSelection, RunEvent, RunFrame, Writer};
+use super::{STORE_FAILURE, codec, configured, read_failure, result_failure};
+use config::{ServerConfig, SystemPrompt, app_name, qualified, require_claude, same_names};
+use fence::Fence;
+use guard::{Guard, Step};
+#[cfg(test)]
+use launch::minimum;
+use launch::{installation, launch};
+use relay::Relay;
+#[cfg(test)]
+use turn::count_informational;
+use turn::{
+    Control, Turn, carries_turn, check_mode, check_provenance, contradicts_account, observe_account,
+    status_matches,
+};
 
 const POLL: Duration = Duration::from_millis(250);
 const FIRST_MCP_RETRY: Duration = Duration::from_millis(25);
@@ -482,6 +484,3 @@ fn classify_policy_conflict(error: crate::base::failure::Error, stderr: &str) ->
     }
     error
 }
-
-#[cfg(test)]
-mod tests;

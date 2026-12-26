@@ -8,7 +8,7 @@ const FULL_ACCESS: &str = "full_access";
 
 pub(super) const OPT_IN_MODES: &[&str] = &[AUTO_REVIEW, FULL_ACCESS];
 
-pub(super) fn native_mode(mode: &str) -> &str {
+fn native_mode(mode: &str) -> &str {
     match mode {
         "ask" => "manual",
         "accept_edits" => "acceptEdits",
