@@ -647,12 +647,14 @@ fn final_failure(
 }
 
 /// The result frame of a finished run.
-fn run_result(request: RunFrame, mut state: State, failure: Option<Failure>) -> RunResult {
-    let usage_summary = state.usage.and_then(|usage| {
+/// It only takes from `request` and `state`: what they still hold, the screening
+/// sources included, is released by the caller after the result is published.
+fn run_result(request: &mut RunFrame, state: &mut State, failure: Option<Failure>) -> RunResult {
+    let usage_summary = state.usage.take().and_then(|usage| {
         if failure.is_some() { usage.on_failure } else { usage.current }.known()
     });
     RunResult {
-        run_id: request.run_id, provider: request.provider.name(),
+        run_id: std::mem::take(&mut request.run_id), provider: request.provider.name(),
         status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
         text: failure.is_none().then(|| std::mem::take(&mut state.text)),
         error: failure.map(|f| {
@@ -669,7 +671,7 @@ fn run_result(request: RunFrame, mut state: State, failure: Option<Failure>) -> 
             error
         }), native_session_id: None,
         actual_model: state.model.take(), usage: None,
-        resolved_model: request.selection.model.or_else(|| {
+        resolved_model: request.selection.model.take().or_else(|| {
             state.family.as_ref()?.resolved.get().cloned()
         }),
         usage_summary,
@@ -684,7 +686,7 @@ fn run_result(request: RunFrame, mut state: State, failure: Option<Failure>) -> 
 }
 
 pub(crate) async fn run(
-    request: RunFrame,
+    mut request: RunFrame,
     writer: &Writer,
     frames: mpsc::Receiver<Inbound>,
     close: watch::Receiver<Option<String>>,
@@ -728,6 +730,8 @@ pub(crate) async fn run(
         } else { None };
         screen.check_async(environment.clone()).await?;
         let screen = Arc::new(screen);
+        #[cfg(test)]
+        let _ = crate::run_test_hooks::SCREENED.try_with(|probe| *probe.screen.borrow_mut() = Arc::downgrade(&screen));
         state.family = request.model_family.clone().map(|name| FamilySelection {
             name, resolved: Arc::new(std::sync::OnceLock::new()),
         });
@@ -770,7 +774,7 @@ pub(crate) async fn run(
     let cleanup = crate::system::process::settle_orphans(deadline).await;
     let execution = execution.and(cleanup);
     let failure = final_failure(stop, execution, &mut state, diagnostic);
-    writer.finish_run(run_result(request, state, failure));
+    writer.finish_run(run_result(&mut request, &mut state, failure));
 }
 
 #[cfg(test)]
