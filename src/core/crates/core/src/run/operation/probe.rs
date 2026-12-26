@@ -1,6 +1,7 @@
 //! The probes behind one inventory entry.
 
 use super::*;
+use super::execute::image_launch;
 
 /// Keep optional probe failures separate from the already collected base facts.
 pub(super) fn optional_facts(mut facts: Value, checked: Result<Value>) -> Value {

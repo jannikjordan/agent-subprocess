@@ -1,24 +1,183 @@
-//! What a run needs before its prompt may be sent.
+//! What a run needs before its prompt may be sent: the image route and usage
+//! guard of the frame, the installed CLI, the signed-in subscription and the
+//! usage check. `Admitted` and `Cleared` are the proofs the later steps take.
 
-use super::*;
+use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, usage_launches};
+use crate::account::auth::guard::{claude_state, preflight};
+use crate::base::failure::{Failure, Result};
+use crate::providers::{Launch, Provider, claude_session, codex_app_server};
+use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
+use crate::run::image_input;
+use crate::system::platform;
+use crate::wire::protocol::RunFrame;
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use super::record::RunState;
+use super::request::Checked;
+use super::verdict::generation_unavailable;
+use super::{MAX_PROMPT_BYTES, Run, find_installation, is_python_space};
+#[cfg(test)]
+use super::TEST_IMAGE_ROUTE;
+
+/// Proof that a CLI for this run is installed and current and, without a usage
+/// guard, signed in with a subscription. Only `admit` makes one.
+pub(super) struct Admitted {
+    pub(super) argv: Vec<OsString>,
+    /// The subscription plan, unknown when the usage guard checks the account.
+    plan: Option<String>,
+    _admitted: (),
+}
+
+/// The readings a usage guard admits or refuses, for the result.
+pub(super) type Readings = Arc<Mutex<Vec<Window>>>;
+/// A usage guard with the preflight readings that admitted the run.
+pub(super) type Gate = (Guard, Arc<Snapshot>);
+
+/// How the usage guard of an admitted run holds the prompt.
+pub(super) enum Usage {
+    /// Claude reports its usage in the process that answers the prompt.
+    Claude(Box<claude_session::guarded::Policy>),
+    /// The preflight admitted the run, or it has no guard.
+    Open(Option<Gate>),
+}
+
+/// Proof that the account and usage checks of this run are settled, so its
+/// prompt may be sent. Only `Admitted::clear` makes one.
+pub(super) struct Cleared {
+    pub(super) plan: Option<String>,
+    pub(super) usage: Usage,
+    pub(super) readings: Readings,
+    _cleared: (),
+}
+
+/// Find the CLI for the run, check its version and, without a guard, its account.
+pub(super) async fn admit(
+    run: Run<'_>,
+    checked: &Checked<'_>,
+    launch: &Launch,
+    probe: &Path,
+    guard: Option<&GuardRoute>,
+    image_route: Option<ImageRoute>,
+    state: &mut RunState<'_>,
+) -> Result<Admitted> {
+    let Run { request, stop, deadline, .. } = run;
+    let platform = checked.platform;
+    let account = account_launch(request.provider, probe)?;
+    let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
+    let launches: Vec<_> = [&account, launch].into_iter().chain(&usage).collect();
+    let installation = find_installation(
+        request.provider,
+        platform,
+        request.executable.as_deref(),
+        &launches,
+        probe,
+        stop,
+        deadline,
+    )
+    .await
+    .map_err(|error| {
+        if request.max_turns.is_some()
+            && matches!(error.code(), Some("unsupported_setting" | "protocol_error"))
+        {
+            return crate::rules::turn_limit::unsupported(error.into_failure().message).into();
+        }
+        error
+    })?;
+    if let Some(problem) = &installation.problem {
+        if request.max_turns.is_some() {
+            return Err(crate::rules::turn_limit::unsupported(problem.clone()).into());
+        }
+        let failure = Failure::new("unsupported_setting", problem);
+        return Err(if request.native_web_search {
+            failure.with_native_tool(
+                "web_search",
+                "capability_missing",
+                "Select a Claude CLI with --tools and --allowedTools.",
+            )
+        } else if checked.generation.is_some() {
+            generation_unavailable(failure)
+        } else {
+            failure
+        }
+        .into());
+    }
+    if checked.generation.is_some()
+        && let Some(minimum) = crate::rules::run_rules::native_tool_minimum(
+            codex_app_server::image_generation::TOOL, request.provider.name(), platform.name())
+    {
+        installation.require_version(minimum, "Image generation").await
+            .map_err(|error| generation_unavailable(error.into_failure()))?;
+    }
+    if let Some(route) = image_route {
+        installation.require_image_version(route.minimum).await?;
+    } else if let Some(route) = guard {
+        installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
+    }
+    let mut plan = None;
+    if request.usage_guard.is_none() {
+        let subscription =
+            check_subscription(request.provider, &installation.argv, probe, stop, deadline, false).await?;
+        plan = Some(subscription.plan);
+        state.auth_source = Some(AuthSource::Subscription);
+    }
+    Ok(Admitted { argv: installation.argv, plan, _admitted: () })
+}
+
+impl Admitted {
+    /// Settle the usage guard: preflight it, or prepare Claude's own check.
+    pub(super) async fn clear(
+        self,
+        run: Run<'_>,
+        checked: &Checked<'_>,
+        guard: Option<(&Guard, GuardRoute)>,
+        probe: &Path,
+        state: &mut RunState<'_>,
+    ) -> Result<Cleared> {
+        let Run { request, stop, deadline, cleanup } = run;
+        let Admitted { argv, plan, .. } = self;
+        let (usage, readings) = match guard {
+            Some((guard, route)) if reads_own_usage(request) => {
+                let policy = claude_session::guarded::Policy {
+                    guard: guard.clone(),
+                    route,
+                    state: claude_state(&argv, &checked.cwd, stop, deadline, cleanup).await?,
+                    readings: Arc::default(),
+                    stop: stop.clone(),
+                    deadline,
+                };
+                let readings = Arc::clone(&policy.readings);
+                (Usage::Claude(Box::new(policy)), readings)
+            }
+            guard => {
+                let gate = match guard {
+                    Some((guard, route)) => {
+                        let admission = preflight(
+                            request.provider, &argv, probe, &checked.cwd, guard, &route, stop, deadline, cleanup,
+                        ).await?;
+                        state.auth_source = Some(AuthSource::Subscription);
+                        admission.admit(guard, &mut state.usage_readings)?;
+                        Some((guard.clone(), Arc::new(admission)))
+                    }
+                    None => None,
+                };
+                (Usage::Open(gate), Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings))))
+            }
+        };
+        Ok(Cleared { plan, usage, readings, _cleared: () })
+    }
+}
+
+/// Claude reports its usage in the process that answers the prompt.
+pub(super) fn reads_own_usage(request: &RunFrame) -> bool {
+    request.provider == Provider::Claude && request.usage_guard.is_some() && request.images.is_empty()
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ImageRoute {
-    pub(super) minimum: [u32; 3],
+    minimum: [u32; 3],
 }
-
-pub(super) fn image_launch(
-    provider: Provider,
-    model: Option<&str>,
-    effort: Option<&str>,
-    private: &Path,
-) -> std::result::Result<Launch, Failure> {
-    Ok(match provider {
-        Provider::Claude => claude_session::images::launch(model, effort),
-        Provider::Codex => codex_app_server::images::launch(config_path(private)?),
-    })
-}
-
 
 pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     if request.images.is_empty() {

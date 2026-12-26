@@ -1,6 +1,7 @@
 //! The record handler of a run and what it collects.
 
 use super::*;
+use super::verdict::{FailureOrder, missing_terminal, settle_provider};
 
 /// State shared by a run's record handler.
 pub(super) struct RunState<'a> {

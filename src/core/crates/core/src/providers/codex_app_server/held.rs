@@ -48,6 +48,10 @@ pub(crate) enum Rejected {
 
 /// The parts of a held turn that differ between the routes.
 pub(crate) trait Route {
+    /// Whether the run takes images as input, so that its cleanup is theirs.
+    const IMAGE_INPUT: bool;
+    /// The longest record Codex sends on this route.
+    fn record_limit(&self) -> usize;
     /// A model without image input, or without an effort to use.
     fn refused(&self, message: String) -> Failure;
     /// Codex was not ready before the hold ended.
