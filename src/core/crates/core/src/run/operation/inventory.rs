@@ -1,6 +1,18 @@
-//! The provider inventory.
+//! The provider inventory: one entry per provider, with what its probes found.
 
-use super::*;
+use crate::account::auth::{AuthSource, Window};
+use crate::base::failure::{Error, Failure, os_failure};
+use crate::install::compat::HelpCache;
+use crate::providers::{Provider, claude_session};
+use crate::rules::evidence;
+use crate::system::platform;
+use crate::system::process::{Stop, StopReason};
+use crate::wire::protocol::InventoryFrame;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::deadline_after;
+use super::probe::probe_provider;
 
 /// One inventory entry, built up as the probes succeed.
 pub struct ProviderInfo {
@@ -25,6 +37,32 @@ pub struct ProviderInfo {
 }
 
 impl ProviderInfo {
+    fn new(provider: Provider, include_usage: bool) -> Self {
+        Self {
+            provider,
+            executable: None,
+            version: None,
+            compatible: false,
+            features: Vec::new(),
+            interactive: false,
+            feature_checks: None,
+            gui_sign_in_reason: Some("unsupported_provider"),
+            auth_status: "unknown",
+            auth_source: None,
+            plan: None,
+            limits: Vec::new(),
+            models: None,
+            model_catalog_error: None,
+            model_aliases: false,
+            usage_status: if include_usage {
+                "unavailable"
+            } else {
+                "not_requested"
+            },
+            error: None,
+        }
+    }
+
     pub(super) fn to_json(&self) -> Value {
         let auth_known = self.auth_status != "unknown";
         let mut entry = json!({
@@ -71,6 +109,29 @@ impl ProviderInfo {
     }
 }
 
+/// The facts every entry of `operation` starts with.
+pub(super) fn operation_facts(
+    operation: &str,
+    provider: Provider,
+    version: Option<&str>,
+    compatible: bool,
+    problem: Option<&str>,
+) -> Value {
+    let mut facts = json!({
+        "source": "base", "version": version, "compatible": compatible, "problem": problem,
+    });
+    if operation == "run" {
+        facts["capabilities"] = json!({});
+        facts["session"] = json!(evidence::supports(provider, evidence::SESSION));
+        facts["evidence"] = json!(evidence::inventory_routes(provider));
+    } else {
+        facts["minimum_version"] = json!(crate::install::compat::ephemeral_minimum(provider));
+        facts["ephemeral_error"] = Value::Null;
+        facts["evidence"] = json!(evidence::inventory_interactive(provider));
+    }
+    facts
+}
+
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn provider_info_for(
     provider: Provider,
@@ -83,7 +144,7 @@ pub(crate) async fn provider_info_for(
     provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
 }
 
-pub(super) async fn provider_info_with_models(
+async fn provider_info_with_models(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
@@ -92,29 +153,7 @@ pub(super) async fn provider_info_with_models(
     stop: &Stop,
     deadline: Instant,
 ) -> ProviderInfo {
-    let mut info = ProviderInfo {
-        provider,
-        executable: None,
-        version: None,
-        compatible: false,
-        features: Vec::new(),
-        interactive: false,
-        feature_checks: None,
-        gui_sign_in_reason: Some("unsupported_provider"),
-        auth_status: "unknown",
-        auth_source: None,
-        plan: None,
-        limits: Vec::new(),
-        models: None,
-        model_catalog_error: None,
-        model_aliases: false,
-        usage_status: if include_usage {
-            "unavailable"
-        } else {
-            "not_requested"
-        },
-        error: None,
-    };
+    let mut info = ProviderInfo::new(provider, include_usage);
     if matches!(
         operation,
         Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
@@ -159,31 +198,35 @@ pub(super) async fn provider_info_with_models(
     if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
         info.model_catalog_error = Some(crate::rules::model_catalog::unavailable());
     }
-    if let Some(operation) = operation {
-        if info.feature_checks.is_none() {
-            let mut facts = json!({
-                "source": "base", "version": info.version, "compatible": info.compatible,
-                "problem": info.error.as_ref().map(|error| error.message.clone()),
-                "route_checks": {}, "deferred": [],
-            });
-            if operation == "run" {
-                facts["capabilities"] = json!({});
-                facts["session"] = json!(evidence::supports(provider, evidence::SESSION));
-                facts["evidence"] = json!(evidence::inventory_routes(provider));
-            } else {
-                facts["minimum_version"] = json!(crate::install::compat::ephemeral_minimum(provider));
-                facts["ephemeral_error"] = Value::Null;
-                facts["evidence"] = json!(evidence::inventory_interactive(provider));
-            }
-            info.feature_checks = Some(json!({operation: facts}));
-        }
+    if let Some(operation) = operation
+        && info.feature_checks.is_none()
+    {
+        let problem = info.error.as_ref().map(|error| error.message.as_str());
+        let mut facts =
+            operation_facts(operation, provider, info.version.as_deref(), info.compatible, problem);
+        facts["route_checks"] = json!({});
+        facts["deferred"] = json!([]);
+        info.feature_checks = Some(json!({operation: facts}));
     }
+    app_tools_facts(&mut info, operation, executable, &help, stop, deadline).await;
+    info
+}
+
+/// Facts about the app profile only extend an operation that has its own.
+async fn app_tools_facts(
+    info: &mut ProviderInfo,
+    operation: Option<&str>,
+    executable: Option<&[String]>,
+    help: &HelpCache,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    let provider = info.provider;
     let route = match operation {
         Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
         Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
         _ => None,
     };
-    // Facts about the app profile only extend an operation that has its own.
     if let Some((operation, route)) = route
         && let Some(platform) = platform::current()
         && let Some(checks) = &mut info.feature_checks
@@ -206,7 +249,6 @@ pub(super) async fn provider_info_with_models(
         checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
         checks[operation][claude_session::app_tools::SYSTEM_PROMPT] = prompt;
     }
-    info
 }
 
 /// Probe both providers concurrently and return their entries.

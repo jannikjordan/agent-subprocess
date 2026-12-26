@@ -1,36 +1,13 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::run::artifacts::{Artifact, Staging};
-use crate::account::auth::{AuthSource, Window, account_launch, check_account, usage_launches};
-use crate::system::claims::Claim;
-use crate::install::compat::{HelpCache, Installation};
-use crate::install::discovery;
+use crate::base::failure::{Error, Failure};
+use crate::providers::{Decoder, Provider, claude_session};
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use crate::system::process::{Stop, check_deadline, restricted_environment};
+use crate::wire::protocol::{RunFrame, Writer};
 #[cfg(test)]
-use crate::rules::evidence::Retention;
-use crate::rules::evidence::{self, RunOptIn, RunRoute};
-use crate::base::exact_json::Payload;
-use crate::base::failure::{Error, Failure, Result, os_failure};
-use crate::run::image_input;
-use crate::system::platform::schema_file::{PrivateFile, profile_directory::ProfileDirectory};
-use crate::system::platform::{self, Platform};
-use crate::system::process::{
-    Reply, Stop, StopReason, check_deadline, command, restricted_environment,
-};
-#[cfg(test)]
-use crate::system::process::run_child;
-use crate::wire::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
-use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Session, claude_launch,
-    claude_session, codex_app_server, codex_run_launch, config_path,
-};
-use crate::run::reports::Output as ReportOutput;
-use crate::base::schema_subset::{Schema, ValidationBudget, ValidationError};
-use serde_json::value::RawValue;
-use serde_json::{Value, json};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 #[cfg(test)]
@@ -38,7 +15,6 @@ use tokio::time::Instant;
 mod run_producer_barrier;
 
 mod admission;
-mod select;
 mod execute;
 mod held;
 mod inventory;
@@ -46,28 +22,44 @@ mod outcome;
 mod probe;
 mod record;
 mod request;
+mod select;
 mod verdict;
 
 use admission::new_admission;
-pub(crate) use select::*;
 use execute::execute;
-pub use inventory::{ProviderInfo, finish_inventory, inventory, invalid_inventory};
 pub(crate) use inventory::provider_info_for;
-#[cfg(test)]
-use outcome::publish;
-#[cfg(test)]
-use crate::run::reports::ReportSpec;
-#[cfg(test)]
-use crate::system::process::Invocation;
-#[cfg(test)]
-use request::run_mode_refusal;
-#[cfg(test)]
-use verdict::{FailureOrder, generation_unavailable, settle_provider, usable_run_answer};
+pub use inventory::{ProviderInfo, finish_inventory, inventory, invalid_inventory};
 pub(crate) use outcome::RunCleanup;
 pub use outcome::RunOutcome;
-use probe::*;
-use record::*;
+use record::RunState;
 pub(crate) use request::configured_feature_refusal;
+pub(crate) use select::{
+    check_executable, check_platform, find_installation, probe_directory, select_installation,
+};
+
+// What the tests of this module reach into.
+#[cfg(test)]
+use {
+    crate::account::auth::account_launch,
+    crate::base::failure::os_failure,
+    crate::install::compat::{HelpCache, Installation},
+    crate::providers::{
+        EventKind, Launch, Permission, Session, claude_launch, codex_app_server, codex_run_launch,
+        config_path,
+    },
+    crate::rules::evidence::{self, Retention, RunOptIn, RunRoute},
+    crate::run::artifacts::Staging,
+    crate::run::reports::ReportSpec,
+    crate::system::platform::{self, Platform},
+    crate::system::process::{Invocation, Reply, StopReason, command, run_child},
+    serde_json::value::RawValue,
+    serde_json::{Value, json},
+    std::path::Path,
+    outcome::publish,
+    request::run_mode_refusal,
+    select::without_compatible,
+    verdict::{FailureOrder, generation_unavailable, settle_provider, usable_run_answer},
+};
 
 const MAX_PROMPT_BYTES: usize = 1_048_576;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
