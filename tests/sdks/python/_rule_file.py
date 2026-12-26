@@ -2,7 +2,9 @@
 
 `outcomes` holds each distinct answer once, `statuses` each distinct
 feature status row (the FeatureStatus fields in order), and `blocks` each
-distinct group of cases. A system's section names its groups by number:
+distinct group of cases, named after its first user. A recording again keeps
+the number of every entry that stays and gives a new one the first free number,
+so only what changed shows in a diff. A system's section names its groups:
 
 - run, open_session: "provider/base" -> block of
   {"base": outcome, "single": {setting: [outcome per value]},
@@ -17,8 +19,9 @@ per entry point where they differ.
 """
 
 import json
+from itertools import count
 
-from _rule_answers import STATUS_FIELDS, Answers
+from _rule_answers import STATUS_FIELDS
 from _rule_values import RECORDING
 
 _REQUESTS = ("run", "open_session")
@@ -26,10 +29,14 @@ _REQUESTS = ("run", "open_session")
 _GROUPED = ("facts", "accepted", "policy", "older_core")
 
 
+def _line(item) -> str:
+    return json.dumps(item, separators=(",", ":"), ensure_ascii=True)
+
+
 def load() -> dict:
     """The stored recording, empty before the first one."""
     if not RECORDING.is_file():
-        return {"outcomes": [], "statuses": [], "blocks": [], "systems": {}}
+        return {"outcomes": [], "statuses": [], "blocks": {}, "systems": {}}
     return json.loads(RECORDING.read_text("utf-8"))
 
 
@@ -45,8 +52,8 @@ def _map_request(section: dict, answer) -> dict:
     }
 
 
-def inline(sections: dict, outcomes: list, statuses: list, blocks: list | None = None) -> dict:
-    """Sections with every number replaced by what it names."""
+def inline(sections: dict, outcomes: list, statuses: list, blocks: dict | None = None) -> dict:
+    """Sections with every number and block name replaced by what it stands for."""
     def answer(number):
         found = outcomes[number]
         return [statuses[item] for item in found] if _is_statuses(found) else found
@@ -67,34 +74,83 @@ def inline(sections: dict, outcomes: list, statuses: list, blocks: list | None =
     return result
 
 
-def pack(systems: dict) -> dict:
-    """The stored form of inline sections per system."""
-    outcomes, statuses, blocks = Answers(), Answers(), Answers()
+def _numbered(found: list, previous: list) -> tuple[list, dict]:
+    """The table of the distinct items in `found`, and the number of each by its
+    line. Items of `previous` keep their numbers; free numbers hold null."""
+    wanted = {_line(item): item for item in found}
+    numbers = {}
+    for number, item in enumerate(previous):
+        key = _line(item)
+        if item is not None and key in wanted:
+            numbers.setdefault(key, number)
+    taken = set(numbers.values())
+    free = (number for number in count() if number not in taken)
+    for key in wanted:
+        if key not in numbers:
+            numbers[key] = next(free)
+    table = [None] * (max(numbers.values(), default=-1) + 1)
+    for key, number in numbers.items():
+        table[number] = wanted[key]
+    return table, numbers
 
-    def answer(found):
-        # A status row: ten fields, the second one the boolean "available".
-        if (type(found) is list and found and type(found[0]) is list and len(found[0]) == len(STATUS_FIELDS)
-                and type(found[0][1]) is bool):
-            found = [statuses.number(row) for row in found]
-        return outcomes.number(found)
 
-    packed = {}
-    for system, sections in sorted(systems.items()):
-        packed[system] = {
-            name: {key: blocks.number(_map_request(node, answer)) for key, node in sections[name].items()}
-            for name in _REQUESTS
-        }
-        packed[system]["status"] = {
-            inventory: {group: blocks.number({query: answer(item) for query, item in queries.items()})
-                        for group, queries in groups.items()}
-            for inventory, groups in sections["status"].items()
-        }
-        for name in _GROUPED:
-            packed[system][name] = {
-                case: blocks.number({question: answer(item) for question, item in questions.items()})
-                for case, questions in sections[name].items()
-            }
-    return {"outcomes": outcomes.items, "statuses": statuses.items, "blocks": blocks.items, "systems": packed}
+def _is_rows(answer) -> bool:
+    """A list of status rows: ten fields each, the second one the boolean "available"."""
+    return (type(answer) is list and bool(answer) and type(answer[0]) is list
+            and len(answer[0]) == len(STATUS_FIELDS) and type(answer[0][1]) is bool)
+
+
+def _groups(sections: dict):
+    """(section, key, group or None, block of inline answers) of one system."""
+    for name in (*_REQUESTS, *_GROUPED):
+        for key, node in sections[name].items():
+            yield name, key, None, node
+    for inventory, groups in sections["status"].items():
+        for group, node in groups.items():
+            yield "status", inventory, group, node
+
+
+def _answers(section: str, node: dict):
+    if section not in _REQUESTS:
+        yield from node.values()
+        return
+    yield node["base"]
+    for items in node["single"].values():
+        yield from items
+    for rows in node["pairs"].values():
+        for row in rows:
+            yield from row
+
+
+def pack(systems: dict, previous: dict) -> dict:
+    """The stored form of inline sections per system, after the stored `previous`."""
+    groups = [(system, *group) for system, sections in sorted(systems.items()) for group in _groups(sections)]
+    answers = [answer for _, section, _, _, node in groups for answer in _answers(section, node)]
+    statuses, rows = _numbered([row for answer in answers if _is_rows(answer) for row in answer],
+                               previous["statuses"])
+
+    def stored(answer):
+        return [rows[_line(row)] for row in answer] if _is_rows(answer) else answer
+
+    outcomes, numbers = _numbered([stored(answer) for answer in answers], previous["outcomes"])
+
+    def number(answer):
+        return numbers[_line(stored(answer))]
+
+    blocks, names, packed = {}, {}, {}
+    for system, section, key, group, node in groups:
+        if section in _REQUESTS:
+            block = _map_request(node, number)
+        else:
+            block = {question: number(answer) for question, answer in node.items()}
+        name = names.setdefault(_line(block), " ".join(filter(None, (system, section, key, group))))
+        blocks[name] = block
+        target = packed.setdefault(system, {}).setdefault(section, {})
+        if group is None:
+            target[key] = name
+        else:
+            target.setdefault(key, {})[group] = name
+    return {"outcomes": outcomes, "statuses": statuses, "blocks": blocks, "systems": packed}
 
 
 def cases(sections: dict) -> dict:
@@ -120,19 +176,17 @@ def cases(sections: dict) -> dict:
 
 def write(data: dict) -> None:
     """One line per table entry and per group of cases, so a diff names what changed."""
-    def line(item):
-        return json.dumps(item, separators=(",", ":"), ensure_ascii=True)
-
     def spread(item, depth: int) -> str:
         """An object with its members on own lines, `depth` objects deep."""
         if not depth or type(item) is not dict or not item:
-            return line(item)
-        return "{\n" + ",\n".join(f"{line(key)}:{spread(value, depth - 1)}" for key, value in item.items()) + "\n}"
+            return _line(item)
+        return "{\n" + ",\n".join(f"{_line(key)}:{spread(value, depth - 1)}" for key, value in item.items()) + "\n}"
 
-    parts = [f'"{name}":[\n' + ",\n".join(map(line, data[name])) + "\n]" for name in ("outcomes", "statuses")]
+    parts = [f'"{name}":[\n' + ",\n".join(map(_line, data[name])) + "\n]" for name in ("outcomes", "statuses")]
     # One line per setting or pair of a request block, per query or question of the others.
-    blocks = ",\n".join(spread(block, 2 if "single" in block else 1) for block in data["blocks"])
-    parts.append(f'"blocks":[\n{blocks}\n]')
+    blocks = ",\n".join(f"{_line(name)}:{spread(block, 2 if 'single' in block else 1)}"
+                        for name, block in data["blocks"].items())
+    parts.append(f'"blocks":{{\n{blocks}\n}}')
     # system, section, case or inventory, query group
     parts.append(f'"systems":{spread(data["systems"], 4)}')
     RECORDING.write_text("{\n" + ",\n".join(parts) + "\n}\n", "utf-8", newline="\n")

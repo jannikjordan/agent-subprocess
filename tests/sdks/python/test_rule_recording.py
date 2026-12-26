@@ -40,7 +40,7 @@ def record() -> None:
     stored = load()
     systems = {name: inline(sections, stored["outcomes"], stored["statuses"], stored["blocks"])
                for name, sections in stored["systems"].items() if name != SYSTEM}
-    write(pack({**systems, SYSTEM: found}))
+    write(pack({**systems, SYSTEM: found}, stored))
 
 
 class RuleRecordingTest(unittest.TestCase):
