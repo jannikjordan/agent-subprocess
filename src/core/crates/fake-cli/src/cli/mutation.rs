@@ -63,6 +63,8 @@ fn has_controlling_terminal() -> bool {
 }
 
 #[cfg(unix)]
+// The cast is needed where `st_rdev` is not already `u64`, as on macOS.
+#[allow(clippy::unnecessary_cast)]
 fn null_stdio() -> bool {
     use std::os::unix::fs::MetadataExt;
 
