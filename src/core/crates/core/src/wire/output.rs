@@ -8,8 +8,7 @@ use crate::rules::run_rules::RECEIPT_BYTES;
 use serde::ser::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use std::sync::{Arc, Condvar, Mutex};
-use tokio::sync::OwnedSemaphorePermit;
+use std::sync::{Condvar, Mutex};
 use tokio::time::Instant;
 
 fn hello() -> Value {
@@ -71,36 +70,13 @@ fn next_write(
     }
 }
 
-/// A numbered session frame and the capacity held until it is written.
-struct SessionFrame {
-    frame: Value,
-    reservation: Option<OwnedSemaphorePermit>,
-    command_credit: Option<Arc<OwnedSemaphorePermit>>,
-}
-
-/// Number a session frame. None when the writer has to end.
-fn session_frame(
+/// Give a session frame its number and check that its receipt fits. None when
+/// the writer has to end.
+fn numbered(
     mut frame: Value,
-    capacity: SessionCapacity,
     shared: &(Mutex<Queue>, Condvar),
     sequence: &mut u64,
-) -> Option<SessionFrame> {
-    let mut reservation = None;
-    let mut command_credit = None;
-    match capacity {
-        SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
-            command_credit = Some(permit);
-        }
-        SessionCapacity::TurnEnd(permit) => {
-            // The reader can send its next turn as soon as the
-            // newline reaches the pipe, before this write returns.
-            drop(permit);
-        }
-        SessionCapacity::ApprovalEnd(permit) => {
-            reservation = Some(permit);
-        }
-        _ => {}
-    }
+) -> Option<Value> {
     *sequence = sequence.checked_add(1)?;
     frame["sequence"] = json!(*sequence);
     if frame["kind"] == "command_result" {
@@ -116,11 +92,7 @@ fn session_frame(
             }
         }
     }
-    Some(SessionFrame {
-        frame,
-        reservation,
-        command_credit,
-    })
+    Some(frame)
 }
 
 pub(super) fn write_frames(
@@ -158,11 +130,24 @@ pub(super) fn write_frames(
             }
             (Some(Pending::Barrier(frame)), _) => frame,
             (Some(Pending::Session(frame, capacity)), _) => {
-                let Some(written) = session_frame(frame, capacity, shared, &mut sequence) else {
+                match capacity {
+                    SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
+                        command_credit = Some(permit);
+                    }
+                    SessionCapacity::TurnEnd(permit) => {
+                        // The reader can send its next turn as soon as the
+                        // newline reaches the pipe, before this write returns.
+                        drop(permit);
+                    }
+                    SessionCapacity::ApprovalEnd(permit) => {
+                        reservation = Some(permit);
+                    }
+                    _ => {}
+                }
+                let Some(frame) = numbered(frame, shared, &mut sequence) else {
                     return;
                 };
-                (reservation, command_credit) = (written.reservation, written.command_credit);
-                written.frame
+                frame
             }
             (Some(Pending::Event(event)), _) => {
                 let Some(run) = identity
