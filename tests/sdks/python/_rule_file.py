@@ -8,6 +8,7 @@ distinct group of cases. A system's section names its groups by number:
   {"base": outcome, "single": {setting: [outcome per value]},
    "pairs": {"first+second": [[outcome per column] per row]}}
 - status: "provider/inventory" -> {query group: block of {query: outcome}}
+- facts, accepted, policy, older_core: case -> block of {question: outcome}
 
 Rows, columns and values count along the lists in cases.json. An outcome is
 ["raise", class, fields..., starts], ["result", status, five error fields,
@@ -21,6 +22,8 @@ from _rule_answers import STATUS_FIELDS, Answers
 from _rule_values import RECORDING
 
 _REQUESTS = ("run", "open_session")
+# Sections of {case: {question: answer}}.
+_GROUPED = ("facts", "accepted", "policy", "older_core")
 
 
 def load() -> dict:
@@ -58,6 +61,9 @@ def inline(sections: dict, outcomes: list, statuses: list, blocks: list | None =
                     for group, node in groups.items()}
         for inventory, groups in sections["status"].items()
     }
+    for name in _GROUPED:
+        result[name] = {case: {question: answer(item) for question, item in block(node).items()}
+                        for case, node in sections[name].items()}
     return result
 
 
@@ -66,7 +72,9 @@ def pack(systems: dict) -> dict:
     outcomes, statuses, blocks = Answers(), Answers(), Answers()
 
     def answer(found):
-        if type(found) is list and found and type(found[0]) is list and len(found[0]) == len(STATUS_FIELDS):
+        # A status row: ten fields, the second one the boolean "available".
+        if (type(found) is list and found and type(found[0]) is list and len(found[0]) == len(STATUS_FIELDS)
+                and type(found[0][1]) is bool):
             found = [statuses.number(row) for row in found]
         return outcomes.number(found)
 
@@ -81,6 +89,11 @@ def pack(systems: dict) -> dict:
                         for group, queries in groups.items()}
             for inventory, groups in sections["status"].items()
         }
+        for name in _GROUPED:
+            packed[system][name] = {
+                case: blocks.number({question: answer(item) for question, item in questions.items()})
+                for case, questions in sections[name].items()
+            }
     return {"outcomes": outcomes.items, "statuses": statuses.items, "blocks": blocks.items, "systems": packed}
 
 
@@ -99,6 +112,9 @@ def cases(sections: dict) -> dict:
     for inventory, groups in sections["status"].items():
         for group, queries in groups.items():
             result.update({f"status {inventory} {group} {query}": item for query, item in queries.items()})
+    for name in _GROUPED:
+        for case, questions in sections[name].items():
+            result.update({f"{name} {case} {question}": item for question, item in questions.items()})
     return result
 
 
