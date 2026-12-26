@@ -108,9 +108,9 @@ async fn case() {{
         self.assertEqual(self.problems(), [])
 
     def test_a_test_statement_over_several_lines_ends_at_its_semicolon(self):
-        statement = "    #[cfg(test)]\n    let gate = GATE\n        .ok()\n        .flatten();\n"
+        statement = "    #[cfg(test)]\n    let gate = GATE\n        .ok()\n        .flatten();\n\n"
         fields = "#[cfg(test)] gate: u8,\n#[cfg(test)] seen: u8,\n"
-        self.write(f"{CORE}/lib.rs", f"{fields}fn main() {{\n{statement}    step();\n}}\n" + "const X: u8 = 1;\n" * 598)
+        self.write(f"{CORE}/lib.rs", f"{fields}fn main() {{\n{statement}    step();\n}}\n" + "const X: u8 = 1;\n" * 597)
         self.assertEqual(self.problems(), [f"{CORE}/lib.rs: 601 lines, the limit is 600"])
 
     def test_a_rust_function_with_any_abi_is_measured(self):
