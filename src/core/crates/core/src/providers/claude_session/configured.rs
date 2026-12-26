@@ -38,8 +38,7 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
 pub(super) fn model_mismatch(requested: &str, reported: &str) -> Failure {
     let requested: String = requested.chars().take(200).collect();
     let reported: String = reported.chars().take(200).collect();
-    Failure::new(
-        "unsupported_setting",
+    Failure::unsupported(
         format!(
             "Claude reported model {reported:?}, which differs from requested model {requested:?}."
         ),
@@ -81,8 +80,7 @@ pub(super) fn init_metadata(frame: &Value) -> Result<()> {
         .iter()
         .any(|v| matches!(v.as_str(), Some("TeamCreate" | "TeamDelete")))
     {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             "Claude configured runs require agent teams to be disabled.",
         )
         .into());
@@ -140,7 +138,7 @@ impl Policy {
         selection: &ModelSelection,
         environment: &crate::system::platform::Environment,
     ) -> std::result::Result<Option<String>, Failure> {
-        let unresolved = || Failure::new("unsupported_setting", UNRESOLVED);
+        let unresolved = || Failure::unsupported(UNRESOLVED);
         let source_failure = |failure: Failure| {
             if failure.code == "timeout" {
                 failure
@@ -183,7 +181,7 @@ impl Policy {
                 .as_ref()
                 .is_some_and(|caller| caller != model && !model_matches(caller, model))
         }) {
-            return Err(Failure::new("unsupported_setting", CONFLICT));
+            return Err(Failure::unsupported(CONFLICT));
         }
         screen.recheck(environment)?;
         Ok(model)

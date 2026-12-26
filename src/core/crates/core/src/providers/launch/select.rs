@@ -63,10 +63,7 @@ pub(crate) fn validate_model_effort(
     if model.is_some_and(|model| !is_model_token(provider, model))
         || effort.is_some_and(|effort| !is_token(effort))
     {
-        return Err(Failure::new(
-            "invalid_request",
-            "Model or effort is not a valid identifier.",
-        ));
+        return Err(Failure::invalid_request("Model or effort is not a valid identifier."));
     }
     Ok(())
 }
@@ -97,10 +94,7 @@ pub(crate) fn select_run<'a>(
         && permissions == Permission::WorkspaceRead
         && platform::current() != Some(Platform::Darwin)
     {
-        return Err(Failure::new(
-            "unsupported_setting",
-            "Workspace-only reads are supported on macOS.",
-        ));
+        return Err(Failure::unsupported("Workspace-only reads are supported on macOS."));
     }
     Ok((permissions, run_session(settings)?))
 }
@@ -112,10 +106,7 @@ pub(crate) fn run_launch(
     (permissions, session): (Permission, Session<'_>),
 ) -> Result<Launch, Failure> {
     if session != Session::Ephemeral && !evidence::supports(settings.provider, evidence::SESSION) {
-        return Err(Failure::new(
-            "unsupported_setting",
-            "This provider does not support persistent sessions.",
-        ));
+        return Err(Failure::unsupported("This provider does not support persistent sessions."));
     }
     let model = settings.model.filter(|model| !model.is_empty());
     let effort = settings.effort.filter(|effort| !effort.is_empty());
@@ -144,18 +135,12 @@ fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
     let session = match (settings.persistent, settings.resume_session_id) {
         (false, None) => return Ok(Session::Ephemeral),
         (false, Some(_)) => {
-            return Err(Failure::new(
-                "invalid_request",
-                "Resuming a session needs a persistent session.",
-            ));
+            return Err(Failure::invalid_request("Resuming a session needs a persistent session."));
         }
         (true, None) => Session::Persistent,
         (true, Some(id)) if is_session_id(id) => Session::Resume(id),
         (true, Some(_)) => {
-            return Err(Failure::new(
-                "invalid_request",
-                "A session ID must be a lowercase UUID.",
-            ));
+            return Err(Failure::invalid_request("A session ID must be a lowercase UUID."));
         }
     };
     Ok(session)
@@ -200,8 +185,7 @@ impl<'a> RunLaunch<'a> {
             return Err(failure);
         }
         if request.persistent || request.resume_session_id.is_some() {
-            return Err(crate::base::failure::Failure::new(
-                "unsupported_setting",
+            return Err(crate::base::failure::Failure::unsupported(
                 crate::rules::run_rules::CONFIGURED_SHAPE,
             ));
         }

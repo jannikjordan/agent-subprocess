@@ -149,13 +149,13 @@ impl<'a> Connection<'a> {
                 // The sweep at the top of the loop does the rest.
                 () = at(place_by) => {}
                 () = at(attest_by) => {
-                    self.fail(Failure::new("unsupported_setting", "Claude did not attest the workspace.").into()).await?;
+                    self.fail(Failure::unsupported("Claude did not attest the workspace.").into()).await?;
                 }
                 () = at(prompt_by) => {
                     self.fail(Failure::timeout().into()).await?;
                 }
                 () = at(rename_by) => {
-                    self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
+                    self.fail(super::title::unconfirmed_title().into()).await?;
                 }
                 input = async { self.app.as_mut().unwrap().input().await }, if self.app.is_some() => {
                     if let Err(error) = self.app_input(input).await {

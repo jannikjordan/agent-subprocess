@@ -101,15 +101,15 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
         .filter(|path| path.is_dir())
-        .ok_or_else(|| Failure::new("invalid_request", "Choose an existing working directory."))?;
+        .ok_or_else(Failure::missing_directory)?;
     if let Some(problem) = prompt_problem(&request.prompt) {
-        return Err(Failure::new("invalid_request", problem).into());
+        return Err(Failure::invalid_request(problem).into());
     }
     check_executable(request.executable.as_deref())?;
     // A selector failure returned above, so a destination means the tool is allowed.
     let generation = request.artifact_dir.as_deref().map(|path| {
         crate::run::artifacts::destination(Path::new(path)).ok_or_else(|| {
-            Failure::new("invalid_request", "Choose an existing artifact_dir with an absolute path.")
+            Failure::invalid_request("Choose an existing artifact_dir with an absolute path.")
                 .with_native_tool("image_generation", "invalid", "Create the directory first.")
         })
     }).transpose()?;
@@ -236,10 +236,7 @@ impl OptIn {
             Schema::compile(raw.get().as_bytes())
                 .map(Self::Schema)
                 .map_err(|_| {
-                    Failure::new(
-                        "invalid_request",
-                        "The output schema is outside the supported subset.",
-                    )
+                    Failure::invalid_request("The output schema is outside the supported subset.")
                 })
         } else if let Some(raw) = &request.reports {
             ReportSpec::read(raw.get().as_bytes()).map(Self::Reports)

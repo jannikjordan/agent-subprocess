@@ -102,7 +102,7 @@ pub(super) fn minimum(
     ] {
         if needed {
             let version = crate::rules::evidence::app_tools_minimum(platform, machine, registry)
-                .ok_or_else(|| unsupported(pending))?;
+                .ok_or_else(|| Failure::unsupported(pending))?;
             minimum = minimum.max(version);
         }
     }
@@ -146,7 +146,7 @@ pub(super) async fn installation<'a>(
     )
     .await?;
     if let Some(problem) = installation.problem {
-        return Err(Failure::new("unsupported_setting", problem).into());
+        return Err(Failure::unsupported(problem).into());
     }
     if inventory {
         installation

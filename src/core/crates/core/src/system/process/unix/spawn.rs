@@ -137,10 +137,7 @@ pub fn auth_terminal_available() -> bool {
 pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::base::failure::Result<Child> {
     let terminal = if mode == StdioMode::Terminal {
         Some(auth_console().map_err(|_| {
-            Failure::new(
-                "unsupported_setting",
-                "A foreground terminal with supported containment is unavailable.",
-            )
+            Failure::unsupported("A foreground terminal with supported containment is unavailable.")
         })?)
     } else {
         None

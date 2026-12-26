@@ -39,8 +39,7 @@ pub(super) fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) 
     if !evidence::permission_mode_feature(mode)
         .is_some_and(|feature| evidence::supports(provider, feature))
     {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             "The provider does not offer the requested approval mode.",
         ));
     }
@@ -56,8 +55,7 @@ pub(super) fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) 
 
 pub(super) fn require_mode_mapping(mode: &str, mapped: &[&str]) -> Result<()> {
     if evidence::permission_mode_feature(mode).is_some() && !mapped.contains(&mode) {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             "The adapter does not implement the requested approval mode.",
         ));
     }
@@ -145,44 +143,14 @@ impl OpenSession {
         {
             return Err(invalid());
         }
-        let policy_operation = if one_turn {
-            "run"
-        } else {
-            "interactive"
-        };
-        let policy_retention = if resume.is_some() {
+        let retention = if resume.is_some() {
             "resume"
         } else if ephemeral {
             "ephemeral"
         } else {
             "persistent"
         };
-        let approval_policy = approval::check_policy(
-            frame.get("approval_policy"),
-            policy_operation,
-            provider.name(),
-            mode,
-            policy_retention,
-        )
-        .or_else(|failure| {
-            if failure.message
-                == crate::rules::run_rules::policy_unavailable(
-                    policy_operation,
-                    provider.name(),
-                    crate::system::platform::current()
-                        .map(|os| os.name())
-                        .unwrap_or("unknown"),
-                    mode,
-                    policy_retention,
-                    frame["approval_policy"].as_str().unwrap_or(""),
-                )
-                && (approval::policy_fixture(&frame) || one_turn::fixture_enabled())
-            {
-                Ok(frame["approval_policy"].as_str().map(str::to_owned))
-            } else {
-                Err(failure)
-            }
-        })?;
+        let approval_policy = checked_policy(provider, &frame, mode, one_turn, retention)?;
         let executable = protocol::executable(frame.get("executable")).map_err(|()| invalid())?;
         let names = match frame.get("env_passthrough") {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
@@ -201,9 +169,7 @@ impl OpenSession {
             .and_then(Value::as_str)
             .and_then(|path| crate::system::platform::resolve(Path::new(path)).ok())
             .filter(|path| path.is_dir())
-            .ok_or_else(|| {
-                Failure::new("invalid_request", "Choose an existing working directory.")
-            })?;
+            .ok_or_else(Failure::missing_directory)?;
         Ok(Self {
             cwd: cwd.into_os_string().into_string().map_err(|_| invalid())?,
             executable,
@@ -230,4 +196,45 @@ impl OpenSession {
             app_tools: app_tools.map(Arc::new),
         })
     }
+}
+
+/// The approval policy the request may use on this route.
+fn checked_policy(
+    provider: Provider,
+    frame: &Map<String, Value>,
+    mode: &str,
+    one_turn: bool,
+    retention: &str,
+) -> std::result::Result<Option<String>, Failure> {
+    let policy_operation = if one_turn {
+        "run"
+    } else {
+        "interactive"
+    };
+    approval::check_policy(
+        frame.get("approval_policy"),
+        policy_operation,
+        provider.name(),
+        mode,
+        retention,
+    )
+    .or_else(|failure| {
+        if failure.message
+            == crate::rules::run_rules::policy_unavailable(
+                policy_operation,
+                provider.name(),
+                crate::system::platform::current()
+                    .map(|os| os.name())
+                    .unwrap_or("unknown"),
+                mode,
+                retention,
+                frame["approval_policy"].as_str().unwrap_or(""),
+            )
+            && (approval::policy_fixture(frame) || one_turn::fixture_enabled())
+        {
+            Ok(frame["approval_policy"].as_str().map(str::to_owned))
+        } else {
+            Err(failure)
+        }
+    })
 }

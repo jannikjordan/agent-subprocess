@@ -56,8 +56,7 @@ impl<'a> Session<'a> {
                     .as_ref()
                     .map_or(&self.request.mode, |(_, mode)| mode);
                 if report["approval_mode"] != *expected || report["cwd"] != self.request.cwd {
-                    return Err(Failure::new(
-                        "unsupported_setting",
+                    return Err(Failure::unsupported(
                         "The provider reported different session settings.",
                     ));
                 }

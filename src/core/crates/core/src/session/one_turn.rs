@@ -618,8 +618,75 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
     }
 }
 
+/// Why the run failed, in the order of the checks. None when it succeeded.
+fn final_failure(
+    stop: &Stop,
+    execution: std::result::Result<(), Failure>,
+    state: &mut State,
+    diagnostic: bool,
+) -> Option<Failure> {
+    if stop.reason() == Some(StopReason::Invalid) {
+        Some(invalid())
+    } else if stop.is_set() {
+        Some(cancelled())
+    } else {
+        execution.err().or_else(|| state.failure.take()).or_else(|| {
+            if state.interrupted {
+                Some(cancelled())
+            } else if !state.completed {
+                Some(Failure::protocol("The CLI ended without a completed turn."))
+            } else if state.provider == Provider::Codex && !state.close_confirmed {
+                Some(Failure::protocol("Codex did not confirm a clean configured close."))
+            } else if state.provider == Provider::Codex && diagnostic {
+                Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// The result frame of a finished run.
+/// It only takes from `request` and `state`: what they still hold, the screening
+/// sources included, is released by the caller after the result is published.
+fn run_result(request: &mut RunFrame, state: &mut State, failure: Option<Failure>) -> RunResult {
+    let usage_summary = state.usage.take().and_then(|usage| {
+        if failure.is_some() { usage.on_failure } else { usage.current }.known()
+    });
+    RunResult {
+        run_id: std::mem::take(&mut request.run_id), provider: request.provider.name(),
+        status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
+        text: failure.is_none().then(|| std::mem::take(&mut state.text)),
+        error: failure.map(|f| {
+            if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
+                return f.to_json();
+            }
+            let mut error = json!({"code": f.code, "message": f.message});
+            if request.provider == Provider::Codex
+                && f.code == "unsupported_setting"
+                && f.reason() == Some("workspace_untrusted")
+            {
+                error["reason"] = json!("workspace_untrusted");
+            }
+            error
+        }), native_session_id: None,
+        actual_model: state.model.take(), usage: None,
+        resolved_model: request.selection.model.take().or_else(|| {
+            state.family.as_ref()?.resolved.get().cloned()
+        }),
+        usage_summary,
+        auth_source: state.auth_source,
+        tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
+        structured_output: None,
+        artifacts: Vec::new(),
+        partial_text: None,
+        usage_readings: Vec::new(),
+        image_cleanup_error: None,
+    }
+}
+
 pub(crate) async fn run(
-    request: RunFrame,
+    mut request: RunFrame,
     writer: &Writer,
     frames: mpsc::Receiver<Inbound>,
     close: watch::Receiver<Option<String>>,
@@ -645,11 +712,11 @@ pub(crate) async fn run(
         }
         let route = crate::providers::RunLaunch::select(&request, consent)?;
         if !crate::rules::evidence::configured(request.provider, crate::run::operation::check_platform()?) {
-            return Err(Failure::new("unsupported_setting", crate::rules::evidence::CONFIGURED_UNAVAILABLE));
+            return Err(Failure::unsupported(crate::rules::evidence::CONFIGURED_UNAVAILABLE));
         }
         if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
         if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
-            return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
+            return Err(Failure::invalid_request("Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
         }
         crate::run::operation::check_executable(request.executable.as_deref())?;
         // This happens before adapter preparation, including help/version and account probes.
@@ -663,6 +730,8 @@ pub(crate) async fn run(
         } else { None };
         screen.check_async(environment.clone()).await?;
         let screen = Arc::new(screen);
+        #[cfg(test)]
+        let _ = crate::run_test_hooks::SCREENED.try_with(|probe| *probe.screen.borrow_mut() = Arc::downgrade(&screen));
         state.family = request.model_family.clone().map(|name| FamilySelection {
             name, resolved: Arc::new(std::sync::OnceLock::new()),
         });
@@ -704,59 +773,8 @@ pub(crate) async fn run(
     }.await;
     let cleanup = crate::system::process::settle_orphans(deadline).await;
     let execution = execution.and(cleanup);
-    let failure = if stop.reason() == Some(StopReason::Invalid) {
-        Some(invalid())
-    } else if stop.is_set() {
-        Some(cancelled())
-    } else {
-        execution.err().or_else(|| state.failure.take()).or_else(|| {
-            if state.interrupted {
-                Some(cancelled())
-            } else if !state.completed {
-                Some(Failure::protocol("The CLI ended without a completed turn."))
-            } else if state.provider == Provider::Codex && !state.close_confirmed {
-                Some(Failure::protocol("Codex did not confirm a clean configured close."))
-            } else if state.provider == Provider::Codex && diagnostic {
-                Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
-            } else {
-                None
-            }
-        })
-    };
-    let usage_summary = state.usage.and_then(|usage| {
-        if failure.is_some() { usage.on_failure } else { usage.current }.known()
-    });
-    let result = RunResult {
-        run_id: request.run_id, provider: request.provider.name(),
-        status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
-        text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-        error: failure.map(|f| {
-            if f.code == "limit_unsupported" || crate::rules::model_catalog::is_error(f.code) {
-                return f.to_json();
-            }
-            let mut error = json!({"code": f.code, "message": f.message});
-            if request.provider == Provider::Codex
-                && f.code == "unsupported_setting"
-                && f.reason() == Some("workspace_untrusted")
-            {
-                error["reason"] = json!("workspace_untrusted");
-            }
-            error
-        }), native_session_id: None,
-        actual_model: state.model.take(), usage: None,
-        resolved_model: request.selection.model.or_else(|| {
-            state.family.as_ref()?.resolved.get().cloned()
-        }),
-        usage_summary,
-        auth_source: state.auth_source,
-        tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
-        structured_output: None,
-        artifacts: Vec::new(),
-        partial_text: None,
-        usage_readings: Vec::new(),
-        image_cleanup_error: None,
-    };
-    writer.finish_run(result);
+    let failure = final_failure(stop, execution, &mut state, diagnostic);
+    writer.finish_run(run_result(&mut request, &mut state, failure));
 }
 
 #[cfg(test)]

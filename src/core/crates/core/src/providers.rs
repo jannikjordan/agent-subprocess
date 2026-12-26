@@ -14,7 +14,8 @@ mod session_events;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use decode::codex_items::CodexTurnAnswer;
+pub(crate) use decode::{foreign_tool, turn_failed};
+pub(crate) use decode::codex_items::{CodexTurnAnswer, other_turn};
 pub use decode::diagnostics::recognized_error;
 pub(crate) use decode::diagnostics::{missing_session_failure, output_invalid};
 pub use decode::shape::{Shape, parse_object};

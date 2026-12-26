@@ -100,74 +100,7 @@ impl<'a> Connection<'a> {
                 if self.turn.as_ref().is_some_and(|turn| {
                     turn.outcome.is_none()
                         && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
-                }) =>
-            {
-                self.attest_by = None;
-                if self
-                    .native_id
-                    .as_deref()
-                    .is_some_and(|id| frame["session_id"] != id)
-                {
-                    return Err(codec::invalid().into());
-                }
-                if self.app.is_none() && let Ok(id) = codec::id(&frame["uuid"]) {
-                    self.result_ids.insert(id.to_owned());
-                }
-                if self.settings.configured.is_some() && frame["is_error"] == true {
-                    if let Some(failure) = result_failure(&frame) {
-                        return Err(failure.into());
-                    }
-                }
-                let outcome = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
-                    (Some("success"), Some(false))
-                        if !self.failed && (self.attested || self.verification.is_some()) =>
-                    {
-                        "completed"
-                    }
-                    (Some(_), Some(true))
-                        if matches!(
-                            frame["terminal_reason"].as_str(),
-                            Some("aborted_tools" | "aborted_streaming")
-                        ) =>
-                    {
-                        "interrupted"
-                    }
-                    (Some(_), Some(true)) => "failed",
-                    _ if self.failed => "failed",
-                    _ => return Err(codec::invalid().into()),
-                };
-                // What waits for a record of this turn is shown or refused
-                // while the turn is still open.
-                let id = self.turn.as_ref().unwrap().id;
-                self.events
-                    .ledger(|ledger| ledger.turn_ending(id, Instant::now()));
-                self.sweep().await?;
-                self.events.stop_grants(id);
-                let turn = self.turn.as_mut().unwrap();
-                turn.outcome = Some(outcome);
-                let summary = if self.settings.configured.is_none()
-                    && !self.failed
-                    && self.native_id.is_some()
-                    && codec::id(&frame["uuid"]).is_ok()
-                    && codec::prompt_match(&frame, &turn.prompt_id) == Some(true)
-                {
-                    frame.as_object()
-                        .filter(|result| crate::run::run_usage::claude_invocation(result))
-                        .and_then(crate::run::run_usage::RunUsage::claude_turn)
-                } else {
-                    None
-                };
-                if let Some(summary) = summary {
-                    if self.attested && self.verification.is_none() {
-                        self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
-                    } else {
-                        turn.pending_usage = Some(summary);
-                    }
-                }
-                if !closing && let Some(usage) = super::usage(frame.get("usage")) {
-                    super::session_events::emit(self.events, turn.id, "usage", json!({"usage":usage})).await?;
-                }
-            }
+                }) => self.end_turn(&frame, closing).await?,
             _ if !closing
                 && !self.failed
                 && let Some(turn) = self.turn.as_ref().filter(|turn| turn.outcome.is_none())
@@ -181,6 +114,76 @@ impl<'a> Connection<'a> {
             _ => {}
         }
         self.finish_turn().await
+    }
+
+    /// The result of the open turn decides its outcome and usage.
+    async fn end_turn(&mut self, frame: &Value, closing: bool) -> Result<()> {
+        self.attest_by = None;
+        if self
+            .native_id
+            .as_deref()
+            .is_some_and(|id| frame["session_id"] != id)
+        {
+            return Err(codec::invalid().into());
+        }
+        if self.app.is_none() && let Ok(id) = codec::id(&frame["uuid"]) {
+            self.result_ids.insert(id.to_owned());
+        }
+        if self.settings.configured.is_some() && frame["is_error"] == true
+            && let Some(failure) = result_failure(frame)
+        {
+            return Err(failure.into());
+        }
+        let outcome = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
+            (Some("success"), Some(false))
+                if !self.failed && (self.attested || self.verification.is_some()) =>
+            {
+                "completed"
+            }
+            (Some(_), Some(true))
+                if matches!(
+                    frame["terminal_reason"].as_str(),
+                    Some("aborted_tools" | "aborted_streaming")
+                ) =>
+            {
+                "interrupted"
+            }
+            (Some(_), Some(true)) => "failed",
+            _ if self.failed => "failed",
+            _ => return Err(codec::invalid().into()),
+        };
+        // What waits for a record of this turn is shown or refused
+        // while the turn is still open.
+        let id = self.turn.as_ref().unwrap().id;
+        self.events
+            .ledger(|ledger| ledger.turn_ending(id, Instant::now()));
+        self.sweep().await?;
+        self.events.stop_grants(id);
+        let turn = self.turn.as_mut().unwrap();
+        turn.outcome = Some(outcome);
+        let summary = if self.settings.configured.is_none()
+            && !self.failed
+            && self.native_id.is_some()
+            && codec::id(&frame["uuid"]).is_ok()
+            && codec::prompt_match(frame, &turn.prompt_id) == Some(true)
+        {
+            frame.as_object()
+                .filter(|result| crate::run::run_usage::claude_invocation(result))
+                .and_then(crate::run::run_usage::RunUsage::claude_turn)
+        } else {
+            None
+        };
+        if let Some(summary) = summary {
+            if self.attested && self.verification.is_none() {
+                self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
+            } else {
+                turn.pending_usage = Some(summary);
+            }
+        }
+        if !closing && let Some(usage) = super::usage(frame.get("usage")) {
+            super::session_events::emit(self.events, turn.id, "usage", json!({"usage":usage})).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn finish_turn(&mut self) -> Result<()> {

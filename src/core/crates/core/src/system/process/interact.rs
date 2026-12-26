@@ -14,7 +14,7 @@ use super::records::{Input, ObservedRead, ReadProgress, read_records, read_stder
 #[cfg(test)]
 use super::{TEST_COMPLETION_READ, TEST_DELAYED_READ_LABEL, TEST_FIRST_READ_DELAY, TEST_RECORD_PAUSE};
 use super::{
-    Child, Exit, GRACE, Invocation, Output, RecordMode, Reply, Stop, before_stop, check_deadline, sys,
+    Child, ChildOutput, Exit, GRACE, Invocation, Output, RecordMode, Reply, Stop, before_stop, check_deadline, sys,
 };
 
 /// Exchange records with the CLI until it exits and its streams end.
@@ -50,50 +50,15 @@ pub(super) async fn interact(
                 async {
                     write_input(stdin, receiver).await
                 },
-                async {
-                    #[cfg(test)]
-                    let first_read_delay = TEST_FIRST_READ_DELAY
-                        .try_with(|delay| {
-                            let selected = TEST_DELAYED_READ_LABEL
-                                .try_with(|label| *label == invocation.label)
-                                .unwrap_or(true);
-                            selected.then(|| delay.borrow_mut().take()).flatten()
-                        })
-                        .ok()
-                        .flatten();
-                    #[cfg(test)]
-                    if TEST_RECORD_PAUSE.try_with(|_| ()).is_ok() || first_read_delay.is_some() {
-                        while !progress.draining.load(std::sync::atomic::Ordering::Relaxed) {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                    #[cfg(test)]
-                    let completion_read = TEST_COMPLETION_READ.try_with(|_| ()).is_ok();
-                    #[cfg(test)]
-                    if !completion_read && let Some(delay) = first_read_delay {
-                        tokio::time::sleep(delay).await;
-                    }
-                    #[cfg(test)]
-                    let stdout = stdout.map(|inner| CompletionRead {
-                        inner,
-                        delay: first_read_delay
-                            .filter(|_| completion_read)
-                            .map(|delay| Box::pin(tokio::time::sleep(delay))),
-                    });
-                    read_records(
-                        stdout.map(|inner| ObservedRead {
-                            inner,
-                            progress: &progress,
-                            index: 0,
-                        }),
-                        on_record,
-                        replies,
-                        invocation.records,
-                        deadline,
-                        Some(&progress),
-                    )
-                    .await
-                },
+                read_stdout(
+                    stdout,
+                    on_record,
+                    replies,
+                    invocation.label,
+                    invocation.records,
+                    deadline,
+                    &progress,
+                ),
                 async {
                     Ok(read_stderr(
                         stderr.map(|inner| ObservedRead {
@@ -252,4 +217,58 @@ pub(super) async fn drain_until_idle(
             }
         }
     }
+}
+
+/// Read the CLI's records from stdout until it ends, fails or times out.
+async fn read_stdout(
+    stdout: Option<ChildOutput>,
+    on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
+    replies: Option<mpsc::UnboundedSender<Input>>,
+    #[cfg_attr(not(test), allow(unused_variables))] label: &'static str,
+    records: RecordMode,
+    deadline: Instant,
+    progress: &ReadProgress,
+) -> Result<bool> {
+    #[cfg(test)]
+    let first_read_delay = TEST_FIRST_READ_DELAY
+        .try_with(|delay| {
+            let selected = TEST_DELAYED_READ_LABEL
+                .try_with(|expected| *expected == label)
+                .unwrap_or(true);
+            selected.then(|| delay.borrow_mut().take()).flatten()
+        })
+        .ok()
+        .flatten();
+    #[cfg(test)]
+    if TEST_RECORD_PAUSE.try_with(|_| ()).is_ok() || first_read_delay.is_some() {
+        while !progress.draining.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+    }
+    #[cfg(test)]
+    let completion_read = TEST_COMPLETION_READ.try_with(|_| ()).is_ok();
+    #[cfg(test)]
+    if !completion_read && let Some(delay) = first_read_delay {
+        tokio::time::sleep(delay).await;
+    }
+    #[cfg(test)]
+    let stdout = stdout.map(|inner| CompletionRead {
+        inner,
+        delay: first_read_delay
+            .filter(|_| completion_read)
+            .map(|delay| Box::pin(tokio::time::sleep(delay))),
+    });
+    read_records(
+        stdout.map(|inner| ObservedRead {
+            inner,
+            progress,
+            index: 0,
+        }),
+        on_record,
+        replies,
+        records,
+        deadline,
+        Some(progress),
+    )
+    .await
 }

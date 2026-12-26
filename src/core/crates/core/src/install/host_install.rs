@@ -181,6 +181,12 @@ fn prerequisite_reason(error: &Failure) -> &'static str {
     error.reason().unwrap_or("prerequisite_check_failed")
 }
 
+/// Refuse an install or update and name why.
+fn refusal(reason: &'static str) -> Failure {
+    Failure::new("installer_unavailable", "Use the official setup instructions.")
+        .with_reason(reason)
+}
+
 fn facts(provider: Provider, reason: Option<&str>) -> Value {
     let recipe = recipe(provider);
     json!({
@@ -211,11 +217,7 @@ pub(crate) async fn run(
             request.custom_executable,
             request.windows_install,
         ) {
-            return Err(Failure::new(
-                "installer_unavailable",
-                "Use the official setup instructions.",
-            )
-            .with_reason(reason));
+            return Err(refusal(reason));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {

@@ -9,6 +9,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
+mod records;
+pub(super) use records::stream_continuation;
+use records::{blocks, call_ids, heartbeat, record_id};
+
 /// Calls Claude can announce in one turn.
 const MAX_CALLS: usize = 4096;
 /// IDs one process can leave behind for the checks of later turns.
@@ -36,7 +40,7 @@ impl Ids {
         bytes: usize,
     ) -> Result<()> {
         if id.is_empty() || id.len() > MAX_ID_LEN || id.chars().any(char::is_control) {
-            return Err(Failure::protocol("Claude sent malformed app_tools call metadata.").into());
+            return Err(malformed_call().into());
         }
         if self.owners.contains_key(id) {
             return Ok(());
@@ -48,6 +52,10 @@ impl Ids {
         self.bytes += id.len();
         Ok(())
     }
+}
+
+fn malformed_call() -> Failure {
+    Failure::protocol("Claude sent malformed app_tools call metadata.")
 }
 
 fn tracking_limit() -> Error {
@@ -287,7 +295,7 @@ impl Calls {
         writer: &dyn Events,
     ) -> Result<()> {
         let kind = frame["type"].as_str().unwrap_or_default();
-        let bad = || Failure::protocol("Claude sent malformed app_tools call metadata.");
+        let bad = malformed_call;
         if let Some(id) = record_id(frame) {
             self.ids.remember(id, self.turn)?;
         }
@@ -302,53 +310,8 @@ impl Calls {
             return Err(mismatch("Claude reported an unexpected nested app_tools record.").into());
         }
         match kind {
-            "assistant" | "user" => {
-                if frame["message"]
-                    .get("role")
-                    .is_some_and(|role| role != kind)
-                {
-                    return Err(bad().into());
-                }
-                let origin = if kind == "assistant" {
-                    Origin::Assistant
-                } else {
-                    Origin::User
-                };
-                if let Some(blocks) = frame["message"]["content"].as_array() {
-                    for block in blocks {
-                        self.block(block, config, writer, origin)?;
-                    }
-                } else if kind == "assistant" || !frame["message"]["content"].is_string() {
-                    return Err(bad().into());
-                }
-            }
-            "stream_event" => {
-                let event = &frame["event"];
-                match event["type"].as_str() {
-                    Some("content_block_start") => self.block(
-                        &event["content_block"],
-                        config,
-                        writer,
-                        Origin::PartialAssistant,
-                    )?,
-                    Some("message_start") => {
-                        self.stream_open = true;
-                        if event["message"]
-                            .get("role")
-                            .is_some_and(|role| role != "assistant")
-                        {
-                            return Err(bad().into());
-                        }
-                        for block in event["message"]["content"].as_array().ok_or_else(bad)? {
-                            self.block(block, config, writer, Origin::PartialAssistant)?;
-                        }
-                    }
-                    Some("message_stop") => self.stream_open = false,
-                    // Other types, such as `ping`, are informational.
-                    Some(_) => {}
-                    None => return Err(bad().into()),
-                }
-            }
+            "assistant" | "user" => self.observe_message(frame, kind, config, writer)?,
+            "stream_event" => self.observe_event(&frame["event"], config, writer)?,
             "tool_progress" | "tool_use_summary" => {
                 if kind == "tool_progress" {
                     let name = frame["tool_name"].as_str().ok_or_else(bad)?;
@@ -366,32 +329,97 @@ impl Calls {
                     }
                 }
             }
-            "result" => {
-                if let Some(denials) = frame.get("permission_denials") {
-                    for denied in denials.as_array().ok_or_else(bad)? {
-                        let name = denied["tool_name"].as_str().ok_or_else(bad)?;
-                        let id = tool_inventory::label(&denied["tool_use_id"]).ok_or_else(bad)?;
-                        if self.earlier(id) {
-                            continue;
-                        }
-                        self.call(id, name, config, writer, true)?;
-                    }
-                }
-                let timeout = frame["subtype"] == "error_mcp_timeout"
-                    || frame["errors"]
-                        .as_array()
-                        .is_some_and(|errors| errors.iter().any(|error| error == "MCP_TIMEOUT"));
-                if timeout {
-                    return Err(Failure::new(
-                        "provider_error",
-                        "Claude reported an app MCP timeout.",
-                    )
-                    .with_reason("app_mcp_timeout")
-                    .into());
-                }
-            }
+            "result" => self.observe_result(frame, config, writer)?,
             // Informational records never get here.
             _ => return Err(unsupported_activity()),
+        }
+        Ok(())
+    }
+
+    /// The content blocks of a whole assistant or user message.
+    fn observe_message(
+        &mut self,
+        frame: &Value,
+        kind: &str,
+        config: &Config,
+        writer: &dyn Events,
+    ) -> Result<()> {
+        let bad = malformed_call;
+        if frame["message"]
+            .get("role")
+            .is_some_and(|role| role != kind)
+        {
+            return Err(bad().into());
+        }
+        let origin = if kind == "assistant" {
+            Origin::Assistant
+        } else {
+            Origin::User
+        };
+        if let Some(blocks) = frame["message"]["content"].as_array() {
+            for block in blocks {
+                self.block(block, config, writer, origin)?;
+            }
+        } else if kind == "assistant" || !frame["message"]["content"].is_string() {
+            return Err(bad().into());
+        }
+        Ok(())
+    }
+
+    /// One partial-message event of the answer stream.
+    fn observe_event(&mut self, event: &Value, config: &Config, writer: &dyn Events) -> Result<()> {
+        let bad = malformed_call;
+        match event["type"].as_str() {
+            Some("content_block_start") => self.block(
+                &event["content_block"],
+                config,
+                writer,
+                Origin::PartialAssistant,
+            )?,
+            Some("message_start") => {
+                self.stream_open = true;
+                if event["message"]
+                    .get("role")
+                    .is_some_and(|role| role != "assistant")
+                {
+                    return Err(bad().into());
+                }
+                for block in event["message"]["content"].as_array().ok_or_else(bad)? {
+                    self.block(block, config, writer, Origin::PartialAssistant)?;
+                }
+            }
+            Some("message_stop") => self.stream_open = false,
+            // Other types, such as `ping`, are informational.
+            Some(_) => {}
+            None => return Err(bad().into()),
+        }
+        Ok(())
+    }
+
+    /// The denials and MCP timeout a turn result reports.
+    fn observe_result(&mut self, frame: &Value, config: &Config, writer: &dyn Events) -> Result<()> {
+        let bad = malformed_call;
+        if let Some(denials) = frame.get("permission_denials") {
+            for denied in denials.as_array().ok_or_else(bad)? {
+                let name = denied["tool_name"].as_str().ok_or_else(bad)?;
+                let id = tool_inventory::label(&denied["tool_use_id"]).ok_or_else(bad)?;
+                if self.earlier(id) {
+                    continue;
+                }
+                self.call(id, name, config, writer, true)?;
+            }
+        }
+        let timeout = frame["subtype"] == "error_mcp_timeout"
+            || frame["errors"]
+                .as_array()
+                .is_some_and(|errors| errors.iter().any(|error| error == "MCP_TIMEOUT"));
+        if timeout {
+            return Err(Failure::new(
+                "provider_error",
+                "Claude reported an app MCP timeout.",
+            )
+            .with_reason("app_mcp_timeout")
+            .into());
         }
         Ok(())
     }
@@ -477,7 +505,7 @@ impl Calls {
         denied: bool,
     ) -> Result<&mut Call> {
         if name.len() > MAX_ID_LEN {
-            return Err(Failure::protocol("Claude sent malformed app_tools call metadata.").into());
+            return Err(malformed_call().into());
         }
         let app = Self::tool(name, config)?;
         if !self.items.contains_key(id) {
@@ -534,72 +562,6 @@ impl Calls {
             });
         }
     }
-}
-
-pub(super) fn stream_continuation(kind: &str) -> bool {
-    matches!(
-        kind,
-        "content_block_start"
-            | "content_block_delta"
-            | "content_block_stop"
-            | "message_delta"
-            | "message_stop"
-    )
-}
-
-/// The message a record belongs to, or a result's own ID.
-fn record_id(frame: &Value) -> Option<&str> {
-    match frame["type"].as_str()? {
-        "system" | "result" => frame["uuid"].as_str(),
-        "stream_event" if frame["event"]["type"] == "message_start" => {
-            frame["event"]["message"]["id"].as_str()
-        }
-        "assistant" | "user" => frame["message"]["id"].as_str(),
-        _ => None,
-    }
-}
-
-/// The call that a heartbeat belongs to. Claude sends them while a call stays
-/// open for long, with the call as parent and an ID derived from it.
-fn heartbeat(frame: &Value) -> Option<&str> {
-    if frame["type"] != "tool_progress" || frame["heartbeat"] != true {
-        return None;
-    }
-    let call = frame["parent_tool_use_id"].as_str()?;
-    let number = frame["tool_use_id"]
-        .as_str()?
-        .strip_prefix(call)?
-        .strip_prefix("-heartbeat-")?;
-    (!number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())).then_some(call)
-}
-
-fn blocks(frame: &Value) -> impl Iterator<Item = &Value> {
-    [&frame["message"], &frame["event"]["message"]]
-        .into_iter()
-        .filter_map(|message| message["content"].as_array())
-        .flatten()
-        .chain(frame["event"].get("content_block"))
-}
-
-/// Every call a record names. A result's denials are not among them: they can
-/// repeat calls of earlier turns.
-fn call_ids(frame: &Value) -> impl Iterator<Item = &str> {
-    blocks(frame)
-        .flat_map(|block| {
-            let key = match block["type"].as_str() {
-                Some("tool_use") => "id",
-                _ => "tool_use_id",
-            };
-            block.get(key)
-        })
-        .chain(frame.get("tool_use_id"))
-        .chain(
-            frame["preceding_tool_use_ids"]
-                .as_array()
-                .into_iter()
-                .flatten(),
-        )
-        .filter_map(Value::as_str)
 }
 
 fn unsupported_activity() -> Error {

@@ -27,7 +27,6 @@ pub(crate) enum Action {
 /// Missing is the default for every obligation. Adapters must qualify native target
 /// interpretation, creation behavior and execution scope before supplying true.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct Qualification {
     pub thread: Proof<String>,
     pub native_turn: Proof<String>,
@@ -67,7 +66,6 @@ impl Qualification {
 /// Immutable observations, not a policy verdict. Provider qualification must
 /// establish every proof before constructing a grantable record.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // Provider qualification fills currently missing proofs.
 pub(crate) struct Evidence {
     key: Key,
     thread: Proof<String>,
@@ -127,7 +125,6 @@ impl Evidence {
 
     /// Consume decoded evidence and attach immutable provider-native qualification.
     /// This does not bypass the evaluator or enable a provider policy cell.
-    #[allow(dead_code)] // Consumed by separately owned provider bundles.
     pub(crate) fn with_qualification(mut self, proof: Qualification) -> Self {
         self.thread = proof.thread;
         self.native_turn = proof.native_turn;

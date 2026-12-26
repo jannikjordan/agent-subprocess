@@ -43,7 +43,6 @@ impl Key {
     }
 }
 
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) struct Request {
     pub evidence: Option<Evidence>,
     pub key: Key,
@@ -307,7 +306,7 @@ pub(super) fn reply_id(frame: &Map<String, Value>) -> Result<&str> {
 }
 
 pub(super) fn rejected(reason: &'static str) -> Failure {
-    Failure::new("invalid_request", "The approval reply cannot be applied.").with_reason(reason)
+    Failure::invalid_request("The approval reply cannot be applied.").with_reason(reason)
 }
 
 impl Pending {
@@ -652,16 +651,15 @@ pub(crate) fn check_policy(
     let policy = value
         .as_str()
         .filter(|x| POLICY_VALUES.contains(x))
-        .ok_or_else(|| Failure::new("invalid_request", POLICY_INVALID))?;
+        .ok_or_else(|| Failure::invalid_request(POLICY_INVALID))?;
     if !POLICY_MODES.contains(&mode) {
-        return Err(Failure::new("unsupported_setting", POLICY_ELEVATED));
+        return Err(Failure::unsupported(POLICY_ELEVATED));
     }
     let os = crate::system::platform::current()
         .map(|os| os.name())
         .unwrap_or("unknown");
     if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             policy_unavailable(operation, provider, os, mode, retention, policy),
         ));
     }

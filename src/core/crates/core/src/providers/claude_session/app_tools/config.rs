@@ -31,8 +31,7 @@ impl SystemPrompt {
             })
             .map(|text| Self(text.to_owned()))
             .ok_or_else(|| {
-                Failure::new(
-                    "invalid_request",
+                Failure::invalid_request(
                     "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
                 )
             })
@@ -139,9 +138,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
         return outside_profile(frame);
     }
     if frame.contains_key(crate::rules::turn_limit::FEATURE) {
-        return Err(crate::rules::turn_limit::unsupported(
-            "Claude app_tools cannot be combined with max_turns.",
-        ));
+        return Err(crate::rules::turn_limit::app_tools_conflict());
     }
     require_claude(
         (frame.get("provider").and_then(Value::as_str) == Some("claude"))
@@ -171,7 +168,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             .get("answer_deltas")
             .is_some_and(|deltas| deltas != false)
     {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.",
         ));
     }
@@ -202,13 +199,13 @@ pub(crate) fn session_config(
     if incompatible.iter().any(|key| frame.contains_key(*key))
         || frame.get("session").and_then(Value::as_str) != Some("ephemeral")
     {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.",
         ));
     }
     let config = server_config(frame)?;
     if !config.native_tools.is_empty() {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "A Claude app_tools session offers only app tools. Omit native_tools.",
         ));
     }
@@ -218,12 +215,12 @@ pub(crate) fn session_config(
 /// Refuse settings of this profile under any other one.
 fn outside_profile(frame: &Map<String, Value>) -> std::result::Result<Option<Config>, Failure> {
     if frame.contains_key("app_tools") {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "app_tools config requires permissions=\"app_tools\".",
         ));
     }
     if frame.contains_key("system_prompt") {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "system_prompt requires permissions=\"app_tools\".",
         ));
     }
@@ -232,7 +229,7 @@ fn outside_profile(frame: &Map<String, Value>) -> std::result::Result<Option<Con
 
 pub(super) fn require_claude(provider: Option<Provider>) -> std::result::Result<(), Failure> {
     if provider != Some(Provider::Claude) {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "The app_tools permission profile is available only with Claude.",
         ));
     }
@@ -241,8 +238,7 @@ pub(super) fn require_claude(provider: Option<Provider>) -> std::result::Result<
 
 fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Failure> {
     let bad_config = || {
-        Failure::new(
-            "invalid_request",
+        Failure::invalid_request(
             "Supply a valid app_tools config with an absolute command and distinct app tool names.",
         )
     };
@@ -290,7 +286,7 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
         .all(|name| CLAUDE_READ_TOOLS.contains(&name.as_str()))
         || !distinct(&config.native_tools)
     {
-        return Err(unsupported(
+        return Err(Failure::unsupported(
             "Claude app_tools native tools must be distinct names from Read, Grep and Glob.",
         ));
     }

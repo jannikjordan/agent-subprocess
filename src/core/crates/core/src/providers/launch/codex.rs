@@ -87,10 +87,7 @@ pub(super) fn workspace_has_codex_config(cwd: &Path) -> bool {
 /// other bytes, so such a path is refused instead of being passed changed.
 pub fn config_path(path: &Path) -> Result<&str, Failure> {
     path.to_str().ok_or_else(|| {
-        Failure::new(
-            "unsupported_setting",
-            "Codex needs a directory path that is valid Unicode.",
-        )
+        Failure::unsupported("Codex needs a directory path that is valid Unicode.")
     })
 }
 

@@ -80,10 +80,7 @@ pub(crate) fn failed() -> Failure {
 }
 
 fn invalid_media() -> Failure {
-    Failure::new(
-        "invalid_request",
-        "An image is malformed or outside the supported media limits.",
-    )
+    Failure::invalid_request("An image is malformed or outside the supported media limits.")
 }
 
 #[cfg(test)]

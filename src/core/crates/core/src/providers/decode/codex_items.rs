@@ -66,6 +66,10 @@ impl<'a> CodexObservation<'a> {
     }
 }
 
+pub(crate) fn other_turn() -> Failure {
+    Failure::protocol("Codex started another turn.")
+}
+
 /// The text a completed assistant item has to carry.
 fn completed_text(item: &Map<String, Value>, completed: bool) -> Result<Option<&str>, Failure> {
     completed
@@ -139,7 +143,7 @@ impl CodexAuthority {
                         .values()
                         .any(|item| matches!(item, CodexItem::Assistant { .. }))
                 {
-                    return Err(Failure::protocol("Codex started another turn."));
+                    return Err(other_turn());
                 }
                 self.turn_started = true;
                 Ok(false)

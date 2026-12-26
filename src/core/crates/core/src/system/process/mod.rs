@@ -63,7 +63,7 @@ pub(crate) use run::{TEST_SPAWN_REPLY_DELAY, TEST_UNCONFIRMED_CLEANUP};
 pub use run::{Exit, Output, run_child};
 pub(crate) use run::{run_child_gated, run_child_in, run_child_with_settlement};
 pub(crate) use session::{
-    CloseDiagnostic, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
+    CloseDiagnostic, Closed, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
     with_session_child_diagnostics,
 };
 pub use settle::settle_orphans;

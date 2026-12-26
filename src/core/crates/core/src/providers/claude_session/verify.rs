@@ -29,10 +29,7 @@ impl<'a> Connection<'a> {
             .as_deref()
             .is_some_and(|expected| id != expected)
         {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Claude reported a different session ID.",
-            )
+            return Err(Failure::unsupported("Claude reported a different session ID.")
             .into());
         }
         Ok(id)
@@ -86,10 +83,7 @@ impl<'a> Connection<'a> {
         if frame["cwd"].as_str().is_none_or(|cwd| {
             crate::system::platform::simplify(cwd.into()) != Path::new(&self.settings.cwd)
         }) {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Claude reported a different working directory.",
-            )
+            return Err(Failure::unsupported("Claude reported a different working directory.")
             .into());
         }
         let id = self.reported_session_id(frame).map_err(|error| {
@@ -187,8 +181,7 @@ impl<'a> Connection<'a> {
 }
 
 fn selection_mismatch() -> Failure {
-    Failure::new(
-        "unsupported_setting",
+    Failure::unsupported(
         "Claude reported a model or effort that differs from the session's selection.",
     )
 }

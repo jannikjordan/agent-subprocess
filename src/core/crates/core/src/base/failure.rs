@@ -28,6 +28,41 @@ impl Failure {
         }
     }
 
+    /// The request asks for something this route cannot do.
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new("unsupported_setting", message)
+    }
+
+    /// The request itself is wrong.
+    pub(crate) fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new("invalid_request", message)
+    }
+
+    /// No usable CLI of the requested provider was found.
+    pub(crate) fn cli_missing() -> Self {
+        Self::new("cli_missing", "Install the requested official provider CLI.")
+    }
+
+    /// The executable is not a launcher Windows can start directly.
+    pub(crate) fn native_launcher_required() -> Self {
+        Self::unsupported("Windows requires a native .exe provider launcher.")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn preferences_unreadable() -> Self {
+        Self::new("core_error", "The preferences could not be read.")
+    }
+
+    /// The working directory of a request is no existing folder.
+    pub(crate) fn missing_directory() -> Self {
+        Self::invalid_request("Choose an existing working directory.")
+    }
+
+    /// A request frame the core could not read at all.
+    pub(crate) fn unreadable_frame() -> Self {
+        Self::invalid_request("The request frame is invalid.")
+    }
+
     pub fn cancelled() -> Self {
         Self::new("cancelled", "The run was cancelled.")
     }
@@ -142,10 +177,7 @@ impl Error {
 /// Classify an OS error from starting or reaching a provider CLI.
 pub fn os_failure(error: &io::Error) -> Failure {
     match error.kind() {
-        io::ErrorKind::NotFound => Failure::new(
-            "cli_missing",
-            "Install the requested official provider CLI.",
-        ),
+        io::ErrorKind::NotFound => Failure::cli_missing(),
         io::ErrorKind::PermissionDenied => {
             Failure::new("permission_denied", "The host denied access to the CLI.")
         }

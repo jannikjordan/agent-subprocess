@@ -11,6 +11,59 @@ impl<'a> Connection<'a> {
         events: &'a Arc<ProviderEvents>,
         startup: Instant,
     ) -> Result<Self> {
+        let mut connection =
+            Self::initialized(stdin, stdout, request, server, events, startup).await?;
+        let command_requirements_allow = connection.check_host(request, server, startup).await?;
+        let opened = connection.start_thread(request, server, startup).await?;
+        connection.adopt_thread(request, &opened)?;
+        // The native decision can change while the provider opens the thread.
+        connection.check_trust(request, server, startup).await?;
+        process::check_deadline(startup)?;
+        let effective = effective_selection(request, &opened, server.configured)?;
+        connection.model = json!(effective.model);
+        request.selection = effective;
+        connection.title = string_value(&opened["thread"]["name"]);
+        let experimental = connection.probe_experimental_transport(startup).await?;
+        connection.command_scope_visible = command_requirements_allow && experimental;
+        if server.configured && !experimental {
+            let [major, minor, patch] = crate::install::compat::CODEX_CONFIGURED_MINIMUM;
+            return Err(Failure::unsupported(
+                format!(
+                    "Codex {CONFIGURED_FEATURE} requires experimentalApi on app-server. Use a compatible Codex CLI {major}.{minor}.{patch} or newer.",
+                ),
+            )
+            .into());
+        }
+        if request.resume.is_some() || opened["thread"]["environments"].is_null() {
+            connection
+                .attest_loaded_thread(&request.cwd, startup)
+                .await?;
+        }
+        if let Some(title) = request.title.take() {
+            let result = connection
+                .call(
+                    "thread/name/set",
+                    connection.name_params(&title),
+                    startup,
+                    None,
+                )
+                .await?;
+            name_ack(&result)?;
+            connection.title = json!(title.trim());
+            connection.title_set = true;
+        }
+        Ok(connection)
+    }
+
+    /// Speak the handshake and refuse what the CLI asked of us during it.
+    async fn initialized(
+        stdin: ChildInput,
+        stdout: ChildOutput,
+        request: &NativeSession,
+        server: &AppServer,
+        events: &'a Arc<ProviderEvents>,
+        startup: Instant,
+    ) -> Result<Self> {
         let settings = if server.configured {
             ThreadSettings::configured(&request.cwd)?
         } else {
@@ -73,9 +126,20 @@ impl<'a> Connection<'a> {
         for method in unsupported {
             connection.unsupported(&method, None).await?;
         }
+        Ok(connection)
+    }
+
+    /// What the host and the signed-in account allow, before the thread opens.
+    /// Returns whether the requirements let command approvals keep their scopes.
+    async fn check_host(
+        &mut self,
+        request: &NativeSession,
+        server: &AppServer,
+        startup: Instant,
+    ) -> Result<bool> {
         if server.configured {
             // Same-process proof: this connection, not the scratch probe, opens the thread.
-            let account = connection
+            let account = self
                 .call(
                     "account/read",
                     json!({"refreshToken": false}),
@@ -83,30 +147,29 @@ impl<'a> Connection<'a> {
                     None,
                 )
                 .await?;
-            connection.account_plan = Some(crate::account::auth::codex_account_plan(
+            self.account_plan = Some(crate::account::auth::codex_account_plan(
                 account.as_object().ok_or_else(unexpected_response)?,
             )?);
         }
         Self::verify_store(
-            &connection.home,
+            &self.home,
             &server.store,
             hook_label!("store-initialize"),
             startup,
         )
         .await?;
-        let requirements = connection
+        let requirements = self
             .call("configRequirements/read", Value::Null, startup, None)
             .await?;
         attest_requirements(&requirements).map_err(AttestationRefusal::failure)?;
         let command_requirements_allow = command_requirements_allow(&requirements);
         if server.configured && !command_requirements_allow {
-            return Err(Failure::new(
-                "unsupported_setting",
+            return Err(Failure::unsupported(
                 "Codex requirements enable approval scopes that configured runs cannot verify.",
             )
             .into());
         }
-        let sqlite_home = connection.check_trust(request, server, startup).await?;
+        let sqlite_home = self.check_trust(request, server, startup).await?;
         let launch_home = server
             .store
             .bound_path()
@@ -124,13 +187,22 @@ impl<'a> Connection<'a> {
             )
         })
         .await?;
+        Ok(command_requirements_allow)
+    }
 
+    /// Open or resume the thread and attest what the CLI opened.
+    async fn start_thread(
+        &mut self,
+        request: &mut NativeSession,
+        server: &AppServer,
+        startup: Instant,
+    ) -> Result<Value> {
         if let Some(family) = &request.family {
-            let model = connection.resolve_family(&family.name, request.selection.effort.as_deref(), startup).await?;
+            let model = self.resolve_family(&family.name, request.selection.effort.as_deref(), startup).await?;
             let _ = family.resolved.set(model.clone());
             request.selection.model = Some(model);
         }
-        let (method, mut params) = connection.settings.request(
+        let (method, mut params) = self.settings.request(
             request.selection.model.as_deref(),
             request.selection.effort.as_deref(),
         );
@@ -145,32 +217,33 @@ impl<'a> Connection<'a> {
             params["ephemeral"] = json!(true);
         }
         Self::verify_store(
-            &connection.home,
+            &self.home,
             &server.store,
             hook_label!("store-open"),
             startup,
         )
         .await?;
-        if events.collect_usage && let Some(thread) = request.resume.as_deref() {
-            connection.resume_usage = Some(ResumeUsage::new(thread));
+        if self.events.collect_usage && let Some(thread) = request.resume.as_deref() {
+            self.resume_usage = Some(ResumeUsage::new(thread));
         }
-        let opened = connection
+        let opened = self
             .call(method, params, startup, request.resume.as_deref())
             .await?;
-        connection
-            .settings
+        self.settings
             .attest(&opened)
             .map_err(AttestationRefusal::failure)?;
-        connection.chat_account.openai_route = super::openai_route(&opened);
-        connection.confirm_account();
+        Ok(opened)
+    }
+
+    /// Take over the opened thread: its account, ID, usage baseline and place.
+    fn adopt_thread(&mut self, request: &NativeSession, opened: &Value) -> Result<()> {
+        self.chat_account.openai_route = super::openai_route(opened);
+        self.confirm_account();
         if request.ephemeral
             && (opened["thread"]["ephemeral"] != true
                 || opened["thread"].get("path") != Some(&Value::Null))
         {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex did not attest an ephemeral thread.",
-            )
+            return Err(Failure::unsupported("Codex did not attest an ephemeral thread.")
             .with_reason("session_retention_mismatch")
             .into());
         }
@@ -180,107 +253,29 @@ impl<'a> Connection<'a> {
                 is_session_id(id) && request.resume.as_deref().is_none_or(|resume| id == &resume)
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
-        connection.thread = thread.to_owned();
-        if let Some(baseline) = connection.resume_usage.as_mut() {
+        self.thread = thread.to_owned();
+        if let Some(baseline) = self.resume_usage.as_mut() {
             baseline.confirm(&opened["thread"]);
-        } else if !connection.configured && request.resume.is_some() {
-            connection.interactive_usage.expect_replay();
-        } else if (!connection.configured || events.collect_usage)
+        } else if !self.configured && request.resume.is_some() {
+            self.interactive_usage.expect_replay();
+        } else if (!self.configured || self.events.collect_usage)
             && request.resume.is_none()
             && opened["thread"]["turns"].as_array().is_some_and(Vec::is_empty)
         {
-            connection.empty_baseline = Totals::EMPTY_THREAD;
-            connection.interactive_usage.seed(Totals::EMPTY_THREAD);
+            self.empty_baseline = Totals::EMPTY_THREAD;
+            self.interactive_usage.seed(Totals::EMPTY_THREAD);
         }
-        if let Some(error) = connection.early_settings.remove(thread) {
+        if let Some(error) = self.early_settings.remove(thread) {
             return Err(error.failure().into());
         }
-        connection.early_settings.clear();
+        self.early_settings.clear();
         let environments = &opened["thread"]["environments"];
         if !environments.is_null() {
-            connection
-                .settings
+            self.settings
                 .attest_locality(environments)
                 .map_err(AttestationRefusal::failure)?;
         }
-        // The native decision can change while the provider opens the thread.
-        connection.check_trust(request, server, startup).await?;
-        process::check_deadline(startup)?;
-        let effective = ModelSelection {
-            model: opened["model"].as_str().map(str::to_owned),
-            effort: opened["reasoningEffort"].as_str().map(str::to_owned),
-        };
-        if request.family.is_some() && (request.selection.model != effective.model
-            || request.selection.effort.as_ref().is_some_and(|effort| Some(effort) != effective.effort.as_ref()))
-        {
-            return Err(Failure::new(crate::rules::model_catalog::MISMATCH, "Codex did not attest the resolved model and requested effort.").into());
-        }
-        if effective.model.as_deref().is_none_or(str::is_empty) {
-            return Err(Failure::protocol("Codex returned an invalid effective model.").into());
-        }
-        if server.configured
-            && request.selection.model.is_some()
-            && request.selection.model != effective.model
-        {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex reported a different effective model.",
-            )
-            .with_reason("model_mismatch")
-            .into());
-        }
-        if request.ephemeral
-            && request.selection.effort.is_some()
-            && request.selection.effort != effective.effort
-        {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex reported a different effective effort.",
-            )
-            .with_reason("effort_mismatch")
-            .into());
-        }
-        if request.generation > 1 && request.selection != effective {
-            return Err(Failure::new(
-                "unsupported_setting",
-                "Codex changed the model or effort during reopen.",
-            )
-            .into());
-        }
-        connection.model = json!(effective.model);
-        request.selection = effective;
-        connection.title = string_value(&opened["thread"]["name"]);
-        let experimental = connection.probe_experimental_transport(startup).await?;
-        connection.command_scope_visible = command_requirements_allow && experimental;
-        if server.configured && !experimental {
-            let [major, minor, patch] = crate::install::compat::CODEX_CONFIGURED_MINIMUM;
-            return Err(Failure::new(
-                "unsupported_setting",
-                format!(
-                    "Codex {CONFIGURED_FEATURE} requires experimentalApi on app-server. Use a compatible Codex CLI {major}.{minor}.{patch} or newer.",
-                ),
-            )
-            .into());
-        }
-        if request.resume.is_some() || environments.is_null() {
-            connection
-                .attest_loaded_thread(&request.cwd, startup)
-                .await?;
-        }
-        if let Some(title) = request.title.take() {
-            let result = connection
-                .call(
-                    "thread/name/set",
-                    connection.name_params(&title),
-                    startup,
-                    None,
-                )
-                .await?;
-            name_ack(&result)?;
-            connection.title = json!(title.trim());
-            connection.title_set = true;
-        }
-        Ok(connection)
+        Ok(())
     }
 
     async fn attest_loaded_thread(&mut self, cwd: &Path, startup: Instant) -> Result<()> {
@@ -351,7 +346,7 @@ impl<'a> Connection<'a> {
             } else {
                 "Codex workspace trust is required."
             };
-            Failure::new("unsupported_setting", message).with_reason("workspace_untrusted")
+            Failure::unsupported(message).with_reason("workspace_untrusted")
         })?;
         Ok(sqlite_home)
     }
@@ -444,4 +439,45 @@ fn command_requirements_allow(result: &Value) -> bool {
         }),
         _ => false,
     }
+}
+
+/// The model and effort the CLI says it runs, when they are what was asked.
+fn effective_selection(
+    request: &NativeSession,
+    opened: &Value,
+    configured: bool,
+) -> Result<ModelSelection> {
+    let effective = ModelSelection {
+        model: opened["model"].as_str().map(str::to_owned),
+        effort: opened["reasoningEffort"].as_str().map(str::to_owned),
+    };
+    if request.family.is_some() && (request.selection.model != effective.model
+        || request.selection.effort.as_ref().is_some_and(|effort| Some(effort) != effective.effort.as_ref()))
+    {
+        return Err(Failure::new(crate::rules::model_catalog::MISMATCH, "Codex did not attest the resolved model and requested effort.").into());
+    }
+    if effective.model.as_deref().is_none_or(str::is_empty) {
+        return Err(Failure::protocol("Codex returned an invalid effective model.").into());
+    }
+    if configured
+        && request.selection.model.is_some()
+        && request.selection.model != effective.model
+    {
+        return Err(Failure::unsupported("Codex reported a different effective model.")
+        .with_reason("model_mismatch")
+        .into());
+    }
+    if request.ephemeral
+        && request.selection.effort.is_some()
+        && request.selection.effort != effective.effort
+    {
+        return Err(Failure::unsupported("Codex reported a different effective effort.")
+        .with_reason("effort_mismatch")
+        .into());
+    }
+    if request.generation > 1 && request.selection != effective {
+        return Err(Failure::unsupported("Codex changed the model or effort during reopen.")
+        .into());
+    }
+    Ok(effective)
 }

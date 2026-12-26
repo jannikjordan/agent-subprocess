@@ -50,21 +50,18 @@ pub fn cleanup_fault(label: &str) -> bool {
 }
 
 /// True while the [`LIST_FAULT`] window for `label` is open.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn list_fault(label: &str) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     window_open(LIST_FAULT, label, &START)
 }
 
 /// True while the [`HIDE_MEMBERS`] window for `label` is open.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn hide_members(label: &str) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     window_open(HIDE_MEMBERS, label, &START)
 }
 
 /// True while the [`TRACK_FAULT`] window for `label` is open.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn track_fault(label: &str) -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     window_open(TRACK_FAULT, label, &START)

@@ -15,6 +15,7 @@ mod claude;
 mod claude_result;
 mod codex;
 pub(super) mod codex_items;
+pub(crate) use codex::{foreign_tool, turn_failed};
 pub(super) mod diagnostics;
 pub(super) mod reports;
 pub(super) mod shape;

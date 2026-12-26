@@ -51,10 +51,7 @@ pub fn recognized_error(diagnostic: &str) -> Option<Failure> {
         "does not support this model",
         "not supported when using codex",
     ]) {
-        return Some(Failure::new(
-            "unsupported_setting",
-            "The CLI rejected a requested setting.",
-        ));
+        return Some(Failure::unsupported("The CLI rejected a requested setting."));
     }
     if contains(&[
         "not logged in",

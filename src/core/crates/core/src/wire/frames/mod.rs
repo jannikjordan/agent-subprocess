@@ -58,6 +58,18 @@ pub enum Inbound {
     Eof,
 }
 
+/// A host operation: its identity, and its request when the whole frame fits.
+fn host_operation<T: serde::de::DeserializeOwned>(
+    text: &str,
+    frame: fn(RunIdentity, Option<T>) -> Inbound,
+) -> Inbound {
+    members(text, TRUST_IDENTITY)
+        .and_then(|header| identity(&header, "operation_id"))
+        .map_or(Inbound::Invalid, |id| {
+            frame(id, serde_json::from_str(text).ok())
+        })
+}
+
 fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
     let id = frame.get(key)?.as_str()?.to_owned();
     let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
@@ -121,21 +133,9 @@ pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> 
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
-        (Some("install_cli"), true) => members(text, TRUST_IDENTITY)
-            .and_then(|header| identity(&header, "operation_id"))
-            .map_or(Inbound::Invalid, |id| {
-                Inbound::InstallCli(id, serde_json::from_str(text).ok())
-            }),
-        (Some("cli_update"), true) => members(text, TRUST_IDENTITY)
-            .and_then(|header| identity(&header, "operation_id"))
-            .map_or(Inbound::Invalid, |id| {
-                Inbound::CliUpdate(id, serde_json::from_str(text).ok())
-            }),
-        (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
-            .and_then(|header| identity(&header, "operation_id"))
-            .map_or(Inbound::Invalid, |id| {
-                Inbound::WorkspaceTrust(id, serde_json::from_str(text).ok())
-            }),
+        (Some("install_cli"), true) => host_operation(text, Inbound::InstallCli),
+        (Some("cli_update"), true) => host_operation(text, Inbound::CliUpdate),
+        (Some("workspace_trust"), true) => host_operation(text, Inbound::WorkspaceTrust),
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
             .and_then(|header| identity(&header, "session_ref"))
             .map_or(Inbound::Invalid, |id| {

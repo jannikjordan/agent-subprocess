@@ -1,7 +1,7 @@
 //! Report and run the CLI's own update for the two official layouts.
 
 use super::verify::{self, Context, Destination, destination_failure, failure, stage_failure};
-use super::{channel, claim, offer_manual_route, report_error, settled, transport};
+use super::{channel, claim, offer_manual_route, refusal, report_error, settled, transport};
 use crate::install::compat::{self, HelpCache, Installation};
 use crate::install::discovery;
 use crate::base::failure::Failure;
@@ -94,11 +94,6 @@ pub(crate) async fn run(
         });
     }
     result
-}
-
-fn refusal(reason: &'static str) -> Failure {
-    Failure::new("installer_unavailable", "Use the official setup instructions.")
-        .with_reason(reason)
 }
 
 /// The CLI discovery offers first, whatever its compatibility or sign-in.
