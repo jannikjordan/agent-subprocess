@@ -77,7 +77,7 @@ pub(super) struct Descendants(BTreeMap<i32, Birth>);
 
 impl Descendants {
     #[cfg(test)]
-    pub(super) fn observe(&mut self, leader: Option<i32>) -> io::Result<()> {
+    fn observe(&mut self, leader: Option<i32>) -> io::Result<()> {
         self.observe_until(leader, None, None)
     }
 

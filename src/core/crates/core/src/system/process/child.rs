@@ -80,22 +80,18 @@ impl Pipes {
     }
 }
 
-/// Reads a stream away until it is dropped.
-pub(super) struct Discard(Option<JoinHandle<()>>);
-
-/// Keep a child from blocking on stderr that nobody looks at.
-pub(super) fn discard(stderr: Option<ChildOutput>) -> Discard {
-    Discard(stderr.map(|mut stderr| {
+/// Keep a child from blocking on stderr that nobody looks at. A dropped
+/// exchange leaves the reader running for the descendants that still write.
+pub(super) fn discard(stderr: Option<ChildOutput>) -> Option<JoinHandle<()>> {
+    stderr.map(|mut stderr| {
         tokio::spawn(async move {
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         })
-    }))
+    })
 }
 
-impl Drop for Discard {
-    fn drop(&mut self) {
-        if let Some(task) = &self.0 {
-            task.abort();
-        }
+pub(super) fn end_discard(reader: Option<JoinHandle<()>>) {
+    if let Some(reader) = reader {
+        reader.abort();
     }
 }

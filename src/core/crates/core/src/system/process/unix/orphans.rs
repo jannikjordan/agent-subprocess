@@ -25,7 +25,7 @@ pub(in crate::system::process) fn orphans_settled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn check_orphans(terminate: bool) -> bool {
+fn check_orphans(terminate: bool) -> bool {
     if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
         return true;
     }
@@ -88,7 +88,7 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn signal_adopted_pidfd(pid: i32) -> io::Result<()> {
+fn signal_adopted_pidfd(pid: i32) -> io::Result<()> {
     #[cfg(test)]
     if PIDFD_DENIAL.with(|denial| denial.get() == 1) {
         PIDFD_DENIAL.with(|denial| denial.set(0));
@@ -126,7 +126,7 @@ pub(super) fn signal_adopted_pidfd(pid: i32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: pidfd_open takes a numeric PID and flags.
     let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
     if descriptor < 0 {

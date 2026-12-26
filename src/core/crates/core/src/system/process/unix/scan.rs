@@ -53,7 +53,7 @@ thread_local! {
 /// True when `scan` of the core's own group succeeded and found the core.
 /// A scan that failed, for example on a stat line it could not parse or a
 /// refused group lookup, proves nothing.
-pub(super) fn sees_itself(scan: impl FnOnce(i32) -> Members) -> bool {
+fn sees_itself(scan: impl FnOnce(i32) -> Members) -> bool {
     // SAFETY: getpgrp and getpid have no preconditions.
     let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
     own_proc_namespace(own)
@@ -72,7 +72,7 @@ pub(super) fn sees_itself(scan: impl FnOnce(i32) -> Members) -> bool {
 /// Older kernels have no such line; there the `/proc/self` check stands
 /// alone.
 #[cfg(target_os = "linux")]
-pub(super) fn own_proc_namespace(own: i32) -> bool {
+fn own_proc_namespace(own: i32) -> bool {
     std::fs::read_link("/proc/self")
         .is_ok_and(|target| target.to_str() == Some(own.to_string().as_str()))
         && std::fs::read_to_string("/proc/self/status")
@@ -91,7 +91,7 @@ pub(super) fn status_in_own_namespace(status: &str, own: i32) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn own_proc_namespace(_own: i32) -> bool {
+fn own_proc_namespace(_own: i32) -> bool {
     true
 }
 
@@ -142,7 +142,7 @@ pub(super) fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
 /// the tree reaps it later. False for a process that is not the core's
 /// child, since the core cannot tell then.
 #[cfg(target_os = "linux")]
-pub(super) fn child_exited(pid: i32) -> bool {
+fn child_exited(pid: i32) -> bool {
     // SAFETY: a zeroed siginfo_t is a valid output buffer.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: waits on one PID without reaping it.
@@ -161,7 +161,7 @@ pub(super) fn child_exited(pid: i32) -> bool {
 /// The process group of `pid`, or `None` once the process is gone. Needs
 /// no `/proc` access.
 #[cfg(target_os = "linux")]
-pub(super) fn group_of(pid: i32) -> io::Result<Option<i32>> {
+fn group_of(pid: i32) -> io::Result<Option<i32>> {
     // SAFETY: getpgid only reads the process table.
     let group = unsafe { libc::getpgid(pid) };
     if group >= 0 {
