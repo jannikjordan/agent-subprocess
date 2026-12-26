@@ -3,7 +3,7 @@
     "src/core/crates/core/src/account/auth.rs": [1005],
     "src/core/crates/core/src/install/compat.rs": [732],
     "src/core/crates/core/src/account/host_auth/codex.rs": [895],
-    "src/core/crates/core/src/run/operation.rs": [2310],
+    "src/core/crates/core/src/run/operation.rs": [2309],
     "src/core/crates/core/src/system/platform.rs": [783],
     "src/core/crates/core/src/providers.rs": [3393],
     "src/core/crates/core/src/providers/claude_session/app_tools.rs": [1350],
@@ -33,7 +33,7 @@
     "dispatch_when_written": [212],
     "drive": [176, 131],
     "exchange": [117],
-    "execute": [423],
+    "execute": [422],
     "handle": [116],
     "interact": [130],
     "observe": [115, 105],
@@ -54,7 +54,6 @@
     "serve": [220],
     "spawn": [156, 119],
     "start": [107],
-    "with_session_child_diagnostics": [112],
     "write_frames": [162]
   }
 }
