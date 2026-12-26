@@ -1,6 +1,6 @@
 //! The stop, settle and verdict contract of each way to run a child.
 
-use super::session::{ONE_TURN_EXIT, ONE_TURN_SETTLED};
+use super::session::Closed;
 use super::*;
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::platform::TemporaryDirectory;
@@ -164,13 +164,7 @@ async fn a_one_turn_verdict_judges_stop_settlement_and_exit_status_in_order() {
         if stopped {
             handle.request(StopReason::Cancel);
         }
-        let (value, verdict) = one_turn_exit(&stop, async {
-            ONE_TURN_SETTLED.with(|cell| cell.set(settled));
-            ONE_TURN_EXIT.with(|cell| cell.set(exit));
-            Ok(7)
-        })
-        .await
-        .unwrap();
+        let (value, verdict) = Closed { value: 7, exit, settled }.verdict(&stop);
         assert_eq!(value, 7);
         match expected {
             None => verdict.unwrap(),
@@ -208,12 +202,15 @@ async fn a_spawn_gate_is_asked_on_the_spawner_and_can_refuse() {
             label: "run",
         };
         let (_handle, stop) = stop_channel();
-        let result = SPAWN_GATE
-            .scope(
-                Some(gate).into(),
-                run_child(invocation, &mut |_| Ok(Reply::Nothing), &stop, Instant::now() + PATIENCE, None),
-            )
-            .await;
+        let result = run_child_gated(
+            invocation,
+            &mut |_| Ok(Reply::Nothing),
+            &stop,
+            Instant::now() + PATIENCE,
+            None,
+            Some(gate),
+        )
+        .await;
         assert!(asked.load(Ordering::SeqCst));
         assert_eq!(helper.directory.path().join("started").exists(), !refuse);
         match result {
