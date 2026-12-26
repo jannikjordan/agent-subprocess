@@ -73,24 +73,7 @@ pub(super) async fn probe_provider(
     let probe = Probe { provider, platform, executable, help, cwd: check.path(), stop, deadline };
     // Compatible means: account status and a prompt_only run can launch.
     let run = probe.base_run(Permission::PromptOnly, Session::Ephemeral)?;
-    let opt_in_runs = opt_in_runs(&probe)?;
-    let account = account_launch(provider, probe.cwd)?;
-    let (outcome, interactive) = tokio::join!(
-        probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),
-        interactive_candidate(probe),
-    );
-    if let Some(mut candidate) = interactive {
-        info.interactive = candidate.compatible();
-        if operation == Some("interactive") {
-            add_interactive_facts(info, &mut candidate).await;
-        }
-    }
-    outcome
-}
-
-/// The launches of the run opt-ins this route can be asked to list.
-fn opt_in_runs(probe: &Probe<'_>) -> Result<Vec<(&'static str, Launch)>> {
-    let mut runs = Vec::new();
+    let mut opt_in_runs = Vec::new();
     for opt_in in RunOptIn::ALL {
         let route = RunRoute::new(
             probe.provider,
@@ -107,10 +90,21 @@ fn opt_in_runs(probe: &Probe<'_>) -> Result<Vec<(&'static str, Launch)>> {
         if probeable && evidence::supports_route(opt_in, route, probe.executable) {
             let mut launch = probe.base_run(Permission::PromptOnly, Session::Ephemeral)?;
             launch.add_opt_in_option(probe.provider, opt_in);
-            runs.push((opt_in.name(), launch));
+            opt_in_runs.push((opt_in.name(), launch));
         }
     }
-    Ok(runs)
+    let account = account_launch(provider, probe.cwd)?;
+    let (outcome, interactive) = tokio::join!(
+        probe_base(info, probe, (&account, &run), &opt_in_runs, include_usage, include_models, operation),
+        interactive_candidate(probe),
+    );
+    if let Some(mut candidate) = interactive {
+        info.interactive = candidate.compatible();
+        if operation == Some("interactive") {
+            add_interactive_facts(info, &mut candidate).await;
+        }
+    }
+    outcome
 }
 
 /// The base candidate: its features, account, models, version and run facts.

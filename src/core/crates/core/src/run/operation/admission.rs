@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use super::record::RunState;
 use super::request::Checked;
-use super::verdict::generation_unavailable;
+use super::outcome::generation_unavailable;
 use super::{MAX_PROMPT_BYTES, Run, find_installation, is_python_space};
 #[cfg(test)]
 use super::TEST_IMAGE_ROUTE;

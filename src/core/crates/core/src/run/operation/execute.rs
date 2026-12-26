@@ -23,7 +23,7 @@ use super::admission::{Admitted, Cleared, Gate, ImageRoute, Readings, Usage, adm
 use super::held::{send_generation, send_images, send_own_usage};
 use super::record::{RunState, SchemaRun};
 use super::request::{self, Checked, OptIn};
-use super::verdict::plain_verdict;
+use super::outcome::{FailureOrder, settle_provider, usable_run_answer};
 use super::{Run, probe_directory};
 #[cfg(test)]
 use super::TEST_RUN_DELAY;
@@ -251,7 +251,39 @@ async fn send_plain(
         invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
     ).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
-    plain_verdict(run, exit?, state).await
+    let exit = exit?;
+    let decoder = &state.decoder;
+    if let Some(schema) = &mut state.schema {
+        state.structured_output = Some(
+            schema
+                .settle(request.provider, decoder, exit, stop, deadline)
+                .await?,
+        );
+        return Ok(());
+    }
+    // A terminal result decoded within the budget stands, however the
+    // drain ended on legacy routes. A monitored run needs complete output
+    // because a later record can still report a forbidden tool.
+    if let Some(failure) = exit.incomplete()
+        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
+    {
+        return Err(failure.into());
+    }
+    if decoder.turn_cutoff {
+        return Err(if exit.code == 1 {
+            Failure::new("limit_turns", "Claude reached the requested turn limit.")
+        } else {
+            Failure::protocol("Claude reported a turn cutoff with an unexpected exit status.")
+        }.into());
+    }
+    settle_provider(
+        decoder,
+        &exit,
+        None,
+        usable_run_answer(decoder),
+        FailureOrder::Plain,
+    )?;
+    Ok(())
 }
 
 pub(super) fn image_launch(

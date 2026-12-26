@@ -53,12 +53,39 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
         persistent: request.persistent,
         resume_session_id: request.resume_session_id.as_deref(),
     };
-    let opt_in = compile_opt_in(request, platform, &settings)?;
+    let features = requested_features(request);
+    let opt_in = if features.is_empty() || request.app_tools.is_some() {
+        None
+    } else {
+        let selection = select_run(&settings, true)?;
+        if let Some(failure) = run_mode_refusal(
+            &features,
+            request.provider,
+            platform,
+            selection,
+            request.executable.as_deref(),
+        ) {
+            return Err(failure.into());
+        }
+        let compiled = OptIn::compile(request)?;
+        crate::providers::validate_model_effort(settings.provider, settings.model, settings.effort)?;
+        Some((selection, compiled))
+    };
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
         .filter(|path| path.is_dir())
         .ok_or_else(|| Failure::new("invalid_request", "Choose an existing working directory."))?;
-    check_prompt(&request.prompt)?;
+    let prompt = &request.prompt;
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(Failure::new("invalid_request", "The prompt exceeds the 1 MiB limit.").into());
+    }
+    if prompt.chars().all(is_python_space) || prompt.contains('\0') {
+        return Err(Failure::new(
+            "invalid_request",
+            "Supply a nonempty prompt without NUL characters.",
+        )
+        .into());
+    }
     check_executable(request.executable.as_deref())?;
     // A selector failure returned above, so a destination means the tool is allowed.
     let generation = request.artifact_dir.as_deref().map(|path| {
@@ -68,44 +95,6 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
         })
     }).transpose()?;
     Ok(Checked { platform, cwd, settings, opt_in, generation, _checked: () })
-}
-
-fn check_prompt(prompt: &str) -> std::result::Result<(), Failure> {
-    if prompt.len() > MAX_PROMPT_BYTES {
-        return Err(Failure::new("invalid_request", "The prompt exceeds the 1 MiB limit."));
-    }
-    if prompt.chars().all(is_python_space) || prompt.contains('\0') {
-        return Err(Failure::new(
-            "invalid_request",
-            "Supply a nonempty prompt without NUL characters.",
-        ));
-    }
-    Ok(())
-}
-
-/// The opt-in of a run without app tools, on the route its evidence allows.
-fn compile_opt_in<'a>(
-    request: &RunFrame,
-    platform: Platform,
-    settings: &Settings<'a>,
-) -> Result<Option<((Permission, Session<'a>), OptIn)>> {
-    let features = requested_features(request);
-    if features.is_empty() || request.app_tools.is_some() {
-        return Ok(None);
-    }
-    let selection = select_run(settings, true)?;
-    if let Some(failure) = run_mode_refusal(
-        &features,
-        request.provider,
-        platform,
-        selection,
-        request.executable.as_deref(),
-    ) {
-        return Err(failure.into());
-    }
-    let compiled = OptIn::compile(request)?;
-    crate::providers::validate_model_effort(settings.provider, settings.model, settings.effort)?;
-    Ok(Some((selection, compiled)))
 }
 
 /// The run opt-ins the frame selects, by feature name.
