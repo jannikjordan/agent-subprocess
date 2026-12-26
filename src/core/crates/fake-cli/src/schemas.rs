@@ -3,7 +3,7 @@
 //! The schema files are built into the binaries, so a staged fake-core needs
 //! no checkout, and the Rust schema tests use the same registry and options,
 //! so a `$ref` that resolves for one resolves for the other. A test checks
-//! that the list below is every file in `protocol/schema`.
+//! that the list below is every file in `src/protocol/schema`.
 
 use jsonschema::{Registry, Validator};
 use serde_json::Value;

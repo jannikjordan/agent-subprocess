@@ -9,8 +9,9 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
-import package
-from release import COMMIT, REPOSITORY, git, github
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
+import package  # noqa: E402
+from release import COMMIT, REPOSITORY, git, github  # noqa: E402
 
 SUMMARY = __doc__
 ACTIONS_APP = 15368

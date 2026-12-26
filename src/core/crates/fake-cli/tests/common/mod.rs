@@ -14,7 +14,7 @@ pub use fake_cli::schemas::SCHEMA_BASE;
 pub use private_directory::private_directory;
 
 pub fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..")
 }
 
 pub fn read_json(path: &Path) -> Value {
@@ -41,7 +41,7 @@ pub fn files(directory: &Path, extension: &str) -> Vec<PathBuf> {
 }
 
 pub fn schemas() -> Vec<(String, Value)> {
-    files(&repository().join("protocol/schema"), "json")
+    files(&repository().join("src/protocol/schema"), "json")
         .into_iter()
         .map(|path| {
             let schema = read_json(&path);

@@ -9,7 +9,7 @@ Inspect and change provider-native workspace trust through the core.
 - The operation has its own `operation_id`, provider, action, workspace and deadline.
 - It accepts cancel or stdin EOF and returns one `finished.workspace_trust` result.
 - That result is exclusive of the run, inventory, session and auth result members.
-- The [workspace trust schema](../../protocol/schema/workspace-trust.schema.json)
+- The [workspace trust schema](../../src/protocol/schema/workspace-trust.schema.json)
   defines the request and the independent mutation and helper states.
 
 Workspace trust uses the provider CLI's profile permission model. The host
@@ -22,7 +22,7 @@ detection still apply.
 - The core advertises `workspace_trust` in its protocol 1 hello when it understands the
   operation.
 - Clients check that bit before sending the [workspace trust
-  request](../../protocol/schema/workspace-trust.schema.json).
+  request](../../src/protocol/schema/workspace-trust.schema.json).
 - The bit describes wire support.
 - Each provider and OS combination has a separate activation gate.
 

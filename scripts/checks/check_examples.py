@@ -13,9 +13,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-EXAMPLES = Path("examples/python")
-FAKE_HELP = Path("protocol/conformance/help")
+REPOSITORY = Path(__file__).resolve().parents[2]
+EXAMPLES = Path("docs/examples/python")
+FAKE_HELP = Path("tests/conformance/help")
 PROVIDER_CONFIG = {".codex", ".claude", ".claude.json", ".mcp.json"}
 
 
@@ -79,7 +79,7 @@ def staging_directory() -> tempfile.TemporaryDirectory:
 
 def resolve_fake_core() -> Path:
     """Resolve the schema validator before replacing the host's home and temp."""
-    sys.path.insert(0, str(REPOSITORY / "sdks" / "python" / "tests"))
+    sys.path.insert(0, str(REPOSITORY / "tests" / "sdks" / "python"))
     try:
         from _binaries import fake_core
 

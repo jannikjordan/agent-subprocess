@@ -249,7 +249,7 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.read_bytes(), b"competing writer")
 
     async def test_shared_trust_frames_and_repr(self):
-        case = json.loads((REPOSITORY / "protocol/conformance/workspace-trust.json").read_text("utf-8"))
+        case = json.loads((REPOSITORY / "tests/conformance/workspace-trust.json").read_text("utf-8"))
         folder = self.root / case["workspace"]
         folder.mkdir()
         store = self.root / "config"

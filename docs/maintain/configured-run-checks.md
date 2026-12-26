@@ -6,7 +6,7 @@ Qualify configured runs and verify the wire behavior.
 
 ## Enable a feature
 
-`protocol/run-evidence.json` holds one row per provider, OS and feature. To enable a row:
+`src/protocol/run-evidence.json` holds one row per provider, OS and feature. To enable a row:
 
 1. Set both `status="PASS"` and `enabled=true`.
 2. Regenerate the protocol tables.
@@ -35,7 +35,7 @@ suite. `AGENT_SUBPROCESS_TEST_PYTHON` can select the Python interpreter.
 - Python tests also check the four combinations of hello bits and the return of credit.
 
 **With real CLIs.** Real qualification reuses the causal observer in
-`sdks/python/tests/_report_timing.py`. Its journal compares public delivery with the
+`tests/sdks/python/_report_timing.py`. Its journal compares public delivery with the
 native completion of the same answer item, on one monotonic clock.
 
 These do **not** prove native streaming:
@@ -51,10 +51,10 @@ its row is enabled.
 ## Reproducing mixed-version checks
 
 ```sh
-PYTHONPATH=sdks/python/src:sdks/python/tests python3 -m unittest test_configured_versions -v
+PYTHONPATH=src/sdks/python/src:tests/sdks/python python3 -m unittest test_configured_versions -v
 ```
 
-`sdks/python/tests/test_configured_versions.py` accepts external frozen artifacts:
+`tests/sdks/python/test_configured_versions.py` accepts external frozen artifacts:
 
 | Variable | Points to |
 | --- | --- |

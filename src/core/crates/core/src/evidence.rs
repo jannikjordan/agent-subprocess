@@ -259,7 +259,7 @@ pub(crate) fn supports_route(
         return allowed;
     }
     // Each row has a passing receipt from the reviewed core and SDK
-    // (protocol/run-evidence.json); the SDKs read the same generated rows.
+    // (src/protocol/run-evidence.json); the SDKs read the same generated rows.
     run_rules::EVIDENCE.contains(&(
         opt_in.name(),
         route.provider.name(),

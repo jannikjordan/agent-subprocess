@@ -7,13 +7,17 @@ import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 MAIN = "https://github.com/jannikjordan/agent-subprocess/blob/main/"
 LINK = re.compile(
     r'(?:\]\(\s*|^\s*\[[^]]+\]:\s*)(?:<([^>]+)>|([^\s)]+))'
     r'|(?:src|href)=["\']([^"\']+)["\']'
 )
 
+
+
+# Released sections are never edited, so their links keep the paths of that time.
+RELEASED_LINKS = {"examples/": "docs/examples/"}
 
 
 def prose(path):
@@ -53,10 +57,13 @@ def broken_links(root, files):
     failures = []
     for path in files:
         # Release fragments write their links from the repository root (docs/maintain/release.md).
-        base = root if path.parent == root / "changes" else path.parent
+        base = root if path.parent == root / "docs" / "changes" else path.parent
         for line in prose(path):
             for match in LINK.finditer(line):
                 link = next(value for value in match.groups() if value is not None)
+                if path == root / "CHANGELOG.md":
+                    for old, new in RELEASED_LINKS.items():
+                        link = new + link[len(old):] if link.startswith(old) else link
                 url = urlsplit(link)
                 if link.startswith(MAIN):
                     target = root / unquote(urlsplit(link[len(MAIN):]).path)
@@ -100,11 +107,11 @@ class DocsLinksTests(unittest.TestCase):
     def test_fragment_links_start_at_the_repository_root(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "changes").mkdir()
+            (root / "docs" / "changes").mkdir(parents=True)
             (root / "page.md").write_text("# A heading\n", encoding="utf-8")
-            fragment = root / "changes" / "1.added.md"
+            fragment = root / "docs" / "changes" / "1.added.md"
             fragment.write_text("[valid](page.md#a-heading) [bad](../page.md)\n", encoding="utf-8")
-            self.assertEqual(broken_links(root, [fragment]), ["changes/1.added.md: missing file ../page.md"])
+            self.assertEqual(broken_links(root, [fragment]), ["docs/changes/1.added.md: missing file ../page.md"])
 
 
 if __name__ == "__main__":

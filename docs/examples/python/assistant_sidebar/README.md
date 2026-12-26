@@ -12,7 +12,7 @@ Install the v0.17.0 platform wheel or follow the
 From the repository root, run:
 
 ```sh
-python examples/python/assistant_sidebar/sidebar.py chat --title "Review notes"
+python docs/examples/python/assistant_sidebar/sidebar.py chat --title "Review notes"
 ```
 
 ## What you see
@@ -41,7 +41,7 @@ On Ctrl-C the async context settles the session and the core declines pending ap
 After a turn completes, copy the printed session UUID into `--resume`:
 
 ```sh
-python examples/python/assistant_sidebar/sidebar.py chat --resume 00000000-0000-4000-8000-000000000001
+python docs/examples/python/assistant_sidebar/sidebar.py chat --resume 00000000-0000-4000-8000-000000000001
 ```
 
 The fake recognizes this UUID and sends resume metadata. Each offline
@@ -53,15 +53,15 @@ history with the same account, workspace and store.
 For personal use, select an existing workspace you trust and that Codex
 already trusts. This starts Codex with your configuration and the
 `ask` mode, which permits ordinary writes in the workspace.
-[Workspace and mode contract](../../../docs/reference/chat-modes.md#workspace-and-modes)
+[Workspace and mode contract](../../../reference/chat-modes.md#workspace-and-modes)
 
 ```sh
-python examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/workspace --workspace-trusted
+python docs/examples/python/assistant_sidebar/sidebar.py chat --live --cwd /path/to/workspace --workspace-trusted
 ```
 
-Use the [embedding guide](../../../docs/guides/chat.md#embed-an-interactive-chat)
+Use the [embedding guide](../../../guides/chat.md#embed-an-interactive-chat)
 to adapt the request and event loop to an app, including Claude Code. The
-[session contract](../../../docs/reference/chat-sessions.md#interactive-sessions)
+[session contract](../../../reference/chat-sessions.md#interactive-sessions)
 describes the other permission modes and ephemeral chat in the Python SDK.
 
 ## Tests
@@ -69,7 +69,7 @@ describes the other permission modes and ephemeral chat in the Python SDK.
 With the package and core available, run:
 
 ```sh
-python -m unittest discover -s examples/python/assistant_sidebar
+python -m unittest discover -s docs/examples/python/assistant_sidebar
 ```
 
 The example checks use the fake App Server. They verify native approval
@@ -78,7 +78,7 @@ open. The POSIX Ctrl-C test checks for a native decline and provider exit.
 
 ## Drive a sign-in dialog
 
-The [Codex GUI sign-in guide](../../../docs/guides/sign-in.md#codex-device-sign-in-from-a-gui)
+The [Codex GUI sign-in guide](../../../guides/sign-in.md#codex-device-sign-in-from-a-gui)
 uses [device_sign_in.py](device_sign_in.py) for the dialog's async lifecycle.
 The example suite exercises it with fake events for success, disabled device
 authorization, timeout and dismissal. It needs no browser or provider account.
@@ -88,8 +88,8 @@ authorization, timeout and dismissal. It needs no browser or provider account.
 Use `run` for one configured turn instead of a persistent chat:
 
 ```sh
-python examples/python/assistant_sidebar/sidebar.py run
-python examples/python/assistant_sidebar/sidebar.py run --handle-approvals
+python docs/examples/python/assistant_sidebar/sidebar.py run
+python docs/examples/python/assistant_sidebar/sidebar.py run --handle-approvals
 ```
 
 Both commands print actual static feature eligibility and use a labelled
@@ -117,15 +117,15 @@ To request a real configured turn, choose a workspace Codex already trusts
 and acknowledge its CLI setup:
 
 ```sh
-python examples/python/assistant_sidebar/sidebar.py run --live --cwd /path/to/workspace --workspace-trusted --handle-approvals --prompt "Suggest a notes update"
+python docs/examples/python/assistant_sidebar/sidebar.py run --live --cwd /path/to/workspace --workspace-trusted --handle-approvals --prompt "Suggest a notes update"
 ```
 
 Discovery prints unavailable features and remedies, then exits if the selection
 cannot launch. It does not silently switch permissions.
 Automatic approval policies remain unset.
 
-- [Configured runs](../../../docs/guides/configured-runs.md) covers API and consent.
-- [Configured run checks](../../../docs/maintain/configured-run-checks.md) covers qualification.
+- [Configured runs](../../../guides/configured-runs.md) covers API and consent.
+- [Configured run checks](../../../maintain/configured-run-checks.md) covers qualification.
 
 The configured console tests cover the offline command, exact approval input,
 empty input, EOF, no handler, both receipt displays and missing live consent.

@@ -2128,7 +2128,7 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
 
 
 def test_shared_auth_contradictions_violate_the_sdk_contract():
-    frames = json.loads((REPOSITORY / "protocol/conformance/auth-invalid-frames.json").read_text())
+    frames = json.loads((REPOSITORY / "tests/conformance/auth-invalid-frames.json").read_text())
     for frame in frames:
         identity = frame.get("auth", frame)
         operation = AuthOperation("id", "codex", identity["action"],

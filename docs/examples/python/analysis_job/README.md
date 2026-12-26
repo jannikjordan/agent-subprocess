@@ -10,7 +10,7 @@ The example needs the library and core.
 
 | Install method | Setup |
 | --- | --- |
-| [Released platform wheel](../../../docs/guides/install-and-pin.md#install-a-release-wheel) | Includes both, skip the build |
+| [Released platform wheel](../../../guides/install-and-pin.md#install-a-release-wheel) | Includes both, skip the build |
 | Checkout | Install the package and build the core with a [Rust toolchain](https://rustup.rs/) |
 
 From the repository root on macOS or Linux:
@@ -18,18 +18,18 @@ From the repository root on macOS or Linux:
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install ./sdks/python
-cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
-export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/release/agent-subprocess-core"
+python -m pip install ./src/sdks/python
+cargo build --release --locked --manifest-path src/core/Cargo.toml -p agent-subprocess-core
+export AGENT_SUBPROCESS_CORE_PATH="$PWD/src/core/target/release/agent-subprocess-core"
 ```
 
 In Windows PowerShell:
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\sdks\python
-cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
-$env:AGENT_SUBPROCESS_CORE_PATH = "$PWD\core\target\release\agent-subprocess-core.exe"
+.\.venv\Scripts\python.exe -m pip install .\src\sdks\python
+cargo build --release --locked --manifest-path src/core/Cargo.toml -p agent-subprocess-core
+$env:AGENT_SUBPROCESS_CORE_PATH = "$PWD\src\core\target\release\agent-subprocess-core.exe"
 ```
 
 ## Run the minimal example
@@ -37,7 +37,7 @@ $env:AGENT_SUBPROCESS_CORE_PATH = "$PWD\core\target\release\agent-subprocess-cor
 Run this from the repository root.
 
 ```sh
-python examples/python/analysis_job/minimal.py
+python docs/examples/python/analysis_job/minimal.py
 ```
 
 Expected output on stdout:
@@ -54,7 +54,7 @@ Expected output on stdout:
 
 For a live personal script, use `Client()` with an installed, signed-in CLI
 and update the provider in your request.
-See [personal use](../../../docs/guides/setup.md#personal-use).
+See [personal use](../../../guides/setup.md#personal-use).
 
 ## Try another provider or stream updates
 
@@ -62,16 +62,16 @@ The [full runner](analyze.py) can wait for the answer or print updates as
 they arrive.
 
 ```sh
-python examples/python/analysis_job/analyze.py run --provider codex
-python examples/python/analysis_job/analyze.py stream --provider claude
+python docs/examples/python/analysis_job/analyze.py run --provider codex
+python docs/examples/python/analysis_job/analyze.py stream --provider claude
 ```
 
 In Windows PowerShell, use the virtual environment's Python directly.
 
 ```powershell
-.\.venv\Scripts\python.exe examples/python/analysis_job/minimal.py
-.\.venv\Scripts\python.exe examples/python/analysis_job/analyze.py run --provider codex
-.\.venv\Scripts\python.exe examples/python/analysis_job/analyze.py stream --provider claude
+.\.venv\Scripts\python.exe docs/examples/python/analysis_job/minimal.py
+.\.venv\Scripts\python.exe docs/examples/python/analysis_job/analyze.py run --provider codex
+.\.venv\Scripts\python.exe docs/examples/python/analysis_job/analyze.py stream --provider claude
 ```
 
 Both commands print the expected answer on stdout:
@@ -90,7 +90,7 @@ The fixtures check that Python passes the prompt file contents to the provider s
 Run the smoke test to check both provider fixtures in both modes.
 
 ```sh
-python -m unittest discover -s examples/python/analysis_job
+python -m unittest discover -s docs/examples/python/analysis_job
 ```
 
 ## Use an installed provider
@@ -100,8 +100,8 @@ With the official CLI installed and signed in on a trusted host, add
 Use Haiku for live Claude smoke tests.
 
 ```sh
-python examples/python/analysis_job/analyze.py stream --provider codex --live
-python examples/python/analysis_job/analyze.py run --provider claude --live --model haiku --effort low
+python docs/examples/python/analysis_job/analyze.py stream --provider codex --live
+python docs/examples/python/analysis_job/analyze.py run --provider claude --live --model haiku --effort low
 ```
 
 | Option | Effect |
@@ -120,16 +120,16 @@ For `--provider-read` (`workspace_read`):
 Choose a prompt file under `--cwd`. With `--provider-read`, a relative `--prompt-file` resolves from `--cwd`.
 
 ```sh
-python examples/python/analysis_job/analyze.py stream --provider claude --live --provider-read --model haiku --effort low
+python docs/examples/python/analysis_job/analyze.py stream --provider claude --live --provider-read --model haiku --effort low
 ```
 
-See the [request contract](../../../docs/reference/requests.md#request) and
-[provider guide](../../../docs/reference/support-table.md#feature-support) for permission coverage.
+See the [request contract](../../../reference/requests.md#request) and
+[provider guide](../../../reference/support-table.md#feature-support) for permission coverage.
 
 ## Validate a summary object
 
 ```sh
-python examples/python/analysis_job/analyze.py run --provider claude --structured
+python docs/examples/python/analysis_job/analyze.py run --provider claude --structured
 ```
 
 The schema accepts any string in `action`. The app applies its own policy.
@@ -155,6 +155,6 @@ for status in ProviderInfo("claude").feature_status(selected=("output_schema",))
 ```
 
 Installation, account and runtime checks still happen at start. See the
-[schema preflight](../../../docs/reference/structured-output.md#preflight),
-[reports](../../../docs/reference/reports.md#task-reports) and
-[answer deltas](../../../docs/reference/results-and-events.md#answer-deltas) for combinations and limits.
+[schema preflight](../../../reference/structured-output.md#preflight),
+[reports](../../../reference/reports.md#task-reports) and
+[answer deltas](../../../reference/results-and-events.md#answer-deltas) for combinations and limits.

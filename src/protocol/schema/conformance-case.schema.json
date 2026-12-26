@@ -34,7 +34,7 @@
       }
     },
     "run_evidence": {
-      "description": "Run this case only when every condition matches protocol/run-evidence.json for the runner's OS. Use tags for inherent platform limits. A remedy condition describes the alternative route, not the refused request.",
+      "description": "Run this case only when every condition matches src/protocol/run-evidence.json for the runner's OS. Use tags for inherent platform limits. A remedy condition describes the alternative route, not the refused request.",
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
@@ -52,7 +52,7 @@
       }
     },
     "requires": {
-      "description": "Opt-in features the case needs (docs/protocol/versioning.md). The Rust harness skips a case whose features its build does not ship (protocol/conformance/core-features.json); an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
+      "description": "Opt-in features the case needs (docs/protocol/versioning.md). The Rust harness skips a case whose features its build does not ship (tests/conformance/core-features.json); an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
       "type": "array",
       "uniqueItems": true,
       "items": {

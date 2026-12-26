@@ -6,18 +6,18 @@ Encode one-shot run requests and interpret the terminal result.
 
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
-| core to SDK, first | `hello` | [hello](../../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
-| SDK to core | `list_providers` | [list-providers](../../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
-| SDK to core | `cancel` | [cancel](../../protocol/schema/cancel.schema.json) | No fields |
-| core to SDK | `event` | [event](../../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
-| core to SDK, last | `finished` | [finished](../../protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
+| core to SDK, first | `hello` | [hello](../../src/protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
+| SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
+| SDK to core | `list_providers` | [list-providers](../../src/protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
+| SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | No fields |
+| core to SDK | `event` | [event](../../src/protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
+| core to SDK, last | `finished` | [finished](../../src/protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
 
 The frames of an [interactive session](sessions.md#interactive-sessions) are listed
 there.
 
-[`message.schema.json`](../../protocol/schema/message.schema.json) accepts any
-single frame. [`common.schema.json`](../../protocol/schema/common.schema.json)
+[`message.schema.json`](../../src/protocol/schema/message.schema.json) accepts any
+single frame. [`common.schema.json`](../../src/protocol/schema/common.schema.json)
 holds the shared types.
 
 ### Run

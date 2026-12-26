@@ -4,8 +4,8 @@ Use the shared fixtures to check every SDK against the same behavior.
 
 ## Conformance suite
 
-Cases live in `protocol/conformance/cases/<area>/<name>.json` and follow
-[`conformance-case.schema.json`](../../protocol/schema/conformance-case.schema.json).
+Cases live in `tests/conformance/cases/<area>/<name>.json` and follow
+[`conformance-case.schema.json`](../../src/protocol/schema/conformance-case.schema.json).
 Every SDK and the core must pass them. Areas:
 
 | Area | Covers |
@@ -39,7 +39,7 @@ exclude its host and reports the skip.
 - Such a case can expect `result.structured_output` and `report` events with their
   `report`.
 - The Rust harness runs every case whose features its build ships
-  (`protocol/conformance/core-features.json`, which the core's `hello.features` must
+  (`tests/conformance/core-features.json`, which the core's `hello.features` must
   equal) and checks, on every case, that the core sends no opt-in value the request did
   not opt into.
 - An SDK runner keeps one set of the features it supports, skips exactly the cases whose

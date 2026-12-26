@@ -76,10 +76,10 @@ An inventory has no events. `finished.providers` always holds two entries,
   `installer_execution_failed` wins when an updater process may still be running.
 - The schema lists the members of every outcome. Other combinations are invalid.
 
-[Update schema](../../protocol/schema/cli-update.schema.json)
+[Update schema](../../src/protocol/schema/cli-update.schema.json)
 
 Negotiated auth inventory may include `operation_facts_v1.install_cli`
 with the bootstrap source, setup URL, unavailability reason and remedy.
 The Windows sources appear only when the request also carried `windows_install`.
 Installer availability is independent of the installed CLI's status.
-[Installer schema](../../protocol/schema/install-cli.schema.json)
+[Installer schema](../../src/protocol/schema/install-cli.schema.json)

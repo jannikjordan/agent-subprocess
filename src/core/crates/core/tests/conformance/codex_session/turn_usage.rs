@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn session_turn_usage_contract_explains_pending_discovery() {
-    let contract = include_str!("../../../../../../docs/reference/usage.md");
+    let contract = include_str!("../../../../../../../docs/reference/usage.md");
     let facts = contract.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(facts.contains("the route has no passing live receipt"));
     assert!(facts.contains("Events on that route can still carry a summary"));

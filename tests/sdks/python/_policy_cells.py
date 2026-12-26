@@ -19,7 +19,7 @@ CODEX_REASON = "file-change scope qualification incomplete"
 
 def load_generator():
     """A private copy of the table generator."""
-    spec = importlib.util.spec_from_file_location("policy_generator", REPOSITORY / "scripts" / "gen_protocol_tables.py")
+    spec = importlib.util.spec_from_file_location("policy_generator", REPOSITORY / "scripts" / "checks" / "gen_protocol_tables.py")
     generator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(generator)
     return generator

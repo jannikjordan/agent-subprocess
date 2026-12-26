@@ -93,7 +93,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     wire = _preflight_tests.WireTest.wire
 
     async def test_process_conformance_delta_remedy_matches_all_worker_oses(self):
-        path = Path(__file__).resolve().parents[3] / 'protocol/conformance/cases/errors/codex_answer_deltas.json'
+        path = Path(__file__).resolve().parents[3] / 'tests/conformance/cases/errors/codex_answer_deltas.json'
         case = json.loads(path.read_text())
         self.assertNotIn('tags', case)
         wire = case['request']

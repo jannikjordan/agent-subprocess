@@ -28,10 +28,13 @@ NOTE_GROUPS = {
     "security": "Security", "maintenance": "Maintenance",
 }
 MISSING_UPGRADE_NOTES = (
-    "No upgrade notes. Add changes/<slug>.upgrade.md with one instruction for each change a "
+    "No upgrade notes. Add docs/changes/<slug>.upgrade.md with one instruction for each change a "
     "consuming project must make, or with 'No changes needed in consuming projects.'"
 )
 FRAGMENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.([a-z]+)\.md")
+# Where a revision keeps the changelog fragments: today's folder, then the one before the move.
+FRAGMENT_FOLDERS = ("docs/changes/", "changes/")
+# Written into released sections, so it keeps its first wording.
 FRAGMENT_MARKER = "<!-- Generated from changes/ -->"
 CHANGELOG_SECTION = re.compile(r"^## +([^\r\n]+)(?:\r?\n|$)", re.MULTILINE)
 NOTE_SECTIONS = re.compile(r"^### +([^\n]+)\n", re.MULTILINE)
@@ -225,7 +228,7 @@ def changelog_lf(changelog: str) -> str:
 def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]:
     """Insert a generated version section before the release history."""
     if not body:
-        raise ValueError("No changelog fragments in changes/.")
+        raise ValueError("No changelog fragments in docs/changes/.")
     previous = changelog_lf(previous)
     sections = list(CHANGELOG_SECTION.finditer(markdown_without_fences(previous)))
     if any(heading[1].strip() == version for heading in sections):
@@ -277,9 +280,9 @@ def without_added_upgrade_notes(previous: str, current: str) -> str:
 
 def build_changelog(root: Path, *, dry_run: bool) -> str:
     """Preview pending fragments or consume them into the next version."""
-    directory = root / "changes"
+    directory = root / FRAGMENT_FOLDERS[0]
     if directory.is_symlink():
-        raise ValueError("changes/ must be a regular directory.")
+        raise ValueError("docs/changes/ must be a regular directory.")
     paths = sorted(directory.iterdir()) if directory.exists() else []
     fragments = {}
     for path in paths:
@@ -288,13 +291,13 @@ def build_changelog(root: Path, *, dry_run: bool) -> str:
         fragments[path.name] = path.read_text(encoding="utf-8")
     body = fragment_body(fragments)
     if not body:
-        raise ValueError("No changelog fragments in changes/.")
+        raise ValueError("No changelog fragments in docs/changes/.")
     if dry_run:
         if not has_upgrade_notes(body):
             print(f"Warning: {MISSING_UPGRADE_NOTES}", file=sys.stderr)
         return f"## Unreleased\n\n{body}\n"
 
-    version = package_version((root / "sdks/python/pyproject.toml").read_text(encoding="utf-8"))
+    version = package_version((root / "src/sdks/python/pyproject.toml").read_text(encoding="utf-8"))
     changelog = root / "CHANGELOG.md"
     updated, section = version_changelog(changelog.read_bytes().decode("utf-8"), version, body)
     # Replace the changelog before removing any fragment so every summary survives.
@@ -360,14 +363,18 @@ def version_key(version: str) -> tuple[int, ...]:
 def fragment_blobs(revision: str) -> dict[str, str]:
     """Find regular fragment blobs in the given committed tree."""
     blobs = {}
-    for entry in git("ls-tree", "-r", "-z", revision, "--", "changes").split("\0"):
+    for entry in git("ls-tree", "-r", "-z", revision, "--", *FRAGMENT_FOLDERS).split("\0"):
         if not entry:
             continue
         metadata, path = entry.split("\t", 1)
         mode, _, object_id = metadata.split()
-        if not path.startswith("changes/") or mode not in {"100644", "100755"}:
+        folder = next((name for name in FRAGMENT_FOLDERS if path.startswith(name)), None)
+        if folder is None or mode not in {"100644", "100755"}:
             raise ValueError(f"Invalid changelog fragment: {path}.")
-        blobs[path.removeprefix("changes/")] = object_id
+        name = path.removeprefix(folder)
+        if name in blobs:
+            raise ValueError(f"Changelog fragment {name} exists in both folders.")
+        blobs[name] = object_id
     return blobs
 
 
@@ -391,7 +398,7 @@ def check_changelog(
         current_log = changelog_lf(git_raw("show", f"{head}:CHANGELOG.md"))
         if without_added_upgrade_notes(previous_log, current_log) != previous_log:
             raise ValueError(
-                "Keep CHANGELOG.md byte-identical apart from CRLF. Add release notes in changes/."
+                "Keep CHANGELOG.md byte-identical apart from CRLF. Add release notes in docs/changes/."
                 " Only a released section without upgrade notes can get them later."
             )
         committed_fragment_body(remaining)
@@ -403,7 +410,7 @@ def check_changelog(
 
     source = git("merge-base", release_source, head)
     if remaining:
-        raise ValueError(f"Release {current} still has changelog fragments in changes/.")
+        raise ValueError(f"Release {current} still has changelog fragments in docs/changes/.")
     expected, _ = version_changelog(
         git_raw("show", f"{source}:CHANGELOG.md"),
         current,
@@ -415,7 +422,7 @@ def check_changelog(
 
 def release_metadata(main_sha: str, repository: str) -> dict[str, str] | None:
     """Select an unpublished version from the pinned main checkout."""
-    current = package_version(git("show", f"{main_sha}:sdks/python/pyproject.toml"))
+    current = package_version(git("show", f"{main_sha}:src/sdks/python/pyproject.toml"))
     tags = github(
         "api",
         f"repos/{repository}/releases?per_page=100",

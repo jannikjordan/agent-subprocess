@@ -4,7 +4,7 @@ Process ownership and cleanup guarantees by operating system.
 
 ## Process containment in the Rust core
 
-The `agent-subprocess-core` binary in `core/crates/core` implements protocol version 1 and holds the adapters, compatibility checks and discovery. The Python SDK runs every operation on it.
+The `agent-subprocess-core` binary in `src/core/crates/core` implements protocol version 1 and holds the adapters, compatibility checks and discovery. The Python SDK runs every operation on it.
 
 It cleans up every provider process on the paths it controls: completion, cancellation,
 deadline, protocol errors, stdin EOF (the SDK host died) and a Rust panic, which aborts

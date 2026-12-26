@@ -486,7 +486,7 @@ class LineReader:
 # A frame's known members are decoded into Python values. Every other member
 # is checked for JSON syntax only, in the same single pass and without building
 # it, so an unknown field with deep nesting or an out-of-range number cannot
-# fail a frame. This matches the Rust codec (`core/crates/core/src/protocol.rs`).
+# fail a frame. This matches the Rust codec (`src/core/crates/core/src/protocol.rs`).
 
 
 class _Syntax(Exception):

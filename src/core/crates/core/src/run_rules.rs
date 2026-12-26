@@ -1,6 +1,6 @@
 //! Static run-mode rules: which run features a selection excludes, and why.
 //!
-//! One ordered table (`x-run-mode-rules` in `protocol/schema/run.schema.json`)
+//! One ordered table (`x-run-mode-rules` in `src/protocol/schema/run.schema.json`)
 //! is generated into `run_rules/table.rs` and into each SDK, so the core and
 //! the SDKs refuse a request with the same code and words before any CLI
 //! starts. Evaluation reads only the selection and an evidence predicate: no

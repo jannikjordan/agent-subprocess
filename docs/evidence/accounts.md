@@ -63,16 +63,16 @@ account, so a Claude Code and a Codex update block each other.
 
 ## Authentication source qualification
 
-`tests/test_live_auth_source.py` checks the reported category on a machine
+`tests/live/test_live_auth_source.py` checks the reported category on a machine
 that is signed in with subscriptions. It uses Haiku and `gpt-6-luna` at low
 effort and prints only statuses and categories. The chat and configured rows
 need a scratch workspace that both CLIs already trust.
 
 ```sh
-AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core" \
+AGENT_SUBPROCESS_CORE_PATH="$PWD/src/core/target/debug/agent-subprocess-core" \
 AGENT_SUBPROCESS_LIVE_AUTH_SOURCE=1 \
 AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE=/path/to/trusted/workspace \
-PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_auth_source
+PYTHONPATH=src/sdks/python/src:tests/live python3 -m unittest -v test_live_auth_source
 ```
 
 All rows passed on December 23, 2026 on macOS arm64, Linux x86-64 and Windows
@@ -136,14 +136,14 @@ On December 22, 2026, both providers passed on macOS 26.6.1 arm64 using
 candidate `c4e1c5a3` (integrated into dev as `2948137b`). The tests used a
 disposable non-admin, signed-out account with a system-only PATH. The
 candidate was built with
-`AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path core/Cargo.toml -p agent-subprocess-core`.
+`AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path src/core/Cargo.toml -p agent-subprocess-core`.
 The passing receipts enable both providers in regular arm64 builds. A regular
 release build of the enabling change passed the fresh and repeat rows for
 both providers on the same host.
 
 ```sh
-PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \
-  --provider claude --core core/target/debug/agent-subprocess-core \
+PYTHONPATH=src/sdks/python/src python3 tests/live/live_install_macos.py fresh \
+  --provider claude --core src/core/target/debug/agent-subprocess-core \
   --disposable-account REPLACE_WITH_DISPOSABLE_ACCOUNT
 ```
 
@@ -291,7 +291,7 @@ administrator's Aqua session and an isolated `CLAUDE_CONFIG_DIR`.
 - A Haiku turn through the SDK succeeded using the default store.
 
 The fake CLI cases use synthetic status and do not open a browser.
-[Host auth tests](../../sdks/python/tests/test_host_auth.py)
+[Host auth tests](../../tests/sdks/python/test_host_auth.py)
 
 ### CLI installation
 

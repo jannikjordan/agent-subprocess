@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SDK_TESTS = Path(__file__).resolve().parents[1] / "sdks" / "python" / "tests"
+SDK_TESTS = Path(__file__).resolve().parents[1] / "sdks" / "python"
 sys.path.insert(0, str(SDK_TESTS))
 import _binaries  # noqa: E402
 import agent_subprocess  # noqa: E402
@@ -241,7 +241,7 @@ class OutcomesTest(unittest.TestCase):
                     self.check(outcomes, {"a": None, "b": None}, required)
 
     def test_a_focused_self_test_run_passes_its_teardown(self):
-        environment = {**os.environ, "PYTHONPATH": str(SDK_TESTS.parents[0] / "src")}
+        environment = {**os.environ, "PYTHONPATH": str(SDK_TESTS.parents[2] / "src/sdks/python/src")}
         for target in ("test_conformance.CaseFilesTest", "test_sdk_conformance.FixtureSkipTest"):
             with self.subTest(target=target):
                 run = subprocess.run(
@@ -256,7 +256,7 @@ class OutcomesTest(unittest.TestCase):
             manifest = Path(temporary) / "unpassed"
             environment = {
                 **os.environ,
-                "PYTHONPATH": str(SDK_TESTS.parent / "src"),
+                "PYTHONPATH": str(SDK_TESTS.parents[2] / "src/sdks/python/src"),
                 _case_outcomes.UNPASSED_VARIABLE: str(manifest),
             }
             run = subprocess.run(

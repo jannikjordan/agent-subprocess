@@ -17,8 +17,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
-sys.path.insert(0, str(ROOT / "sdks" / "python" / "src"))
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "src" / "sdks" / "python" / "src"))
 loader = importlib.machinery.SourceFileLoader("live_run", str(HERE / "live-run"))
 harness = importlib.util.module_from_spec(importlib.util.spec_from_loader("live_run", loader))
 loader.exec_module(harness)
@@ -198,7 +198,7 @@ def main():
     parser.add_argument("--holder", required=True, help="holder of the live-cli campaign lock")
     parser.add_argument("--dry-run", action="store_true", help="exercise all four rows with credential-free fake CLIs")
     args = parser.parse_args()
-    core = Path(os.environ.get(CORE_PATH, ROOT / "core" / "target" / "debug" / "agent-subprocess-core")).resolve()
+    core = Path(os.environ.get(CORE_PATH, ROOT / "src" / "core" / "target" / "debug" / "agent-subprocess-core")).resolve()
     rows = {}
     if core.is_file() and os.access(core, os.X_OK) and harness.fcntl is not None:
         os.environ[CORE_PATH] = str(core)

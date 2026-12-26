@@ -1,7 +1,7 @@
-"""Run the shared conformance cases in protocol/conformance through the public API.
+"""Run the shared conformance cases in tests/conformance through the public API.
 
 Each run, session or inventory case becomes one test that drives `Client` with the
-Rust fake CLI from core/crates/fake-cli, located or built by _binaries, and
+Rust fake CLI from src/core/crates/fake-cli, located or built by _binaries, and
 the core the SDK resolves: the debug core in a checkout, the bundled release
 core in the release smoke. Discovery cases call the core's discovery code in
 process with a simulated host, so only the Rust harness runs them.
@@ -62,7 +62,7 @@ PROVIDERS = ("codex", "claude")
 # Discovery roots besides PATH. Process cases point them into their own
 # directory so an installed CLI is never a candidate.
 DISCOVERY_ROOTS = tuple(RUNNER["discovery_roots"])
-# The debug core's hooks (core/crates/core/src/hooks.rs) that replace the
+# The debug core's hooks (src/core/crates/core/src/hooks.rs) that replace the
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
 # leave nothing to discovery.
@@ -161,7 +161,7 @@ def exact_fixture(text: str, byte_limit: int):
 
 def exact_vectors() -> dict:
     """Literal payloads shared with the Rust runner."""
-    path = REPOSITORY / "protocol/conformance/exact-json.json"
+    path = REPOSITORY / "tests/conformance/exact-json.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -992,7 +992,7 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
                 self.assertEqual(bool(excluded_tags(verified)), not present)
                 self.assertEqual(bool(excluded_tags(unverified)), present)
                 self.assertEqual(exclusion(unverified), HOST_EXCLUDED if present else None)
-        rows = json.loads((REPOSITORY / "protocol/run-evidence.json").read_text("utf-8"))["routes"]
+        rows = json.loads((REPOSITORY / "src/protocol/run-evidence.json").read_text("utf-8"))["routes"]
         self.assertTrue(evidence_allows(verified, os_name="linux", rows=rows))
         without_linux = [row for row in rows if row["os"] != "linux"]
         self.assertFalse(evidence_allows(verified, os_name="linux", rows=without_linux))

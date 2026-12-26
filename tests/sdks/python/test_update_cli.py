@@ -52,7 +52,7 @@ def _finished(row):
 
 def _frames(name):
     """The shared rows, with executable paths that are absolute on this host."""
-    text = (REPOSITORY / "protocol/conformance" / name).read_text("utf-8")
+    text = (REPOSITORY / "tests/conformance" / name).read_text("utf-8")
     return json.loads(text.replace("/opt/codex", Path(os.path.abspath("/opt/codex")).as_posix()))
 
 

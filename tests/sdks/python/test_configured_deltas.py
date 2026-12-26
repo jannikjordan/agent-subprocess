@@ -205,10 +205,10 @@ class GeneratorTest(unittest.TestCase):
         import importlib.util
         import tempfile
         repository = Path(__file__).resolve().parents[3]
-        spec = importlib.util.spec_from_file_location('d2b_generator', repository / 'scripts/gen_protocol_tables.py')
+        spec = importlib.util.spec_from_file_location('d2b_generator', repository / 'scripts/checks/gen_protocol_tables.py')
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        original = json.loads((repository / 'protocol/run-evidence.json').read_text())
+        original = json.loads((repository / 'src/protocol/run-evidence.json').read_text())
         for provider, system in itertools.product(PROVIDERS, SYSTEMS):
             with self.subTest(provider=provider, system=system), tempfile.TemporaryDirectory() as directory:
                 rows = json.loads(json.dumps(original))

@@ -17,7 +17,7 @@
       ]
     }
   },
-  "$comment": "x-droppable lists the frames a queue may drop (kind, and tool_call status). Everything else is never dropped. scripts/gen_protocol_tables.py turns it into each SDK's table.",
+  "$comment": "x-droppable lists the frames a queue may drop (kind, and tool_call status). Everything else is never dropped. scripts/checks/gen_protocol_tables.py turns it into each SDK's table.",
   "type": "object",
   "required": ["type", "session_ref", "provider", "sequence", "kind", "turn_id", "data"],
   "properties": {

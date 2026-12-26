@@ -2097,7 +2097,7 @@ class RoundThreeTest(unittest.TestCase):
                 run_stream().accept(bad.encode())
 
     def test_the_64_bit_ceiling_is_in_the_schema_and_enforced(self):
-        schemas = REPOSITORY / "protocol" / "schema"
+        schemas = REPOSITORY / "src" / "protocol" / "schema"
         common = json.loads((schemas / "common.schema.json").read_text())["$defs"]
         event_schema = json.loads((schemas / "event.schema.json").read_text())
         ceilings = {

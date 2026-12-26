@@ -5,10 +5,10 @@ Check a language SDK's queue, control reserve and generated protocol tables.
 ## Session queue rules
 
 - The droppable set and every closed wire enumeration come from the
-  schemas through `scripts/gen_protocol_tables.py`, which writes each
+  schemas through `scripts/checks/gen_protocol_tables.py`, which writes each
   SDK's table into its source; a drift test per SDK runs its `check`.
 - The run-mode rules (`x-run-mode-rules` in `run.schema.json`) and the static run
-  evidence (`protocol/run-evidence.json`) go through the same generator into each SDK
+  evidence (`src/protocol/run-evidence.json`) go through the same generator into each SDK
   and into the core (`run_rules/table.rs`).
   - The generator refuses:
     - Unknown selector, feature, code or message field.
@@ -60,7 +60,7 @@ Check a language SDK's queue, control reserve and generated protocol tables.
 
 ## Event credit vectors
 
-- The event-credit codec vectors in `protocol/conformance/codec/event-credit.json` are mandatory
+- The event-credit codec vectors in `tests/conformance/codec/event-credit.json` are mandatory
   for Python, C# and Node.js on all three supported operating systems.
 - A context with `event_credit: true` selects the negotiated extension after hello and
   open.

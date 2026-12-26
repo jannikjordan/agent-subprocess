@@ -46,11 +46,11 @@ fn update_frames_follow_the_two_result_tables() {
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     for (fixtures, valid) in [
         (
-            include_str!("../../../../../../protocol/conformance/update-valid-frames.json"),
+            include_str!("../../../../../../../tests/conformance/update-valid-frames.json"),
             true,
         ),
         (
-            include_str!("../../../../../../protocol/conformance/update-invalid-frames.json"),
+            include_str!("../../../../../../../tests/conformance/update-invalid-frames.json"),
             false,
         ),
     ] {

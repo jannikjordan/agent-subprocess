@@ -1,8 +1,8 @@
 """Locate the built test binaries once per test process, so no test builds its own.
 
 Usage:
-  python sdks/python/tests/_binaries.py debug-core [--github-env]
-  python sdks/python/tests/_binaries.py fixtures [--github-env]
+  python tests/sdks/python/_binaries.py debug-core [--github-env]
+  python tests/sdks/python/_binaries.py fixtures [--github-env]
 
 debug-core prints the debug core's path, building it with cargo unless
 AGENT_SUBPROCESS_CORE_PATH names one. --github-env also exports that path
@@ -115,7 +115,7 @@ def require_schema_fixtures() -> None:
     if asyncio.run(_refuses_synthetic_cli(core)):
         raise RuntimeError(
             f"{core} was built without the schema-fixtures feature these tests need. "
-            "Run `python sdks/python/tests/_binaries.py fixtures` and set "
+            "Run `python tests/sdks/python/_binaries.py fixtures` and set "
             f"{DEBUG_CORE_VARIABLE} to the core it prints, or unset the variable."
         )
 
@@ -233,7 +233,7 @@ def _build(cargo: str) -> Path:
             "--features", "agent-subprocess-core/schema-fixtures",
             "--package", "fake-cli", "--message-format", "json",
         ],
-        cwd=REPOSITORY / "core",
+        cwd=REPOSITORY / "src" / "core",
         capture_output=True,
         text=True,
         check=False,

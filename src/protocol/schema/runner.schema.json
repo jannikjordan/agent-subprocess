@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/runner.schema.json",
   "title": "Runner constants",
-  "description": "Timing, identity and session bounds every SDK runner reads from protocol/conformance/runner.json (docs/protocol/runner-contract.md#runner-constants). Runners copy no value.",
+  "description": "Timing, identity and session bounds every SDK runner reads from tests/conformance/runner.json (docs/protocol/runner-contract.md#runner-constants). Runners copy no value.",
   "type": "object",
   "additionalProperties": false,
   "required": [

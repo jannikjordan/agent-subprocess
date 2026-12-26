@@ -2,12 +2,12 @@
 
 Script protocol responses to test an SDK without launching a provider.
 
-- The second binary in `core/crates/fake-cli`, `fake-core`, stands in for `agent-subprocess-core`, so an SDK's side of protocol 1 can be tested without a real core or
+- The second binary in `src/core/crates/fake-cli`, `fake-core`, stands in for `agent-subprocess-core`, so an SDK's side of protocol 1 can be tested without a real core or
   a provider: the handshake, the frame codec, the watchdog, settling and cancellation.
 - It is a test tool and is not part of any release asset.
 - An SDK starts the core by path alone, so a runner copies `fake-core` next to its
   scenario and names the scenario in the sidecar `<executable>.scenario.json`; `fake-core <scenario.json>` works for direct use.
-- The schema is [`fake-core-scenario.schema.json`](../../protocol/schema/fake-core-scenario.schema.json).
+- The schema is [`fake-core-scenario.schema.json`](../../src/protocol/schema/fake-core-scenario.schema.json).
 
 The fake runs `steps` in order and then exits with code 0. It shares the
 fake CLI's `emit`, `stdout`, `stderr`, `sleep_ms`, `touch`, `wait_for_file` and `exit` steps (a delayed `hello` is `sleep_ms` before `emit`) and adds:

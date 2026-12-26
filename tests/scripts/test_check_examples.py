@@ -11,9 +11,9 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import check_examples
+from scripts.checks import check_examples
 
-SDK_TESTS = check_examples.REPOSITORY / "sdks" / "python" / "tests"
+SDK_TESTS = check_examples.REPOSITORY / "tests" / "sdks" / "python"
 sys.path.insert(0, str(SDK_TESTS))
 import _binaries  # noqa: E402
 
@@ -98,7 +98,7 @@ class ExampleCheckerTest(unittest.TestCase):
 
             def load(examples):
                 self.assertTrue(examples.is_relative_to(usable))
-                self.assertEqual(Path.home(), examples.parents[1])
+                self.assertEqual(Path.home(), examples.parents[2])
                 self.assertEqual(os.environ["AGENT_SUBPROCESS_FAKE_CORE"], str(Path(__file__).resolve()))
                 return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
 
@@ -118,24 +118,24 @@ class ExampleCheckerTest(unittest.TestCase):
                     self.assertEqual([call.kwargs["dir"] for call in staging.call_args_list], attempted)
 
     def test_examples_are_confined_when_the_host_temp_is_inside_the_checkout(self):
-        checker = Path(__file__).resolve().parents[1] / "scripts" / "check_examples.py"
+        checker = Path(__file__).resolve().parents[2] / "scripts" / "checks" / "check_examples.py"
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary).resolve()
             checkout = home / "checkout"
             host_temp = checkout / "temp"
             host_temp.mkdir(parents=True)
             (checkout / ".codex").mkdir()
-            script = checkout / "scripts" / checker.name
-            script.parent.mkdir()
+            script = checkout / "scripts" / "checks" / checker.name
+            script.parent.mkdir(parents=True)
             shutil.copyfile(checker, script)
-            (checkout / "protocol" / "conformance" / "help").mkdir(parents=True)
-            resolver = checkout / "sdks" / "python" / "tests" / "_binaries.py"
+            (checkout / "tests" / "conformance" / "help").mkdir(parents=True)
+            resolver = checkout / "tests" / "sdks" / "python" / "_binaries.py"
             resolver.parent.mkdir(parents=True)
             resolver.write_text(
                 "from pathlib import Path\ndef fake_core(): return Path(__file__).resolve()\n",
                 encoding="utf-8",
             )
-            fixture = checkout / "examples" / "python" / "fixture"
+            fixture = checkout / "docs" / "examples" / "python" / "fixture"
             fixture.mkdir(parents=True)
             (fixture / "test_example.py").write_text('''
 import os
@@ -145,7 +145,7 @@ from pathlib import Path
 class ConfinedExample(unittest.TestCase):
     def test_workspace_and_configuration_share_a_scratch_root(self):
         workspace = Path(__file__).resolve().parent
-        root = workspace.parents[2]
+        root = workspace.parents[3]
         self.assertNotIn(Path(os.environ["SYNTHETIC_CHECKOUT"]), workspace.parents)
         self.assertEqual(Path.home(), root)
         self.assertEqual(Path(os.environ["CODEX_HOME"]), root / ".codex")

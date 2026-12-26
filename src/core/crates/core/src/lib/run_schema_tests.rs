@@ -26,9 +26,9 @@ mod codex_image_tests;
 const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"integer","enum":[9223372036854775807]}},"required":["n"],"additionalProperties":false}"#;
 const PROMPT: &str = "Synthetic prompt on stdin";
 const RESUME_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
-const EXEC_HELP: &str = include_str!("../../../../../protocol/conformance/help/codex-exec.txt");
+const EXEC_HELP: &str = include_str!("../../../../../../tests/conformance/help/codex-exec.txt");
 const APP_HELP: &str =
-    include_str!("../../../../../protocol/conformance/help/codex-app-server.txt");
+    include_str!("../../../../../../tests/conformance/help/codex-app-server.txt");
 
 fn schema_flag(provider: Provider) -> &'static str {
     match provider {
@@ -57,8 +57,8 @@ fn help(provider: Provider, schema: bool) -> String {
     let (built_in, account) = match provider {
         Provider::Codex => (EXEC_HELP, APP_HELP),
         Provider::Claude => (
-            include_str!("../../../../../protocol/conformance/help/claude.txt"),
-            include_str!("../../../../../protocol/conformance/help/claude-auth-status.txt"),
+            include_str!("../../../../../../tests/conformance/help/claude.txt"),
+            include_str!("../../../../../../tests/conformance/help/claude-auth-status.txt"),
         ),
     };
     // The fake's custom help is shared by the root and account scopes.
@@ -650,7 +650,7 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
     }
     let provider = Provider::Codex;
     let nested_help =
-        include_str!("../../../../../protocol/conformance/help/codex-exec-resume.txt");
+        include_str!("../../../../../../tests/conformance/help/codex-exec-resume.txt");
     // Exercise Windows checkout line endings on every host.
     let as_crlf = |help: &str| help.lines().collect::<Vec<_>>().join("\r\n");
     for (parent_schema, nested_positionals) in [(true, true), (false, true), (true, false)] {

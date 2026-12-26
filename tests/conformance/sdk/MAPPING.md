@@ -1,6 +1,6 @@
 # Replacement mapping for the removed Python tests (P-g)
 
-Legend: B5 = `sdks/python/tests/test_public_contract.py` (test name given); NEW marks a test or case added for this mapping; case = `protocol/conformance/cases/<area>/<name>`; unit = Rust unit test in `core/crates/core/src`; fault = `core/crates/core/tests/faults.rs`. Completed in B7: the five files are deleted and every replacement passes. Wire cases (`run`, `list_providers`) run through the public `Client` in `sdks/python/tests/test_conformance.py` and in the Rust harness; `discover` cases call the core's discovery in process, so only the Rust harness runs them.
+Legend: B5 = `tests/sdks/python/test_public_contract.py` (test name given); NEW marks a test or case added for this mapping; case = `tests/conformance/cases/<area>/<name>`; unit = Rust unit test in `src/core/crates/core/src`; fault = `src/core/crates/core/tests/faults.rs`. Completed in B7: the five files are deleted and every replacement passes. Wire cases (`run`, `list_providers`) run through the public `Client` in `tests/sdks/python/test_conformance.py` and in the Rust harness; `discover` cases call the core's discovery in process, so only the Rust harness runs them.
 
 This file is the reviewable copy of the table in PR #27, completed in PR #34.
 
@@ -8,7 +8,7 @@ This file is the reviewable copy of the table in PR #27, completed in PR #34.
 
 | Test | Replacement |
 | --- | --- |
-| codex_inline_prompt_and_arguments | case argv/codex_inline_prompt (stdin, cwd, env allowlist, flags, events, result); `_CaseMixin.assert_stream` in `sdks/python/tests/test_conformance.py`, also applied to every public `sdk` case (contiguous sequences from 1, run ID and provider on every event, exactly one finished and it comes last, result identity); B5 `test_run_id_correlates_the_session_events_and_result` (the run ID itself) |
+| codex_inline_prompt_and_arguments | case argv/codex_inline_prompt (stdin, cwd, env allowlist, flags, events, result); `_CaseMixin.assert_stream` in `tests/sdks/python/test_conformance.py`, also applied to every public `sdk` case (contiguous sequences from 1, run ID and provider on every event, exactly one finished and it comes last, result identity); B5 `test_run_id_correlates_the_session_events_and_result` (the run ID itself) |
 | claude_file_prompt_deltas_and_final_snapshot | case argv/claude_file_prompt |
 | read_policy_arguments | cases argv/codex_workspace_read, argv/claude_workspace_read |
 | unreadable_help_never_receives_prompt | cases errors/help_failed, errors/help_unreadable, errors/help_too_large |

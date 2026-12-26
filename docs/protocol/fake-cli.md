@@ -2,7 +2,7 @@
 
 Script provider behavior through the fake CLI for offline tests.
 
-- `core/crates/fake-cli` is a scripted stand-in for both CLIs.
+- `src/core/crates/fake-cli` is a scripted stand-in for both CLIs.
 - A runner writes each provider's scenario to a file and passes the fake as an
   executable override with the scenario path as its fixed launcher argument, because the
   provider environment is allowlisted.
@@ -14,7 +14,7 @@ Script provider behavior through the fake CLI for offline tests.
 | Kind | Arguments | Behavior |
 | --- | --- | --- |
 | `version` | `--version` | Prints `version`, or never answers for `{"hang": true}`. |
-| `help` | `... --help` | Prints that subcommand's file from `protocol/conformance/help`, changed by `help`. |
+| `help` | `... --help` | Prints that subcommand's file from `tests/conformance/help`, changed by `help`. |
 | `session` | `app-server ...` or `--input-format stream-json`, when the scenario has a `session` section whose `select_argv` accepts them (all of them without one) | Runs the scripted interactive session (below). |
 | `account` | other `app-server ...` | Answers the Codex App Server `initialize`, `initialized` and `account/read` handshake, then an optional `account/rateLimits/read` from `usage`. |
 | `account` | `... auth status --json` | Prints the Claude status from `account` and exits 1 when `loggedIn` is false. |
@@ -33,7 +33,7 @@ Script provider behavior through the fake CLI for offline tests.
   stdin to close, `stop_reading` stops reading so the writer's pipe fills, and `spawn`
   starts a grandchild that shares the output pipes, as in run steps.
 - Frames may use `$var`, `$concat` and `$template`, the frame shapes recorded from
-  Claude Code 2.1.340 and codex-cli 0.175.0 in `core/crates/fake-cli/src/templates.json`, adjusted by a JSON merge patch.
+  Claude Code 2.1.340 and codex-cli 0.175.0 in `src/core/crates/fake-cli/src/templates.json`, adjusted by a JSON merge patch.
 - After the script the fake waits `eof_timeout_ms` for EOF.
 - Input the script never consumed fails the run (exit 99) unless `allow_unexpected` is
   set, also before a scripted `exit`.
@@ -66,7 +66,7 @@ Other scenario fields and records:
   that is not Unicode as `{"hex": ...}` with its exact bytes), and a case may only
   assert variables it declared there.
 - A failed assertion fails the case.
-- The schema is [`fake-cli-scenario.schema.json`](../../protocol/schema/fake-cli-scenario.schema.json).
+- The schema is [`fake-cli-scenario.schema.json`](../../src/protocol/schema/fake-cli-scenario.schema.json).
 
 ## Fixture bounds
 

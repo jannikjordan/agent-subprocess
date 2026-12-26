@@ -815,7 +815,7 @@ async fn shared_trust_frames_match_schema_and_keep_refused_store_intact() {
     let dir = TemporaryDirectory::new().unwrap();
     let base = dir.path();
     let case: Value = serde_json::from_str(include_str!(
-        "../../../../../protocol/conformance/workspace-trust.json"
+        "../../../../../../tests/conformance/workspace-trust.json"
     ))
     .unwrap();
     let f = Fixture::new(base);

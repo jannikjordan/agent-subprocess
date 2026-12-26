@@ -5,12 +5,12 @@ through a Rust core. The Python SDK ships today; C# and Node.js are planned.
 
 ## Try it first, without an account
 
-The [Ticket-count analysis job](../examples/python/analysis_job/README.md) loads a file,
+The [Ticket-count analysis job](examples/python/analysis_job/README.md) loads a file,
 starts a fake CLI and prints the result. Run it to check your SDK and core setup
 before you sign in to a provider.
 
 ```console
-$ python examples/python/analysis_job/minimal.py
+$ python docs/examples/python/analysis_job/minimal.py
 18 tickets closed. Wednesday had the highest count with 9.
 ```
 
@@ -74,7 +74,7 @@ $ python examples/python/analysis_job/minimal.py
 | I want to ... | Page |
 | --- | --- |
 | Put Claude Code or Codex into my app | [Embed a chat](guides/chat.md#embed-an-interactive-chat) |
-| Try a chat offline | [Interactive console chat](../examples/python/assistant_sidebar/README.md) |
+| Try a chat offline | [Interactive console chat](examples/python/assistant_sidebar/README.md) |
 | Choose persistent or ephemeral chat | [Chat sessions](reference/chat-sessions.md#interactive-sessions) |
 | Check mode and trust attestation | [Chat modes](reference/chat-modes.md) |
 | Check approval policy qualification | [Approval policies](reference/approval-policies.md) |

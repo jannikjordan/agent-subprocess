@@ -1,6 +1,6 @@
 """Static run-mode rules: which run features a selection excludes, and why.
 
-One ordered table (`x-run-mode-rules` in protocol/schema/run.schema.json) is
+One ordered table (`x-run-mode-rules` in src/protocol/schema/run.schema.json) is
 generated into `_protocol_tables` and into the core, so the SDK and the core
 refuse a request with the same code and words before any CLI starts.
 Evaluation reads only the selection and packaged evidence: no probe, flag,

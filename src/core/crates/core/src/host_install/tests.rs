@@ -124,7 +124,7 @@ fn installer_frames_use_distinct_schema_envelopes() {
     invalid["providers"] = json!([]);
     assert!(!validator.is_valid(&invalid));
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../../../protocol/conformance/install-invalid-frames.json"
+        "../../../../../../tests/conformance/install-invalid-frames.json"
     ))
     .unwrap();
     for mut result in fixtures {

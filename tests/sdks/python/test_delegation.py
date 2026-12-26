@@ -34,7 +34,7 @@ def package_version() -> str:
     """The version the core must report: the installed one, or the checkout's."""
     if EXPECT_CORE:
         return importlib.metadata.version("agent-subprocess")
-    metadata = (REPOSITORY / "sdks/python/pyproject.toml").read_text("utf-8")
+    metadata = (REPOSITORY / "src/sdks/python/pyproject.toml").read_text("utf-8")
     return tomllib.loads(metadata)["project"]["version"]
 
 
@@ -47,7 +47,7 @@ class DelegationTest(unittest.IsolatedAsyncioTestCase):
             package = Path(agent_subprocess.__file__).resolve().parent
             if DEBUG_CORE_VARIABLE in os.environ or cls.core.parent != package / "_core":
                 raise RuntimeError("The release smoke must test the installed package's own core.")
-            if package.is_relative_to(REPOSITORY / "sdks"):
+            if package.is_relative_to(REPOSITORY / "src"):
                 raise RuntimeError("The release smoke must import the installed package.")
 
     def setUp(self):

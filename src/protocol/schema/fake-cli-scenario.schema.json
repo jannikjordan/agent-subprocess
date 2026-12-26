@@ -41,7 +41,7 @@
       ]
     },
     "help": {
-      "description": "Changes the answer to --help probes. Absent prints the probed subcommand's synthetic help from protocol/conformance/help.",
+      "description": "Changes the answer to --help probes. Absent prints the probed subcommand's synthetic help from tests/conformance/help.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

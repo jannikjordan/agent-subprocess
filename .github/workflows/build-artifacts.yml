@@ -53,10 +53,10 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
           rustup default stable
       - name: Build the core and the fake CLI
-        working-directory: core
+        working-directory: src/core
         run: cargo build --release --locked --target "$TARGET" -p agent-subprocess-core -p fake-cli
       - name: Build the conformance harness
-        working-directory: core
+        working-directory: src/core
         run: >-
           cargo test --release --locked --target "$TARGET" --test conformance
           --no-run --message-format json > "$RUNNER_TEMP/messages.json"
@@ -84,21 +84,21 @@ jobs:
       # Also starts the release core with a command line, which it must refuse.
       - name: Check and stage the binaries
         run: >-
-          python scripts/package.py stage --target "$TARGET"
-          --release-dir "core/target/$TARGET/release"
+          python scripts/release/package.py stage --target "$TARGET"
+          --release-dir "src/core/target/$TARGET/release"
           --cargo-messages "$RUNNER_TEMP/messages.json"
           --out "$RUNNER_TEMP/core-$TARGET"
       - name: Check that the Linux gate refuses an unreadable provider fixture
         if: runner.os == 'Linux'
         env:
-          AGENT_SUBPROCESS_LINUX_GATE_RELEASE_DIR: core/target/${{ matrix.target }}/release
-          PYTHONPATH: tests
+          AGENT_SUBPROCESS_LINUX_GATE_RELEASE_DIR: src/core/target/${{ matrix.target }}/release
+          PYTHONPATH: tests/scripts
         run: >-
           python -m unittest -v test_package.PackageTest.test_linux_stage_rejects_an_unreadable_provider_sidecar
       # The release core skips exactly the cases that need the debug core's
       # hooks; the smoke job must skip the same recorded set.
       - name: Run the conformance cases against the release core
-        working-directory: core
+        working-directory: src/core
         env:
           AGENT_SUBPROCESS_RELEASE_SKIP_RECORD: ${{ runner.temp }}/core-${{ matrix.target }}/release-skips.txt
         run: cargo test --release --locked --target "$TARGET" --test conformance -- --show-output
@@ -134,13 +134,13 @@ jobs:
       - name: Install the pinned build backend
         run: |
           python -m venv "$RUNNER_TEMP/build"
-          "$RUNNER_TEMP/build/bin/python" -m pip install --require-hashes -r scripts/build-requirements.txt
+          "$RUNNER_TEMP/build/bin/python" -m pip install --require-hashes -r scripts/release/build-requirements.txt
       - name: Build the sdist and the platform wheels
         run: >-
-          "$RUNNER_TEMP/build/bin/python" scripts/package.py wheels
+          "$RUNNER_TEMP/build/bin/python" scripts/release/package.py wheels
           --cores "$RUNNER_TEMP/cores" --out "$RUNNER_TEMP/python"
       - name: Install the built sdist into a fresh venv
-        run: python scripts/package.py check-sdist "$RUNNER_TEMP"/python/*.tar.gz
+        run: python scripts/release/package.py check-sdist "$RUNNER_TEMP"/python/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-dist
@@ -218,7 +218,7 @@ jobs:
           "$RUNNER_TEMP/venv/$bin/python" -m pip install --no-index --only-binary :all: \
             --find-links "$RUNNER_TEMP/python" agent-subprocess
       - name: Run the test suites and the bundled core's conformance cases
-        run: '"$VENV_PYTHON" scripts/package.py smoke --harness "$RUNNER_TEMP/harness"'
+        run: '"$VENV_PYTHON" scripts/release/package.py smoke --harness "$RUNNER_TEMP/harness"'
       - name: Install and launch on the glibc floor and on musl
         if: runner.os == 'Linux'
         env:
@@ -232,7 +232,7 @@ jobs:
                 "$0" -m venv /tmp/venv
                 /tmp/venv/bin/pip install --no-index --only-binary :all: \
                   --find-links /dist agent-subprocess
-                /tmp/venv/bin/python /src/scripts/package.py launch
+                /tmp/venv/bin/python /src/scripts/release/package.py launch
               ' "$2"
           }
           check "$GLIBC_IMAGE" /opt/python/cp311-cp311/bin/python

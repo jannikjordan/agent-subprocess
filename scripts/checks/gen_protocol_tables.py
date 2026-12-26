@@ -15,16 +15,16 @@ import sys
 import textwrap
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCHEMAS = ROOT / "protocol" / "schema"
-RUNNER = ROOT / "protocol" / "conformance" / "runner.json"
-RUN_EVIDENCE = ROOT / "protocol" / "run-evidence.json"
-CORE_FEATURES = ROOT / "protocol" / "conformance" / "core-features.json"
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMAS = ROOT / "src" / "protocol" / "schema"
+RUNNER = ROOT / "tests" / "conformance" / "runner.json"
+RUN_EVIDENCE = ROOT / "src" / "protocol" / "run-evidence.json"
+CORE_FEATURES = ROOT / "tests" / "conformance" / "core-features.json"
 # All files read during generation, including the schema that is also an output.
 INPUTS = (*sorted(SCHEMAS.glob("*.schema.json")), RUNNER, RUN_EVIDENCE, CORE_FEATURES)
 TARGETS = {
-    "python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.py",
-    "rust": ROOT / "core/crates/core/src/run_rules/table.rs",
+    "python": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py",
+    "rust": ROOT / "src/core/crates/core/src/run_rules/table.rs",
     "case_schema": SCHEMAS / "conformance-case.schema.json",
 }
 
@@ -387,7 +387,7 @@ def render_python(data: dict) -> str:
     lines = [
         '"""Generated from the protocol schemas and runner settings. Do not edit.',
         "",
-        "Regenerate with `python scripts/gen_protocol_tables.py write`.",
+        "Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
         '"""',
         "",
     ]
@@ -431,7 +431,7 @@ def render_python(data: dict) -> str:
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
     run = data["RUN_MODE"]
-    lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
+    lines.append("# Run-mode rules and evidence (x-run-mode-rules, src/protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")
     lines.append(f"RUN_SELECTOR_DOMAINS = {run['selectors']!r}")
     lines.append(f"RUN_VALIDATION_MESSAGES = {run['validation_messages']!r}")
@@ -638,8 +638,8 @@ def render_rust(data: dict) -> str:
     """The core's run-mode table module for `data`, deterministic and formatted."""
     run = data["RUN_MODE"]
     lines = [
-        "//! Generated from protocol/schema/run.schema.json and protocol/run-evidence.json.",
-        "//! Do not edit. Regenerate with `python scripts/gen_protocol_tables.py write`.",
+        "//! Generated from src/protocol/schema/run.schema.json and src/protocol/run-evidence.json.",
+        "//! Do not edit. Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
         "",
         "use super::{Feature, NativeToolRoute, Rule, Route};",
         "",

@@ -16,8 +16,8 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/live-elevated-direct"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "tests/live/live-elevated-direct"
 loader = importlib.machinery.SourceFileLoader("live_elevated_direct_test", str(SCRIPT))
 direct = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 sys.modules[loader.name] = direct
@@ -30,7 +30,7 @@ STARTUP_SECONDS = 60
 @unittest.skipIf(os.name == "nt", "The live campaign uses POSIX file locks")
 class DirectElevatedTest(unittest.TestCase):
     def setUp(self):
-        self.core = Path(os.environ.get(direct.CORE_PATH, ROOT / "core/target/debug/agent-subprocess-core")).resolve()
+        self.core = Path(os.environ.get(direct.CORE_PATH, ROOT / "src/core/target/debug/agent-subprocess-core")).resolve()
         if not self.core.is_file():
             self.skipTest("build the debug core for the public SDK dry run")
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

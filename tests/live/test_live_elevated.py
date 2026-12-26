@@ -319,9 +319,9 @@ class CampaignTest(base.ScratchTest):
         return harness.Run.current()
 
     def test_elevated_runner_dry_run_uses_public_sdk_and_prints_only_summaries(self):
-        repository = base.SCRIPT.parent.parent
+        repository = base.SCRIPT.parents[2]
         core = Path(os.environ.get("AGENT_SUBPROCESS_CORE_PATH",
-                                   repository / "core" / "target" / "debug" / "agent-subprocess-core"))
+                                   repository / "src" / "core" / "target" / "debug" / "agent-subprocess-core"))
         if not core.is_file():
             self.skipTest("build the debug core for the public SDK dry run")
         command = [sys.executable, base.SCRIPT.with_name("live-elevated")]
@@ -374,8 +374,8 @@ class CampaignTest(base.ScratchTest):
         self.assertEqual(error.exception.outcome, "fail")
 
     def runner(self):
-        repository = base.SCRIPT.parent.parent
-        core = os.environ.get("AGENT_SUBPROCESS_CORE_PATH", str(repository / "core/target/debug/agent-subprocess-core"))
+        repository = base.SCRIPT.parents[2]
+        core = os.environ.get("AGENT_SUBPROCESS_CORE_PATH", str(repository / "src/core/target/debug/agent-subprocess-core"))
         executable = runpy.run_path(str(base.SCRIPT.with_name("live-elevated")))["campaign"].__globals__
         self.enterContext(patch.dict(os.environ, {executable["CORE_PATH"]: core}))
         self.enterContext(redirect_stdout(io.StringIO()))

@@ -129,7 +129,7 @@ For persistent sessions:
 - A missing bit gives `core_error` without a request write.
 - The bit grants no route eligibility.
 - Qualified policy evidence is keyed by operation, provider, OS, mode, retention and
-  policy value in `protocol/run-evidence.json`.
+  policy value in `src/protocol/run-evidence.json`.
 - Both providers support configured `auto_deny` on macOS, Linux and Windows.
 - On those systems, Claude also supports configured `auto_approve` for eligible
   workspace `Read`, `Write` and `Edit` requests.

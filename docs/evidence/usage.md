@@ -41,7 +41,7 @@ update and the resume response. A pre-completion reading alone leaves final
 token counts unknown. Mark fields or cells unqualified when attribution,
 baseline or completion order cannot be proved. Record `live_usage` only
 when a correlated native sample arrives before native completion. Add default
-route receipts to `protocol/run-evidence.json` and regenerate the tables.
+route receipts to `src/protocol/run-evidence.json` and regenerate the tables.
 
 ### macOS arm64, 2026-12-21
 
@@ -112,7 +112,7 @@ process-local trust entry. No settings file changed.
 The diagnostic ran through a wrapper that started the debug core with
 `--observe-codex-close=native` and kept only the core's stderr. Every stage
 settled within about 20 ms of the close start, so the production budget
-needs no change on this host. The launch used no `scripts/live-run` launch
+needs no change on this host. The launch used no `tests/live/live-run` launch
 slot, so the harness settings guard was replaced by a digest comparison of
 the CLI settings files before and after each run.
 
@@ -138,7 +138,7 @@ nonzero counts (`2 / 15236 / 16682 / 77`, two turns). Direct runs stopped by
 `--max-budget-usd` ended in `error_max_budget_usd` with zero counts after
 real inference, so that lever cannot qualify the row.
 
-Repeat with `python -m unittest tests.test_live_claude_failure_usage`. Its
+Repeat with `python -m unittest tests.live.test_live_claude_failure_usage`. Its
 docstring names the two variables it needs.
 
 ### Configured Codex close diagnostic
@@ -147,7 +147,7 @@ For the configured text and controlled tool cases, first measure close with
 the current production budget. If the close times out, repeat in a guarded
 scratch workspace with the debug core's `--observe-codex-close=native`
 argument and the same configured run request. The guarded macOS
-`scripts/live-run` launcher accepts `codex_close_diagnostic="native"` for
+`tests/live/live-run` launcher accepts `codex_close_diagnostic="native"` for
 this launch. On Linux, start the debug core directly. It requires kernel
 child subreaping and readable child lists before accepting a request, and
 reaps descendants that leave the provider group. The Windows core refuses
@@ -229,7 +229,7 @@ remains unverified.
 ### Lab Windows host x64, 2026-12-21
 
 The Python SDK and a debug core at `60c4e1a` used synthetic workspaces on
-Windows 11 x64. The `scripts/live-run` harness needs POSIX locks, so a
+Windows 11 x64. The `tests/live/live-run` harness needs POSIX locks, so a
 scratch driver launched the SDK directly and compared the hashes of the
 Claude and Codex configuration files before and after. They were unchanged.
 Claude Code 2.1.353 selected Haiku explicitly and reported
@@ -299,7 +299,7 @@ Use the installed Claude Code with Haiku selected explicitly. Use a
 synthetic file and a prompt that invokes an allowed read tool. Record the
 CLI version, whether print help lists `--max-turns`, native result, exit
 status, usage and process cleanup before adding a receipt to
-`protocol/run-evidence.json`.
+`src/protocol/run-evidence.json`.
 Record which cap values the CLI accepted and what each run did. The
 library accepts positive signed 32-bit values. Claude Code 2.1.353 on
 macOS arm64 accepted `--max-turns 0` and `--max-turns 2147483648` in
@@ -326,7 +326,7 @@ run.
 
 ## Interactive turn usage qualification
 
-Opt-in checks in `tests/test_live_turn_usage.py` compare SDK summaries with
+Opt-in checks in `tests/live/test_live_turn_usage.py` compare SDK summaries with
 native counters. Set `AGENT_SUBPROCESS_LIVE_TURN_USAGE=1`, the absolute
 `AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` and
 `AGENT_SUBPROCESS_LIVE_SESSION_CODEX` paths, and
@@ -361,7 +361,7 @@ there. Ephemeral `user_cli` sessions and other approval modes have not run.
 
 ## Subscription usage guard
 
-`tests/test_live_usage_guard.py` runs the witnesses with explicit
+`tests/live/test_live_usage_guard.py` runs the witnesses with explicit
 `model="haiku"` on Claude and `gpt-6-luna` at low effort on Codex. A
 pass-through launcher notes prompts and model output. Each platform and
 provider needs these rows for every window it opens:

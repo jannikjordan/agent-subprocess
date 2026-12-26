@@ -2730,7 +2730,7 @@ async fn configured_deltas_public_python_native_barrier() {
     crate::process::start_test_spawner();
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(3)
+        .nth(4)
         .unwrap();
     let python = std::env::var("AGENT_SUBPROCESS_TEST_PYTHON")
         .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
@@ -2751,8 +2751,8 @@ async fn configured_deltas_public_python_native_barrier() {
                 .env(
                     "PYTHONPATH",
                     std::env::join_paths([
-                        repository.join("sdks/python/src"),
-                        repository.join("sdks/python/tests"),
+                        repository.join("src/sdks/python/src"),
+                        repository.join("tests/sdks/python"),
                     ])
                     .unwrap(),
                 )
