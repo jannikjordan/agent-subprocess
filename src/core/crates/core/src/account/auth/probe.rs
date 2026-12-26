@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) fn control(request_id: &str, request: Value) -> Vec<u8> {
+fn control(request_id: &str, request: Value) -> Vec<u8> {
     rpc(&[json!({ "type": "control_request", "request_id": request_id, "request": request })])
 }
 

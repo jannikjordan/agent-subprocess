@@ -11,7 +11,7 @@ pub(super) struct CliVersion {
 }
 
 /// Exactly `X.Y.Z`, with the widest component and whether one is zero-padded.
-pub(super) fn release_numbers(core: &str) -> Option<([u32; 3], usize, bool)> {
+fn release_numbers(core: &str) -> Option<([u32; 3], usize, bool)> {
     let mut parts = core.split('.');
     let mut numbers = [0; 3];
     let mut max_component_digits = 0;
@@ -31,7 +31,7 @@ pub(super) fn release_numbers(core: &str) -> Option<([u32; 3], usize, bool)> {
         .then_some((numbers, max_component_digits, has_leading_zero))
 }
 
-pub(super) const MAX_RELEASE: usize = 32;
+const MAX_RELEASE: usize = 32;
 
 /// Whether `text` is exactly `X.Y.Z`.
 pub(crate) fn is_release(text: &str) -> bool {
@@ -117,7 +117,7 @@ pub(super) enum BuildMetadata {
     Allow,
 }
 
-pub(super) fn release_version(
+fn release_version(
     provider: Provider,
     line: &[u8],
     build_metadata: BuildMetadata,

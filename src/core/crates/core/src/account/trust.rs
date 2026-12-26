@@ -555,7 +555,6 @@ impl Transaction<'_> {
         progress.mutation = "verified_unchanged";
         Ok(report)
     }
-
 }
 
 fn revalidate_inputs(adapter: &impl Adapter, paths: &Paths, expected: &Inputs) -> Result<()> {

@@ -187,12 +187,16 @@ impl Search<'_> {
 }
 
 /// The folders installers put binaries in, outside `PATH`.
-fn binary_directories(provider: Provider, host: &Host, env: &Environment) -> Vec<PathBuf> {
+fn binary_directories(
+    provider: Provider,
+    host: &Host,
+    env: &Environment,
+    home: Option<&PathBuf>,
+) -> Vec<PathBuf> {
     let windows = host.platform == Platform::Win32;
     let get = |key: &str| env.get(OsStr::new(key)).map(OsString::as_os_str);
-    let home = absolute_path(get(if windows { "USERPROFILE" } else { "HOME" }));
     let mut bin_dirs = Vec::new();
-    if let Some(home) = &home {
+    if let Some(home) = home {
         bin_dirs.extend([home.join(".local").join("bin"), home.join("bin")]);
     }
     if provider == Provider::Codex
@@ -205,7 +209,7 @@ fn binary_directories(provider: Provider, host: &Host, env: &Environment) -> Vec
             bin_dirs.push(brew.join("bin"));
         }
         if host.platform == Platform::Linux
-            && let Some(home) = &home
+            && let Some(home) = home
         {
             bin_dirs.push(home.join(".linuxbrew").join("bin"));
         }
@@ -280,7 +284,7 @@ fn candidate_paths(provider: Provider, env: &Environment, host: &Host) -> Vec<Pa
         search.npm(&modules);
     }
 
-    let bin_dirs = binary_directories(provider, host, env);
+    let bin_dirs = binary_directories(provider, host, env, home.as_ref());
     for directory in &bin_dirs {
         search.names_in(directory);
     }
