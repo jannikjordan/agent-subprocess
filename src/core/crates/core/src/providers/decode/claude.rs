@@ -9,7 +9,7 @@ use crate::run::run_usage;
 use serde_json::{Map, Value};
 
 impl Decoder {
-    pub(in crate::providers) fn restricted_tool_failure(
+    pub(super) fn restricted_tool_failure(
         &self,
         message: &'static str,
         name: Option<&str>,
@@ -34,7 +34,7 @@ impl Decoder {
         self.app_tools = true;
     }
 
-    pub(in crate::providers) fn allows_claude_tool(&self, name: &str) -> bool {
+    fn allows_claude_tool(&self, name: &str) -> bool {
         if self.app_tools {
             // The app_tools driver checks every tool record before decoding it.
             return true;
@@ -49,7 +49,7 @@ impl Decoder {
         tools.contains(&name) || (self.native_web_search && name == CLAUDE_WEB_SEARCH)
     }
 
-    pub(in crate::providers) fn claude(&mut self, kind: &str, event: &Map<String, Value>, attributed: bool) -> Result<Decoded, Failure> {
+    pub(super) fn claude(&mut self, kind: &str, event: &Map<String, Value>, attributed: bool) -> Result<Decoded, Failure> {
         if kind == "system" && event.str_at("subtype") == Some("init") {
             return self.claude_init(event);
         }
@@ -57,7 +57,19 @@ impl Decoder {
             self.check_native_claude_event(kind, event)?;
         }
         if kind == "result" {
-            return self.claude_terminal(event, attributed);
+            // Before init the CLI can still report a primary startup failure.
+            if !attributed {
+                let reported_session = event.str_at("session_id");
+                let foreign = self.resume.as_deref().zip(reported_session)
+                    .is_some_and(|(requested, reported)| requested != reported);
+                if self.claude_initialized || foreign || !run_usage::claude_invocation(event) {
+                    return Ok(None);
+                }
+                if event.get("is_error") == Some(&Value::Bool(false)) {
+                    return Err(invalid_record());
+                }
+            }
+            return self.claude_result(event);
         }
         // A plain legacy run only checks tool records after the registry arrives.
         if !(self.native_web_search
@@ -139,26 +151,6 @@ impl Decoder {
         Ok(())
     }
 
-    fn claude_terminal(
-        &mut self,
-        event: &Map<String, Value>,
-        attributed: bool,
-    ) -> Result<Decoded, Failure> {
-        // Before init the CLI can still report a primary startup failure.
-        if !attributed {
-            let reported_session = event.str_at("session_id");
-            let foreign = self.resume.as_deref().zip(reported_session)
-                .is_some_and(|(requested, reported)| requested != reported);
-            if self.claude_initialized || foreign || !run_usage::claude_invocation(event) {
-                return Ok(None);
-            }
-            if event.get("is_error") == Some(&Value::Bool(false)) {
-                return Err(invalid_record());
-            }
-        }
-        self.claude_result(event)
-    }
-
     fn claude_stream(
         &self,
         event: &Map<String, Value>,
@@ -208,7 +200,7 @@ impl Decoder {
         Ok(None)
     }
 
-    pub(in crate::providers) fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+    fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let attributed_run = self.output_schema || self.reports.is_some();
         let persistent_schema = self.output_schema && (self.persistent || self.resume.is_some());
         let id = token(event.get("session_id"));
@@ -287,16 +279,16 @@ impl Decoder {
         Ok(Some((EventKind::Activity, "turn_started".to_owned())))
     }
 
-    pub(in crate::providers) fn invalid_capabilities() -> Failure {
+    fn invalid_capabilities() -> Failure {
         Failure::protocol("Claude sent invalid tool capability metadata.")
     }
 
     /// [`Self::claude_invocation_record`] for the session the record names.
-    pub(in crate::providers) fn is_own_record(&self, event: &Map<String, Value>) -> bool {
+    pub(super) fn is_own_record(&self, event: &Map<String, Value>) -> bool {
         self.claude_invocation_record(event, event.str_at("session_id"))
     }
 
-    pub(in crate::providers) fn claude_invocation_record(&self, event: &Map<String, Value>, session: Option<&str>) -> bool {
+    pub(super) fn claude_invocation_record(&self, event: &Map<String, Value>, session: Option<&str>) -> bool {
         self.claude_initialized
             && session.is_some()
             && session == self.native_session_id.as_deref()
@@ -304,7 +296,7 @@ impl Decoder {
             && run_usage::claude_invocation(event)
     }
 
-    pub(in crate::providers) fn check_claude_message(
+    fn check_claude_message(
         &self,
         message: Option<&Value>,
         allow_tool_result: bool,
@@ -325,7 +317,7 @@ impl Decoder {
         Ok(used_tool)
     }
 
-    pub(in crate::providers) fn claude_tool_use(
+    fn claude_tool_use(
         &self,
         block: Option<&Value>,
         allow_tool_result: bool,

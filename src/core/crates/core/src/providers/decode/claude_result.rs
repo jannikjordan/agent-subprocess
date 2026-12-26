@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
 impl Decoder {
-    pub(in crate::providers) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+    pub(super) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let schema_failure = if self.output_schema {
             self.claude_schema_failure(event)?
         } else {
@@ -93,7 +93,7 @@ impl Decoder {
         Ok(Some((EventKind::AnswerSnapshot, text.to_owned())))
     }
 
-    pub(in crate::providers) fn claude_schema_failure(
+    fn claude_schema_failure(
         &self,
         event: &Map<String, Value>,
     ) -> Result<Option<Failure>, Failure> {

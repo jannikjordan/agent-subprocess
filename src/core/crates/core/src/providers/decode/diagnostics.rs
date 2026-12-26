@@ -5,7 +5,7 @@ use crate::providers::Provider;
 
 /// Whether `diagnostic` is the provider's startup report that it found no
 /// session `id` (S0 C3 and X4). `id` is a canonical UUID.
-pub(in crate::providers) fn missing_session(provider: Provider, diagnostic: &str, id: &str) -> bool {
+fn missing_session(provider: Provider, diagnostic: &str, id: &str) -> bool {
     let phrase = match provider {
         Provider::Claude => "no conversation found with session id: ",
         Provider::Codex => "no rollout found for thread id ",
@@ -93,7 +93,7 @@ pub fn recognized_error(diagnostic: &str) -> Option<Failure> {
     None
 }
 
-pub(in crate::providers) fn claude_api_status(status: u64) -> Option<Failure> {
+pub(super) fn claude_api_status(status: u64) -> Option<Failure> {
     match status {
         401 => recognized_error("authentication required"),
         429 => recognized_error("status 429"),
@@ -101,7 +101,7 @@ pub(in crate::providers) fn claude_api_status(status: u64) -> Option<Failure> {
     }
 }
 
-pub(in crate::providers) fn claude_api_diagnostic(text: &str) -> Option<Failure> {
+pub(super) fn claude_api_diagnostic(text: &str) -> Option<Failure> {
     let text = text.trim().to_ascii_lowercase();
     let diagnostic = text.strip_prefix("api error: ").unwrap_or(&text);
     // Schema diagnostics can include arbitrary field names and values. Only

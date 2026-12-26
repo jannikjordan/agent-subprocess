@@ -6,6 +6,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+/// The part of a provider's JSON message the core reads. The parser builds
 /// only this part and skips every other member without nesting limits, so
 /// large or deeply nested metadata the core ignores cannot fail a run or a
 /// probe.
@@ -28,7 +29,7 @@ pub enum Shape {
     Extended(&'static Shape, &'static [(&'static str, Shape)]),
 }
 
-pub(in crate::providers) const USAGE_SHAPE: Shape = Shape::Object(&[
+pub(super) const USAGE_SHAPE: Shape = Shape::Object(&[
     ("input_tokens", Shape::Count),
     ("output_tokens", Shape::Count),
     ("cached_input_tokens", Shape::Count),
@@ -38,15 +39,15 @@ pub(in crate::providers) const USAGE_SHAPE: Shape = Shape::Object(&[
     ("reasoning_output_tokens", Shape::Count),
 ]);
 
-pub(in crate::providers) const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
-pub(in crate::providers) const ACCOUNTED_CODEX_ITEM: Shape = Shape::Object(&[
+const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
+pub(super) const ACCOUNTED_CODEX_ITEM: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("text", Shape::Leaf),
     ("id", Shape::AccountingId),
     ("thread_id", Shape::AccountingId),
     ("turn_id", Shape::AccountingId),
 ]);
-pub(in crate::providers) const CODEX_EVENT: Shape = Shape::Object(&[
+pub(super) const CODEX_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("thread_id", Shape::Leaf),
     ("message", Shape::Leaf),
@@ -55,7 +56,7 @@ pub(in crate::providers) const CODEX_EVENT: Shape = Shape::Object(&[
     ("item", CODEX_ITEM),
 ]);
 
-pub(in crate::providers) const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
+pub(super) const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
     &CODEX_EVENT,
     &[
         ("turn_id", Shape::Leaf),
@@ -74,8 +75,8 @@ pub(in crate::providers) const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
     ],
 );
 
-pub(in crate::providers) const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
-pub(in crate::providers) const CLAUDE_PARTIAL: Shape = Shape::Object(&[
+const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
+const CLAUDE_PARTIAL: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("content_block", CLAUDE_BLOCK),
     (
@@ -84,7 +85,7 @@ pub(in crate::providers) const CLAUDE_PARTIAL: Shape = Shape::Object(&[
     ),
 ]);
 
-pub(in crate::providers) const CLAUDE_EVENT: Shape = Shape::Object(&[
+pub(super) const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("subtype", Shape::Leaf),
     ("session_id", Shape::Leaf),
@@ -103,12 +104,12 @@ pub(in crate::providers) const CLAUDE_EVENT: Shape = Shape::Object(&[
     ),
 ]);
 
-pub(in crate::providers) const ATTRIBUTED_CLAUDE_EVENT: Shape = Shape::Extended(
+const ATTRIBUTED_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf)],
 );
 
-pub(in crate::providers) const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
+pub(super) const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
     &ATTRIBUTED_CLAUDE_EVENT,
     &[
         ("structured_output", Shape::Raw),
@@ -116,9 +117,9 @@ pub(in crate::providers) const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
-pub(in crate::providers) const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
+const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
 
-pub(in crate::providers) const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
+pub(super) const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     &ATTRIBUTED_CLAUDE_EVENT,
     &[
         ("error", Shape::Leaf),
@@ -145,10 +146,10 @@ pub(in crate::providers) const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
-pub(in crate::providers) const CAPPED_CLAUDE_EVENT: Shape =
+pub(super) const CAPPED_CLAUDE_EVENT: Shape =
     Shape::Extended(&REPORT_CLAUDE_EVENT, &[("terminal_reason", Shape::Leaf)]);
 
-pub(in crate::providers) const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
+pub(super) const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[
         ("permissionMode", Shape::Leaf),
@@ -168,28 +169,28 @@ pub(in crate::providers) const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
 );
 
 impl Shape {
-    pub(in crate::providers) fn member(&self, name: &str) -> Option<&'static Shape> {
+    pub(super) fn member(&self, name: &str) -> Option<&'static Shape> {
         match self {
             Self::Unique => Some(&Self::Unique),
-            Self::Object(members) => members
-                .iter()
-                .find(|(member, _)| *member == name)
-                .map(|(_, shape)| shape),
-            Self::Extended(base, members) => members
-                .iter()
-                .find(|(member, _)| *member == name)
-                .map(|(_, shape)| shape)
-                .or_else(|| base.member(name)),
+            Self::Object(members) => named(members, name),
+            Self::Extended(base, members) => named(members, name).or_else(|| base.member(name)),
             _ => None,
         }
     }
 }
 
+fn named(members: &'static [(&'static str, Shape)], name: &str) -> Option<&'static Shape> {
+    members
+        .iter()
+        .find(|(member, _)| *member == name)
+        .map(|(_, shape)| shape)
+}
+
 #[derive(Clone, Copy)]
-pub(in crate::providers) struct Projection {
-    pub(in crate::providers) shape: &'static Shape,
-    pub(in crate::providers) accounting: &'static [(&'static str, Shape)],
-    pub(in crate::providers) strict: bool,
+pub(super) struct Projection {
+    pub(super) shape: &'static Shape,
+    pub(super) accounting: &'static [(&'static str, Shape)],
+    pub(super) strict: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Projection {
@@ -262,9 +263,7 @@ impl<'de> Visitor<'de> for Projection {
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
         let mut kept = Map::new();
         while let Some(name) = members.next_key::<String>()? {
-            let observed = self.accounting.iter()
-                .find(|(member, _)| *member == name)
-                .map(|(_, shape)| shape);
+            let observed = named(self.accounting, &name);
             match observed.or_else(|| self.shape.member(&name)) {
                 Some(shape) => {
                     if kept.contains_key(&name) {
@@ -299,7 +298,7 @@ impl<'de> Visitor<'de> for Projection {
 }
 
 /// The count a JSON number's text gives, as [`Shape::Count`] reads it.
-pub(in crate::providers) fn count(text: &str) -> Value {
+fn count(text: &str) -> Value {
     let zero = text
         .strip_prefix('-')
         .is_some_and(|digits| digits.bytes().all(|digit| digit == b'0'));
@@ -327,7 +326,7 @@ pub(in crate::providers) fn parse_value(text: &str, shape: &'static Shape) -> Op
     )
 }
 
-pub(in crate::providers) fn parse_projection(text: &str, projection: Projection) -> Option<Value> {
+pub(super) fn parse_projection(text: &str, projection: Projection) -> Option<Value> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let value = projection.deserialize(&mut deserializer).ok()?;
     deserializer.end().ok()?;

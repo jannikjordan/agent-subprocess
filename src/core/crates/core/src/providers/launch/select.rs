@@ -140,7 +140,7 @@ pub(crate) fn run_launch(
 }
 
 /// Parse retention and resume selectors before checking provider evidence.
-pub(in crate::providers) fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
+fn run_session<'a>(settings: &Settings<'a>) -> Result<Session<'a>, Failure> {
     let session = match (settings.persistent, settings.resume_session_id) {
         (false, None) => return Ok(Session::Ephemeral),
         (false, Some(_)) => {

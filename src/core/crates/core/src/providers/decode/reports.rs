@@ -22,7 +22,7 @@ pub(in crate::providers) struct ClaudeText {
     completed: bool,
 }
 
-pub(in crate::providers) struct ClaudeOpen {
+struct ClaudeOpen {
     index: Option<usize>,
     slot: Option<ClaudeSlot>,
     draft: Option<String>,
@@ -30,19 +30,19 @@ pub(in crate::providers) struct ClaudeOpen {
 }
 
 #[derive(Default)]
-pub(in crate::providers) struct ClaudeEdit {
+struct ClaudeEdit {
     replace: bool,
     record: ReportRecord,
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::providers) struct ClaudeCompletion {
+struct ClaudeCompletion {
     slot: ClaudeSlot,
     width: usize,
     text_count: usize,
 }
 
-pub(in crate::providers) struct CappedClaudeCompletion {
+struct CappedClaudeCompletion {
     message: Option<String>,
     width: usize,
     complete_text: bool,
@@ -80,7 +80,7 @@ impl ClaudeReports {
         }
     }
 
-    pub(in crate::providers) fn charge_metadata(&mut self, added: usize) -> Result<(), Failure> {
+    fn charge_metadata(&mut self, added: usize) -> Result<(), Failure> {
         self.metadata_bytes += added;
         if self.metadata_bytes > crate::run::operation::MAX_ANSWER_BYTES {
             return Err(Failure::protocol(
@@ -126,14 +126,14 @@ impl ClaudeReports {
         Ok(slot)
     }
 
-    pub(in crate::providers) fn charge_source(&mut self, added: usize, replaced: usize) -> Result<(), Failure> {
+    fn charge_source(&mut self, added: usize, replaced: usize) -> Result<(), Failure> {
         let next = self.source_bytes - replaced + added;
         check_answer_bytes(next, crate::run::operation::MAX_ANSWER_BYTES)?;
         self.source_bytes = next;
         Ok(())
     }
 
-    pub(in crate::providers) fn publish(&self, mut edit: ClaudeEdit, record: &mut ReportRecord) {
+    fn publish(&self, mut edit: ClaudeEdit, record: &mut ReportRecord) {
         if edit.replace {
             edit.record
                 .events
@@ -154,7 +154,21 @@ impl ClaudeReports {
         self.blocks.get_mut(&slot).expect("known block")
     }
 
-    pub(in crate::providers) fn apply(&mut self, slot: ClaudeSlot, parts: Vec<ReportOutput>, edit: &mut ClaudeEdit) {
+    /// Give a block its final text and show `parts` for it.
+    fn complete_block(
+        &mut self,
+        slot: ClaudeSlot,
+        text: &str,
+        parts: Vec<ReportOutput>,
+        edit: &mut ClaudeEdit,
+    ) {
+        let block = self.block(slot);
+        block.source = text.to_owned();
+        block.completed = true;
+        self.apply(slot, parts, edit);
+    }
+
+    fn apply(&mut self, slot: ClaudeSlot, parts: Vec<ReportOutput>, edit: &mut ClaudeEdit) {
         let tail = self
             .blocks
             .last_key_value()
@@ -179,7 +193,7 @@ impl ClaudeReports {
         }
     }
 
-    pub(in crate::providers) fn flush(&mut self, edit: &mut ClaudeEdit) {
+    fn flush(&mut self, edit: &mut ClaudeEdit) {
         let parts = self.parser.interrupt();
         if let Some(open) = &mut self.open
             && let Some(slot) = open.slot
@@ -195,19 +209,19 @@ impl ClaudeReports {
         }
     }
 
-    pub(in crate::providers) fn close(&mut self, edit: &mut ClaudeEdit) {
+    fn close(&mut self, edit: &mut ClaudeEdit) {
         self.flush(edit);
         self.open = None;
     }
 
-    pub(in crate::providers) fn freeze(&mut self, edit: &mut ClaudeEdit) {
+    fn freeze(&mut self, edit: &mut ClaudeEdit) {
         if !self.frozen {
             self.flush(edit);
             self.frozen = true;
         }
     }
 
-    pub(in crate::providers) fn append(&mut self, text: &str, edit: &mut ClaudeEdit) -> Result<(), Failure> {
+    fn append(&mut self, text: &str, edit: &mut ClaudeEdit) -> Result<(), Failure> {
         if text.is_empty() {
             return Ok(());
         }
@@ -228,7 +242,7 @@ impl ClaudeReports {
         Ok(())
     }
 
-    pub(in crate::providers) fn start_block(
+    fn start_block(
         &mut self,
         index: Option<usize>,
         text: bool,
@@ -269,7 +283,7 @@ impl ClaudeReports {
         Ok(())
     }
 
-    pub(in crate::providers) fn stream(
+    fn stream(
         &mut self,
         event: &Map<String, Value>,
         record: &mut ReportRecord,
@@ -300,7 +314,7 @@ impl ClaudeReports {
             Some("content_block_start") => {
                 let block = event.get("content_block").unwrap_or(&Value::Null);
                 let is_text = block["type"] == "text";
-                let initial = block["text"].as_str().filter(|_| is_text);
+                let initial = block.str_at("text").filter(|_| is_text);
                 let bytes = initial.map_or(0, str::len);
                 check_answer_bytes(bytes, remaining)?;
                 self.start_block(index, is_text, &mut edit)?;
@@ -312,7 +326,7 @@ impl ClaudeReports {
             Some("content_block_delta")
                 if let Some(delta) = event.get("delta")
                     && delta["type"] == "text_delta"
-                    && let Some(text) = delta["text"].as_str() =>
+                    && let Some(text) = delta.str_at("text") =>
             {
                 if self.open.as_ref().is_some_and(|open| {
                     index.is_some() && open.index == index && open.slot.is_none()
@@ -356,7 +370,28 @@ impl ClaudeReports {
         Ok(())
     }
 
-    pub(in crate::providers) fn interrupt(&mut self) -> Vec<ReportOutput> {
+    /// Take a stream or assistant record. One that carries an error changes nothing.
+    fn native_record(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        record: &mut ReportRecord,
+        remaining: usize,
+        close_unmatched: bool,
+    ) -> Result<(), Failure> {
+        if event.get("error").is_some_and(|error| !error.is_null()) {
+            return Ok(());
+        }
+        match kind {
+            "stream_event" if let Some(stream) = event.get("event").and_then(Value::as_object) => {
+                self.stream(stream, record, remaining)
+            }
+            "assistant" => self.assistant(event, record, remaining, close_unmatched),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn interrupt(&mut self) -> Vec<ReportOutput> {
         let mut record = ReportRecord::default();
         let mut edit = ClaudeEdit::default();
         self.close(&mut edit);
@@ -365,11 +400,11 @@ impl ClaudeReports {
     }
 }
 
-pub(in crate::providers) fn message_id(message: &Value) -> Option<&str> {
-    message["id"].as_str().filter(|id| !id.is_empty())
+fn message_id(message: &Value) -> Option<&str> {
+    message.str_at("id").filter(|id| !id.is_empty())
 }
 
-pub(in crate::providers) enum ReportAdapter {
+pub(super) enum ReportAdapter {
     Claude(Box<ClaudeReports>),
     Codex(Box<ReportParser>),
 }
@@ -382,7 +417,7 @@ pub(crate) struct ReportRecord {
 }
 
 impl Decoder {
-    pub(in crate::providers) fn capped_claude_answer(
+    pub(super) fn capped_claude_answer(
         &mut self,
         kind: &str,
         event: &Map<String, Value>,
@@ -399,22 +434,16 @@ impl Decoder {
             }
             return Ok(());
         }
-        if event.get("error").is_some_and(|error| !error.is_null()) {
+        // A capped answer leaves out the CLI's own synthetic messages.
+        let synthetic = kind == "assistant"
+            && event.get("message").is_none_or(|message| message["model"] == "<synthetic>");
+        if synthetic {
             return Ok(());
         }
-        match kind {
-            "stream_event" if let Some(stream) = event.get("event").and_then(Value::as_object) => {
-                answer.stream(stream, record, remaining)?;
-            }
-            "assistant" if event.get("message").is_some_and(|message| message["model"] != "<synthetic>") => {
-                answer.assistant(event, record, remaining, true)?;
-            }
-            _ => {}
-        }
-        Ok(())
+        answer.native_record(kind, event, record, remaining, true)
     }
 
-    pub(in crate::providers) fn report_event(
+    pub(super) fn report_event(
         &mut self,
         kind: &str,
         event: &Map<String, Value>,
@@ -447,16 +476,8 @@ impl Decoder {
                     }
                     return Ok(None);
                 }
-                if !self.terminal && event.get("error").is_none_or(Value::is_null) {
-                    match kind {
-                        "stream_event"
-                            if let Some(stream) = event.get("event").and_then(Value::as_object) =>
-                        {
-                            claude.stream(stream, record, remaining)?
-                        }
-                        "assistant" => claude.assistant(event, record, remaining, false)?,
-                        _ => {}
-                    }
+                if !self.terminal {
+                    claude.native_record(kind, event, record, remaining, false)?;
                 }
                 Ok(decoded.filter(|(kind, _)| *kind != EventKind::AnswerDelta))
             }
@@ -464,13 +485,12 @@ impl Decoder {
                 let bytes = event
                     .get("item")
                     .filter(|item| kind == "item.completed" && item["type"] == "agent_message")
-                    .and_then(|item| item["text"].as_str())
+                    .and_then(|item| item.str_at("text"))
                     .map_or(0, str::len);
                 check_answer_bytes(bytes, remaining)?;
                 let decoded = if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
                     // CodexAuthority already checked the ID, scope and completion.
-                    let id = event["item"]["id"]
-                        .as_str()
+                    let id = event["item"].str_at("id")
                         .expect("checked assistant item ID");
                     let block = BlockId {
                         message: id.to_owned(),
