@@ -58,7 +58,7 @@ pub enum Inbound {
     Eof,
 }
 
-pub(super) fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
+fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
     let id = frame.get(key)?.as_str()?.to_owned();
     let provider = Provider::parse(frame.get("provider")?.as_str()?)?;
     is_wire_id(&id).then_some(RunIdentity {
@@ -77,7 +77,7 @@ const AUTH_IDENTITY: &[Field] = &[
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
 const TRUST_IDENTITY: &[Field] = &[plain("operation_id"), plain("provider")];
 
-pub(in crate::wire) const WINDOW: &[Field] = &[plain("frames"), plain("bytes")];
+const WINDOW: &[Field] = &[plain("frames"), plain("bytes")];
 
 /// Parse one SDK frame. `first` selects which frame types are in order.
 ///
