@@ -5,8 +5,8 @@ use super::*;
 use crate::base::failure::{Error, Failure, Result};
 use crate::system::platform::TemporaryDirectory;
 use std::ffi::OsString;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use tokio::time::Instant;
 
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -53,7 +53,7 @@ async fn read_to_end(mut output: ChildOutput) -> Result<()> {
 
 #[tokio::test]
 async fn an_observed_helper_counts_as_settled_when_it_never_started() {
-    let helper = Helper::new(serde_json::json!([{"exit":0}]));
+    let helper = Helper::new(serde_json::json!([{"touch":"started"}, {"exit":0}]));
     let (handle, stop) = stop_channel();
     handle.request(StopReason::Cancel);
     let (result, settled) = with_observed_child(helper.spec(), &stop, Instant::now() + PATIENCE, |_, _| async {
@@ -62,6 +62,7 @@ async fn an_observed_helper_counts_as_settled_when_it_never_started() {
     .await;
     assert_eq!(code(result.unwrap_err()), "cancelled");
     assert!(settled);
+    assert!(!helper.directory.path().join("started").exists());
 }
 
 #[tokio::test]
@@ -181,11 +182,11 @@ async fn a_one_turn_verdict_judges_stop_settlement_and_exit_status_in_order() {
 async fn a_spawn_gate_is_asked_on_the_spawner_and_can_refuse() {
     for refuse in [true, false] {
         let helper = Helper::new(serde_json::json!([{"touch":"started"}, {"exit":0}]));
-        let asked = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&asked);
         let gate: InputGate = Box::new(move || {
             assert_eq!(std::thread::current().name(), Some("spawner"));
-            seen.store(true, Ordering::SeqCst);
+            seen.fetch_add(1, Ordering::SeqCst);
             if refuse {
                 Err(Failure::new("usage_unavailable", "Synthetic proof expired."))
             } else {
@@ -211,7 +212,7 @@ async fn a_spawn_gate_is_asked_on_the_spawner_and_can_refuse() {
             Some(gate),
         )
         .await;
-        assert!(asked.load(Ordering::SeqCst));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(helper.directory.path().join("started").exists(), !refuse);
         match result {
             Ok(exit) => assert!(!refuse && exit.code == 0),
@@ -221,4 +222,86 @@ async fn a_spawn_gate_is_asked_on_the_spawner_and_can_refuse() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
+    let helper = Helper::new(serde_json::json!([{"touch":"started"}, {"exit":0}]));
+    let (_handle, stop) = stop_channel();
+    let refusal = || Failure::new("usage_unavailable", "Synthetic proof expired.");
+    // The first gate holds the one spawner thread while the second start waits behind it.
+    let hold = Arc::new(Barrier::new(2));
+    let held = Arc::clone(&hold);
+    let blocker: InputGate = Box::new(move || {
+        held.wait();
+        Err(refusal())
+    });
+    let expired = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&expired);
+    let gate: InputGate = Box::new(move || {
+        if seen.load(Ordering::SeqCst) {
+            Err(refusal())
+        } else {
+            Ok(())
+        }
+    });
+    let deadline = Instant::now() + PATIENCE;
+    let first = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(blocker));
+    let queued = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(gate));
+    tokio::pin!(first, queued);
+    // One poll sends each request; the barrier keeps both unanswered.
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the first start is held"),
+        _ = &mut queued => panic!("the queued start is not served yet"),
+        () = std::future::ready(()) => {}
+    }
+    expired.store(true, Ordering::SeqCst);
+    hold.wait();
+    assert!(first.await.is_err());
+    let failure = queued.await.err().expect("the expired check refuses the start");
+    assert!(!failure.child_may_have_started);
+    assert_eq!(code(failure.error), "usage_unavailable");
+    assert!(!helper.directory.path().join("started").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
+    start_test_spawner();
+    let directory = TemporaryDirectory::for_test();
+    let path = |name: &str| directory.path().join(name);
+    // The leader has to be gone before the drop, which would otherwise end its group.
+    let script = r#"
+        (
+            while :; do case "$(ps -o stat= -p $$)" in ''|Z*) break;; esac; sleep 0.01; done
+            : > leader_gone
+            while [ ! -e go ]; do sleep 0.01; done
+            echo late >&2 && : > wrote
+        ) </dev/null >/dev/null &
+    "#;
+    let spec = Spec {
+        argv: ["/bin/sh", "-c", script].map(OsString::from).to_vec(),
+        cwd: directory.path().to_owned(),
+        env: vec![],
+        label: "session",
+    };
+    let appears = async |name: &str| {
+        let until = Instant::now() + PATIENCE;
+        while !path(name).exists() {
+            assert!(Instant::now() < until, "{name} did not appear");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (_handle, stop) = stop_channel();
+    let abandoned = with_auth_child(spec, &stop, Instant::now() + PATIENCE, |input, output| async move {
+        let _pipes = (input, output);
+        std::future::pending::<Result<()>>().await
+    });
+    tokio::select! {
+        result = abandoned => panic!("the exchange never ends: {result:?}"),
+        () = appears("leader_gone") => {}
+    }
+    std::fs::write(path("go"), b"").unwrap();
+    appears("wrote").await;
 }
