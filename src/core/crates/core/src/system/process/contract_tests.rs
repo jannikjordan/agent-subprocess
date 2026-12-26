@@ -6,7 +6,7 @@ use crate::base::failure::{Error, Failure, Result};
 use crate::system::platform::TemporaryDirectory;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, mpsc};
 use tokio::time::Instant;
 
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -230,10 +230,11 @@ async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
     let (_handle, stop) = stop_channel();
     let refusal = || Failure::new("usage_unavailable", "Synthetic proof expired.");
     // The first gate holds the one spawner thread while the second start waits behind it.
-    let hold = Arc::new(Barrier::new(2));
-    let held = Arc::clone(&hold);
+    let (release, held) = mpsc::channel::<()>();
     let blocker: InputGate = Box::new(move || {
-        held.wait();
+        assert_eq!(std::thread::current().name(), Some("spawner"));
+        // A failed test drops `release`, so the shared spawner never stays held.
+        let _ = held.recv_timeout(PATIENCE);
         Err(refusal())
     });
     let expired = Arc::new(AtomicBool::new(false));
@@ -249,7 +250,7 @@ async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
     let first = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(blocker));
     let queued = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(gate));
     tokio::pin!(first, queued);
-    // One poll sends each request; the barrier keeps both unanswered.
+    // One poll sends each request; the held gate keeps both unanswered.
     tokio::select! {
         biased;
         _ = &mut first => panic!("the first start is held"),
@@ -257,7 +258,7 @@ async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
         () = std::future::ready(()) => {}
     }
     expired.store(true, Ordering::SeqCst);
-    hold.wait();
+    release.send(()).unwrap();
     assert!(first.await.is_err());
     let failure = queued.await.err().expect("the expired check refuses the start");
     assert!(!failure.child_may_have_started);
@@ -272,12 +273,19 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
     let directory = TemporaryDirectory::for_test();
     let path = |name: &str| directory.path().join(name);
     // The leader has to be gone before the drop, which would otherwise end its group.
+    // Both loops give up on their own, so a failed test leaves no process behind.
+    // The late write is far more than a pipe holds: it needs a live reader.
     let script = r#"
         (
-            while :; do case "$(ps -o stat= -p $$)" in ''|Z*) break;; esac; sleep 0.01; done
+            n=0
+            while :; do
+                case "$(ps -o stat= -p $$)" in ''|Z*) break;; esac
+                n=$((n+1)); [ $n -lt 3000 ] || exit 1; sleep 0.01
+            done
             : > leader_gone
-            while [ ! -e go ]; do sleep 0.01; done
-            echo late >&2 && : > wrote
+            n=0
+            while [ ! -e go ]; do n=$((n+1)); [ $n -lt 3000 ] || exit 1; sleep 0.01; done
+            dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null && : > wrote
         ) </dev/null >/dev/null &
     "#;
     let spec = Spec {
@@ -293,14 +301,22 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
+    // No test here turns orphan adoption on, so no other test's sweep reaps the descendant.
+    #[cfg(target_os = "linux")]
+    assert!(!sys::orphan_adoption_available());
     let (_handle, stop) = stop_channel();
+    let (entered, exchange_entered) = tokio::sync::oneshot::channel();
     let abandoned = with_auth_child(spec, &stop, Instant::now() + PATIENCE, |input, output| async move {
         let _pipes = (input, output);
+        entered.send(()).unwrap();
         std::future::pending::<Result<()>>().await
     });
     tokio::select! {
         result = abandoned => panic!("the exchange never ends: {result:?}"),
-        () = appears("leader_gone") => {}
+        () = async {
+            exchange_entered.await.unwrap();
+            appears("leader_gone").await;
+        } => {}
     }
     std::fs::write(path("go"), b"").unwrap();
     appears("wrote").await;
