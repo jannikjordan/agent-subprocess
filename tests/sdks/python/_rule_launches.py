@@ -37,8 +37,11 @@ _IMAGE_CASE = Path(__file__).parents[2] / "conformance/cases/errors/native_tools
 _UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _CLIENT_VERSION = re.compile(r'("agent_subprocess", "version": )"[^"]*"')
 # The core's own scratch folders, named after its process.
-_CORE_TEMP = re.compile(r"""[^"'=]*provider-cli-([a-z]+)-\d+-[0-9a-f]+-\d+""")
-_LONG = re.compile(r"(x{200,}|\\u0001{200,})")
+# The lookbehind starts a match only at the head of a path: without it a long
+# prompt is scanned once per character.
+_CORE_TEMP = re.compile(r"""(?<![^"'=])[^"'=]*provider-cli-([a-z]+)-\d+-[0-9a-f]+-\d+""")
+# A run of `A` is how an image of zero bytes looks in base64.
+_LONG = re.compile(r"(x{200,}|A{200,}|\\u0001{200,})")
 _APP_ID = "00000000-0000-4000-8000-000000000001"
 # What Claude calls each approval mode in its report.
 _CLAUDE_MODES = {"ask": "manual", "plan": "plan", "accept_edits": "acceptEdits", "auto_review": "auto",

@@ -52,6 +52,27 @@ def value(spec, workspace: str):
     if kind == "$image":
         image = bytes(spec["$bytes"]) if "$bytes" in spec else _IMAGE
         return Prompt.text(value(content, workspace), images=[ImageInput.from_bytes(image)] * spec.get("$count", 1))
+    if kind == "$lazy_images":
+        # No length to check ahead, so the count is found while iterating.
+        return Prompt.text("x", images=(ImageInput.from_bytes(_IMAGE) for _ in range(content)))
+    if kind == "$raw_images":
+        return Prompt.text("x", images=content)
+    if kind == "$image_path":
+        return ImageInput.from_path(content)
+    if kind == "$prompt_file":
+        path = Path(workspace) / f"prompt-{content}.txt"
+        if content is not None:
+            path.write_bytes(b"x" * content)
+        return Prompt.from_file(path)
+    if kind == "$report_spec":
+        return ReportSpec(content)
+    if kind == "$report_fields":
+        return ReportSpec((ReportType("done", content),))
+    if kind == "$raw_servers":
+        return AppToolsServers(content)
+    if kind == "$tool_servers":
+        server = {"allowed_tools": {"$tuple": ["ping"]}}
+        return AppToolsServers({"one": _app(server, workspace)}, native_tools=content)
     if kind == "$names":
         return tuple(f"name_{number}" for number in range(content))
     if kind == "$tags":
@@ -150,6 +171,11 @@ def scenario(provider: str, cli: dict) -> dict:
     return result
 
 
+def observations_name(observe: str, provider: str) -> str:
+    """The observations file of one provider's fake under one override pair."""
+    return f"{observe}.{provider}.observations.jsonl"
+
+
 def executables(root: Path, fake: Path, cli: dict | None, observe: str) -> dict:
     """The override pair for one CLI variant; a missing variant names no file."""
     result = {}
@@ -158,6 +184,8 @@ def executables(root: Path, fake: Path, cli: dict | None, observe: str) -> dict:
             result[provider] = str(root / f"absent-{provider}")
             continue
         path = root / f"{observe}.{provider}.json"
-        write_scenario(path, scenario(provider, cli), f"{observe}.observations.jsonl")
+        # A file of its own: probes of both providers run at once, and on Windows the
+        # fake CLI cannot open observations another fake is replacing.
+        write_scenario(path, scenario(provider, cli), observations_name(observe, provider))
         result[provider] = (str(fake), str(path))
     return result

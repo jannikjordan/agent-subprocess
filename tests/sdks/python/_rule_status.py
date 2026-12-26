@@ -42,7 +42,21 @@ class StatusQueries:
                 key = f"{info.provider}/{inventory}"
                 result[key] = self._queries(info, inventory)
                 result[key]["info"] = {"": self.outcomes.number(reduce(self, info))}
+        result["listing"] = {"bad": await self._listing()}
         return result
+
+    async def _listing(self) -> dict:
+        """The refusals of `list_providers` and of a client's overrides."""
+        found = {}
+        for index, chosen in enumerate(CASES["listing"]):
+            options = dict(chosen)
+            try:
+                client = Client(executables=options.pop("executables", None))
+                answer = [reduce(self, info) for info in await client.list_providers(**options)]
+            except Exception as error:
+                answer = self.failure(error)
+            found[str(index)] = self.outcomes.number(answer)
+        return found
 
     def _queries(self, info, inventory: str) -> dict:
         grouped = {}

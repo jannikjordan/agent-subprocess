@@ -10,7 +10,7 @@ import json
 
 from _rule_facts import _HELLO, _OBSERVED, _READ, _RUN_ID
 from _rule_public import reduce
-from _rule_values import CASES, request_fields
+from _rule_values import CASES, PROVIDERS, request_fields
 from agent_subprocess import RunRequest, SessionRequest
 from agent_subprocess._session_events import ApprovalRequest, SessionError
 
@@ -73,6 +73,22 @@ def approval_cases(recorder):
                         name = f"{operation}/{provider}/{policy}/{','.join(decisions)}/{reply}/{receipt}"
                         call = _asked(operation, fields, decisions, reply)
                         yield name, call, _script(operation, provider, decisions, receipt, bool(policy))
+    for provider in PROVIDERS:
+        fields = request_fields(provider, CASES["bases"]["run"]["plain"], {}, workspace)
+        yield f"run/{provider}/unforwarded", _reply_unasked(fields), [_PAUSE, _finished("run", provider)]
+
+
+def _reply_unasked(fields: dict):
+    """Reply on a run that forwards no approvals."""
+    async def call(client, core):
+        async with client.start(RunRequest(**fields)) as session:
+            try:
+                answered = await session.reply("a1", "allow")
+            except SessionError as error:
+                answered = error
+            return [answered, await session.wait()]
+
+    return call
 
 
 def _asked(operation: str, fields: dict, decisions: list, reply: str | None):

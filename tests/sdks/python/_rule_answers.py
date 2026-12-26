@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
 from _rule_status import StatusQueries
-from _rule_values import CASES, PROVIDERS, executables, pair_cases, request_fields, single_cases
+from _rule_values import CASES, PROVIDERS, executables, observations_name, pair_cases, request_fields, single_cases
 from _scenarios import open_observations, workspace_directory
 from test_conformance import confined_environment, discovery_problem
 from agent_subprocess import (
@@ -236,9 +236,6 @@ class Recorder(StatusQueries):
         finally:
             self._slots.put_nowait(slot)
 
-    def _observed(self, slot: str) -> Path:
-        return self.root / f"{slot}.observations.jsonl"
-
     async def _observed_case(self, slot: str, answer: list) -> list:
         """The answer of the last case and how often it invoked a CLI.
 
@@ -246,12 +243,15 @@ class Recorder(StatusQueries):
         got another frame than its dialogue scripts, what followed says nothing about
         the SDK: every setting had passed, and only that is recorded."""
         await settle()
-        try:
-            with open_observations(self._observed(slot)) as log:
-                entries = [json.loads(line) for line in log]
-        except FileNotFoundError:
-            return [*answer, 0]
-        self._observed(slot).unlink()
+        entries = []
+        for provider in PROVIDERS:
+            observed = self.root / observations_name(slot, provider)
+            try:
+                with open_observations(observed) as log:
+                    entries += [json.loads(line) for line in log]
+            except FileNotFoundError:
+                continue
+            observed.unlink()
         if any(entry.get("assertion_failed", "").startswith(_OTHER_FRAME) for entry in entries):
             answer = ["provider dialogue not scripted"]
         return [*answer, sum("argv" in entry for entry in entries)]
