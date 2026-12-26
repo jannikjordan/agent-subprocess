@@ -1,7 +1,28 @@
 //! The record handler of a run and what it collects.
 
-use super::*;
+use crate::account::auth::{AuthSource, Window};
+use crate::base::exact_json::Payload;
+use crate::base::failure::Failure;
+use crate::base::schema_subset::{Schema, ValidationBudget, ValidationError};
+use crate::providers::{Decoder, EventKind, Provider, codex_app_server};
+use crate::run::artifacts::Staging;
+use crate::run::reports::Output as ReportOutput;
+use crate::system::claims::Claim;
+use crate::system::platform::schema_file::PrivateFile;
+use crate::system::process::{Reply, Stop, check_deadline};
+use crate::wire::protocol::{RunEvent, Writer};
+use serde_json::value::RawValue;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
 use super::verdict::{FailureOrder, missing_terminal, settle_provider};
+use super::{MAX_ANSWER_BYTES, check_answer_bytes};
+#[cfg(test)]
+use super::{
+    BEFORE_OUTPUT_VALIDATION, OBSERVE_SCHEMA_EXIT, OBSERVE_VALIDATION, ValidationHook,
+    ValidationObservation,
+};
 
 /// State shared by a run's record handler.
 pub(super) struct RunState<'a> {

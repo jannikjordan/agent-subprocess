@@ -1,6 +1,16 @@
 //! Which CLI an operation runs.
 
-use super::*;
+use crate::base::failure::{Error, Failure, Result};
+use crate::install::compat::{HelpCache, Installation};
+use crate::install::discovery;
+use crate::providers::{Launch, Provider};
+use crate::system::platform::{self, Platform};
+use crate::system::process::{Stop, command};
+use std::path::Path;
+use tokio::time::Instant;
+
+#[cfg(test)]
+use super::TEST_DISCOVERY_CANDIDATES;
 
 pub(crate) fn check_platform() -> std::result::Result<Platform, Failure> {
     platform::current().ok_or_else(|| {
