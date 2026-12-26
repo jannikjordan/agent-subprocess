@@ -4,7 +4,7 @@
 //! CLI control channel. It verifies the inventory before it releases the prompt.
 
 mod calls;
-mod config;
+pub(crate) mod config;
 mod fence;
 mod guard;
 mod launch;
@@ -99,9 +99,9 @@ fn max_ignored() -> u32 {
 const SERVER: &str = "app";
 pub(crate) const MULTI_SERVER: &str = "app_tools_multi_server";
 pub(crate) const SYSTEM_PROMPT: &str = "app_tools_system_prompt";
-const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 /// Bounds the app command line and the tool list in Claude's arguments.
-const MAX_LAUNCH_BYTES: usize = 8192;
+pub(crate) const MAX_LAUNCH_BYTES: usize = 8192;
 /// JSON can spell one byte with six. Any config within the launch limit fits.
 const MAX_CONFIG_BYTES: usize = 8 * MAX_LAUNCH_BYTES;
 

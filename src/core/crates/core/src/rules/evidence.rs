@@ -5,6 +5,7 @@
 //! that pair passed. A provider without a passing row gets
 //! `unsupported_setting` before anything launches.
 
+use crate::base::failure::Failure;
 use crate::base::hooks;
 use crate::system::platform::Platform;
 use crate::providers::{Permission, Provider, Session};
@@ -231,6 +232,42 @@ impl RunOptIn {
 tokio::task_local! {
     /// The routes a test enables for every run opt-in.
     pub(crate) static TEST_RUN_ROUTES: Vec<RunRoute>;
+}
+
+/// Refuse run features without evidence on the route of `mode`.
+pub(crate) fn run_feature_refusal(
+    mode: crate::rules::run_rules::RunMode<'_>,
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+) -> Option<Failure> {
+    crate::rules::run_rules::refusal(mode, &|feature, target| {
+        let opt_in = RunOptIn::ALL
+            .into_iter()
+            .find(|entry| entry.name() == feature)
+            .unwrap();
+        let permission = match target.permissions {
+            "prompt_only" => Permission::PromptOnly,
+            "workspace_read" => Permission::WorkspaceRead,
+            "user_cli" => {
+                return feature == "answer_deltas"
+                    && target.retention == "ephemeral"
+                    && configured_deltas(provider, platform);
+            }
+            _ => unreachable!("generated permissions"),
+        };
+        let session = match target.retention {
+            "ephemeral" => Session::Ephemeral,
+            "persistent" => Session::Persistent,
+            "resume" => Session::Resume(""),
+            _ => unreachable!("generated retention"),
+        };
+        supports_route(
+            opt_in,
+            RunRoute::new(provider, platform, permission, session),
+            executable,
+        )
+    })
 }
 
 /// Use the same evidence for inventory and inference of a run opt-in.

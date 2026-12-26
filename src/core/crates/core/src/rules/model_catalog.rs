@@ -258,6 +258,14 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
         .collect()
 }
 
+/// Whether a model the app wrote names a Codex family instead of a model ID.
+pub(crate) fn names_family(provider: Provider, literal: bool, model: &str) -> bool {
+    provider == Provider::Codex
+        && !literal
+        && !model.is_empty()
+        && model.bytes().all(|byte| byte.is_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

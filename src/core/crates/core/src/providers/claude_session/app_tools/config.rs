@@ -31,22 +31,20 @@ impl SystemPrompt {
             })
             .map(|text| Self(text.to_owned()))
             .ok_or_else(|| {
-                Failure::invalid_request(
-                    "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
-                )
+                Failure::invalid_request(crate::rules::run_rules::table::CHECK_SYSTEM_PROMPT)
             })
     }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ServerConfig {
-    pub(super) command: String,
+pub(crate) struct ServerConfig {
+    pub(crate) command: String,
     #[serde(default)]
-    pub(super) args: Vec<String>,
-    pub(super) allowed_tools: Vec<String>,
+    pub(crate) args: Vec<String>,
+    pub(crate) allowed_tools: Vec<String>,
     #[serde(default)]
-    pub(super) native_tools: Vec<String>,
+    pub(crate) native_tools: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,7 +60,8 @@ impl ServerConfig {
         self.allowed_tools.iter().any(|allowed| allowed == name)
     }
 
-    fn valid(&self) -> bool {
+    /// The command, arguments and tool names of one server are well formed.
+    pub(crate) fn valid(&self) -> bool {
         Path::new(&self.command).is_absolute()
             && self.args.len() <= 64
             && std::iter::once(&self.command)
@@ -114,7 +113,7 @@ pub(super) fn qualified(server: &str, tool: &str) -> String {
     format!("mcp__{server}__{tool}")
 }
 
-fn server_name(name: &str) -> bool {
+pub(crate) fn server_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
         && !crate::rules::run_rules::table::APP_SERVER_RESERVED_NAMES.contains(&name)
         && name.split(['-', '_']).all(|word| {
@@ -168,9 +167,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             .get("answer_deltas")
             .is_some_and(|deltas| deltas != false)
     {
-        return Err(Failure::unsupported(
-            "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.",
-        ));
+        return Err(Failure::unsupported(crate::rules::run_rules::table::CHECK_APP_TOOLS_SHAPE));
     }
     server_config(frame).map(Some)
 }
@@ -229,18 +226,14 @@ fn outside_profile(frame: &Map<String, Value>) -> std::result::Result<Option<Con
 
 pub(super) fn require_claude(provider: Option<Provider>) -> std::result::Result<(), Failure> {
     if provider != Some(Provider::Claude) {
-        return Err(Failure::unsupported(
-            "The app_tools permission profile is available only with Claude.",
-        ));
+        return Err(Failure::unsupported(crate::rules::run_rules::table::CHECK_APP_TOOLS_PROVIDER));
     }
     Ok(())
 }
 
 fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Failure> {
     let bad_config = || {
-        Failure::invalid_request(
-            "Supply a valid app_tools config with an absolute command and distinct app tool names.",
-        )
+        Failure::invalid_request(crate::rules::run_rules::table::CHECK_APP_CONFIG)
     };
     let raw = frame
         .get("app_tools")
@@ -280,31 +273,13 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
     if !config.servers.iter().all(|(_, server)| server.valid()) {
         return Err(bad_config());
     }
-    if !config
-        .native_tools
-        .iter()
-        .all(|name| CLAUDE_READ_TOOLS.contains(&name.as_str()))
-        || !distinct(&config.native_tools)
-    {
-        return Err(Failure::unsupported(
-            "Claude app_tools native tools must be distinct names from Read, Grep and Glob.",
-        ));
+    if !native_names_ok(&config.native_tools) {
+        return Err(Failure::unsupported(crate::rules::run_rules::table::CHECK_APP_NATIVE_TOOLS));
     }
     let launch_bytes = config
         .servers
         .iter()
-        .map(|(name, server)| {
-            let tool_bytes: usize = server.allowed_tools.iter().map(String::len).sum();
-            let launch_bytes =
-                server.command.len() + server.args.iter().map(String::len).sum::<usize>();
-            launch_bytes
-                + tool_bytes
-                + if config.named {
-                    name.len() * (1 + server.allowed_tools.len())
-                } else {
-                    0
-                }
-        })
+        .map(|(name, server)| launch_bytes(config.named.then_some(name), server))
         .sum::<usize>();
     if launch_bytes > MAX_LAUNCH_BYTES {
         return Err(bad_config());
@@ -314,6 +289,21 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
         .map(SystemPrompt::parse)
         .transpose()?;
     Ok(config)
+}
+
+/// The run-wide read allowlist holds distinct names Claude offers.
+pub(crate) fn native_names_ok(names: &[String]) -> bool {
+    names.iter().all(|name| CLAUDE_READ_TOOLS.contains(&name.as_str())) && distinct(names)
+}
+
+/// What one server adds to the command line; a named one repeats its name.
+pub(crate) fn launch_bytes(name: Option<&String>, server: &ServerConfig) -> usize {
+    let text: usize = std::iter::once(&server.command)
+        .chain(&server.args)
+        .chain(&server.allowed_tools)
+        .map(String::len)
+        .sum();
+    text + name.map_or(0, |name| name.len() * (1 + server.allowed_tools.len()))
 }
 
 fn distinct(items: &[String]) -> bool {

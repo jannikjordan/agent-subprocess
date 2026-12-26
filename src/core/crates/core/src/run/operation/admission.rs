@@ -2,6 +2,7 @@
 //! guard of the frame, the installed CLI, the signed-in subscription and the
 //! usage check. `Admitted` and `Cleared` are the proofs the later steps take.
 
+use crate::rules::shape::Shape;
 use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, usage_launches};
 use crate::account::auth::guard::{claude_state, preflight};
 use crate::base::failure::{Failure, Result};
@@ -291,7 +292,7 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     // Codex image generation takes images as templates.
     let templates = request.provider == Provider::Codex
         && request.artifact_dir.is_some() && !request.native_web_search;
-    let shape = if templates { Guard::fresh_restricted(request) } else { Guard::eligible(request) };
+    let shape = if templates { Shape::from(request).fresh_restricted() } else { Guard::eligible(request) };
     if !selectable || !shape {
         return Err(image_input::unsupported().into());
     }
