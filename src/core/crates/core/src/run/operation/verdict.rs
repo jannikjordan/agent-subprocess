@@ -1,8 +1,50 @@
 //! What a provider's end means for the run.
 
-use super::*;
+use crate::base::failure::{Failure, Result};
+use crate::providers::{Decoder, codex_app_server};
+use crate::system::process::Exit;
 
-pub(super) fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::system::process::Exit) -> std::result::Result<(), Failure> {
+use super::record::RunState;
+use super::{Run, is_python_space};
+
+/// Judge a CLI that got the prompt as its whole input.
+pub(super) async fn plain_verdict(run: Run<'_>, exit: Exit, state: &mut RunState<'_>) -> Result<()> {
+    let Run { request, stop, deadline, .. } = run;
+    let decoder = &state.decoder;
+    if let Some(schema) = &mut state.schema {
+        state.structured_output = Some(
+            schema
+                .settle(request.provider, decoder, exit, stop, deadline)
+                .await?,
+        );
+        return Ok(());
+    }
+    // A terminal result decoded within the budget stands, however the
+    // drain ended on legacy routes. A monitored run needs complete output
+    // because a later record can still report a forbidden tool.
+    if let Some(failure) = exit.incomplete()
+        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
+    {
+        return Err(failure.into());
+    }
+    if decoder.turn_cutoff {
+        return Err(if exit.code == 1 {
+            Failure::new("limit_turns", "Claude reached the requested turn limit.")
+        } else {
+            Failure::protocol("Claude reported a turn cutoff with an unexpected exit status.")
+        }.into());
+    }
+    settle_provider(
+        decoder,
+        &exit,
+        None,
+        usable_run_answer(decoder),
+        FailureOrder::Plain,
+    )?;
+    Ok(())
+}
+
+pub(super) fn image_run_result(decoder: &Decoder, released: bool, exit: &Exit) -> std::result::Result<(), Failure> {
     let answer = if !released {
         Err(exit.incomplete().unwrap_or_else(|| ended_before_release(exit.code)))
     } else if let Some(failure) = exit.incomplete() {
@@ -17,7 +59,7 @@ pub(super) fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::
 pub(super) fn generation_run_result(
     decoder: &Decoder,
     released: bool,
-    exit: &crate::system::process::Exit,
+    exit: &Exit,
 ) -> std::result::Result<(), Failure> {
     if let Some(failure) = exit.incomplete() {
         return Err(failure);
@@ -47,7 +89,7 @@ pub(super) fn generation_unavailable(failure: Failure) -> Failure {
     )
 }
 
-pub(super) fn ended_before_release(code: i32) -> Failure {
+fn ended_before_release(code: i32) -> Failure {
     if code == 0 {
         return missing_terminal();
     }
@@ -74,7 +116,7 @@ pub(super) enum FailureOrder {
 
 pub(super) fn settle_provider(
     decoder: &Decoder,
-    exit: &crate::system::process::Exit,
+    exit: &Exit,
     terminal_problem: Option<Failure>,
     answer: std::result::Result<(), Failure>,
     order: FailureOrder,
@@ -113,7 +155,7 @@ pub(super) fn missing_terminal() -> Failure {
     Failure::protocol("The CLI exited without a usable terminal answer.")
 }
 
-pub(super) fn unsuccessful_exit() -> Failure {
+fn unsuccessful_exit() -> Failure {
     Failure::new(
         "provider_error",
         "The CLI exited unsuccessfully after its terminal event.",

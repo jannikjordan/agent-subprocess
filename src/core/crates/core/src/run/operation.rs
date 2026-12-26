@@ -1,8 +1,8 @@
 //! The two operations: one provider run and one provider inventory.
 
 use crate::run::artifacts::{Artifact, Staging};
-use crate::account::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
-use crate::system::claims::{Claim, Store};
+use crate::account::auth::{AuthSource, Window, account_launch, check_account, usage_launches};
+use crate::system::claims::Claim;
 use crate::install::compat::{HelpCache, Installation};
 use crate::install::discovery;
 #[cfg(test)]
@@ -10,21 +10,20 @@ use crate::rules::evidence::Retention;
 use crate::rules::evidence::{self, RunOptIn, RunRoute};
 use crate::base::exact_json::Payload;
 use crate::base::failure::{Error, Failure, Result, os_failure};
-use crate::run::image_input::{self, validator};
-use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute};
-use crate::system::platform::schema_file::{PrivateFile, SCHEMA_FILE, profile_directory::ProfileDirectory};
+use crate::run::image_input;
+use crate::system::platform::schema_file::{PrivateFile, profile_directory::ProfileDirectory};
 use crate::system::platform::{self, Platform};
 use crate::system::process::{
-    Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment,
+    Reply, Stop, StopReason, check_deadline, command, restricted_environment,
 };
 #[cfg(test)]
 use crate::system::process::run_child;
 use crate::wire::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
 use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
-    claude_session, codex_app_server, codex_run_launch, config_path, run_launch, select_run,
+    Decoder, EventKind, Launch, Permission, Provider, Session, claude_launch,
+    claude_session, codex_app_server, codex_run_launch, config_path,
 };
-use crate::run::reports::{Output as ReportOutput, ReportSpec};
+use crate::run::reports::Output as ReportOutput;
 use crate::base::schema_subset::{Schema, ValidationBudget, ValidationError};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -49,21 +48,26 @@ mod record;
 mod request;
 mod verdict;
 
-use admission::*;
+use admission::new_admission;
 pub(crate) use select::*;
-use execute::*;
-use held::*;
+use execute::execute;
 pub use inventory::{ProviderInfo, finish_inventory, inventory, invalid_inventory};
 pub(crate) use inventory::provider_info_for;
 #[cfg(test)]
 use outcome::publish;
+#[cfg(test)]
+use crate::run::reports::ReportSpec;
+#[cfg(test)]
+use crate::system::process::Invocation;
+#[cfg(test)]
+use request::run_mode_refusal;
+#[cfg(test)]
+use verdict::{FailureOrder, generation_unavailable, settle_provider, usable_run_answer};
 pub(crate) use outcome::RunCleanup;
 pub use outcome::RunOutcome;
 use probe::*;
 use record::*;
 pub(crate) use request::configured_feature_refusal;
-use request::*;
-use verdict::*;
 
 const MAX_PROMPT_BYTES: usize = 1_048_576;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
@@ -98,6 +102,15 @@ struct ValidationObservation {
     calls: std::sync::atomic::AtomicUsize,
     drain_cut_off: std::sync::atomic::AtomicBool,
     finished: tokio::sync::Notify,
+}
+
+/// What every step of one run reads.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    request: &'a RunFrame,
+    stop: &'a Stop,
+    deadline: Instant,
+    cleanup: &'a RunCleanup<'a>,
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.
@@ -159,11 +172,12 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
     let cleanup = RunCleanup::new(writer, &request.run_id, request.provider, stop);
+    let run = Run { request: &request, stop, deadline, cleanup: &cleanup };
     let execution = async {
         check_deadline(deadline)?;
         let image_route = new_admission(&request)?;
         if request.provider != Provider::Claude {
-            return Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)).await;
+            return Box::pin(execute(run, &mut state, image_route)).await;
         }
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
@@ -175,7 +189,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             env.push((name.into(), value.into()));
         }
         crate::system::process::CHILD_ENVIRONMENT
-            .scope(env, Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)))
+            .scope(env, Box::pin(execute(run, &mut state, image_route)))
             .await
     };
     let outcome = if guarded {

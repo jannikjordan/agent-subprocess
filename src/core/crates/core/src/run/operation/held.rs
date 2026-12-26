@@ -1,95 +1,315 @@
-//! Turns whose prompt waits until the CLI is ready for it.
+//! Turns whose prompt waits until the CLI is ready for it: it has kept every
+//! image, or its usage passes the guard. Each takes the settled checks.
 
-use super::*;
+use crate::account::auth::AuthSource;
+use crate::account::auth::guard::probe_failed;
+use crate::base::failure::{Error, Failure, Result};
+use crate::providers::{Decoder, EventKind, Provider, Settings, claude_session, codex_app_server};
+use crate::run::artifacts::Staging;
+use crate::run::image_input::{self, validator};
+use crate::system::process::{
+    CHILD_ENVIRONMENT, Exit, Invocation, RecordMode, Reply, Stop, check_deadline, restricted_environment,
+};
+use crate::wire::protocol::RunEvent;
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tokio::time::Instant;
 
-/// A turn whose prompt waits until the CLI has kept every image.
-pub(super) enum HeldTurn {
-    Claude(claude_session::images::HeldTurn),
-    Codex(Box<codex_app_server::held::HeldTurn<codex_app_server::images::Images>>),
-    CodexGeneration(Box<codex_app_server::held::HeldTurn<codex_app_server::image_generation::Generation>>),
+use super::Run;
+use super::admission::{Gate, Readings};
+use super::record::RunState;
+use super::verdict::{FailureOrder, generation_run_result, image_run_result, settle_provider, usable_run_answer};
+
+/// What the run loop needs from a held turn.
+trait HeldPrompt: Send {
+    /// The input that opens the CLI, without the prompt.
+    fn start(&self) -> Vec<u8>;
+    fn records(&self) -> RecordMode;
+    /// Whether the prompt was sent.
+    fn released(&self) -> bool;
+    /// Give up on a turn that is still held. Returns whether the CLI has to stop.
+    fn expire(&mut self) -> bool;
+
+    /// The failure that explains why a child stopped with `code`.
+    fn limited(&self, _code: &str, _decoder: &Decoder, _stop: &Stop) -> Option<Failure> {
+        None
+    }
+
+    /// Whether an unsettled child of this turn is told as image cleanup.
+    fn image_cleanup(&self) -> bool {
+        true
+    }
+
+    /// Report a child that has not settled.
+    fn unsettled(&self, run: Run<'_>, decoder: &Decoder, primary: Option<&Failure>, exit: Option<&Exit>) {
+        if self.image_cleanup() {
+            let expired = primary.and_then(|failure| self.limited(failure.code, decoder, run.stop));
+            let classified = exit.and_then(|exit| image_run_result(decoder, self.released(), exit).err());
+            run.cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
+        }
+    }
 }
 
-impl HeldTurn {
-    pub(super) fn new(
-        plan: Option<String>,
-        settings: &Settings<'_>,
-        prompt: &str,
-        images: &[image_input::Image],
-        media: &[validator::Media],
-    ) -> std::result::Result<Self, Failure> {
-        Ok(match settings.provider {
-            Provider::Claude => Self::Claude(claude_session::images::HeldTurn::new(
-                prompt, images, media,
-            )),
-            Provider::Codex => Self::Codex(Box::new(codex_app_server::images::held_turn(
+impl HeldPrompt for claude_session::images::HeldTurn {
+    fn start(&self) -> Vec<u8> {
+        Self::start()
+    }
+
+    fn records(&self) -> RecordMode {
+        RecordMode::LongJson(self.record_limit())
+    }
+
+    fn released(&self) -> bool {
+        self.released()
+    }
+
+    fn expire(&mut self) -> bool {
+        self.expire()
+    }
+
+    /// The run decoder has the failure that kept the prompt back.
+    fn limited(&self, code: &str, decoder: &Decoder, stop: &Stop) -> Option<Failure> {
+        let failed = code == "cancelled" && self.failed() && !stop.is_set();
+        self.expiry_behind(code)
+            .or_else(|| failed.then(|| decoder.error.clone().or_else(|| decoder.hint.clone()))?)
+    }
+}
+
+/// Codex failures during the hold end the run at once.
+impl<R: codex_app_server::held::Route + Send> HeldPrompt for codex_app_server::held::HeldTurn<R> {
+    fn start(&self) -> Vec<u8> {
+        Self::start()
+    }
+
+    fn records(&self) -> RecordMode {
+        RecordMode::LongJson(self.route.record_limit())
+    }
+
+    fn released(&self) -> bool {
+        self.released()
+    }
+
+    fn expire(&mut self) -> bool {
+        self.expire()
+    }
+
+    fn limited(&self, code: &str, _: &Decoder, _: &Stop) -> Option<Failure> {
+        self.expiry_behind(code)
+    }
+
+    // The cleanup report belongs to image input; a generation run settles
+    // like any other run and then publishes nothing on a failure.
+    fn image_cleanup(&self) -> bool {
+        R::IMAGE_INPUT
+    }
+}
+
+impl HeldPrompt for claude_session::guarded::GuardedTurn {
+    fn start(&self) -> Vec<u8> {
+        Self::start()
+    }
+
+    fn records(&self) -> RecordMode {
+        RecordMode::StrictJson
+    }
+
+    fn released(&self) -> bool {
+        self.released()
+    }
+
+    fn expire(&mut self) -> bool {
+        Self::expire(self)
+    }
+
+    fn unsettled(&self, run: Run<'_>, _: &Decoder, primary: Option<&Failure>, _: Option<&Exit>) {
+        if !self.released() {
+            run.cleanup.probe_unsettled(primary.cloned().unwrap_or_else(probe_failed));
+        }
+    }
+}
+
+/// Run a held turn until it ends, and give up on it if the CLI never gets to
+/// the prompt. `record` handles one output record of the CLI.
+async fn run_held<H: HeldPrompt>(
+    run: Run<'_>,
+    held: &mut H,
+    (argv, cwd): (&[OsString], &Path),
+    state: &mut RunState<'_>,
+    on_started: Option<&mut dyn FnMut()>,
+    mut record: impl FnMut(&mut H, &[u8], &mut RunState<'_>) -> std::result::Result<Reply, Failure>,
+) -> Result<Exit> {
+    let Run { stop, deadline, .. } = run;
+    let invocation = Invocation {
+        argv,
+        cwd,
+        input: held.start(),
+        interactive: true,
+        records: held.records(),
+        label: hook_label!("run"),
+    };
+    let turn = Mutex::new((held, state));
+    let mut on_record = |line: &[u8]| {
+        let mut turn = turn.lock().unwrap();
+        let (held, state) = &mut *turn;
+        record(held, line, state)
+    };
+    let settle = |primary: Option<&Failure>, exit: Option<&Exit>| {
+        let turn = turn.lock().unwrap();
+        turn.0.unsettled(run, &turn.1.decoder, primary, exit);
+    };
+    let (hold, held_stop) = crate::system::process::stop_channel();
+    let child = Box::pin(crate::system::process::run_child_with_settlement(
+        invocation, &mut on_record, &held_stop, deadline, on_started, &settle,
+    ));
+    image_input::within_acceptance(child, || turn.lock().unwrap().0.expire(), hold, stop).await
+}
+
+/// The last check before a held prompt is written: no stop, no timeout, and
+/// readings that still pass the guard.
+fn admit_prompt(
+    gate: Option<Gate>,
+    readings: Readings,
+    stop: Stop,
+    deadline: Instant,
+) -> impl FnMut() -> std::result::Result<(), Failure> + Clone + Send + 'static {
+    move || {
+        if stop.is_set() {
+            return Err(Failure::cancelled());
+        }
+        check_deadline(deadline)?;
+        if let Some((guard, admission)) = &gate {
+            admission.admit(guard, &mut readings.lock().unwrap())?;
+        }
+        Ok(())
+    }
+}
+
+/// Run an image turn that holds its prompt until the CLI has kept every image.
+async fn run_image_turn<H: HeldPrompt>(
+    run: Run<'_>,
+    mut held: H,
+    command: (&[OsString], &Path),
+    readings: &Readings,
+    state: &mut RunState<'_>,
+    record: impl FnMut(&mut H, &[u8], &mut RunState<'_>) -> std::result::Result<Reply, Failure>,
+) -> (H, Result<Exit>) {
+    let writer = state.writer;
+    let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
+    let exit = run_held(run, &mut held, command, state, Some(&mut started), record).await;
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    let exit = exit.map_err(|error| {
+        error.code().and_then(|code| held.limited(code, &state.decoder, run.stop)).map_or(error, Into::into)
+    });
+    (held, exit)
+}
+
+/// Send a prompt with images, to Claude in the task folder or to Codex in the
+/// private folder, so that Codex learns no workspace path.
+pub(super) async fn send_images(
+    run: Run<'_>,
+    (plan, settings, media): (Option<String>, &Settings<'_>, &[validator::Media]),
+    argv: &[OsString],
+    (cwd, probe): (&Path, &Path),
+    (gate, readings): (Option<Gate>, Readings),
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let Run { request, stop, deadline, .. } = run;
+    let admit = admit_prompt(gate, Arc::clone(&readings), stop.clone(), deadline);
+    let prompt = &request.prompt;
+    let (released, exit) = match settings.provider {
+        Provider::Claude => {
+            let held = claude_session::images::HeldTurn::new(prompt, &request.images, media);
+            let (held, exit) = run_image_turn(run, held, (argv, cwd), &readings, state, |held, line, state| {
+                held.record(line, stop, deadline, admit.clone(), |line| state.record(line))
+            }).await;
+            (held.released(), exit)
+        }
+        Provider::Codex => {
+            let held = codex_app_server::images::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
-                (settings.model, settings.effort), prompt, images, media,
-            ))),
-        })
-    }
-
-    pub(super) fn start(&self) -> Vec<u8> {
-        match self {
-            Self::Claude(_) => claude_session::images::HeldTurn::start(),
-            Self::Codex(_) => codex_app_server::held::HeldTurn::<codex_app_server::images::Images>::start(),
-            Self::CodexGeneration(_) => codex_app_server::held::HeldTurn::<
-                codex_app_server::image_generation::Generation,
-            >::start(),
+                (settings.model, settings.effort), prompt, &request.images, media,
+            );
+            let (held, exit) = run_image_turn(run, held, (argv, probe), &readings, state, |held, line, state| {
+                held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
+            }).await;
+            (held.released(), exit)
         }
-    }
+    };
+    image_run_result(&state.decoder, released, &exit?).map_err(Into::into)
+}
 
-    pub(super) fn record_limit(&self) -> usize {
-        match self {
-            Self::Claude(held) => held.record_limit(),
-            Self::Codex(_) => codex_app_server::images::RECORD_LIMIT,
-            Self::CodexGeneration(held) => held.route.record_limit(),
-        }
+/// Send an image generation prompt and check the images it staged.
+pub(super) async fn send_generation(
+    run: Run<'_>,
+    held: codex_app_server::held::HeldTurn<codex_app_server::image_generation::Generation>,
+    argv: &[OsString],
+    probe: &Path,
+    (gate, readings): (Option<Gate>, Readings),
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let Run { stop, deadline, .. } = run;
+    let admit = admit_prompt(gate, Arc::clone(&readings), stop.clone(), deadline);
+    let (mut held, exit) = run_image_turn(run, held, (argv, probe), &readings, state, |held, line, state| {
+        held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
+    }).await;
+    // Whatever fails from here on also removes the staged images.
+    let staging = held.route.take_staging();
+    let checked = async {
+        generation_run_result(&state.decoder, held.released(), &exit?)?;
+        held.route.outcome(staging.is_some())?;
+        let paths = staging.as_ref().map(Staging::paths).unwrap_or_default();
+        validator::validate_outputs(&paths, probe, stop, deadline)
+            .await
+            .map_err(|failure| match failure.code {
+                "cancelled" | "timeout" => failure,
+                _ => codex_app_server::image_generation::invalid_image(),
+            })?;
+        Ok::<_, Error>(())
     }
+    .await;
+    // `finish` removes the staged files of a failed run after it chose
+    // the error, so a note about a left over folder stays.
+    state.staging = staging;
+    checked
+}
 
-    pub(super) fn released(&self) -> bool {
-        match self {
-            Self::Claude(held) => held.released(),
-            Self::Codex(held) => held.released(),
-            Self::CodexGeneration(held) => held.released(),
-        }
+/// Run a Claude prompt that its own process holds until the usage guard passes.
+/// The started event follows the delivery of the prompt, not the process start.
+pub(super) async fn send_own_usage(
+    run: Run<'_>,
+    policy: claude_session::guarded::Policy,
+    readings: Readings,
+    argv: &[OsString],
+    cwd: &Path,
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
+    let env = claude_session::guarded::environment(restricted_environment());
+    let writer = state.writer.clone();
+    let turn = run_held(run, &mut held, (argv, cwd), state, None, |held, line, state| {
+        let writer = writer.clone();
+        held.record(
+            line,
+            move || writer.event(RunEvent::Plain(EventKind::Started, None)),
+            |line| state.record(line),
+        )
+    });
+    let exit = CHILD_ENVIRONMENT.scope(env, turn).await;
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    if held.verified() {
+        state.auth_source = Some(AuthSource::Subscription);
     }
-
-    pub(super) fn expire(&mut self) -> bool {
-        match self {
-            Self::Claude(held) => held.expire(),
-            Self::Codex(held) => held.expire(),
-            Self::CodexGeneration(held) => held.expire(),
-        }
+    if held.expired() {
+        return Err(probe_failed().into());
     }
-
-    pub(super) fn expiry_behind(&self, code: &str) -> Option<Failure> {
-        match self {
-            Self::Claude(held) => held.expiry_behind(code),
-            Self::Codex(held) => held.expiry_behind(code),
-            Self::CodexGeneration(held) => held.expiry_behind(code),
-        }
+    let exit = exit?;
+    if !held.released() {
+        return Err(probe_failed().into());
     }
-
-    /// The run decoder has the failure that kept the prompt back. Codex
-    /// failures during the hold end the run at once instead.
-    pub(super) fn failed(&self) -> bool {
-        matches!(self, Self::Claude(held) if held.failed())
+    if let Some(failure) = exit.incomplete() {
+        return Err(failure.into());
     }
-
-    pub(super) fn record(
-        &mut self,
-        record: &[u8],
-        stop: &Stop,
-        deadline: Instant,
-        admit: impl FnMut() -> std::result::Result<(), Failure> + Send + 'static,
-        state: &mut RunState<'_>,
-    ) -> std::result::Result<Reply, Failure> {
-        match self {
-            Self::Claude(held) => held.record(record, stop, deadline, admit, |record| state.record(record)),
-            Self::Codex(held) => held.record(record, stop, deadline, admit, |update| state.codex_turn(update)),
-            Self::CodexGeneration(held) => {
-                held.record(record, stop, deadline, admit, |update| state.codex_turn(update))
-            }
-        }
-    }
+    settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
+        .map_err(Into::into)
 }
