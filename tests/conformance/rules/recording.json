@@ -1,6 +1,6 @@
 {
 "outcomes":[
-{"start":["result","failed","invalid_request","An image is malformed or outside the supported media limits.",null,null,null,[["RunEvent","finished"]],0],"run":["raise","OSError","The image source could not be read.",0],"direct":["result","failed","invalid_request","An image is malformed or outside the supported media limits.",null,null,null,[["RunEvent","finished"]],0]},
+null,
 ["raise","OSError","The image source could not be read.",0],
 null,
 null,
@@ -70828,7 +70828,7 @@ null,
 "single":{
 "provider":[63,63],
 "cwd":[7056,6072,6581],
-"prompt":[7057,7057,6594,6,6,7057,6047,6596,6596,7056,7056,6598,7057,6091,6125,6125,6596,6471,6047,6472,6473,6474,6478,6125,7057,0,6125,1,7056,6480,6481],
+"prompt":[7057,7057,6594,6,6,7057,6047,6596,6596,7056,7056,6598,7057,6091,6125,6125,6596,6471,6047,6472,6473,6474,6478,6125,7057,6596,6125,1,7056,6480,6481],
 "permissions":[118,7,93,6609,7056,6609],
 "session":[7056,6611,7056],
 "resume_session_id":[6617,6617,6619],
