@@ -1,5 +1,4 @@
 //! Retained filesystem observations. These are not provider qualification or isolation.
-#![allow(dead_code)] // Provider bundles consume this interface without enabling policy cells.
 
 use crate::screening::user_cli::{
     filesystem::{Identity, alias, folded_name},

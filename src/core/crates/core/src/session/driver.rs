@@ -123,7 +123,6 @@ impl<'a> Session<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn drive(
         &mut self,
         frames: &mut mpsc::Receiver<Inbound>,
