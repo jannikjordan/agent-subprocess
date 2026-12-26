@@ -21,6 +21,8 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
 pub(crate) mod test_cleanup;
 
 #[cfg(unix)]
