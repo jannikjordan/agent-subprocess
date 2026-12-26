@@ -84,6 +84,7 @@ authorizes something it could not show.
 - Codex: an execution serves a turn once its root turn spawned the agent or sent it a follow-up. Without that the request is refused with a `notice`.
 - Claude: only the tool call names the user turn. Without it, or with conflicting proof of two turns, `turn_id` is `t0`, which is no turn.
 - Codex: an execution with conflicting proof of two turns is refused.
+- ⚠️ Claude: a resumed agent keeps naming its first call. An agent it starts in a later turn has conflicting proof. If the first turn was stopped, the core interrupts both and shows no request.
 - Claude: a request of an agent that no record names reaches the app like a main request, without `agent_id`.
 
 ### Who may grant
