@@ -4,6 +4,8 @@ Look up normalized error codes and decide how to handle a failed operation.
 
 A failed result carries an error with `code` and `message`. Run and interactive errors can also carry a `reason`. Refused native tools also carry `tool` and `remedy`.
 
+Public exceptions can be pickled and copied. As with every Python exception, `__cause__` and `__context__` are not kept. A subclass with other constructor arguments needs its own `__reduce__`.
+
 Rows with a slash show `code` / `reason`.
 
 Schema, report and explicit delta preflight can raise `RunSettingError` before a run starts.

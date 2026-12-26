@@ -63,6 +63,9 @@ class WorkspaceTrustError(Exception):
         super().__init__(result.code)
         self.result = result
 
+    def __reduce__(self):
+        return type(self), (self.result,), self.__dict__
+
 
 _TOKEN = re.compile(r"v1:[0-9a-f]{64}")
 _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
