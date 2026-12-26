@@ -1,12 +1,12 @@
 //! The Windows recipes: Claude's install.cmd and OpenAI's PowerShell command.
 
 use super::verify::{
-    self, Context, Destination, destination_failure, fixture, system_tool,
+    self, Context, Destination, destination_failure, fixture, prerequisite, system_tool,
 };
 use super::{Recipe, transport};
 use crate::base::failure::Failure;
 use crate::system::platform::{self, TemporaryDirectory};
-use crate::system::process::{Spec, Stop};
+use crate::system::process::Stop;
 use crate::providers::Provider;
 use crate::screening::user_cli::filesystem::{Identity, identity};
 use std::ffi::OsString;
@@ -134,11 +134,7 @@ fn account() -> Result<Account, Failure> {
         .filter(|path| path.is_absolute())
         .and_then(|path| platform::resolve(&path).ok())
         .ok_or_else(|| {
-            Failure::new(
-                "installer_unavailable",
-                "The installer needs the current account home.",
-            )
-            .with_reason("unsafe_home")
+            prerequisite("unsafe_home", "The installer needs the current account home.")
         })?;
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -158,18 +154,7 @@ pub(super) async fn prerequisites(
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
     let account = verify::bounded("installer-home", stop, deadline, account).await?;
     if super::recipe(provider).script.is_some() {
-        let system = system_tool("");
-        let ctx = Context {
-            cwd: &system,
-            env: verify::environment(&account.home),
-            stop,
-            deadline,
-        };
-        ctx.require_bounded_curl(
-            Failure::new("installer_unavailable", "The host needs curl 8.4 or newer.")
-                .with_reason("missing_prerequisite"),
-        )
-        .await?;
+        verify::require_host_curl(&system_tool(""), &account.home, stop, deadline).await?;
     }
     Ok(account)
 }
@@ -413,17 +398,7 @@ impl Script {
 impl Context<'_> {
     /// Run the recipe's command. PowerShell fetches its script itself.
     pub(super) async fn execute(&self, recipe: &Recipe, _script: &Path) -> Result<(), Failure> {
-        verify::vendor_command(
-            Spec {
-                argv: command(recipe),
-                cwd: self.cwd.into(),
-                env: self.env.clone(),
-                label: hook_label!("installer-script"),
-            },
-            self.stop,
-            self.deadline,
-        )
-        .await
+        self.run_installer(command(recipe)).await
     }
 }
 
