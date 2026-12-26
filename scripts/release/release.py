@@ -363,7 +363,9 @@ def version_key(version: str) -> tuple[int, ...]:
 def fragment_blobs(revision: str) -> dict[str, str]:
     """Find regular fragment blobs in the given committed tree."""
     blobs = {}
-    for entry in git("ls-tree", "-r", "-z", revision, "--", *FRAGMENT_FOLDERS).split("\0"):
+    # Without the trailing slash, a file or symlink in place of a folder is listed too, and refused below.
+    paths = [folder.rstrip("/") for folder in FRAGMENT_FOLDERS]
+    for entry in git("ls-tree", "-r", "-z", revision, "--", *paths).split("\0"):
         if not entry:
             continue
         metadata, path = entry.split("\t", 1)

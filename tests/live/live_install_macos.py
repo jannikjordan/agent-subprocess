@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from agent_subprocess import Client
-sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts/release"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/release"))
 from package import ArgumentParser  # noqa: E402
 
 

@@ -21,7 +21,7 @@ TABLE = (
     ("src/sdks/python/src/agent_subprocess/_client.py", NONE),
     ("tests/sdks/python/test_wire.py", NONE),
     ("docs/examples/python/run/main.py", NONE),
-    ("tests/test_package.py", NONE),
+    ("tests/scripts/test_package.py", NONE),
     ("tests/conformance/cases/argv/codex.json", SDKS),
     ("src/core/crates/core/src/lib.rs", SDKS),
     ("tests/sdks/python/_binaries.py", SDKS),
@@ -59,7 +59,10 @@ TABLE = (
     ("src/sdks/csharp/NuGet.Config", {**NONE, "dotnet": True, "packaging": True}),
     ("src/sdks/csharp/Directory.Build.props", {**NONE, "dotnet": True, "packaging": True}),
     ("src/sdks/csharp/src/AgentSubprocess/packages.lock.json", {**NONE, "dotnet": True, "packaging": True}),
-    ("src/sdks/csharp/tests/supported-features.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("tests/sdks/csharp/supported-features.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("tests/sdks/csharp/Tests.csproj", {**NONE, "dotnet": True, "packaging": True}),
+    ("tests/sdks/csharp/AgentSubprocess.Tests/packages.lock.json", {**NONE, "dotnet": True, "packaging": True}),
+    ("tests/sdks/csharp/buildTransitive/a.targets", {**NONE, "dotnet": True, "packaging": True}),
     ("src/sdks/csharp/src/AgentSubprocess/Client.cs", {**NONE, "dotnet": True}),
     ("global.json", {**NONE, "dotnet": True}),
     ("docs/examples/dotnet/Directory.Build.targets", {**NONE, "dotnet": True}),
@@ -78,6 +81,12 @@ class WorkflowBaseTest(unittest.TestCase):
         self.assertIn("BASE_SHA: ${{ needs.candidate.outputs.base_sha }}", gate)
         self.assertIn('git worktree add --quiet --detach "$base_tree" "$BASE_SHA"', gate)
         self.assertIn('python "$classifier" --base "$BASE_SHA"', gate)
+        # The executed file is one of two fixed paths of the base checkout.
+        self.assertEqual(
+            [line.strip() for line in gate.splitlines() if "classifier=" in line],
+            ['classifier="$base_tree/scripts/ci/ci_changes.py"',
+             '[[ -f "$classifier" ]] || classifier="$base_tree/scripts/ci_changes.py"'],
+        )
 
 
 class ClassifyTest(unittest.TestCase):
