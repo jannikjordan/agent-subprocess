@@ -406,20 +406,26 @@ fn a_repeated_name_answers_like_a_single_one() {
 
 #[test]
 fn the_app_profile_answers_before_the_tool_names_are_checked() {
-    let asked = asked(entry("claude"), "run");
-    for operation in ["run", "interactive"] {
+    for (operation, session) in [("run", Value::Null), ("interactive", json!("ephemeral"))] {
+        let mut entry = entry("claude");
+        let facts = &mut entry["feature_checks"][operation];
+        facts["app_tools"] = json!({"problem": null, "minimum_version": "2.1.354"});
+        let asked = asked(entry, operation);
         let answer = |tools: Value| {
             let query = json!({
-                "operation": operation, "permissions": "app_tools", "session": null, "resume": false,
+                "operation": operation, "permissions": "app_tools", "session": session, "resume": false,
                 "selected": [], "approval_mode": "ask", "native_tools": tools,
             });
             asked.answer(&query, Platform::Darwin).unwrap()
         };
-        let named = answer(json!(["web_search"]));
-        assert_eq!(named["features"][0]["available"], false, "{named}");
-        for unknown in [json!(["bogus"]), json!(["web_search", "web_search"]), json!("bogus")] {
-            assert_eq!(answer(unknown), named, "{operation}");
+        for empty in [Value::Null, json!([]), json!(""), json!(false), json!(0), json!({})] {
+            let found = answer(empty.clone());
+            assert_eq!(found["features"][0]["available"], true, "{operation} {empty}: {found}");
         }
-        assert_eq!(answer(json!([])), answer(Value::Null), "{operation}");
+        let named = answer(json!(["web_search"]));
+        assert_eq!(named["features"][0]["available"], false, "{operation}: {named}");
+        for unknown in [json!(["bogus"]), json!(["web_search", "web_search"]), json!("bogus"), json!(true), json!(1)] {
+            assert_eq!(answer(unknown.clone()), named, "{operation} {unknown}");
+        }
     }
 }

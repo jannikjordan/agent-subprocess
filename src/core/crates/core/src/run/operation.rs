@@ -555,7 +555,8 @@ mod tests {
         crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         for provider in [Provider::Claude, Provider::Codex] {
-            for operation in ["run", "interactive", "auth"] {
+            // A sign-in inventory carries the installer's facts only where the SDK asks for them.
+            for (operation, negotiated) in [("run", false), ("interactive", false), ("auth", true), ("auth", false)] {
                 let directory = root.path().join(provider.name());
                 let binary = settled_candidate(&directory, provider, operation);
                 let executable = [binary.to_str().unwrap().to_owned()];
@@ -563,7 +564,7 @@ mod tests {
                     let (handle, stop) = crate::system::process::stop_channel();
                     let deadline = Instant::now() + Duration::from_secs(30);
                     // As [`inventory`] asks Claude when the entry carries sign-in facts.
-                    let probed = if operation == "auth" && provider == Provider::Claude { "auth_with_gui" } else { operation };
+                    let probed = if negotiated && provider == Provider::Claude { "auth_with_gui" } else { operation };
                     let info = provider_info_for(provider, Some(&executable), false, Some(probed), &stop, deadline).await;
                     if cause == Some("invalid frame") {
                         handle.request(StopReason::Invalid);
@@ -573,28 +574,33 @@ mod tests {
                         Some(_) => Some(Failure::invalid_frame()),
                         None => None,
                     };
-                    // Only a sign-in inventory carries the installer's facts.
-                    let installers = (operation == "auth").then(|| {
+                    let installers = negotiated.then(|| {
                         [(); 2].map(|()| json!({"reason": null, "source": null, "setup_url": null, "remedy": null}))
                     });
                     let cleanup = (cause == Some("cleanup")).then(Failure::timeout);
                     let entries = finish_inventory(vec![info], &stop, cleanup, installers);
                     let answers = delivered_rows(&entries[0], operation);
-                    let case = format!("{} {operation} {cause:?}", provider.name());
+                    let case = format!("{} {operation} {negotiated} {cause:?}", provider.name());
                     let Some(failure) = failure else {
-                        assert!(!open_rows(&answers).is_empty(), "{case}: {}", entries[0]);
+                        let open = open_rows(&answers);
+                        let expected = if operation == "auth" { "\"auth_status\"" } else { "" };
+                        assert!(open.iter().any(|row| row.ends_with(expected)), "{case}: {}", entries[0]);
                         continue;
                     };
                     assert_eq!(open_rows(&answers), Vec::<String>::new(), "{case}");
-                    let (profile, name) = match operation {
-                        "run" => ("prompt_only", "text"),
-                        "interactive" => ("user_cli", "interactive"),
-                        _ => continue,
+                    let (key, name) = match operation {
+                        "run" => (json!([operation, "prompt_only", null, false, "ask"]), "text"),
+                        "interactive" => (json!([operation, "user_cli", null, false, "ask"]), "interactive"),
+                        _ => (json!([operation, null, null, null, null]), "auth_status"),
                     };
-                    let key = json!([operation, profile, null, false, "ask"]);
                     let rows = &answers.iter().find(|(known, _)| *known == key).unwrap().1;
                     let row = rows.iter().find(|row| row["name"] == name).unwrap();
-                    assert_eq!(row["code"], failure.code, "{case}: {row}");
+                    let code = match (operation, negotiated) {
+                        ("auth", true) => "auth_check_failed",
+                        ("auth", false) => "unsupported_setting",
+                        _ => failure.code,
+                    };
+                    assert_eq!(row["code"], code, "{case}: {row}");
                     assert_eq!(row["message"], failure.message, "{case}: {row}");
                 }
             }

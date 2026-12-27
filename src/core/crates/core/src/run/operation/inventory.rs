@@ -1,6 +1,7 @@
 //! The provider inventory: one entry per provider, with what its probes found.
 
 use crate::account::auth::{AuthSource, Window};
+use crate::account::host_auth::probe_routes;
 use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::HelpCache;
 use crate::providers::{Provider, claude_session};
@@ -279,9 +280,18 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
 }
 
 /// The probes ran before `failure`, so their success no longer holds. Every
-/// run and chat answer repeats it, also where it reads an app part or a route
+/// run, chat and sign-in answer it closes repeats it, also where it reads an app part or a route
 /// check instead of the probe error.
-fn withdraw_checks(checks: &mut Value, failure: &Failure) {
+fn withdraw_checks(checks: &mut Value, provider: Provider, failure: &Failure) {
+    // Sign-in facts show the entry's error only when negotiated. A route that
+    // already refuses keeps its own text, so negotiated answers do not change.
+    if let Some(routes) = checks.get_mut("auth").and_then(Value::as_object_mut) {
+        for name in probe_routes(provider) {
+            if let Some(open @ Value::Null) = routes.get_mut(name) {
+                *open = json!(failure.message);
+            }
+        }
+    }
     for operation in ["run", "interactive"] {
         let Some(facts) = checks.get_mut(operation).and_then(Value::as_object_mut) else {
             continue;
@@ -324,7 +334,7 @@ pub fn finish_inventory(
                 }
                 info.model_aliases = false;
                 if let Some(checks) = &mut info.feature_checks {
-                    withdraw_checks(checks, &failure);
+                    withdraw_checks(checks, info.provider, &failure);
                 }
                 info.error = Some(failure);
                 info.compatible = false;
