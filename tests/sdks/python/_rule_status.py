@@ -62,13 +62,12 @@ class StatusQueries:
         return found
 
     def _queries(self, info, inventory: str) -> dict:
-        grouped, asked = {}, {}
-        for group, name, query in _queries(info, inventory):
-            if self.selection.asks(f"status {info.provider}/{inventory} {group} {name}"):
-                asked[group, name] = query
-            grouped.setdefault(group, {})[name] = self.outcomes.number(SKIPPED)
-        for (group, name), number in self.status_outcomes(info, asked).items():
-            grouped[group][name] = number
+        named = {f"status {info.provider}/{inventory} {group} {name}": (group, name, query)
+                 for group, name, query in _queries(info, inventory)}
+        numbers = self.status_outcomes(info, {case: query for case, (_, _, query) in named.items()})
+        grouped: dict = {}
+        for case, (group, name, _) in named.items():
+            grouped.setdefault(group, {})[name] = numbers[case]
         return grouped
 
     def _row(self, row: tuple) -> int:
@@ -80,19 +79,23 @@ class StatusQueries:
         return number
 
     def status_outcomes(self, info, queries: dict) -> dict:
-        """{key: the number of the answer} of one `feature_status` call per query."""
+        """{case: the number of the answer} of one `feature_status` call per case
+        the selection asks."""
         def ask(query: dict):
             try:
                 return info.feature_status(**query)
             except Exception as error:
                 return error
 
+        asked = [case for case in queries if self.selection.asks(case)]
+        numbers = dict.fromkeys(queries, self.outcomes.number(SKIPPED))
         with ThreadPoolExecutor(WORKERS) as pool:
-            answers = pool.map(ask, queries.values())
-            # Numbered in the order of the queries, whichever answer came first.
-            return {key: self.outcomes.number(
-                self.failure(rows) if isinstance(rows, Exception) else [self._row(_STATUS_ROW(row)) for row in rows])
-                for key, rows in zip(queries, answers)}
+            # Numbered in the order of the cases, whichever answer came first.
+            for case, rows in zip(asked, pool.map(ask, [queries[case] for case in asked])):
+                numbers[case] = self.outcomes.number(
+                    self.failure(rows) if isinstance(rows, Exception)
+                    else [self._row(_STATUS_ROW(row)) for row in rows])
+        return numbers
 
 
 def _depth(inventory: str) -> str:

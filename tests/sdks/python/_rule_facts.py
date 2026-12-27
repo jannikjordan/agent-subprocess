@@ -192,7 +192,9 @@ async def _ask(recorder, core, result: dict, operation: str, name: str, features
     sent = [_SENT] if missing and core_read(core) else []
     for info in infos:
         ask_real_core(info)
-        answers = recorder.status_outcomes(info, dict(_queries(operation)))
+        case = f"facts {operation}/{name}/{info.provider}"
+        numbers = recorder.status_outcomes(info, {f"{case} {key}": query for key, query in _queries(operation)})
+        answers = {key.removeprefix(f"{case} "): number for key, number in numbers.items()}
         # Invalid facts come back as an entry with an error instead of an exception.
         answers["inventory"] = recorder.outcomes.number([
             info.version, info.compatible, None if info.error is None else error_fields(info.error), *sent])
