@@ -11,6 +11,7 @@ import json
 import re
 from types import SimpleNamespace
 
+from _rule_answers import SYSTEM
 from _rule_public import reduce
 from _rule_status import _STATUS_ROW
 from _rule_values import CASES
@@ -24,9 +25,10 @@ from agent_subprocess._update import CliUpdateCheck, CliUpdateResult
 TEXT = "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH."
 # Cases of one system's recording that the rule covers, on every system the same.
 CASES_PER_SYSTEM = 2394
-# Run cases of the fake core's handshake section that are refusals. The fake
-# core must not answer their check, so the real core does.
-REFUSED_RUNS = ("run native tools",)
+# Run cases of the fake core's handshake section that are refusals, for each
+# system. The fake core must not answer their check, so the real core does.
+_OFF_MACOS = ("run max turns", "run native tools", "run reports")
+REFUSED_RUNS = {"darwin": ("run native tools",), "linux": _OFF_MACOS, "win32": _OFF_MACOS}
 # Event credit is not required (until B5), so a core without it is current and
 # answers as recorded, like one with every feature.
 CURRENT_HELLOS = ("/None", "/interactive_event_credit")
@@ -50,7 +52,7 @@ def check_refusals(expected: dict) -> None:
     refused = {key.replace(CURRENT_HELLOS[1], CURRENT_HELLOS[0]) for key, answer in expected.items()
                if key.startswith(("replay handshake run ", "replay approvals run/")) and not covered(key)
                and json.dumps(answer[0] if key.startswith("replay approvals") else answer).startswith('["raise"')}
-    named = {f"replay handshake {name}/None" for name in REFUSED_RUNS}
+    named = {f"replay handshake {name}/None" for name in REFUSED_RUNS[SYSTEM]}
     if refused - named or named - refused:
         raise AssertionError(f"Refused runs differ from REFUSED_RUNS: {sorted(refused ^ named)}")
 

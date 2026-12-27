@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from _repository import REPOSITORY
 from _rule_approvals import approval_cases, written
-from _rule_answers import settle, tracked
+from _rule_answers import SYSTEM, settle, tracked
 from _rule_facts import _HELLO, _READ, _RUN_ID, _SENT, FakeCore, check_steps, complete, control_lane, core_read
 from _rule_older_core import CURRENT_HELLOS, REFUSED_RUNS
 from _rule_public import reduce
@@ -232,7 +232,7 @@ async def _replayed(recorder, cases, features: list | None = None, writes: bool 
             core.script(hello, *steps)
             with tracked():
                 try:
-                    refused = features is None and not older and name.rsplit("/", 1)[0] in REFUSED_RUNS
+                    refused = features is None and not older and name.rsplit("/", 1)[0] in REFUSED_RUNS[SYSTEM]
                     answer = await call(real if refused else client, core)
                 except Exception as error:
                     answer = error

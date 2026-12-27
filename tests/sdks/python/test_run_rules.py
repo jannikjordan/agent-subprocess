@@ -362,18 +362,20 @@ class CappedRunPreflightTest(unittest.TestCase):
             self.assertEqual(str(raised.exception), _protocol_tables.CONFIGURED_RUN[message])
 
     def test_qualified_max_turns_uses_the_wire_range(self):
-        for value, code in (
-            (0, "invalid_request"), (1, None), (2**31 - 1, None), (2**31, "invalid_request"),
-        ):
+        """Turn limits are verified on macOS only; the range is refused first everywhere."""
+        out_of_range = ("invalid_request", "max_turns must be an integer from 1 to 2147483647.")
+        within = None if host_os() == "darwin" else (
+            "limit_unsupported", "Native turn limits (max_turns) are unverified for this run.")
+        for value, refusal in ((0, out_of_range), (1, within), (2**31 - 1, within), (2**31, out_of_range)):
             request = RunRequest(provider="claude", cwd=Path.cwd(), prompt=Prompt.text("Synthetic"),
                                  permissions="workspace_read", max_turns=value)
             with self.subTest(value=value):
-                if code is None:
+                if refusal is None:
                     preflight(request)
                 else:
                     with self.assertRaises(RunSettingError) as raised:
                         preflight(request)
-                    self.assertEqual(raised.exception.code, code)
+                    self.assertEqual((raised.exception.code, str(raised.exception)), refusal)
 
 
 if __name__ == "__main__":

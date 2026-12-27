@@ -36,6 +36,9 @@ class CheckedRunTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
 
     def script(self, *steps) -> None:
+        # A file of its own: Windows keeps the last one while its core exits.
+        self.core = Path(tempfile.mkdtemp(dir=self.root)) / self.core.name
+        os.environ[_core.CORE_PATH_VARIABLE] = str(self.core)
         install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
                         _OBSERVED)
 
