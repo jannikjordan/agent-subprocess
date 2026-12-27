@@ -3,14 +3,21 @@
 Nothing starts: the operation reads the settings and encodes the frame.
 """
 
+import asyncio
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import patch
 
-from agent_subprocess import (AppToolsConfig, AppToolsServers, Prompt, ReportSpec, ReportType, RunRequest)
+from _binaries import fake_core
+from _scenarios import install_sidecar, wait_until
+from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, ReportSpec, ReportType, RunRequest,
+                              _client, _core)
 from agent_subprocess._core_operations import RunOperation
+from test_core_check import _DONE, _EOF, _HELLO, _LINE, BOUND, RUN_ID, checked, frames_sent
 
 WORK = os.path.abspath("work")
 CLI = os.path.abspath("cli")
@@ -32,6 +39,51 @@ class P(os.PathLike):
 
 BASE = {"type": "run", "run_id": "r1", "provider": "codex", "cwd": WORK, "prompt": "Synthetic.",
         "model": None, "effort": None, "permissions": "prompt_only", "deadline_seconds": 30.0}
+
+
+class Moving(os.PathLike):
+    """Another folder at every read."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def __fspath__(self):
+        self.reads += 1
+        return os.path.abspath(f"work-{self.reads}")
+
+
+def changing(kind, attribute, **fields):
+    """A request of a subclass of `kind` whose constructor sets another value of
+    `attribute` every time it runs; `built` counts those times."""
+    times = []
+
+    class Changing(kind):
+        def __post_init__(self):
+            super().__post_init__()
+            times.append(None)
+            object.__setattr__(self, attribute, f"{attribute}-{len(times)}")
+
+        @property
+        def built(self):
+            return len(times)
+
+    return Changing(**fields)
+
+
+def _value(item):
+    if isinstance(item, dict) and item.keys() & {"$path", "$text"}:
+        return item.get("$path", item.get("$text"))
+    if isinstance(item, dict) and "$tuple" in item:
+        return [_value(part) for part in item["$tuple"]]
+    return item
+
+
+def assert_same_settings(case: unittest.TestCase, check: dict, sent: dict) -> None:
+    """Every setting that the request frame carries is the one that was checked."""
+    shared = sent.keys() & check["selection"].keys()
+    case.assertTrue({"provider", "cwd", "permissions"} <= shared, shared)
+    for name in shared - {"deadline_seconds", "prompt", "policy_decision"}:
+        case.assertEqual(sent[name], _value(check["selection"][name]), name)
 
 
 def app(*args):
@@ -93,6 +145,60 @@ class RunFrameShapeTest(unittest.TestCase):
                 # The text distinguishes 80 from 80.0.
                 self.assertEqual(json.dumps(frame(**settings), sort_keys=True),
                                  json.dumps({**BASE, **members}, sort_keys=True))
+
+
+class RunSnapshotTest(unittest.IsolatedAsyncioTestCase):
+    """What `Client.start` sends is what was checked."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.core = self.root / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
+        self.enterContext(patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)}))
+        self.enterContext(patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)))
+
+    async def frames_of(self, request, client=None, change=lambda: None):
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [
+            {"emit": _HELLO}, _LINE, {"touch": "asked"}, {"wait_for_file": "go", "timeout_ms": 30_000}, checked(),
+            _LINE, {"emit": _DONE}, _EOF]}, "observed.jsonl")
+        for name in ("observed.jsonl", "asked", "go"):
+            (self.root / name).unlink(missing_ok=True)
+        running = asyncio.create_task((client or Client()).run(request))
+        self.assertTrue(await wait_until((self.root / "asked").exists, BOUND))
+        change()
+        (self.root / "go").touch()
+        async with asyncio.timeout(BOUND):
+            await running
+        check, sent = frames_sent(self.root / "observed.jsonl")
+        return check, sent
+
+    def request(self, **settings):
+        return RunRequest(**{"provider": "codex", "cwd": str(self.root), "prompt": Prompt.text("Synthetic."),
+                             **settings})
+
+    async def test_values_the_caller_changes_after_the_check_are_not_sent(self):
+        limits = {"session": 80.0}
+        check, sent = await self.frames_of(self.request(max_used_percent=limits),
+                                           change=lambda: limits.update(session=90.0))
+        self.assertEqual(sent["max_used_percent"], {"session": 80.0})
+        assert_same_settings(self, {**check, "selection": {**check["selection"], "max_used_percent": {"session": 80.0}}},
+                             sent)
+
+    async def test_a_path_that_changes_is_read_once(self):
+        path = Moving()
+        check, sent = await self.frames_of(self.request(cwd=path))
+        assert_same_settings(self, check, sent)
+        self.assertEqual(path.reads, 1)
+
+    async def test_a_request_subclass_is_not_built_again(self):
+        for name, build in (("a setting", {}), ("with a prompt to copy", {"prompt": Prompt.text("Other.")})):
+            with self.subTest(name):
+                request = changing(RunRequest, "model", provider="codex", cwd=str(self.root),
+                                   **{"prompt": Prompt.text("Synthetic."), **build})
+                check, sent = await self.frames_of(request)
+                assert_same_settings(self, check, sent)
+                self.assertEqual(request.built, 1)
 
 
 if __name__ == "__main__":

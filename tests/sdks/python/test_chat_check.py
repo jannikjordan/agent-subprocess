@@ -180,6 +180,18 @@ class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
                 await opening
         self.assertIsNotNone(self.transports[0]._process.returncode)
 
+    async def test_an_unhashable_provider_fails_as_it_always_did(self):
+        consent = 'Set workspace_trusted=True to acknowledge the workspace for a user_cli session.'
+        rows = (({"workspace_trusted": False}, answer(refusal=refusal("setting", message=consent)), RunSettingError),
+                ({}, answer(refusal=refusal(code="unsupported_setting")), TypeError))
+        for settings, step, error in rows:
+            with self.subTest(error=error.__name__):
+                self.script(_LINE, step, _EOF)
+                with self.assertRaises(error):
+                    await self.opening(self.request(provider=["codex"], **settings))
+                self.assertEqual(self.frames(), ["check"])
+                await self.nothing_stays()
+
     async def test_a_refusal_does_not_wait_for_a_core_the_system_will_not_kill(self):
         self.script(_LINE, answer(refusal=refusal("setting")), {"sleep_ms": 8000})
         self.watchdog = 0.5

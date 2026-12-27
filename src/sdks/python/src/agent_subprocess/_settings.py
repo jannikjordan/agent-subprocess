@@ -17,7 +17,8 @@ import math
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
+from typing import TypeVar
 
 from . import _protocol_tables as _tables
 from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest
@@ -60,6 +61,19 @@ class Settings:
         return _encode(frame)
 
 
+_Request = TypeVar("_Request", RunRequest, SessionRequest)
+
+
+def snapshot(request: object, kind: type[_Request]) -> _Request:
+    """Every field of the caller's request, read once, in a request of the
+    library's own class, so that no code of a subclass runs again. The provider
+    is kept as the characters that are checked and looked up."""
+    values = {member.name: getattr(request, member.name) for member in fields(kind)}
+    if isinstance(values["provider"], str):
+        values["provider"] = str.__str__(values["provider"])
+    return kind(**values)
+
+
 def read_run(request: RunRequest, tags_fit: bool) -> Settings:
     """Read every setting of a run. `tags_fit` is the SDK's verdict on the tags,
     which never leave it."""
@@ -76,7 +90,7 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
             selection[name], kept[name] = payload(value), value
         else:
             selection[name], kept[name] = encode(value)
-    return Settings(selection, replace(request, tags=None, **kept))
+    return Settings(selection, RunRequest(**kept, tags=None))
 
 
 def read_chat(request: SessionRequest) -> Settings:
@@ -88,7 +102,7 @@ def read_chat(request: SessionRequest) -> Settings:
         if name == "env_passthrough":
             value = _as_tuple(value)
         selection[name], kept[name] = encode(value)
-    return Settings(selection, replace(request, **kept))
+    return Settings(selection, SessionRequest(**kept))
 
 
 def _as_tuple(value: object) -> object:

@@ -1,16 +1,21 @@
-"""The `open_session` frame of each shape a chat setting can have, against literals.
+"""The `open_session` frame of each shape a chat setting can have, against literals,
+and against the check frame that the same public call wrote first.
 
-Nothing starts: the operation reads the settings and encodes the frame.
+The literal tests start nothing: the operation reads the settings and encodes the frame.
 """
 
+import asyncio
 import json
 import unittest
 from pathlib import Path
 from types import MappingProxyType
 
-from agent_subprocess import AppToolsServers, SessionRequest
+from _scenarios import wait_until
+from agent_subprocess import AppToolsServers, Client, SessionRequest
 from agent_subprocess._core_operations import SessionOperation
-from test_run_frame_shapes import CLI, SERVER, UUID, WORK, P, S, app
+from test_chat_check import ChatFixture, answer
+from test_core_check import _LINE
+from test_run_frame_shapes import CLI, SERVER, UUID, WORK, P, S, app, assert_same_settings, Moving, changing
 
 BASE = {"type": "open_session", "session_ref": "s1", "provider": "codex", "cwd": WORK, "permissions": "user_cli",
         "workspace_trusted": True, "approval_mode": "ask"}
@@ -68,6 +73,52 @@ class ChatFrameShapeTest(unittest.TestCase):
             ("system prompt", {**claude, "app_tools": app("--x"), "system_prompt": S("Be brief.")},
              {"app_tools": server, "system_prompt": "Be brief."}),
         ))
+
+
+class ChatSnapshotTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
+    """What `open_session` carries is what was checked, whatever the caller's
+    objects do between the two frames."""
+
+    async def frames_of(self, request, client=None, change=lambda: None):
+        self.script(_LINE, {"touch": "asked"}, {"wait_for_file": "go", "timeout_ms": 30_000}, answer(), _LINE)
+        (self.root / "go").unlink(missing_ok=True)
+        opening = asyncio.create_task((client or Client()).open_session(request))
+        self.assertTrue(await wait_until((self.root / "asked").exists, 15))
+        change()
+        (self.root / "go").touch()
+        async with asyncio.timeout(15):
+            session = await opening
+            [event async for event in session.events()]
+            await self.transports[0].closed()
+        check, opened = self.sent()
+        return check, opened
+
+    async def test_values_the_caller_changes_after_the_check_are_not_sent(self):
+        names = ["AWS_PROFILE"]
+        check, opened = await self.frames_of(self.request(env_passthrough=names), change=lambda: names.append("MORE"))
+        assert_same_settings(self, check, opened)
+        self.assertEqual(opened["env_passthrough"], ["AWS_PROFILE"])
+
+    async def test_a_path_that_changes_is_read_once(self):
+        path = Moving()
+        check, opened = await self.frames_of(self.request(cwd=path))
+        assert_same_settings(self, check, opened)
+        self.assertEqual(path.reads, 1)
+
+    async def test_a_request_subclass_is_not_built_again(self):
+        request = changing(SessionRequest, "title", provider="codex", cwd=self.root, workspace_trusted=True)
+        check, opened = await self.frames_of(request)
+        assert_same_settings(self, check, opened)
+        self.assertEqual(request.built, 1)
+
+    async def test_the_launcher_is_looked_up_by_the_provider_that_is_checked(self):
+        class Lying(str):
+            def __hash__(self):
+                return 0
+
+        check, opened = await self.frames_of(self.request(provider=Lying("codex")),
+                                             Client(executables={"codex": CLI}))
+        self.assertEqual((check["executable"], opened["executable"]), ([CLI], [CLI]))
 
 
 if __name__ == "__main__":

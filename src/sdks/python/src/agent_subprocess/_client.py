@@ -13,7 +13,7 @@ import time
 import uuid
 from dataclasses import replace
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Hashable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -21,6 +21,7 @@ from typing import Literal
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
+from ._settings import snapshot
 from ._run_check import await_check, check_frame_of, check_now, raise_refusal, refusal_result
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
@@ -72,6 +73,7 @@ class Session:
         _core: CoreLocation | None = None,
         _ask_first: bool = True,
     ):
+        request = snapshot(request, RunRequest)  # the caller's object is not read again
         prompt = request.prompt
         if isinstance(prompt, Prompt):
             try:
@@ -521,6 +523,7 @@ class Client:
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:
         """Start one run and clean it up when leaving the context."""
+        request = snapshot(request, RunRequest)
         session = Session(request, self._executables.get(request.provider), _core=self._core, _ask_first=False)
         await session._asked()
         try:
@@ -540,6 +543,12 @@ class Client:
         RunSettingError before launch.
         Worker and provider refusals arrive on the event stream.
         """
-        session = AssistantSession(self._core, request, self._executables.get(request.provider))
+        request = snapshot(request, SessionRequest)
+        provider = request.provider
+        # A provider that cannot be looked up is refused by the core first, and is
+        # the TypeError it always was where that refusal raises nothing.
+        launcher = self._executables.get(provider) if isinstance(provider, Hashable) else None
+        session = AssistantSession(self._core, request, launcher)
         await session._open()
+        hash(provider)
         return session
