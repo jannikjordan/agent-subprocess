@@ -4,7 +4,7 @@
 
 use super::{Asked, facts_cases, inventories, rules, workspace};
 use crate::rules::run_rules::table;
-use crate::system::platform;
+use crate::system::platform::{self, Platform};
 use crate::wire::protocol::{Inbound, parse_frame};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -238,6 +238,32 @@ fn status_never_calls_available_what_check_refuses() {
     assert!(promised.is_empty(), "check refuses what status offers, {}: {shown:#?}", promised.len());
     // Every question is compared on every inventory, so no kind can fall out.
     assert_eq!(compared, BTreeMap::from(COMPARED));
-    // With a current CLI and every report, the two decide alike.
-    assert_eq!(stricter, BTreeMap::new());
+    // With a current CLI and every report, the two decide alike, apart from
+    // what only the start of a run refuses.
+    assert_eq!(stricter, left_to_the_start(platform));
+}
+
+/// `check` leaves the system of a `workspace_read` run to its start, status
+/// closes it off macOS: (single name, rows per provider with a current CLI).
+fn left_to_the_start(platform: Platform) -> BTreeMap<String, usize> {
+    const ROWS: [(&str, usize); 5] = [
+        ("persistent", 3),
+        ("resume", 3),
+        ("text", 3),
+        ("timeout", 3),
+        ("workspace_read", 6),
+    ];
+    let mut left = BTreeMap::new();
+    if platform != Platform::Darwin {
+        let message = json!(table::STATUS_WORKSPACE_READ_OS);
+        for provider in ["claude", "codex"] {
+            for (name, rows) in ROWS {
+                left.insert(
+                    format!("{provider}/current/run {:?}: {message}", [name]),
+                    rows,
+                );
+            }
+        }
+    }
+    left
 }
