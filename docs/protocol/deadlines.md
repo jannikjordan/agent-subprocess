@@ -118,6 +118,8 @@ core writes a frame.
   - The same holds after the SDK settled on its own failure.
 - After successful handshake on POSIX, watchdog expiry leaves the core alive to own provider cleanup until it exits.
 - Before `hello`, the SDK kills the core on every platform, as described under handshake.
+- An event loop closed without running again leaves no core that got no request: its owner
+  thread kills and reaps it.
 - On Windows, the SDK kills the core at watchdog expiry; its job object ends the provider tree.
 - Partial answer text never turns an interrupted run into a success, and
   public sequence numbers stay contiguous.
