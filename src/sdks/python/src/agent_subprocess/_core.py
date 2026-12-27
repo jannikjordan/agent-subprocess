@@ -1363,13 +1363,12 @@ class CoreTransport(CheckStage):
         self._greeted = True
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = hello
-            if self._operation.operation == "auth" and "operation_facts_v1" in hello.features:
+            if self._operation.operation == "auth":
                 assert isinstance(self._inbound, InboundFrames)
-                opt_ins = [name for name in ("operation_facts_v1", WINDOWS_INSTALL) if name in hello.features]
-                if not self._opt_in(opt_ins, "inventory"):
+                if not self._opt_in(["operation_facts_v1", WINDOWS_INSTALL], "inventory"):
                     return
                 self._inbound.select_operation_facts()
-        if (isinstance(self._operation, InstallOperation) and WINDOWS_INSTALL in hello.features
+        if (isinstance(self._operation, InstallOperation)
                 and not self._opt_in([WINDOWS_INSTALL], "installer")):
             return
         if budget is None:
@@ -1387,10 +1386,9 @@ class CoreTransport(CheckStage):
             assert isinstance(self._inbound, InboundFrames)
             for feature, select in (("run_usage", self._inbound.select_run_usage),
                                     ("tool_inventory", self._inbound.select_tool_inventory)):
-                if feature in hello.features:
-                    if not self._opt_in([feature], "run"):
-                        return
-                    select()
+                if not self._opt_in([feature], "run"):
+                    return
+                select()
         if isinstance(self._operation, RunOperation) and self._lane:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
@@ -1563,19 +1561,16 @@ class CoreTransport(CheckStage):
                 self._sink(frame)
             return
         if isinstance(self._operation, InventoryOperation):
-            expected = (self._operation.operation == "auth"
-                        and {"operation_facts_v1", "install_cli"}.issubset(self._inventory_hello.features))
+            expected = self._operation.operation == "auth"
             if any((entry.installer is not None) != expected for entry in frame.result):
                 self._frame_error(WireError("protocol_error", "Invalid installer availability presence."))
                 return
-            expects_gui = self._operation.operation == "auth" and "claude_gui_auth" in self._inventory_hello.features
-            if any(("gui_sign_in" in entry._inventory.facts.get("operation_facts_v1", {})) != expects_gui
+            if any(("gui_sign_in" in entry._inventory.facts.get("operation_facts_v1", {})) != expected
                    for entry in frame.result):
                 self._frame_error(WireError("protocol_error", "Invalid GUI auth facts presence."))
                 return
             assert isinstance(self._core, Path)
-            origin = _Origin(self._core, self._inventory_hello.core_version, tuple(self._inventory_hello.features),
-                             sys.platform)
+            origin = _Origin(self._core, self._inventory_hello.core_version, self._inventory_hello.features, sys.platform)
             for entry in frame.result:
                 object.__setattr__(entry, "_inventory", replace(
                     entry._inventory, origin=origin, requested=self._operation.operation))
