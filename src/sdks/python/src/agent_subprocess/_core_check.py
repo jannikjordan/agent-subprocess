@@ -149,8 +149,14 @@ class CheckStage:
             return self.answer.control_lane
         return False
 
-    def _on_checked(self, answer: Checked) -> None:
+    def _feed(self, data: bytes) -> None:
+        """Take what the core wrote."""
+        self._heard += len(data)
+        self._stdout.feed_data(data)
+
+    def _on_checked(self, answer: Checked, line: bytes | bytearray) -> None:
         """Act on the answer while the caller still waits for it."""
+        self._answer_ends = len(self._hello_line) + len(line) + 2
         self._evaluate()
         if self._settled.done() or self._stdin_closed():
             return  # cancelled or late: the answer changes nothing
@@ -169,9 +175,6 @@ class CheckStage:
                 args=(_encode_payload, weakref.ref(self), self._operation, self._host_cwd, self._loop),
                 name="agent-subprocess-payload", daemon=True,
             ).start()
-
-    def _note_answer(self, line: bytes | bytearray) -> None:
-        self._answer_ends = len(self._hello_line) + len(line) + 2
 
     def _payload_encoded(self, outcome: object) -> None:
         """Write the encoded request, unless the operation gave up meanwhile."""

@@ -179,8 +179,7 @@ class _CorePipe(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         if self._fd == 1:
-            self._owner._heard += len(data)
-            self._owner._stdout.feed_data(data)
+            self._owner._feed(data)
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._owner._on_pipe_closed(self._fd)
@@ -745,7 +744,7 @@ class CoreTransport(CheckStage):
         started: float | None = None,
     ):
         self._loop = asyncio.get_running_loop()
-        # The budget counts from the call, so startup and the handshake count.
+        # The budget counts from the call (or `started`), so startup and the handshake count.
         self._started = self._loop.time() if started is None else started
         self._observations = itertools.count()
         self._core = core
@@ -1548,8 +1547,7 @@ class CoreTransport(CheckStage):
             self._on_hello(frame)
             return
         if isinstance(frame, Checked):
-            self._note_answer(line)
-            self._on_checked(frame)
+            self._on_checked(frame, line)
             return
         if isinstance(frame, dict):
             if frame["type"] != "finished":
@@ -1623,12 +1621,9 @@ class CoreTransport(CheckStage):
         if decision.expire and not self._expired:
             self._expired = True
             self._abandon()
-            # A killed core is still served until its exit confirms the kill;
-            # a core left running, or one the OS refused to kill, is left to
-            # its `_CoreProcess` now.
-            # One that never got a request has no CLI, on any system.
-            doomed = self._holding or _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation)
-            killed = doomed and self._kill("expiry")
+            # A killed core is still served until its exit confirms the kill; one left running or that the OS
+            # refused to kill is left to its `_CoreProcess`. One that never got a request has no CLI, on any system.
+            killed = (self._holding or _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation)) and self._kill("expiry")
             if not killed and not self._released.done():
                 self._released.set_result(None)
         if decision.terminate:
