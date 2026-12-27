@@ -194,6 +194,24 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(transport.closed(), 15)
                 self.assertIsNotNone(transport._process.returncode)
                 self.assertEqual(self.frames(), ["check"])
+                self.assertTrue(transport._unsent)
+
+    async def test_a_write_that_raises_counts_as_a_sent_request(self):
+        """It may have reached the core, whose CLI then needs the core's cleanup."""
+        write, raised = _core.CoreTransport._write, []
+
+        def failing(transport, data):
+            if b'"type":"run"' not in bytes(data):
+                return write(transport, data)
+            raised.append(transport._unsent)
+            raise OSError("synthetic")
+
+        with patch.object(_core.CoreTransport, "_write", failing):
+            transport = self.transport(_LINE, checked(), _EOF)
+            self.assertTrue(await wait_until(lambda: raised, BOUND))
+        self.assertEqual((raised, transport._unsent), ([False], False))
+        transport.cancel()
+        await asyncio.wait_for(transport.closed(), BOUND)
 
     async def test_a_refusal_does_not_wait_for_a_core_the_system_will_not_kill(self):
         steps = [{"emit": _HELLO}, _LINE, checked(refusal=refusal("setting")), {"sleep_ms": 8000}]

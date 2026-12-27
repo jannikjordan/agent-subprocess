@@ -11,6 +11,7 @@ import os
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from . import _core
@@ -94,7 +95,12 @@ def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: objec
 
 class _Dialogue:
     """One check with a core of its own, on a thread the caller can leave behind:
-    neither starting the process nor its pipes hold the caller past the deadline."""
+    neither starting the process nor its pipes hold the caller past the deadline.
+
+    One thread at a time signals and reaps the core, so a kill never follows a
+    reap that another thread made: the dialogue's, under `_lock` and without
+    blocking there, until the caller abandons it, then the reaper's alone.
+    """
 
     def __init__(self):
         self.answered = threading.Event()
@@ -112,16 +118,40 @@ class _Dialogue:
             self.answered.set()
             return
         with self._lock:
-            self._process, abandoned = process, self._abandoned
-        if not abandoned:
-            try:
-                self.answer = _ask(process, run_id, frame)
-            except BaseException as error:  # the caller waits for an answer, whatever happened
-                cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
-                message = getattr(error, "message", _core._HANDSHAKE_FAILED)
-                self.answer = cause or RunError("core_error", message)
-            self.answered.set()
-        _end(process)
+            abandoned = self._abandoned
+            if not abandoned:
+                self._process = process
+        if abandoned:  # no reaper knows of this core, so it is the dialogue's to end
+            _close(process)
+            _stop(process)
+            return
+        try:
+            self.answer = _ask(process, run_id, frame, lambda: self._exit_code(process))
+        except BaseException as error:  # the caller waits for an answer, whatever happened
+            cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
+            message = getattr(error, "message", _core._HANDSHAKE_FAILED)
+            self.answer = cause or RunError("core_error", message)
+        self.answered.set()
+        self._end(process)
+
+    def _end(self, process: subprocess.Popen) -> None:
+        """Close the pipes and, unless the reaper has the core, end it."""
+        _close(process)
+        with self._lock:
+            if not self._abandoned and process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.kill()
+        self._exit_code(process)
+
+    def _exit_code(self, process: subprocess.Popen) -> int | None:
+        """Wait for the core's exit; None once the core is the reaper's."""
+        while True:
+            with self._lock:
+                if self._abandoned:
+                    return None
+                if (code := process.poll()) is not None:
+                    return code
+            time.sleep(_core._CoreProcess.POLL[0])
 
     def abandon(self) -> None:
         """Kill and reap the core apart from the dialogue, which may stay blocked
@@ -151,7 +181,8 @@ def _lines(process: subprocess.Popen):
     reader.finish()
 
 
-def _ask(process: subprocess.Popen, run_id: str, frame: bytes) -> Checked | RunError:
+def _ask(process: subprocess.Popen, run_id: str, frame: bytes,
+         exit_code: Callable[[], int | None]) -> Checked | RunError:
     lines = _lines(process)
     hello = next(lines, None)
     if hello is None:
@@ -166,22 +197,21 @@ def _ask(process: subprocess.Popen, run_id: str, frame: bytes) -> Checked | RunE
         return RunError("core_error", "The core exited without a result.")
     answer = decoder.accept(line)
     process.stdin.close()
-    if next(lines, None) is not None or process.wait() != 0:
+    if next(lines, None) is not None or exit_code() != 0:
         return RunError("core_error", "The core sent an unexpected or out-of-order frame.")
     return answer
 
 
 def _stop(process: subprocess.Popen) -> None:
-    """Kill a core that is still there and reap it, unless the OS refuses the kill."""
-    with contextlib.suppress(OSError):
-        if process.poll() is None:
+    """Kill a core that is still there and reap it. One that the OS would not
+    kill is reaped when it exits by itself."""
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
             process.kill()
-        process.wait()
+    process.wait()
 
 
-def _end(process: subprocess.Popen) -> None:
-    """Close the pipes, then end the core."""
+def _close(process: subprocess.Popen) -> None:
     for pipe in (process.stdin, process.stdout):
         with contextlib.suppress(OSError):
             pipe.close()
-    _stop(process)

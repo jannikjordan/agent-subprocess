@@ -1427,8 +1427,8 @@ class CoreTransport(CheckStage):
             if self._session_negotiate is not None:
                 self._session_negotiate(enabled)
             self._opening_hello = hello
+        self._unsent = False  # before the write: one that raises may have delivered the request
         self._send_request(budget)
-        self._unsent = False
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
 

@@ -16,8 +16,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import real_core
-from _scenarios import install_fake
+from _binaries import fake_core, real_core
+from _repository import CURRENT
+from _scenarios import install_fake, install_sidecar
 from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, RunSettingError,
                               Session, _client, _core, _run_check)
 from agent_subprocess._settings import read_run
@@ -255,76 +256,135 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SynchronousDeadlineTest(unittest.TestCase):
-    """The caller of the synchronous check waits no longer than its deadline."""
+    """The caller of the synchronous check waits no longer than its deadline,
+    and the SDK alone ends the core it started."""
 
-    def ask(self, start) -> None:
+    def setUp(self):
+        #: Every signal and reap of the started core: (what, the thread).
+        self.events = []
+        self.processes = []
+        self.threads = []
+
+    def observed(self, start):
+        """`start`, with the process's signals and its reaping recorded."""
+        def observe(path):
+            self.threads.append(threading.current_thread())
+            process = start(path)
+            self.processes.append(process)
+            for name in ("kill", "poll", "wait"):
+                def call(*args, _name=name, _real=getattr(process, name), **kwargs):
+                    if _name == "kill":
+                        self.events.append(("kill", threading.current_thread().name))
+                    before = process.returncode
+                    result = _real(*args, **kwargs)
+                    if before is None and process.returncode is not None:
+                        self.events.append(("reap", threading.current_thread().name))
+                    return result
+
+                setattr(process, name, call)
+            return process
+
+        return observe
+
+    def ask(self, start, core=None, frame=b"") -> None:
         """One check with 0.5 seconds, which times out in that time."""
         answers = []
-        with patch.object(_run_check, "_start", start):
+        with patch.object(_run_check, "_start", self.observed(start)):
             began = time.monotonic()
-            caller = threading.Thread(
-                target=lambda: answers.append(_run_check.check_now(real_core(), "held", b"", 0.5)), daemon=True)
+            caller = threading.Thread(target=lambda: answers.append(
+                _run_check.check_now(core or real_core(), "held", frame, 0.5)), daemon=True)
             caller.start()
             caller.join(BOUND)
             elapsed = time.monotonic() - began
         self.assertEqual([answer.code for answer in answers], ["timeout"])
         self.assertLess(elapsed, 5)
 
-    def reaped(self, processes: list) -> None:
+    def reaped(self, thread: str) -> None:
+        """The core was reaped, by `thread` alone, and nothing signalled it later."""
         deadline = time.monotonic() + BOUND
-        while not (processes and processes[0].returncode is not None) and time.monotonic() < deadline:
+        while not any(what == "reap" for what, _ in self.events) and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertIsNotNone(processes[0].returncode)
+        self.assertIsNotNone(self.processes[0].returncode)
+        self.assertEqual({name for _, name in self.events}, {thread})
+        self.assertEqual(self.events[-1][0], "reap")
 
-    def test_a_core_behind_an_open_pipe_is_reaped(self):
+    def dialogue_ends(self) -> None:
+        self.threads[0].join(BOUND)
+        self.assertFalse(self.threads[0].is_alive())
+
+    def fake(self, *steps) -> Path:
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        core = Path(folder.name) / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
+        install_sidecar(fake_core(), core, {"stdin": "on_demand", "steps": list(steps)}, "core.jsonl")
+        return core
+
+    def held(self):
+        """A start whose core's output another holder keeps open, and the way to close it."""
         read, write = os.pipe()
-        self.addCleanup(os.close, write)  # held open until after the assertions
-        start, processes = _run_check._start, []
+        closed, start = [], _run_check._start
+
+        def close():
+            if not closed:
+                closed.append(os.close(write))
 
         def held(path):
             process = start(path)
             process.stdout.close()
             process.stdout = os.fdopen(read, "rb", 0)
-            processes.append(process)
             return process
 
-        self.ask(held)
-        self.reaped(processes)
+        self.addCleanup(close)
+        return held, close
 
-    def test_a_start_that_hangs_is_left_and_its_process_reaped(self):
-        release = threading.Event()
-        self.addCleanup(release.set)
-        start, processes = _run_check._start, []
+    def test_a_core_behind_an_open_pipe_is_reaped(self):
+        start, close = self.held()
+        self.ask(start)
+        self.reaped("agent-subprocess-check-reaper")
+        self.assertTrue(self.threads[0].is_alive())  # blocked on the pipe, without the core
+        close()
+        self.dialogue_ends()
 
-        def hung(path):
-            release.wait(BOUND)
-            processes.append(start(path))
-            return processes[0]
-
-        self.ask(hung)
-        self.assertEqual(processes, [])
-        release.set()
-        self.reaped(processes)
-
-    def test_a_pipe_that_stays_open_and_a_kill_that_fails(self):
-        read, write = os.pipe()
-        self.addCleanup(os.close, write)
+    def test_a_core_the_system_will_not_kill_is_reaped_when_it_exits(self):
         start = _run_check._start
 
-        def held(path):
+        def unkillable(path):
             process = start(path)
-            process.stdout.close()
-            process.stdout = os.fdopen(read, "rb", 0)
 
             def kill():
                 raise PermissionError("synthetic")
 
-            self.addCleanup(process.wait)
-            self.addCleanup(type(process).kill, process)
             process.kill = kill
             return process
 
-        self.ask(held)
+        self.ask(unkillable, self.fake({"sleep_ms": 3000}))
+        self.reaped("agent-subprocess-check-reaper")
+        self.dialogue_ends()
+
+    def test_a_core_that_answered_and_stays_is_the_reapers(self):
+        """The deadline passes while the dialogue waits for the exit."""
+        hello = {"type": "hello", "protocol": 1, "core_version": "0.18.0", "features": CURRENT}
+        answer = {"type": "checked", "id": "held", "refusal": None, "control_lane": False}
+        core = self.fake({"emit": hello}, {"read_stdin": {"lines": 1}}, {"emit": answer}, {"close_stdout": True},
+                         {"sleep_ms": 30_000})
+        self.ask(_run_check._start, core, b"{}\n")
+        self.reaped("agent-subprocess-check-reaper")
+        self.dialogue_ends()
+
+    def test_a_start_that_hangs_is_left_and_its_process_reaped(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        start = _run_check._start
+
+        def hung(path):
+            release.wait(BOUND)
+            return start(path)
+
+        self.ask(hung)
+        self.assertEqual(self.processes, [])
+        release.set()
+        self.dialogue_ends()
+        self.reaped("agent-subprocess-check")
 
 
 if __name__ == "__main__":
