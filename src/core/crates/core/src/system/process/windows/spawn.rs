@@ -151,7 +151,7 @@ fn creation_error(error: io::Error, program: &OsStr, job: HANDLE) -> Error {
     }
 }
 
-fn standard_device(name: &str, access: u32, inherit: bool) -> io::Result<Owned> {
+pub(super) fn standard_device(name: &str, access: u32, inherit: bool) -> io::Result<Owned> {
     let path = wide(OsStr::new(name));
     let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

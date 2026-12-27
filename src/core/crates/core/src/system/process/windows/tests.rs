@@ -59,6 +59,7 @@ async fn duplicated_external_writer_waits_for_eof_or_deadline() {
 }
 
 use super::{Spec, command_line, descends_from, environment_block, refuses_a_descendant};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use std::collections::HashMap;
 
 #[test]
@@ -165,4 +166,70 @@ fn a_member_found_in_the_same_sweep_roots_a_refused_child() {
     assert!(!refuses_a_descendant(&[12], &parents, &[10]));
     assert!(refuses_a_descendant(&[12], &parents, &[10, 11]));
     assert!(!refuses_a_descendant(&[20], &parents, &[10, 11]));
+}
+
+#[test]
+fn a_dropped_terminal_run_restores_the_console_modes() {
+    use super::{Child, Spec, StdioMode};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    // The role of this process: unset for the test, then the core, then the provider.
+    const ROLE: &str = "AGENT_SUBPROCESS_TEST_CONSOLE_ROLE";
+    const NAME: &str = "system::process::windows::tests::a_dropped_terminal_run_restores_the_console_modes";
+    let input = || super::spawn::standard_device("CONIN$", GENERIC_READ | GENERIC_WRITE, false).unwrap();
+    let mode = |console: &super::Owned| {
+        let mut mode = 0;
+        // SAFETY: the handle is open and `mode` is a live output slot.
+        assert_ne!(unsafe { GetConsoleMode(console.0, &mut mode) }, 0);
+        mode
+    };
+    match std::env::var(ROLE).ok().as_deref() {
+        Some("provider") => {
+            let console = input();
+            // SAFETY: the handle is open.
+            assert_ne!(unsafe { SetConsoleMode(console.0, mode(&console) ^ ENABLE_ECHO_INPUT) }, 0);
+            std::fs::write("changed", b"").unwrap();
+            // The job ends this process; the limit covers a failed test.
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        Some("core") => {
+            let console = input();
+            let before = mode(&console);
+            let mut env: Vec<_> = std::env::vars_os().filter(|(key, _)| key != ROLE).collect();
+            env.push((ROLE.into(), "provider".into()));
+            let spec = Spec {
+                argv: vec![std::env::current_exe().unwrap().into(), "--exact".into(), NAME.into()],
+                cwd: std::env::current_dir().unwrap(),
+                env,
+                label: "auth",
+            };
+            let mut child: Child = super::spawn(&spec, StdioMode::Terminal).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(child.tree.start()).unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while !std::path::Path::new("changed").exists() {
+                assert!(Instant::now() < until, "the provider did not change the console");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_ne!(mode(&console), before);
+            drop(child);
+            assert_eq!(mode(&console), before, "the console modes stayed changed");
+        }
+        _ => {
+            // A console of its own, without a window, so no other test shares it.
+            let directory = crate::system::platform::TemporaryDirectory::for_test();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(ROLE, "core")
+                .current_dir(directory.path())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            crate::child_test::assert_ran_one_test(&output);
+        }
+    }
 }
