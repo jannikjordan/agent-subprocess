@@ -374,3 +374,32 @@ fn an_unknown_nested_member_is_invalid_for_the_schema_and_the_reader() {
         assert!(super::Facts::read(&changed, &json!([]), None).is_none(), "{pointer}");
     }
 }
+
+#[test]
+fn a_repeated_name_answers_like_a_single_one() {
+    let asked = asked(entry("claude"), "run");
+    let repeated = |names: &[&str]| json!(names.repeat(20));
+    let legacy = json!({"operation": null, "permissions": "prompt_only", "session": null, "resume": false});
+    let run = json!({
+        "operation": "run", "permissions": "prompt_only", "session": null, "resume": false,
+        "approval_mode": "ask", "native_tools": [],
+    });
+    for (query, names) in [
+        (legacy, &["reports", "output_schema"][..]),
+        (run, &["auto_deny", "reports", "auto_approve"][..]),
+    ] {
+        let answer = |selected: Value| {
+            let mut query = query.clone();
+            query["selected"] = selected;
+            let frame = json!({
+                "type": "feature_status", "id": "asked", "query": query, "facts": entry("claude"),
+                "core_features": [],
+            });
+            assert!(valid("feature-status.schema.json", &frame), "{query}");
+            asked.ask(&query, Platform::Darwin)
+        };
+        let once = answer(json!(names));
+        assert!(once.is_some());
+        assert_eq!(answer(repeated(names)), once, "{query}");
+    }
+}

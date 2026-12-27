@@ -97,14 +97,17 @@ fn retention(query: &Map<String, Value>) -> Option<(Option<String>, bool)> {
     Some((session, query.get("resume")?.as_bool()?))
 }
 
-/// The selected names, each one of `registry` and no more than it has.
+/// The selected names, each one of `registry`. A repeat says nothing new; the
+/// first place a name takes is kept.
 fn selected(value: &Value, registry: &[&'static str]) -> Option<Vec<&'static str>> {
-    value
-        .as_array()
-        .filter(|names| names.len() <= registry.len())?
-        .iter()
-        .map(|name| registry.iter().copied().find(|known| name == known))
-        .collect()
+    let mut found = Vec::new();
+    for name in value.as_array()? {
+        let known = registry.iter().copied().find(|known| name == known)?;
+        if !found.contains(&known) {
+            found.push(known);
+        }
+    }
+    Some(found)
 }
 
 fn legacy_query(query: &Map<String, Value>) -> Option<LegacyQuery> {

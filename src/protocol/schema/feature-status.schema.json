@@ -84,7 +84,7 @@
         "permissions": {"enum": ["prompt_only", "workspace_read", "user_cli"]},
         "session": {"enum": ["ephemeral", "persistent", null]},
         "resume": {"type": "boolean", "description": "True only with a persistent session."},
-        "selected": {"type": "array", "maxItems": 3, "items": {"enum": ["output_schema", "reports", "answer_deltas"]}}
+        "selected": {"type": "array", "items": {"enum": ["output_schema", "reports", "answer_deltas"]}}
       }
     }
   }
