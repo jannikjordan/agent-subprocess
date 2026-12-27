@@ -238,7 +238,7 @@ fn probed_inventories_of_this_system_answer_as_recorded() {
     let recording = Recording::load();
     let mut tally = Tally::default();
     let probed = inventories::probe(&recording.cases);
-    for (inventory, asked) in &probed {
+    for (inventory, asked) in probed {
         ask_inventory(&recording, &mut tally, system, inventory, asked);
     }
     tally.assert_equal(&format!("{} probed", system.0));
