@@ -9,7 +9,7 @@ mod entry;
 mod tests;
 
 use crate::providers::Provider;
-pub(crate) use candidate::{Candidate, ChatFacts, RunFacts};
+pub(crate) use candidate::{APP_PARTS, Candidate, ChatFacts, RunFacts};
 use serde_json::{Map, Value};
 
 /// Longer texts are no fact a core sends.

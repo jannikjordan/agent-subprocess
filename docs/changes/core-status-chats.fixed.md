@@ -1,1 +1,1 @@
-**Status:** a failed inventory cleanup no longer reports chat features as available.
+**Status:** a failed inventory cleanup no longer reports run or chat features as available.

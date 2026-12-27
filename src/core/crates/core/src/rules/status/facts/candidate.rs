@@ -55,7 +55,7 @@ pub(crate) struct AppProfile {
     pub(crate) minimum_version: Option<String>,
 }
 
-const APP_PARTS: [&str; 3] = ["app_tools", MULTI_SERVER, SYSTEM_PROMPT];
+pub(crate) const APP_PARTS: [&str; 3] = ["app_tools", MULTI_SERVER, SYSTEM_PROMPT];
 const SHARED: [&str; 12] = [
     "source", "version", "compatible", "problem", "evidence", "deferred", "route_checks",
     "probe_error", "app_tools", MULTI_SERVER, SYSTEM_PROMPT, "session",

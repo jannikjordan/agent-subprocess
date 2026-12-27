@@ -5,6 +5,7 @@ use crate::base::failure::{Error, Failure, os_failure};
 use crate::install::compat::HelpCache;
 use crate::providers::{Provider, claude_session};
 use crate::rules::evidence;
+use crate::rules::status::facts::APP_PARTS;
 use crate::system::platform;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::InventoryFrame;
@@ -277,6 +278,29 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
     vec![codex, claude]
 }
 
+/// The probes ran before `failure`, so their success no longer holds. Every
+/// run and chat answer repeats it, also where it reads an app part or a route
+/// check instead of the probe error.
+fn withdraw_checks(checks: &mut Value, failure: &Failure) {
+    for operation in ["run", "interactive"] {
+        let Some(facts) = checks.get_mut(operation).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        // Also has to agree with the entry for a run's facts to be read back.
+        facts.insert("compatible".to_owned(), json!(false));
+        facts.insert("probe_error".to_owned(), failure.to_json());
+        // The usage guard and image input read only the check of their route.
+        if let Some(routes) = facts.get_mut("route_checks").and_then(Value::as_object_mut) {
+            routes.values_mut().for_each(|problem| *problem = json!(failure.message));
+        }
+        for name in APP_PARTS {
+            if let Some(part) = facts.get_mut(name).and_then(Value::as_object_mut) {
+                part.insert("problem".to_owned(), json!(failure.message));
+            }
+        }
+    }
+}
+
 /// Build inventory entries after cleanup so an invalid frame during cleanup
 /// still fails every entry.
 pub fn finish_inventory(
@@ -299,14 +323,8 @@ pub fn finish_inventory(
                     info.model_catalog_error = Some(failure.clone());
                 }
                 info.model_aliases = false;
-                // The probes ran before the failure, so their success no longer holds.
-                // A run's facts also have to agree with the entry to be read back.
-                for operation in ["run", "interactive"] {
-                    let checks = info.feature_checks.as_mut();
-                    if let Some(facts) = checks.and_then(|checks| checks.get_mut(operation)) {
-                        facts["compatible"] = json!(false);
-                        facts["problem"] = json!(failure.message);
-                    }
+                if let Some(checks) = &mut info.feature_checks {
+                    withdraw_checks(checks, &failure);
                 }
                 info.error = Some(failure);
                 info.compatible = false;
