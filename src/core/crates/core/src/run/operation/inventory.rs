@@ -383,3 +383,6 @@ pub fn invalid_inventory() -> Vec<Value> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod sign_in_facts;
