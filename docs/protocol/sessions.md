@@ -115,7 +115,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
   `unrestricted_ack_required`.
 - A malformed acknowledgement returns `invalid_request`.
 - Selecting `auto_review` is its opt-in.
-- The SDK omits the acknowledgement for legacy modes.
+- The other modes ignore the acknowledgement. The SDK sends it as the app gave it.
 
 ## Workspace trust for configured sessions
 
@@ -146,10 +146,9 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 ## Mixed versions
 
 - An SDK sends `open_session` only to a core that lists `interactive`.
-- Against a core that does not, the SDK settles the session `failed` with
-  `unsupported_setting` without writing a request and ends the core as after a failed
-  handshake: the core works but does not offer the operation, so this is not
-  `core_error`.
+- A core older than the SDK, one without `interactive` included, receives nothing. The
+  session settles `failed` with `core_error`:
+  `The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.`
 - An SDK that does not know `interactive` never sends session frames, and a core never
   sends a `session_event`, a session result or an interactive error code or reason to a
   run or an inventory.

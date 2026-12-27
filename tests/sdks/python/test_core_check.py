@@ -40,6 +40,26 @@ def refusal(raise_as="result", **changes) -> dict:
             "tool": None, "remedy": None, **changes}
 
 
+def frames_sent(log: Path) -> list:
+    """The frames a fake core read, in order."""
+    read = b"".join(bytes.fromhex(entry["hex"]) for entry in read_observations(log) if entry["event"] == "read")
+    return [json.loads(line) for line in read.splitlines()]
+
+
+def frames_read(log: Path) -> list:
+    """The types of the frames a fake core read, in order."""
+    return [frame["type"] for frame in frames_sent(log)]
+
+
+def core_is_gone(case: unittest.TestCase, transport) -> None:
+    """The core of `transport` was reaped, its owner thread ended and its pipes are closed."""
+    process = transport._process
+    case.assertIsNotNone(process.returncode)
+    process._thread.join(BOUND)
+    case.assertFalse(process._thread.is_alive())
+    case.assertTrue(all(pipe is None or _core._pipe_closed(pipe) for pipe in process._pipes))
+
+
 class Checking(_core.RunOperation):
     """A run whose core is asked first, with an optional payload hook."""
 
@@ -85,9 +105,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
 
     def frames(self) -> list:
         """What the SDK wrote, frame by frame."""
-        log = self.core.with_name(_OBSERVED)
-        read = b"".join(bytes.fromhex(entry["hex"]) for entry in read_observations(log) if entry["event"] == "read")
-        return [json.loads(line)["type"] for line in read.splitlines()]
+        return frames_read(self.core.with_name(_OBSERVED))
 
     def assert_error(self, result, code, message=None):
         self.assertEqual(result.error.code, code, result.error)
@@ -331,6 +349,24 @@ class LoopShutdownTest(unittest.TestCase):
             transport = asyncio.run(asyncio.wait_for(abandon(), BOUND))
             self.assertEqual(transport._settled.result().result.status, "cancelled")
             self.assertTrue(asyncio.run(wait_until(lambda: transport._process.returncode is not None, BOUND)))
+
+    def test_a_loop_closed_hard_leaves_no_core_behind_that_got_no_request(self):
+        """The core ignores the end of its input, and nothing of the loop runs again."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            core = Path(folder) / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
+            install_sidecar(fake_core(), core, {"stdin": "on_demand", "steps": [
+                {"emit": _HELLO}, _LINE, {"touch": "asked"}, {"sleep_ms": 60000}]}, _OBSERVED)
+            loop = asyncio.new_event_loop()
+
+            async def abandon():
+                transport = _core.CoreTransport(core, operation(), lambda _: None, watchdog_seconds=0.5)
+                await wait_until((Path(folder) / "asked").exists, BOUND)
+                return transport
+
+            transport = loop.run_until_complete(asyncio.wait_for(abandon(), BOUND))
+            loop.close()
+            transport._process._thread.join(BOUND)
+            core_is_gone(self, transport)
 
 
 def _nothing():

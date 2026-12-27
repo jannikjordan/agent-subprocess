@@ -302,6 +302,7 @@ def public_event(frame: dict[str, Any]) -> SessionEvent:
         if key in data:
             data[key] = tuple(data[key])
     if kind == "approval_request":
+        data.pop("policy_decision", None)  # for the SDK's own reply
         data["approval_kind"] = data.pop("kind")
     return _EVENT_TYPES[kind](
         session_ref=frame["session_ref"], provider=frame["provider"],

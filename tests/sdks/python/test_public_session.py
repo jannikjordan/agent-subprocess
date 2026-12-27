@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from _repository import CURRENT
 from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
+from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
     ApprovalRequest,
     ApprovalReviewCompleted,
@@ -89,6 +89,7 @@ class PublicEventTest(unittest.TestCase):
                 specified = set(_DATA[kind])
                 if kind == "approval_request":
                     specified.remove("kind")
+                    specified.remove("policy_decision")  # the SDK's own, never public
                     specified.add("approval_kind")
                 if kind == "notice":
                     specified.update(("core_count", "sdk_count"))
@@ -118,10 +119,14 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.binary = fake_core()
         self.root = Path(self.enterContext(workspace_directory())).resolve()
 
-    async def open(self, script, *ids, **settings):
+    async def open(self, script, *ids, _checked=True, **settings):
         self.case = Path(tempfile.mkdtemp(dir=self.root))
         executable = self.case / ("test-core.exe" if os.name == "nt" else "test-core")
-        install_sidecar(self.binary, executable, {"stdin": "on_demand", "steps": script.steps}, _RECORDS)
+        steps = script.steps
+        if _checked:  # the core is asked right after its hello
+            at = next(index for index, step in enumerate(steps) if step.get("emit", {}).get("type") == "hello") + 1
+            steps = [*steps[:at], *checked_steps(_REF), *steps[at:]]
+        install_sidecar(self.binary, executable, {"stdin": "on_demand", "steps": steps}, _RECORDS)
         request = SessionRequest(script.provider, self.root, workspace_trusted=True, **settings)
         ids = iter([_REF, *ids])
         self.enterContext(patch.object(_session_api, "uuid4", side_effect=lambda: SimpleNamespace(hex=next(ids))))
@@ -143,7 +148,10 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         records = read_observations(self.case / _RECORDS)
         self.assertFalse(any(entry["event"] == "assertion_failed" for entry in records))
         received = b"".join(bytes.fromhex(entry["hex"]) for entry in records if entry["event"] == "read")
-        return [json.loads(line) for line in received.splitlines()]
+        frames = [json.loads(line) for line in received.splitlines()]
+        if frames:
+            self.assertEqual(frames.pop(0)["type"], "check")
+        return frames
 
     def observe_reader_wait(self):
         """Signal the transport entering cancellation-aware reader backpressure."""
@@ -236,7 +244,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             with patch.object(_core.CoreTransport, "_on_hello", observe_hello), patch.object(
                 _core.CoreTransport, "_write", autospec=True,
             ) as write:
-                opening = asyncio.create_task(self.open(script))
+                opening = asyncio.create_task(self.open(script, _checked=False))
                 try:
                     await greeted.wait()
                     self.assertFalse(opening.done(), "startup returned while the fake core was held")
@@ -253,7 +261,11 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         script.steps.append({"wait_for_file": "release", "timeout_ms": 15000})
         observed = asyncio.Event()
 
+        original = _core.CoreTransport._write
+
         def fail_write(transport, frame):
+            if b'"type":"open_session"' not in bytes(frame[:64]):
+                return original(transport, frame)
             loop = asyncio.get_running_loop()
             # An immediate Proactor failure is delivered on the loop even
             # though the buffer reports zero bytes as soon as write returns.

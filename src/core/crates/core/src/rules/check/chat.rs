@@ -15,7 +15,7 @@ use crate::rules::evidence;
 use crate::rules::refusal::{RaiseAs, Refusal};
 use crate::rules::run_rules::{self, table};
 use crate::screening::user_cli;
-use crate::session::{approval, one_turn};
+use crate::session::approval;
 use crate::system::platform::Platform;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -29,7 +29,7 @@ pub(crate) fn check_chat(chat: &Selection) -> Option<Refusal> {
 /// here, whatever an SDK checked before.
 pub(crate) fn check_open_session(provider: Provider, frame: &Map<String, Value>) -> Option<Refusal> {
     let mut chat = Selection::of_open_session(provider.name(), frame);
-    chat.policy_fixture = approval::policy_fixture(frame) || one_turn::fixture_enabled();
+    chat.policy_fixture = approval::policy_fixture(frame);
     check_chat(&chat)
 }
 

@@ -199,6 +199,6 @@ fn checked_policy(
         provider.name(),
         mode,
         retention,
-        || approval::policy_fixture(frame) || one_turn::fixture_enabled(),
+        || approval::policy_fixture(frame),
     )
 }

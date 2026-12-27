@@ -6,8 +6,8 @@ from unittest.mock import patch
 from _binaries import real_core
 from _run_fixture_rules import HOOK_PREFIX
 
-from agent_subprocess import RunError, RunRequest
-from agent_subprocess._core_operations import RunOperation
+from agent_subprocess import RunError, RunRequest, SessionRequest
+from agent_subprocess._core_operations import RunOperation, SessionOperation
 from agent_subprocess._run_check import check_now, raise_refusal, refusal_result
 from agent_subprocess._run_rules import host_os
 
@@ -27,6 +27,14 @@ def preflight(request: RunRequest) -> None:
     if isinstance(answer, RunError) or refusal_result(answer) and answer.refusal["raise_as"] == "result":
         raise AssertionError(f"not an entry answer: {answer!r}")
     raise_refusal(answer)
+
+
+def chat_refusal(request: SessionRequest) -> RunError | None:
+    """What the core refuses this chat with, however `open_session` shows it."""
+    operation = SessionOperation("asking", request, None)
+    answer = check_now(real_core(), "asking", operation.check_frame(), 30)
+    assert not isinstance(answer, RunError), answer
+    return refusal_result(answer)
 
 
 def evidence_off(*rows: str):

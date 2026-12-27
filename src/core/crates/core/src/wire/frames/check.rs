@@ -3,6 +3,7 @@
 use super::Inbound;
 use crate::providers::{Shape, parse_object};
 use crate::rules::check::{Selection, check, check_chat, control_lane};
+use crate::session::approval;
 use crate::wire::fields::{executable, is_wire_id};
 use serde_json::{Value, json};
 
@@ -88,6 +89,8 @@ fn read(text: &str) -> Option<CheckFrame> {
     };
     // No setting: only the test seam's evidence depends on it.
     selection.executable = executable(frame.get("executable")).ok()?;
+    // The test fixture that opens a policy cell for a chat opens it for its check.
+    selection.policy_fixture = operation == Operation::Chat && approval::policy_fixture(&frame);
     Some(CheckFrame {
         id,
         operation,

@@ -21,8 +21,8 @@ from typing import Literal
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
-from ._run_rules import session_launch_config
-from ._run_check import check_frame_of, check_now, raise_refusal, refusal_result
+from ._settings import snapshot
+from ._run_check import await_check, check_frame_of, check_now, raise_refusal, refusal_result
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -73,6 +73,7 @@ class Session:
         _core: CoreLocation | None = None,
         _ask_first: bool = True,
     ):
+        request = snapshot(request, RunRequest)  # the caller's object is not read again
         prompt = request.prompt
         if isinstance(prompt, Prompt):
             try:
@@ -141,26 +142,9 @@ class Session:
     async def _asked(self) -> None:
         """Wait for the core's answer, and raise if it refuses the run so. A
         caller cancelled meanwhile gets no handle, only its cancellation back."""
-        try:
-            await self._transport.checked()
-        except asyncio.CancelledError:
-            self._transport.cancel()
-            # The transport settles on its own, within the watchdog, and
-            # publishes the result as it does.
-            settled = asyncio.ensure_future(self._transport.result())
-            while not settled.done():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(settled)
-            raise
-        answer = self._transport.answer
-        if answer is None:
-            return  # the run settled without an answer
-        try:
-            raise_refusal(answer)
-        except Exception:
-            await self._transport.let_go()
-            raise
-        self._lane = answer.control_lane
+        answer = await await_check(self._transport, self._transport.checked)
+        if answer is not None:  # else the run settled without an answer
+            self._lane = answer.control_lane
 
     def _negotiate(self, credited: bool) -> None:
         if credited:
@@ -231,8 +215,8 @@ class Session:
         self._available.set()
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import decision
-        choice = decision(self._policy, data)
+        from ._approval_policy import offered_decision
+        choice = offered_decision(data)
         try:
             if choice is not None:
                 result = await self._reply(data["request_id"], choice)
@@ -536,10 +520,16 @@ class Client:
             raise WorkspaceTrustError(result)
         return result
 
+    def _launcher_of(self, provider: object) -> tuple[str, ...] | None:
+        """The app's launcher of `provider`; none for one that is no text, which
+        the core refuses."""
+        return self._executables.get(provider) if isinstance(provider, str) else None
+
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:
         """Start one run and clean it up when leaving the context."""
-        session = Session(request, self._executables.get(request.provider), _core=self._core, _ask_first=False)
+        request = snapshot(request, RunRequest)
+        session = Session(request, self._launcher_of(request.provider), _core=self._core, _ask_first=False)
         await session._asked()
         try:
             yield session
@@ -558,7 +548,7 @@ class Client:
         RunSettingError before launch.
         Worker and provider refusals arrive on the event stream.
         """
-        session_launch_config(request)
-        session = AssistantSession(self._core, request, self._executables.get(request.provider))
+        request = snapshot(request, SessionRequest)
+        session = AssistantSession(self._core, request, self._launcher_of(request.provider))
         await session._open()
         return session

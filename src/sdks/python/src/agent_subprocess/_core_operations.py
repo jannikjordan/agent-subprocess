@@ -18,7 +18,7 @@ from ._models import (
     SessionRequest,
 )
 from ._session_events import SessionFailure, SessionResult
-from ._settings import Settings, read_run
+from ._settings import Settings, read_chat, read_run
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
 from ._update import UpdateOperation
@@ -64,6 +64,11 @@ class RunOperation:
     def checks(self) -> bool:
         """Whether the core is asked before the request is written."""
         return self.tags_fit is not None
+
+    @property
+    def request_id(self) -> str:
+        """The id that the check and its answer carry."""
+        return self.run_id
 
     def check_frame(self, host_cwd: str | OSError | None = None) -> bytes:
         """The settings of the request as a `check` frame. They are read here,
@@ -127,13 +132,18 @@ class _Launcher:
         return self._programs[host_cwd]
 
     def argv(self, host_cwd: str | OSError | None) -> "tuple[str | None, ...] | None":
-        """The launcher as plain strings. What is no path is None, which the run
-        frame refuses."""
+        """The launcher as plain strings, its program resolved for a run."""
+        written = self.written()
+        return (self.program(host_cwd), *written[1:]) if written else written
+
+    def written(self) -> "tuple[str | None, ...] | None":
+        """The launcher as the caller named it, in plain strings. What is no path
+        is None, which the request frame refuses."""
         if self._none:
             return None
         self._argv.extend(map(_plain_path, self._unread))
         self._unread = ()
-        return (self.program(host_cwd), *self._argv[1:]) if self._argv else ()
+        return tuple(self._argv)
 
 
 def _plain_path(item: object) -> str | None:
@@ -207,9 +217,35 @@ class SessionOperation:
     session_ref: str
     request: SessionRequest
     executable: object = None
+    #: The launcher, read once from `executable`.
+    launcher: "_Launcher | None" = field(default=None, init=False)
+    #: The request as read once; `request` then holds the same values.
+    settings: Settings | None = field(default=None, init=False)
+
+    @property
+    def request_id(self) -> str:
+        """The id that the check and its answer carry."""
+        return self.session_ref
+
+    def check_frame(self, host_cwd: str | OSError | None = None) -> bytes:
+        """The settings of the request as a `check` frame."""
+        if self.settings is None:
+            settings = read_chat(self.request)
+            object.__setattr__(self, "settings", settings)  # read once, then fixed
+            object.__setattr__(self, "request", settings.request)
+        return self.settings.frame(self.session_ref, self._launcher().written())
+
+    def payload(self, host_cwd: str | OSError | None) -> "tuple[SessionOpenEncodings, SessionFrames]":
+        """The request frames and the decoder of their answers."""
+        return self.frame(), self.inbound()
 
     def frame(self) -> SessionOpenEncodings:
-        return prepare_open_session(self.session_ref, self.request, self.executable)
+        return prepare_open_session(self.session_ref, self.request, self._launcher().written())
+
+    def _launcher(self) -> "_Launcher":
+        if self.launcher is None:
+            object.__setattr__(self, "launcher", _Launcher(self.executable))
+        return self.launcher
 
     def inbound(self) -> SessionFrames:
         return SessionFrames(self.session_ref, self.request.provider)
@@ -239,7 +275,7 @@ SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
 def asks(operation: object) -> bool:
     """Whether the core is asked before the operation's request is written."""
-    return isinstance(operation, RunOperation) and operation.checks
+    return isinstance(operation, SessionOperation) or isinstance(operation, RunOperation) and operation.checks
 
 
 class RequestFrame:
