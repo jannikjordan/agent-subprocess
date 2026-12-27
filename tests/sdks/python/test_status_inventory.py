@@ -162,8 +162,13 @@ class HandBuiltTest(unittest.TestCase):
     def test_without_a_core_the_generated_names_answer(self):
         with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
             run = ProviderInfo("codex").feature_status(operation="run")
+            chat = ProviderInfo("codex").feature_status(operation="interactive")
+            named = ProviderInfo("codex").feature_status(operation="interactive", native_tools=("web_search",))
             app = ProviderInfo("claude").feature_status(operation="run", permissions="app_tools")
-        self.assertEqual({row.name for row in run}, set(tables.DISCOVERY_FEATURES))
+        tools = set(tables.NATIVE_TOOL_RULES["tools"])
+        self.assertEqual({row.name for row in run}, {*tables.DISCOVERY_FEATURES, *tools})
+        self.assertEqual({row.name for row in chat}, set(tables.DISCOVERY_FEATURES))
+        self.assertEqual({row.name for row in named}, {*tables.DISCOVERY_FEATURES, *tools})
         self.assertEqual({row.code for row in (*run, *app)}, {"core_error"})
         self.assertEqual([row.name for row in app], ["app_tools"])
 

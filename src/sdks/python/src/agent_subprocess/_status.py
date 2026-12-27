@@ -148,4 +148,8 @@ def _closed(query: dict, error: RunError, answers: dict) -> tuple[FeatureStatus,
         names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
     else:
         names = tables.DISCOVERY_FEATURES
+    # The core lists the native tools for every run, and for a chat that names one.
+    if names != (_APP_TOOLS,) and (query["operation"] == "run"
+                                   or query["operation"] == "interactive" and query["native_tools"]):
+        names += tuple(name for name in tables.NATIVE_TOOL_RULES["tools"] if name not in names)
     return tuple(FeatureStatus(name, False, error.code, error.message) for name in names)
