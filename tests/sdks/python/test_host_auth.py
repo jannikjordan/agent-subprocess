@@ -236,6 +236,20 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual((result.outcome, result.status), ("failed", "signed_in_eligible"))
                 self.assertEqual((result.error.code, result.error.message), (expected_code, message))
 
+    async def test_a_version_too_long_to_keep_closes_every_sign_in_route(self):
+        # A part of more than nine digits is the way to be too old without a banner.
+        codex = self.install([], name="codex-long", version="codex-cli 0.1.1000000000")._executables["codex"][0]
+        for banner in ("1.1000000000.0 (Claude Code)", "1.0.1000000000 (Claude Code)"):
+            with self.subTest(banner=banner):
+                client = Client(executables={"codex": codex, "claude": self.install_claude(version=banner)})
+                for info in await client.list_providers(operation="auth"):
+                    self.assertEqual((info.version, info.error.code), (None, "cli_too_old"))
+                    rows = info.feature_status(operation="auth")
+                    self.assertEqual([row.name for row in rows if row.available], [])
+                    self.assertEqual({row.code for row in rows}, {"cli_too_old", "unsupported_setting"})
+                    status = next(row for row in rows if row.name == "auth_status")
+                    self.assertEqual((status.code, status.message), ("cli_too_old", info.error.message))
+
     async def test_logout_polling_stops_at_cancellation_or_deadline(self):
         for name, deadline, outcome in (("cancel", 10, "cancelled"), ("deadline", 2, "timed_out")):
             with self.subTest(outcome=outcome):
