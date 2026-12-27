@@ -99,6 +99,9 @@ class CheckStage:
         # The request is not written while the stage holds it: until the answer
         # and the payload are there.
         self._holding = holding
+        # Unlike the stage, this ends only with the write: a request can still
+        # turn out too large for its frame after the answer.
+        self._unsent = holding
         self._undated = False
         self._hello: Hello | None = None
         self._hello_line = b""
@@ -141,6 +144,11 @@ class CheckStage:
     async def checked(self) -> None:
         """Wait for the answer to the check, or for the operation to settle without one."""
         await asyncio.wait((self._answered, self._settled), return_when=asyncio.FIRST_COMPLETED)
+
+    async def let_go(self) -> None:
+        """Wait until the transport is done with its core: every handle closed
+        and the core reaped, unless the OS refused the kill."""
+        await asyncio.shield(self._unpiped)
 
     @property
     def _lane(self) -> bool:

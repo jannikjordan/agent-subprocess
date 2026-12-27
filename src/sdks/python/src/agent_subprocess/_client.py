@@ -158,7 +158,7 @@ class Session:
         try:
             raise_refusal(answer)
         except Exception:
-            await self._transport.closed()
+            await self._transport.let_go()
             raise
         self._lane = answer.control_lane
 

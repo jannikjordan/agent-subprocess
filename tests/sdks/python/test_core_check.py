@@ -11,12 +11,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import install_sidecar, read_observations, wait_until
-from agent_subprocess import Prompt, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, _client, _core
 
 BOUND = 10
 RUN_ID = "run-check"
@@ -173,6 +174,45 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                                            watchdog_seconds=0.5)
                 await asyncio.wait_for(transport.closed(), 15)
                 self.assertIsNotNone(transport._process.returncode)
+
+    async def test_a_core_whose_request_outgrew_its_frame_is_killed_at_the_watchdog(self):
+        """The answer came, but the request was never written."""
+        def controlled():
+            run = RunRequest("codex", os.path.abspath("."), Prompt.text("Synthetic."), permissions="user_cli",
+                             workspace_trusted=True)
+            return Checking(RUN_ID, run)
+
+        base = len(controlled().payload(None)[0])
+        opted = base + len(',"run_usage":true') + len(',"tool_inventory":true')
+        for name, limit, lane in (("an opt-in", base, False), ("the event window", opted, True)):
+            credit = {"features": [*CURRENT, "interactive_event_credit"]}
+            with self.subTest(name), patch.object(_core, "MAX_OUTBOUND_FRAME_BYTES", limit), \
+                    patch.dict(_HELLO, credit):
+                transport = self.transport(_LINE, checked(control_lane=lane), {"sleep_ms": 60000},
+                                           run=controlled(), watchdog_seconds=0.5)
+                self.assertEqual((await asyncio.wait_for(transport.result(), BOUND)).result.status, "failed")
+                await asyncio.wait_for(transport.closed(), 15)
+                self.assertIsNotNone(transport._process.returncode)
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_a_refusal_does_not_wait_for_a_core_the_system_will_not_kill(self):
+        steps = [{"emit": _HELLO}, _LINE, checked(refusal=refusal("setting")), {"sleep_ms": 8000}]
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": steps}, _OBSERVED)
+        transports = []
+
+        def short(*args, **kwargs):
+            transports.append(_core.CoreTransport(*args, watchdog_seconds=0.5, **kwargs))
+            return transports[0]
+
+        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)}), \
+                patch.object(_client, "CoreTransport", short), \
+                patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)), \
+                patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
+            with self.assertRaises(RunSettingError):
+                async with asyncio.timeout(5):
+                    async with Client().start(RunRequest("codex", str(self.root), Prompt.text("Synthetic."))):
+                        pass
+        await asyncio.wait_for(transports[0].closed(), 15)
 
     async def test_an_early_end_of_the_core_is_a_core_error(self):
         for name, steps in (("exit", [_LINE]), ("closed output", [_LINE, {"close_stdout": True}, _EOF])):

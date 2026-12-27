@@ -1403,7 +1403,7 @@ class CoreTransport(CheckStage):
                 from ._protocol_tables import EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES
                 import json
                 self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
-                if len(self._request) > 8 * 1024 * 1024:
+                if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:
                     self.session_failed(WireError("invalid_request", "The run request is too large."))
                     return
             self._inbound.select_credit(enabled)
@@ -1428,6 +1428,7 @@ class CoreTransport(CheckStage):
                 self._session_negotiate(enabled)
             self._opening_hello = hello
         self._send_request(budget)
+        self._unsent = False
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
 
@@ -1621,9 +1622,8 @@ class CoreTransport(CheckStage):
         if decision.expire and not self._expired:
             self._expired = True
             self._abandon()
-            # A killed core is still served until its exit confirms the kill; one left running or that the OS
-            # refused to kill is left to its `_CoreProcess`. One that never got a request has no CLI, on any system.
-            killed = (self._holding or _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation)) and self._kill("expiry")
+            # A killed core is served until it exits, else left to its `_CoreProcess`. Without a request it has no CLI.
+            killed = (self._unsent or _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation)) and self._kill("expiry")
             if not killed and not self._released.done():
                 self._released.set_result(None)
         if decision.terminate:
