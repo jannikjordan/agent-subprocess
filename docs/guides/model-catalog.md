@@ -56,5 +56,5 @@ These failures return a typed `RunResult.error` before sending the prompt:
 | --- | --- |
 | `resolved_model`, Codex family | Concrete ID, even if run later fails |
 | `resolved_model`, literal Codex or Claude name (e.g. `haiku`) | Supplied selector |
-| `resolved_model`, omitted, unresolved or older core | `None` |
+| `resolved_model`, omitted or unresolved | `None` |
 | `actual_model` | Provider-observed model, when available |

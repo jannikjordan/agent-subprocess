@@ -57,7 +57,7 @@ Codex reports remain absent from the flat `features` tuple. An eligible report r
 - An ephemeral chat check can expose `minimum_version="0.177.4"` for Codex or
   `"2.1.346"` for Claude; its refusal names the detected stable version or says it could
   not be verified.
-- Older cores keep ordinary inventory and static checks.
+- A core older than the SDK fails the inventory with `core_error`.
 - Unknown optional facts are ignored; malformed known facts fail decoding.
 
 ## Configured runs and policies

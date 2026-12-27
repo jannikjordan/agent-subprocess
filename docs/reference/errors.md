@@ -8,7 +8,7 @@ Public exceptions can be pickled and copied. As with every Python exception, `__
 
 Rows with a slash show `code` / `reason`.
 
-Schema, report and explicit delta preflight can raise `RunSettingError` before a run starts.
+The core's check of a run can raise `RunSettingError` before a run starts. See [who decides a run](run-lifecycle.md#who-decides-a-run).
 
 ## Run
 
