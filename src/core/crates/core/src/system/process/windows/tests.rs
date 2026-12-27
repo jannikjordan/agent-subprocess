@@ -218,6 +218,12 @@ fn a_dropped_terminal_run_restores_the_console_modes() {
             assert_ne!(mode(&console), before);
             drop(child);
             assert_eq!(mode(&console), before, "the console modes stayed changed");
+            // A provider that never resumed: a later change by someone else stays.
+            let child: Child = super::spawn(&spec, StdioMode::Terminal).unwrap();
+            // SAFETY: the handle is open.
+            assert_ne!(unsafe { SetConsoleMode(console.0, before ^ ENABLE_ECHO_INPUT) }, 0);
+            drop(child);
+            assert_eq!(mode(&console), before ^ ENABLE_ECHO_INPUT, "old modes were written back");
         }
         _ => {
             // A console of its own, without a window, so no other test shares it.

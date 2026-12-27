@@ -246,9 +246,11 @@ async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
             Ok(())
         }
     });
+    // A first spec may build the fake CLI, which must not use up the deadline.
+    let (held_spec, queued_spec) = (helper.spec(), helper.spec());
     let deadline = Instant::now() + PATIENCE;
-    let first = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(blocker));
-    let queued = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(gate));
+    let first = start(held_spec, &stop, deadline, StdioMode::Pipes, None, Some(blocker));
+    let queued = start(queued_spec, &stop, deadline, StdioMode::Pipes, None, Some(gate));
     tokio::pin!(first, queued);
     // One poll sends each request; the held gate keeps both unanswered.
     tokio::select! {
@@ -322,104 +324,105 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
     appears("wrote").await;
 }
 
-/// A started run whose leader has exited, leaving one descendant in its group.
+/// A started run whose leader left one descendant in its group. Nothing here
+/// is signalled by number: each process answers when the test lets it go, and
+/// gives up on its own.
 #[cfg(unix)]
-struct Orphaned {
-    _directory: TemporaryDirectory,
+struct Grouped {
+    helper: Helper,
     child: Child,
-    leader: i32,
-    descendant: i32,
 }
 
 #[cfg(unix)]
-impl Orphaned {
-    async fn start() -> Self {
-        start_test_spawner();
-        let directory = TemporaryDirectory::for_test();
-        // The sleep gives up on its own, so a failed test leaves no process behind for long.
-        let script = "sleep 60 </dev/null >/dev/null 2>&1 & echo $$ $! > pids";
-        let spec = Spec {
-            argv: ["/bin/sh", "-c", script].map(OsString::from).to_vec(),
-            cwd: directory.path().to_owned(),
-            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
-            label: "session",
-        };
+impl Grouped {
+    /// With `leader_stays` the leader waits like its descendant, else it has exited.
+    async fn start(leader_stays: bool) -> Self {
+        let descendant = serde_json::json!([
+            {"touch":"ready"},
+            {"wait_for_file":"go", "timeout_ms":30000},
+            {"touch":"answered"}
+        ]);
+        let mut steps = vec![
+            serde_json::json!({"write_pid":"leader"}),
+            serde_json::json!({"spawn":{"steps":descendant}}),
+            serde_json::json!({"wait_for_file":"ready"}),
+        ];
+        if leader_stays {
+            steps.push(serde_json::json!({"wait_for_file":"go", "timeout_ms":30000}));
+            steps.push(serde_json::json!({"touch":"leader_answered"}));
+        }
+        let helper = Helper::new(steps.into());
+        let spec = helper.spec();
         let (_handle, stop) = stop_channel();
         let mut child = start(spec, &stop, Instant::now() + PATIENCE, StdioMode::Pipes, None, None)
             .await
             .map_err(|failure| failure.error)
             .unwrap();
-        assert_eq!(child.tree.wait().await, 0);
-        let pids = std::fs::read_to_string(directory.path().join("pids")).unwrap();
-        let mut pids = pids.split_whitespace().map(|pid| pid.parse().unwrap());
-        let (leader, descendant) = (pids.next().unwrap(), pids.next().unwrap());
-        assert!(runs(descendant), "the descendant did not start");
-        Self {
-            _directory: directory,
-            child,
-            leader,
-            descendant,
+        if leader_stays {
+            assert!(helper.appears("ready", PATIENCE).await);
+        } else {
+            assert_eq!(child.tree.wait().await, 0);
         }
+        Self { helper, child }
     }
 }
 
-/// True while `pid` exists and is not a zombie.
 #[cfg(unix)]
-fn runs(pid: i32) -> bool {
-    let listed = std::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    let state = String::from_utf8_lossy(&listed.stdout);
-    !matches!(state.trim().chars().next(), None | Some('Z'))
-}
-
-/// Whether `pid` still runs after a delivered signal had time to act.
-#[cfg(unix)]
-async fn still_runs(pid: i32) -> bool {
-    let until = Instant::now() + Duration::from_secs(2);
-    while runs(pid) && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+impl Helper {
+    /// Whether the scenario file `name` shows up within `limit`.
+    async fn appears(&self, name: &str, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while !self.directory.path().join(name).exists() {
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
     }
-    runs(pid)
-}
 
-#[cfg(unix)]
-fn end(pid: i32) {
-    // SAFETY: signals a sleep that the calling test started.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    /// Let the waiting processes go.
+    fn release_processes(&self) {
+        std::fs::write(self.directory.path().join("go"), b"").unwrap();
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn descendants_end_with_a_dropped_run_whose_leader_exited() {
-    let run = Orphaned::start().await;
+    let run = Grouped::start(false).await;
     drop(run.child);
-    let survived = still_runs(run.descendant).await;
-    end(run.descendant);
-    assert!(!survived, "the descendant outlived its run");
+    run.helper.release_processes();
+    let answered = run.helper.appears("answered", Duration::from_secs(2)).await;
+    assert!(!answered, "the descendant outlived its run");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn a_released_tree_signals_nothing_more() {
-    let mut run = Orphaned::start().await;
-    run.child.tree.release();
-    drop(run.child);
-    let survived = still_runs(run.descendant).await;
-    end(run.descendant);
-    assert!(survived, "a released tree signalled its former group");
+    for leader_stays in [false, true] {
+        let mut run = Grouped::start(leader_stays).await;
+        run.child.tree.release();
+        drop(run.child);
+        run.helper.release_processes();
+        assert!(run.helper.appears("answered", PATIENCE).await, "the descendant was signalled");
+        if leader_stays {
+            assert!(run.helper.appears("leader_answered", PATIENCE).await, "the leader was signalled");
+        }
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn a_drop_signals_nothing_once_the_leader_is_not_the_core_child() {
-    let run = Orphaned::start().await;
+    let run = Grouped::start(false).await;
+    let leader = std::fs::read_to_string(run.helper.directory.path().join("leader")).unwrap();
+    let leader: i32 = leader.parse().unwrap();
     let mut status = 0;
-    // SAFETY: reaps the leader of this test's run in place of the tree.
-    assert_eq!(unsafe { libc::waitpid(run.leader, &mut status, 0) }, run.leader);
+    // SAFETY: reaps the exited leader of this test's run in place of the tree.
+    assert_eq!(unsafe { libc::waitpid(leader, &mut status, 0) }, leader);
     drop(run.child);
-    let survived = still_runs(run.descendant).await;
-    end(run.descendant);
-    assert!(survived, "the drop signalled a number it no longer owned");
+    run.helper.release_processes();
+    let answered = run.helper.appears("answered", PATIENCE).await;
+    assert!(answered, "the drop signalled a number it no longer owned");
 }

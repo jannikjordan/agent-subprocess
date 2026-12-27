@@ -99,6 +99,30 @@ const RESERVED: i32 = -1;
 /// Set by the panic hook before it claims the registry.
 static PANICKING: AtomicBool = AtomicBool::new(false);
 
+/// A slot the panic hook took. It stays claimed until the process ends, so
+/// nobody reserves or frees it while the hook signals.
+const CLAIMED: i32 = -2;
+
+/// Take a registered group for the panic hook.
+fn claim(slot: &AtomicI32) -> Option<i32> {
+    let group = slot.load(Ordering::SeqCst);
+    let claimed = group > 0
+        && slot
+            .compare_exchange(group, CLAIMED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+    claimed.then_some(group)
+}
+
+/// Free the slot of `pid`. False when the panic hook claimed it.
+fn vacate(slot: &AtomicI32, pid: i32) -> bool {
+    let held = slot.load(Ordering::SeqCst);
+    held != CLAIMED
+        && slot
+            .compare_exchange(held, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        && (held == pid || held == RESERVED)
+}
+
 /// Every child the core forked and has not reaped yet. A spawn holds the
 /// lock across its fork, so the stray check never mistakes a new leader for
 /// an orphan.
@@ -231,8 +255,7 @@ pub fn install_panic_cleanup() {
     std::panic::set_hook(Box::new(move |info| {
         PANICKING.store(true, Ordering::SeqCst);
         for slot in &GROUPS {
-            let pgid = slot.swap(0, Ordering::SeqCst);
-            if pgid > 0 {
+            if let Some(pgid) = claim(slot) {
                 // SAFETY: killpg only sends a signal.
                 unsafe {
                     libc::killpg(pgid, libc::SIGKILL);
