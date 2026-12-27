@@ -22,6 +22,7 @@
     "operation_facts_v1": {"type": "boolean"},
     "windows_install": {"type": "boolean"},
     "include_models": {"type": "boolean"},
+    "status_answers": {"type": "boolean", "description": "Ask for the default feature status answers in each entry."},
     "include_usage": {
       "type": "boolean"
     },

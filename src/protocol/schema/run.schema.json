@@ -94,7 +94,12 @@
     "template_minimum": "Template images require {label} CLI {version} or newer.",
     "template_pending": "Requestable. Templates with image generation have no live test.",
     "admission_combination": "This combination has no verified admission route.",
-    "reports_codex": "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
+    "reports_codex": "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch.",
+    "chat_profile": "Interactive sessions require permissions=\"user_cli\" and workspace_trusted=True.",
+    "chat_persistent_control": "This control requires session=\"persistent\". Use session=\"persistent\" to change the mode or title.",
+    "chat_run_only": "Run-only features are unavailable for interactive sessions. Use operation=\"run\".",
+    "chat_mode_unverified": "Use a worker with verified interactive mode support.",
+    "chat_incompatible": "Select a compatible {label} CLI with Client(executables=...)."
   },
   "x-run-mode-rules": {
     "labels": {

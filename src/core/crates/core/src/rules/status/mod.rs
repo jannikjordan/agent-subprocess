@@ -3,7 +3,9 @@
 //! describes a possible request, so consent, payload and account stay deferred.
 
 mod auth;
+pub(crate) mod delivery;
 pub(crate) mod facts;
+mod legacy;
 mod run;
 #[cfg(test)]
 mod tests;
@@ -71,9 +73,13 @@ impl Status {
 #[derive(Debug)]
 pub(crate) enum Query {
     Auth,
-    Run(run::RunQuery),
+    /// A run or a chat.
+    Run(RunQuery),
+    /// The form without an operation.
+    Legacy(LegacyQuery),
 }
 
+pub(crate) use legacy::LegacyQuery;
 pub(crate) use run::RunQuery;
 
 /// The complete tuple, in the order an application shows it. Native tools no
@@ -85,6 +91,7 @@ pub(crate) fn answer(
 ) -> Result<Vec<Status>, Refusal> {
     match query {
         Query::Auth => Ok(auth::statuses(facts)),
+        Query::Legacy(query) => Ok(legacy::statuses(query, facts.provider, platform)),
         Query::Run(query) => {
             let tools = run_rules::tool_selection(query.native_tools()).map_err(|failure| {
                 Refusal {

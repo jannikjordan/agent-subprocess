@@ -167,6 +167,12 @@ fn sidecar(root: &std::path::Path, provider: &str, version: &str, operation: &st
 /// The `list_providers` entries of one operation, with the core's features.
 fn inventory(operation: &str) -> (Value, Vec<Value>, TempDir) {
     let root = TempDir::new(&format!("status-unnamed-{operation}"));
+    let (features, entries) = listed(&root, operation, None);
+    (features, entries, root)
+}
+
+/// As [`inventory`], in `root`, with `status_answers` where given.
+fn listed(root: &TempDir, operation: &str, answers: Option<Value>) -> (Value, Vec<Value>) {
     let home = canonical(&root.path);
     for store in [".claude", ".codex"] {
         std::fs::create_dir_all(home.join(store)).unwrap();
@@ -191,6 +197,9 @@ fn inventory(operation: &str) -> (Value, Vec<Value>, TempDir) {
     if operation == "auth" {
         frame["operation_facts_v1"] = json!(true);
     }
+    if let Some(answers) = answers {
+        frame["status_answers"] = answers;
+    }
     let mut core = Core::start(Launch {
         env: confined_env(&home, None, &host),
         native_env: Vec::new(),
@@ -201,7 +210,7 @@ fn inventory(operation: &str) -> (Value, Vec<Value>, TempDir) {
     core.send(&frame);
     let finished = frame_of(&core);
     core.close_stdin();
-    (features, finished["providers"].as_array().unwrap().clone(), root)
+    (features, finished["providers"].as_array().unwrap().clone())
 }
 
 #[test]
@@ -234,5 +243,76 @@ fn the_entry_of_a_compatible_cli_without_a_version_is_readable() {
             let row = rows.iter().find(|row| row["name"] == open);
             assert_eq!(row.map(|row| &row["available"]), Some(&json!(true)), "{provider}: {answer}");
         }
+    }
+}
+
+#[test]
+fn status_answers_are_added_only_on_request_and_equal_the_fresh_ones() {
+    for operation in ["run", "interactive", "auth"] {
+        let root = TempDir::new(&format!("status-delivered-{operation}"));
+        let (features, plain) = listed(&root, operation, None);
+        let (_, asked_off) = listed(&root, operation, Some(json!(false)));
+        let (_, mut delivered) = listed(&root, operation, Some(json!(true)));
+        let text = |entries: &[Value]| serde_json::to_string(entries).unwrap();
+        assert_eq!(text(&asked_off), text(&plain), "{operation}");
+        let answers: Vec<Value> = delivered
+            .iter_mut()
+            .map(|entry| entry.as_object_mut().unwrap().remove("status_answers").unwrap())
+            .collect();
+        assert_eq!(text(&delivered), text(&plain), "{operation}");
+        for (entry, found) in plain.iter().zip(&answers) {
+            let queries = found["queries"].as_array().unwrap();
+            assert_eq!(queries.len(), 193);
+            // The first key of each operation, the sign-in one and the last.
+            for index in [0, 80, 180, 192] {
+                let (key, numbers) = (&queries[index][0], &queries[index][1]);
+                let mut asked = question(fresh_query(key));
+                asked["facts"] = entry.clone();
+                asked["core_features"] = features.clone();
+                asked["requested_operation"] = json!(operation);
+                let asked_in = TempDir::new(&format!("status-delivered-asked-{operation}"));
+                let mut core = start(&asked_in);
+                core.send(&asked);
+                core.close_stdin();
+                let fresh = frame_of(&core);
+                assert_eq!(exit_code(&mut core), Some(0), "{key}");
+                let rows: Vec<&Value> = numbers
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|number| &found["answers"][usize::try_from(number.as_u64().unwrap()).unwrap()])
+                    .collect();
+                assert_eq!(fresh["features"], json!(rows), "{operation} {key}");
+            }
+        }
+    }
+}
+
+/// The query of a fresh question for one delivered key.
+fn fresh_query(key: &Value) -> Value {
+    let [operation, permissions, session, resume, mode] = key.as_array().unwrap().as_slice() else {
+        panic!("not a key: {key}");
+    };
+    if operation == "auth" {
+        return json!({"operation": "auth"});
+    }
+    let mut query = json!({
+        "operation": operation, "permissions": permissions, "session": session,
+        "resume": resume, "selected": [],
+    });
+    if !operation.is_null() {
+        query["approval_mode"] = mode.clone();
+        query["native_tools"] = json!([]);
+    }
+    query
+}
+
+#[test]
+fn status_answers_takes_a_boolean_only() {
+    let root = TempDir::new("status-delivered-invalid");
+    let (_, entries) = listed(&root, "run", Some(json!("yes")));
+    for entry in entries {
+        assert!(entry.get("status_answers").is_none(), "{entry}");
+        assert_eq!(entry["error"]["code"], "invalid_request", "{entry}");
     }
 }

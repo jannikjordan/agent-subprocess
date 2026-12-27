@@ -25,6 +25,8 @@ pub(super) fn status(
         return refused(Status::closed(name, "unsupported_setting", text));
     }
     let (profile, keep) = ask.route_of(names);
+    // A chat has the configured route only.
+    let profile = if ask.query.chat { "user_cli" } else { profile };
     let provider = ask.facts.provider.name();
     selection(ask, name, names, (profile, keep), tools)
         .or_else(|| worker(ask, name, names, tools))
@@ -131,7 +133,7 @@ fn open(
     } else {
         &[]
     };
-    let mut deferred = ask.run_facts().map_or_else(Vec::new, |facts| facts.deferred.clone());
+    let mut deferred = ask.candidate().map_or_else(Vec::new, |facts| facts.deferred.clone());
     deferred.extend(["effective_tools", "permissions", "mcp"].iter().chain(image).map(|&check| check.to_owned()));
     super::admission::unique(&mut deferred);
     Status {

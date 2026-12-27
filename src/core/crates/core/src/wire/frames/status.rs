@@ -4,12 +4,14 @@ use super::Inbound;
 use crate::providers::{Shape, parse_object};
 use crate::rules::run_rules::table;
 use crate::rules::status::facts::Facts;
-use crate::rules::status::{Query, RunQuery, answer};
+use crate::rules::evidence::RunOptIn;
+use crate::rules::status::{LegacyQuery, Query, RunQuery, answer};
 use crate::system::platform::{self, Platform};
 use crate::wire::fields::is_wire_id;
 use serde_json::{Map, Value, json};
 
 const MEMBERS: [&str; 6] = ["type", "id", "query", "facts", "core_features", "requested_operation"];
+const LEGACY_QUERY: [&str; 5] = ["operation", "permissions", "session", "resume", "selected"];
 const RUN_QUERY: [&str; 7] = [
     "operation", "permissions", "session", "resume", "selected", "approval_mode", "native_tools",
 ];
@@ -68,9 +70,15 @@ fn read(text: &str) -> Option<StatusFrame> {
 
 fn query(query: &Map<String, Value>) -> Option<Query> {
     let known = |allowed: &[&str]| query.keys().all(|name| allowed.contains(&name.as_str()));
-    match query.get("operation")?.as_str()? {
-        "auth" => known(&["operation"]).then_some(Query::Auth),
-        "run" if known(&RUN_QUERY) => run_query(query).map(Query::Run),
+    match query.get("operation")? {
+        Value::Null if known(&LEGACY_QUERY) => legacy_query(query).map(Query::Legacy),
+        Value::String(operation) => match operation.as_str() {
+            "auth" => known(&["operation"]).then_some(Query::Auth),
+            "run" | "interactive" if known(&RUN_QUERY) => {
+                run_query(query, operation == "interactive").map(Query::Run)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -80,32 +88,48 @@ fn one_of(value: &Value, allowed: &[&str]) -> Option<String> {
     value.as_str().filter(|value| allowed.contains(value)).map(str::to_owned)
 }
 
-fn run_query(query: &Map<String, Value>) -> Option<RunQuery> {
+/// The session as written, and whether it resumes.
+fn retention(query: &Map<String, Value>) -> Option<(Option<String>, bool)> {
+    let session = match query.get("session")? {
+        Value::Null => None,
+        value => Some(one_of(value, &["ephemeral", "persistent"])?),
+    };
+    Some((session, query.get("resume")?.as_bool()?))
+}
+
+/// The selected names, each one of `registry` and no more than it has.
+fn selected(value: &Value, registry: &[&'static str]) -> Option<Vec<&'static str>> {
+    value
+        .as_array()
+        .filter(|names| names.len() <= registry.len())?
+        .iter()
+        .map(|name| registry.iter().copied().find(|known| name == known))
+        .collect()
+}
+
+fn legacy_query(query: &Map<String, Value>) -> Option<LegacyQuery> {
+    let permissions = one_of(
+        query.get("permissions")?,
+        &["prompt_only", "workspace_read", "user_cli"],
+    )?;
+    let (session, resume) = retention(query)?;
+    let selected = selected(query.get("selected")?, &RunOptIn::ALL.map(RunOptIn::name))?;
+    LegacyQuery::new(permissions, session.as_deref(), resume, selected)
+}
+
+fn run_query(query: &Map<String, Value>, chat: bool) -> Option<RunQuery> {
     let permissions = one_of(
         query.get("permissions")?,
         &["prompt_only", "workspace_read", "user_cli", "app_tools"],
     )?;
-    let session = match query.get("session")? {
-        Value::Null => "ephemeral".to_owned(),
-        value => one_of(value, &["ephemeral", "persistent"])?,
-    };
-    let resume = query.get("resume")?.as_bool()?;
-    if resume && session != "persistent" {
-        return None;
-    }
-    let selected = query
-        .get("selected")?
-        .as_array()
-        .filter(|names| names.len() <= table::DISCOVERY_FEATURES.len())?
-        .iter()
-        .map(|name| table::DISCOVERY_FEATURES.iter().copied().find(|known| name == known))
-        .collect::<Option<_>>()?;
-    Some(RunQuery {
+    let (session, resume) = retention(query)?;
+    RunQuery::new(
+        chat,
         permissions,
         session,
         resume,
-        selected,
-        approval_mode: one_of(query.get("approval_mode")?, table::APPROVAL_MODES)?,
-        native_tools: query.get("native_tools")?.clone(),
-    })
+        selected(query.get("selected")?, table::DISCOVERY_FEATURES)?,
+        one_of(query.get("approval_mode")?, table::APPROVAL_MODES)?,
+        query.get("native_tools")?.clone(),
+    )
 }

@@ -129,7 +129,7 @@ fn bases(permissions: &str) -> impl Iterator<Item = Value> {
         })
 }
 
-fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Value, Value) {
+pub(super) fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Value, Value) {
     let mut query = base.clone();
     let (tools, selected): (Vec<&str>, Vec<&str>) =
         names.iter().partition(|name| is_tool(name));
@@ -139,7 +139,7 @@ fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Valu
 }
 
 /// Both settings in one run; None where one member would need two values.
-fn merged(one: &Value, other: &Value) -> Option<Value> {
+pub(super) fn merged(one: &Value, other: &Value) -> Option<Value> {
     let mut both = one.as_object().unwrap().clone();
     for (name, value) in other.as_object().unwrap() {
         match both.get_mut(name) {
@@ -210,22 +210,23 @@ fn status_never_calls_available_what_check_refuses() {
     let mut compared: BTreeMap<&str, usize> = BTreeMap::new();
     for (key, provider, asked, current) in inventories_to_ask(&cases) {
         for (names, query, settings) in &questions {
-            let rows = asked.ask(query, platform).unwrap();
+            let answer = asked.answer(query, platform).unwrap();
+            let rows = answer["features"].clone();
             let refusal = checked(&provider, query, settings);
             // A selection is offered only where every selected row is open. The
             // rows of `text` and `timeout` do not judge the other names.
             let row = |name: &String| {
                 let rows = rows.as_array().unwrap().iter();
                 rows.clone()
-                    .find(|row| row[0] == name.as_str())
+                    .find(|row| row["name"] == name.as_str())
                     .unwrap_or_else(|| panic!("{key} has no row {name}: {query}"))
             };
             *compared.entry(group(names)).or_default() += 1;
-            let closed: Vec<&Value> = names.iter().map(row).filter(|row| row[1] == false).collect();
+            let closed: Vec<&Value> = names.iter().map(row).filter(|row| row["available"] == false).collect();
             match (closed.first(), &refusal) {
                 (None, Some(refusal)) => promised.push(format!("{key} {names:?} {query}: {refusal}")),
                 (Some(row), None) if current && names.len() == 1 => {
-                    *stricter.entry(format!("{key} {names:?}: {}", row[3])).or_default() += 1;
+                    *stricter.entry(format!("{key} {names:?}: {}", row["message"])).or_default() += 1;
                 }
                 (Some(_), None) => narrower += 1,
                 _ => agreed += 1,

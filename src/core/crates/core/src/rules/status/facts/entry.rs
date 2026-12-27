@@ -47,9 +47,8 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
         compatible,
     };
     let run = check("run").map_or(Some(None), |facts| candidate::run(facts, &binding).map(Some))?;
-    if let Some(facts) = check("interactive") {
-        candidate::interactive(facts, &binding)?;
-    }
+    let interactive = check("interactive")
+        .map_or(Some(None), |facts| candidate::interactive(facts, &binding).map(Some))?;
     let routes = check("auth").map_or(Some(Vec::new()), auth::routes)?;
     let negotiated = match entry.get("operation_facts_v1") {
         None => auth::Negotiated::default(),
@@ -77,6 +76,7 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
         },
         model_catalog_error: catalog.map(|error| error.1),
         run,
+        interactive,
         auth: routes,
         detection: negotiated.detection,
         gui: negotiated.gui,

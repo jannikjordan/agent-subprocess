@@ -14,7 +14,7 @@ pub(crate) use super::fields::{
     ModelSelection, deadline, executable, is_wire_id, string_if_present,
 };
 pub(crate) use super::frames::REMOVED_ATTESTATION;
-pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity};
+pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity, StatusFrame};
 #[cfg(test)]
 pub use super::frames::parse_frame;
 pub(crate) use super::queue::{SessionCapacity, droppable_kind};
