@@ -15,7 +15,8 @@ from unittest.mock import patch
 
 from _binaries import fake_core, real_core
 from _repository import CURRENT, OLDER_CORE
-from _rule_facts import FakeCore
+from _rule_values import CASES
+from _rule_facts import FakeCore, ask_real_core, changed_entries, complete, listing_steps
 from _scenarios import READ_PROMPT, install_fake, read_observations
 from agent_subprocess import Client, ProviderInfo, _core, _run_check, _status, _wire
 from agent_subprocess import _protocol_tables as tables
@@ -227,6 +228,55 @@ class ScriptedCoreTest(unittest.TestCase):
                     thread.join(timeout=30)
         for process in started:
             self.assertIsNotNone(process.wait(timeout=30))
+
+
+class ContradictionTest(unittest.TestCase):
+    """A fake core reports facts that contradict each other, one change of the case
+    table per kind of contradiction: the real core never calls a feature of such an
+    entry available."""
+
+    @classmethod
+    def setUpClass(cls):
+        real_core()
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.core = FakeCore(Path(cls.folder.name).resolve())
+
+    def assert_nothing_available(self, operation: str, change: str) -> None:
+        (paths, *only), = [rest for name, *rest in CASES["facts"]["changes"][operation] if name == change]
+        auth = operation == "auth"
+        hello = dict(_HELLO, features=complete(CASES["facts"]["hello"]))
+        self.core.script(hello, *listing_steps(changed_entries(paths, auth, *only)))
+        infos = asyncio.run(self.core.client().list_providers(operation=operation))
+        for info in infos:
+            if only and info.provider != only[0]:
+                continue
+            with self.subTest(provider=info.provider):
+                ask_real_core(info)
+                rows = info.feature_status(operation=operation)
+                self.assertTrue(rows)
+                self.assertEqual({(row.available, row.code) for row in rows}, {(False, "core_error")})
+
+    def test_run_checks_of_another_version(self):
+        self.assert_nothing_available("run", "version_contradicts")
+
+    def test_auth_detection_facts_of_no_known_shape(self):
+        self.assert_nothing_available("auth", "reason_unknown")
+
+    def test_a_detection_reason_without_its_error(self):
+        self.assert_nothing_available("auth", "cli_missing_other_code")
+
+    def test_an_executable_for_a_missing_cli(self):
+        self.assert_nothing_available("auth", "cli_missing_with_version")
+
+    def test_gui_sign_in_facts_of_no_known_shape(self):
+        self.assert_nothing_available("auth", "gui_extra_member")
+
+    def test_gui_sign_in_facts_that_contradict_their_entry(self):
+        self.assert_nothing_available("auth", "gui_unknown")
+
+    def test_an_outdated_cli_that_is_new_enough(self):
+        self.assert_nothing_available("auth", "too_old_but_new")
 
 
 class DeliveredAnswersTest(unittest.TestCase):

@@ -43,6 +43,11 @@ def complete(features: list, missing: str | None = None) -> list:
             if name != missing]
 
 
+def listing_steps(providers: list) -> tuple:
+    """What the fake core does for a listing: read it and answer `providers`."""
+    return _READ, {"emit": {"type": "finished", "providers": providers}}
+
+
 def check_steps(lane: bool) -> list:
     """What the fake core does before a run's or chat's request: answer the check
     with no refusal. Nothing where the SDK does not ask (`lane` is the run's
@@ -116,7 +121,7 @@ def ask_real_core(info) -> None:
     object.__setattr__(info, "_inventory", dataclasses.replace(info._inventory, origin=origin, answers={}))
 
 
-def _entries(paths: list, auth: bool = False, only: str | None = None) -> list:
+def changed_entries(paths: list, auth: bool = False, only: str | None = None) -> list:
     """The two inventory entries with each path of a change applied to both,
     or to `only` that provider."""
     facts = CASES["facts"]
@@ -181,10 +186,9 @@ async def _ask(recorder, core, result: dict, operation: str, name: str, features
     # Auth facts carry the extension a request has to opt into.
     auth = operation == "auth"
     hello = dict(_HELLO, features=features)
-    finished = {"type": "finished", "providers": _entries(paths, auth, only)}
     options = {"include_models": True} if operation == "models" else {"operation": operation}
     try:
-        async with core.answering(hello, _READ, {"emit": finished}) as client:
+        async with core.answering(hello, *listing_steps(changed_entries(paths, auth, only))) as client:
             infos = await client.list_providers(**options)
     except Exception as error:
         result[f"{operation}/{name}"] = {"list_providers": recorder.outcomes.number(recorder.failure(error))}
@@ -224,7 +228,7 @@ def _operations(recorder) -> dict:
     run = RunRequest("codex", workspace, Prompt.text("Synthetic."), deadline_seconds=30)
     done = {"run_id": _RUN_ID, "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
     entries = [{key: value for key, value in entry.items() if key not in ("feature_checks", "features")}
-               for entry in _entries([])]
+               for entry in changed_entries([])]
     return {
         "run": ([_READ, {"emit": {"type": "finished", "result": done}}], lambda client: client.run(run)),
         "list_providers": ([_READ, {"emit": {"type": "finished", "providers": entries}}], providers),
