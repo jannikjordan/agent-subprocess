@@ -414,6 +414,27 @@ async fn a_released_tree_signals_nothing_more() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_failed_exit_poll_leaves_the_tree_able_to_stop() {
+    let mut run = Grouped::start(true).await;
+    let leader = std::fs::read_to_string(run.helper.directory.path().join("leader")).unwrap();
+    let leader: i32 = leader.parse().unwrap();
+    let mut status = 0;
+    // SAFETY: ends and reaps the leader of this test's run in place of the tree.
+    unsafe {
+        assert_eq!(libc::kill(leader, libc::SIGKILL), 0);
+        assert_eq!(libc::waitpid(leader, &mut status, 0), leader);
+    }
+    let polled = tokio::time::timeout(Duration::from_millis(100), run.child.tree.wait()).await;
+    assert!(polled.is_err(), "no exit can be seen");
+    // The descendant still holds the group, so the number is still this run's.
+    assert!(run.child.tree.stop(true).await, "the group was not signalled");
+    run.helper.release_processes();
+    let answered = run.helper.appears("answered", Duration::from_millis(500)).await;
+    assert!(!answered, "the descendant was not ended");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_drop_signals_nothing_once_the_leader_is_not_the_core_child() {
     let run = Grouped::start(false).await;
     let leader = std::fs::read_to_string(run.helper.directory.path().join("leader")).unwrap();

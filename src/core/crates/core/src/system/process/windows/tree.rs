@@ -234,6 +234,8 @@ impl Tree {
     pub fn restore_terminal(&mut self) -> io::Result<()> {
         // A provider that never resumed changed nothing, and the saved modes may be old.
         if self.suspended_thread.is_some() {
+            // Forgotten too, so a later drop has nothing to wait for.
+            self.console = None;
             return Ok(());
         }
         self.console
