@@ -13,12 +13,13 @@ from _scenarios import install_sidecar
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, Session
 from agent_subprocess import _client, _core, _run_rules
 from _policy_cells import CODEX_OPEN
+from _asking import own_rows, preflight
 from test_core_check import _EOF, _HELLO, _LINE, _OBSERVED
 
 
 class CodexApprovalTest(unittest.IsolatedAsyncioTestCase):
     def test_preflight_passes_with_consent_on_each_open_os(self):
-        for os_name in ("darwin", "linux", "win32"):
+        for os_name in own_rows("darwin", "linux", "win32"):
             for trusted in (False, True):
                 request = RunRequest("codex", ".", Prompt.text("Synthetic"),
                                      permissions="user_cli", workspace_trusted=trusted,
@@ -26,10 +27,10 @@ class CodexApprovalTest(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(os=os_name, trusted=trusted), \
                         patch.object(_run_rules, "host_os", return_value=os_name):
                     if trusted and os_name in CODEX_OPEN:
-                        _run_rules.preflight(request)
+                        preflight(request)
                     else:
                         with self.assertRaises(RunSettingError) as caught:
-                            _run_rules.preflight(request)
+                            preflight(request)
                         self.assertEqual(caught.exception.code, "unsupported_setting" if trusted else "invalid_request")
 
     async def test_each_os_refuses_before_transport_or_run_identity(self):

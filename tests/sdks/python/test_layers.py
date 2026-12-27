@@ -20,11 +20,8 @@ LAYERS = (
 UPWARD = """
 _auth:AuthSession -> _core
 _models:ProviderInfo -> _run_rules
-_run_rules:_configured_inputs_failure -> _wire
 _run_rules:_one_app_server -> _wire
-_run_rules:native_artifact_dir -> _wire
 _run_rules:operation_status -> _auth
-_run_rules:preflight -> _wire
 _session_events:public_event -> _wire
 _wire:_gui_auth_status -> _auth
 _wire:_provider_info -> _install

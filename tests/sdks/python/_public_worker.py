@@ -243,7 +243,11 @@ async def _case(spec: dict):
     # The core is asked before the session exists, so the scenario and the run's
     # ID are fixed before the start.
     run_id = uuid.uuid4().hex
-    scenario = with_run_id(allowing(spec["scenario"], run_id), run_id)
+    scenario = spec["scenario"]
+    # A case about the check scripts the core's answer itself.
+    if not any(step.get("emit", {}).get("type") == "checked" for step in scenario["steps"]):
+        scenario = allowing(scenario, run_id)
+    scenario = with_run_id(scenario, run_id)
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
     with patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=run_id)):
         if spec["fault"] == "absorb_cancel":

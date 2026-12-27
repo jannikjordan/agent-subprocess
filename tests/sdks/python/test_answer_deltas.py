@@ -11,11 +11,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import _report_timing
+from _asking import own_rows, preflight
 from _binaries import needs_debug_core, real_core
 from _scenarios import install_fake, observations
 from agent_subprocess import Client, Prompt, ProviderInfo, RunRequest, RunSettingError, _client, _run_rules, _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE
-from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, fixture_preflight
+from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX
 import test_run_preflight as _preflight_tests
 from test_run_preflight import Poison, ID
 from test_run_rules import expected_alternative
@@ -99,10 +100,10 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         wire = case['request']
         request = RunRequest(wire['provider'], '.', Prompt.text(wire['prompt']['text']),
                              answer_deltas=wire['answer_deltas'])
-        for host in ('darwin', 'linux', 'win32'):
+        for host in own_rows('darwin', 'linux', 'win32'):
             with self.subTest(host=host), patch.object(_run_rules, 'host_os', return_value=host):
                 with self.assertRaises(RunSettingError) as caught:
-                    _run_rules.preflight(request)
+                    preflight(request)
                 self.assertEqual({'code': caught.exception.code, 'message': caught.exception.message},
                                  case['expect']['result']['error'])
 
@@ -121,13 +122,13 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                     await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name)
 
     def test_verified_clean_d_selections_pass_preflight_and_encoding(self):
-        for os_name in ('darwin', 'linux', 'win32'):
+        for os_name in own_rows('darwin', 'linux', 'win32'):
             for fields, message in cases(os_name):
                 if message is not None:
                     continue
                 with self.subTest(os=os_name, fields=fields):
                     request = RunRequest(**fields, cwd='.', prompt=Prompt.text('Synthetic.'))
-                    _run_rules.preflight(request, os=os_name)
+                    preflight(request)
                     self.assertIs(json.loads(_wire.encode_run('r', request))['answer_deltas'], True)
 
     async def test_attributed_wire_refuses_unverified_host_cells_without_any_cli_launch(self):
@@ -220,12 +221,15 @@ class EncodingTest(unittest.TestCase):
         expected = ('invalid_request', 'Invalid answer_deltas. Expected a true or false selector.')
         with patch.dict(_run_rules._tables.RUN_SELECTOR_DOMAINS, answer_deltas='a true or false selector'):
             request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=1)
-            with self.assertRaises(RunSettingError) as preflight:
-                _run_rules.preflight(request)
             with self.assertRaises(_wire.WireError) as encoder:
                 _wire.encode_run('r', request)
-            for error in (preflight.exception, encoder.exception):
-                self.assertEqual((error.code, error.message), expected)
+            self.assertEqual((encoder.exception.code, encoder.exception.message), expected)
+        # The entry's answer is the core's, with the domain both were built with.
+        with self.assertRaises(RunSettingError) as refused:
+            preflight(request)
+        domain = _run_rules._tables.RUN_SELECTOR_DOMAINS['answer_deltas']
+        self.assertEqual((refused.exception.code, refused.exception.message),
+                         ('invalid_request', f'Invalid answer_deltas. Expected {domain}.'))
 
     def test_false_keeps_baseline_bytes_and_old_slots_default_to_false(self):
         old = RunRequest('claude', '.', Prompt.text('Synthetic.'))

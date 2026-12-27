@@ -224,30 +224,27 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     from ._models import RunSettingError
-    from ._run_rules import app_tools_config, native_artifact_dir, native_tool_selection, validate_max_turns
+    from ._run_rules import _app_tools_server_config, native_tool_selection
 
     fields: dict[str, Any] = {}
     if request.max_used_percent:
-        fields["max_used_percent"] = dict(request.max_used_percent)
+        fields["max_used_percent"] = {key: float(value) for key, value in request.max_used_percent.items()}
         fields["on_unavailable"] = request.on_unavailable
     try:
-        if (app_tools := app_tools_config(request)) is not None:
-            fields["app_tools"] = app_tools
+        if request.permissions == "app_tools":
+            fields["app_tools"] = _app_tools_server_config(request.app_tools)
             if request.system_prompt is not None:
                 fields["system_prompt"] = request.system_prompt
             return fields
         tools = native_tool_selection(request.native_tools)
-        artifact_dir = native_artifact_dir(request.artifact_dir, tools)
-        if request.max_turns is not None:
-            validate_max_turns(request.max_turns)
     except RunSettingError as error:
         raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
     if request.max_turns is not None:
         fields["max_turns"] = request.max_turns
     if tools:
         fields["native_tools"] = list(tools)
-    if artifact_dir is not None:
-        fields["artifact_dir"] = artifact_dir
+    if request.artifact_dir is not None:
+        fields["artifact_dir"] = _path_text(request.artifact_dir, "artifact directory")
     if request.permissions == "user_cli":
         fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:

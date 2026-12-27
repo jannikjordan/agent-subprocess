@@ -13,7 +13,8 @@ from unittest.mock import patch
 from _repository import REPOSITORY
 
 from agent_subprocess import _protocol_tables, Prompt, ReportSpec, ReportType, RunRequest, RunSettingError
-from agent_subprocess._run_rules import preflight, verified
+from agent_subprocess._run_rules import host_os, verified
+from _asking import preflight
 from agent_subprocess._run_rules import FEATURES, RunMode, refusal
 
 SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "checks" / "gen_protocol_tables.py")
@@ -178,16 +179,13 @@ class EvaluatorTest(unittest.TestCase):
                                   "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else True if feature == "answer_deltas" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
                         request = RunRequest(replay.provider, ".", Prompt.text("Synthetic."),
                                              permissions=replay.permissions, workspace_trusted=trusted == "True", **{feature: sample})
-                        if build:
-                            with self.assertRaises(RunSettingError):
-                                preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
-                        else:
-                            rows = _protocol_tables.RUN_EVIDENCE
-                            if permissions == "user_cli":
-                                rows = rows | {(name, replay.provider, replay.os, permissions, "ephemeral")
-                                               for name in (feature, "run_user_cli")}
-                            with patch.object(_protocol_tables, "RUN_EVIDENCE", rows), patch("agent_subprocess._run_rules.host_os", return_value=replay.os):
-                                preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
+                        # The core answers from its own evidence and system.
+                        if eligible is None and replay.os == host_os():
+                            if build:
+                                with self.assertRaises(RunSettingError):
+                                    preflight(request)
+                            else:
+                                preflight(request)
                         if build:
                             fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
                             again = refusal(fallback) if eligible is None else refusal(fallback, eligible)
@@ -371,10 +369,10 @@ class CappedRunPreflightTest(unittest.TestCase):
                                  permissions="workspace_read", max_turns=value)
             with self.subTest(value=value):
                 if code is None:
-                    preflight(request, os="darwin", eligible=lambda *_: True)
+                    preflight(request)
                 else:
                     with self.assertRaises(RunSettingError) as raised:
-                        preflight(request, os="darwin", eligible=lambda *_: True)
+                        preflight(request)
                     self.assertEqual(raised.exception.code, code)
 
 

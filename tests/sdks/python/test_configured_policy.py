@@ -15,6 +15,8 @@ from agent_subprocess import _client, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_events import SessionError
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 from _policy_cells import CODEX_OPEN, close_codex, load_generator
+from _asking import evidence_off, preflight
+from _binaries import needs_debug_core
 from test_approval_policy import ScriptedTransport, card
 from test_configured_run import control
 from test_session_conformance import _BUDGET
@@ -25,23 +27,23 @@ class ConfiguredPolicyTest(unittest.TestCase):
         return RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                           workspace_trusted=True, approval_policy='auto_deny', **changes)
 
+    @needs_debug_core
     def test_policy_success_does_not_skip_manual_route_or_timeout_validation(self):
         for provider in ('claude', 'codex'):
-            row = ('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', 'auto_deny')
-            with patch.object(tables, 'POLICY_EVIDENCE', (row,)), patch.object(tables, 'RUN_EVIDENCE', ()):
-                request = self.request(provider)
-                self.assertEqual(_run_rules.configured_failure(request),
-                                 ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
-                evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-                with patch.object(tables, 'RUN_EVIDENCE', evidence):
-                    _run_rules.preflight(request)
-                    for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
-                        with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
-                            _run_rules.preflight(dataclasses.replace(request, approval_timeout_seconds=value))
-                        self.assertEqual(caught.exception.message, tables.CONFIGURED_RUN['timeout'])
-                    for changes in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={})):
-                        with self.subTest(changes=changes), self.assertRaises(RunSettingError):
-                            _run_rules.preflight(dataclasses.replace(request, **changes))
+            request = self.request(provider)
+            with evidence_off(f'{provider}:run_user_cli'), self.assertRaises(RunSettingError) as caught:
+                preflight(request)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
+            preflight(request)
+            for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
+                with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
+                    preflight(dataclasses.replace(request, approval_timeout_seconds=value))
+                self.assertEqual(caught.exception.message, tables.CONFIGURED_RUN['timeout'])
+            for changes in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={})):
+                with self.subTest(changes=changes), evidence_off(f'{provider}:answer_deltas'), \
+                        self.assertRaises(RunSettingError):
+                    preflight(dataclasses.replace(request, **changes))
 
     def test_run_policy_hello_is_independent_of_manual_and_credit_bits(self):
         for provider in ('claude', 'codex'):

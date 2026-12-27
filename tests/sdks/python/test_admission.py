@@ -19,7 +19,7 @@ from _repository import CURRENT, OLDER_CORE
 from agent_subprocess import Client, ImageInput, Prompt, RunRequest, RunSettingError, Session
 from agent_subprocess import _protocol_tables as _tables, _run_rules
 from agent_subprocess._core import RunOperation, _request_frame
-from agent_subprocess._run_rules import snapshot_usage_guard
+from agent_subprocess._settings import read_run
 from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
 from _binaries import real_core
 from _scenarios import install_fake, launches, observations
@@ -316,7 +316,7 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
     async def test_thresholds_snapshot_and_argument_precedence(self):
         thresholds = {"session": 80}
         request = RunRequest("claude", Path.cwd(), Prompt.text("x"), max_used_percent=thresholds)
-        snapshot = snapshot_usage_guard(request)
+        snapshot = read_run(request, True).request
         thresholds["session"] = 60
         self.assertIn(b'"session":80.0', prepare_run("test", snapshot, None)[0])
         for bad in ({"session": True}, {"session": float("nan")}, {"weekly": -1}, {"unknown": 10}):

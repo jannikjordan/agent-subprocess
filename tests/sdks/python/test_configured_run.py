@@ -13,6 +13,8 @@ from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar
 from _policy_cells import CODEX_OPEN
+from _asking import evidence_off, own_rows, preflight
+from _binaries import needs_debug_core
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
@@ -40,17 +42,17 @@ class ConfiguredSelectionTest(unittest.TestCase):
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             key = tuple(row[k] for k in ('feature', 'provider', 'os', 'permissions', 'retention'))
             self.assertEqual(key in _protocol_tables.RUN_EVIDENCE, enabled)
-        for system in ('linux', 'win32', 'darwin'):
+        for system in own_rows('linux', 'win32', 'darwin'):
             with patch.object(_run_rules, 'host_os', return_value=system):
                 for provider in ('claude', 'codex'):
                     for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
                         request = self.request(provider, **settings)
                         enabled = provider == 'claude' or system in CODEX_OPEN or settings.get('approval_policy') != 'auto_approve'
                         if enabled:
-                            _run_rules.preflight(request)
+                            preflight(request)
                         else:
                             with self.assertRaises(RunSettingError) as error:
-                                _run_rules.preflight(request)
+                                preflight(request)
                             self.assertEqual(error.exception.code, 'unsupported_setting')
                             if settings.get('answer_deltas'):
                                 self.assertIn('answer_deltas=True', error.exception.message)
@@ -59,14 +61,15 @@ class ConfiguredSelectionTest(unittest.TestCase):
                                 message = (_protocol_tables.POLICY_DISABLED[('run', provider, system, 'ask', 'ephemeral', settings['approval_policy'])] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
                                 self.assertEqual(error.exception.message, message)
 
+    @needs_debug_core
     def test_consent_precedes_evidence_and_excluded_settings(self):
         for value in (False, None, 1, 'true'):
             with self.subTest(value=value), self.assertRaises(RunSettingError) as error:
-                _run_rules.preflight(dataclasses.replace(self.request(), workspace_trusted=value))
+                preflight(dataclasses.replace(self.request(), workspace_trusted=value))
             self.assertEqual(error.exception.code, 'invalid_request')
         for settings in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={}), dict(approval_policy='auto_deny')):
-            with patch.object(_protocol_tables, 'RUN_EVIDENCE', ()), patch.object(_protocol_tables, 'POLICY_EVIDENCE', ()), self.subTest(settings=settings), self.assertRaises(RunSettingError) as error:
-                _run_rules.preflight(self.request(**settings))
+            with evidence_off('claude:run_user_cli', 'claude:answer_deltas'), self.subTest(settings=settings), self.assertRaises(RunSettingError) as error:
+                preflight(self.request(**settings))
             self.assertEqual(error.exception.code, 'unsupported_setting')
 
     def test_control_frames_require_configured_opt_in_and_share_sequence(self):

@@ -23,7 +23,7 @@ from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
 from test_conformance import (
     CONFINE_HOOK, FIXTURE_ACCOUNTS, FIXTURE_SESSION_ID, HOOK_PREFIX,
-    fixture_preflight, report_scenario, report_spec,
+    report_scenario, report_spec,
 )
 
 MARKER = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'

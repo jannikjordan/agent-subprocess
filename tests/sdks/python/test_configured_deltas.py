@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import patch
 
 import _report_timing as timing
+from _asking import evidence_off, own_rows, preflight
+from _binaries import needs_debug_core
 from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, checked_steps
@@ -34,29 +36,40 @@ def request(provider, **changes):
                       workspace_trusted=True, answer_deltas=True, **changes)
 
 
+def closed_rows(provider, *, ordinary=True, delta=True):
+    """The evidence rows of `provider` that a selection takes away."""
+    return [f'{provider}:{feature}' for feature, enabled in (('run_user_cli', ordinary), ('answer_deltas', delta))
+            if not enabled]
+
+
+@needs_debug_core
 class SelectionTest(unittest.TestCase):
     def test_independent_provider_os_and_ordinary_qualification(self):
-        for provider, system, ordinary, delta in itertools.product(PROVIDERS, SYSTEMS, (False, True), (False, True)):
-            with self.subTest(provider=provider, system=system, ordinary=ordinary, delta=delta), patch.object(
-                tables, 'RUN_EVIDENCE', evidence(provider, system, ordinary=ordinary, delta=delta)
-            ), patch.object(rules, 'host_os', return_value=system):
+        for provider, system, ordinary, delta in itertools.product(
+            PROVIDERS, own_rows(*SYSTEMS), (False, True), (False, True),
+        ):
+            # Only `provider` is qualified, as far as this selection goes.
+            rows = closed_rows(provider, ordinary=ordinary, delta=delta) + [
+                row for other in PROVIDERS if other != provider
+                for row in closed_rows(other, ordinary=False, delta=False)]
+            with self.subTest(provider=provider, system=system, ordinary=ordinary, delta=delta), evidence_off(*rows):
                 if ordinary and delta:
-                    rules.preflight(request(provider))
+                    preflight(request(provider))
                 else:
                     with self.assertRaises(RunSettingError):
-                        rules.preflight(request(provider))
+                        preflight(request(provider))
                 for other in PROVIDERS:
                     if other != provider:
                         with self.assertRaises(RunSettingError):
-                            rules.preflight(request(other))
+                            preflight(request(other))
                 if ordinary:
-                    rules.preflight(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
+                    preflight(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
 
     def test_clean_codex_remedy_requires_build_only_without_configured_qualification(self):
         for ordinary, delta in itertools.product((False, True), repeat=2):
-            with patch.object(tables, 'RUN_EVIDENCE', evidence('codex', ordinary=ordinary, delta=delta)):
+            with evidence_off(*closed_rows('codex', ordinary=ordinary, delta=delta)):
                 with self.assertRaises(RunSettingError) as caught:
-                    rules.preflight(RunRequest('codex', '.', Prompt.text('Synthetic'), answer_deltas=True))
+                    preflight(RunRequest('codex', '.', Prompt.text('Synthetic'), answer_deltas=True))
                 self.assertEqual('Requires a Codex build' in caught.exception.message, not (ordinary and delta))
                 self.assertIn('permissions="user_cli", workspace_trusted=True', caught.exception.message)
                 self.assertIn('omit approval_policy, omit approval_timeout_seconds', caught.exception.message)

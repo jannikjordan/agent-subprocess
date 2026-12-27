@@ -1,5 +1,6 @@
 """App tool request and typed inventory wire checks."""
 
+import asyncio
 from dataclasses import fields, replace
 import json
 import os
@@ -11,15 +12,18 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import real_core
+from _asking import preflight
+from _refused import refused_run
 from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
+    Client,
     AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
 from agent_subprocess._core import CORE_PATH_VARIABLE, SessionOperation
 from agent_subprocess._session_wire import encode_open_session
-from agent_subprocess._run_rules import host_os, preflight
+from agent_subprocess._run_rules import host_os
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 
 
@@ -146,12 +150,14 @@ class AppToolsTest(unittest.TestCase):
 
     def test_refuses_app_tools_with_max_turns_before_encoding(self):
         request = replace(self.request, max_turns=1)
-        with self.assertRaises(RunSettingError) as preflight_error:
-            preflight(request)
-        self.assertEqual(preflight_error.exception.code, "limit_unsupported")
-        with self.assertRaises(WireError) as wire_error:
-            prepare_run("run", request, None)
-        self.assertEqual(wire_error.exception.code, "limit_unsupported")
+        # `refused_run` also proves that no frame of the run was encoded.
+        async def enter():
+            async with Client(executables=executables).start(request):
+                self.fail("a refused run yielded a handle")
+
+        with refused_run(self) as executables, self.assertRaises(RunSettingError) as refused:
+            asyncio.run(enter())
+        self.assertEqual(refused.exception.code, "limit_unsupported")
 
     def test_older_core_refuses_before_sending_app_config(self):
         _, opt_ins = prepare_run("run", self.request, None)

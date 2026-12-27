@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core
+from _asking import own_rows, preflight
+from _run_fixture_rules import HOOK_PREFIX
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _core, _run_rules
@@ -105,31 +107,32 @@ class TurnLimitWireTest(unittest.TestCase):
 
     def test_unqualified_requests_and_invalid_counts_are_refused_statically(self):
         candidate = RunRequest("claude", Path.cwd(), Prompt.text("Synthetic."), permissions="workspace_read", max_turns=1)
-        _run_rules.preflight(candidate, os="darwin")
-        evidence = _run_rules._tables.RUN_EVIDENCE - {
-            ("max_turns", "claude", "darwin", "workspace_read", "ephemeral")
-        }
-        for os_name, rows in (("linux", _run_rules._tables.RUN_EVIDENCE), ("win32", _run_rules._tables.RUN_EVIDENCE),
-                              ("darwin", evidence)):
-            with (self.subTest(os=os_name), patch.object(_run_rules._tables, "RUN_EVIDENCE", rows),
-                  self.assertRaises(RunSettingError) as refused):
-                _run_rules.preflight(candidate, os=os_name)
-            self.assertEqual(refused.exception.code, "limit_unsupported")
-            self.assertTrue(refused.exception.remedy)
+        for os_name in own_rows("darwin", "linux", "win32"):
+            with self.subTest(os=os_name):
+                if os_name == "darwin":
+                    preflight(candidate)
+                    with patch.dict(os.environ, {HOOK_PREFIX + "EVIDENCE_OFF": "claude:max_turns"}), \
+                            self.assertRaises(RunSettingError) as refused:
+                        preflight(candidate)
+                else:
+                    with self.assertRaises(RunSettingError) as refused:
+                        preflight(candidate)
+                self.assertEqual(refused.exception.code, "limit_unsupported")
+                self.assertTrue(refused.exception.remedy)
         for options in ({"provider": "codex"}, {"permissions": "prompt_only"},
                         {"permissions": "user_cli", "workspace_trusted": True}, {"answer_deltas": True},
                         {"output_schema": {}}, {"session": "persistent"}):
             with self.subTest(options=options), self.assertRaises(RunSettingError) as refused:
-                _run_rules.preflight(replace(candidate, **options), eligible=lambda *_: True, os="darwin")
+                preflight(replace(candidate, **options))
             self.assertEqual(refused.exception.code, "limit_unsupported")
         for value in (0, -1, True, 1.0, "1", 2**31):
             with self.subTest(value=value), self.assertRaises(RunSettingError) as refused:
-                _run_rules.preflight(replace(candidate, max_turns=value), os="darwin")
+                preflight(replace(candidate, max_turns=value))
             self.assertEqual(refused.exception.code, "invalid_request")
         for options in ({"approval_timeout_seconds": -1}, {"approval_policy": "malformed"},
                         {"session": "malformed"}, {"resume_session_id": "malformed"}):
             with self.subTest(options=options), self.assertRaises(RunSettingError) as refused:
-                _run_rules.preflight(replace(candidate, provider="codex", **options), os="darwin")
+                preflight(replace(candidate, provider="codex", **options))
             self.assertEqual(refused.exception.code, "invalid_request")
 
 
