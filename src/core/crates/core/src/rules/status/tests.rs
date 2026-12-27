@@ -11,6 +11,7 @@ mod agreement_chat;
 mod delivery;
 mod facts_cases;
 mod inventories;
+mod moved_from_python;
 mod stricter;
 
 use super::facts::Facts;
