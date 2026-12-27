@@ -6,7 +6,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | --- | --- | --- | --- |
 | `reports` | `reports` | `report` event kind and member on any event | [Reports](structured-output.md#task-reports) |
 | `output_schema` | `output_schema` | `structured_output`, `output_invalid` | [Schema](structured-output.md) |
-| `session` | `resume_session_id` | `session_not_found`, `session_busy` (also with `permissions: "user_cli"`) | [Run retention](run.md#retention-and-resume) |
+| `session` | `resume_session_id` | `session_not_found`, `session_busy` | [Run retention](run.md#retention-and-resume) |
 | `run_usage` | `run_usage: true` | `usage` event, terminal `usage_summary` | [Usage](events.md#run-usage) |
 | `max_turns` | `max_turns` | `limit_unsupported`, `limit_turns`, `limits_hit`, `partial_text` | [Turn limit](run-limits.md#native-turn-limit) |
 | `answer_deltas` | `answer_deltas: true` | Existing answer delta events | [Deltas](#answer-deltas) |
@@ -20,7 +20,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `install_cli` | `install_cli` | Installer result | [Installation](inventory.md#install-cli) |
 | `cli_update` | `cli_update` | Check or update result | [Updates](inventory.md#check-and-update) |
 | `windows_install` | `windows_install: true` | Windows installer sources | [Installation](inventory.md#install-cli) |
-| `run_user_cli` | `permissions: "user_cli"` | Configured run support | [Configured runs](../reference/configured-run-behavior.md) |
+| `run_user_cli` | `permissions: "user_cli"` | Configured run support, `session_busy` without images or `max_used_percent` | [Configured runs](../reference/configured-run-behavior.md) |
 | `usage_headroom` | `max_used_percent` | `usage_readings`, guard errors | [Limits](run-limits.md) |
 | `image_input` | `images` | Image cleanup error | [Limits](run-limits.md) |
 | `interactive_event_credit` | `event_window` | Credit protocol and command barrier | [Credit](event-credit.md) |
