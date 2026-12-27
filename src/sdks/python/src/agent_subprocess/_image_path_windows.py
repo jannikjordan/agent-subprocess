@@ -16,7 +16,8 @@ _REPARSE = 0x400
 _SHARE_READ = 1
 # Held folders let other programs write into them: without this, a rename into a
 # folder fails while an image below it is read. They stay safe to walk:
-# - No handle shares delete, so no held folder or file can be renamed, removed or replaced.
+# - No handle shares delete, so no held folder or file can be renamed, removed or
+#   replaced, also not by POSIX or extended renames and deletes (tested).
 # - A folder whose child is open is not empty, so it cannot become a reparse point.
 # - Before that, an emptied folder can become a junction, but Windows refuses to
 #   open a child relative to it.
