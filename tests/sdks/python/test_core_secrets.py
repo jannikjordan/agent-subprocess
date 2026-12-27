@@ -334,4 +334,3 @@ class WindowsMaintenanceSecretTest(MaintenanceSecrets, InstallerFixture):
                         continue
                     self.assertEqual(
                         result.outcome if way == "success" else result.error.code, _INSTALLED[way], result)
-
