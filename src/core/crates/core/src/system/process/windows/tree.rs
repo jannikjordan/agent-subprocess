@@ -234,3 +234,24 @@ impl Tree {
         self.job = None;
     }
 }
+
+/// A dropped terminal run still gives the caller its console back.
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.console.is_none() {
+            return;
+        }
+        // The job ends first, so the provider cannot change the console again.
+        self.release();
+        if let Some((_, leader)) = self.members.first() {
+            // SAFETY: the handle is open; the wait is bounded.
+            unsafe {
+                WaitForSingleObject(leader.0, DROP_EXIT_MILLIS);
+            }
+        }
+        let _ = self.restore_terminal();
+    }
+}
+
+/// How long a drop waits for the leader to end before it restores the console.
+const DROP_EXIT_MILLIS: u32 = 500;
