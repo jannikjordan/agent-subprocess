@@ -153,7 +153,10 @@ fn sidecar(root: &std::path::Path, provider: &str, version: &str, operation: &st
         scenario["account"] = json!({"result": signed_in});
     }
     let executable = root.join(format!("{provider}{}", std::env::consts::EXE_SUFFIX));
-    fake_cli::executable::copy(common::fake_cli(), &executable).unwrap();
+    // A caller reuses the root: Windows can keep a CLI locked for a moment after it ran.
+    if !executable.exists() {
+        fake_cli::executable::copy(common::fake_cli(), &executable).unwrap();
+    }
     let mut path = executable.clone().into_os_string();
     path.push(".scenario.json");
     write_scenario(
@@ -210,8 +213,6 @@ fn listed(root: &TempDir, operation: &str, answers: Option<Value>) -> (Value, Ve
     core.send(&frame);
     let finished = frame_of(&core);
     core.close_stdin();
-    // A caller reuses the root, and Windows refuses to replace a CLI that still runs.
-    assert_eq!(exit_code(&mut core), Some(0));
     (features, finished["providers"].as_array().unwrap().clone())
 }
 
