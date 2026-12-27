@@ -21,7 +21,7 @@ from ._session_events import (
     public_event,
 )
 from ._session_queue import SessionQueue, CreditedSessionQueue
-from ._session_wire import encode_command, mode_acknowledgement
+from ._session_wire import encode_command
 from ._wire import Finished, WireError, _bad_frame
 
 _CLOSING = SessionFailure("session_closing", "The session is closing or has closed.")
@@ -249,11 +249,11 @@ class AssistantSession:
     ) -> CommandResult:
         """Request a mode switch between turns, with fresh consent for full access."""
         self._check_open()
-        try:
-            acknowledgement = mode_acknowledgement(mode, acknowledge_unrestricted)
-        except WireError as error:
-            raise SessionError(SessionFailure(error.code, error.message)) from None
-        return await self._command("set_mode", approval_mode=mode, **acknowledgement)
+        if type(acknowledge_unrestricted) is not bool:  # the frame's own constraint
+            raise SessionError(SessionFailure(
+                "invalid_request", "The full-access acknowledgement must be true or false."))
+        return await self._command(
+            "set_mode", approval_mode=mode, acknowledge_unrestricted=acknowledge_unrestricted)
 
     async def set_title(self, title: str) -> CommandResult:
         """Request a change to the native session's title."""

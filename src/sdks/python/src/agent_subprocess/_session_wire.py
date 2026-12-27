@@ -53,13 +53,6 @@ _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID
 AGENT_APPROVALS_FEATURE = "agent_approvals"
 
 
-def mode_acknowledgement(mode: str, acknowledged: bool) -> dict[str, bool]:
-    """Validate consent and omit the field when the selected mode does not use it."""
-    if not _is_bool(acknowledged):
-        raise _bad_request("The full-access acknowledgement must be true or false.")
-    return {"acknowledge_unrestricted": acknowledged} if mode == "full_access" else {}
-
-
 @dataclass(frozen=True)
 class SessionOpenEncodings:
     """Immutable alternate encodings prepared before launching the core."""
@@ -123,8 +116,10 @@ def encode_open_session(
         frame["trust_workspace"] = request.trust_workspace
     if request.session == "ephemeral":
         frame["session"] = request.session
-    if not app_only:
-        frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
+    if not _is_bool(request.acknowledge_unrestricted):  # the frame's own constraint
+        raise _bad_request("The full-access acknowledgement must be true or false.")
+    if request.acknowledge_unrestricted:  # absent is false; the core judges the mode
+        frame["acknowledge_unrestricted"] = request.acknowledge_unrestricted
     return _encode(frame)
 
 
