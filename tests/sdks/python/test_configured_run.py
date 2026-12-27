@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import fake_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, observations
+from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, observations, open_observations
 from _policy_cells import CODEX_OPEN
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
@@ -294,7 +294,11 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                     "codex", workspace, Prompt.text("Synthetic"), permissions=permissions,
                     workspace_trusted=workspace_trusted,
                 ))
-            return result, observations(root)
+            if permissions == "user_cli":
+                return result, observations(root)
+            # The script is the configured run's dialogue; a restricted run leaves it early.
+            with open_observations(root / "codex.observations.jsonl") as recorded:
+                return result, [json.loads(line) for line in recorded]
 
     async def test_missing_run_bit_leaves_core_stdin_untouched(self):
         from _scenarios import read_observations
