@@ -4,6 +4,7 @@
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
   "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt"],
+  "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "codex_model_aliases": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected"},
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {

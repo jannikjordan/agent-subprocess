@@ -99,14 +99,13 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
     """Ask the core of the inventory, or the configured one for a value no
     inventory made. Raises what the core refuses as a wrong setting."""
     inventory = info._inventory
-    answers = {} if inventory is None else inventory.answers
     origin = None if inventory is None else inventory.origin
     if origin is not None and origin.system != sys.platform:
-        return _closed(query, RunError("core_error", _STALE), answers)
+        return _closed(query, RunError("core_error", _STALE))
     try:
         core = _core.configured_core() if origin is None else origin.path
     except ValueError as error:
-        return _closed(query, RunError("core_error", str(error)), answers)
+        return _closed(query, RunError("core_error", str(error)))
     request_id = uuid.uuid4().hex
 
     def question(hello: Hello):
@@ -124,32 +123,32 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
 
     answer = ask_core(core, question, _core.WATCHDOG_SECONDS)
     if isinstance(answer, RunError):
-        return _closed(query, answer, answers)
+        return _closed(query, answer)
     raise_refusal(answer)
     return answer.features
 
 
-def _delivered_names(query: dict, answers: dict) -> tuple[str, ...]:
-    """The row names of the default answers for this operation and these
-    permissions, empty where none came."""
-    asked = (query["operation"], query.get("permissions"))
-    return next((tuple(row.name for row in rows) for key, rows in answers.items() if key[:2] == asked), ())
-
-
-def _closed(query: dict, error: RunError, answers: dict) -> tuple[FeatureStatus, ...]:
-    """Every row the question would answer with, unavailable for `error`."""
-    if delivered := _delivered_names(query, answers):
-        names = delivered
-    elif query.get("permissions") == _APP_TOOLS:
-        names = (_APP_TOOLS,)
-    elif query["operation"] == "auth":
-        names = (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
-    elif query["operation"] is None:
-        names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
-    else:
-        names = tables.DISCOVERY_FEATURES
+def _names(query: dict) -> tuple[str, ...]:
+    """The row names of a successful answer to the question, and every selected one."""
+    operation = query["operation"]
+    if operation == "auth":
+        return (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
+    if operation is None:
+        return tuple(feature["name"] for feature in tables.RUN_FEATURES)
+    chat, selected, scopes = operation == "interactive", query["selected"], tables.DISCOVERY_SCOPES
+    if query["permissions"] == _APP_TOOLS:
+        # The profile's row, then what the question selects: the parts first.
+        order = sorted((name for name in tables.DISCOVERY_FEATURES if name in selected),
+                       key=lambda name: (scopes.get(name) != "selected", scopes.get(name) != "chat"))
+        return (_APP_TOOLS, *order)
+    everywhere = (None, "chat" if chat else "run")
+    names = tuple(name for name in tables.DISCOVERY_FEATURES if scopes.get(name) in everywhere or name in selected)
     # The core lists the native tools for every run, and for a chat that names one.
-    if names != (_APP_TOOLS,) and (query["operation"] == "run"
-                                   or query["operation"] == "interactive" and query["native_tools"]):
-        names += tuple(name for name in tables.NATIVE_TOOL_RULES["tools"] if name not in names)
-    return tuple(FeatureStatus(name, False, error.code, error.message) for name in names)
+    if not chat or query["native_tools"]:
+        names += tuple(tables.NATIVE_TOOL_RULES["tools"])
+    return names
+
+
+def _closed(query: dict, error: RunError) -> tuple[FeatureStatus, ...]:
+    """Every row the question would answer with, unavailable for `error`."""
+    return tuple(FeatureStatus(name, False, error.code, error.message) for name in _names(query))

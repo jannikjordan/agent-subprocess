@@ -16,6 +16,7 @@ import textwrap
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent))
+import feature_tables  # noqa: E402
 import host_tables  # noqa: E402  (a sibling, also when a test loads this file by path)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -411,7 +412,8 @@ def render_python(data: dict) -> str:
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
-    lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"DISCOVERY_SCOPES = {feature_tables.discovery_scopes(load)!r}")
+    lines.append(f"NATIVE_TOOL_RULES = {feature_tables.native_tool_rules(load)!r}")
     lines.append(f"APP_SERVER_RESERVED_NAMES = {app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
     app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
@@ -423,7 +425,7 @@ def render_python(data: dict) -> str:
     lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
     lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
-    lines.append(f"NATIVE_TOOL_CANDIDATES = {native_tool_candidates()!r}")
+    lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(load, RUN_EVIDENCE)!r}")
     lines += host_tables.python_lines(load, pointer)
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
@@ -501,48 +503,6 @@ def macos_installer_routes() -> tuple:
             raise ValueError(f"invalid macOS installer qualification: {provider}")
         providers.add(provider)
     return tuple(sorted(providers))
-
-
-# The provider and profiles that a launch and decoder mapping exist for.
-NATIVE_TOOL_MAPPINGS = {
-    "web_search": ("claude", ("prompt_only", "workspace_read")),
-    "image_generation": ("codex", ("prompt_only",)),
-}
-
-
-def native_tool_candidates() -> tuple:
-    """Routes approved for runtime checks: key, minimum version, live status."""
-    keys = ("tool", "provider", "os", "operation", "permissions", "retention")
-    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["native_tool_candidates"]
-    candidates = {}
-    for row in rows:
-        key = tuple(row[name] for name in keys)
-        tool, provider, os, operation, permissions, retention = key
-        minimum, receipt = row.get("minimum"), row.get("receipt")
-        mapped, profiles = NATIVE_TOOL_MAPPINGS.get(tool, (None, ()))
-        # A registry row cannot activate a tool without a launch and decoder mapping.
-        if (provider != mapped or provider not in native_tool_rules()["tools"].get(tool, ())
-                or os not in ("darwin", "linux", "win32") or operation != "run"
-                or permissions not in profiles
-                or (permissions == "workspace_read" and os != "darwin")
-                or retention != "ephemeral" or set(row) - {*keys, "minimum", "receipt"}
-                or minimum is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum)
-                or receipt is not None and not receipt.strip()
-                or key in candidates):
-            raise ValueError(f"Invalid native tool route: {key}")
-        candidates[key] = (None if minimum is None else tuple(map(int, minimum.split("."))), receipt is not None)
-    return tuple((*key, *facts) for key, facts in candidates.items())
-
-
-def native_tool_rules() -> dict:
-    """Read the shared native tool catalog and check its selector domain."""
-    rules = load("common")["x-native-tool-rules"]
-    names = load("common")["$defs"]["native_tools"]["items"]["enum"]
-    if list(rules["tools"]) != names or any(
-        not set(providers) <= {"codex", "claude"} for providers in rules["tools"].values()
-    ):
-        raise ValueError("Native tool catalog and selector domain disagree")
-    return rules
 
 
 def policy_evidence() -> tuple:
@@ -648,6 +608,8 @@ def render_rust(data: dict) -> str:
     common = load("common")
     codes = [value for name in ("error_code", "run_error_code", "configured_run_only_error_code") for value in values(common["$defs"][name]["anyOf"][1] if name == "run_error_code" else common["$defs"][name])]
     lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(items)};" for name, items in (("AUTH_PLANS", load("auth")["$defs"]["plan"]["enum"]), ("PERSISTENT_SESSION_COMMANDS", common["x-persistent-session-commands"]), ("APP_SERVER_RESERVED_NAMES", app_server_reserved_names()), ("DISCOVERY_FEATURES", common["x-discovery-features"]), ("AUTH_FEATURES", load("auth")["$defs"]["feature"]["enum"]), ("AUTH_LOGOUT_MESSAGES", load("auth")["x-auth-logout"].values()), ("ERROR_CODES", values(common["$defs"]["error_code"])), ("RUN_ERROR_CODES", codes), ("APPROVAL_MODES", values(common["$defs"]["approval_mode"])), ("AUTH_SOURCES", values(common["$defs"]["auth_source"])), ("AUTH_STATUSES", common["$defs"]["provider_info"]["properties"]["auth_status"]["enum"]), ("USAGE_STATUSES", common["$defs"]["provider_info"]["properties"]["usage_status"]["enum"]), ("APP_TOOLS_NATIVE", load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"]))]
+    scopes = ", ".join(f"({rust_str(name)}, {rust_str(scope)})" for name, scope in feature_tables.discovery_scopes(load).items())
+    lines.append(f"pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[{scopes}];")
     for registry in ("app_tools_routes", "app_tools_session_routes",
                      "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
                      "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
@@ -668,12 +630,12 @@ def render_rust(data: dict) -> str:
     for *key, minimum in admission_routes():
         lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")
     lines.append("];")
-    native = native_tool_rules()
+    native = feature_tables.native_tool_rules(load)
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
     lines.append(f"pub(crate) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")
     candidates = ", ".join(
         f"({', '.join(map(rust_str, row[:6]))}, {rust_version(row[6])}, {str(row[7]).lower()})"
-        for row in native_tool_candidates()
+        for row in feature_tables.native_tool_candidates(load, RUN_EVIDENCE)
     )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
     lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]

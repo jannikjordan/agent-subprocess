@@ -149,6 +149,7 @@ pub(crate) const AUTH_SOURCES: &[&str] = &["subscription", "api_key"];
 pub(crate) const AUTH_STATUSES: &[&str] = &["signed_in", "signed_out", "subscription_required", "unknown"];
 pub(crate) const USAGE_STATUSES: &[&str] = &["not_requested", "available", "unavailable"];
 pub(crate) const APP_TOOLS_NATIVE: &[&str] = &["Read", "Grep", "Glob"];
+pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[("turn_usage", "chat"), ("usage_headroom", "run"), ("image_input", "run"), ("model_catalog", "run"), ("codex_model_aliases", "run"), ("app_tools_multi_server", "selected"), ("app_tools_system_prompt", "selected")];
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];

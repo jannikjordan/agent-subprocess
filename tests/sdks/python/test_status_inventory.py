@@ -114,15 +114,14 @@ class InventoryTest(unittest.TestCase):
         for query in (_QUERY, dict(operation="interactive", selected=("interrupt",)),
                       dict(permissions="prompt_only", selected=("reports",)),
                       dict(operation="run", permissions="app_tools", selected=("turn_usage",))):
-            with self.subTest(query=query), Starts() as started:
-                rows = info.feature_status(**query)
+            with self.subTest(query=query):
+                answered = self.names(**query)
+                with Starts() as started:
+                    rows = info.feature_status(**query)
                 self.assert_closed(rows, _core._cannot_run(gone))
-                default = {key: value for key, value in query.items() if key != "selected"}
-                self.assertEqual([row.name for row in rows], self.names(**default))
+                unlisted = [name for name in query["selected"] if name not in answered]
+                self.assertEqual([row.name for row in rows], answered + unlisted)
                 self.assertEqual(started, [])
-        app = info.feature_status(operation="run", permissions="app_tools", selected=("turn_usage",))
-        self.assertEqual(len(self.info.feature_status(operation="run", permissions="app_tools")), 1)
-        self.assertEqual([row.name for row in app], ["app_tools"])
 
     def test_a_copy_and_a_pickle_answer_alike(self):
         expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
@@ -159,18 +158,24 @@ class HandBuiltTest(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertEqual(old.feature_status(**query), ProviderInfo("codex").feature_status(**query))
 
-    def test_without_a_core_the_generated_names_answer(self):
-        with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
-            run = ProviderInfo("codex").feature_status(operation="run")
-            chat = ProviderInfo("codex").feature_status(operation="interactive")
-            named = ProviderInfo("codex").feature_status(operation="interactive", native_tools=("web_search",))
-            app = ProviderInfo("claude").feature_status(operation="run", permissions="app_tools")
-        tools = set(tables.NATIVE_TOOL_RULES["tools"])
-        self.assertEqual({row.name for row in run}, {*tables.DISCOVERY_FEATURES, *tools})
-        self.assertEqual({row.name for row in chat}, set(tables.DISCOVERY_FEATURES))
-        self.assertEqual({row.name for row in named}, {*tables.DISCOVERY_FEATURES, *tools})
-        self.assertEqual({row.code for row in (*run, *app)}, {"core_error"})
-        self.assertEqual([row.name for row in app], ["app_tools"])
+    def test_without_a_core_the_rows_are_named_as_an_answer_names_them(self):
+        parts = ("app_tools_multi_server", "app_tools_system_prompt", "turn_usage", "text")
+        queries = [{}, {"selected": ("reports",)}, {"operation": "auth"}]
+        for operation in ("run", "interactive"):
+            for selected in ((), ("reports",), ("turn_usage",), ("app_tools_multi_server",), ("image_input",), parts):
+                queries.append({"operation": operation, "selected": selected})
+                queries.append({"operation": operation, "selected": selected, "permissions": "app_tools"})
+            queries.append({"operation": operation, "native_tools": ("web_search",)})
+        for query in queries:
+            with self.subTest(query=query):
+                answered = [row.name for row in ProviderInfo("claude").feature_status(**query)]
+                with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
+                    closed = ProviderInfo("claude").feature_status(**query)
+                self.assertEqual({row.code for row in closed}, {"core_error"})
+                names = [row.name for row in closed]
+                # The answer's names in its order, and the selected ones it does not list.
+                self.assertEqual([name for name in names if name in answered], answered)
+                self.assertEqual(set(names) - set(answered), set(query.get("selected", ())) - set(answered))
 
 
 class ScriptedCoreTest(unittest.TestCase):
