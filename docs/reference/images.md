@@ -26,6 +26,8 @@ Claude checks replayed type and bytes. Codex checks recorded image parts, with t
 - `ImageInput.from_bytes` copies the bytes at construction.
 - `ImageInput.from_path` reads a regular file once with the application's access,
   refuses links, special files and unqualified filesystems, and retains only bytes.
+- On Windows, other programs can write into the path's folders during the read, but cannot
+  rename, remove or replace them or the file.
 - The SDK keeps source paths and image data out of representations.
 - Linux requires metadata-only file handles, a trusted procfs reopen, and
   descriptor-based `statmount` support to verify locality before filesystem metadata
