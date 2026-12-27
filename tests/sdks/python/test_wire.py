@@ -24,7 +24,7 @@ from agent_subprocess import (
     RunRequest,
     RunResult,
 )
-from agent_subprocess import _core
+from agent_subprocess import _core, _json_syntax
 from agent_subprocess import _wire as wire
 from agent_subprocess._wire import (
     CANCEL_FRAME,
@@ -1993,7 +1993,7 @@ class RoundThreeTest(unittest.TestCase):
         )
         for backend in (decimal, _pydecimal):
             with mock.patch.multiple(
-                wire, decimal=backend, Decimal=backend.Decimal,
+                _json_syntax, decimal=backend, Decimal=backend.Decimal,
                 _QUIET=backend.Context(traps=[]),
             ):
                 for number in invalid:
@@ -2013,7 +2013,7 @@ class RoundThreeTest(unittest.TestCase):
         )
         for backend in (decimal, _pydecimal):
             with mock.patch.multiple(
-                wire, decimal=backend, Decimal=backend.Decimal,
+                _json_syntax, decimal=backend, Decimal=backend.Decimal,
                 _QUIET=backend.Context(traps=[]),
             ):
                 for number in valid:
