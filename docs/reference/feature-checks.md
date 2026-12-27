@@ -26,6 +26,7 @@ Replies are cached per inventory and candidate, with one version and help reply 
 
 `feature_status()` is synchronous. A question without `selected` or `native_tools` is answered from the inventory and starts no process.
 Every other question, and every question about a `ProviderInfo` built by hand, blocks for one start of the core.
+
 If that core is missing, silent, outdated or not the one of the inventory, every row is unavailable with `core_error`.
 
 | Query | Default selectors |
