@@ -139,3 +139,28 @@ fn an_entry_the_core_cannot_read_gets_no_answers() {
     let entry = delivered(&asked, SYSTEMS[0].1);
     assert_eq!(entry, asked.entry);
 }
+
+#[test]
+fn the_schema_states_the_domain_of_every_key_position() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    let reference = format!("{}status.schema.json#/$defs/status_answers", fake_cli::schemas::SCHEMA_BASE);
+    let schema = jsonschema::options()
+        .with_registry(&registry)
+        .build(&json!({"$ref": reference}))
+        .unwrap();
+    let delivered = delivered(&Asked::hand_built("claude"), SYSTEMS[0].1)["status_answers"].take();
+    assert!(schema.is_valid(&delivered));
+    let queries = delivered["queries"].as_array().unwrap();
+    for position in 0..5 {
+        for other in [json!("other"), json!(1)] {
+            let mut changed = delivered.clone();
+            changed["queries"][0][0][position] = other.clone();
+            assert!(!schema.is_valid(&changed), "position {position}: {other}");
+        }
+    }
+    for extra in [json!([queries[0][0], [], []]), json!([["run", "prompt_only", null, false], []])] {
+        let mut changed = delivered.clone();
+        changed["queries"][0] = extra.clone();
+        assert!(!schema.is_valid(&changed), "{extra}");
+    }
+}

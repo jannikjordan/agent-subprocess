@@ -59,9 +59,27 @@
             "minItems": 2,
             "maxItems": 2,
             "prefixItems": [
-              {"type": "array", "minItems": 5, "maxItems": 5, "items": {"type": ["string", "boolean", "null"]}},
-              {"type": "array", "maxItems": 128, "items": {"type": "integer", "minimum": 0}}
-            ]
+              {
+                "description": "[operation, permissions, session, resume, approval_mode]",
+                "type": "array",
+                "minItems": 5,
+                "maxItems": 5,
+                "prefixItems": [
+                  {"enum": ["run", "interactive", "auth", null]},
+                  {"enum": ["prompt_only", "workspace_read", "user_cli", "app_tools", null]},
+                  {"enum": ["ephemeral", "persistent", null]},
+                  {"enum": [true, false, null]},
+                  {"anyOf": [{"$ref": "common.schema.json#/$defs/approval_mode"}, {"type": "null"}]}
+                ]
+              },
+              {
+                "description": "Indexes into answers. A schema cannot bound them by its length, so a reader checks that each is below it.",
+                "type": "array",
+                "maxItems": 128,
+                "items": {"type": "integer", "minimum": 0}
+              }
+            ],
+            "items": false
           }
         },
         "answers": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/row"}}
