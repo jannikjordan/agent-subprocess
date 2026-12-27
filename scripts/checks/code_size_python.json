@@ -1,7 +1,7 @@
 {
   "files": {
     "scripts/checks/gen_protocol_tables.py": [775],
-    "scripts/ci/ci_validation.py": [841],
+    "scripts/ci/ci_validation.py": [840],
     "scripts/release/package.py": [1007],
     "scripts/release/release.py": [810],
     "src/sdks/python/src/agent_subprocess/_core.py": [1677],
