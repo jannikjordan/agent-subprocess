@@ -6,9 +6,10 @@ from uuid import uuid4
 
 from . import _protocol_tables as tables
 from ._models import Provider, RunError
+from ._outcome import outcome_holds
 from ._wire import (
     Field, Finished, _FORBIDDEN, _HELLO, _bad_frame,
-    _decode_hello, _encode, _is_object, _one_of, _provider, _validate, outcome_holds, parse_frame,
+    _decode_hello, _encode, _is_object, _one_of, _provider, _validate, parse_frame,
 )
 
 # The core offers Windows recipes only to a request that names this feature.

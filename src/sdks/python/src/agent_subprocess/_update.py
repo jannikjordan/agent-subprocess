@@ -10,8 +10,9 @@ from ._install import (
     known_setup,
 )
 from ._models import Provider, RunError
+from ._outcome import outcome_holds
 from ._wire import (
-    Field, Finished, _FORBIDDEN, _HELLO, _bad_frame, _encode, _is_bool, _is_object, _one_of, _provider, outcome_holds,
+    Field, Finished, _FORBIDDEN, _HELLO, _bad_frame, _encode, _is_bool, _is_object, _one_of, _provider,
 )
 
 _EARLY = (

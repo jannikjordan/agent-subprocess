@@ -42,7 +42,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
-from . import _protocol_tables as tables
+from ._protocol_tables import AUTH_NO_CONSOLE, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
 from ._auth import AuthFrames, AuthOperation
 from ._core_operations import (
     InventoryOperation,
@@ -469,11 +469,10 @@ class _CoreProcess:
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
             return None
-        needs_terminal = (isinstance(operation, AuthOperation)
-                          and (operation.provider, operation.method) in tables.AUTH_TERMINAL_ROUTES)
+        needs_terminal = isinstance(operation, AuthOperation) and operation.needs_caller_terminal
         if os.name == "nt" and needs_terminal and not _windows_has_console():
             return self._failure(
-                RunError("unsupported_setting", tables.AUTH_NO_CONSOLE),
+                RunError("unsupported_setting", AUTH_NO_CONSOLE),
                 rejected=True,
             )
         try:
@@ -1395,7 +1394,6 @@ class CoreTransport(CheckStage):
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
             if enabled:
-                from ._protocol_tables import EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES
                 import json
                 self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
                 if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:

@@ -14,7 +14,7 @@ import agent_subprocess
 PACKAGE = Path(agent_subprocess.__file__).parent
 # __init__ sits above every layer and is not listed.
 LAYERS = (
-    "_protocol_tables", "_models _image_input _image_path_windows _session_events _run_tags", "_wire _session_wire", "_settings", "_install _update _trust _auth _core_decide", "_core_operations", "_core_check", "_core", "_run_check", "_status", "_session_queue", "_session_api", "_client",
+    "_protocol_tables", "_models _outcome _image_input _image_path_windows _session_events _run_tags", "_wire _session_wire", "_settings", "_install _update _trust _auth _core_decide", "_core_operations", "_core_check", "_core", "_run_check", "_status", "_session_queue", "_session_api", "_client",
 )
 UPWARD = """
 _auth:AuthSession -> _core

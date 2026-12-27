@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from . import _protocol_tables as tables
 from ._models import Provider, RunError
-from ._wire import Finished, InboundFrames, _bad_frame, _encode, outcome_holds
+from ._outcome import outcome_holds
+from ._wire import Finished, InboundFrames, _bad_frame, _encode
 
 if TYPE_CHECKING:
     from ._core import CoreLocation
@@ -169,6 +170,11 @@ class AuthOperation:
     @property
     def is_gui(self) -> bool:
         return self.provider == "claude" and self.method == "gui"
+
+    @property
+    def needs_caller_terminal(self) -> bool:
+        """Whether the auth route uses the caller's terminal."""
+        return (self.provider, self.method) in tables.AUTH_TERMINAL_ROUTES
 
     def frame(self, seconds: float) -> bytes:
         frame = {"type": "auth", **self.identity(), "deadline_seconds": seconds}
