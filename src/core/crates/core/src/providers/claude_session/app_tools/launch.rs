@@ -71,7 +71,7 @@ pub(crate) struct Needs {
     pub(crate) system_prompt: bool,
 }
 
-pub(super) fn minimum(
+pub(crate) fn minimum(
     provider: Provider,
     platform: platform::Platform,
     machine: &str,

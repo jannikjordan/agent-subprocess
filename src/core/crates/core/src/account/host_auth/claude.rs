@@ -7,6 +7,7 @@ use crate::base::failure::{Failure, Result};
 use crate::run::operation::{self, ProviderInfo};
 use crate::system::process::{self, AuthProgress, Spec, Stop};
 use crate::providers::Provider;
+use crate::rules::run_rules::table::AUTH_STATUS_TERMINAL_REMEDY;
 use serde_json::json;
 use std::ffi::OsString;
 use std::time::Duration;
@@ -16,14 +17,11 @@ const TERMINAL_REFUSAL: &str =
     "A foreground terminal with supported process containment is unavailable.";
 const STORE: &str = "CLAUDE_CONFIG_DIR";
 
-const TERMINAL_REMEDY: &str =
-    "Run `claude auth login` once in a terminal on this host, then try again.";
-
 fn gui_platform() -> Result<()> {
     if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         Ok(())
     } else {
-        Err(Failure::new("unqualified_platform", TERMINAL_REMEDY).into())
+        Err(Failure::new("unqualified_platform", AUTH_STATUS_TERMINAL_REMEDY).into())
     }
 }
 
@@ -78,7 +76,7 @@ fn caller_has_graphic_session() -> bool {
 }
 
 fn terminal_required() -> Failure {
-    Failure::new("auth_terminal_required", TERMINAL_REMEDY)
+    Failure::new("auth_terminal_required", AUTH_STATUS_TERMINAL_REMEDY)
 }
 
 fn failed() -> Failure {

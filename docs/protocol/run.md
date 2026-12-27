@@ -62,6 +62,24 @@ SDK writes it ([`check`](../../src/protocol/schema/check.schema.json),
   run or chat still refuses those, and asks the same rules again.
 - `run` and `open_session` without `check` stay valid.
 
+## Status questions
+
+A core that lists `feature_status` answers which features a run could use, or which
+sign-in routes are open
+([`feature_status`](../../src/protocol/schema/feature-status.schema.json),
+[`status`](../../src/protocol/schema/status.schema.json)). Chats are not answered yet.
+No CLI starts and no provider file is read.
+
+- One question per process, as its first frame. Then only the end of input follows
+  (exit 0, no `finished`); anything else ends the core with exit status 2.
+- `facts` is one provider's [inventory](inventory.md#provider-inventory) entry as the
+  core sent it. An unknown member or value, a value beyond its limit or facts that
+  contradict one another make the frame invalid.
+- The answer shares the selection rules of `check`. What a check defers stays in
+  `deferred_checks`, so the run asks again.
+- The core does not check where `facts` come from. The SDK sends each entry only to
+  the core that reported it, on the same system.
+
 ## Retention and resume
 
 - `session` (opt-in feature `session`) is `ephemeral`, the default, or `persistent`.

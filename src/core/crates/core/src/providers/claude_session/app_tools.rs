@@ -17,7 +17,7 @@ mod turn;
 
 pub(crate) use calls::ToolEvent;
 pub(crate) use config::{Config, config, session_config};
-pub(crate) use launch::{Needs, Route, discovery};
+pub(crate) use launch::{Needs, Route, discovery, minimum};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -49,8 +49,6 @@ use super::{STORE_FAILURE, codec, configured, read_failure, result_failure};
 use config::{ServerConfig, SystemPrompt, app_name, qualified, require_claude, same_names};
 use fence::Fence;
 use guard::{Guard, Step};
-#[cfg(test)]
-use launch::minimum;
 use launch::{installation, launch};
 use relay::Relay;
 #[cfg(test)]

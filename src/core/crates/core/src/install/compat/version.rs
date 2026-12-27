@@ -192,7 +192,7 @@ pub(super) fn version_failure(
     None
 }
 
-pub(super) fn minimum_failure(
+pub(crate) fn minimum_failure(
     code: &'static str,
     provider: Provider,
     [major, minor, patch]: [u32; 3],
@@ -212,4 +212,33 @@ pub(super) fn minimum_failure(
             "{label} {feature} requires {label} CLI {major}.{minor}.{patch} or newer. {version_status} Upgrade the CLI or select a compatible installation with Client(executables=...)."
         ),
     )
+}
+
+/// The numbers of exactly `X.Y.Z` without zero padding and with components of
+/// at most nine digits, as an inventory states a minimum.
+pub(crate) fn release_triplet(text: &str) -> Option<[u32; 3]> {
+    release_numbers(text).and_then(|(numbers, digits, zero)| (!zero && digits <= 9).then_some(numbers))
+}
+
+/// Whether this is the provider's own version line, as an inventory reports it.
+pub(crate) fn is_provider_banner(provider: Provider, banner: &str) -> bool {
+    parse_cli_version(provider, banner).is_some()
+}
+
+/// The release the provider's own banner names, without prerelease or build data.
+pub(crate) fn banner_release(provider: Provider, banner: &str) -> Option<[u32; 3]> {
+    release_version(provider, banner.as_bytes(), BuildMetadata::Reject)
+}
+
+/// Whether the provider's banner, build data allowed, is older than `minimum`.
+pub(crate) fn release_banner_below(provider: Provider, banner: &str, minimum: &str) -> bool {
+    let Some((minimum, ..)) = release_numbers(minimum) else {
+        return false;
+    };
+    parse_cli_version(provider, banner).is_some_and(|version| {
+        version.suffix != Some('-')
+            && !version.has_leading_zero
+            && version.max_component_digits <= 9
+            && version.numbers < minimum
+    })
 }

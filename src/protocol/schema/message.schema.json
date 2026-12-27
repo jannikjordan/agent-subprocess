@@ -7,6 +7,8 @@
     {"$ref": "auth.schema.json"},
     {"$ref": "check.schema.json"},
     {"$ref": "checked.schema.json"},
+    {"$ref": "feature-status.schema.json"},
+    {"$ref": "status.schema.json"},
     {"$ref": "auth-event.schema.json"},
     {
       "type": "object",

@@ -351,7 +351,22 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 mod claude;
 mod codex;
 
-fn minimum(provider: Provider) -> [u32; 3] {
+/// The reasons of a failed CLI detection, then those only the GUI route has.
+pub(crate) const DETECTION_REASONS: [&str; 4] =
+    ["cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"];
+pub(crate) const GUI_REASONS: [&str; 3] =
+    ["unqualified_platform", "desktop_unavailable", "unsupported_provider"];
+
+/// The error code a sign-in request gets for the reason its GUI route is closed.
+pub(crate) fn gui_failure_code(reason: &str) -> &str {
+    match reason {
+        "desktop_unavailable" => "auth_terminal_required",
+        "unsupported_provider" => "unsupported_setting",
+        other => other,
+    }
+}
+
+pub(crate) fn minimum(provider: Provider) -> [u32; 3] {
     match provider {
         Provider::Claude => [2, 1, 351],
         Provider::Codex => [0, 178, 0],
@@ -475,10 +490,9 @@ pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
     let code = info.error.as_ref().map(|error| error.code);
     let reason = match code {
         None => None,
-        Some("cli_missing") => Some("cli_missing"),
-        Some("cli_too_old") => Some("cli_too_old"),
-        Some("unsupported_setting") => Some("unsupported_setting"),
-        Some(_) => Some("auth_check_failed"),
+        Some(code) => Some(
+            DETECTION_REASONS.into_iter().find(|reason| *reason == code).unwrap_or("auth_check_failed"),
+        ),
     };
     json!({"auth": {
         "reason": reason,
