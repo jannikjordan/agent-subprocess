@@ -16,7 +16,6 @@ from agent_subprocess import (
     SessionError, SessionNotice, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
 from agent_subprocess._session_queue import SessionQueue
-from agent_subprocess import _protocol_tables
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 ELEVATED_MODES = ("auto_review", "full_access")

@@ -6,7 +6,6 @@ import copy
 import dataclasses
 import json
 import pickle
-import sys
 import tempfile
 import threading
 import unittest

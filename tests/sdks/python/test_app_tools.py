@@ -19,8 +19,7 @@ from _refused import refused_run
 from _repository import host_os, REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
-    Client,
-    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
+    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
 from agent_subprocess._core import CORE_PATH_VARIABLE, SessionOperation

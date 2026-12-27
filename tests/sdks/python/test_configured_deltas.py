@@ -17,7 +17,7 @@ from _repository import CURRENT, host_os
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, checked_steps
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _core, _protocol_tables as tables
+from agent_subprocess import _client, _core
 from test_operation_discovery import entry, statuses
 
 PROVIDERS = ('claude', 'codex')

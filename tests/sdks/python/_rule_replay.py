@@ -5,7 +5,6 @@ on the frame and the core's build, so the harness keeps each answer by its frame
 without the request id and replays it for a repeat. Only the harness does this.
 """
 
-import dataclasses
 import functools
 import json
 import subprocess
