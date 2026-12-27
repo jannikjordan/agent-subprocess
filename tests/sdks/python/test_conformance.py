@@ -36,14 +36,14 @@ from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run
 from _asking import evidence_off, own_rows, preflight
 from _run_fixture_rules import HOOK_PREFIX
 from _process_fixture import lock_byte
-from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
+from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE, host_os
 from _scenarios import ScopedCoreTestMixin, allowing, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionError, SessionFailure,
 )
-from agent_subprocess import _core, _client, _wire, _run_rules
+from agent_subprocess import _core, _client, _protocol_tables, _wire
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
@@ -94,7 +94,7 @@ def load_cases() -> list[tuple[str, str, dict]]:
 
 def excluded_tags(case: dict) -> list[str]:
     excluded = [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
-    if not evidence_allows(case, os_name=_run_rules.host_os()):
+    if not evidence_allows(case, os_name=host_os()):
         excluded.append("run_evidence")
     return excluded
 
@@ -982,9 +982,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         verified = cases["reports/codex_persistent_macos"]
         unverified = cases["reports/codex_persistent"]
         for host in ("darwin", "linux", "win32"):
-            mode = _run_rules.RunMode("codex", host, "prompt_only", "ephemeral", ("reports",))
-            present = _run_rules.verified("reports", mode)
-            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+            present = ("reports", "codex", host, "prompt_only", "ephemeral") in _protocol_tables.RUN_EVIDENCE
+            with self.subTest(host=host), patch(f"{__name__}.host_os", return_value=host):
                 self.assertEqual(bool(excluded_tags(verified)), not present)
                 self.assertEqual(bool(excluded_tags(unverified)), present)
                 self.assertEqual(exclusion(unverified), HOST_EXCLUDED if present else None)
