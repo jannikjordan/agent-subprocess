@@ -15,9 +15,9 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-from _repository import CURRENT, OLDER_CORE
+from _repository import CURRENT, OLDER_CORE, host_os
 from agent_subprocess import Client, ImageInput, Prompt, RunRequest, RunSettingError, Session
-from agent_subprocess import _protocol_tables as _tables, _run_rules
+from agent_subprocess import _protocol_tables as _tables
 from agent_subprocess._core import RunOperation, _request_frame
 from agent_subprocess._settings import read_run
 from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
@@ -333,7 +333,7 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
 
     def guard_open(self, provider):
         """Whether the bundled evidence opens the weekly guard on this system."""
-        return any(row[:3] == ("usage_headroom", provider, _run_rules.host_os()) and row[5] == "weekly" and row[6]
+        return any(row[:3] == ("usage_headroom", provider, host_os()) and row[5] == "weekly" and row[6]
                    for row in _tables.ADMISSION_ROUTES)
 
     async def check_guard(self, provider, path, scenario, inference):
