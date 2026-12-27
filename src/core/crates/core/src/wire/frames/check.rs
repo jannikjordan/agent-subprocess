@@ -3,7 +3,7 @@
 use super::Inbound;
 use crate::providers::{Shape, parse_object};
 use crate::rules::check::{Selection, check, check_chat, control_lane};
-use crate::wire::fields::is_wire_id;
+use crate::wire::fields::{executable, is_wire_id};
 use serde_json::{Value, json};
 
 /// A validated `check` frame.
@@ -71,7 +71,7 @@ pub(super) fn parse_check_frame(text: &str) -> Inbound {
 
 fn read(text: &str) -> Option<CheckFrame> {
     let frame = parse_object(text, &Shape::Unique)?;
-    let known = ["type", "id", "operation", "selection"];
+    let known = ["type", "id", "operation", "selection", "executable"];
     if !frame.keys().all(|name| known.contains(&name.as_str())) {
         return None;
     }
@@ -82,10 +82,12 @@ fn read(text: &str) -> Option<CheckFrame> {
     };
     let id = frame.get("id")?.as_str().filter(|id| is_wire_id(id))?.to_owned();
     let members = frame.get("selection")?.as_object()?;
-    let selection = match operation {
+    let mut selection = match operation {
         Operation::Run => Selection::read(members)?,
         Operation::Chat => Selection::read_chat(members)?,
     };
+    // No setting: only the test seam's evidence depends on it.
+    selection.executable = executable(frame.get("executable")).ok()?;
     Some(CheckFrame {
         id,
         operation,
