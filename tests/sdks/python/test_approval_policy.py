@@ -10,6 +10,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _asking import chat_refusal
 from _refused import refused_run
 from _asking import preflight
 from agent_subprocess import Prompt, RunRequest, RunSettingError, SessionRequest
@@ -83,19 +84,16 @@ class PolicyTest(unittest.TestCase):
                 if os_name == HOST:  # the core decides for its own system
                     with self.assertRaises(RunSettingError):
                         preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
+                if os_name != HOST:
+                    continue
                 request = SessionRequest(provider, ".", workspace_trusted=True, approval_mode=mode,
                                          session=retention, approval_policy=choice)
-                if os_name in systems and (mode, retention, choice) == ("ask", "ephemeral", "auto_deny"):
+                refused = chat_refusal(request)
+                if (mode, retention, choice) == ("ask", "ephemeral", "auto_deny"):
+                    self.assertIsNone(refused)
                     self.assertEqual(json.loads(encode_open_session("s", request))["approval_policy"], choice)
                     continue
-                with patch("agent_subprocess._session_api.CoreTransport") as transport:
-                    with self.assertRaises(SessionError) as caught:
-                        AssistantSession(None, request, None)
-                    self.assertEqual(caught.exception.code, "unsupported_setting")
-                    transport.assert_not_called()
-                with self.assertRaises(WireError) as caught:
-                    encode_open_session("s", request)
-                self.assertEqual(caught.exception.code, "unsupported_setting")
+                self.assertEqual(refused.code, "unsupported_setting")
         for value in (False, "allow", [], 4):
             failed = policy.check(value, operation="interactive", provider="codex", mode="ask", retention="persistent")
             self.assertEqual(failed, ("invalid_request", tables.APPROVAL_POLICY["invalid"]))
@@ -269,10 +267,9 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
             with refused_run(self) as executables, self.assertRaises(RunSettingError):
                 await Client(executables=executables).run(
                     RunRequest("codex", ".", Prompt.text("test"), approval_policy=choice))
-            with patch("agent_subprocess._core.CoreTransport.__init__", side_effect=AssertionError("allocated")):
-                with self.assertRaises(SessionError):
-                    await Client().open_session(SessionRequest("codex", ".", workspace_trusted=True,
-                                                               approval_policy=choice))
+            with refused_run(self) as executables, self.assertRaises(SessionError):
+                await Client(executables=executables).open_session(
+                    SessionRequest("codex", ".", workspace_trusted=True, approval_policy=choice))
 
     async def test_multiple_policy_cards_settle_or_lose_receipts_without_reader(self):
         from agent_subprocess._session_events import SessionFailure

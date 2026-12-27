@@ -75,7 +75,7 @@ def approval_cases(recorder):
                     for receipt in ("accepted", "rejected"):
                         name = f"{operation}/{provider}/{policy}/{','.join(decisions)}/{reply}/{receipt}"
                         call = _asked(operation, fields, decisions, reply)
-                        lane = control_lane(fields) if operation == "run" else None
+                        lane = control_lane(fields) if operation == "run" else False
                         yield name, call, _script(operation, provider, decisions, receipt, bool(policy)), lane
     for provider in PROVIDERS:
         fields = request_fields(provider, CASES["bases"]["run"]["plain"], {}, workspace)

@@ -7,7 +7,7 @@ from typing import Any
 
 from . import _protocol_tables as tables
 from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
-from ._run_rules import app_server_name
+from ._run_rules import app_server_name, app_tools_fields
 from ._wire import (
     CANCEL_FRAME as _CANCEL_FRAME,
     ByMember,
@@ -46,8 +46,6 @@ from ._wire import (
 
 _ID = _matches(_RUN_ID)
 _IDENTIFIER = _matches(re.compile(r"-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}"))
-_ENV_NAME = _matches(re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}"))
-_NATIVE_ID = _matches(re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"))
 _REVIEW_ID_PREFIX = "review:"
 _REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
 _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
@@ -82,41 +80,11 @@ def prepare_open_session(session_ref: str, request: SessionRequest, executable: 
 def encode_open_session(
     session_ref: str, request: SessionRequest, executable: object = None,
 ) -> bytes:
-    """Encode the session request, leaving provider settings to the core."""
-    from ._models import RunSettingError
-    from ._run_rules import native_tool_failure, native_tool_selection, session_launch_config
-
-    try:
-        app_tools = session_launch_config(request)
-        tools = native_tool_selection(request.native_tools)
-    except RunSettingError as error:
-        raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
-    if tools:
-        failed = native_tool_failure(request.provider, tools[0], configured=True, resume=False)
-        assert failed is not None
-        raise WireError(*failed)
+    """Encode a session request the core allowed; only its types are converted."""
     if not _ID(session_ref):
         raise _bad_request("The session reference must be 1 to 128 safe characters.")
-    if request.permissions not in ("user_cli", "app_tools"):
-        raise _bad_request("An interactive session requires user_cli or app_tools permissions.")
-    if request.trust_workspace is not None and not _is_bool(request.trust_workspace):
-        raise _bad_request("Workspace trust settings must be true or false.")
-    if not _IDENTIFIER(request.approval_mode):
+    if not _IDENTIFIER(request.approval_mode):  # the frame's own constraint
         raise _bad_request("The approval mode must be an identifier.")
-    if request.resume_session_id is not None and not _NATIVE_ID(request.resume_session_id):
-        raise _bad_request("The native session ID must be a lowercase canonical UUID.")
-    if request.title is not None and not _is_nonempty_str(request.title):
-        raise _bad_request("The session title must be nonempty text.")
-    if request.session not in ("persistent", "ephemeral"):
-        raise _bad_request("Select persistent or ephemeral session retention.")
-    if request.session == "ephemeral" and (request.resume_session_id is not None or request.title is not None):
-        raise _bad_request("Resume and titles require a persistent interactive session.")
-
-    from ._approval_policy import check
-    failed = check(request.approval_policy, operation="interactive", provider=request.provider,
-                   mode=request.approval_mode, retention="resume" if request.resume_session_id else request.session)
-    if failed:
-        raise WireError(*failed)
     frame: dict[str, Any] = {
         "type": "open_session",
         "session_ref": session_ref,
@@ -124,12 +92,15 @@ def encode_open_session(
         "cwd": _working_directory(request.cwd),
         "permissions": request.permissions,
     }
-    if app_tools is None:
-        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
-    else:
-        frame["app_tools"] = app_tools
+    app_only = request.permissions == "app_tools"
+    if app_only:
+        servers = app_tools_fields(request.app_tools)
+        del servers["native_tools"]  # a chat offers app tools only
+        frame["app_tools"] = servers
         if request.system_prompt is not None:
             frame["system_prompt"] = request.system_prompt
+    else:
+        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,
@@ -145,19 +116,12 @@ def encode_open_session(
     if executable is not None:
         frame["executable"] = _argv(executable)
     if request.env_passthrough is not None:
-        names = request.env_passthrough
-        if (
-            not isinstance(names, Sequence) or isinstance(names, (str, bytes))
-            or len(names) > 64 or not all(map(_ENV_NAME, names))
-            or len(set(names)) != len(names)
-        ):
-            raise _bad_request("Supply up to 64 distinct environment variable names.")
-        frame["env_passthrough"] = list(names)
+        frame["env_passthrough"] = list(request.env_passthrough)
     if request.trust_workspace is not None:
         frame["trust_workspace"] = request.trust_workspace
     if request.session == "ephemeral":
         frame["session"] = request.session
-    if app_tools is None:
+    if not app_only:
         frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
     return _encode(frame)
 

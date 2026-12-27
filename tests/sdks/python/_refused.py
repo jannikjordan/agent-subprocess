@@ -1,8 +1,8 @@
-"""What a refused run leaves behind, one assertion set for every entry test.
+"""What a refused run or chat leaves behind, one assertion set for every entry test.
 
 The core is asked, so one core starts: it gets exactly the check, then the end
 of input, and is gone before the caller learns of the refusal. No request is
-encoded, no provider CLI starts, and the run's ID reaches nothing the
+encoded, no provider CLI starts, and the request's ID reaches nothing the
 application can see.
 """
 
@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from _binaries import real_core
 from _scenarios import install_fake, observations
-from agent_subprocess import RunSettingError, _client, _core, _run_check
+from agent_subprocess import RunSettingError, _client, _core, _run_check, _session_api
 
 SENTINEL = "5e471e1-never-seen"
 
@@ -79,7 +79,7 @@ def _watched_cores():
 
 @contextmanager
 def refused_run(test):
-    """Expect one refused run inside; yields the fake CLI's argv by provider.
+    """Expect one refused run or chat inside; yields the fake CLI's argv by provider.
     The real core is asked unless the block names another."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory, \
             patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(real_core())}):
@@ -93,7 +93,9 @@ def refused_run(test):
         try:
             with _watched_cores() as cores, \
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex=SENTINEL)), \
-                    patch.object(_core.RunOperation, "payload", side_effect=AssertionError("encoded")):
+                    patch.object(_session_api, "uuid4", return_value=types.SimpleNamespace(hex=SENTINEL)), \
+                    patch.object(_core.RunOperation, "payload", side_effect=AssertionError("encoded")), \
+                    patch.object(_core.SessionOperation, "payload", side_effect=AssertionError("encoded")):
                 yield executables
         finally:
             logger.removeHandler(handler)

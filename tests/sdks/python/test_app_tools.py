@@ -289,24 +289,24 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(old.system_prompt)
 
     async def test_preflight_refuses_incompatible_settings_before_the_core_starts(self):
-        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
-            for changes, code in (
-                ({"provider": "codex"}, "unsupported_setting"), ({"session": "persistent"}, "unsupported_setting"),
-                ({"workspace_trusted": True}, "unsupported_setting"), ({"trust_workspace": False}, "unsupported_setting"),
-                ({"approval_mode": "plan"}, "unsupported_setting"), ({"approval_policy": "auto_deny"}, "unsupported_setting"),
-                ({"approval_timeout_seconds": 1}, "unsupported_setting"), ({"acknowledge_unrestricted": True}, "unsupported_setting"),
-                ({"env_passthrough": ()}, "unsupported_setting"), ({"title": "Synthetic"}, "unsupported_setting"),
-                ({"resume_session_id": "00000000-0000-4000-8000-000000000001"}, "unsupported_setting"),
-                ({"native_tools": ["web_fetch"]}, "unsupported_setting"), ({"permissions": "user_cli"}, "unsupported_setting"),
-                ({"app_tools": replace(self.request.app_tools, native_tools=["Read"])}, "unsupported_setting"),
-                ({"app_tools": replace(self.request.app_tools, command="relative")}, "invalid_request"),
-                ({"app_tools": None}, "invalid_request"),
-                ({"system_prompt": ""}, "invalid_request"),
-                ({"system_prompt": "text", "permissions": "user_cli", "app_tools": None}, "unsupported_setting"),
-            ):
-                with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
-                    await Client().open_session(replace(self.request, **changes))
-                self.assertEqual(caught.exception.code, code)
+        for changes, code in (
+            ({"provider": "codex"}, "unsupported_setting"), ({"session": "persistent"}, "unsupported_setting"),
+            ({"workspace_trusted": True}, "unsupported_setting"), ({"trust_workspace": False}, "unsupported_setting"),
+            ({"approval_mode": "plan"}, "unsupported_setting"), ({"approval_policy": "auto_deny"}, "unsupported_setting"),
+            ({"approval_timeout_seconds": 1}, "unsupported_setting"), ({"acknowledge_unrestricted": True}, "unsupported_setting"),
+            ({"env_passthrough": ()}, "unsupported_setting"), ({"title": "Synthetic"}, "unsupported_setting"),
+            ({"resume_session_id": "00000000-0000-4000-8000-000000000001"}, "unsupported_setting"),
+            ({"native_tools": ["web_fetch"]}, "unsupported_setting"), ({"permissions": "user_cli"}, "unsupported_setting"),
+            ({"app_tools": replace(self.request.app_tools, native_tools=["Read"])}, "unsupported_setting"),
+            ({"app_tools": replace(self.request.app_tools, command="relative")}, "invalid_request"),
+            ({"app_tools": None}, "invalid_request"),
+            ({"system_prompt": ""}, "invalid_request"),
+            ({"system_prompt": "text", "permissions": "user_cli", "app_tools": None}, "unsupported_setting"),
+        ):
+            with self.subTest(changes=changes), refused_run(self) as executables, \
+                    self.assertRaises(RunSettingError) as caught:
+                await Client(executables=executables).open_session(replace(self.request, **changes))
+            self.assertEqual(caught.exception.code, code)
 
     def test_system_prompt_reaches_only_a_core_that_supports_it(self):
         request = replace(self.request, system_prompt="Synthetic house rules")
@@ -323,15 +323,15 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         operation.inbound().accept(json.dumps(hello).encode())
 
     async def test_user_cli_requires_workspace_consent_before_launch(self):
-        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
-            for request in (
-                SessionRequest("claude", self.root),
-                SessionRequest("codex", self.root, workspace_trusted=False),
-            ):
-                with self.subTest(provider=request.provider), self.assertRaises(RunSettingError) as caught:
-                    await Client().open_session(request)
-                self.assertEqual(caught.exception.code, "invalid_request")
-                self.assertIn("workspace_trusted=True", caught.exception.message)
+        for request in (
+            SessionRequest("claude", self.root),
+            SessionRequest("codex", self.root, workspace_trusted=False),
+        ):
+            with self.subTest(provider=request.provider), refused_run(self) as executables, \
+                    self.assertRaises(RunSettingError) as caught:
+                await Client(executables=executables).open_session(request)
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIn("workspace_trusted=True", caught.exception.message)
 
     async def test_real_core_refuses_unqualified_app_session_and_reports_it_in_discovery(self):
         system = host_os()

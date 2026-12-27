@@ -45,7 +45,7 @@ from _binaries import FixtureMissing, fake_core
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES, CORE_FEATURES, CURRENT
-from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, wait_until, with_run_id
+from _scenarios import allowing, install_fake, install_sidecar, launches, read_observations, wait_for_path, wait_until, with_run_id
 from _transport_clock import TransportClock
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, _core, _session_api, _wire
 from agent_subprocess._wire import CANCEL_FRAME, Finished
@@ -1026,7 +1026,10 @@ class _PublicCase(_CoreCase):
     async def check_public_session(self, case: dict) -> None:
         """Drive a session against the scripted core and check its handshake and events."""
         control, expect = case.get("control", {}), case["expect"]
-        binary = self.install_scenario(case["core"]["scenario"])
+        scenario = case["core"]["scenario"]
+        if "script" in case:  # such a case reaches its session, so the core is asked first
+            scenario = allowing(scenario, "session-synthetic")
+        binary = self.install_scenario(scenario)
         fake = case.get("fake", {})
         executables = {provider: install_fake(self.root, provider, spec) for provider, spec in fake.items()}
         executables.update({provider: self.root / "absent.exe" for provider in PROVIDERS if provider not in executables})

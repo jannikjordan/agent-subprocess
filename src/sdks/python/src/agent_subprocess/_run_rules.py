@@ -9,6 +9,7 @@ path or login.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 import re
 import sys
@@ -294,6 +295,19 @@ def app_server_name(name):
     return (type(name) is str and 1 <= len(name) <= 32
             and name not in _tables.APP_SERVER_RESERVED_NAMES
             and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
+
+
+def app_tools_fields(config):
+    """The app tool servers of a request the core allowed, as its frame carries them."""
+    from ._models import AppToolsServers
+
+    def server(one):
+        return {"command": os.fspath(one.command), "args": one.args, "allowed_tools": one.allowed_tools}
+
+    if isinstance(config, AppToolsServers):
+        return {"servers": [(name, server(one)) for name, one in config.servers.items()],
+                "native_tools": config.native_tools}
+    return {**server(config), "native_tools": config.native_tools}
 
 
 def _app_tools_server_config(config):

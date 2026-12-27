@@ -22,16 +22,14 @@ from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError,
 
 class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_configured_routes_refuse_before_core_launch(self):
-        client = Client()
         run = RunRequest("codex", ".", Prompt.text("Synthetic."), permissions="user_cli",
                          workspace_trusted=True, native_tools=["image_generation"])
         with refused_run(self) as executables, self.assertRaises(RunSettingError) as run_error:
             await Client(executables=executables).run(run)
         session = SessionRequest(provider="codex", cwd=".", workspace_trusted=True,
                                  native_tools=["image_generation"])
-        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("session reached launch")):
-            with self.assertRaises(SessionError) as session_error:
-                await client.open_session(session)
+        with refused_run(self) as executables, self.assertRaises(SessionError) as session_error:
+            await Client(executables=executables).open_session(session)
         self.assertEqual(run_error.exception.code, "unsupported_setting")
         self.assertEqual(session_error.exception.code, "unsupported_setting")
         for field in ("tool", "reason", "remedy"):

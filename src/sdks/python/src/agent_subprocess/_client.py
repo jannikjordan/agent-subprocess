@@ -21,7 +21,6 @@ from typing import Literal
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
-from ._run_rules import session_launch_config
 from ._run_check import await_check, check_frame_of, check_now, raise_refusal, refusal_result
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
@@ -541,7 +540,6 @@ class Client:
         RunSettingError before launch.
         Worker and provider refusals arrive on the event stream.
         """
-        session_launch_config(request)
         session = AssistantSession(self._core, request, self._executables.get(request.provider))
         await session._open()
         return session

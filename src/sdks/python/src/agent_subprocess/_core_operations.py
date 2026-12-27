@@ -65,6 +65,11 @@ class RunOperation:
         """Whether the core is asked before the request is written."""
         return self.tags_fit is not None
 
+    @property
+    def request_id(self) -> str:
+        """The id that the check and its answer carry."""
+        return self.run_id
+
     def check_frame(self, host_cwd: str | OSError | None = None) -> bytes:
         """The settings of the request as a `check` frame. They are read here,
         on the thread that prepares, because reading runs the application's code."""
@@ -217,6 +222,11 @@ class SessionOperation:
     #: The request as read once; `request` then holds the same values.
     settings: Settings | None = field(default=None, init=False)
 
+    @property
+    def request_id(self) -> str:
+        """The id that the check and its answer carry."""
+        return self.session_ref
+
     def check_frame(self, host_cwd: str | OSError | None = None) -> bytes:
         """The settings of the request as a `check` frame."""
         if self.settings is None:
@@ -265,7 +275,7 @@ SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
 def asks(operation: object) -> bool:
     """Whether the core is asked before the operation's request is written."""
-    return isinstance(operation, RunOperation) and operation.checks
+    return isinstance(operation, SessionOperation) or isinstance(operation, RunOperation) and operation.checks
 
 
 class RequestFrame:

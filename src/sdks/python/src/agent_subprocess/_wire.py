@@ -223,7 +223,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     from ._models import RunSettingError
-    from ._run_rules import _app_tools_server_config, native_tool_selection
+    from ._run_rules import app_tools_fields, native_tool_selection
 
     fields: dict[str, Any] = {}
     if request.max_used_percent:
@@ -231,7 +231,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["on_unavailable"] = request.on_unavailable
     try:
         if request.permissions == "app_tools":
-            fields["app_tools"] = _app_tools_server_config(request.app_tools)
+            fields["app_tools"] = app_tools_fields(request.app_tools)
             if request.system_prompt is not None:
                 fields["system_prompt"] = request.system_prompt
             return fields

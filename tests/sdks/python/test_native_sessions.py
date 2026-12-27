@@ -400,10 +400,10 @@ class NativeSessionTest(NativeSessionCase):
         for provider in MODELS:
             with self.subTest(provider=provider):
                 async with self.client(provider, self.policy_scenario(provider, True)) as client:
-                    with patch.object(_run_rules, "host_os", return_value="unknown"):
-                        with self.assertRaises(SessionError) as caught:
-                            await self.open(client, provider, approval_mode="ask", session="ephemeral",
-                                            approval_policy="auto_deny")
+                    # No system has evidence for an automatic approval in a chat.
+                    with self.assertRaises(SessionError) as caught:
+                        await self.open(client, provider, approval_mode="ask", session="ephemeral",
+                                        approval_policy="auto_approve")
                     self.assertEqual(caught.exception.code, "unsupported_setting")
                     self.assertEqual(launches(self.root, provider), [])
 
