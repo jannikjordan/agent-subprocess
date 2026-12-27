@@ -995,6 +995,8 @@ def _members(
             pos = _store(text, pos, key, field, members, budget)
         else:
             prior = pending.get(key)
+            if prior is not None and field.unique:
+                raise _Syntax
             if prior is not None and (strict := _exact_projection(prior[1])) is not None:
                 _value(text, prior[0], strict)
             start = _skip_space(text, pos)

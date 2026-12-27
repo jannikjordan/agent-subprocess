@@ -292,7 +292,8 @@ _DATA = {
         "action": Field(_is_object, inner=_ACTION),
         "truncated": _TRUNCATED,
         "agent_id": _AGENT_ID,
-        "policy_decision": Field(lambda value: value is None or _DECISION(value), required=False),
+        # A decision this SDK does not know is one the card does not offer.
+        "policy_decision": Field(_is_optional_str, required=False, unique=True),
     },
     "approval_resolved": {
         "request_id": _REQUEST_ID,

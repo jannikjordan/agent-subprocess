@@ -21,6 +21,7 @@ from agent_subprocess._session_api import _CLOSING
 from agent_subprocess._session_wire import SessionFrames, encode_open_session
 from agent_subprocess._wire import WireError
 from _policy_cells import CODEX_REASON, codex_closed
+from _repository import CURRENT
 from test_session_conformance import _BUDGET
 
 
@@ -33,6 +34,17 @@ def card(kind="command", **overrides):
         data["action"] = {"changes": [{"path": "a", "kind": "update", "diff": "patch"}], "grant_root": None}
     data.update(overrides)
     return data
+
+
+def decoded(members: str) -> dict:
+    """A card as the real decoder returns it, its JSON ending with `members`."""
+    decoder = SessionFrames("s", "codex")
+    decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.18.0",
+                               "features": list(CURRENT)}).encode())
+    data = json.dumps(card())[:-1] + members + "}"
+    head = json.dumps(dict(type="session_event", session_ref="s", provider="codex", sequence=1, turn_id="t1",
+                           kind="approval_request"))[:-1]
+    return decoder.accept(f'{head}, "data": {data}}}'.encode())
 
 
 def answered(policy_name, data):
@@ -289,6 +301,27 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([x["type"] for x in transport.frames], ["interrupt"])
                     self.assertFalse(transport.session_cancelled)
                     session._fail_pending(_CLOSING)
+
+    async def test_a_decision_the_sdk_does_not_know_counts_as_not_offered(self):
+        for choice in ("auto_approve", "auto_deny"):
+            with self.subTest(choice=choice):
+                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
+                with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
+                    "agent_subprocess._session_api.CoreTransport", ScriptedTransport
+                ):
+                    session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
+                                               approval_policy=choice), None)
+                transport = session._transport
+                async with asyncio.timeout(_BUDGET):
+                    await session._on_frame(decoded(', "policy_decision": "allow_forever"'), 100)
+                    await asyncio.gather(*session._policy_tasks)
+                self.assertEqual([x["type"] for x in transport.frames], ["interrupt"])
+                session._fail_pending(_CLOSING)
+
+    def test_a_decision_that_comes_twice_is_ambiguous(self):
+        for first, second in (('"decline"', '"accept"'), ('null', '"accept"'), ('"accept"', '"accept"')):
+            with self.subTest(first=first, second=second), self.assertRaises(WireError):
+                decoded(f', "policy_decision": {first}, "policy_decision": {second}')
 
     async def test_public_entry_refuses_policy_before_core_allocation(self):
         from agent_subprocess import Client
