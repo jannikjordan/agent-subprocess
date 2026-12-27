@@ -93,12 +93,15 @@ pub(crate) fn answer(
         Query::Auth => Ok(auth::statuses(facts)),
         Query::Legacy(query) => Ok(legacy::statuses(query, facts.provider, platform)),
         Query::Run(query) => {
-            let tools = run_rules::tool_selection(query.native_tools()).map_err(|failure| {
-                Refusal {
+            // The app profile takes no native tools and answers before their names are read.
+            let tools = if query.permissions == "app_tools" {
+                Vec::new()
+            } else {
+                run_rules::tool_selection(query.native_tools()).map_err(|failure| Refusal {
                     raise_as: RaiseAs::Setting,
                     failure,
-                }
-            })?;
+                })?
+            };
             Ok(run::statuses(query, &tools, facts, platform))
         }
     }

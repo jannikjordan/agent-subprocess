@@ -84,7 +84,7 @@ fn problem(ask: &Ask, name: &'static str) -> (Option<String>, &'static str, Opti
         (Some(text), "unsupported_route", minimum)
     } else if ask.retention() != "ephemeral"
         || foreign
-        || !ask.tools.is_empty()
+        || ask.query.names_native_tools()
         || ask.query.approval_mode != "ask"
     {
         let text = table::STATUS_APP_SHAPE.replace("{route}", route);

@@ -403,3 +403,23 @@ fn a_repeated_name_answers_like_a_single_one() {
         assert_eq!(answer(repeated(names)), once, "{query}");
     }
 }
+
+#[test]
+fn the_app_profile_answers_before_the_tool_names_are_checked() {
+    let asked = asked(entry("claude"), "run");
+    for operation in ["run", "interactive"] {
+        let answer = |tools: Value| {
+            let query = json!({
+                "operation": operation, "permissions": "app_tools", "session": null, "resume": false,
+                "selected": [], "approval_mode": "ask", "native_tools": tools,
+            });
+            asked.answer(&query, Platform::Darwin).unwrap()
+        };
+        let named = answer(json!(["web_search"]));
+        assert_eq!(named["features"][0]["available"], false, "{named}");
+        for unknown in [json!(["bogus"]), json!(["web_search", "web_search"]), json!("bogus")] {
+            assert_eq!(answer(unknown), named, "{operation}");
+        }
+        assert_eq!(answer(json!([])), answer(Value::Null), "{operation}");
+    }
+}

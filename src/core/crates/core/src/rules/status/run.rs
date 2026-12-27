@@ -58,6 +58,18 @@ impl RunQuery {
         })
     }
 
+    /// Whether the question carries a value for `native_tools`, registered or not.
+    pub(super) fn names_native_tools(&self) -> bool {
+        match &self.native_tools {
+            Value::Null => false,
+            Value::Bool(set) => *set,
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(members) => !members.is_empty(),
+        }
+    }
+
     /// The written tool names; a value that is no list counts as one unknown name.
     pub(super) fn native_tools(&self) -> Vec<Option<&str>> {
         match self.native_tools.as_array() {
