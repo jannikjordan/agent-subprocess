@@ -11,11 +11,11 @@ from _repository import CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin
 
 from agent_subprocess import Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _protocol_tables as tables, _run_rules
+from agent_subprocess import _client, _protocol_tables as tables
 from agent_subprocess._session_events import SessionError
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 from _policy_cells import CODEX_OPEN, close_codex, load_generator
-from _asking import evidence_off, preflight
+from _asking import configured_facts, tell, evidence_off, preflight
 from _binaries import needs_debug_core
 from test_approval_policy import ScriptedTransport, answered, card
 from test_configured_run import RUN, control
@@ -34,7 +34,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
             with evidence_off(f'{provider}:run_user_cli'), self.assertRaises(RunSettingError) as caught:
                 preflight(request)
             self.assertEqual((caught.exception.code, caught.exception.message),
-                             ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
+                             ('unsupported_setting', tables.CONFIGURED_RUN['unavailable']))
             preflight(request)
             for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
                 with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
@@ -62,20 +62,15 @@ class ConfiguredPolicyTest(unittest.TestCase):
     def test_discovery_checks_policy_bit_after_both_evidence_gates(self):
         from test_operation_discovery import entry, statuses
         for provider in ('claude', 'codex'):
-            evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-            policies = tuple(('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice)
-                             for choice in ('auto_approve', 'auto_deny'))
             candidate = entry(provider, bits=('run_user_cli', 'approval_policy'))
-            facts = dict(candidate._feature_checks)
-            run = dict(facts['run'])
-            run['evidence'] = (('run_user_cli', 'user_cli', 'ephemeral'),)
-            run['route_checks'] = (('user_cli/ephemeral', None),)
-            object.__setattr__(candidate, '_feature_checks', (('run', tuple(run.items())),))
-            with patch.object(tables, 'RUN_EVIDENCE', evidence), patch.object(tables, 'POLICY_EVIDENCE', policies):
+            run = configured_facts(candidate)
+            run['evidence'] = [['run_user_cli', 'user_cli', 'ephemeral']]
+            run['route_checks'] = {'user_cli/ephemeral': None}
+            with self.subTest(provider=provider):
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertTrue(checks['auto_approve'].available)
                 self.assertTrue(checks['auto_deny'].available)
-                object.__setattr__(candidate, '_hello_features', ('run_user_cli',))
+                tell(candidate, ('run_user_cli',))
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertTrue(checks['approval_forwarding'].available)
                 for name in ('auto_approve', 'auto_deny'):
@@ -144,9 +139,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
 
 class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def session(self, provider, choice, credited):
-        evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-        policy = (('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice),)
-        with patch.object(tables, 'RUN_EVIDENCE', evidence), patch.object(tables, 'POLICY_EVIDENCE', policy), patch.object(_client, 'CoreTransport', ScriptedTransport):
+        with patch.object(_client, 'CoreTransport', ScriptedTransport):
             session = _client.Session(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                 workspace_trusted=True, approval_policy=choice, approval_timeout_seconds=30), None)
         session._negotiate(credited)
@@ -253,14 +246,12 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*(n for n in CURRENT if n != 'approval_policy'), 'interactive_event_credit'])},
                         {'read_stdin': {'lines': 1}},
                     ]}, 'observed.jsonl')
-                    evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-                    policy = (('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice),)
                     writes = []
                     original = _core.CoreTransport._write
                     def observe(owner, frame):
                         writes.append(frame)
                         return original(owner, frame)
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(tables, 'RUN_EVIDENCE', evidence), patch.object(tables, 'POLICY_EVIDENCE', policy), patch.object(_core.CoreTransport, '_write', observe):
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_core.CoreTransport, '_write', observe):
                         result = await Client().run(RunRequest(provider, root, Prompt.text('Synthetic'),
                             permissions='user_cli', workspace_trusted=True, approval_policy=choice))
                     self.assertEqual(result.error.code, 'core_error')

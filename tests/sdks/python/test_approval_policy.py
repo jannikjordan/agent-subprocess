@@ -14,14 +14,14 @@ from _asking import chat_refusal
 from _refused import refused_run
 from _asking import preflight
 from agent_subprocess import Prompt, RunRequest, RunSettingError, SessionRequest
-from agent_subprocess import _approval_policy as policy, _protocol_tables as tables, _run_rules
+from agent_subprocess import _protocol_tables as tables
 from agent_subprocess._session_api import AssistantSession
 from agent_subprocess._session_events import SessionError
 from agent_subprocess._session_api import _CLOSING
-from agent_subprocess._session_wire import SessionFrames, encode_open_session
+from agent_subprocess._session_wire import SessionFrames, encode_open_session, offered_decision
 from agent_subprocess._wire import WireError
 from _policy_cells import CODEX_REASON, codex_closed
-from _repository import CURRENT
+from _repository import CURRENT, host_os
 from test_session_conformance import _BUDGET
 
 
@@ -52,24 +52,20 @@ def answered(policy_name, data):
     return {**data, "policy_decision": data["decisions"][0 if policy_name == "auto_approve" else -1]}
 
 
-HOST = _run_rules.host_os()
+HOST = host_os()
 
 
 class PolicyTest(unittest.TestCase):
     @codex_closed()
-    def test_disabled_run_messages_match_discovery_and_typed_errors_per_cell(self):
-        from agent_subprocess import ProviderInfo
-        for provider, label, reason in (("codex", "Codex", CODEX_REASON),):
-            for os_name, os_label in (("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")):
-                expected = (f"auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. "
-                            'Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.')
-                with self.subTest(provider=provider, os=os_name), patch.object(_run_rules, "host_os", return_value=os_name):
-                    self.assertEqual(policy.check("auto_approve", operation="run", provider=provider,
-                        mode="ask", retention="ephemeral"), ("unsupported_setting", expected))
-                    status = next(s for s in ProviderInfo(provider).feature_status(operation="run", permissions="user_cli")
-                                  if s.name == "auto_approve")
-                    self.assertFalse(status.available)
-                    self.assertEqual((status.code, status.message), ("unsupported_setting", expected))
+    def test_disabled_run_messages_of_closed_cells(self):
+        # The packaged core has no closed cell, so the generated text is
+        # read here; the core shows it (rules/run_rules.rs, policy_unavailable).
+        for os_name, os_label in (("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")):
+            expected = (f"auto_approve is unavailable for configured Codex runs on {os_label}: {CODEX_REASON}. "
+                        'Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.')
+            with self.subTest(os=os_name):
+                self.assertEqual(tables.POLICY_DISABLED[("run", "codex", os_name, "ask", "ephemeral", "auto_approve")],
+                                 expected)
 
     def test_core_choices_are_the_only_action_authority(self):
         # Which answer a card gets is the core's rule and is tested there. The
@@ -77,37 +73,31 @@ class PolicyTest(unittest.TestCase):
         for kind, positive in (("command", "accept"), ("file_change", "accept"), ("tool", "allow")):
             data = card(kind)
             for name, expected in (("auto_approve", positive), ("auto_deny", data["decisions"][-1])):
-                self.assertEqual(policy.offered_decision(answered(name, data)), expected)
+                self.assertEqual(offered_decision(answered(name, data)), expected)
             # Python does not reinterpret an action the core already qualified.
             changed = {**answered("auto_approve", data), "action": {"opaque": True}}
-            self.assertEqual(policy.offered_decision(changed), positive)
+            self.assertEqual(offered_decision(changed), positive)
             refusal = data["decisions"][-1]
             changed = {**data, "decisions": [refusal], "policy_decision": refusal}
-            self.assertEqual(policy.offered_decision(changed), refusal)
+            self.assertEqual(offered_decision(changed), refusal)
         for choices in (["allow_for_session", "deny"], ["accept_for_session", "decline"],
                         ["answer", "deny"], ["grant", "deny"], ["allow", "accept", "deny"]):
             # Without an offered answer from the core there is none: not for null,
             # a missing member or a decision the card does not offer.
             data = card(decisions=choices)
             for unanswered in (data, {**data, "policy_decision": None}, {**data, "policy_decision": "cancel"}):
-                self.assertIsNone(policy.offered_decision(unanswered))
-        self.assertEqual(policy.offered_decision(card(decisions=["cancel"], policy_decision="cancel")), "cancel")
+                self.assertIsNone(offered_decision(unanswered))
+        self.assertEqual(offered_decision(card(decisions=["cancel"], policy_decision="cancel")), "cancel")
 
     def test_disabled_cells_and_invalid_policy_before_transport(self):
-        systems = ("darwin", "linux", "win32")
-        for os_name, provider, mode, retention, choice in product(
-            (*systems, "unknown"), ("codex", "claude"), sorted(tables.APPROVAL_MODES),
+        # The core decides for its own system, so the other systems run on theirs.
+        for provider, mode, retention, choice in product(
+            ("codex", "claude"), sorted(tables.APPROVAL_MODES),
             ("ephemeral", "persistent"), ("auto_approve", "auto_deny"),
         ):
-            with (
-                self.subTest(os=os_name, provider=provider, mode=mode, retention=retention, policy=choice),
-                patch.object(_run_rules, "host_os", return_value=os_name),
-            ):
-                if os_name == HOST:  # the core decides for its own system
-                    with self.assertRaises(RunSettingError):
-                        preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
-                if os_name != HOST:
-                    continue
+            with self.subTest(provider=provider, mode=mode, retention=retention, policy=choice):
+                with self.assertRaises(RunSettingError):
+                    preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
                 request = SessionRequest(provider, ".", workspace_trusted=True, approval_mode=mode,
                                          session=retention, approval_policy=choice)
                 refused = chat_refusal(request)
@@ -117,8 +107,8 @@ class PolicyTest(unittest.TestCase):
                     continue
                 self.assertEqual(refused.code, "unsupported_setting")
         for value in (False, "allow", [], 4):
-            failed = policy.check(value, operation="interactive", provider="codex", mode="ask", retention="persistent")
-            self.assertEqual(failed, ("invalid_request", tables.APPROVAL_POLICY["invalid"]))
+            refused = chat_refusal(SessionRequest("codex", ".", workspace_trusted=True, approval_policy=value))
+            self.assertEqual((refused.code, refused.message), ("invalid_request", tables.APPROVAL_POLICY["invalid"]))
 
     def test_run_discovery_matches_preflight_policy_precedence(self):
         from agent_subprocess import ProviderInfo
@@ -160,10 +150,10 @@ class PolicyTest(unittest.TestCase):
             for mode in tables.APPROVAL_MODES:
                 checks = info.feature_status(operation="interactive", approval_mode=mode)
                 for status in (x for x in checks if x.name in ("auto_approve", "auto_deny")):
-                    expected = policy.check(status.name, operation="interactive", provider=provider,
-                                            mode=mode, retention="persistent")
+                    refused = chat_refusal(SessionRequest(provider, ".", workspace_trusted=True,
+                        approval_mode=mode, session="persistent", approval_policy=status.name))
                     self.assertFalse(status.available)
-                    self.assertEqual((status.code, status.message), expected)
+                    self.assertEqual((status.code, status.message), (refused.code, refused.message))
             self.assertTrue(all(not x.available for x in info.feature_status(operation="run")
                                 if x.name in ("auto_approve", "auto_deny")))
 
@@ -236,10 +226,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                 for choice in ("auto_approve", "auto_deny"):
                     for delayed in (False, True):
                         with self.subTest(provider=provider, mode=mode, choice=choice, delayed=delayed):
-                            row = ("interactive", provider, _run_rules.host_os(), mode, "persistent", choice)
-                            with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
-                                "agent_subprocess._session_api.CoreTransport", ScriptedTransport
-                            ):
+                            with patch("agent_subprocess._session_api.CoreTransport", ScriptedTransport):
                                 session = AssistantSession(None, SessionRequest(provider, ".", workspace_trusted=True,
                                                            approval_mode=mode, approval_policy=choice), None)
                             transport = session._transport
@@ -265,10 +252,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejected_receipt_interrupts_and_loss_settles_without_iterator(self):
         for choice in ("auto_approve", "auto_deny"):
-            row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
-            with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
-                "agent_subprocess._session_api.CoreTransport", ScriptedTransport
-            ):
+            with patch("agent_subprocess._session_api.CoreTransport", ScriptedTransport):
                 session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
                                            approval_policy=choice), None)
             transport = session._transport
@@ -287,10 +271,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
         for choice in ("auto_approve", "auto_deny"):
             for answer in ({}, {"policy_decision": None}, {"policy_decision": "cancel"}):
                 with self.subTest(choice=choice, answer=answer):
-                    row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
-                    with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
-                        "agent_subprocess._session_api.CoreTransport", ScriptedTransport
-                    ):
+                    with patch("agent_subprocess._session_api.CoreTransport", ScriptedTransport):
                         session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
                                                    approval_policy=choice), None)
                     transport = session._transport
@@ -305,10 +286,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_decision_the_sdk_does_not_know_counts_as_not_offered(self):
         for choice in ("auto_approve", "auto_deny"):
             with self.subTest(choice=choice):
-                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
-                with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
-                    "agent_subprocess._session_api.CoreTransport", ScriptedTransport
-                ):
+                with patch("agent_subprocess._session_api.CoreTransport", ScriptedTransport):
                     session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
                                                approval_policy=choice), None)
                 transport = session._transport
@@ -342,10 +320,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess._session_events import SessionFailure
         for choice in ("auto_approve", "auto_deny"):
             for lost in (False, True):
-                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
-                with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
-                    "agent_subprocess._session_api.CoreTransport", ScriptedTransport
-                ):
+                with patch("agent_subprocess._session_api.CoreTransport", ScriptedTransport):
                     session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
                                                approval_policy=choice), None)
                 transport = session._transport
@@ -396,13 +371,12 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
                     {"touch": "interrupt-observed"}, {"stop_reading": {}}]]
                 adapter["turns"][0][0]["approval"].pop("request_id")
                 environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
-                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
                 class Queue(SessionQueue):
                     def __init__(self, ref, provider):
                         super().__init__(ref, provider, frames=3, reserve_bytes=4096 if overflow else 65536)
                 session = None
                 try:
-                    with patch.dict(os.environ, environment, clear=True), patch.object(tables, "POLICY_EVIDENCE", (row,)), patch.object(_session_api, "SessionQueue", Queue), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET / 4 if overflow else _BUDGET)):
+                    with patch.dict(os.environ, environment, clear=True), patch.object(_session_api, "SessionQueue", Queue), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET / 4 if overflow else _BUDGET)):
                         async with asyncio.timeout(_BUDGET):
                             session = await Client(executables={"codex": executable}).open_session(
                                 SessionRequest("codex", workspace, workspace_trusted=True, approval_policy=choice))

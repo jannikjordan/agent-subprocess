@@ -20,6 +20,16 @@ from agent_subprocess import (
 from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
 
 
+def run_facts(info, version=None) -> dict:
+    """The run facts of a listed entry without its chat, of the CLI `version`."""
+    facts = info._inventory.facts
+    del facts["feature_checks"]["interactive"]
+    run = facts["feature_checks"]["run"]
+    if version is not None:
+        facts["version"] = run["version"] = version
+    return run
+
+
 class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_configured_routes_refuse_before_core_launch(self):
         run = RunRequest("codex", ".", Prompt.text("Synthetic."), permissions="user_cli",
@@ -57,9 +67,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         from test_operation_discovery import BITS, entry
 
         info = entry("claude", bits=(*BITS, "native_tools"))
-        checks = dict(dict(info._feature_checks)["run"])
-        checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/web_search", None))
-        object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+        run = run_facts(info)
+        run["route_checks"]["prompt_only/ephemeral/web_search"] = None
         statuses = {row.name: row for row in info.feature_status(operation="run")}
         self.assertTrue(statuses["web_search"].available)
         self.assertIs(statuses["web_search"].live_verified, False)
@@ -162,10 +171,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
 
         def status(version, bits=("native_tools", "image_generation")):
             info = entry("codex", bits=(*BITS, *bits))
-            checks = dict(dict(info._feature_checks)["run"])
-            checks["version"] = version
-            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None))
-            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            run = run_facts(info, version)
+            run["route_checks"]["prompt_only/ephemeral/image_generation"] = None
             return {row.name: row for row in info.feature_status(operation="run")}["image_generation"]
 
         with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("started")):
@@ -187,11 +194,9 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
 
         def rows(bits=("native_tools", "image_generation", "image_input"), generation=None, provider="codex", **kwargs):
             info = entry(provider, bits=(*BITS, *bits))
-            checks = dict(dict(info._feature_checks)["run"])
-            checks["version"] = "codex-cli 0.180.0"
-            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", generation),
-                                      ("prompt_only/ephemeral/image_input", None))
-            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            run = run_facts(info, "codex-cli 0.180.0" if provider == "codex" else None)
+            run["route_checks"] |= {"prompt_only/ephemeral/image_generation": generation,
+                                    "prompt_only/ephemeral/image_input": None}
             return {row.name: row for row in info.feature_status(
                 operation="run", native_tools=["image_generation"], **kwargs)}
 
@@ -213,32 +218,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         for closed in ({"provider": "claude"}, {"session": "persistent"}, {"selected": ("image_input", "output_schema")},
                        {"selected": ("image_input", "usage_headroom")}):
             self.assertFalse(rows(**closed)["image_input"].available, closed)
-
-    def test_a_receipt_of_the_combination_adds_its_floor_and_the_live_claim(self):
-        from agent_subprocess import _protocol_tables as tables
-        from agent_subprocess._run_rules import host_os
-        from test_operation_discovery import BITS, entry
-
-        def images(minimum, version):
-            rows = tuple(row if row[0] != "image_generation_with_images" or row[2] != host_os()
-                         else (*row[:6], minimum) for row in tables.ADMISSION_ROUTES)
-            info = entry("codex", bits=(*BITS, "native_tools", "image_generation", "image_input"))
-            checks = dict(dict(info._feature_checks)["run"])
-            checks["version"] = version
-            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None),
-                                      ("prompt_only/ephemeral/image_input", None))
-            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
-            with patch.object(tables, "ADMISSION_ROUTES", rows):
-                return {row.name: row for row in info.feature_status(
-                    operation="run", native_tools=["image_generation"])}["image_input"]
-
-        unproven = images(None, "codex-cli 0.180.0")
-        self.assertEqual((unproven.available, unproven.live_verified), (True, False))
-        self.assertIn("no live test", unproven.message)
-        found = images((0, 181, 0), "codex-cli 0.181.0")
-        self.assertEqual((found.available, found.live_verified, found.minimum_version), (True, True, "0.181.0"))
-        old = images((0, 181, 0), "codex-cli 0.180.0")
-        self.assertEqual((old.available, old.live_verified, old.minimum_version), (False, False, "0.181.0"))
 
     def test_empty_list_keeps_the_legacy_request_bytes(self):
         legacy = RunRequest("codex", ".", Prompt.text("Synthetic."))

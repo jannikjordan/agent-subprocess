@@ -17,7 +17,7 @@ from _binaries import fake_core
 from _refused import refused_run
 from _scenarios import checked_steps, ScopedCoreTestMixin, install_sidecar, read_observations
 from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunUsage
-from agent_subprocess import _client, _core, _protocol_tables
+from agent_subprocess import _client, _core
 from agent_subprocess._wire import InboundFrames, WireError
 from test_operation_discovery import entry, statuses
 
@@ -83,10 +83,7 @@ class UsageWireTest(unittest.TestCase):
             (("run_usage",), [terminal, live], (True, True)),
         ):
             candidate = entry("claude", bits=("feature_checks", "output_schema", "answer_deltas", *hello))
-            facts = dict(candidate._feature_checks)
-            facts["run"] = tuple((key, tuple(evidence) if key == "evidence" else value)
-                                 for key, value in facts["run"])
-            object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
+            candidate._inventory.facts["feature_checks"]["run"]["evidence"] = [list(row) for row in evidence]
             checks = statuses(candidate)
             self.assertEqual(tuple(checks[name].available for name in ("run_usage", "live_usage")), expected)
             for option in ("output_schema", "answer_deltas", "auto_deny"):
@@ -98,12 +95,7 @@ class UsageWireTest(unittest.TestCase):
 
     def test_discovery_names_missing_worker_receipts_when_packaged_rows_exist(self):
         candidate = entry("claude", bits=("feature_checks", "run_usage"), evidence=False)
-        route = ("claude", "darwin", "prompt_only", "ephemeral")
-        receipts = {("run_usage", *route), ("live_usage", *route)}
-        with patch("agent_subprocess._run_rules.host_os", return_value="darwin"), patch.object(
-            _protocol_tables, "RUN_EVIDENCE", _protocol_tables.RUN_EVIDENCE | receipts,
-        ):
-            checks = statuses(candidate, selected=("run_usage",))
+        checks = statuses(candidate, selected=("run_usage",))
         terminal = checks["run_usage"]
         self.assertFalse(terminal.available)
         self.assertEqual(terminal.code, "unsupported_setting")
@@ -116,11 +108,12 @@ class UsageWireTest(unittest.TestCase):
     def test_saved_inventory_reports_unavailable_usage_on_unsupported_host(self):
         candidate = entry("claude", bits=("feature_checks", "run_usage"), evidence=False)
         saved = pickle.loads(pickle.dumps(candidate))
-        with patch("agent_subprocess._run_rules.sys.platform", "freebsd14"):
+        with patch("agent_subprocess._status.sys.platform", "freebsd14"):
             result = statuses(saved)["run_usage"]
         self.assertFalse(result.available)
-        self.assertEqual(result.code, "unsupported_setting")
-        self.assertEqual(result.message, "Use a worker with verified run_usage for Claude prompt_only and ephemeral.")
+        self.assertEqual(result.code, "core_error")
+        self.assertEqual(result.message, "The core or the system differs from the one of this inventory. "
+                                         "Call list_providers() again.")
 
     def test_older_pickle_state_uses_trailing_defaults(self):
         receipt = CommandResult(session_ref=RUN, provider="codex", sequence=1, turn_id=None,

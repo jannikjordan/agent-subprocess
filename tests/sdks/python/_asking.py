@@ -1,5 +1,6 @@
 """Ask the real core what a run entry does with a request before it has a handle."""
 
+import dataclasses
 import os
 from unittest.mock import patch
 
@@ -40,3 +41,21 @@ def chat_refusal(request: SessionRequest) -> RunError | None:
 def evidence_off(*rows: str):
     """The debug core without the evidence of the "provider:feature" rows."""
     return patch.dict(os.environ, {HOOK_PREFIX + "EVIDENCE_OFF": ",".join(rows)})
+
+
+def tell(info, features) -> None:
+    """Make a listed entry's core answer as one with these hello features."""
+    inventory = info._inventory
+    origin = dataclasses.replace(inventory.origin, features=tuple(features))
+    object.__setattr__(info, "_inventory", dataclasses.replace(inventory, origin=origin))
+
+
+def configured_facts(info) -> dict:
+    """The run facts of a listed entry as a core sends them for a configured
+    route: a CLI new enough for it, and no chat. Returns the run facts."""
+    facts = info._inventory.facts
+    checks = facts["feature_checks"]
+    del checks["interactive"]
+    if info.provider == "codex":
+        facts["version"] = checks["run"]["version"] = "codex-cli 0.178.0"
+    return checks["run"]
