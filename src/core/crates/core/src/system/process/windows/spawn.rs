@@ -184,21 +184,29 @@ pub(super) struct Console {
 
 impl Console {
     fn open(inherit: bool) -> io::Result<Self> {
-        use windows_sys::Win32::System::Console::GetConsoleMode;
-
         let input = standard_device("CONIN$", GENERIC_READ | GENERIC_WRITE, inherit)?;
         let output = standard_device("CONOUT$", GENERIC_READ | GENERIC_WRITE, inherit)?;
+        let mut console = Self {
+            input,
+            output,
+            modes: [0; 2],
+        };
+        console.save_modes()?;
+        Ok(console)
+    }
+
+    /// Remember the current modes as the ones [`Self::restore`] writes back.
+    pub(super) fn save_modes(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::GetConsoleMode;
+
         let mut modes = [0; 2];
         // SAFETY: both console handles and mode output slots are live.
         unsafe {
-            check(GetConsoleMode(input.0, &mut modes[0]))?;
-            check(GetConsoleMode(output.0, &mut modes[1]))?;
+            check(GetConsoleMode(self.input.0, &mut modes[0]))?;
+            check(GetConsoleMode(self.output.0, &mut modes[1]))?;
         }
-        Ok(Self {
-            input,
-            output,
-            modes,
-        })
+        self.modes = modes;
+        Ok(())
     }
 
     pub(super) fn restore(&self) -> io::Result<()> {

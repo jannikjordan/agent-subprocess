@@ -171,10 +171,16 @@ fn a_member_found_in_the_same_sweep_roots_a_refused_child() {
 #[test]
 fn a_dropped_terminal_run_restores_the_console_modes() {
     use super::{Child, Spec, StdioMode};
+    use crate::system::process::{
+        AuthProgress, StopReason, TEST_SPAWN_REPLY_DELAY, run_auth_command, start_test_spawner,
+        stop_channel,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, SetConsoleMode};
+    use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, ENABLE_MOUSE_INPUT, GetConsoleMode, SetConsoleMode};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     // The role of this process: unset for the test, then the core, then the provider.
@@ -198,7 +204,10 @@ fn a_dropped_terminal_run_restores_the_console_modes() {
         }
         Some("core") => {
             let console = input();
-            let before = mode(&console);
+            let set = |wanted| {
+                // SAFETY: the handle is open.
+                assert_ne!(unsafe { SetConsoleMode(console.0, wanted) }, 0);
+            };
             let mut env: Vec<_> = std::env::vars_os().filter(|(key, _)| key != ROLE).collect();
             env.push((ROLE.into(), "provider".into()));
             let spec = Spec {
@@ -209,6 +218,9 @@ fn a_dropped_terminal_run_restores_the_console_modes() {
             };
             let mut child: Child = super::spawn(&spec, StdioMode::Terminal).unwrap();
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            // Someone else changes a mode before the resume; that one has to stay.
+            set(mode(&console) ^ ENABLE_MOUSE_INPUT);
+            let before = mode(&console);
             runtime.block_on(child.tree.start()).unwrap();
             let until = Instant::now() + Duration::from_secs(20);
             while !std::path::Path::new("changed").exists() {
@@ -220,10 +232,38 @@ fn a_dropped_terminal_run_restores_the_console_modes() {
             assert_eq!(mode(&console), before, "the console modes stayed changed");
             // A provider that never resumed: a later change by someone else stays.
             let child: Child = super::spawn(&spec, StdioMode::Terminal).unwrap();
-            // SAFETY: the handle is open.
-            assert_ne!(unsafe { SetConsoleMode(console.0, before ^ ENABLE_ECHO_INPUT) }, 0);
+            set(before ^ ENABLE_ECHO_INPUT);
             drop(child);
             assert_eq!(mode(&console), before ^ ENABLE_ECHO_INPUT, "old modes were written back");
+            // A sign-in cancelled between its start and the resume.
+            set(before);
+            start_test_spawner();
+            runtime.block_on(async {
+                let (handle, stop) = stop_channel();
+                let ready = Arc::new(Notify::new());
+                let permit = Arc::new(Notify::new());
+                let started = || Ok(());
+                let sign_in = TEST_SPAWN_REPLY_DELAY.scope(
+                    ("auth", ready.clone(), permit.clone()),
+                    run_auth_command(
+                        spec,
+                        &stop,
+                        tokio::time::Instant::now() + Duration::from_secs(30),
+                        AuthProgress::Terminal(&started),
+                    ),
+                );
+                tokio::pin!(sign_in);
+                tokio::select! {
+                    result = &mut sign_in => panic!("the sign-in ended early: {result:?}"),
+                    () = ready.notified() => {}
+                }
+                set(before ^ ENABLE_ECHO_INPUT);
+                handle.request(StopReason::Cancel);
+                permit.notify_one();
+                assert_eq!(sign_in.await.unwrap_err().into_failure().code, "cancelled");
+                assert_eq!(mode(&console), before ^ ENABLE_ECHO_INPUT, "old modes were written back");
+            });
+            set(before);
         }
         _ => {
             // A console of its own, without a window, so no other test shares it.
