@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import fake_core, real_core
+from _binaries import copy_binary, fake_core, real_core
 from _repository import CURRENT
 from _scenarios import install_fake, install_sidecar
 from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, RunSettingError,
@@ -138,7 +138,10 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
         for folder in (here, there):
             folder.mkdir()
             cli = install_fake(folder, "codex", {"run": {"steps": []}})
-        relative = [os.path.join(".", os.path.relpath(cli[0], there)), *cli[1:]]
+        # a copy, because Windows has no relative path from one drive to another
+        program = self.root / Path(cli[0]).name
+        copy_binary(Path(cli[0]), program)
+        relative = [os.path.join(".", os.path.relpath(program, there)), *cli[1:]]
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         with self.written() as frames:
@@ -148,7 +151,7 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(session.wait(), BOUND)
         self.assertEqual([frame["type"] for frame in frames], ["check", "run"])
         self.assertEqual(frames[0]["executable"], frames[1]["executable"])
-        self.assertEqual(frames[1]["executable"][0], str(cli[0]))
+        self.assertEqual(frames[1]["executable"][0], str(program))
 
     async def test_a_mapping_is_read_once(self):
         for entry in ("session", "start"):
