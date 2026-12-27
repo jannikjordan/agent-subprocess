@@ -18,7 +18,8 @@ pub(crate) use home::{account_name, account_shell};
 use home::{Lookup, windows_home_text};
 #[cfg(windows)]
 pub(crate) use win32::{
-    SecurityDescriptor, account_known_folder, handle_class, handle_info, known_folder, process_token,
+    SecurityDescriptor, account_known_folder, existing_known_folder, handle_class, handle_info, known_folder, process_token,
+    system_drive,
     wide_path, wide_string,
 };
 
@@ -78,6 +79,17 @@ pub type Environment = HashMap<OsString, OsString>;
 
 /// The separator of PATH-style lists on this host.
 pub const LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+/// On Windows a child gets the drive Windows reports as `SystemDrive`, or none
+/// when it cannot be read, never a value of the source in any spelling.
+#[cfg_attr(not(windows), allow(unused_variables, clippy::ptr_arg))]
+pub(crate) fn set_system_drive(env: &mut Vec<(OsString, OsString)>) {
+    #[cfg(windows)]
+    {
+        env.retain(|(key, _)| !key.eq_ignore_ascii_case("SystemDrive"));
+        env.extend(system_drive().map(|drive| ("SystemDrive".into(), drive)));
+    }
+}
 
 /// The core's own environment. Windows names are case-insensitive, so they
 /// are upper-cased there.

@@ -304,9 +304,19 @@ pub(crate) fn system_root(platform: Platform) -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        crate::system::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+        // Screen the folder Codex reads. It asks Windows the same way, with the
+        // drive of Windows as its SystemDrive. This answer is expanded with the
+        // core's own variable, so it counts only when that names the same drive
+        // and Windows gives an existing absolute folder.
+        let drive = crate::system::platform::system_drive();
+        std::env::var_os("SystemDrive")
+            .filter(|own| drive.is_some_and(|drive| own.eq_ignore_ascii_case(drive)))
+            .and_then(|_| {
+                crate::system::platform::existing_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+            })
+            .filter(|p| p.is_absolute())
             .map(|p| p.join("OpenAI/Codex"))
-            .ok_or_else(|| refusal(Provider::Codex, Refusal::Discovery))
+            .ok_or_else(|| refusal(Provider::Codex, Refusal::SystemFolder))
     }
     #[cfg(not(windows))]
     {

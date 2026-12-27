@@ -119,8 +119,13 @@ Codex reuses this screening substrate. Native cross-platform qualification remai
 
 Codex screening reads ordinary sources in this order:
 
-1. Linux `/etc/codex/config.toml`, Darwin `/private/etc/codex/config.toml`, or `OpenAI/Codex/config.toml` under the Windows
-   ProgramData known folder. The `ProgramData` environment variable is not authoritative.
+1. System file:
+   - Linux: `/etc/codex/config.toml`.
+   - Darwin: `/private/etc/codex/config.toml`.
+   - Windows: `OpenAI/Codex/config.toml` under the ProgramData known folder.
+   - The `ProgramData` environment variable is not authoritative.
+   - Each child gets the Windows drive as `SystemDrive`.
+   - A run is refused unless the app's `SystemDrive` names that drive.
 2. `CODEX_HOME/config.toml`, or account-home `.codex/config.toml`.
 3. Each ancestor `.codex/config.toml`, from the filesystem root to canonical cwd.
 4. Workspace `config.toml` and repository-root `.codex/config.toml`, deduplicated.

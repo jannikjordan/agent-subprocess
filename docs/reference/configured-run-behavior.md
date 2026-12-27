@@ -110,6 +110,7 @@ block.
 | Core lacks a required feature | `core_error` [4] |
 | Earlier SDK sends a bare `permissions="user_cli"` | `invalid_request` [5] |
 | Invalid event-window bounds or missing members | `invalid_request`, before the CLI starts |
+| Codex on Windows where `SystemDrive` does not name the Windows drive | `unsupported_setting` [6] |
 
 **[1]** The message is:
 
@@ -130,6 +131,9 @@ A missing policy feature gives the exact message:
 > The core does not support approval_policy. Upgrade the SDK and bundled core together.
 
 **[5]** This also applies when no schema, reports or deltas were requested.
+
+**[6]** Set `SystemDrive` in the application's environment to the Windows drive, such as `C:`.
+Every Codex and Claude Code process gets the drive Windows itself reports, never the application's value.
 
 ## Features the core must announce
 

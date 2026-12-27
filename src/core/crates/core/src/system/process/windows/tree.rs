@@ -6,6 +6,10 @@ impl Tree {
     /// Release the console launch only after the core accepts the child.
     pub async fn start(&mut self) -> Result<()> {
         if let Some(thread) = self.suspended_thread.as_ref() {
+            // What the provider may change is what the console holds now.
+            if let Some(console) = self.console.as_mut() {
+                console.save_modes()?;
+            }
             // SAFETY: the thread is owned by this invocation and is still suspended.
             if unsafe { ResumeThread(thread.0) } != 1 {
                 return Err(io::Error::other("could not resume the console process").into());
@@ -197,6 +201,10 @@ impl Tree {
     /// [`Self::gone`] confirms nothing until it is resolved. Returns true
     /// when the job was terminated.
     pub async fn stop(&mut self, _force: bool) -> bool {
+        self.terminate()
+    }
+
+    fn terminate(&mut self) -> bool {
         if hooks::cleanup_fault(self.label) {
             return false;
         }
@@ -224,6 +232,12 @@ impl Tree {
 
     /// Restore the caller's console after confirmed job cleanup.
     pub fn restore_terminal(&mut self) -> io::Result<()> {
+        // A provider that never resumed changed nothing, and the saved modes may be old.
+        if self.suspended_thread.is_some() {
+            // Forgotten too, so a later drop has nothing to wait for.
+            self.console = None;
+            return Ok(());
+        }
         self.console
             .take()
             .map_or(Ok(()), |console| console.restore())
@@ -234,3 +248,24 @@ impl Tree {
         self.job = None;
     }
 }
+
+/// A dropped terminal run still gives the caller its console back.
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.console.is_none() {
+            return;
+        }
+        // End the job first and see it gone, so nothing in it changes the console again.
+        self.terminate();
+        let end = std::time::Instant::now() + DROP_SETTLE;
+        while !self.gone() && std::time::Instant::now() < end {
+            std::thread::sleep(super::POLL);
+        }
+        // Closed also when not seen gone; a process still ending may change the modes once more.
+        self.release();
+        let _ = self.restore_terminal();
+    }
+}
+
+/// How long a drop waits for the job to be gone before it restores the console.
+const DROP_SETTLE: Duration = Duration::from_millis(500);

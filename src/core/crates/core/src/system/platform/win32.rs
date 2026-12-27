@@ -9,10 +9,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_INFO_BY_HANDLE_CLASS, GetFileInformationByHandle,
     GetFileInformationByHandleEx,
 };
+use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG};
 
 /// Read a folder from the current Windows user profile.
 pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
-    known_folder_for_token(id, std::ptr::null_mut())
+    known_folder_for_token(id, std::ptr::null_mut(), KF_FLAG_DONT_VERIFY)
+}
+
+/// Read a known folder as Windows does by default: only one that exists.
+pub(crate) fn existing_known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    known_folder_for_token(id, std::ptr::null_mut(), KF_FLAG_DEFAULT)
 }
 
 /// Read the known folder registered to the process account.
@@ -23,19 +29,20 @@ pub(crate) fn account_known_folder(id: &windows_sys::core::GUID) -> Option<PathB
     // The null-token lookup can expand profile settings using the process environment.
     // https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath
     let token = process_token(TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE).ok()?;
-    known_folder_for_token(id, token.as_raw_handle())
+    known_folder_for_token(id, token.as_raw_handle(), KF_FLAG_DONT_VERIFY)
 }
 
 fn known_folder_for_token(
     id: &windows_sys::core::GUID,
     token: windows_sys::Win32::Foundation::HANDLE,
+    flags: KNOWN_FOLDER_FLAG,
 ) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
 
     let mut path = std::ptr::null_mut();
     // SAFETY: callers supply either a live token or null. The out pointer is valid.
-    let status = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, token, &mut path) };
+    let status = unsafe { SHGetKnownFolderPath(id, flags as u32, token, &mut path) };
     let directory = if status >= 0 && !path.is_null() {
         // SAFETY: success returned a NUL-terminated UTF-16 allocation.
         Some(PathBuf::from(unsafe { wide_string(path) }))
@@ -45,6 +52,25 @@ fn known_folder_for_token(
     // SAFETY: the API requires freeing the returned allocation even on failure.
     unsafe { CoTaskMemFree(path.cast()) };
     directory
+}
+
+/// The drive Windows is installed on, such as `C:`, asked of the system itself:
+/// no environment variable changes the answer.
+pub(crate) fn system_drive() -> Option<OsString> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = [0; 260];
+    // SAFETY: the buffer holds the stated number of code units.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 || length as usize >= buffer.len() {
+        return None;
+    }
+    // SAFETY: success wrote a NUL-terminated path into the buffer.
+    let directory = PathBuf::from(unsafe { wide_string(buffer.as_ptr()) });
+    match directory.components().next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_owned()),
+        _ => None,
+    }
 }
 
 /// Open the process account's token with the requested access.

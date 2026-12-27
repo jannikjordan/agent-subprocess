@@ -436,7 +436,9 @@ fn update_environment(
         set("CODEX_NON_INTERACTIVE", "1");
         set(SKIP_SERVER_RESTART.0, SKIP_SERVER_RESTART.1);
     }
-    env.into_iter().collect()
+    let mut env = env.into_iter().collect();
+    platform::set_system_drive(&mut env);
+    env
 }
 
 fn check_failed() -> Failure {

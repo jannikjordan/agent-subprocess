@@ -12,11 +12,10 @@ pub(super) fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
 }
 
 impl Tree {
-    /// Observe the leader's exit without reaping it.
-    fn exited(&mut self) -> Option<i32> {
-        if self.code.is_some() || self.reaped {
-            return self.code;
-        }
+    /// Look for the leader's exit without reaping it. An error means the
+    /// core no longer has this child, so its number may belong to another
+    /// process. With WNOHANG it never blocks, so any error counts as that.
+    fn peek_leader(&self) -> io::Result<Option<libc::siginfo_t>> {
         // SAFETY: a zeroed siginfo_t is a valid output buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: waits on our own child without reaping it.
@@ -28,9 +27,20 @@ impl Tree {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
         };
+        if found != 0 {
+            return Err(last_error());
+        }
         // SAFETY: waitid filled the SIGCHLD fields when it found the child.
-        if found == 0 && unsafe { info.si_pid() } == self.pid {
-            // SAFETY: as above.
+        Ok((unsafe { info.si_pid() } == self.pid).then_some(info))
+    }
+
+    /// Observe the leader's exit without reaping it.
+    fn exited(&mut self) -> Option<i32> {
+        if self.code.is_some() || self.reaped {
+            return self.code;
+        }
+        if let Ok(Some(info)) = self.peek_leader() {
+            // SAFETY: waitid filled the SIGCHLD fields for an exit.
             let status = unsafe { info.si_status() };
             // macOS reports the full exit() argument; waitpid and Linux keep
             // only its low byte.
@@ -217,13 +227,9 @@ impl Tree {
     /// Leave the panic registry. Returns false when the panic hook claimed
     /// the slot first; the leader then stays unreaped.
     fn leave_registry(&mut self) -> bool {
-        match self.slot.take() {
-            Some(slot) => {
-                let held = GROUPS[slot].swap(0, Ordering::SeqCst);
-                held == self.pid || held == RESERVED
-            }
-            None => true,
-        }
+        self.slot
+            .take()
+            .is_none_or(|slot| vacate(&GROUPS[slot], self.pid))
     }
 
     /// Confirm escaped descendants exited without signalling a reusable PID.
@@ -260,29 +266,33 @@ impl Tree {
             .map_or(Ok(()), |mut console| console.restore())
     }
 
+    /// Give up a leader the core lost, without a signal or a wait by number.
+    fn retire(&mut self) {
+        self.reaped = true;
+        if self.leave_registry() {
+            let mut held = held();
+            if let Some(at) = held.iter().position(|&held| held == self.pid) {
+                held.swap_remove(at);
+            }
+        }
+    }
+
     /// Release a confirmed group: leave the registry, then reap the leader.
-    ///
-    /// Without a confirmed cleanup, for a tree dropped early, the group is
-    /// killed first while its leader still pins the group ID, and the leader
-    /// is reaped in the background.
+    /// Sends no signal.
     pub fn release(&mut self) {
         if self.reaped {
             return;
         }
-        let exited = self.exited().is_some();
-        if !exited {
-            if self.gated {
-                let _ = signal_group(self.pid, libc::SIGKILL);
-            } else {
-                self.kill_ungated();
-            }
-        }
+        // Asked again: a cached exit code says nothing about who holds the number now.
+        let Ok(child) = self.peek_leader() else {
+            return self.retire();
+        };
         self.reaped = true;
         if !self.leave_registry() {
             return;
         }
         let pid = self.pid;
-        if exited {
+        if child.is_some() {
             reap_blocking(pid);
         } else {
             let _ = std::thread::Builder::new()
@@ -290,10 +300,33 @@ impl Tree {
                 .spawn(move || reap_blocking(pid));
         }
     }
+
+    /// Kill what a tree that was never released still holds.
+    ///
+    /// The unreaped leader pins the group ID, also after it exited, so the
+    /// group signal reaches only this run's processes. Without that child the
+    /// number may be reused, and nothing is signalled. Descendants that left
+    /// the group are not reached.
+    fn kill_abandoned(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let Ok(exit) = self.peek_leader() else {
+            // Retired for good: a later answer could be about another child.
+            return self.retire();
+        };
+        if self.gated {
+            let _ = signal_group(self.pid, libc::SIGKILL);
+        } else if exit.is_none() {
+            self.kill_ungated();
+        }
+    }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
+        // The group is signalled first; a process still ending may change the terminal once more.
+        self.kill_abandoned();
         let _ = self.restore_terminal();
         self.release();
     }

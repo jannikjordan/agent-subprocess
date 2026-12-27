@@ -54,6 +54,8 @@ pub(crate) enum Refusal {
     Discovery,
     Stability,
     Federation,
+    #[cfg(windows)]
+    SystemFolder,
 }
 
 /// Produce only closed registry messages, never parser details or file names.
@@ -74,6 +76,10 @@ pub(crate) fn refusal(provider: Provider, reason: Refusal) -> Failure {
         }
         Refusal::Federation => {
             "uses an unverified profile or configuration source. Use a setup without that source or a clean run."
+        }
+        #[cfg(windows)]
+        Refusal::SystemFolder => {
+            "cannot be screened because Windows did not resolve the ProgramData folder. Set the SystemDrive environment variable of the application to the Windows drive, such as C:, or use a clean run."
         }
     };
     Failure::unsupported(format!("{name} user configuration {message}"))
