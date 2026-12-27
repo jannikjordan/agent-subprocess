@@ -100,7 +100,7 @@ class CheckedRunTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_direct_session_asks_one_core_and_reports_what_went_wrong(self):
         rows = {
-            "silent": ([_LINE, {"sleep_ms": 20000}], 2, ("timed_out", "timeout")),
+            "silent": ([_LINE, {"sleep_ms": 20000}], 5, ("timed_out", "timeout")),
             "chatty": ([_LINE, checked(), checked(), _EOF], 30, ("failed", "core_error")),
             "dying": ([_LINE], 30, ("failed", "core_error")),
             "no answer before the end": ([_LINE, {"close_stdout": True}, _EOF], 30, ("failed", "core_error")),

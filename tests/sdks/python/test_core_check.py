@@ -20,6 +20,8 @@ from _scenarios import install_sidecar, read_observations, wait_until
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, _client, _core
 
 BOUND = 10
+# A deadline that a core start beats also where starting one is slow, below BOUND.
+STARTED = 5
 RUN_ID = "run-check"
 _OBSERVED = "core.observations.jsonl"
 _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.18.0", "features": CURRENT}
@@ -167,7 +169,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.frames(), ["check"])
 
     async def test_a_core_that_got_only_a_check_is_killed_at_the_watchdog(self):
-        rows = (("a refusal", [checked(refusal=refusal("setting"))], 30), ("no answer", [], 1))
+        rows = (("a refusal", [checked(refusal=refusal("setting"))], 30), ("no answer", [], STARTED))
         for name, answer, deadline in rows:
             with self.subTest(name):
                 transport = self.transport(_LINE, *answer, {"sleep_ms": 60000}, run=operation(deadline=deadline),
@@ -250,7 +252,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(transport.answer)
 
     async def test_a_deadline_that_passes_while_checking_is_a_timeout_and_a_late_answer_changes_nothing(self):
-        transport = self.transport(_LINE, _EOF, checked(refusal=refusal()), run=operation(deadline=3))
+        transport = self.transport(_LINE, _EOF, checked(refusal=refusal()), run=operation(deadline=STARTED))
         self.assert_error(await self.settle(transport), "timeout")
         self.assertEqual(self.frames(), ["check"])
         self.assertIsNone(transport.answer)
@@ -270,7 +272,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.frames(), ["check"])
 
     async def test_cancel_and_deadline_while_the_payload_is_encoded_drop_it(self):
-        for code, deadline in (("cancelled", 30), ("timeout", 1)):
+        for code, deadline in (("cancelled", 30), ("timeout", STARTED)):
             with self.subTest(code):
                 entered, release = threading.Event(), threading.Event()
                 self.addCleanup(release.set)
@@ -299,7 +301,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.frames(), ["check"])
 
     async def test_a_core_that_never_answers_is_let_go_at_the_watchdog(self):
-        transport = self.transport(_LINE, {"sleep_ms": 20000}, run=operation(deadline=2), watchdog_seconds=0.5)
+        transport = self.transport(_LINE, {"sleep_ms": 20000}, run=operation(deadline=STARTED), watchdog_seconds=0.5)
         self.assert_error((await asyncio.wait_for(transport.result(), BOUND)).result, "core_error", _core._EXPIRED)
         await asyncio.wait_for(transport.closed(), 30)
 
