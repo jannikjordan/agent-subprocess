@@ -40,6 +40,12 @@ def refusal(raise_as="result", **changes) -> dict:
             "tool": None, "remedy": None, **changes}
 
 
+def frames_read(log: Path) -> list:
+    """The types of the frames a fake core read, in order."""
+    read = b"".join(bytes.fromhex(entry["hex"]) for entry in read_observations(log) if entry["event"] == "read")
+    return [json.loads(line)["type"] for line in read.splitlines()]
+
+
 class Checking(_core.RunOperation):
     """A run whose core is asked first, with an optional payload hook."""
 
@@ -85,9 +91,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
 
     def frames(self) -> list:
         """What the SDK wrote, frame by frame."""
-        log = self.core.with_name(_OBSERVED)
-        read = b"".join(bytes.fromhex(entry["hex"]) for entry in read_observations(log) if entry["event"] == "read")
-        return [json.loads(line)["type"] for line in read.splitlines()]
+        return frames_read(self.core.with_name(_OBSERVED))
 
     def assert_error(self, result, code, message=None):
         self.assertEqual(result.error.code, code, result.error)
