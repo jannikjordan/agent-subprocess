@@ -9,7 +9,7 @@ import logging
 import threading
 import weakref
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ._core_decide import _INTERNAL, Decision
@@ -23,15 +23,23 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger("agent_subprocess")
 
+
+class _ExactMembers(_ClosedMembers):
+    """A closed table whose every member may come once."""
+
+    def __init__(self, members: dict[str, Field]):
+        super().__init__({name: replace(member, unique=True) for name, member in members.items()})
+
+
 # The answer to a `check` frame. Closed at every level: nothing is passed over
 # when the answer decides whether a request is written.
-_REFUSAL = _ClosedMembers({
+_REFUSAL = _ExactMembers({
     "raise_as": Field(_one_of(*CHECK_RAISE_AS)),
     "code": Field(_one_of(*(ERROR_CODES | RUN_ONLY_ERROR_CODES))),
     "message": Field(_is_str),
     **{name: Field(_is_optional_str) for name in ("reason", "tool", "remedy")},
 })
-_CHECKED = _ClosedMembers({
+_CHECKED = _ExactMembers({
     "type": Field(_is_str),
     "id": Field(_is_str),
     "refusal": Field(_is_optional_object, inner=_REFUSAL),
@@ -94,6 +102,8 @@ class CheckStage:
         self._undated = False
         self._hello: Hello | None = None
         self._hello_line = b""
+        # What the core wrote, and how much of it were the hello and the answer.
+        self._heard = self._answer_ends = 0
         self._host_cwd: str | OSError | None = None
         self._answered: asyncio.Future[None] = self._loop.create_future()
         #: The answer of the core to the check, once it came.
@@ -160,6 +170,9 @@ class CheckStage:
                 name="agent-subprocess-payload", daemon=True,
             ).start()
 
+    def _note_answer(self, line: bytes | bytearray) -> None:
+        self._answer_ends = len(self._hello_line) + len(line) + 2
+
     def _payload_encoded(self, outcome: object) -> None:
         """Write the encoded request, unless the operation gave up meanwhile."""
         if self._settled.done() or self._stdin_closed():
@@ -167,6 +180,9 @@ class CheckStage:
         budget = self._evaluate().budget
         if budget is None:
             return  # late or cancelled: the decision already gives the core up
+        if self._heard > self._answer_ends:  # a core waits for the request in silence
+            self._frame_error(_bad_frame("The core sent an unexpected or out-of-order frame."))
+            return
         if isinstance(outcome, RunError):
             self._conclude(self._operation.failure(outcome))
             return

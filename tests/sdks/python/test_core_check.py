@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from _repository import CURRENT
 from _binaries import fake_core
@@ -118,10 +119,60 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(transport.answer)
                 self.assertEqual(self.frames(), ["check"])
 
+    async def test_a_member_that_comes_twice_is_a_bad_frame(self):
+        """A second value must not replace the first one, whichever of the two refuses."""
+        answer = json.dumps(checked(refusal=refusal())["emit"])
+        members = ('"type": "checked"', f'"id": "{RUN_ID}"', '"refusal": {', '"control_lane": false',
+                   '"raise_as": "result"', '"code": "invalid_request"', '"message": "Synthetic refusal."',
+                   '"reason": null', '"tool": null', '"remedy": null')
+        for member in members:
+            name = member.split(":")[0]
+            again = '"refusal": null, "refusal": {' if name == '"refusal"' else f"{member}, {member}"
+            line = answer.replace(member, again, 1).encode() + b"\n"
+            with self.subTest(member=name):
+                transport = self.transport(_LINE, {"stdout_hex": line.hex()}, _EOF)
+                self.assert_error(await self.settle(transport), "core_error")
+                self.assertEqual(self.frames(), ["check"])
+
     async def test_a_second_answer_is_a_bad_frame(self):
         transport = self.transport(_LINE, checked(), _LINE, checked(), _EOF)
         self.assert_error(await self.settle(transport), "core_error",
                           "The core sent an unexpected or out-of-order frame.")
+
+    async def test_whatever_the_core_writes_before_the_request_fails_the_run(self):
+        """The payload is ready between the arrival of the bytes and their reading."""
+        for name, more in (("a second answer", checked()["emit"]), ("a partial line", None)):
+            with self.subTest(name):
+                release = threading.Event()
+                self.addCleanup(release.set)
+                run = operation(lambda: release.wait(BOUND))
+                extra = {"emit": more} if more else {"stdout_hex": b'{"type"'.hex()}
+                received = _core._CorePipe.data_received
+                (self.root / "go").unlink(missing_ok=True)
+                transport = self.transport(_LINE, checked(), {"wait_for_file": "go", "timeout_ms": 30_000}, extra,
+                                           _EOF, run=run)
+                self.assertTrue(await wait_until(lambda: transport.answer is not None, BOUND))
+
+                def then_ready(pipe, data):
+                    received(pipe, data)
+                    if pipe._fd == 1:
+                        transport._payload_encoded(_core.RunOperation.payload(run, None))
+                with patch.object(_core._CorePipe, "data_received", then_ready):
+                    (self.root / "go").touch()
+                    self.assert_error(await self.settle(transport), "core_error",
+                                      "The core sent an unexpected or out-of-order frame.")
+                release.set()
+                await self.gone()
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_a_core_that_got_only_a_check_is_killed_at_the_watchdog(self):
+        rows = (("a refusal", [checked(refusal=refusal("setting"))], 30), ("no answer", [], 1))
+        for name, answer, deadline in rows:
+            with self.subTest(name):
+                transport = self.transport(_LINE, *answer, {"sleep_ms": 60000}, run=operation(deadline=deadline),
+                                           watchdog_seconds=0.5)
+                await asyncio.wait_for(transport.closed(), 15)
+                self.assertIsNotNone(transport._process.returncode)
 
     async def test_an_early_end_of_the_core_is_a_core_error(self):
         for name, steps in (("exit", [_LINE]), ("closed output", [_LINE, {"close_stdout": True}, _EOF])):
@@ -141,7 +192,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(transport.answer)
 
     async def test_a_deadline_that_passes_while_checking_is_a_timeout_and_a_late_answer_changes_nothing(self):
-        transport = self.transport(_LINE, _EOF, checked(refusal=refusal()), run=operation(deadline=0.5))
+        transport = self.transport(_LINE, _EOF, checked(refusal=refusal()), run=operation(deadline=3))
         self.assert_error(await self.settle(transport), "timeout")
         self.assertEqual(self.frames(), ["check"])
         self.assertIsNone(transport.answer)
