@@ -86,6 +86,7 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         self.wfile.write(b"0\r\n\r\n")
                     else:
                         self.wfile.write(body)
+                    # Only a reply that could be written was served.
                     case.served.append((status, body, headers))
                     case.after_reply()
 

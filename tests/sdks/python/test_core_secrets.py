@@ -11,7 +11,7 @@ import shlex
 import time
 import uuid
 from unittest import IsolatedAsyncioTestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_host_auth as host_auth
 from _binaries import needs_debug_core
@@ -41,10 +41,18 @@ def sent(secret):
     return "sent-" + secret.rsplit("-", 1)[1]
 
 
+def marked(secret, name=None):
+    """A step that writes `secret` to stderr and confirms that it did."""
+    return {"stderr": secret, "confirm": name or sent(secret)}
+
+
 @contextlib.asynccontextmanager
 async def core_output():
-    """Collect every byte of every core's pipes, and wait for them all to end."""
-    chunks, opened, ended = [], [], []
+    """Collect every byte of every core's pipes, and wait for them all to end.
+
+    Each pipe keeps its own buffer, so output of another one cannot split a marker.
+    """
+    buffers, opened, ended = {}, [], []
     made, received = _CorePipe.connection_made, _CorePipe.data_received
 
     def connection_made(pipe, transport):
@@ -53,7 +61,7 @@ async def core_output():
         made(pipe, transport)
 
     def data_received(pipe, data):
-        chunks.append(bytes(data))
+        buffers.setdefault(pipe, bytearray()).extend(data)
         received(pipe, data)
 
     def eof_received(pipe):
@@ -62,7 +70,7 @@ async def core_output():
     with patch.object(_CorePipe, "connection_made", connection_made), \
             patch.object(_CorePipe, "data_received", data_received), \
             patch.object(_CorePipe, "eof_received", eof_received):
-        yield chunks
+        yield buffers
         if not await wait_until(lambda: len(ended) >= len(opened), _DEADLINE):
             raise AssertionError("the core's output did not end")
 
@@ -79,11 +87,26 @@ def contents(event):
 class SecretAssertions:
     def assert_absent(self, secret, output, shown):
         self.assertTrue(output, "the core sent nothing")
-        self.assertNotIn(secret.encode(), b"".join(output))
+        for stream in output.values():
+            self.assertNotIn(secret.encode(), stream)
         self.assertNotIn(secret, repr(shown))
 
     def assert_sent(self, secret, directory):
         self.assertTrue((directory / sent(secret)).exists(), "the fake did not emit the secret")
+
+
+class CoreOutputTest(SecretAssertions, IsolatedAsyncioTestCase):
+    async def test_a_marker_split_by_the_other_stream_is_found(self):
+        stdout, stderr = (_CorePipe.__new__(_CorePipe) for _ in range(2))
+        stdout._fd, stderr._fd = 1, 2
+        stdout._owner = stderr._owner = Mock()
+        secret = new_secret()
+        async with core_output() as output:
+            stdout.data_received(secret[:8].encode())
+            stderr.data_received(b"noise")
+            stdout.data_received(secret[8:].encode())
+        with self.assertRaises(AssertionError):
+            self.assert_absent(secret, output, ())
 
 
 @needs_debug_core
@@ -100,13 +123,13 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
 
     def codex_steps(self, action, way, secret):
         """The App Server dialogue after the handshake, with `secret` in every place."""
-        noise, mark = {"stderr": secret}, {"touch": sent(secret)}
+        noise = marked(secret)
         stuck = {"sleep_ms": _STUCK}
         refused = {"code": -32000, "message": secret, "data": secret}
         signed_in = read_account(2, self.codex_account(secret))
         if action == "status":
             ask = signed_in[0]
-            return [noise, mark, *{
+            return [noise, *{
                 "success": signed_in,
                 "failure": [ask, {"send": {"id": 2, "error": refused}}],
                 "timeout": [ask, stuck],
@@ -114,7 +137,7 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
             }[way]]
         if action == "sign_in":
             shown = [start(), challenge("ABCD-1234")]
-            return [noise, mark, *{
+            return [noise, *{
                 "success": [*shown, completed(LOGIN_ID, True, secret),
                             *read_account(3, self.codex_account(secret))],
                 "failure": [start(), {"send": {"id": 2, "error": refused}}],
@@ -126,7 +149,7 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
                             "params": {"authMode": None, "planType": None, "reason": secret}}}
         rejected = {"code": -32603, "data": secret,
                     "message": f"logout failed: failed to delete auth from keyring: {secret}"}
-        return [noise, mark, *signed_in, logout, *{
+        return [noise, *signed_in, logout, *{
             "success": [{"send": {"id": 3, "result": {}}}, updated, *read_account(4, OUT)],
             "failure": [{"send": {"id": 3, "error": rejected}}],
             "timeout": [stuck],
@@ -170,11 +193,11 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
         return {"report_config_dir": True, "result": signed_in}
 
     def noise(self, secret):
-        return [{"stdout": secret + "\n"}, {"stderr": secret + "\n"}]
+        return [{"stdout": secret + "\n"}, marked(secret + "\n", sent(secret))]
 
     def claude_end(self, way, secret):
         """The steps that make a command end as `way` does, after its output."""
-        return [*self.noise(secret), {"touch": sent(secret)}, *{
+        return [*self.noise(secret), *{
             "success": [], "failure": [{"exit": 1}],
             "timeout": [{"sleep_ms": _STUCK}], "crash": [{"exit": 134}],
         }[way]]
@@ -182,11 +205,11 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
     def claude_cli(self, action, way, secret):
         status = {**self.claude_account(secret), "before": [{"stderr": secret}]}
         if action == "status":
-            status["before"] = said = [*status["before"], {"touch": sent(secret)}]
+            status["before"] = said = [marked(secret)]
             broken = {
                 "success": {}, "failure": {"raw": secret},
                 "timeout": {"before": [*said, {"sleep_ms": _STUCK}]},
-                "crash": {"before": [*self.noise(secret), {"touch": sent(secret)}, {"exit": 3}]},
+                "crash": {"before": [*self.noise(secret), {"exit": 3}]},
             }[way]
             return self.install_claude({**status, **broken})
         signed_out = {"report_config_dir": True, "result": {"loggedIn": False, "authMethod": "none",
@@ -225,9 +248,10 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
 
     async def test_refused_browser_routes_and_the_auth_inventory(self):
         secret = new_secret()
-        mark = {"touch": sent(secret)}
-        codex = self.install([{"stderr": secret}, mark, *read_account(2, self.codex_account(secret))])
-        claude = self.install_claude({**self.claude_account(secret), "before": [{"stderr": secret}, mark]})
+        marks = {provider: f"{sent(secret)}-{provider}" for provider in _PROVIDERS}
+        codex = self.install([marked(secret, marks["codex"]), *read_account(2, self.codex_account(secret))])
+        claude = self.install_claude(
+            {**self.claude_account(secret), "before": [marked(secret, marks["claude"])]})
         client = Client(executables={
             "codex": codex._executables["codex"][0], "claude": claude})
         for provider in _PROVIDERS:
@@ -237,11 +261,12 @@ class AuthSecretTest(SecretAssertions, IsolatedAsyncioTestCase):
                 self.assertEqual(result.error.code, "unsupported_setting")
                 self.assert_absent(secret, output, (result, [contents(event) for event in events]))
                 # Refused before any CLI starts, so no fake has anything to emit.
-                self.assertFalse((self.root / sent(secret)).exists())
+                self.assertFalse(any((self.root / mark).exists() for mark in marks.values()))
         async with core_output() as output:
             inventory = await client.list_providers(operation="auth")
         self.assert_absent(secret, output, inventory)
-        self.assert_sent(secret, self.root)
+        for provider, mark in marks.items():
+            self.assertTrue((self.root / mark).exists(), f"the {provider} fake did not emit the secret")
 
 
 class MaintenanceSecrets(SecretAssertions):
@@ -269,8 +294,8 @@ class MaintenanceSecrets(SecretAssertions):
 
     async def assert_update_case(self, provider, way, secret):
         cli = FakeInstall(official_directory(self.home, provider), provider, "1.0.0")
-        noise = [{"stdout": secret + "\n"}, {"stderr": secret + "\n"}]
-        cli.script("1.0.0", *noise, {"touch": sent(secret)}, *{
+        noise = [{"stdout": secret + "\n"}, marked(secret + "\n", sent(secret))]
+        cli.script("1.0.0", *noise, *{
             "success": [cli.stage("1.1.0")], "failure": [{"exit": 1}],
             "timeout": [{"sleep_ms": _STUCK}], "crash": [{"exit": 134}],
         }[way])
@@ -339,7 +364,7 @@ class UnixMaintenanceSecretTest(MaintenanceSecrets, InstallerFixture):
                                **self.account_fields(provider, secret))
                     status, script, headers = self.reply
                     mark = self.root / sent(secret)
-                    noise = f"echo {secret}; echo {secret} >&2; : > {shlex.quote(str(mark))}\n".encode()
+                    noise = f"echo {secret} && echo {secret} >&2 && : > {shlex.quote(str(mark))}\n".encode()
                     end = {"success": script, "failure": b"exit 1\n", "timeout": b"sleep 30\n",
                            "crash": b"kill -9 $$\n", "download": b""}[way]
                     self.reply = (500, noise, {}) if way == "download" else (status, noise + end, headers)
@@ -364,11 +389,11 @@ class WindowsMaintenanceSecretTest(MaintenanceSecrets, WindowsInstallerFixture):
                     secret = new_secret()
                     mark = self.root / sent(secret)
                     if provider == "claude":
-                        noise = [f"echo {secret}", f"echo {secret} 1>&2", f'type nul > "{mark}"']
+                        noise = [f'echo {secret} && echo {secret} 1>&2 && type nul > "{mark}"']
                         end = {"failure": ["exit /b 1"], "timeout": ["ping -n 30 127.0.0.1 >nul"],
                                "crash": ["exit /b -1073741819"]}
                     else:
-                        noise = [{"stdout": secret}, {"stderr": secret}, {"touch": mark.name}]
+                        noise = [{"stdout": secret}, marked(secret)]
                         end = {"failure": [{"exit": 1}], "timeout": [{"sleep_ms": _STUCK}],
                                "crash": [{"exit": -1073741819}]}
                     self.offer(provider, steps=[*noise, *end.get(way, [])])
