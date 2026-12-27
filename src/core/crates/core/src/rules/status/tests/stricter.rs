@@ -234,6 +234,25 @@ fn run_facts_of_the_other_provider_or_below_the_configured_floor_are_refused() {
 }
 
 #[test]
+fn chat_facts_that_open_ephemeral_routes_below_the_session_floor_are_refused() {
+    for (provider, old) in [("claude", "2.0.0 (Claude Code)"), ("codex", "codex-cli 0.100.0")] {
+        let mut entry = entry(provider);
+        entry["feature_checks"].as_object_mut().unwrap().remove("run");
+        let chat = &mut entry["feature_checks"]["interactive"];
+        chat["source"] = json!("fallback");
+        chat["version"] = json!(old);
+        assert!(!readable(&entry), "{provider} with an open ephemeral route and no refusal");
+        let mut refused = entry.clone();
+        refused["feature_checks"]["interactive"]["ephemeral_error"] =
+            json!({"code": "unsupported_setting", "message": "Synthetic."});
+        assert!(readable(&refused), "{provider} with the refusal of the version");
+        // Without route checks the probe never compared the version.
+        entry["feature_checks"]["interactive"]["route_checks"] = json!({});
+        assert!(readable(&entry), "{provider} without route checks");
+    }
+}
+
+#[test]
 fn a_name_no_core_registers_is_refused() {
     let change = |pointer: &str, name: &str, value: Value| {
         let mut entry = entry("claude");

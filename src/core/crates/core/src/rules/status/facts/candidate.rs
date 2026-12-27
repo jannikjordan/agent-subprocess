@@ -4,7 +4,9 @@ use super::{
     MAX_CHECKS, MAX_CHECK_NAME, MAX_ROUTES, list, object, optional_member, optional_problem, optional_text,
     problem, problems, text, texts,
 };
-use crate::install::compat::{banner_release, configured_minimum, is_provider_banner, release_triplet};
+use crate::install::compat::{
+    banner_release, configured_minimum, ephemeral_version_failure, is_provider_banner, release_triplet,
+};
 use crate::providers::Provider;
 use crate::rules::evidence::{self, RunOptIn};
 use crate::rules::{turn_limit, usage_headroom};
@@ -211,6 +213,15 @@ pub(super) fn interactive(value: &Value, entry: &Entry) -> Option<ChatFacts> {
     } else {
         Some(coded(error, &["unsupported_setting"])?)
     };
+    // A core writes the route checks together with the refusal of an old version.
+    let opened = shared
+        .route_checks
+        .iter()
+        .any(|(route, problem)| route == "user_cli/ephemeral" && problem.is_none());
+    let below = |version: &str| ephemeral_version_failure(entry.provider, version.as_bytes()).is_some();
+    if opened && ephemeral_error.is_none() && shared.version.as_deref().is_some_and(below) {
+        return None;
+    }
     Some(ChatFacts {
         evidence,
         compatible: facts.get("compatible")?.as_bool()?,

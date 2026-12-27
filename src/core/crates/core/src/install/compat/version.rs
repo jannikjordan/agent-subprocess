@@ -158,7 +158,7 @@ pub(crate) fn ephemeral_minimum(provider: Provider) -> String {
 }
 
 /// Report only parsed stable versions; other banners stay private.
-pub(super) fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failure> {
+pub(crate) fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failure> {
     version_failure(
         provider,
         output,
