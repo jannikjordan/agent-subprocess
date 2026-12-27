@@ -6,8 +6,37 @@ use super::{Asked, PROVIDERS, SYSTEMS, facts_cases, inventories, rules};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// Run, chat, sign-in and the form without an operation.
-const KEYS: usize = 80 + 100 + 1 + 12;
+/// Every key an entry carries, written out apart from the delivery: each
+/// operation with its profiles, retentions and modes, sign-in, and the form
+/// without an operation.
+fn expected_keys() -> BTreeSet<String> {
+    let retentions = [
+        (json!(null), false),
+        (json!("ephemeral"), false),
+        (json!("persistent"), false),
+        (json!("persistent"), true),
+    ];
+    // Only a chat is persistent where the session is not named.
+    let resumed_chat = (json!(null), true);
+    let profiles = ["prompt_only", "workspace_read", "user_cli", "app_tools"];
+    let modes = ["ask", "accept_edits", "plan", "auto_review", "full_access"];
+    let mut keys = vec![json!(["auth", null, null, null, null])];
+    for (operation, extra) in [("run", None), ("interactive", Some(&resumed_chat))] {
+        for permissions in profiles {
+            for (session, resume) in retentions.iter().chain(extra) {
+                keys.extend(modes.map(|mode| json!([operation, permissions, session, resume, mode])));
+            }
+        }
+    }
+    for permissions in &profiles[..3] {
+        for (session, resume) in &retentions {
+            keys.push(json!([null, permissions, session, resume, null]));
+        }
+    }
+    // Run 80, chat 100, sign-in 1, without an operation 12.
+    assert_eq!(keys.len(), 193);
+    keys.iter().map(Value::to_string).collect()
+}
 
 /// The keyword arguments of the fresh question one key stands for.
 fn arguments(key: &Value) -> Value {
@@ -51,14 +80,16 @@ fn delivered_rows(rows: &[Value], numbers: &Value) -> Value {
 }
 
 /// Every key of one entry, on every system.
-fn compare(name: &str, asked: &Asked) {
+fn compare(name: &str, asked: &Asked, expected: &BTreeSet<String>) {
     let systems = SYSTEMS.map(|(system, platform)| (system, platform, delivered(asked, platform)));
     let queries = |entry: &Value| entry["status_answers"]["queries"].as_array().unwrap().clone();
     for (system, _, entry) in &systems {
         let rows = entry["status_answers"]["answers"].as_array().unwrap();
         let distinct: BTreeSet<String> = rows.iter().map(Value::to_string).collect();
         assert_eq!(distinct.len(), rows.len(), "{system} {name}: a repeated row");
-        assert_eq!(queries(entry).len(), KEYS, "{system} {name}");
+        let keys: Vec<String> = queries(entry).iter().map(|query| query[0].to_string()).collect();
+        assert_eq!(keys.len(), expected.len(), "{system} {name}: a repeated or missing key");
+        assert_eq!(&keys.into_iter().collect::<BTreeSet<_>>(), expected, "{system} {name}");
     }
     for (index, query) in queries(&systems[0].2).iter().enumerate() {
         let key = &query[0];
@@ -85,17 +116,18 @@ fn a_delivered_answer_equals_the_fresh_answer_to_its_key() {
         })
         .collect();
     let threads = 4;
+    let expected = expected_keys();
     std::thread::scope(|scope| {
         for start in 0..threads {
-            let entries = &entries;
+            let (entries, expected) = (&entries, &expected);
             scope.spawn(move || {
                 for (name, asked) in entries.iter().skip(start).step_by(threads) {
-                    compare(name, asked);
+                    compare(name, asked, expected);
                 }
             });
         }
     });
-    assert_eq!(entries.len(), 174, "distinct entries compared");
+    assert_eq!(entries.len(), 178, "distinct entries compared");
 }
 
 #[test]

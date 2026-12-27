@@ -139,7 +139,7 @@ fn an_answer_repeats_a_fact_only_as_message_or_deferred_check() {
             }
         }
     }
-    assert!(readable_facts.len() > 10, "{readable_facts:?}");
+    assert_eq!(readable_facts.len(), 109, "{readable_facts:?}");
     assert_eq!(fields, BTreeSet::from(["deferred_checks", "message"]));
 }
 

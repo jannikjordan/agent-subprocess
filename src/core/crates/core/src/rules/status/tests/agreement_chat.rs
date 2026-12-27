@@ -184,6 +184,8 @@ fn chat_status_never_calls_available_what_check_refuses() {
     let mut compared: BTreeMap<&str, usize> = BTreeMap::new();
     let (mut agreed, mut narrower) = (0, 0);
     let inventories = inventories_to_ask(&cases);
+    // The probed chats of both providers and the changed facts, none left out.
+    assert_eq!(inventories.len(), 50);
     let mut stricter = BTreeSet::new();
     for (key, provider, asked, current) in &inventories {
         for (names, query, chat) in &questions {

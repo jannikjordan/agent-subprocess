@@ -8,6 +8,9 @@ pub(super) const QUERIES: usize = 26354;
 /// Changes the SDK refuses as a whole listing, and shapes only the core refuses.
 pub(super) const SKIPPED: [(&str, usize); 2] =
     [("listing refused by an SDK check", 6), ("refused by the core only", 346)];
+/// How many changed entries of each operation are read, so none drops out unseen.
+const READABLE: [(&str, usize); 4] = 
+    [("run", 52), ("interactive", 34), ("auth", 31), ("models", 4)];
 /// Parts the app profile is asked for.
 const APP_PARTS: [&str; 5] = [
     "app_tools_multi_server",
@@ -167,6 +170,11 @@ const SDK_LISTING_CHECKS: [&str; 3] = ["auth/gui_missing", "auth/install_missing
 /// Shapes the SDK passes over and the core refuses as a bad frame.
 const CORE_REFUSES: [&str; 1] = ["run/checks_not_object"];
 
+/// An inventory of models was asked without naming an operation.
+fn requested(operation: &str) -> Option<String> {
+    Some(operation).filter(|name| *name != "models").map(str::to_owned)
+}
+
 /// Every changed entry of one operation that the core reads and an SDK sends on,
 /// as the question carries it.
 pub(super) fn readable(cases: &Value, operation: &str) -> Vec<(String, Asked)> {
@@ -179,13 +187,15 @@ pub(super) fn readable(cases: &Value, operation: &str) -> Vec<(String, Asked)> {
             let asked = Asked {
                 entry,
                 features: case.features.clone(),
-                requested: Some(operation.to_owned()),
+                requested: requested(operation),
             };
             if asked.readable() {
                 found.push((name, asked));
             }
         }
     }
+    let expected = READABLE.iter().find(|(name, _)| *name == operation).unwrap().1;
+    assert_eq!(found.len(), expected, "readable entries of {operation}");
     found
 }
 
@@ -196,9 +206,7 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
         let asked = |entry: &Value| Asked {
             entry: entry.clone(),
             features: case.features.clone(),
-            requested: Some(case.operation)
-                .filter(|name| *name != "models")
-                .map(str::to_owned),
+            requested: requested(case.operation),
         };
         let unreadable = case.entries.iter().any(|entry| !asked(entry).readable());
         if let Some(block) = recorded.get(&case.name) {
