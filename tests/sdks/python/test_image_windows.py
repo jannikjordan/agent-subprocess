@@ -44,6 +44,32 @@ def _set_junction(folder: Path, target: Path) -> None:
         kernel.CloseHandle(handle)
 
 
+def _extended(source: Path, target: Path | None) -> None:
+    """Delete `source`, or rename it over `target`, with POSIX semantics that ignore read-only."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPCSTR, wintypes.DWORD)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    # DELETE, all sharing, OPEN_EXISTING, a folder itself rather than its target.
+    handle = kernel.CreateFileW(str(source), 0x10000, 7, None, 3, 0x02200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if target is None:
+            # FileDispositionInfoEx: delete, POSIX, ignore read-only.
+            kind, data = 21, struct.pack("<I", 0x13)
+        else:
+            # FileRenameInfoEx: replace, POSIX, ignore read-only; then root and name.
+            name = str(target).encode("utf-16-le")
+            kind, data = 22, struct.pack("<I4xQI", 0x43, 0, len(name)) + name + b"\0\0"
+        if not kernel.SetFileInformationByHandle(handle, kind, data, len(data)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
+
+
 @unittest.skipUnless(sys.platform == "win32", "Windows folder sharing")
 class WindowsImageFolders(unittest.TestCase):
     def setUp(self):
@@ -86,6 +112,8 @@ class WindowsImageFolders(unittest.TestCase):
     def test_the_folders_and_the_file_cannot_be_replaced(self):
         other = self.root / "other"
         other.write_bytes(b"replacement")
+        empty = self.root / "empty"
+        empty.mkdir()
 
         def replace():
             for change in (lambda: self.folder.rename(self.outer / "moved"),
@@ -93,12 +121,18 @@ class WindowsImageFolders(unittest.TestCase):
                            lambda: os.replace(other, self.image),
                            self.image.unlink,
                            lambda: self.image.write_bytes(b"replacement"),
-                           lambda: _set_junction(self.folder, self.root)):
+                           lambda: _set_junction(self.folder, self.root),
+                           lambda: _extended(other, self.image),
+                           lambda: _extended(empty, self.folder),
+                           lambda: _extended(self.image, None),
+                           lambda: _extended(self.folder, None)):
                 with self.assertRaises(OSError):
                     change()
 
         self.assertEqual(self.read_while(replace), _CONTENT)
-        self.folder.rename(self.outer / "moved")
+        # The same extended rename works once nothing is held.
+        _extended(other, self.image)
+        self.assertEqual(self.image.read_bytes(), b"replacement")
 
     def test_a_folder_turned_into_a_junction_before_its_child_opens_is_not_followed(self):
         decoy = self.root / "decoy"
