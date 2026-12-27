@@ -5,13 +5,14 @@ has no chance to await, so it asks a core of its own first, in one short
 synchronous call: hello, one `check` frame, one answer, end of input.
 """
 
+import asyncio
 import contextlib
 import logging
 import os
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from . import _core
@@ -38,6 +39,28 @@ def raise_refusal(answer: Checked | None) -> None:
     if fields.pop("raise_as") == "session":
         raise SessionError(SessionFailure(**fields))
     raise RunSettingError(**fields)
+
+
+async def await_check(transport: "_core.CoreTransport", answered: Callable[[], Awaitable[object]]) -> Checked | None:
+    """Wait with `answered` for the core's answer and raise what a refusal says
+    to raise. A caller cancelled meanwhile gets only its cancellation back,
+    once the operation has settled."""
+    try:
+        await answered()
+    except asyncio.CancelledError:
+        transport.cancel()
+        # The transport settles on its own, within the watchdog.
+        settled = asyncio.ensure_future(transport.result())
+        while not settled.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(settled)
+        raise
+    try:
+        raise_refusal(transport.answer)
+    except Exception:
+        await transport.let_go()
+        raise
+    return transport.answer
 
 
 def refusal_result(answer: Checked | None) -> RunError | None:

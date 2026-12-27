@@ -22,7 +22,7 @@ from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
 from ._run_rules import session_launch_config
-from ._run_check import check_frame_of, check_now, raise_refusal, refusal_result
+from ._run_check import await_check, check_frame_of, check_now, raise_refusal, refusal_result
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -141,26 +141,9 @@ class Session:
     async def _asked(self) -> None:
         """Wait for the core's answer, and raise if it refuses the run so. A
         caller cancelled meanwhile gets no handle, only its cancellation back."""
-        try:
-            await self._transport.checked()
-        except asyncio.CancelledError:
-            self._transport.cancel()
-            # The transport settles on its own, within the watchdog, and
-            # publishes the result as it does.
-            settled = asyncio.ensure_future(self._transport.result())
-            while not settled.done():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(settled)
-            raise
-        answer = self._transport.answer
-        if answer is None:
-            return  # the run settled without an answer
-        try:
-            raise_refusal(answer)
-        except Exception:
-            await self._transport.let_go()
-            raise
-        self._lane = answer.control_lane
+        answer = await await_check(self._transport, self._transport.checked)
+        if answer is not None:  # else the run settled without an answer
+            self._lane = answer.control_lane
 
     def _negotiate(self, credited: bool) -> None:
         if credited:
