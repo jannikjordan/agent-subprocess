@@ -21,7 +21,7 @@ Map core error codes and reason values into SDK errors.
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | Caller cancelled (status `cancelled`), or core ended a turn whose events were not read (`event_backlog_full`). |
 | `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
-| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
+| `session_busy` | Opt-in (`resume_session_id`, `interactive` or `permissions: "user_cli"`). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
 | `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
 | `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
 | `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |

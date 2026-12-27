@@ -70,7 +70,7 @@
       }
     },
     "error_code": {
-      "description": "Shared codes. session_busy and session_not_found apply to resumable operations.",
+      "description": "Shared codes. session_not_found applies to resumable operations, session_busy to operations that claim a native session.",
       "enum": [
         "cli_missing",
         "invalid_request",

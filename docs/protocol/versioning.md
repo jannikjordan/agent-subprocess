@@ -6,7 +6,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | --- | --- | --- | --- |
 | `reports` | `reports` | `report` event kind and member on any event | [Reports](structured-output.md#task-reports) |
 | `output_schema` | `output_schema` | `structured_output`, `output_invalid` | [Schema](structured-output.md) |
-| `session` | `resume_session_id` | `session_not_found`, `session_busy` | [Run retention](run.md#retention-and-resume) |
+| `session` | `resume_session_id` | `session_not_found`, `session_busy` (also with `permissions: "user_cli"`) | [Run retention](run.md#retention-and-resume) |
 | `run_usage` | `run_usage: true` | `usage` event, terminal `usage_summary` | [Usage](events.md#run-usage) |
 | `max_turns` | `max_turns` | `limit_unsupported`, `limit_turns`, `limits_hit`, `partial_text` | [Turn limit](run-limits.md#native-turn-limit) |
 | `answer_deltas` | `answer_deltas: true` | Existing answer delta events | [Deltas](#answer-deltas) |
