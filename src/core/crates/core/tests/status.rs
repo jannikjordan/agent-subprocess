@@ -316,3 +316,133 @@ fn status_answers_takes_a_boolean_only() {
         assert_eq!(entry["error"]["code"], "invalid_request", "{entry}");
     }
 }
+
+/// What one reply may carry, and the frames the core writes and takes.
+const REPLY_BUDGET: usize = 2 * 1024 * 1024;
+const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
+const MAX_SDK_FRAME: usize = 8 * 1024 * 1024;
+/// The most models a catalog lists. One line of a CLI holds 1 MiB, so Claude's
+/// only reply fills one line and Codex fills two pages.
+const MODELS: usize = 512;
+const LINE: usize = 1024 * 1024;
+
+/// The start every Codex App Server session shares, then `steps`.
+fn codex_session(steps: Vec<Value>) -> Value {
+    let mut script = vec![
+        json!({"expect": {"id": 1, "method": "initialize"}}),
+        json!({"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": {"$var": "codex_home"},
+                                            "platformFamily": "synthetic", "platformOs": "synthetic"}}}),
+        json!({"expect": {"method": "initialized"}}),
+    ];
+    script.extend(steps);
+    json!({"script": script})
+}
+
+/// The session script that answers the catalog request with the largest reply.
+fn catalog_session(provider: &str) -> Value {
+    let id = |number: usize| format!("synthetic-{number}");
+    if provider == "claude" {
+        let name = "x".repeat(LINE / MODELS - 200);
+        let models: Vec<Value> = (0..MODELS)
+            .map(|number| json!({"value": id(number), "displayName": name, "supportedEffortLevels": ["low", "high"]}))
+            .collect();
+        return json!({"script": [
+            {"expect": {"type": "control_request", "request_id": "catalog"}},
+            {"send": {"type": "control_response", "response": {
+                "subtype": "success", "request_id": "catalog", "response": {"models": models}}}},
+        ]});
+    }
+    let name = "x".repeat(REPLY_BUDGET / MODELS - 300);
+    let page = |request: usize, first: usize, next: Value| {
+        let rows: Vec<Value> = (first..first + MODELS / 2)
+            .map(|number| json!({"id": id(number), "model": id(number), "displayName": name, "hidden": false,
+                                 "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}))
+            .collect();
+        json!({"send": {"id": request, "result": {"data": rows, "nextCursor": next}}})
+    };
+    codex_session(vec![
+        json!({"expect": {"id": 2, "method": "model/list"}}),
+        page(2, 0, json!("second")),
+        json!({"expect": {"id": 3, "method": "model/list"}}),
+        page(3, MODELS / 2, Value::Null),
+    ])
+}
+
+/// A CLI that lists the largest catalog. Codex asks for the account and for the
+/// catalog with the same arguments, so the first session leaves the second's
+/// scenario behind.
+fn with_largest_catalog(executable: &std::path::Path, provider: &str) {
+    let path = PathBuf::from(format!("{}.scenario.json", executable.to_string_lossy()));
+    let mut scenario: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    scenario["session"] = catalog_session(provider);
+    if provider == "codex" {
+        let next = path.with_file_name("catalog.json");
+        std::fs::write(&next, scenario.to_string()).unwrap();
+        let signed_in = json!({"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true});
+        scenario["session"] = codex_session(vec![
+            json!({"copy": ["catalog.json", path.file_name().unwrap().to_string_lossy()]}),
+            json!({"expect": {"id": 2, "method": "account/read"}}),
+            json!({"send": {"id": 2, "result": signed_in}}),
+        ]);
+    }
+    std::fs::write(&path, scenario.to_string()).unwrap();
+}
+
+#[test]
+fn the_largest_inventory_with_answers_fits_the_frames() {
+    let root = TempDir::new("status-largest");
+    let home = canonical(&root.path);
+    for store in [".claude", ".codex"] {
+        std::fs::create_dir_all(home.join(store)).unwrap();
+    }
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let host = [
+        ("HOME".to_owned(), text(&home)),
+        ("USERPROFILE".to_owned(), text(&home)),
+        ("CODEX_HOME".to_owned(), text(&home.join(".codex"))),
+    ];
+    let executables: serde_json::Map<_, _> = [("claude", "2.1.400 (Claude Code)"), ("codex", "codex-cli 0.200.0")]
+        .into_iter()
+        .map(|(provider, version)| {
+            let executable = sidecar(&home, provider, version, "run");
+            with_largest_catalog(&executable, provider);
+            (provider.to_owned(), json!([executable]))
+        })
+        .collect();
+    let mut core = Core::start(Launch {
+        env: confined_env(&home, None, &host),
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    let features = core.hello()["features"].clone();
+    core.send(&json!({
+        "type": "list_providers", "include_usage": false, "include_models": true,
+        "status_answers": true, "deadline_seconds": 60, "operation": "run", "executables": executables,
+    }));
+    let finished = frame_of(&core);
+    core.close_stdin();
+    let size = finished.to_string().len();
+    let entries = finished["providers"].as_array().unwrap();
+    for entry in entries {
+        assert_eq!(entry["models"].as_array().map(Vec::len), Some(MODELS), "{}", entry["model_catalog_error"]);
+        assert_eq!(entry["status_answers"]["queries"].as_array().unwrap().len(), 193);
+        // The entry goes back with a fresh question, without its answers.
+        let mut facts = entry.clone();
+        facts.as_object_mut().unwrap().remove("status_answers");
+        let mut asked = question(run_query(json!([])));
+        asked["facts"] = facts;
+        asked["core_features"] = features.clone();
+        asked["requested_operation"] = json!("run");
+        assert!(asked.to_string().len() < MAX_SDK_FRAME);
+        let asked_in = TempDir::new("status-largest-asked");
+        let mut fresh = start(&asked_in);
+        fresh.send(&asked);
+        fresh.close_stdin();
+        assert_eq!(frame_of(&fresh)["refusal"], Value::Null);
+        assert_eq!(exit_code(&mut fresh), Some(0));
+    }
+    eprintln!("largest inventory with answers: {size} bytes");
+    // Both catalogs are full, with their answers.
+    assert!(size > 3_000_000 && size < MAX_CORE_FRAME, "{size}");
+}
