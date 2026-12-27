@@ -20,6 +20,7 @@ from _binaries import real_core
 from _scenarios import install_fake
 from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, RunSettingError,
                               Session, _client, _core, _run_check)
+from agent_subprocess._settings import read_run
 
 BOUND = 20
 _HUGE = "x" * 60_000
@@ -129,6 +130,25 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(check["executable"], list(self.cli))
                 self.assertEqual(run["executable"], list(self.cli))
 
+    async def test_a_relative_program_is_checked_and_run_from_one_directory(self):
+        """A session resolves it where its transport starts, once, for the check
+        of the run's core and for the run frame."""
+        here, there = self.root / "here", self.root / "there"
+        for folder in (here, there):
+            folder.mkdir()
+            cli = install_fake(folder, "codex", {"run": {"steps": []}})
+        relative = [os.path.join(".", os.path.relpath(cli[0], there)), *cli[1:]]
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        with self.written() as frames:
+            os.chdir(here)
+            session = Session(self.request(), relative)
+            os.chdir(there)
+            await asyncio.wait_for(session.wait(), BOUND)
+        self.assertEqual([frame["type"] for frame in frames], ["check", "run"])
+        self.assertEqual(frames[0]["executable"], frames[1]["executable"])
+        self.assertEqual(frames[1]["executable"][0], str(cli[0]))
+
     async def test_a_mapping_is_read_once(self):
         for entry in ("session", "start"):
             with self.subTest(entry):
@@ -167,6 +187,27 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.claude_refusal(huge), await self.claude_refusal(over))
                 else:
                     self.assertEqual(await self.refusal(**huge), await self.refusal(**over))
+
+    def test_an_unused_value_takes_no_room_from_a_later_setting(self):
+        """Whatever its size, so also the one that would just have filled a shared room."""
+        for last in range(1800, 2300, 8):
+            unused = {f"{index:03}": "x" * 988 for index in range(1023)} | {"last": "x" * last}
+            request = self.request(workspace_trusted=unused, max_used_percent={"session": 50})
+            selection = read_run(request, True).selection
+            self.assertEqual(selection["max_used_percent"], {"$pairs": [["session", 50]]}, last)
+
+    def test_what_a_container_writes_is_bounded_whatever_it_holds(self):
+        numbers = [int("9" * 300)] * 1000
+        endless = [[[""] * 1024] * 1024] * 1024
+        for name, value in (("long numbers", [numbers] * 30), ("nested lists", endless),
+                            ("texts beside numbers", ["x" * 60_000, numbers, numbers] * 100)):
+            with self.subTest(name):
+                started = time.monotonic()
+                settings = read_run(self.request(native_tools=value, app_tools=value), True)
+                self.assertEqual(settings.selection["native_tools"], {"$invalid": True})
+                self.assertEqual(settings.selection["app_tools"], {"$invalid": True})
+                self.assertLess(len(settings.frame("r")), 64 * 1024)
+                self.assertLess(time.monotonic() - started, BOUND)
 
     async def claude_refusal(self, settings: dict) -> tuple:
         with self.assertRaises(RunSettingError) as caught:
@@ -216,6 +257,55 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
 class SynchronousDeadlineTest(unittest.TestCase):
     """The caller of the synchronous check waits no longer than its deadline."""
 
+    def ask(self, start) -> None:
+        """One check with 0.5 seconds, which times out in that time."""
+        answers = []
+        with patch.object(_run_check, "_start", start):
+            began = time.monotonic()
+            caller = threading.Thread(
+                target=lambda: answers.append(_run_check.check_now(real_core(), "held", b"", 0.5)), daemon=True)
+            caller.start()
+            caller.join(BOUND)
+            elapsed = time.monotonic() - began
+        self.assertEqual([answer.code for answer in answers], ["timeout"])
+        self.assertLess(elapsed, 5)
+
+    def reaped(self, processes: list) -> None:
+        deadline = time.monotonic() + BOUND
+        while not (processes and processes[0].returncode is not None) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIsNotNone(processes[0].returncode)
+
+    def test_a_core_behind_an_open_pipe_is_reaped(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)  # held open until after the assertions
+        start, processes = _run_check._start, []
+
+        def held(path):
+            process = start(path)
+            process.stdout.close()
+            process.stdout = os.fdopen(read, "rb", 0)
+            processes.append(process)
+            return process
+
+        self.ask(held)
+        self.reaped(processes)
+
+    def test_a_start_that_hangs_is_left_and_its_process_reaped(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        start, processes = _run_check._start, []
+
+        def hung(path):
+            release.wait(BOUND)
+            processes.append(start(path))
+            return processes[0]
+
+        self.ask(hung)
+        self.assertEqual(processes, [])
+        release.set()
+        self.reaped(processes)
+
     def test_a_pipe_that_stays_open_and_a_kill_that_fails(self):
         read, write = os.pipe()
         self.addCleanup(os.close, write)
@@ -234,13 +324,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
             process.kill = kill
             return process
 
-        answers = []
-        with patch.object(_run_check, "_start", held):
-            caller = threading.Thread(
-                target=lambda: answers.append(_run_check.check_now(real_core(), "held", b"", 0.5)), daemon=True)
-            caller.start()
-            caller.join(BOUND)
-        self.assertEqual([answer.code for answer in answers], ["timeout"])
+        self.ask(held)
 
 
 if __name__ == "__main__":

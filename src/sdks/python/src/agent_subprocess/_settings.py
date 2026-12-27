@@ -11,6 +11,7 @@ error.
 """
 
 import contextlib
+import json
 import math
 import os
 import sys
@@ -27,11 +28,12 @@ _LONG_BYTES = 64 * 1024
 # by the core whether or not the rest of it is read.
 _MOST_ENTRIES = 1024
 _DEEPEST = 8
-# The room the containers of one selection may fill in the check frame. A
-# container that does not fit goes as unreadable, for which the core gives that
-# setting's refusal. JSON writes a character in six bytes at most, so what fits
-# stays within the frame.
-_ROOM = MAX_OUTBOUND_FRAME_BYTES // 8
+# What the containers of one setting may fill in the check frame, so that no
+# setting takes the room of another and all of them stay within the frame. A
+# text that does not fit goes as unreadable, and so does the whole setting once
+# anything else does not; the core gives its refusal for either.
+_ROOM = MAX_OUTBOUND_FRAME_BYTES // 32
+# Above the brackets, separators and member names written around one value.
 _ENTRY = 16
 
 _INVALID = {"$invalid": True}
@@ -61,7 +63,6 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
     which never leave it."""
     selection: dict = {}
     kept: dict = {}
-    room = _Room()
     for name in _tables.CHECK_RUN_SETTINGS:
         if name == "tags":
             if not tags_fit:
@@ -72,64 +73,75 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
         if payload is not None:
             selection[name], kept[name] = payload(value), value
         else:
-            selection[name], kept[name] = encode(value, room)
+            selection[name], kept[name] = encode(value)
     return Settings(selection, replace(request, tags=None, **kept))
 
 
 class _Full(Exception):
-    """A container holds more than a check frame may carry."""
+    """A setting holds more than a check frame may carry."""
 
 
 class _Room:
-    """What is left of the room of one selection."""
+    """What is left of the room of one setting."""
 
     def __init__(self):
         self.left = _ROOM
 
-    def take(self, written: object) -> None:
-        if type(written) is dict:
-            written = written.get("$text", written.get("$path"))
-        self.left -= _ENTRY + (len(written) if type(written) is str else 0)
+    def take(self, size: int) -> None:
+        self.left -= size
         if self.left < 0:
             raise _Full
 
 
-def encode(value: object, room: "_Room | None" = None, depth: int = 0) -> tuple[object, object]:
+def encode(value: object) -> tuple[object, object]:
     """(what the selection carries, what the request frame may use) of one value.
 
     A string is kept as the plain `str` of its characters, so that no override
     of a subclass can make the request frame differ from what was checked.
     """
+    try:
+        return _walk(value, _Room(), 0)
+    except _Full:  # the whole setting, so that the walk ends here
+        return _INVALID, value
+
+
+def _walk(value: object, room: _Room, depth: int) -> tuple[object, object]:
+    """`encode` of one value at `depth`; only what a container holds takes room."""
+    if depth:
+        room.take(_ENTRY)
     if depth > _DEEPEST:
         return _INVALID, value
     if value is None or type(value) is bool:
-        return value, value
-    if isinstance(value, str):
-        return _text(value), str.__str__(value)
-    if type(value) in (int, float):
-        return _number(value), value
-    room = _Room() if room is None else room
-    left = room.left
-    try:
-        return _container(value, room, depth)
-    except _Full:
-        room.left = left  # nothing of it is written
-        return _INVALID, value
-    except Exception:  # iterating and __fspath__ are the caller's code
-        return _INVALID, value
+        written, kept = value, value
+    elif isinstance(value, str):
+        # A text that would take much of what is left is not read; its place
+        # stays, so a count is still refused as a count.
+        written = _INVALID if depth and str.__len__(value) > room.left // 16 else _text(value)
+        kept = str.__str__(value)
+    elif type(value) in (int, float):
+        written, kept = _number(value), value
+    else:
+        try:
+            return _container(value, room, depth)
+        except _Full:
+            raise
+        except Exception:  # iterating and __fspath__ are the caller's code
+            return _INVALID, value
+    if depth:
+        room.take(len(json.dumps(written)))
+    return written, kept
 
 
 def _container(value: object, room: _Room, depth: int) -> tuple[object, object]:
     def part(item: object) -> tuple[object, object]:
-        written, kept = encode(item, room, depth + 1)
-        room.take(written)
-        return written, kept
+        return _walk(item, room, depth + 1)
 
     if isinstance(value, os.PathLike):
         path = os.fspath(value)
         if not isinstance(path, str):
             return _INVALID, value
         written = _text(path)
+        room.take(len(json.dumps(written)))
         return ({"$path": written} if isinstance(written, str) else written), str.__str__(path)
     if type(value) in (list, tuple):
         items = [part(item) for item in value[:_MOST_ENTRIES]]
