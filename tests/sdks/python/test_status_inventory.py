@@ -17,7 +17,7 @@ from _repository import CURRENT, OLDER_CORE
 from _rule_values import CASES
 from _rule_facts import FakeCore, ask_real_core, changed_entries, complete, listing_steps
 from _scenarios import READ_PROMPT, install_fake, read_observations
-from agent_subprocess import Client, ProviderInfo, _core, _core_check, _run_check, _status, _wire
+from agent_subprocess import Client, ProviderInfo, RunSettingError, _core, _core_check, _run_check, _status, _wire
 from agent_subprocess import _protocol_tables as tables
 
 _STALE = _status._STALE
@@ -143,6 +143,24 @@ class InventoryTest(unittest.TestCase):
         for private in (str(real_core()), "_Origin(", "cli_missing"):
             self.assertNotIn(private, repr(absent._inventory))
         self.assertNotIn(str(real_core()), repr(absent._inventory.origin))
+
+    def test_wrong_native_tools_are_a_wrong_setting_and_run_no_code(self):
+        class Hostile:
+            def __bool__(self):
+                raise AssertionError("ran __bool__")
+            __len__ = __str__ = __eq__ = __ne__ = __bool__
+
+        for name, value in (("an object", Hostile()), ("a number", 1), ("none", None),
+                            ("an unregistered name", ("shell",)), ("a long name", ("x" * 9_000_000,)),
+                            ("many long names", ["x" * 9000] * 1100), ("a name twice", ("web_search",) * 2000)):
+            for operation in ("run", "interactive"):
+                with self.subTest(wrong=name, operation=operation):
+                    with self.assertRaises(RunSettingError) as caught:
+                        self.info.feature_status(operation=operation, native_tools=value)
+                    self.assertEqual((caught.exception.code, caught.exception.reason, caught.exception.tool),
+                                     ("invalid_request", "invalid", "native_tools"))
+        with self.assertRaisesRegex(ValueError, "native_tools requires"):
+            self.info.feature_status(native_tools=Hostile())
 
     def test_a_copy_and_a_pickle_answer_alike(self):
         expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
@@ -302,6 +320,16 @@ class ContradictionTest(unittest.TestCase):
 
     def test_an_outdated_cli_that_is_new_enough(self):
         self.assert_nothing_available("auth", "too_old_but_new")
+
+
+class InventoryFactsTest(unittest.TestCase):
+    """The facts a status question gives back to the core."""
+
+    def test_whole_numbers_stay_whole_at_any_size(self):
+        line = '{"version": [%d, %d], "used": 0.5}' % (10 ** 19, -(2 ** 64))
+        parsed = _wire._DECODER.decode(line)
+        facts = _wire._inventory_facts({"version": parsed["version"], "limits": parsed["used"]})
+        self.assertEqual(json.dumps(facts), '{"version": [10000000000000000000, -18446744073709551616], "limits": 0.5}')
 
 
 class DeliveredAnswersTest(unittest.TestCase):

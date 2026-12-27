@@ -21,8 +21,11 @@ _STALE = "The core or the system differs from the one of this inventory. Call li
 _PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
 # The app profile has one row, named after it: apps unpack it. B2 should generate this name.
 _APP_TOOLS = "app_tools"
-# The most tool names a question carries; a longer list is refused all the same.
+# The most tool names a question carries, and the longest one; more is refused all the same.
 _MOST_TOOLS = 1024
+_MOST_NAME = 64
+# The types whose truth runs none of the application's code.
+_PLAIN = (type(None), bool, int, float, str, bytes, dict, set, frozenset)
 
 
 def feature_status(info: ProviderInfo, *, permissions: str, session: str | None, resume: bool,
@@ -34,7 +37,7 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
         query: dict[str, Any] = {"operation": "auth"}
         key = ("auth", None, None, None, None)
     elif operation is None:
-        if native_tools != () and native_tools != []:
+        if named:
             raise ValueError('native_tools requires operation="run" or operation="interactive".')
         _check_legacy(permissions, session, resume, selected)
         query = {"operation": None, "permissions": permissions, "session": session, "resume": resume,
@@ -90,10 +93,13 @@ def _check_operation(operation: object, permissions: object, session: object, re
 
 def _written(native_tools: object) -> object:
     """Native tools as the question carries them. The core refuses every value
-    that is no list of registered names, so only the names keep their text."""
+    that is no list of registered names, so only a short name keeps its text,
+    and another value only says whether it names anything."""
     if type(native_tools) not in (tuple, list):
-        return bool(native_tools)
-    return [name if type(name) is str else None for name in native_tools[:_MOST_TOOLS]]
+        if type(native_tools) not in _PLAIN:
+            return True
+        return None if native_tools is None else bool(native_tools)
+    return [name if type(name) is str and len(name) <= _MOST_NAME else None for name in native_tools[:_MOST_TOOLS]]
 
 
 def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:

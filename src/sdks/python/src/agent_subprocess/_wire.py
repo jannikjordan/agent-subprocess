@@ -1465,13 +1465,18 @@ def _status_answers(value: Any) -> dict:
         raise _bad_frame("The core sent an invalid providers (status_answers).") from None
 
 
+def _json_number(number: Decimal) -> int | float:
+    """A decoded number as JSON writes it: a whole one stays whole, at any size."""
+    return int(number) if number.as_tuple().exponent == 0 else float(number)
+
+
 def _inventory_facts(raw: dict[str, Any]) -> dict:
     """The entry as the core takes it back in a status question: its known members,
     in plain values."""
     facts = {name: raw[name] for name in _PROVIDER_INFO if name in raw and name != "status_answers"}
     plain = {name: value.value() if isinstance(value, _ExactPayload) else value for name, value in facts.items()}
     # A copy of its own, with no number type that JSON cannot write.
-    return json.loads(json.dumps(plain, default=float))
+    return json.loads(json.dumps(plain, default=_json_number))
 
 
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
