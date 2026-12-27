@@ -287,6 +287,7 @@ pub struct Tree {
     gate_delay: Option<Duration>,
     /// The leader's exit code, observed without reaping it.
     code: Option<i32>,
+    /// True once the leader is no longer the core's child.
     reaped: bool,
     /// SIGCHLD deliveries, which wake `wait` early.
     exits: Option<Signal>,

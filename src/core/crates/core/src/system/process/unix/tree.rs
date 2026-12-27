@@ -15,7 +15,8 @@ impl Tree {
     /// Look for the leader's exit without reaping it. An error means the
     /// core no longer has this child, so its number may belong to another
     /// process. With WNOHANG it never blocks, so any error counts as that.
-    fn peek_leader(&self) -> io::Result<Option<libc::siginfo_t>> {
+    /// The tree then retires: a later answer could be about another child.
+    fn peek_leader(&mut self) -> io::Result<Option<libc::siginfo_t>> {
         // SAFETY: a zeroed siginfo_t is a valid output buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: waits on our own child without reaping it.
@@ -28,7 +29,9 @@ impl Tree {
             )
         };
         if found != 0 {
-            return Err(last_error());
+            let error = last_error();
+            self.retire();
+            return Err(error);
         }
         // SAFETY: waitid filled the SIGCHLD fields when it found the child.
         Ok((unsafe { info.si_pid() } == self.pid).then_some(info))
@@ -266,6 +269,17 @@ impl Tree {
             .map_or(Ok(()), |mut console| console.restore())
     }
 
+    /// Give up a leader the core lost, without a signal or a wait by number.
+    fn retire(&mut self) {
+        self.reaped = true;
+        if self.leave_registry() {
+            let mut held = held();
+            if let Some(at) = held.iter().position(|&held| held == self.pid) {
+                held.swap_remove(at);
+            }
+        }
+    }
+
     /// Release a confirmed group: leave the registry, then reap the leader.
     /// Sends no signal.
     pub fn release(&mut self) {
@@ -273,21 +287,20 @@ impl Tree {
             return;
         }
         // Asked again: a cached exit code says nothing about who holds the number now.
-        let child = self.peek_leader();
+        let Ok(child) = self.peek_leader() else {
+            return;
+        };
         self.reaped = true;
         if !self.leave_registry() {
             return;
         }
         let pid = self.pid;
-        match child {
-            Ok(Some(_)) => reap_blocking(pid),
-            Ok(None) => {
-                let _ = std::thread::Builder::new()
-                    .name("reaper".to_owned())
-                    .spawn(move || reap_blocking(pid));
-            }
-            // The child is gone: a wait by number could take another one.
-            Err(_) => held().retain(|&held| held != pid),
+        if child.is_some() {
+            reap_blocking(pid);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("reaper".to_owned())
+                .spawn(move || reap_blocking(pid));
         }
     }
 
@@ -314,7 +327,7 @@ impl Tree {
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        // The group ends first, so it cannot change the terminal after the hand-back.
+        // The group is signalled first; a process still ending may change the terminal once more.
         self.kill_abandoned();
         let _ = self.restore_terminal();
         self.release();
