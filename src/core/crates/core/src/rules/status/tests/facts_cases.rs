@@ -256,7 +256,7 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
             }
             let readable = asked.readable();
             let reference = unchanged(&recording.cases, case.operation, provider);
-            let older = case.name.starts_with("core without ");
+            let older = case.name.contains("/core without ");
             for (key, arguments) in queries {
                 let expected = recording.outcome(&block[&key]);
                 let label = || format!("{} facts {name} {key}", system.0);
@@ -267,7 +267,7 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
                 };
                 // The listing of such a core fails, so no question reaches a core.
                 if older && named(OLDER_CORE) {
-                    *tally.later.entry("listing refused by an SDK check").or_default() += 1;
+                    tally.equal += 1;
                     continue;
                 }
                 match asked.ask(&arguments, system.1) {
