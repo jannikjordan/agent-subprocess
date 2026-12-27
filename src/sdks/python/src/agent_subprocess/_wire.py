@@ -132,7 +132,7 @@ _OPT_IN_ERROR_CODES = {
     "model_selection_mismatch": "model_selector",
     "output_invalid": "output_schema",
     "session_not_found": "resume_session_id",
-    "session_busy": "resume_session_id",
+    "session_busy": "resume_session_id",  # or a configured run: the core claims the ID its CLI reports
     "limit_turns": "max_turns",
     "usage_headroom": "max_used_percent",
     "usage_unavailable": "max_used_percent",
@@ -1819,7 +1819,7 @@ class InboundFrames:
 
     def _solicited_error(self, error: dict[str, str] | None) -> None:
         if error is not None:
-            self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
+            self._solicited(None if error["code"] == "session_busy" and "workspace_trusted" in self._opt_ins else _OPT_IN_ERROR_CODES.get(error["code"]))
             # Tool details of a quota failure exist only for the image limit.
             if error["code"] == "quota_exceeded" and error.keys() & {"reason", "tool", "remedy", "resets_at"}:
                 self._solicited("artifact_dir")

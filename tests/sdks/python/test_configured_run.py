@@ -127,20 +127,28 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
     async def test_workspace_trust_remedy_survives_run_wire(self):
         message = ('Codex user configuration requires an already trusted workspace. '
                    'Review workspace trust in Codex before requesting permissions="user_cli".')
+        await self.failed_run_reaches_the_app('codex', 'unsupported_setting', message)
+
+    async def test_busy_native_session_reaches_a_fresh_configured_run(self):
+        # The core claims the ID the CLI reports, so a run that names no session can be busy.
+        await self.failed_run_reaches_the_app(
+            'claude', 'session_busy', 'Another library operation is writing to this session.')
+
+    async def failed_run_reaches_the_app(self, provider, code, message):
         async with self.case_directory() as directory:
             root = Path(directory).resolve()
             binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
             install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
                 {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])},
                 {'read_stdin': {'lines': 1}},
-                {'emit': dict(type='finished', result=dict(run_id=RUN, provider='codex', status='failed', text=None,
-                    error=dict(code='unsupported_setting', message=message)))},
+                {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='failed', text=None,
+                    error=dict(code=code, message=message)))},
             ]}, 'observed.jsonl')
-            evidence = frozenset({('run_user_cli', 'codex', _run_rules.host_os(), 'user_cli', 'ephemeral')})
+            evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
             with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex=RUN)):
-                async with Client().start(RunRequest('codex', root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
+                async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
                     result = await run.wait()
-                self.assertEqual(result.error.code, 'unsupported_setting')
+                self.assertEqual(result.error.code, code)
                 self.assertEqual(result.error.message, message)
 
     async def test_reply_inside_iteration_requires_only_manual_wire_bit(self):
