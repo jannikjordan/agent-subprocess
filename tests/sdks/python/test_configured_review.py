@@ -20,7 +20,8 @@ from agent_subprocess import (
     RunSettingError,
     ProviderInfo,
 )
-from agent_subprocess import _client, _core, _protocol_tables, _run_rules
+from agent_subprocess import _client, _core, _protocol_tables
+from _repository import host_os
 from test_configured_run import RUN, control
 from test_run_preflight import Poison
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH
@@ -32,7 +33,7 @@ DELTA = (
     'Only after approving the workspace and CLI setup, use permissions="user_cli", workspace_trusted=True, '
     'session="ephemeral", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, '
     'omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).'
-).replace('macOS', {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[_run_rules.host_os()])
+).replace('macOS', {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[host_os()])
 
 CONSENT = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting."
 CASES = (
@@ -58,7 +59,7 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
             scenario.write_text(json.dumps({"observe": "provider.jsonl"}))
             for feature, expected in CASES:
                 if feature == "answer_deltas" and (
-                    "answer_deltas", "codex", _run_rules.host_os(), "user_cli", "ephemeral"
+                    "answer_deltas", "codex", host_os(), "user_cli", "ephemeral"
                 ) in _protocol_tables.RUN_EVIDENCE:
                     continue  # Qualified deltas use the positive configured delivery tests.
                 for consent in (True, False):
@@ -201,20 +202,8 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         {"stdin": "on_demand", "steps": steps},
                         "core.jsonl",
                     )
-                    evidence = frozenset(
-                        {
-                            (
-                                "run_user_cli",
-                                "codex",
-                                _run_rules.host_os(),
-                                "user_cli",
-                                "ephemeral",
-                            )
-                        }
-                    )
                     with (
                         patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
-                        patch.object(_protocol_tables, "RUN_EVIDENCE", evidence),
                         patch.object(
                             _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
                         ),
