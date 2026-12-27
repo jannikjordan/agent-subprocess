@@ -8,7 +8,7 @@ the cancellation, and what follows a rejected receipt.
 import asyncio
 import json
 
-from _rule_facts import _HELLO, _OBSERVED, _READ, _RUN_ID
+from _rule_facts import _HELLO, _OBSERVED, _READ, _RUN_ID, control_lane
 from _rule_public import reduce
 from _rule_values import CASES, PROVIDERS, request_fields
 from agent_subprocess import RunRequest, SessionRequest
@@ -52,7 +52,10 @@ def _script(operation: str, provider: str, decisions: list, receipt: str, policy
     # A policy gives up on a rejected reply; the core waits for that too.
     if policy and error:
         steps.append(_READ)
-    return [*steps, _PAUSE, _finished(operation, provider)]
+    # A current core ends the commands before it finishes.
+    done = {"emit": {"type": "commands_done", "session_ref": _RUN_ID, "provider": provider, "last_sequence": number + 1,
+                     "ordinary_count": 1, "close_id": None, "status": "closed", "error_code": None}}
+    return [*steps, _PAUSE, done, _finished(operation, provider)]
 
 
 def approval_cases(recorder):
@@ -72,10 +75,12 @@ def approval_cases(recorder):
                     for receipt in ("accepted", "rejected"):
                         name = f"{operation}/{provider}/{policy}/{','.join(decisions)}/{reply}/{receipt}"
                         call = _asked(operation, fields, decisions, reply)
-                        yield name, call, _script(operation, provider, decisions, receipt, bool(policy))
+                        lane = control_lane(fields) if operation == "run" else None
+                        yield name, call, _script(operation, provider, decisions, receipt, bool(policy)), lane
     for provider in PROVIDERS:
         fields = request_fields(provider, CASES["bases"]["run"]["plain"], {}, workspace)
-        yield f"run/{provider}/unforwarded", _reply_unasked(fields), [_PAUSE, _finished("run", provider)]
+        steps = [_PAUSE, _finished("run", provider)]
+        yield f"run/{provider}/unforwarded", _reply_unasked(fields), steps, control_lane(fields)
 
 
 def _reply_unasked(fields: dict):
@@ -121,4 +126,7 @@ def written(core) -> list:
     log = core.path.with_name(_OBSERVED).read_text("utf-8")
     sent = b"".join(bytes.fromhex(entry["hex"]) for entry in map(json.loads, log.splitlines())
                     if entry["event"] == "read")
-    return [json.loads(line) for line in sent.splitlines()[1:]]
+    frames = [json.loads(line) for line in sent.splitlines()]
+    requests = [index for index, frame in enumerate(frames) if frame["type"] in ("run", "open_session")]
+    after = frames[requests[0] + 1:] if requests else []
+    return after

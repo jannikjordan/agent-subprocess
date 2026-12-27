@@ -12,10 +12,11 @@ from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 from _binaries import fake_core
+from _repository import REPOSITORY
 from _rule_answers import error_fields, settle, tracked
 from _rule_public import reduce
 from _rule_values import CASES
-from _scenarios import install_sidecar, write_scenario
+from _scenarios import install_sidecar, read_observations, write_scenario
 from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core
 
 _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.12.0"}
@@ -25,6 +26,39 @@ _EOF = {"read_stdin": {}}
 _RUN_ID = "0" * 32
 _OBSERVED = "core.observations.jsonl"
 _APP_PARTS = ("app_tools_multi_server", "app_tools_system_prompt", "turn_usage", "text", "reports")
+# What a current core lists beyond the hello of the case table.
+_EXTRA_FEATURES = tuple(
+    name for name in json.loads((REPOSITORY / "tests/conformance/core-features.json").read_text("utf-8"))["release"]
+    if name not in CASES["facts"]["hello"])
+# Marks an answer whose core was sent something, although its hello lacked a feature.
+_SENT = "the core was sent something"
+
+
+def complete(features: list, missing: str | None = None) -> list:
+    """The features of a current core with `features`, without the one a case misses."""
+    return [name for name in (*features, *(name for name in _EXTRA_FEATURES if name not in features))
+            if name != missing]
+
+
+def check_steps(lane: bool) -> list:
+    """What the fake core does before a run's request: answer the check with no
+    refusal. Nothing where the SDK does not ask (`lane` is the run's control lane)."""
+    if not _core.RunOperation(_RUN_ID, None).checks:
+        return []
+    return [_READ, {"emit": {"type": "checked", "id": _RUN_ID, "refusal": None, "control_lane": lane}}]
+
+
+def control_lane(fields: dict) -> bool:
+    """The lane the core answers for the runs of the replay."""
+    prompt = fields.get("prompt")
+    return (fields.get("permissions") == "user_cli" and not fields.get("max_used_percent")
+            and not getattr(prompt, "images", None))
+
+
+def core_read(core) -> bool:
+    """Whether the SDK wrote anything to the last core."""
+    path = core.path.with_name(_OBSERVED)
+    return path.exists() and any(entry["event"] == "read" and entry["hex"] for entry in read_observations(path))
 
 
 class FakeCore:
@@ -111,19 +145,19 @@ async def record_facts(recorder) -> dict:
     result = {}
     for operation, changes in facts["changes"].items():
         for name, paths, *only in changes:
-            await _ask(recorder, core, result, operation, name, facts["hello"], paths, *only)
+            await _ask(recorder, core, result, operation, name, complete(facts["hello"]), paths, *only)
     for bit in facts["hello_missing"]:
-        features = [name for name in facts["hello"] if name != bit]
-        await _ask(recorder, core, result, "run", f"core without {bit}", features, [])
+        await _ask(recorder, core, result, "run", f"core without {bit}", complete(facts["hello"], bit), [],
+                   missing=True)
     return result
 
 
 async def _ask(recorder, core, result: dict, operation: str, name: str, features: list, paths: list,
-               only: str | None = None) -> None:
+               only: str | None = None, missing: bool = False) -> None:
     """Every query about the inventory of one changed fact, per provider."""
     # Auth facts carry the extension a request has to opt into.
     auth = operation == "auth"
-    hello = dict(_HELLO, features=[*features, *(("operation_facts_v1",) if auth else ())])
+    hello = dict(_HELLO, features=features)
     finished = {"type": "finished", "providers": _entries(paths, auth, only)}
     options = {"include_models": True} if operation == "models" else {"operation": operation}
     try:
@@ -132,11 +166,12 @@ async def _ask(recorder, core, result: dict, operation: str, name: str, features
     except Exception as error:
         result[f"{operation}/{name}"] = {"list_providers": recorder.outcomes.number(recorder.failure(error))}
         return
+    sent = [_SENT] if missing and core_read(core) else []
     for info in infos:
         answers = {key: recorder.status_outcome(info, query) for key, query in _queries(operation)}
         # Invalid facts come back as an entry with an error instead of an exception.
         answers["inventory"] = recorder.outcomes.number([
-            info.version, info.compatible, None if info.error is None else error_fields(info.error)])
+            info.version, info.compatible, None if info.error is None else error_fields(info.error), *sent])
         if operation == "models":
             answers["models"] = recorder.outcomes.number([
                 None if info.models is None else [list(dataclasses.astuple(model)) for model in info.models],
@@ -193,5 +228,6 @@ async def record_older_core(recorder) -> dict:
                     found = await call(client)
             except Exception as error:
                 found = error
-            result[name] = {"answer": recorder.outcomes.number(reduce(recorder, found))}
+            answer = reduce(recorder, found)
+            result[name] = {"answer": recorder.outcomes.number([answer, _SENT] if core_read(core) else answer)}
     return result
