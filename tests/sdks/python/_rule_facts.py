@@ -5,13 +5,16 @@
 """
 
 import dataclasses
+import functools
 import json
 import os
+import subprocess
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
-from _binaries import fake_core
+from _binaries import fake_core, real_core
 from _repository import REPOSITORY
 from _rule_answers import error_fields, settle, tracked
 from _rule_public import reduce
@@ -94,6 +97,25 @@ class FakeCore:
                 await settle()
 
 
+@functools.cache
+def _real_hello() -> dict:
+    """What the real core of this run says about itself."""
+    finished = subprocess.run([str(real_core())], input=b"\n", capture_output=True, check=False, timeout=60)
+    return json.loads(finished.stdout.splitlines()[0])
+
+
+def ask_real_core(info) -> None:
+    """Point the status queries of an inventory the fake core listed at the real
+    one, which holds every rule of the answers. The fake delivers no default
+    answers, so each query asks."""
+    if info._inventory is None or info._inventory.origin is None:
+        return
+    hello = _real_hello()
+    origin = dataclasses.replace(info._inventory.origin, path=real_core(), core_version=hello["core_version"],
+                                 features=tuple(hello["features"]), system=sys.platform)
+    object.__setattr__(info, "_inventory", dataclasses.replace(info._inventory, origin=origin, answers={}))
+
+
 def _entries(paths: list, auth: bool = False, only: str | None = None) -> list:
     """The two inventory entries with each path of a change applied to both,
     or to `only` that provider."""
@@ -169,6 +191,7 @@ async def _ask(recorder, core, result: dict, operation: str, name: str, features
         return
     sent = [_SENT] if missing and core_read(core) else []
     for info in infos:
+        ask_real_core(info)
         answers = {key: recorder.status_outcome(info, query) for key, query in _queries(operation)}
         # Invalid facts come back as an entry with an error instead of an exception.
         answers["inventory"] = recorder.outcomes.number([
