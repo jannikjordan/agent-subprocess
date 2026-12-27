@@ -22,7 +22,7 @@ def own_rows(*systems: str) -> tuple[str]:
 
 def preflight(request: RunRequest) -> None:
     """Raise the core's refusal of `request` as `Client.run` and `start` do."""
-    operation = RunOperation("asking", request, None, tags_fit=True)
+    operation = RunOperation("asking", request, None)
     answer = check_now(real_core(), "asking", operation.check_frame(), request.deadline_seconds)
     if isinstance(answer, RunError) or refusal_result(answer) and answer.refusal["raise_as"] == "result":
         raise AssertionError(f"not an entry answer: {answer!r}")

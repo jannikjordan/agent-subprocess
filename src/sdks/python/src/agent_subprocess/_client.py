@@ -9,6 +9,7 @@ cleanup belong to the core.
 
 import asyncio
 import contextlib
+import time
 import uuid
 from dataclasses import replace
 from collections import deque
@@ -21,7 +22,7 @@ from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
 from ._run_rules import session_launch_config
-from ._run_check import check_now, raise_refusal, refusal_result
+from ._run_check import check_frame_of, check_now, raise_refusal, refusal_result
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -109,9 +110,13 @@ class Session:
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
         operation = RunOperation(self.run_id, request, executable, tags_fit=tags_fit)
         # A client awaits the answer of the run's own core instead.
-        answer = None
+        answer = started = None
         if _ask_first:
-            answer = check_now(core, self.run_id, operation.check_frame(), request.deadline_seconds)
+            # One deadline covers the settings, this check and the run.
+            started, since = asyncio.get_running_loop().time(), time.monotonic()
+            answer = check_frame_of(operation)
+            if not isinstance(answer, RunError):
+                answer = check_now(core, self.run_id, answer, request.deadline_seconds, since)
         self._lane = False
         if isinstance(answer, RunError):
             self._settle(operation.failure(answer))
@@ -124,7 +129,7 @@ class Session:
         self._receipts = None
         self._transport = CoreTransport(
             core, operation, self._on_frame, on_settled=self._publish,
-            session_sink=self._on_control, session_negotiate=self._negotiate,
+            session_sink=self._on_control, session_negotiate=self._negotiate, started=started,
         )
         self._receipts = _ReceiptDispatcher(self._transport)
 
@@ -361,10 +366,11 @@ class Client:
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
         self._executables = {}
         refusal = "Use a trusted codex or claude command with an absolute executable path."
-        items = getattr(executables or {}, "items", None)
-        if items is None:
-            raise ValueError(refusal)
-        for provider, executable in items():
+        try:
+            overrides = [(provider, executable) for provider, executable in (executables or {}).items()]
+        except Exception:  # the caller's object; its own text stays out
+            raise ValueError(refusal) from None
+        for provider, executable in overrides:
             argv = executable if isinstance(executable, tuple) else (executable,)
             if (
                 provider not in _protocol_tables.PROVIDERS

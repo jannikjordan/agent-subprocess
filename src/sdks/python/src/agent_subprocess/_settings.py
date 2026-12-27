@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, fields, replace
 
 from . import _protocol_tables as _tables
 from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest
-from ._wire import _argv, _encode
+from ._wire import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
 # Text beyond this goes as its length; the frame schema's `$long` minimum.
 _LONG_BYTES = 64 * 1024
@@ -27,6 +27,12 @@ _LONG_BYTES = 64 * 1024
 # by the core whether or not the rest of it is read.
 _MOST_ENTRIES = 1024
 _DEEPEST = 8
+# The room the containers of one selection may fill in the check frame. A
+# container that does not fit goes as unreadable, for which the core gives that
+# setting's refusal. JSON writes a character in six bytes at most, so what fits
+# stays within the frame.
+_ROOM = MAX_OUTBOUND_FRAME_BYTES // 8
+_ENTRY = 16
 
 _INVALID = {"$invalid": True}
 _APP_FIELDS = tuple(member.name for member in fields(AppToolsConfig))
@@ -55,6 +61,7 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
     which never leave it."""
     selection: dict = {}
     kept: dict = {}
+    room = _Room()
     for name in _tables.CHECK_RUN_SETTINGS:
         if name == "tags":
             if not tags_fit:
@@ -65,52 +72,84 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
         if payload is not None:
             selection[name], kept[name] = payload(value), value
         else:
-            selection[name], kept[name] = encode(value)
+            selection[name], kept[name] = encode(value, room)
     return Settings(selection, replace(request, tags=None, **kept))
 
 
-def encode(value: object, depth: int = 0) -> tuple[object, object]:
-    """(what the selection carries, what the request frame may use) of one value."""
+class _Full(Exception):
+    """A container holds more than a check frame may carry."""
+
+
+class _Room:
+    """What is left of the room of one selection."""
+
+    def __init__(self):
+        self.left = _ROOM
+
+    def take(self, written: object) -> None:
+        if type(written) is dict:
+            written = written.get("$text", written.get("$path"))
+        self.left -= _ENTRY + (len(written) if type(written) is str else 0)
+        if self.left < 0:
+            raise _Full
+
+
+def encode(value: object, room: "_Room | None" = None, depth: int = 0) -> tuple[object, object]:
+    """(what the selection carries, what the request frame may use) of one value.
+
+    A string is kept as the plain `str` of its characters, so that no override
+    of a subclass can make the request frame differ from what was checked.
+    """
     if depth > _DEEPEST:
         return _INVALID, value
     if value is None or type(value) is bool:
         return value, value
     if isinstance(value, str):
-        return _text(value), value
+        return _text(value), str.__str__(value)
     if type(value) in (int, float):
         return _number(value), value
+    room = _Room() if room is None else room
+    left = room.left
     try:
-        return _container(value, depth)
+        return _container(value, room, depth)
+    except _Full:
+        room.left = left  # nothing of it is written
+        return _INVALID, value
     except Exception:  # iterating and __fspath__ are the caller's code
         return _INVALID, value
 
 
-def _container(value: object, depth: int) -> tuple[object, object]:
+def _container(value: object, room: _Room, depth: int) -> tuple[object, object]:
+    def part(item: object) -> tuple[object, object]:
+        written, kept = encode(item, room, depth + 1)
+        room.take(written)
+        return written, kept
+
     if isinstance(value, os.PathLike):
         path = os.fspath(value)
         if not isinstance(path, str):
             return _INVALID, value
         written = _text(path)
-        return ({"$path": written} if isinstance(written, str) else written), path
+        return ({"$path": written} if isinstance(written, str) else written), str.__str__(path)
     if type(value) in (list, tuple):
-        items = [encode(item, depth + 1) for item in value[:_MOST_ENTRIES]]
+        items = [part(item) for item in value[:_MOST_ENTRIES]]
         written = [item[0] for item in items]
         kept = type(value)(item[1] for item in items)
         return (written if type(value) is list else {"$tuple": written}), kept
     if isinstance(value, Mapping):
         pairs = []
         for key in value:
-            pairs.append((encode(key, depth + 1), encode(value[key], depth + 1)))
+            pairs.append((part(key), part(value[key])))
             if len(pairs) == _MOST_ENTRIES:
                 break
         written = {"$pairs": [[key[0], item[0]] for key, item in pairs]}
         return written, {key[1]: item[1] for key, item in pairs}
     if isinstance(value, AppToolsConfig):
-        members = {name: encode(getattr(value, name), depth + 1) for name in _APP_FIELDS}
+        members = {name: part(getattr(value, name)) for name in _APP_FIELDS}
         written = {"$app": {name: item[0] for name, item in members.items()}}
         return written, AppToolsConfig(**{name: item[1] for name, item in members.items()})
     if isinstance(value, AppToolsServers):
-        servers, native = encode(value.servers, depth + 1), encode(value.native_tools, depth + 1)
+        servers, native = part(value.servers), part(value.native_tools)
         written = {"$servers": {"servers": servers[0], "native_tools": native[0]}}
         return written, AppToolsServers(servers[1], native_tools=native[1])
     return _INVALID, value

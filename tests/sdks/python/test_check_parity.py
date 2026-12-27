@@ -1,0 +1,247 @@
+"""What was checked is what runs, through the public entries.
+
+The core is the real one and the CLI a fake, so the recorded frames are the
+ones a core answered.
+"""
+
+import asyncio
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from _binaries import real_core
+from _scenarios import install_fake
+from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, RunSettingError,
+                              Session, _client, _core, _run_check)
+
+BOUND = 20
+_HUGE = "x" * 60_000
+
+
+class Odd(str):
+    """A str whose own methods disagree with its characters."""
+
+    def __bool__(self):
+        return False
+
+    def __eq__(self, other):
+        return False
+
+    __hash__ = str.__hash__
+
+
+class Moving(os.PathLike):
+    """A path that names another program on every further reading."""
+
+    def __init__(self, first: str):
+        self.readings = [first]
+
+    def __fspath__(self):
+        return self.readings.pop() if self.readings else os.path.join(os.sep, "elsewhere")
+
+
+class Shifting(Mapping):
+    """Thresholds that change after they were read once."""
+
+    def __init__(self):
+        self.value = 0
+
+    def __getitem__(self, key):
+        self.value += 10
+        return self.value
+
+    def __iter__(self):
+        return iter(("session",))
+
+    def __len__(self):
+        return 1
+
+
+class Failing(Sequence):
+    def __getitem__(self, index):
+        raise ValueError("private detail")
+
+    def __len__(self):
+        return 1
+
+
+class CheckParityTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        core = patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(real_core())})
+        core.start()
+        self.addCleanup(core.stop)
+        self.cli = install_fake(self.root, "codex", {"run": {"steps": []}})
+
+    def request(self, cwd=None, **settings) -> RunRequest:
+        return RunRequest("codex", str(self.root) if cwd is None else cwd, Prompt.text("Synthetic."),
+                          **{"deadline_seconds": 30, **settings})
+
+    @contextmanager
+    def written(self):
+        """The frames the run's transport wrote."""
+        frames, write = [], _core.CoreTransport.write_frame
+
+        def record(transport, frame):
+            frames.append(json.loads(bytes(frame)))
+            return write(transport, frame)
+
+        with patch.object(_core.CoreTransport, "write_frame", record):
+            yield frames
+
+    async def both(self, selection: RunRequest, executable=None, entry: str = "session"):
+        """The check frame and the run frame of one run."""
+        executable = self.cli if executable is None else executable
+        with self.written() as frames:
+            if entry == "session":
+                session = Session(selection, executable)
+                if isinstance(executable, list):
+                    executable[0] = os.path.join(os.sep, "changed")
+                await asyncio.wait_for(session.wait(), BOUND)
+            else:
+                async with Client(executables={"codex": executable}).start(selection) as session:
+                    await asyncio.wait_for(session.wait(), BOUND)
+        self.assertEqual([frame["type"] for frame in frames], ["check", "run"])
+        return frames
+
+    async def test_a_str_subclass_is_sent_as_the_characters_that_were_checked(self):
+        for entry in ("session", "start"):
+            with self.subTest(entry):
+                check, run = await self.both(self.request(Odd(str(self.root)), model=Odd("gpt-5-codex"),
+                                                          effort=Odd("low")), entry=entry)
+                self.assertEqual(check["selection"]["cwd"], {"$text": str(self.root)})
+                self.assertEqual([run["cwd"], run["model"], run["effort"]], [str(self.root), "gpt-5-codex", "low"])
+
+    async def test_the_launcher_is_read_once(self):
+        for name, executable in (("a changed list", list(self.cli)),
+                                 ("a moving path", (Moving(self.cli[0]), *self.cli[1:]))):
+            with self.subTest(name):
+                check, run = await self.both(self.request(), executable)
+                self.assertEqual(check["executable"], list(self.cli))
+                self.assertEqual(run["executable"], list(self.cli))
+
+    async def test_a_mapping_is_read_once(self):
+        for entry in ("session", "start"):
+            with self.subTest(entry):
+                check, run = await self.both(self.request(max_used_percent=Shifting()), entry=entry)
+                self.assertEqual(check["selection"]["max_used_percent"], {"$pairs": [["session", 10]]})
+                self.assertEqual(run["max_used_percent"], {"session": 10.0})
+
+    async def refusal(self, **settings) -> tuple:
+        with self.assertRaises(RunSettingError) as caught:
+            async with Client(executables={"codex": self.cli}).start(self.request(**settings)):
+                self.fail("a handle")
+        error = caught.exception
+        return error.code, error.message, error.reason, error.tool
+
+    async def test_a_value_beyond_every_limit_gets_the_refusal_of_one_just_over_it(self):
+        server = lambda args: AppToolsConfig("/synthetic", args, allowed_tools=("tool",))
+        app = lambda config: {"permissions": "app_tools", "app_tools": config}
+        many = lambda count, item: {f"s{index}": item for index in range(count)}
+        rows = (
+            ("thresholds", {"max_used_percent": {"never": 1}},
+             {"max_used_percent": {f"{index}{_HUGE}": 1 for index in range(200)}}),
+            ("native tools", {"native_tools": ("never",)}, {"native_tools": (_HUGE,) * 200}),
+            ("args", app(server(("a",) * 65)), app(server((_HUGE,) * 200))),
+            ("allowed tools", app(AppToolsConfig("/synthetic", allowed_tools=("t",) * 33)),
+             app(AppToolsConfig("/synthetic", allowed_tools=(_HUGE,) * 200))),
+            ("servers", app(AppToolsServers(many(9, server(())))), app(AppToolsServers(many(200, server((_HUGE,)))))),
+            ("one server's args", app(AppToolsServers({"s": server(("a",) * 65)})),
+             app(AppToolsServers({"s": server((_HUGE,) * 200)}))),
+            ("eight full servers", app(AppToolsServers(many(2, server(("a" * 5000,))))),
+             app(AppToolsServers(many(8, server(("a" * 8000,)))))),
+        )
+        for name, over, huge in rows:
+            with self.subTest(name):
+                if "app_tools" in over:
+                    over, huge = [{"provider": "claude", **settings} for settings in (over, huge)]
+                    self.assertEqual(await self.claude_refusal(huge), await self.claude_refusal(over))
+                else:
+                    self.assertEqual(await self.refusal(**huge), await self.refusal(**over))
+
+    async def claude_refusal(self, settings: dict) -> tuple:
+        with self.assertRaises(RunSettingError) as caught:
+            Session(RunRequest(cwd=str(self.root), prompt=Prompt.text("Synthetic."), **settings), None)
+        error = caught.exception
+        return error.code, error.message
+
+    async def test_an_error_while_reading_the_settings_stays_inside(self):
+        for name, executable in (("a failing sequence", Failing()), ("an oversized launcher", ["x" * 70_000] * 200)):
+            with self.subTest(name):
+                session = Session(self.request(), executable)
+                result = await asyncio.wait_for(session.wait(), BOUND)
+                self.assertEqual(result.status, "failed")
+                self.assertNotIn("private detail", repr(result))
+
+    async def test_the_check_and_the_run_of_a_session_share_one_deadline(self):
+        ask = _run_check.check_now
+
+        def slow(*args, **kwargs):
+            time.sleep(1)
+            return ask(*args, **kwargs)
+
+        with patch.object(_client, "check_now", slow):
+            before = asyncio.get_running_loop().time()
+            session = Session(self.request(deadline_seconds=30), self.cli)
+        await asyncio.wait_for(session.wait(), BOUND)
+        self.assertLess(session._transport._facts.deadline, before + 30.5)
+
+    async def test_overrides_without_usable_items_are_one_refusal(self):
+        class Raising:
+            def items(self):
+                raise KeyError("private detail")
+
+        class Plain:
+            items = 3
+
+        for value in (Raising(), Plain(), 3, "codex"):
+            with self.subTest(type(value).__name__):
+                with self.assertRaisesRegex(ValueError, "trusted codex or claude") as caught:
+                    Client(executables=value)
+                self.assertNotIn("private detail", str(caught.exception))
+        for value in (None, {}, "", 0, ()):
+            with self.subTest(falsy=repr(value)):
+                Client(executables=value)
+
+
+class SynchronousDeadlineTest(unittest.TestCase):
+    """The caller of the synchronous check waits no longer than its deadline."""
+
+    def test_a_pipe_that_stays_open_and_a_kill_that_fails(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)
+        start = _run_check._start
+
+        def held(path):
+            process = start(path)
+            process.stdout.close()
+            process.stdout = os.fdopen(read, "rb", 0)
+
+            def kill():
+                raise PermissionError("synthetic")
+
+            self.addCleanup(process.wait)
+            self.addCleanup(type(process).kill, process)
+            process.kill = kill
+            return process
+
+        answers = []
+        with patch.object(_run_check, "_start", held):
+            caller = threading.Thread(
+                target=lambda: answers.append(_run_check.check_now(real_core(), "held", b"", 0.5)), daemon=True)
+            caller.start()
+            caller.join(BOUND)
+        self.assertEqual([answer.code for answer in answers], ["timeout"])
+
+
+if __name__ == "__main__":
+    unittest.main()

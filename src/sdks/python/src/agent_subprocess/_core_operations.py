@@ -48,9 +48,11 @@ class RunOperation:
     run_id: str
     request: RunRequest
     executable: object = None
-    #: The SDK's verdict on the tags. With it the core is asked before the
-    #: request is written; only the transport's own tests leave it out.
-    tags_fit: bool | None = field(default=None, kw_only=True)
+    #: The SDK's verdict on the tags. The core is asked before the request is
+    #: written; only the transport's own tests pass None, which asks nothing.
+    tags_fit: bool | None = field(default=True, kw_only=True)
+    #: The launcher, read once from `executable`.
+    launcher: "_Launcher | None" = field(default=None, init=False)
     #: The request as read once; `request` then holds the same values.
     settings: Settings | None = field(default=None, init=False)
 
@@ -67,12 +69,12 @@ class RunOperation:
         """The settings of the request as a `check` frame. They are read here,
         on the thread that prepares, because reading runs the application's code."""
         assert self.tags_fit is not None
-        executable = _host_relative(self.executable, host_cwd)  # the program is converted first
+        self._launcher().program(host_cwd)  # the program is converted first
         if self.settings is None:
             settings = read_run(self.request, self.tags_fit)
             object.__setattr__(self, "settings", settings)  # read once, then fixed
             object.__setattr__(self, "request", settings.request)
-        return self.settings.frame(self.run_id, executable)
+        return self.settings.frame(self.run_id, self._launcher().argv(host_cwd))
 
     def payload(self, host_cwd: str | OSError | None) -> "tuple[RequestFrame, InboundFrames]":
         """The request frame and the decoder of its answers, encoded after the core allowed it."""
@@ -83,7 +85,12 @@ class RunOperation:
         self, seconds: float, host_cwd: str | OSError | None = None,
     ) -> tuple[bytes, frozenset[str]]:
         request = replace(self.request, deadline_seconds=seconds)
-        return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
+        return prepare_run(self.run_id, request, self._launcher().argv(host_cwd))
+
+    def _launcher(self) -> "_Launcher":
+        if self.launcher is None:
+            object.__setattr__(self, "launcher", _Launcher(self.executable))
+        return self.launcher
 
     def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
         return InboundFrames(
@@ -96,7 +103,48 @@ class RunOperation:
         return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
 
 
-def _host_relative(executable: object, host_cwd: str | OSError | None) -> object:
+class _Launcher:
+    """The caller's launcher, read once, so that what was checked is what runs:
+    the program at once, its arguments at their first use."""
+
+    def __init__(self, executable: object):
+        items = () if executable is None else (
+            tuple(executable)
+            if isinstance(executable, Sequence) and not isinstance(executable, str)
+            else (executable,)
+        )
+        self._none = executable is None
+        self._argv = [_plain_path(item) for item in items[:1]]
+        self._unread = items[1:]
+        self._programs: dict = {}
+
+    def program(self, host_cwd: str | OSError | None) -> str | None:
+        """The program, resolved against the directory of this preparation."""
+        if not self._argv:
+            return None
+        if host_cwd not in self._programs:
+            self._programs[host_cwd] = _host_relative(self._argv[0], host_cwd)
+        return self._programs[host_cwd]
+
+    def argv(self, host_cwd: str | OSError | None) -> "tuple[str | None, ...] | None":
+        """The launcher as plain strings. What is no path is None, which the run
+        frame refuses."""
+        if self._none:
+            return None
+        self._argv.extend(map(_plain_path, self._unread))
+        self._unread = ()
+        return (self.program(host_cwd), *self._argv[1:]) if self._argv else ()
+
+
+def _plain_path(item: object) -> str | None:
+    try:
+        path = os.fspath(item)  # type: ignore[call-overload]
+    except Exception:  # __fspath__ is the caller's code, so anything can fail
+        return None
+    return str.__str__(path) if isinstance(path, str) else None
+
+
+def _host_relative(program: str | None, host_cwd: str | OSError | None) -> str | None:
     """Resolve a relative program against the host's directory, as before the core.
 
     `Client` accepts only absolute programs; a session built directly may
@@ -106,21 +154,8 @@ def _host_relative(executable: object, host_cwd: str | OSError | None) -> object
     path is not required to exist: the core reports a missing one as
     `cli_missing`. A value that is not a path is left for the wire to reject.
     """
-    if executable is None:
-        return None
-    items = (
-        tuple(executable)
-        if isinstance(executable, Sequence) and not isinstance(executable, str)
-        else (executable,)
-    )
-    if not items:
-        return executable
-    try:
-        program = os.fspath(items[0])  # type: ignore[call-overload]
-    except Exception:  # __fspath__ is the caller's code, so anything can fail
-        return executable
-    if not isinstance(program, str) or not program or "\0" in program:
-        return executable
+    if not program or "\0" in program:
+        return program
     path = Path(program)
     if not path.is_absolute():
         if isinstance(host_cwd, OSError):
@@ -131,7 +166,7 @@ def _host_relative(executable: object, host_cwd: str | OSError | None) -> object
             program = str(path.resolve())
         except (OSError, RuntimeError):
             program = os.path.abspath(path)
-    return (program, *items[1:])
+    return program
 
 
 @dataclass(frozen=True, slots=True)

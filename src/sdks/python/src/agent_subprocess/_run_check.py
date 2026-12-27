@@ -6,16 +6,24 @@ synchronous call: hello, one `check` frame, one answer, end of input.
 """
 
 import contextlib
+import logging
 import os
 import subprocess
 import threading
+import time
+from typing import TYPE_CHECKING
 
 from . import _core
 from ._core_check import Checked, CheckFrames
-from ._core_decide import _EXPIRED, _interrupted
+from ._core_decide import _EXPIRED, _INTERNAL, _interrupted
 from ._models import RunError, RunSettingError
 from ._session_events import SessionError, SessionFailure
 from ._wire import InboundFrames, LineReader, MissingCoreFeature, WireError, _deadline
+
+if TYPE_CHECKING:
+    from ._core_operations import RunOperation
+
+_LOG = logging.getLogger("agent_subprocess")
 
 _CHUNK = 64 * 1024
 
@@ -40,13 +48,32 @@ def refusal_result(answer: Checked | None) -> RunError | None:
     return RunError(**fields)
 
 
-def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: object) -> Checked | RunError:
+def check_frame_of(operation: "RunOperation") -> bytes | RunError:
+    """The check frame, with the transport's boundary around reading the
+    settings: nothing the application's code raises leaves it."""
+    try:
+        return operation.check_frame()
+    except WireError as error:
+        return error.run_error()
+    except Exception as error:
+        _LOG.error("Encoding the request failed: %s.", type(error).__name__)
+        return RunError("core_error", _INTERNAL)
+
+
+def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: object,
+              since: float | None = None) -> Checked | RunError:
     """Ask a core of its own, and end it. A core that is missing, silent or
-    wrong is an answer too: the run fails with it and no other core starts."""
+    wrong is an answer too: the run fails with it and no other core starts.
+
+    The caller waits no longer than the deadline, counted from `since`, whatever
+    the pipes or a kill do: the dialogue runs on a thread of its own.
+    """
     try:
         seconds, by_deadline = _deadline(budget), True
     except WireError:
         seconds, by_deadline = _core.WATCHDOG_SECONDS, False  # the core decides whether this raises
+    if by_deadline and since is not None:
+        seconds -= time.monotonic() - since
     if seconds > _core.WATCHDOG_SECONDS:
         seconds, by_deadline = _core.WATCHDOG_SECONDS, False
     path = _core._bundled_core() if core is _core._BundledCore.DEFAULT else core
@@ -56,26 +83,30 @@ def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: objec
         process = _start(path)
     except (OSError, NotImplementedError):
         return RunError("core_error", _core._cannot_run(path))
-    expired = threading.Event()
-
-    def expire() -> None:
-        expired.set()
-        process.kill()
-
-    timer = threading.Timer(seconds, expire)
-    timer.daemon = True
-    timer.start()
+    answers: list = []
+    answered = threading.Event()
+    threading.Thread(target=_converse, args=(process, run_id, frame, answers, answered),
+                     name="agent-subprocess-check", daemon=True).start()
     try:
-        answer = _ask(process, run_id, frame)
-    except (OSError, ValueError, WireError) as error:
-        cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
-        answer = cause or RunError("core_error", getattr(error, "message", _core._HANDSHAKE_FAILED))
+        if answered.wait(max(seconds, 0)):
+            return answers[0]
     finally:
-        timer.cancel()
-        _end(process)
-    if expired.is_set():
-        return _interrupted("timeout") if by_deadline else RunError("core_error", _EXPIRED)
-    return answer
+        if not answered.is_set():  # out of time, or the caller was interrupted
+            with contextlib.suppress(OSError):
+                process.kill()
+    return _interrupted("timeout") if by_deadline else RunError("core_error", _EXPIRED)
+
+
+def _converse(process: subprocess.Popen, run_id: str, frame: bytes, answers: list,
+              answered: threading.Event) -> None:
+    """The dialogue with the core, then its end."""
+    try:
+        answers.append(_ask(process, run_id, frame))
+    except BaseException as error:  # the caller waits for an answer, whatever happened
+        cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
+        answers.append(cause or RunError("core_error", getattr(error, "message", _core._HANDSHAKE_FAILED)))
+    answered.set()
+    _end(process)
 
 
 def _start(path: os.PathLike) -> subprocess.Popen:
@@ -116,10 +147,11 @@ def _ask(process: subprocess.Popen, run_id: str, frame: bytes) -> Checked | RunE
 
 
 def _end(process: subprocess.Popen) -> None:
-    """Close the pipes and reap; a core that will not die is reaped by a thread."""
+    """Close the pipes, kill a core that is still there and reap it."""
     for pipe in (process.stdin, process.stdout):
         with contextlib.suppress(OSError):
             pipe.close()
     if process.poll() is None:
-        process.kill()
-        threading.Thread(target=process.wait, name="agent-subprocess-reap", daemon=True).start()
+        with contextlib.suppress(OSError):
+            process.kill()
+    process.wait()
