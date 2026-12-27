@@ -482,6 +482,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_entry_stays_readable_after_a_failed_settlement() {
+        crate::system::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.400 (Claude Code)", &[]);
+        let executable = [binary.to_str().unwrap().to_owned()];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let features = json!(crate::wire::protocol::FEATURES);
+        for operation in ["run", "interactive", "auth"] {
+            let (_handle, stop) = crate::system::process::stop_channel();
+            let info = provider_info_for(Provider::Claude, Some(&executable), false, Some(operation), &stop, deadline).await;
+            // Only a sign-in inventory carries the installer's facts, checked for shape here.
+            let installers = (operation == "auth").then(|| {
+                [(); 2].map(|()| json!({"reason": null, "source": null, "setup_url": null, "remedy": null}))
+            });
+            let mut entries = finish_inventory(vec![info], &stop, Some(Failure::timeout()), installers);
+            let platform = platform::current().unwrap();
+            crate::rules::status::delivery::attach(&mut entries, &features, Some(operation), platform);
+            assert!(entries[0].get("status_answers").is_some(), "{operation}: {}", entries[0]);
+        }
+    }
+
+    #[tokio::test]
     async fn unknown_inventory_status_omits_auth_source_and_plan() {
         crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();

@@ -299,10 +299,14 @@ pub fn finish_inventory(
                     info.model_catalog_error = Some(failure.clone());
                 }
                 info.model_aliases = false;
-                // The probes of chats ran before the failure, so their success no longer holds.
-                if let Some(chat) = info.feature_checks.as_mut().and_then(|checks| checks.get_mut("interactive")) {
-                    chat["compatible"] = json!(false);
-                    chat["problem"] = json!(failure.message);
+                // The probes ran before the failure, so their success no longer holds.
+                // A run's facts also have to agree with the entry to be read back.
+                for operation in ["run", "interactive"] {
+                    let checks = info.feature_checks.as_mut();
+                    if let Some(facts) = checks.and_then(|checks| checks.get_mut(operation)) {
+                        facts["compatible"] = json!(false);
+                        facts["problem"] = json!(failure.message);
+                    }
                 }
                 info.error = Some(failure);
                 info.compatible = false;
