@@ -557,7 +557,7 @@ mod tests {
         for provider in [Provider::Claude, Provider::Codex] {
             // A sign-in inventory carries the installer's facts only where the SDK asks for them.
             for (operation, negotiated) in [("run", false), ("interactive", false), ("auth", true), ("auth", false)] {
-                let directory = root.path().join(provider.name());
+                let directory = root.path().join(provider.name()).join(negotiated.to_string());
                 let binary = settled_candidate(&directory, provider, operation);
                 let executable = [binary.to_str().unwrap().to_owned()];
                 for cause in [None, Some("cleanup"), Some("invalid frame")] {
