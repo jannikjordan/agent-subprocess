@@ -11,7 +11,7 @@ from ._models import Provider, RunError
 from ._wire import (
     Finished, Field, _FORBIDDEN, _HELLO, _bad_frame,
     _bad_request, _decode_hello, _encode, _is_object, _one_of, _path_text,
-    _provider, _validate, parse_frame,
+    _provider, _validate, outcome_holds, parse_frame,
 )
 
 
@@ -147,17 +147,13 @@ class TrustOperation:
     def frame(self, seconds: float) -> bytes:
         folder = _path_text(self.folder, "workspace")
         _provider(self.provider, launch=True)
-        if not _display(folder):
-            raise _bad_request("Use an absolute workspace path without control characters.")
         if any(type(flag) is not bool for flag in (self.maintenance_window, self.dry_run, self.consent)):
             raise _bad_request("Workspace trust flags must be booleans.")
-        if self.action == "inspect" and self.dry_run:
-            raise _bad_request("Workspace trust inspection cannot be a dry run.")
         frame = dict(type="workspace_trust", operation_id=self.operation_id, provider=self.provider,
                      folder=folder, action=self.action, deadline_seconds=seconds,
                      maintenance_window=self.maintenance_window, dry_run=self.dry_run, consent=self.consent)
         if self.preview_token is not None:
-            if not isinstance(self.preview_token, str) or not _TOKEN.fullmatch(self.preview_token):
+            if not isinstance(self.preview_token, str):
                 raise _bad_request("Invalid workspace trust preview token.")
             frame["preview_token"] = self.preview_token
         if self.executable is not None:
@@ -182,8 +178,11 @@ class TrustOperation:
         if (data["operation_id"], data["provider"]) != (self.operation_id, self.provider):
             raise _bad_frame("Workspace trust result identity mismatch.")
         report, error = data.pop("report", None), data.pop("error", None)
-        if data["outcome"] == "success":
-            if report is None or error is not None or data["helper_state"] != "stopped":
+        success = data["outcome"] == "success"
+        if not outcome_holds(success, error, report is not None):
+            raise _bad_frame("Invalid workspace trust success." if success else "Invalid workspace trust error.")
+        if success:
+            if data["helper_state"] != "stopped":
                 raise _bad_frame("Invalid workspace trust success.")
             disposition = report["disposition"]
             expected = ({"inspected"} if self.action == "inspect" else
@@ -197,7 +196,7 @@ class TrustOperation:
             for key in ("prior", "current"):
                 report[key] = WorkspaceTrustState(**report[key])
             data["report"] = WorkspaceTrustReport(**report)
-        elif error is not None and report is None:
+        elif report is None:
             data.update(error)
         else:
             raise _bad_frame("Invalid workspace trust error.")

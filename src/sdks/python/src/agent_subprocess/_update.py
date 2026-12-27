@@ -4,12 +4,14 @@ import re
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from . import _protocol_tables as tables
 from ._install import (
-    _SOURCES, InstalledCli, _text, accept_operation, artifact_field, decode_artifact, error_field,
+    _REMEDIES, InstalledCli, _text, accept_operation, artifact_field, decode_artifact, error_field,
+    known_setup,
 )
 from ._models import Provider, RunError
 from ._wire import (
-    Field, Finished, _FORBIDDEN, _HELLO, _bad_frame, _encode, _is_bool, _is_object, _one_of, _provider,
+    Field, Finished, _FORBIDDEN, _HELLO, _bad_frame, _encode, _is_bool, _is_object, _one_of, _provider, outcome_holds,
 )
 
 _EARLY = (
@@ -20,36 +22,7 @@ _STARTED = (
     "invalid_request", "cancelled", "timeout", "core_error", "installer_execution_failed",
     "installer_verification_failed",
 )
-_PACKAGE = {"reason": "package_managed_installation", "remedy": "manual_install"}
 _VERSION = re.compile(r"(?=.{1,32}\Z)[0-9]+\.[0-9]+\.[0-9]+")
-
-
-def _case(action, outcome, *members, codes=(), error_reason=None, fixed=None, optional=()):
-    return action, outcome, set(members), codes, error_reason, fixed or {}, set(optional)
-
-
-def _refusal(action, reason, remedy):
-    return _case(action, "error", "remedy", "setup_url", codes=("installer_unavailable",),
-                 error_reason=reason, fixed={"remedy": remedy})
-
-
-# The two result tables: what each outcome of an action carries, and nothing else.
-_CASES = (
-    _case("check", "checked", "installed", "available_version", "update_available"),
-    _case("check", "checked", "installed", "reason", fixed={"reason": "update_channel_unknown"}),
-    _case("check", "checked", "installed", "reason", "remedy", "setup_url", fixed=_PACKAGE),
-    _case("check", "error", "installed", codes=("update_check_failed",)),
-    _case("check", "error", codes=_EARLY),
-    _case("update", "updated", "before", "after"),
-    _case("update", "unchanged", "before", "after"),
-    _case("update", "error", "before", "after", "remedy", codes=("installer_selection_mismatch",),
-          fixed={"remedy": "use_verified_executable"}, optional=("selected",)),
-    _case("update", "error", codes=(*_EARLY, "installer_busy")),
-    _case("update", "error", "before", codes=_STARTED),
-    _refusal("check", "custom_executable", "update_override"),
-    _refusal("update", "custom_executable", "update_override"),
-    _refusal("update", "package_managed_installation", "manual_install"),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +63,7 @@ def _member(check):
 
 _RESULT = {
     "operation_id": Field(_text, unique=True),
-    "provider": Field(_one_of(*_SOURCES), unique=True),
+    "provider": Field(_one_of(*tables.INSTALL_SOURCES), unique=True),
     "action": _member(_one_of("check", "update")),
     "outcome": Field(_one_of("checked", "updated", "unchanged", "error"), unique=True),
     "installed": artifact_field(),
@@ -100,7 +73,7 @@ _RESULT = {
     "available_version": _member(lambda value: _text(value) and _VERSION.fullmatch(value) is not None),
     "update_available": _member(_is_bool),
     "reason": _member(_one_of("update_channel_unknown", "package_managed_installation")),
-    "remedy": _member(_one_of("manual_install", "update_override", "use_verified_executable")),
+    "remedy": _member(_one_of(*_REMEDIES)),
     "setup_url": _member(_text),
     "error": error_field((*_EARLY, *_STARTED, "installer_busy", "installer_unavailable",
                           "installer_selection_mismatch", "update_check_failed")),
@@ -110,27 +83,6 @@ _FRAMES = {"hello": _HELLO, "finished": {
     "result": _FORBIDDEN, "providers": _FORBIDDEN, "session": _FORBIDDEN, "auth": _FORBIDDEN,
     "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
 }}
-
-
-def _matches(case, action, data, setup_url):
-    case_action, outcome, members, codes, error_reason, fixed, optional = case
-    error = data.get("error")
-    present = data.keys() - {"operation_id", "provider", "action", "outcome", "error"}
-    return (
-        (case_action, outcome) == (action, data["outcome"])
-        and members <= present <= members | optional
-        and (error is None if not codes else
-             error is not None and error["code"] in codes and error.get("reason") == error_reason)
-        and all(data[name] == value for name, value in fixed.items())
-        and data.get("setup_url") in (None, setup_url)
-    )
-
-
-def _versions_agree(data):
-    """`updated` names two different versions, `unchanged` the same one twice."""
-    if data["outcome"] not in ("updated", "unchanged"):
-        return True
-    return (data["before"]["version"] != data["after"]["version"]) == (data["outcome"] == "updated")
 
 
 @dataclass(slots=True)
@@ -156,18 +108,21 @@ class UpdateOperation:
         hello, data = accept_operation(self, line, "cli_update", _FRAMES)
         if hello is not None:
             return hello
-        error = data.get("error")
+        error, outcome = data.get("error"), data["outcome"]
+        success = outcome != "error"
         # A request the core could not read has no action to echo.
-        unread = "action" not in data and data.keys() == {"operation_id", "provider", "outcome", "error"} \
-            and data["outcome"] == "error" and error.get("code") == "invalid_request" \
-            and error.get("reason") is None
-        setup = _SOURCES[self.provider][1]
-        if not unread and not (data.get("action") == self.action
-                               and any(_matches(case, self.action, data, setup) for case in _CASES)
-                               and _versions_agree(data)):
+        unread = "action" not in data and not success and error is not None and error["code"] == "invalid_request"
+        if self.action == "check":
+            promised = "installed" in data and ("reason" in data or {"available_version", "update_available"} <= data.keys())
+        else:
+            promised = "before" in data and "after" in data
+        if not ((data.get("action") == self.action or unread)
+                and (not success or (outcome == "checked") == (self.action == "check"))
+                and outcome_holds(success, error, promised)
+                and known_setup(self.provider, data.get("setup_url"))):
             raise _bad_frame("Invalid update outcome.")
         self.terminal = True
-        return Finished(self._result(data["outcome"], data, RunError(**error) if error else None))
+        return Finished(self._result(outcome, data, RunError(**error) if error else None))
 
     def failure(self, error: RunError) -> Finished:
         return Finished(self._result("error", {}, error))

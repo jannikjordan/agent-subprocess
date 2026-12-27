@@ -302,9 +302,10 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                                    True, TOKEN, (str(folder / "executable"),), operation_id="fixed")
         for sensitive in (str(folder), TOKEN, "executable="):
             self.assertNotIn(sensitive, repr(operation))
+        # The core judges the combination, so the frame carries it unchanged.
         operation.action, operation.dry_run = case["invalid_request"]["action"], True
-        with self.assertRaises(WireError):
-            operation.frame(10)
+        sent = json.loads(operation.frame(10))
+        self.assertEqual((sent["action"], sent["dry_run"]), (case["invalid_request"]["action"], True))
         operation.action = "grant"
         operation.accept(json.dumps(HELLO).encode())
         with self.assertRaises(WireError):

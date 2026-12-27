@@ -42,6 +42,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from . import _protocol_tables as tables
 from ._auth import AuthFrames, AuthOperation
 from ._core_operations import (
     InventoryOperation,
@@ -468,10 +469,11 @@ class _CoreProcess:
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
             return None
-        needs_terminal = isinstance(operation, AuthOperation) and operation.needs_caller_terminal
+        needs_terminal = (isinstance(operation, AuthOperation)
+                          and (operation.provider, operation.method) in tables.AUTH_TERMINAL_ROUTES)
         if os.name == "nt" and needs_terminal and not _windows_has_console():
             return self._failure(
-                RunError("unsupported_setting", "Terminal sign-in needs an existing Windows console."),
+                RunError("unsupported_setting", tables.AUTH_NO_CONSOLE),
                 rejected=True,
             )
         try:

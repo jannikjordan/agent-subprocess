@@ -4,19 +4,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from . import _protocol_tables as tables
 from ._models import Provider, RunError
 from ._wire import (
     Field, Finished, _FORBIDDEN, _HELLO, _bad_frame,
-    _decode_hello, _encode, _is_object, _one_of, _provider, _validate, parse_frame,
+    _decode_hello, _encode, _is_object, _one_of, _provider, _validate, outcome_holds, parse_frame,
 )
 
-# The script of the Unix recipe, the script of the Windows one, and the setup page.
-_SOURCES = {
-    "claude": (("https://claude.ai/install.sh", "https://claude.ai/install.cmd"),
-               "https://code.claude.com/docs/en/setup"),
-    "codex": (("https://chatgpt.com/codex/install.sh", "https://chatgpt.com/codex/install.ps1"),
-              "https://developers.openai.com/codex/cli/"),
-}
 # The core offers Windows recipes only to a request that names this feature.
 WINDOWS_INSTALL = "windows_install"
 _REASONS = (
@@ -28,6 +22,7 @@ _CODES = (
     "installer_busy", "installer_download_failed", "installer_execution_failed",
     "installer_verification_failed", "installer_no_change", "installer_selection_mismatch",
 )
+_REMEDIES = ("manual_install", "update_override", "use_verified_executable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,16 +65,19 @@ class InstallResult:
 
 
 def availability(provider, data) -> InstallerAvailability:
-    sources, setup = _SOURCES[provider]
+    sources, setup = tables.INSTALL_SOURCES[provider]
     if type(data) is dict and data.keys() == {"source", "setup_url", "reason", "remedy"}:
-        reason = data["reason"]
-        expected = "update_override" if reason == "custom_executable" else "manual_install"
-        if data["setup_url"] == setup and (
-            reason is None and data["source"] in sources and data["remedy"] is None
-            or reason in _REASONS and data["source"] is None and data["remedy"] == expected
-        ):
+        source, reason = data["source"], data["reason"]
+        # An available installer without a source would offer nothing to run.
+        if (data["setup_url"] == setup and source in (None, *sources) and reason in (None, *_REASONS)
+                and data["remedy"] in (None, *_REMEDIES) and (reason is not None or source is not None)):
             return InstallerAvailability(**data)
     raise _bad_frame("Invalid installer availability.")
+
+
+def known_setup(provider, url) -> bool:
+    """Whether a result names no page or the provider's own, which an app may open."""
+    return url in (None, tables.INSTALL_SOURCES[provider][1])
 
 
 def _text(value):
@@ -135,13 +133,12 @@ def accept_operation(operation, line, member, frames):
 
 _RESULT = {
     "operation_id": Field(_text, unique=True),
-    "provider": Field(_one_of(*_SOURCES), unique=True),
+    "provider": Field(_one_of(*tables.INSTALL_SOURCES), unique=True),
     "outcome": Field(_one_of("installed", "error"), unique=True),
     "destination": artifact_field(),
     "selected": artifact_field(),
     "error": error_field(_CODES),
-    "remedy": Field(_one_of("manual_install", "update_override", "use_verified_executable"),
-                    required=False, unique=True),
+    "remedy": Field(_one_of(*_REMEDIES), required=False, unique=True),
     "setup_url": Field(_text, required=False, unique=True),
 }
 _FRAMES = {"hello": _HELLO, "finished": {
@@ -174,20 +171,9 @@ class InstallOperation:
             return hello
         destination, selected = data.get("destination"), data.get("selected")
         error, remedy, setup = data.get("error"), data.get("remedy"), data.get("setup_url")
-        code = error["code"] if error else None
-        reason = error.get("reason") if error else None
-        no_artifacts = destination is None and selected is None
-        if data["outcome"] == "installed":
-            valid = error is None and destination is not None and destination == selected and remedy is None and setup is None
-        elif code == "installer_selection_mismatch":
-            valid = (reason is None and destination is not None and destination != selected
-                     and remedy == "use_verified_executable" and setup is None)
-        elif code == "installer_unavailable":
-            valid = (no_artifacts and reason in _REASONS and setup == _SOURCES[self.provider][1]
-                     and remedy == ("update_override" if reason == "custom_executable" else "manual_install"))
-        else:
-            valid = error is not None and reason is None and no_artifacts and remedy is None and setup is None
-        if not valid:
+        promised = destination is not None and selected is not None
+        if not (outcome_holds(data["outcome"] == "installed", error, promised)
+                and known_setup(self.provider, setup)):
             raise _bad_frame("Invalid installer outcome.")
         self.terminal = True
 
