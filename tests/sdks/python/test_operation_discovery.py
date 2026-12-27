@@ -42,16 +42,25 @@ class Listed(ProviderInfo):
             return ProviderInfo.feature_status(self, **query)
 
 
+# (listed banner, chat candidate's banner, chat floor) per provider: the core
+# refuses facts that carry another provider's banner.
+_CANDIDATES = {
+    'codex': ('codex-cli 0.177.4', 'codex-cli 0.177.5', '0.177.4'),
+    'claude': ('2.1.400 (Claude Code)', '2.1.401 (Claude Code)', '2.1.346'),
+}
+
+
 def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
-    raw = info(provider, executable=None if missing else '/synthetic/cli', version='codex-cli 0.177.4', compatible=not missing)
+    version, chat_version, chat_floor = _CANDIDATES[provider]
+    raw = info(provider, executable=None if missing else '/synthetic/cli', version=version, compatible=not missing)
     raw['feature_checks'] = {
         'run': dict(source='base', version=raw['version'], compatible=not missing, problem=None,
                     capabilities={'output_schema': None, 'reports': None, 'persistent': None, 'resume': None},
                     evidence=[['reports', 'prompt_only', 'ephemeral']] if evidence else [],
                     session=evidence, route_checks={f'{profile}/{retention}{suffix}': None for profile in ('prompt_only', 'workspace_read') for retention in ('ephemeral', 'persistent', 'resume') for suffix in ('', '/output_schema', '/reports', '/answer_deltas')}, deferred=['account', 'workspace', 'runtime', 'credentials']),
-        'interactive': dict(source='fallback', version='codex-cli 0.177.5', compatible=True, problem=None,
+        'interactive': dict(source='fallback', version=chat_version, compatible=True, problem=None,
                             evidence=['interactive', 'interactive_auto_review', 'interactive_full_access'],
-                            minimum_version='0.177.4', ephemeral_error=None, route_checks={f'user_cli/{retention}': None for retention in ('ephemeral', 'persistent', 'resume')},
+                            minimum_version=chat_floor, ephemeral_error=None, route_checks={f'user_cli/{retention}': None for retention in ('ephemeral', 'persistent', 'resume')},
                             deferred=['account', 'workspace_trust', 'runtime', 'rpc', 'credentials']),
     }
     listed = _provider_info(raw, provider)
