@@ -9,7 +9,7 @@ use crate::install::compat::{
 };
 use crate::providers::Provider;
 use crate::rules::evidence::{self, RunOptIn};
-use crate::rules::{turn_limit, usage_headroom};
+use crate::rules::{run_rules, turn_limit, usage_headroom};
 use crate::run::image_input;
 use crate::providers::claude_session::app_tools::{MULTI_SERVER, SYSTEM_PROMPT};
 use crate::rules::run_rules::table;
@@ -141,14 +141,13 @@ fn deferred(value: &Value) -> Option<Vec<String>> {
     (names.len() <= MAX_CHECKS && names.iter().all(shaped)).then_some(names)
 }
 
-const PERMISSIONS: [&str; 3] = ["prompt_only", "workspace_read", "user_cli"];
 const RETENTIONS: [&str; 3] = ["ephemeral", "persistent", "resume"];
 
 /// `permissions/retention`, alone or with one addition a core checks.
 fn known_route(key: &str) -> bool {
     let mut parts = key.split('/');
     let known = |part: Option<&str>, names: &[&str]| part.is_some_and(|part| names.contains(&part));
-    known(parts.next(), &PERMISSIONS)
+    parts.next().is_some_and(|part| run_rules::permissions().any(|name| name == part))
         && known(parts.next(), &RETENTIONS)
         && parts.next().is_none_or(|option| {
             [turn_limit::FEATURE, usage_headroom::FEATURE, image_input::FEATURE].contains(&option)
@@ -161,7 +160,7 @@ fn known_route(key: &str) -> bool {
 /// (feature, permissions, retention) of registered names.
 fn known_row([feature, permissions, retention]: &[String; 3]) -> bool {
     (feature == "run_user_cli" || table::DISCOVERY_FEATURES.contains(&feature.as_str()))
-        && PERMISSIONS.contains(&permissions.as_str())
+        && run_rules::permissions().any(|name| name == permissions)
         && RETENTIONS.contains(&retention.as_str())
 }
 

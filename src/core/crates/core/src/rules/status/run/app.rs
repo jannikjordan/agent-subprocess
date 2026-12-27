@@ -8,7 +8,7 @@ use crate::providers::claude_session::app_tools::{MULTI_SERVER, Needs, Route, SY
 use crate::rules::run_rules::table;
 use crate::run::run_usage::TURN_USAGE;
 
-const PROFILE: &str = "app_tools";
+pub(crate) const PROFILE: &str = "app_tools";
 const CHAT_PROFILE: &str = "interactive_app_tools";
 /// Parts of the profile with live evidence of their own.
 const PARTS: [(&str, &str); 2] = [

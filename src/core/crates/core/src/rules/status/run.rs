@@ -7,6 +7,8 @@ mod evaluate;
 mod model;
 mod native;
 
+pub(crate) use app::PROFILE as APP_PROFILE;
+
 use super::Status;
 use super::facts::{Candidate, ChatFacts, Facts, RunFacts};
 use crate::providers::Provider;
@@ -180,7 +182,7 @@ pub(super) fn statuses(
     platform: Platform,
 ) -> Vec<Status> {
     let ask = Ask { query, tools, facts, platform };
-    if query.permissions == "app_tools" {
+    if query.permissions == APP_PROFILE {
         return app::statuses(&ask);
     }
     let mut statuses: Vec<Status> = table::DISCOVERY_FEATURES

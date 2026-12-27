@@ -9,9 +9,6 @@ use crate::rules::run_rules::table;
 
 const EPHEMERAL: &str = "interactive_ephemeral";
 const PERMISSION_MODES_BIT: &str = "interactive_permission_modes";
-/// The modes that need a worker bit and live evidence of their own.
-const ELEVATED_MODES: [&str; 2] = ["auto_review", "full_access"];
-
 /// The profile, controls and approval policies of a chat.
 pub(super) fn selection(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     if selected.profile != "user_cli" {
@@ -36,8 +33,10 @@ pub(super) fn selection(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
 
 /// The elevated modes a selection names or runs in.
 fn elevated<'a>(ask: &'a Ask, selected: &'a Selected) -> impl Iterator<Item = &'static str> + 'a {
-    ELEVATED_MODES
-        .into_iter()
+    // The modes that need a feature of their own.
+    evidence::PERMISSION_MODES
+        .iter()
+        .map(|&(mode, _)| mode)
         .filter(|&mode| selected.has(mode) || ask.query.approval_mode == mode)
 }
 

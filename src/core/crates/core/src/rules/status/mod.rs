@@ -68,6 +68,12 @@ impl Status {
     }
 }
 
+/// The profiles a `run` or `interactive` question may name: those of the run
+/// rules, then the app profile.
+pub(crate) fn profiles() -> Vec<&'static str> {
+    run_rules::permissions().chain([run::APP_PROFILE]).collect()
+}
+
 /// The question of one `feature_status` frame. The frame reader has checked
 /// every value against its closed set.
 #[derive(Debug)]
@@ -94,7 +100,7 @@ pub(crate) fn answer(
         Query::Legacy(query) => Ok(legacy::statuses(query, facts.provider, platform)),
         Query::Run(query) => {
             // The app profile takes no native tools and answers before their names are read.
-            let tools = if query.permissions == "app_tools" {
+            let tools = if query.permissions == run::APP_PROFILE {
                 Vec::new()
             } else {
                 run_rules::tool_selection(query.native_tools()).map_err(|failure| Refusal {

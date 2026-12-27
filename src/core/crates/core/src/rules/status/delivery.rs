@@ -3,16 +3,13 @@
 //! of the entry as the same fresh question would be.
 
 use super::facts::Facts;
-use super::{LegacyQuery, Query, RunQuery, answer};
-use crate::rules::run_rules::table;
+use super::{LegacyQuery, Query, RunQuery, answer, profiles};
+use crate::rules::run_rules::{self, table};
 use crate::system::platform::Platform;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const OPERATIONS: [&str; 2] = ["run", "interactive"];
-const PERMISSIONS: [&str; 4] = ["prompt_only", "workspace_read", "user_cli", "app_tools"];
-/// The profiles the form without an operation knows.
-const LEGACY_PERMISSIONS: usize = 3;
 /// (session, resume) a question may carry.
 const RETENTIONS: [(Option<&str>, bool); 5] = [
     (None, false),
@@ -67,7 +64,7 @@ fn defaults(facts: &Facts, platform: Platform) -> Value {
 /// Every default question with its key.
 fn questions() -> impl Iterator<Item = (Value, Query)> {
     let operations = OPERATIONS.into_iter().flat_map(|operation| {
-        PERMISSIONS.into_iter().flat_map(move |permissions| {
+        profiles().into_iter().flat_map(move |permissions| {
             RETENTIONS.into_iter().flat_map(move |retention| {
                 table::APPROVAL_MODES
                     .iter()
@@ -75,10 +72,8 @@ fn questions() -> impl Iterator<Item = (Value, Query)> {
             })
         })
     });
-    let legacy = PERMISSIONS
-        .into_iter()
-        .take(LEGACY_PERMISSIONS)
-        .flat_map(|permissions| {
+    // The form without an operation knows the profiles of the run rules only.
+    let legacy = run_rules::permissions().flat_map(|permissions| {
             RETENTIONS
                 .into_iter()
                 .filter_map(move |retention| legacy(permissions, retention))

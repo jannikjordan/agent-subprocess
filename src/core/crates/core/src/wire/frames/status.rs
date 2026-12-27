@@ -2,10 +2,10 @@
 
 use super::Inbound;
 use crate::providers::{Shape, parse_object};
-use crate::rules::run_rules::table;
+use crate::rules::run_rules::{self, table};
 use crate::rules::status::facts::Facts;
 use crate::rules::evidence::RunOptIn;
-use crate::rules::status::{LegacyQuery, Query, RunQuery, answer};
+use crate::rules::status::{LegacyQuery, Query, RunQuery, answer, profiles};
 use crate::system::platform::{self, Platform};
 use crate::wire::fields::is_wire_id;
 use serde_json::{Map, Value, json};
@@ -111,20 +111,15 @@ fn selected(value: &Value, registry: &[&'static str]) -> Option<Vec<&'static str
 }
 
 fn legacy_query(query: &Map<String, Value>) -> Option<LegacyQuery> {
-    let permissions = one_of(
-        query.get("permissions")?,
-        &["prompt_only", "workspace_read", "user_cli"],
-    )?;
+    let known: Vec<&str> = run_rules::permissions().collect();
+    let permissions = one_of(query.get("permissions")?, &known)?;
     let (session, resume) = retention(query)?;
     let selected = selected(query.get("selected")?, &RunOptIn::ALL.map(RunOptIn::name))?;
     LegacyQuery::new(permissions, session.as_deref(), resume, selected)
 }
 
 fn run_query(query: &Map<String, Value>, chat: bool) -> Option<RunQuery> {
-    let permissions = one_of(
-        query.get("permissions")?,
-        &["prompt_only", "workspace_read", "user_cli", "app_tools"],
-    )?;
+    let permissions = one_of(query.get("permissions")?, &profiles())?;
     let (session, resume) = retention(query)?;
     RunQuery::new(
         chat,

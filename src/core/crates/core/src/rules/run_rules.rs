@@ -274,6 +274,11 @@ pub(crate) struct RunMode<'a> {
     pub features: &'a [&'a str],
 }
 
+/// The permission profiles the run rules know.
+pub(crate) fn permissions() -> impl Iterator<Item = &'static str> {
+    table::PERMISSIONS_LABELS.iter().map(|&(name, _)| name)
+}
+
 impl RunMode<'_> {
     /// The requested features in table order, whatever order the caller used.
     fn requested(&self) -> impl Iterator<Item = &'static str> + '_ {
