@@ -13,7 +13,7 @@ from enum import IntEnum
 from pathlib import Path
 from unittest import mock
 
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT
 
 from agent_subprocess import (
     Prompt,
@@ -58,7 +58,9 @@ def request(prompt: str = "Say ready.", **changes) -> RunRequest:
     return RunRequest(**{**fields, **changes})
 
 
-HELLO = {"type": "hello", "protocol": 1, "core_version": "0.4.0"}
+HELLO = {"type": "hello", "protocol": 1, "core_version": "0.4.0", "features": list(CURRENT)}
+#: The same list as a member of a hello written by hand.
+LISTED = ',"features":' + json.dumps(list(CURRENT), separators=(",", ":"))
 RESULT = {
     "run_id": "r1",
     "provider": "claude",
@@ -600,7 +602,7 @@ class ExactSnapshotTest(unittest.TestCase):
         from agent_subprocess import ReportSpec, ReportType
 
         run = request(reports=ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),)))
-        frame, opt_ins = _core.RunOperation("r1", run).prepare(100)
+        frame, opt_ins = _core.RunOperation("r1", run, tags_fit=None).prepare(100)
         self.assertEqual(opt_ins, frozenset({"reports"}))
         self.assertTrue(frame.endswith(
             b',"reports":{"reports":[{"name":"checks_finished","fields":{"passed":"boolean"}}]}}\n'))
@@ -610,7 +612,7 @@ class ExactSnapshotTest(unittest.TestCase):
     def test_run_frame_snapshots_the_schema_once(self):
         source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
         run = request(output_schema={"private_schema": source})
-        operation = _core.RunOperation("r1", run)
+        operation = _core.RunOperation("r1", run, tags_fit=None)
         frame, opt_ins = operation.prepare(100)
         self.assertEqual(opt_ins, frozenset({"output_schema"}))
         self.assertEqual(source.iterations, 1)
@@ -754,7 +756,7 @@ class HandshakeTest(unittest.TestCase):
     def test_hello_is_converted_and_unknown_fields_are_ignored(self):
         stream = InboundFrames("r1", "claude")
         self.assertEqual(
-            stream.accept(dump({**HELLO, "future": True})), Hello(1, "0.4.0")
+            stream.accept(dump({**HELLO, "future": True})), Hello(1, "0.4.0", CURRENT)
         )
 
     def test_hello_must_come_first_and_be_valid(self):
@@ -802,7 +804,7 @@ class ReportFrameTest(unittest.TestCase):
 
         spec = ReportSpec((ReportType("done", self.FIELDS if fields is None else fields),))
         stream = InboundFrames("r1", "claude", frozenset({"reports"}), spec)
-        stream.accept(dump({**HELLO, "features": ["reports"]}))
+        stream.accept(dump(HELLO))
         return stream
 
     def frame(self, fields, **members) -> bytes:
@@ -864,12 +866,12 @@ class FeatureTest(unittest.TestCase):
             stream.accept(dump(frame))
         self.assertEqual(caught.exception.code, "core_error")
 
-    def test_features_are_read_and_default_to_none(self):
-        self.assertEqual(InboundFrames().accept(dump(HELLO)).features, ())
-        listed = {**HELLO, "features": ["output_schema", "a_future_feature"]}
+    def test_features_are_read_and_a_hello_without_them_is_an_older_core(self):
+        self.assert_core_error(InboundFrames(), {k: v for k, v in HELLO.items() if k != "features"})
+        listed = {**HELLO, "features": [*CURRENT, "a_future_feature"]}
         self.assertEqual(
             InboundFrames().accept(dump(listed)).features,
-            ("output_schema", "a_future_feature"),
+            (*CURRENT, "a_future_feature"),
         )
 
     def test_malformed_features_fail_the_handshake(self):
@@ -887,18 +889,20 @@ class FeatureTest(unittest.TestCase):
         )
         for fields, expected in cases:
             with self.subTest(**fields):
-                self.assertEqual(_core.RunOperation("r1", request(**fields)).prepare(100)[1], expected)
+                self.assertEqual(_core.RunOperation("r1", request(**fields), tags_fit=None).prepare(100)[1], expected)
 
     def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
         for listed in (None, [], ["other_feature"]):
-            hello = HELLO if listed is None else {**HELLO, "features": listed}
+            hello = {**HELLO, "features": listed}
+            if listed is None:
+                del hello["features"]
             with self.subTest(listed=listed):
                 stream = InboundFrames("r1", "claude", frozenset({"test_feature"}))
                 self.assert_core_error(stream, hello)
         stream = InboundFrames("r1", "claude", frozenset({"test_feature"}))
         self.assertEqual(
-            stream.accept(dump({**HELLO, "features": ["test_feature"]})).features,
-            ("test_feature",),
+            stream.accept(dump({**HELLO, "features": [*CURRENT, "test_feature"]})).features,
+            (*CURRENT, "test_feature"),
         )
 
     def test_unsolicited_opt_in_values_are_frame_errors(self):
@@ -932,7 +936,7 @@ class FeatureTest(unittest.TestCase):
 
     def test_an_opted_in_value_is_not_refused(self):
         stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
-        stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+        stream.accept(dump(HELLO))
         frame = {"type": "finished", "result": {**RESULT, "structured_output": {}}}
         self.assertEqual(stream.accept(dump(frame)).result.structured_output, {})
 
@@ -943,11 +947,11 @@ class FeatureTest(unittest.TestCase):
                     {**RESULT, "structured_output": []}, {**failed, "structured_output": {}}):
             with self.subTest(raw=raw):
                 stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
-                stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+                stream.accept(dump(HELLO))
                 self.assert_core_error(stream, {"type": "finished", "result": raw})
 
         stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
-        stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+        stream.accept(dump(HELLO))
         result = stream.accept(dump({"type": "finished", "result": failed})).result
         self.assertEqual(result.error.code, "output_invalid")
         self.assertIsNone(result.structured_output)
@@ -956,7 +960,7 @@ class FeatureTest(unittest.TestCase):
         for extra in (0, 1):
             payload = {"private_output": "x" * (1024 * 1024 - len(dump({"private_output": ""})) + extra)}
             stream = InboundFrames("r1", "claude", frozenset({"output_schema"}))
-            stream.accept(dump({**HELLO, "features": ["output_schema"]}))
+            stream.accept(dump(HELLO))
             frame = {"type": "finished", "result": {**RESULT, "structured_output": payload}}
             if extra:
                 self.assert_core_error(stream, frame)
@@ -969,11 +973,11 @@ class FeatureTest(unittest.TestCase):
         stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
         self.assert_core_error(stream, {**HELLO, "features": ["resume_session_id"]})
         stream = InboundFrames("r1", "claude", frozenset({"resume_session_id"}))
-        self.assertEqual(stream.accept(dump({**HELLO, "features": ["session"]})).features, ("session",))
+        self.assertEqual(stream.accept(dump(HELLO)).features, CURRENT)
 
     def test_resume_errors_need_a_resume_not_just_a_session(self):
         failed = {**RESULT, "status": "failed", "text": None}
-        hello = {**HELLO, "features": ["session"]}
+        hello = HELLO
         for code in ("session_not_found", "session_busy"):
             with self.subTest(code=code):
                 error = {"code": code, "message": "x"}
@@ -986,7 +990,7 @@ class FeatureTest(unittest.TestCase):
                 self.assertEqual(resumed.accept(dump(frame)).result.error.code, code)
 
     def test_a_configured_run_can_be_busy_without_a_resume(self):
-        hello = {**HELLO, "features": ["run_user_cli"]}
+        hello = HELLO
         for code in ("session_not_found", "session_busy"):
             with self.subTest(code=code):
                 frame = {"type": "finished", "result": {**RESULT, "status": "failed", "text": None,
@@ -999,10 +1003,10 @@ class FeatureTest(unittest.TestCase):
                     self.assert_core_error(stream, frame)
         # Image and usage guard runs never reach the control route, which claims the ID.
         frame["result"]["error"]["code"] = "session_busy"
-        for field, bit in (("images", "image_input"), ("max_used_percent", "usage_headroom")):
+        for field in ("images", "max_used_percent"):
             with self.subTest(field=field):
                 stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted", field}))
-                stream.accept(dump({**HELLO, "features": ["run_user_cli", bit]}))
+                stream.accept(dump(HELLO))
                 self.assert_core_error(stream, frame)
 
 
@@ -1464,9 +1468,9 @@ class UnknownMembersTest(unittest.TestCase):
         ]
         for value in extensions:
             with self.subTest(value[:30]):
-                frame = f'{{"type":"hello","protocol":1,"core_version":"0.4.0","x":{value}}}'
+                frame = f'{{"type":"hello","protocol":1,"core_version":"0.4.0"{LISTED},"x":{value}}}'
                 self.assertEqual(
-                    InboundFrames().accept(frame.encode()), Hello(1, "0.4.0")
+                    InboundFrames().accept(frame.encode()), Hello(1, "0.4.0", CURRENT)
                 )
 
     def test_extensions_inside_nested_known_objects_are_skipped_too(self):
@@ -1495,7 +1499,7 @@ class UnknownMembersTest(unittest.TestCase):
         self.assertEqual(len(stream.accept(frame.encode()).result), 2)
 
     def test_malformed_syntax_inside_an_extension_fails_the_frame(self):
-        head = '{"type":"hello","protocol":1,"core_version":"0.4.0","x":'
+        head = '{"type":"hello","protocol":1,"core_version":"0.4.0"' + LISTED + ',"x":'
         for value in (
             "[1,]", "[,1]", "[1 2]", "[1,,2]", "[", "]", '{"a":}', '{"a" 1}',
             '{"a":1,}', '{1:2}', "{,}", "01", "-", "1.", ".5", "1e", "+1", "tru",
@@ -1522,8 +1526,8 @@ class UnknownMembersTest(unittest.TestCase):
                     parse_frame(frame)
 
     def test_whitespace_around_tokens_is_allowed(self):
-        line = b' \t{ "type" : "hello" , "protocol" : 1 ,"core_version":"0.4.0" }\r '
-        self.assertEqual(InboundFrames().accept(line), Hello(1, "0.4.0"))
+        line = b' \t{ "type" : "hello" , "protocol" : 1 ,"core_version":"0.4.0"' + LISTED.encode() + b' }\r '
+        self.assertEqual(InboundFrames().accept(line), Hello(1, "0.4.0", CURRENT))
 
 
 class ErrorContractTest(unittest.TestCase):
@@ -1671,7 +1675,7 @@ class ConversionTest(unittest.TestCase):
         for protocol in (b"1.0", b"1e0", b"true", b'"1"', b"2", b"0"):
             with self.assertRaises(WireError):
                 InboundFrames().accept(
-                    b'{"type":"hello","core_version":"0.4.0","protocol":'
+                    b'{"type":"hello","core_version":"0.4.0"' + LISTED.encode() + b',"protocol":'
                     + protocol
                     + b"}"
                 )
@@ -1842,7 +1846,7 @@ class RoundTwoTest(unittest.TestCase):
     def test_a_nested_extension_is_skipped_once_in_bounded_time_and_memory(self):
         levels = 4 * 1024 * 1024  # 8 MiB of brackets
         frame = (
-            b'{"type":"hello","protocol":1,"core_version":"0.4.0","x":'
+            b'{"type":"hello","protocol":1,"core_version":"0.4.0"' + LISTED.encode() + b',"x":'
             + b"[" * levels
             + b"]" * levels
             + b"}"
@@ -1854,7 +1858,7 @@ class RoundTwoTest(unittest.TestCase):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        self.assertEqual(hello, Hello(1, "0.4.0"))
+        self.assertEqual(hello, Hello(1, "0.4.0", CURRENT))
         self.assertLess(time.perf_counter() - started, 30)
         # The decoded text and one byte per open level, not an object per level
         # (a list entry per level alone is 4x the frame).
@@ -1866,10 +1870,10 @@ class RoundTwoTest(unittest.TestCase):
         mixed = '[{"a":[' * levels + "0" + "]}]" * levels
         for value in (nested, mixed):
             frame = (
-                f'{{"type":"hello","protocol":1,"core_version":"0.4.0","x":{value}}}'
+                f'{{"type":"hello","protocol":1,"core_version":"0.4.0"{LISTED},"x":{value}}}'
             )
-            self.assertEqual(InboundFrames().accept(frame.encode()), Hello(1, "0.4.0"))
-        broken = '{"type":"hello","protocol":1,"core_version":"0.4.0","x":[[1]}'
+            self.assertEqual(InboundFrames().accept(frame.encode()), Hello(1, "0.4.0", CURRENT))
+        broken = '{"type":"hello","protocol":1,"core_version":"0.4.0"' + LISTED + ',"x":[[1]}'
         with self.assertRaises(WireError):
             InboundFrames().accept(broken.encode())
 
@@ -2072,13 +2076,13 @@ class RoundThreeTest(unittest.TestCase):
     def test_the_frame_type_picks_the_fields_whatever_the_member_order(self):
         surrogate = '"\\ud800"'
         hello = (
-            '{"text":%s,"protocol":1,"core_version":"0.4.0","type":"hello","kind":%s}'
-            % (surrogate, surrogate)
+            '{"text":%s,"protocol":1,"core_version":"0.4.0"%s,"type":"hello","kind":%s}'
+            % (surrogate, LISTED, surrogate)
         )
-        self.assertEqual(InboundFrames().accept(hello.encode()), Hello(1, "0.4.0"))
-        in_order = '{"type":"hello","text":%s,"protocol":1,"core_version":"0.4.0"}'
+        self.assertEqual(InboundFrames().accept(hello.encode()), Hello(1, "0.4.0", CURRENT))
+        in_order = '{"type":"hello","text":%s,"protocol":1,"core_version":"0.4.0"' + LISTED + '}'
         self.assertEqual(
-            InboundFrames().accept((in_order % surrogate).encode()), Hello(1, "0.4.0")
+            InboundFrames().accept((in_order % surrogate).encode()), Hello(1, "0.4.0", CURRENT)
         )
         for order in (
             '{"core_version":%s,"run_id":"r1","provider":"claude","kind":"started",'
@@ -2144,7 +2148,7 @@ class RoundThreeTest(unittest.TestCase):
     def test_skipping_a_large_scalar_does_not_copy_it(self):
         size = 8 * 1024 * 1024
         frame = (
-            b'{"type":"hello","protocol":1,"core_version":"0.4.0","x":"'
+            b'{"type":"hello","protocol":1,"core_version":"0.4.0"' + LISTED.encode() + b',"x":"'
             + b"a" * size
             + b'"}'
         )

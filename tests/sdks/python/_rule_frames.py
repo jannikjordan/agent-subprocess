@@ -14,11 +14,13 @@ from unittest.mock import patch
 
 from _repository import REPOSITORY
 from _rule_approvals import approval_cases, written
-from _rule_answers import settle, tracked
-from _rule_facts import _HELLO, _READ, _RUN_ID, FakeCore
+from _rule_answers import SYSTEM, settle, tracked
+from _rule_facts import _HELLO, _READ, _RUN_ID, _SENT, FakeCore, check_steps, complete, control_lane, core_read
+from _rule_older_core import CURRENT_HELLOS, REFUSED_RUNS
 from _rule_public import reduce
 from _rule_values import CASES, request_fields
 from agent_subprocess import (
+    Client,
     RunRequest,
     SessionRequest,
     _auth,
@@ -171,10 +173,11 @@ def _trust_cases(recorder):
 def _handshake_cases(recorder):
     """One request per opt-in, against a hello that lacks exactly one feature."""
     workspace = str(recorder.workspace)
-    calls = {}
+    calls, lanes = {}, {}
     for name, (provider, base, chosen) in CASES["handshake"]["run"].items():
         fields = request_fields(provider, CASES["bases"]["run"][base], chosen, workspace)
         calls[f"run {name}"] = lambda client, core, fields=fields: client.run(RunRequest(**fields))
+        lanes[f"run {name}"] = control_lane(fields)
     for name, (provider, base, chosen) in CASES["handshake"]["open_session"].items():
         fields = request_fields(provider, CASES["bases"]["open_session"][base], chosen, workspace)
 
@@ -195,16 +198,17 @@ def _handshake_cases(recorder):
     features = CASES["facts"]["hello"]
     for name, call in calls.items():
         for missing in (None, *features):
-            yield f"{name}/{missing}", call, [bit for bit in features if bit != missing]
+            yield f"{name}/{missing}", call, complete(features, missing), lanes.get(name)
         # With every bit gone, the order of two checks shows.
-        yield f"{name}/all", call, []
+        yield f"{name}/all", call, [], lanes.get(name)
 
 
 async def _replayed(recorder, cases, features: list | None = None, writes: bool = False) -> dict:
     """{name: outcome number} of each case, with as many fake cores as `_CORES`.
 
     A case is (name, call, steps): with `features` the steps follow the hello,
-    else the case names the features of its own hello.
+    else the case names the features of its own hello. A fourth member is the
+    control lane of a run, whose check the fake core answers.
     """
     cores = asyncio.Queue()
     for number in range(_CORES):
@@ -213,23 +217,31 @@ async def _replayed(recorder, cases, features: list | None = None, writes: bool 
         # Made before any case starts: a changing environment breaks a concurrent start.
         cores.put_nowait((core, core.client()))
 
-    async def one(name, call, extra):
+    real = Client()
+
+    async def one(name, call, extra, lane=None):
         if features is None:
             hello, steps = dict(_HELLO, features=extra), (_READ,)
         else:
             hello, steps = dict(_HELLO, features=features), (_READ, *extra)
+        older = features is None and not name.endswith(CURRENT_HELLOS)
+        if lane is not None and not older:
+            steps = (*check_steps(lane), *steps)
         core, client = await cores.get()
         try:
             core.script(hello, *steps)
             with tracked():
                 try:
-                    answer = await call(client, core)
+                    refused = features is None and not older and name.rsplit("/", 1)[0] in REFUSED_RUNS[SYSTEM]
+                    answer = await call(real if refused else client, core)
                 except Exception as error:
                     answer = error
                 await settle()
             found = reduce(recorder, answer)
             if writes:
                 found = [found, recorder.scrub(written(core))]
+            if older and core_read(core):
+                found = [found, _SENT]
         finally:
             cores.put_nowait((core, client))
         return name, recorder.outcomes.number(found)
@@ -252,7 +264,7 @@ def _fixed_ids():
 
 async def record_replay(recorder) -> dict:
     """{route: {case: {"answer": number}}}."""
-    bits = CASES["facts"]["hello"]
+    bits = complete(CASES["facts"]["hello"])
     # A terminal sign-in asks for a Windows console, which a test host may lack.
     console = patch.object(_core, "_windows_has_console", return_value=True)
     with _fixed_ids(), console:
@@ -262,7 +274,8 @@ async def record_replay(recorder) -> dict:
                                  ("update", _update_cases()), ("trust", _trust_cases(recorder)))
         }
         found["handshake"] = await _replayed(recorder, _handshake_cases(recorder))
-        # Without event credit the SDK writes no frame but its requests and commands.
-        approvals = [name for name in bits if name != "interactive_event_credit"]
-        found["approvals"] = await _replayed(recorder, approval_cases(recorder), approvals, writes=True)
+        # Event credit follows the pace of the reader, so the fake core, which reads
+        # line by line, gets none.
+        with patch.object(_session_api._ReceiptDispatcher, "acknowledge", lambda *_: None):
+            found["approvals"] = await _replayed(recorder, approval_cases(recorder), bits, writes=True)
     return found

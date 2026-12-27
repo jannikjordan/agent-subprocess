@@ -11,6 +11,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from _repository import CORE_FEATURES, CURRENT
 from _policy_cells import CODEX_OPEN, CODEX_REASON, close_codex, load_generator
 
 from agent_subprocess import _protocol_tables
@@ -21,6 +22,12 @@ generator = load_generator()
 
 
 class ProtocolTablesTest(unittest.TestCase):
+    def test_hello_requires_every_release_feature_but_event_credit(self):
+        """One named exception until B5; nothing else may drop out unseen."""
+        self.assertEqual(_protocol_tables.REQUIRED_FEATURES,
+                         tuple(name for name in CORE_FEATURES["release"] if name != "interactive_event_credit"))
+        self.assertIn("settings_check", _protocol_tables.REQUIRED_FEATURES)
+
     def test_the_packaged_tables_equal_the_schemas(self):
         self.assertEqual(generator.main(["check"]), 0)
 
@@ -165,7 +172,7 @@ class ProtocolTablesTest(unittest.TestCase):
             b'"decisions":["allow"],"preview_complete":true,"action":{"tool":"test","input":{}}}}'
         )
         decoder = SessionFrames("s1", "claude")
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}')
+        decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT}).encode())
         with self.assertRaises(WireError) as error:
             decoder.accept(event)
         self.assertEqual(error.exception.code, "core_error")

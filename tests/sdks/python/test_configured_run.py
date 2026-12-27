@@ -9,9 +9,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT
 from _binaries import fake_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, observations, open_observations
+from _scenarios import (ScopedCoreTestMixin, checked_steps, install_fake, install_sidecar, observations,
+                        open_observations)
 from _policy_cells import CODEX_OPEN
+from _asking import evidence_off, own_rows, preflight
+from _binaries import needs_debug_core
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
@@ -39,17 +43,17 @@ class ConfiguredSelectionTest(unittest.TestCase):
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             key = tuple(row[k] for k in ('feature', 'provider', 'os', 'permissions', 'retention'))
             self.assertEqual(key in _protocol_tables.RUN_EVIDENCE, enabled)
-        for system in ('linux', 'win32', 'darwin'):
+        for system in own_rows('linux', 'win32', 'darwin'):
             with patch.object(_run_rules, 'host_os', return_value=system):
                 for provider in ('claude', 'codex'):
                     for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
                         request = self.request(provider, **settings)
                         enabled = provider == 'claude' or system in CODEX_OPEN or settings.get('approval_policy') != 'auto_approve'
                         if enabled:
-                            _run_rules.preflight(request)
+                            preflight(request)
                         else:
                             with self.assertRaises(RunSettingError) as error:
-                                _run_rules.preflight(request)
+                                preflight(request)
                             self.assertEqual(error.exception.code, 'unsupported_setting')
                             if settings.get('answer_deltas'):
                                 self.assertIn('answer_deltas=True', error.exception.message)
@@ -58,19 +62,20 @@ class ConfiguredSelectionTest(unittest.TestCase):
                                 message = (_protocol_tables.POLICY_DISABLED[('run', provider, system, 'ask', 'ephemeral', settings['approval_policy'])] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
                                 self.assertEqual(error.exception.message, message)
 
+    @needs_debug_core
     def test_consent_precedes_evidence_and_excluded_settings(self):
         for value in (False, None, 1, 'true'):
             with self.subTest(value=value), self.assertRaises(RunSettingError) as error:
-                _run_rules.preflight(dataclasses.replace(self.request(), workspace_trusted=value))
+                preflight(dataclasses.replace(self.request(), workspace_trusted=value))
             self.assertEqual(error.exception.code, 'invalid_request')
         for settings in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={}), dict(approval_policy='auto_deny')):
-            with patch.object(_protocol_tables, 'RUN_EVIDENCE', ()), patch.object(_protocol_tables, 'POLICY_EVIDENCE', ()), self.subTest(settings=settings), self.assertRaises(RunSettingError) as error:
-                _run_rules.preflight(self.request(**settings))
+            with evidence_off('claude:run_user_cli', 'claude:answer_deltas'), self.subTest(settings=settings), self.assertRaises(RunSettingError) as error:
+                preflight(self.request(**settings))
             self.assertEqual(error.exception.code, 'unsupported_setting')
 
     def test_control_frames_require_configured_opt_in_and_share_sequence(self):
         decoder = InboundFrames(RUN, 'claude')
-        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0')).encode())
+        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)).encode())
         with self.assertRaises(WireError):
             decoder.accept(json.dumps(control('claude', 1, 'command_result', command_id='c', outcome='accepted', error=None)).encode())
         frame, bits = prepare_run(RUN, self.request(), None)
@@ -139,7 +144,8 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
             root = Path(directory).resolve()
             binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
             install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])},
+                {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)},
+                *checked_steps(RUN, True),
                 {'read_stdin': {'lines': 1}},
                 {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='failed', text=None,
                     error=dict(code=code, message=message)))},
@@ -166,13 +172,10 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
-                    features = ['run_user_cli']
-                    if credited:
-                        features.append('interactive_event_credit')
-                    if usage:
-                        features.append('run_usage')
+                    features = [*CURRENT, *(['interactive_event_credit'] if credited else [])]
                     steps = [
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=features)},
+                        *checked_steps(RUN, True),
                         {'read_stdin': {'lines': 1}},
                         {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
                         {'read_stdin': {'lines': 1}},
@@ -180,7 +183,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         {'emit': control(provider, 3, 'command_result', command_id='reply', outcome='accepted', error=None)},
                     ]
                     if credited:
-                        steps[3]['read_stdin']['lines'] = 2
+                        steps[5]['read_stdin']['lines'] = 2
                         steps.append({'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
                     if text:
                         steps.append({'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text=text)})

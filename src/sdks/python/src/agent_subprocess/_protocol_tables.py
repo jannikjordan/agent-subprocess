@@ -4,6 +4,7 @@ Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 """
 
 AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
+CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
 AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
 AUTH_STATES = frozenset({"signed_in_eligible", "signed_in_ineligible", "signed_out", "unknown"})
 AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})
@@ -127,6 +128,8 @@ EVENT_WINDOW_BYTES = 34603008
 RECEIPT_BYTES = 2048
 RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
+CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
+REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
 CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})

@@ -5,11 +5,13 @@ import dataclasses
 import json
 import tempfile
 import unittest
+from os import environ
 from pathlib import Path
 from collections.abc import Mapping
 from unittest.mock import patch
 
 from _binaries import real_core
+from _refused import assert_hides_run_id, refused_run
 from _scenarios import install_fake, observations
 from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
 from agent_subprocess import _client, _run_rules
@@ -80,17 +82,35 @@ def packaged_cases():
            "output_schema": {}, "reports": {}}, overlap + codex_schema + " " + reports
 
 
+SYSTEMS = ("darwin", "linux", "win32")
+
+
+def evidence_off() -> dict:
+    """The debug core's hook that withdraws the evidence of every run feature."""
+    rows = [f"{provider}:{feature}" for provider in ("claude", "codex")
+            for feature in ("output_schema", "reports", "answer_deltas")]
+    return {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": ",".join(rows)}
+
+
 class EntryTest(unittest.IsolatedAsyncioTestCase):
-    async def assert_entry_failure(self, selection, code, message, *, os="darwin", eligible=lambda *_: True):
-        client = Client()
+    async def assert_entry_failure(self, selection, code, message, *, os=None, eligible=True):
+        """Refuse through every entry. The core decides for the system it runs on,
+        so a row written for another system is asserted there."""
+        host = _run_rules.host_os()
+        self.assertIn(host, SYSTEMS)
+        if os is not None:
+            self.assertIn(os, SYSTEMS)
+            if os != host:
+                return
         for path in ("direct", "start", "run"):
-            with self.subTest(path=path), patch.object(_client, "CoreTransport") as transport, \
-                    patch.object(_client, "configured_core") as core, \
-                    patch.object(_client.uuid, "uuid4") as identity, \
-                    patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, os=os, eligible=eligible)):
-                with self.assertRaises(RunSettingError) as caught:
+            with self.subTest(path=path), refused_run(self) as executables, \
+                    patch.dict(environ, {} if eligible else evidence_off()):
+                client = Client(executables=executables)
+                transport = _client.CoreTransport
+                with patch.object(_client, "CoreTransport", wraps=transport) as built, \
+                        self.assertRaises(RunSettingError) as caught:
                     if path == "direct":
-                        Session(selection, None)
+                        Session(selection, executables["claude"])
                     elif path == "start":
                         async with client.start(selection):
                             self.fail("preflight yielded a handle")
@@ -99,9 +119,9 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(type(caught.exception), RunSettingError)
                 self.assertEqual((caught.exception.code, caught.exception.message, str(caught.exception)),
                                  (code, message, message))
-                transport.assert_not_called()
-                core.assert_not_called()
-                identity.assert_not_called()
+                assert_hides_run_id(self, caught.exception)
+                if path == "direct":
+                    built.assert_not_called()
 
     async def test_packaged_rows_have_identical_entry_and_wire_messages(self):
         for fields, message in packaged_cases():
@@ -111,8 +131,7 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
             if fields.get("output_schema", False) is None:
                 fields["output_schema"] = Poison()
             await self.assert_entry_failure(dataclasses.replace(request(**fields), provider=provider),
-                                            "unsupported_setting", message,
-                                            os=_run_rules.host_os(), eligible=_run_rules.verified)
+                                            "unsupported_setting", message)
 
     def test_python_encodes_recognized_run_fields_once(self):
         from agent_subprocess import _wire, ReportSpec, ReportType
@@ -130,15 +149,15 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
     async def test_combined_poison_payloads_precede_copy_iteration_and_prompt_encoding(self):
         selection = request(output_schema=Poison(), reports=Poison())
         selection = dataclasses.replace(selection, prompt=Poison(), model=Poison())
-        await self.assert_entry_failure(selection, "unsupported_setting", COMBINED + SCHEMA_FRESH + " " + REPORTS_FRESH)
+        await self.assert_entry_failure(selection, "unsupported_setting", COMBINED + SCHEMA_FRESH + " " + REPORTS_FRESH,
+                                        os="darwin")
 
     async def test_packaged_combination_matches_the_raw_wire_literal(self):
         await self.assert_entry_failure(request(output_schema=Poison(), reports=Poison()), "unsupported_setting",
             COMBINED + expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH) + " "
             + ("" if _run_rules.host_os() == "darwin" else
                "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. ")
-            + REPORTS_FRESH,
-            os=_run_rules.host_os(), eligible=_run_rules.verified)
+            + REPORTS_FRESH)
 
     async def test_every_static_reason_and_overlap_has_exact_words(self):
         await self.assert_entry_failure(
@@ -146,20 +165,20 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
             "unsupported_setting", "Codex task reports (reports) require fresh ephemeral exec instructions. "
             'Codex task reports (reports) cannot use permissions="workspace_read" on Linux. Workspace reads require macOS. '
             "Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH,
-            os="linux", eligible=lambda *_: False,
+            os="linux", eligible=False,
         )
         await self.assert_entry_failure(
             request(output_schema=Poison(), permissions="workspace_read"), "unsupported_setting",
             'Claude structured output (output_schema) cannot use permissions="workspace_read" on Windows. '
             "Workspace reads require macOS. Requires a Claude build and worker advertising output_schema for "
-            "prompt_only and fresh ephemeral. " + SCHEMA_FRESH, os="win32", eligible=lambda *_: False,
+            "prompt_only and fresh ephemeral. " + SCHEMA_FRESH, os="win32", eligible=False,
         )
         for feature, label, remedy in (("output_schema", "structured output (output_schema)", SCHEMA_FRESH),
                                        ("reports", "task reporting (reports)", REPORTS_FRESH)):
             await self.assert_entry_failure(request(**{feature: Poison()}), "unsupported_setting",
                 f'Claude {label} is unverified for permissions="prompt_only" with fresh ephemeral on macOS in this build. '
                 f"Requires a Claude build and worker advertising {feature} for prompt_only and fresh ephemeral. {remedy}",
-                eligible=lambda *_: False)
+                os="darwin", eligible=False)
 
     async def test_selector_domains_and_first_error_precede_poison_payloads(self):
         cases = [
@@ -177,12 +196,13 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess import RunError, RunResult
         from agent_subprocess._wire import Finished
 
-        def fail_runtime(core, operation, on_frame, *, on_settled):
+        def fail_runtime(core, operation, on_frame, *, on_settled, **_sinks):
             result = RunResult(operation.run_id, "claude", "failed", error=RunError("unsupported_setting", "Runtime capability unavailable."))
             on_settled(Finished(result, opt_ins=frozenset({"output_schema"})))
             return unittest.mock.Mock()
 
-        with patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, os="darwin")), \
+        allowed = unittest.mock.AsyncMock()
+        with patch.object(_client.Session, "_asked", allowed), \
                 patch.object(_client, "CoreTransport", side_effect=fail_runtime) as transport:
             async with Client().start(request(output_schema={"type": "object"})) as handle:
                 result = await handle.wait()
@@ -191,7 +211,7 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
             transport.assert_called_once()
 
     async def test_static_discovery_uses_the_same_rules_and_is_immutable(self):
-        with patch.object(_run_rules, "host_os", return_value="darwin"), patch.object(_client, "CoreTransport") as transport:
+        with patch.object(_run_rules, "host_os", return_value="darwin"):
             info = ProviderInfo("codex")
             checks = info.feature_status()
             self.assertEqual(tuple(check.name for check in checks), ("output_schema", "reports", "answer_deltas"))
@@ -200,13 +220,12 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
             blocked = info.feature_status(session="persistent")
             self.assertFalse(blocked[1].available)
             await self.assert_entry_failure(dataclasses.replace(request(reports=Poison(), session="persistent"), provider="codex"),
-                                            blocked[1].code, blocked[1].message, eligible=_run_rules.verified)
+                                            blocked[1].code, blocked[1].message, os="darwin")
             selected = ProviderInfo("claude").feature_status(selected=("output_schema",))
             self.assertIn(COMBINED, selected[1].message)
             self.assertIs(type(checks[0]), FeatureStatus)
             with self.assertRaises(dataclasses.FrozenInstanceError):
                 checks[0].available = False
-            transport.assert_not_called()
 
 
 class WireTest(unittest.IsolatedAsyncioTestCase):
@@ -327,10 +346,8 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_eligible_bad_payload_is_a_result_and_plain_legacy_refusals_stay_results(self):
         real_core()
-        with patch.object(_client, "preflight", wraps=_run_rules.preflight):
-            result = await Client(executables={"claude": Path.cwd() / "absent-synthetic-cli"}).run(request(resume_session_id=ID))
-            self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"))
+        result = await Client(executables={"claude": Path.cwd() / "absent-synthetic-cli"}).run(request(resume_session_id=ID))
+        self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"))
         # Route-excluded tests above never reach this payload error.
-        with patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
-            result = await Client().run(request(output_schema=[]))
-            self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"))
+        result = await Client().run(request(output_schema=[]))
+        self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"))

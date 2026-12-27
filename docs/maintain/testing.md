@@ -75,15 +75,17 @@ suites without provider credentials. It can run on a `dev` revision through
 manual dispatch, or on the exact pull request head when the
 `run-windows-tests` label is applied. It uses the `windows-2025` runner.
 
-Pull requests targeting `dev` or `main` automatically run the core tests,
-the installed-package suite with the conformance cases, the example suite
-and `scripts/release/package.py check-source` on Linux, Windows and macOS 26
-(Apple Silicon). These jobs use fake executables and synthetic account
-responses.
+Pull requests targeting `dev` or `main` automatically run these checks on
+Linux, Windows and macOS 26 (Apple Silicon), with fake executables and
+synthetic account responses:
+
+- the core tests, in `Core tests` jobs of their own.
+- the installed-package suite with the conformance cases, the example suite
+  and `scripts/release/package.py check-source`, in the `Fixtures` jobs.
 
 ### macOS native IPC witnesses
 
-Release checks run the native IPC witness tests serially on macOS before the fixture suites.
+Release checks run the native IPC witness tests serially on macOS in the Python 3.11 fixtures job, before its suites.
 
 1. Each test starts a private NDJSON stream and waits to see a readiness beacon and the start witness before running the fixture.
 2. The reader waits for the end witness and every expected record from the fixture logger PID before stopping the stream.

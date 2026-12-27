@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from . import _protocol_tables as tables
 from ._models import Provider, RunError
-from ._wire import Finished, InboundFrames, MissingCoreFeature, _bad_frame, _encode
+from ._wire import Finished, InboundFrames, _bad_frame, _encode
 
 if TYPE_CHECKING:
     from ._core import CoreLocation
@@ -252,10 +252,6 @@ class AuthFrames(InboundFrames):
     def accept(self, line):
         if not self._greeted:
             hello = super().accept(line)
-            if "auth" not in hello.features:
-                raise MissingCoreFeature("unsupported_setting", "The bundled core does not support authentication.")
-            if self.operation.method == "gui" and "claude_gui_auth" not in hello.features:
-                raise MissingCoreFeature("unsupported_setting", _TERMINAL_REMEDY)
             return hello
         frame = _decode(line) if len(line) <= 64 * 1024 else None
         if not self._finished and frame == {"type": "auth_keepalive"}:

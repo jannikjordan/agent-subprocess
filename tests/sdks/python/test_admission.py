@@ -15,10 +15,11 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+from _repository import CURRENT, OLDER_CORE
 from agent_subprocess import Client, ImageInput, Prompt, RunRequest, RunSettingError, Session
 from agent_subprocess import _protocol_tables as _tables, _run_rules
 from agent_subprocess._core import RunOperation, _request_frame
-from agent_subprocess._run_rules import snapshot_usage_guard
+from agent_subprocess._settings import read_run
 from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
 from _binaries import real_core
 from _scenarios import install_fake, launches, observations
@@ -198,13 +199,10 @@ class ImageConstructors(unittest.TestCase):
 
 class ProtocolAdmission(unittest.TestCase):
     def test_independent_hello_bits(self):
-        for opt_in, hello_feature, code in (
-            ("max_used_percent", "image_input", "limit_unsupported"),
-            ("images", "usage_headroom", "unsupported_input"),
-        ):
+        for opt_in, hello_feature in (("max_used_percent", "image_input"), ("images", "usage_headroom")):
             with self.subTest(opt_in=opt_in), self.assertRaises(MissingCoreFeature) as caught:
                 InboundFrames("test", "claude", frozenset({opt_in})).accept(hello(hello_feature))
-            self.assertEqual(caught.exception.code, code)
+            self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_guard_readings_are_ordered_requested_and_consistent(self):
         reading = {"kind": "session", "used_percent": 85, "window_minutes": 300, "resets_at": "2030-01-01T00:00:00Z"}
@@ -213,7 +211,7 @@ class ProtocolAdmission(unittest.TestCase):
             result = InboundFrames("test", "claude", frozenset(opt),
                                    thresholds={"session": 80, "weekly": 90} if opt else None,
                                    on_unavailable=policy)
-            result.accept(hello("usage_headroom", "image_input"))
+            result.accept(hello(*CURRENT))
             return result
 
         accepted = inbound("max_used_percent").accept(finished("usage_headroom", usage_readings=[reading]))
@@ -243,14 +241,14 @@ class ProtocolAdmission(unittest.TestCase):
             (("images",), "image_cleanup_failed", {**error, "path": "/synthetic"}),
         ):
             frames = InboundFrames("test", "claude", frozenset(opt))
-            frames.accept(hello("image_input"))
+            frames.accept(hello(*CURRENT))
             with self.assertRaises(WireError):
                 frames.accept(finished(code, image_cleanup_error=payload))
         for code, status in (
             ("image_cleanup_failed", "failed"), ("timeout", "timed_out"), ("cancelled", "cancelled")
         ):
             frames = InboundFrames("test", "claude", frozenset({"images"}))
-            frames.accept(hello("image_input"))
+            frames.accept(hello(*CURRENT))
             frame = json.loads(finished(code, image_cleanup_error=error))
             frame["result"]["status"] = status
             result = frames.accept(line(frame)).result
@@ -265,7 +263,7 @@ class ProtocolAdmission(unittest.TestCase):
         self.assertEqual((sent["provider"], sent["prompt"], opt_ins), ("codex", "x", frozenset({"images"})))
         self.assertEqual([base64.b64decode(image["data"], validate=True) for image in sent["images"]], list(stills))
         frames = InboundFrames("test", "codex", opt_ins)
-        frames.accept(hello("image_input"))
+        frames.accept(hello(*CURRENT))
         result = frames.accept(finished(provider="codex", actual_model="gpt-fixture")).result
         self.assertEqual((result.provider, result.status, result.text, result.actual_model),
                          ("codex", "succeeded", "OK", "gpt-fixture"))
@@ -275,7 +273,7 @@ class ProtocolAdmission(unittest.TestCase):
         # operand fill the final frame with its fixed-width deadline slot.
         images = (ImageInput.from_bytes(bytes(1_048_576)),)
         request = RunRequest("claude", Path.cwd(), Prompt.text("\x01" * 1_048_576, images=images))
-        operation = RunOperation("test", request, ("/synthetic", "x"))
+        operation = RunOperation("test", request, ("/synthetic", "x"), tags_fit=None)
         size = len(_request_frame(operation).data)
         operand = "x" * (1 + 8 * 1024 * 1024 - size)
         operation = replace(operation, executable=("/synthetic", operand))
@@ -318,7 +316,7 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
     async def test_thresholds_snapshot_and_argument_precedence(self):
         thresholds = {"session": 80}
         request = RunRequest("claude", Path.cwd(), Prompt.text("x"), max_used_percent=thresholds)
-        snapshot = snapshot_usage_guard(request)
+        snapshot = read_run(request, True).request
         thresholds["session"] = 60
         self.assertIn(b'"session":80.0', prepare_run("test", snapshot, None)[0])
         for bad in ({"session": True}, {"session": float("nan")}, {"weekly": -1}, {"unknown": 10}):

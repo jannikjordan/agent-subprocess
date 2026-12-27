@@ -9,7 +9,7 @@ from uuid import uuid4
 from . import _protocol_tables as tables
 from ._models import Provider, RunError
 from ._wire import (
-    Finished, Field, MissingCoreFeature, _FORBIDDEN, _HELLO, _bad_frame,
+    Finished, Field, _FORBIDDEN, _HELLO, _bad_frame,
     _bad_request, _decode_hello, _encode, _is_object, _one_of, _path_text,
     _provider, _validate, parse_frame,
 )
@@ -173,8 +173,6 @@ class TrustOperation:
         if not self.greeted and kind == "hello":
             _validate(frame, kind, _HELLO)
             hello = _decode_hello(frame)
-            if "workspace_trust" not in hello.features:
-                raise MissingCoreFeature("unsupported_setting", "The core does not support workspace_trust.")
             self.greeted = True
             return hello
         if not self.greeted or self.terminal or kind != "finished":

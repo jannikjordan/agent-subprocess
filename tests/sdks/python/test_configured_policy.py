@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin
 
 from agent_subprocess import Prompt, RunRequest, RunSettingError
@@ -14,6 +15,8 @@ from agent_subprocess import _client, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_events import SessionError
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 from _policy_cells import CODEX_OPEN, close_codex, load_generator
+from _asking import evidence_off, preflight
+from _binaries import needs_debug_core
 from test_approval_policy import ScriptedTransport, card
 from test_configured_run import control
 from test_session_conformance import _BUDGET
@@ -24,23 +27,23 @@ class ConfiguredPolicyTest(unittest.TestCase):
         return RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                           workspace_trusted=True, approval_policy='auto_deny', **changes)
 
+    @needs_debug_core
     def test_policy_success_does_not_skip_manual_route_or_timeout_validation(self):
         for provider in ('claude', 'codex'):
-            row = ('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', 'auto_deny')
-            with patch.object(tables, 'POLICY_EVIDENCE', (row,)), patch.object(tables, 'RUN_EVIDENCE', ()):
-                request = self.request(provider)
-                self.assertEqual(_run_rules.configured_failure(request),
-                                 ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
-                evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-                with patch.object(tables, 'RUN_EVIDENCE', evidence):
-                    _run_rules.preflight(request)
-                    for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
-                        with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
-                            _run_rules.preflight(dataclasses.replace(request, approval_timeout_seconds=value))
-                        self.assertEqual(caught.exception.message, tables.CONFIGURED_RUN['timeout'])
-                    for changes in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={})):
-                        with self.subTest(changes=changes), self.assertRaises(RunSettingError):
-                            _run_rules.preflight(dataclasses.replace(request, **changes))
+            request = self.request(provider)
+            with evidence_off(f'{provider}:run_user_cli'), self.assertRaises(RunSettingError) as caught:
+                preflight(request)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
+            preflight(request)
+            for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
+                with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
+                    preflight(dataclasses.replace(request, approval_timeout_seconds=value))
+                self.assertEqual(caught.exception.message, tables.CONFIGURED_RUN['timeout'])
+            for changes in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={})):
+                with self.subTest(changes=changes), evidence_off(f'{provider}:answer_deltas'), \
+                        self.assertRaises(RunSettingError):
+                    preflight(dataclasses.replace(request, **changes))
 
     def test_run_policy_hello_is_independent_of_manual_and_credit_bits(self):
         for provider in ('claude', 'codex'):
@@ -54,7 +57,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
                     self.assertEqual(caught.exception.code, 'core_error')
                 decoder = InboundFrames('configured', provider, bits)
                 decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0',
-                    features=['run_user_cli', 'approval_policy'])).encode())
+                    features=CURRENT)).encode())
 
     def test_discovery_checks_policy_bit_after_both_evidence_gates(self):
         from test_operation_discovery import entry, statuses
@@ -216,7 +219,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*(n for n in CURRENT if n != 'approval_policy'), 'interactive_event_credit'])},
                         {'read_stdin': {'lines': 1}},
                     ]}, 'observed.jsonl')
                     evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
@@ -230,7 +233,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                         result = await Client().run(RunRequest(provider, root, Prompt.text('Synthetic'),
                             permissions='user_cli', workspace_trusted=True, approval_policy=choice))
                     self.assertEqual(result.error.code, 'core_error')
-                    self.assertIn('approval_policy', result.error.message)
+                    self.assertEqual(result.error.message, OLDER_CORE)
                     self.assertEqual(writes, [])
                     self.assertFalse(any(row['event'] == 'read' and row['hex'] for row in read_observations(root / 'observed.jsonl')))
 

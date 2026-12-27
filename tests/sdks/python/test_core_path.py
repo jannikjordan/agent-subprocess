@@ -86,8 +86,7 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def outcome(self, core):
         operation = _core.RunOperation(
-            "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=5)
-        )
+            "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=5), tags_fit=None)
         events = []
         transport = _core.CoreTransport(core, operation, events.append)
         finished = await asyncio.wait_for(transport.result(), 5)
@@ -137,8 +136,7 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
     async def blocked_launch(self, interrupt, deadline=5):
         """A launch that fails only after `interrupt` ran: the interruption wins."""
         operation = _core.RunOperation(
-            "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
-        )
+            "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline), tags_fit=None)
         release = asyncio.Event()
 
         async def blocked(transport):
@@ -262,8 +260,7 @@ class RequestFrameTest(unittest.TestCase):
 
     def request(self, text, executable=None):
         operation = _core.RunOperation(
-            "run-1", RunRequest("codex", Path(tempfile.gettempdir()), Prompt.text(text)), executable
-        )
+            "run-1", RunRequest("codex", Path(tempfile.gettempdir()), Prompt.text(text)), executable, tags_fit=None)
         return _core.prepare(operation)
 
     def test_a_frame_of_exactly_8_mib_is_sent_whatever_the_deadline(self):

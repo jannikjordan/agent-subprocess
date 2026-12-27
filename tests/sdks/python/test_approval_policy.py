@@ -10,6 +10,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _refused import refused_run
+from _asking import preflight
 from agent_subprocess import Prompt, RunRequest, RunSettingError, SessionRequest
 from agent_subprocess import _approval_policy as policy, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_api import AssistantSession
@@ -32,6 +34,9 @@ def card(kind="command", **overrides):
     return data
 
 
+HOST = _run_rules.host_os()
+
+
 class PolicyTest(unittest.TestCase):
     @codex_closed()
     def test_disabled_run_messages_match_discovery_and_typed_errors_per_cell(self):
@@ -43,11 +48,6 @@ class PolicyTest(unittest.TestCase):
                 with self.subTest(provider=provider, os=os_name), patch.object(_run_rules, "host_os", return_value=os_name):
                     self.assertEqual(policy.check("auto_approve", operation="run", provider=provider,
                         mode="ask", retention="ephemeral"), ("unsupported_setting", expected))
-                    request = RunRequest(provider, ".", Prompt.text("test"), permissions="user_cli",
-                                         workspace_trusted=True, approval_policy="auto_approve")
-                    with self.assertRaises(RunSettingError) as caught:
-                        _run_rules.preflight(request)
-                    self.assertEqual((caught.exception.code, caught.exception.message), ("unsupported_setting", expected))
                     status = next(s for s in ProviderInfo(provider).feature_status(operation="run", permissions="user_cli")
                                   if s.name == "auto_approve")
                     self.assertFalse(status.available)
@@ -80,8 +80,9 @@ class PolicyTest(unittest.TestCase):
                 self.subTest(os=os_name, provider=provider, mode=mode, retention=retention, policy=choice),
                 patch.object(_run_rules, "host_os", return_value=os_name),
             ):
-                with self.assertRaises(RunSettingError):
-                    _run_rules.preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
+                if os_name == HOST:  # the core decides for its own system
+                    with self.assertRaises(RunSettingError):
+                        preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
                 request = SessionRequest(provider, ".", workspace_trusted=True, approval_mode=mode,
                                          session=retention, approval_policy=choice)
                 if os_name in systems and (mode, retention, choice) == ("ask", "ephemeral", "auto_deny"):
@@ -116,7 +117,7 @@ class PolicyTest(unittest.TestCase):
                                 approval_policy=status.name, output_schema={} if "output_schema" in selected else None,
                                 answer_deltas="answer_deltas" in selected)
                             try:
-                                _run_rules.preflight(request)
+                                preflight(request)
                             except RunSettingError as error:
                                 self.assertEqual((status.code, status.message), (error.code, error.message))
                             else:
@@ -129,7 +130,7 @@ class PolicyTest(unittest.TestCase):
     def test_run_bound_rejects_nonfinite_boolean_and_oversized_values(self):
         for value in (False, 0, -1, float("nan"), float("inf"), 10 ** 400):
             with self.assertRaises(RunSettingError) as caught:
-                _run_rules.preflight(RunRequest("codex", ".", Prompt.text("test"), approval_timeout_seconds=value))
+                preflight(RunRequest("codex", ".", Prompt.text("test"), approval_timeout_seconds=value))
             self.assertEqual(caught.exception.code, "invalid_request")
 
     def test_discovery_uses_the_same_unqualified_cells(self):
@@ -154,7 +155,7 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(next(x for x in fields if x.name == "approval_policy").kw_only)
         hello = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["interactive"]}).encode()
         with self.assertRaises(WireError) as caught:
-            SessionFrames("s", "codex", policy=True).accept(hello)
+            SessionFrames("s", "codex").accept(hello)
         self.assertEqual(caught.exception.code, "core_error")
         from agent_subprocess._wire import InboundFrames, prepare_run
         frame, options = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
@@ -265,9 +266,10 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
     async def test_public_entry_refuses_policy_before_core_allocation(self):
         from agent_subprocess import Client
         for choice in ("auto_approve", "auto_deny"):
+            with refused_run(self) as executables, self.assertRaises(RunSettingError):
+                await Client(executables=executables).run(
+                    RunRequest("codex", ".", Prompt.text("test"), approval_policy=choice))
             with patch("agent_subprocess._core.CoreTransport.__init__", side_effect=AssertionError("allocated")):
-                with self.assertRaises(RunSettingError):
-                    await Client().run(RunRequest("codex", ".", Prompt.text("test"), approval_policy=choice))
                 with self.assertRaises(SessionError):
                     await Client().open_session(SessionRequest("codex", ".", workspace_trusted=True,
                                                                approval_policy=choice))

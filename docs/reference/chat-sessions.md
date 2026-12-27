@@ -9,15 +9,13 @@ Open, close, rename and resume interactive sessions.
 - Pass the provider, workspace and optional model and effort as you would for a run.
 - Check `ProviderInfo.features` for `interactive`.
 - Packaged cores advertise it for compatible Claude Code and Codex CLI installations.
-- A disabled provider or an older core without interactive support returns
-  `unsupported_setting` before CLI launch.
+- A disabled provider returns `unsupported_setting` before CLI launch.
 
 ### Retention
 
 - Interactive sessions are persistent by default.
 - Since 0.5.1, select `SessionRequest(session="ephemeral", ...)` to keep the
   conversation out of native session history.
-- An older core without this option refuses the request before launching a provider.
 - Ephemeral sessions require Claude Code 2.1.346 or newer, or Codex CLI 0.177.4 or
   newer.
 - The core returns `unsupported_setting` if the version is older or the banner is

@@ -29,8 +29,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import install_sidecar, read_observations, workspace_directory
-from agent_subprocess import Client, Prompt, RunRequest, Session, _core
+from _scenarios import install_sidecar, read_observations, workspace_directory, allowing
+from agent_subprocess import Client, Prompt, RunRequest, Session, _core, _client
+from agent_subprocess._core_check import Checked
 from test_sdk_conformance import HELLO, READY, with_run_id
 
 OBSERVATIONS = "core.observations.jsonl"
@@ -73,8 +74,11 @@ class LoopShutdownTest(unittest.TestCase):
         logger.setLevel(logging.DEBUG)
         self.addCleanup(logger.removeHandler, self.log)
 
-    def install(self, run_id: str, steps: list[dict]) -> None:
-        """The core's scenario; the transport starts it only once the loop runs."""
+    def install(self, run_id: str, steps: list[dict], *, asked: bool = True) -> None:
+        """The core's scenario; the transport starts it only once the loop runs.
+        A run's core is `asked` first; an operation built by hand here asks nothing."""
+        if asked:
+            steps = allowing({"steps": steps}, run_id)["steps"]
         scenario = {"stdin": "on_demand", "steps": with_run_id(steps, run_id)}
         install_sidecar(fake_core(), self.core, scenario, OBSERVATIONS)
 
@@ -105,20 +109,24 @@ class LoopShutdownTest(unittest.TestCase):
                 os.waitpid(self.log.pids[0], os.WNOHANG)
 
     def test_shutdown_right_after_a_result_waits_for_the_core_to_exit(self):
+        # `start` returns after the core allowed the run, so the scenario names the run first.
+        run_id = uuid.uuid4()
+        self.install(
+            run_id.hex,
+            [
+                HELLO,
+                {"read_stdin": {"lines": 1}},
+                {"emit": {"type": "finished", "result": READY}},
+                {"sleep_ms": 500},
+            ],
+        )
+
         async def main():
-            async with Client().start(self.request) as session:
+            with patch.object(_client.uuid, "uuid4", return_value=run_id):
                 # The core stays alive after `finished`, so `asyncio.run`
                 # cancels a lifecycle that still waits for the exit.
-                self.install(
-                    session.run_id,
-                    [
-                        HELLO,
-                        {"read_stdin": {"lines": 1}},
-                        {"emit": {"type": "finished", "result": READY}},
-                        {"sleep_ms": 500},
-                    ],
-                )
-                return await session.wait()
+                async with Client().start(self.request) as session:
+                    return await session.wait()
 
         result = self.run_to_shutdown(main)
         self.assertEqual((result.status, result.text), ("succeeded", "Ready."))
@@ -126,7 +134,9 @@ class LoopShutdownTest(unittest.TestCase):
 
     def test_shutdown_cancels_a_running_session_nobody_awaited_and_publishes_its_result(self):
         async def main():
-            session = Session(self.request, self.executable)
+            # A direct `Session` asks a core of its own before the scenario can name its run.
+            with patch.object(_client, "check_now", return_value=Checked(None, False)):
+                session = Session(self.request, self.executable)
             self.install(
                 session.run_id,
                 [
@@ -146,7 +156,9 @@ class LoopShutdownTest(unittest.TestCase):
 
     def test_shutdown_before_the_core_started_publishes_a_cancelled_result(self):
         async def main():
-            session = Session(self.request, self.executable)
+            # A direct `Session` asks a core of its own before the scenario can name its run.
+            with patch.object(_client, "check_now", return_value=Checked(None, False)):
+                session = Session(self.request, self.executable)
             self.install(session.run_id, [HELLO, {"read_stdin": {}}])
             return session
 
@@ -172,8 +184,9 @@ class LoopShutdownTest(unittest.TestCase):
                 {"emit": {"type": "finished", "result": result}},
                 {"wait_for_file": "release", "timeout_ms": 30000},
             ],
+            asked=False,
         )
-        operation = _core.RunOperation(run_id, self.request, self.executable)
+        operation = _core.RunOperation(run_id, self.request, self.executable, tags_fit=None)
 
         late_calls = []
 
@@ -266,8 +279,8 @@ class LoopShutdownTest(unittest.TestCase):
         Returns the core's process owner and the lifecycle task.
         """
         run_id = uuid.uuid4().hex
-        self.install(run_id, steps)
-        operation = _core.RunOperation(run_id, self.request, self.executable)
+        self.install(run_id, steps, asked=False)
+        operation = _core.RunOperation(run_id, self.request, self.executable, tags_fit=None)
         loop = asyncio.new_event_loop()
 
         async def start():
@@ -399,7 +412,7 @@ class CoreProcessTest(unittest.TestCase):
 
     def transport(self, core: Path, report=lambda *args, **kwargs: None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=READY_BOUND)
-        operation = _core.RunOperation("run-owner", request)
+        operation = _core.RunOperation("run-owner", request, tags_fit=None)
         return _core.CoreTransport(core, operation, lambda _: None, trace=types.SimpleNamespace(record=report))
 
     def run_owned(self, core: Path, kill: bool):

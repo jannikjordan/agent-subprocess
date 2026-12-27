@@ -177,6 +177,18 @@ def launches(root: Path, provider: str = "codex") -> list[dict]:
     return [entry for entry in observations(root, provider) if "argv" in entry]
 
 
+def checked_steps(run_id: str, control_lane: bool = False) -> list[dict]:
+    """What a fake core does before a run's request: read the check and allow it."""
+    answer = {"type": "checked", "id": run_id, "refusal": None, "control_lane": control_lane}
+    return [{"read_stdin": {"lines": 1}}, {"emit": answer}]
+
+
+def allowing(scenario: dict, run_id: str) -> dict:
+    """A run scenario whose core first allows the check, right after its hello."""
+    hello, *rest = scenario["steps"]
+    return {**scenario, "steps": [hello, *checked_steps(run_id), *rest]}
+
+
 def with_run_id(value, run_id: str):
     """The scenario with every `{run_id}` replaced, so the core can echo the SDK's ID."""
     if isinstance(value, str):

@@ -33,10 +33,11 @@ import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
-from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
+from _asking import evidence_off, own_rows, preflight
+from _run_fixture_rules import HOOK_PREFIX
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
+from _scenarios import ScopedCoreTestMixin, allowing, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -556,7 +557,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 async with self.case_directory() as root:
                     binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
                     case = exact_run_case(expected)
-                    scenario = with_run_id(case["core"]["scenario"], "fixture-run")
+                    scenario = with_run_id(allowing(case["core"]["scenario"], "fixture-run"), "fixture-run")
                     install_sidecar(fake_core(), binary, scenario, "core.jsonl")
                     with (
                         patch.object(_client, "CoreTransport", self.scoped_transport),
@@ -586,12 +587,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 steps = case["core"]["scenario"]["steps"]
                 steps.append({"wait_for_file": "release"})
                 binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
-                install_sidecar(fake_core(), binary, with_run_id(case["core"]["scenario"], "fixture-run"), "core.jsonl")
+                install_sidecar(fake_core(), binary, with_run_id(allowing(case["core"]["scenario"], "fixture-run"), "fixture-run"), "core.jsonl")
                 with (
                     patch.object(_client, "CoreTransport", start),
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
                     patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
-                    patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core=True)),
                 ):
                     request = RunRequest("codex", root, Prompt.text("Synthetic."), **exact_schema_fields(case["request"]))
                     result = await Client().run(request)
@@ -613,23 +613,19 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await transport.closed()
 
     async def test_exact_run_fixture_is_portable(self):
-        for host in ("linux", "win32"):
-            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+        for host in own_rows("darwin", "linux", "win32"):
+            with self.subTest(host=host):
                 await self.test_exact_run_preserves_wire_and_result()
 
     @needs_debug_core
     async def test_debug_fixture_evidence_is_portable(self):
         schema = {"type": "object", "properties": {"n": {"type": "integer"}},
                   "required": ["n"], "additionalProperties": False}
-        for host in ("linux", "win32"):
-            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
-                row = ("output_schema", "codex", host, "prompt_only", "ephemeral")
-                without_row = _run_rules._tables.RUN_EVIDENCE - {row}
-                with patch.object(_run_rules._tables, "RUN_EVIDENCE", without_row), self.assertRaises(RunSettingError):
-                    fixture_preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
-                for provider in PROVIDERS:
-                    await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
-                await self.test_reports_through_real_core()
+        with evidence_off("codex:output_schema"), self.assertRaises(RunSettingError):
+            preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
+        for provider in PROVIDERS:
+            await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
+        await self.test_reports_through_real_core()
 
     @needs_debug_core
     async def test_structured_vectors_through_real_core(self):
@@ -917,7 +913,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
         refused = False
-        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
+        with self.confined_discovery(setup):
             try:
                 events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
             except RunSettingError as error:

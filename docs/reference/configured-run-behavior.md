@@ -107,7 +107,7 @@ block.
 | `workspace_trusted=True` is missing | `invalid_request` [1] |
 | Provider and OS are not qualified | `unsupported_setting` [2] |
 | Policy is not qualified | `unsupported_setting` [3] |
-| Core lacks a required feature | `core_error` [4] |
+| Core is older than the SDK | `core_error` [4] |
 | Earlier SDK sends a bare `permissions="user_cli"` | `invalid_request` [5] |
 | Invalid event-window bounds or missing members | `invalid_request`, before the CLI starts |
 | Codex on Windows where `SystemDrive` does not name the Windows drive | `unsupported_setting` [6] |
@@ -124,11 +124,9 @@ block.
 to omit `approval_policy` and answer approvals with `events()` and `reply()`. The manual
 route still needs its own qualification.
 
-**[4]** The SDK refuses before it writes the request. Upgrade the SDK and bundled core together.
+**[4]** The SDK sends nothing. The message is:
 
-A missing policy feature gives the exact message:
-
-> The core does not support approval_policy. Upgrade the SDK and bundled core together.
+> The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.
 
 **[5]** This also applies when no schema, reports or deltas were requested.
 

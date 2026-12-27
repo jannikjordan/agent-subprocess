@@ -9,8 +9,6 @@ path or login.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-import math
-from types import MappingProxyType
 from pathlib import Path
 import re
 import sys
@@ -177,26 +175,6 @@ def native_tool_selection(value: object) -> tuple[str, ...]:
     return tuple(value)
 
 
-def native_artifact_dir(value: object, tools: tuple[str, ...]) -> str | None:
-    """Check the destination spelling without accessing the filesystem."""
-    from ._models import RunSettingError
-    from ._wire import WireError, _path_text
-
-    image = "image_generation" in tools
-    if value is None and not image:
-        return None
-    if image:
-        try:
-            path = _path_text(value, "artifact directory")
-        except WireError:
-            pass
-        else:
-            if path and "\0" not in path:
-                return path
-    raise RunSettingError("invalid_request", _NATIVE_MESSAGES["artifact_dir"],
-                          "invalid", "image_generation", _NATIVE_MESSAGES["artifact_remedy"])
-
-
 def native_tool_route(tool: str, provider: str, permissions: str, retention: str):
     """The (minimum version, live verified) facts of a route on this host."""
     key = (tool, provider, host_os(), "run", permissions, retention)
@@ -242,14 +220,6 @@ TURN_LIMIT_REMEDY = (
 TURN_LIMIT_UPGRADE = "Upgrade the SDK and bundled core together or omit max_turns."
 
 
-def validate_max_turns(value: object) -> None:
-    """Validate the positive integer range shared with the core."""
-    from ._models import RunSettingError
-
-    if type(value) is not int or not 1 <= value <= _tables.MAX_TURNS:
-        raise RunSettingError("invalid_request", f"max_turns must be an integer from 1 to {_tables.MAX_TURNS}.")
-
-
 def _refuse_app_settings(request):
     """Refuse settings of the app profile under any other one."""
     from ._models import RunSettingError
@@ -276,32 +246,6 @@ def _check_system_prompt(text):
             "invalid_request",
             "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
         )
-
-
-def app_tools_config(request):
-    """Validate the app profile before preparing its wire fields."""
-    from ._models import RunSettingError
-
-    if request.permissions != "app_tools":
-        _refuse_app_settings(request)
-        return None
-    if request.max_turns is not None:
-        validate_max_turns(request.max_turns)
-        raise RunSettingError(
-            "limit_unsupported", "Claude app_tools cannot be combined with max_turns.",
-            remedy=TURN_LIMIT_REMEDY,
-        )
-    if request.provider != "claude":
-        raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")
-    if (request.session != "ephemeral" or request.resume_session_id is not None
-            or request.native_tools != () or request.artifact_dir is not None
-            or request.workspace_trusted is not False or request.approval_policy is not None
-            or request.approval_timeout_seconds is not None or request.output_schema is not None
-            or request.reports is not None or request.answer_deltas is not False):
-        raise RunSettingError("unsupported_setting", "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.")
-    config = _app_tools_server_config(request.app_tools)
-    _check_system_prompt(request.system_prompt)
-    return config
 
 
 def session_launch_config(request):
@@ -410,163 +354,7 @@ def _app_native_tools(native):
     return native
 
 
-GUARD_REMEDY = "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent."
 IMAGE_REFUSAL = "Image input has no live-qualified route for this request."
-
-
-def snapshot_usage_guard(request):
-    """Validate and freeze thresholds at run entry."""
-    from ._models import RunSettingError
-
-    if type(request.on_unavailable) is not str or request.on_unavailable not in ("refuse", "allow"):
-        raise RunSettingError("invalid_request", "Choose refuse or allow for on_unavailable.")
-    thresholds = request.max_used_percent
-    if thresholds is None:
-        return request
-    error = RunSettingError("invalid_request", "Set each session or weekly usage threshold once, from 0 to 100.")
-    if not isinstance(thresholds, Mapping):
-        raise error
-    copied = {}
-    try:
-        for index, key in enumerate(thresholds):
-            if index >= 2 or type(key) is not str or key not in ("session", "weekly") or key in copied:
-                raise ValueError()
-            value = thresholds[key]
-            if type(value) not in (int, float) or not 0 <= value <= 100 or not math.isfinite(value):
-                raise ValueError()
-            copied[key] = float(value)
-    except Exception:
-        raise error from None
-    return replace(request, max_used_percent=MappingProxyType(copied) if copied else None)
-
-
-def admission_preflight(request) -> None:
-    """Check independent guard and image route selectors before provider work."""
-    from ._models import MAX_PROMPT_BYTES, Prompt, RunSettingError
-
-    images = request.prompt.images if isinstance(request.prompt, Prompt) else ()
-    if images:
-        prompt = request.prompt.content
-        try:
-            valid = isinstance(prompt, str) and prompt.strip() and "\0" not in prompt and len(prompt.encode()) <= MAX_PROMPT_BYTES
-        except UnicodeError:
-            valid = False
-        if not valid:
-            raise RunSettingError("invalid_request", "Supply nonempty UTF-8 prompt text within 1 MiB.")
-    if request.max_used_percent and not images and (
-        request.provider not in ("claude", "codex") or request.permissions != "prompt_only"
-        or request.session != "ephemeral" or request.resume_session_id is not None
-        or request.app_tools is not None or request.native_tools or request.max_turns is not None
-        or request.output_schema is not None or request.reports is not None or request.answer_deltas
-    ):
-        raise RunSettingError("limit_unsupported", "The usage guard is unavailable for this run.", remedy=GUARD_REMEDY)
-
-
-def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
-    """Refuse excluded S/T/D requests before allocating an operation or reading specs."""
-    from ._models import RunSettingError
-    from ._wire import WireError, _deadline, _provider, _working_directory
-
-    admission_preflight(request)
-    from ._models import Prompt
-    if isinstance(request.prompt, Prompt) and request.prompt.images:
-        # The core checks the complete envelope before refusing a route.
-        return
-    if app_tools_config(request) is not None:
-        return
-
-    features = tuple(name for name in FEATURES if (
-        request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
-    ))
-    tools = native_tool_selection(request.native_tools)
-    if request.max_turns is not None:
-        validate_max_turns(request.max_turns)
-        if request.permissions == "user_cli" and (failed := _configured_inputs_failure(request)):
-            raise RunSettingError(*failed)
-        if failed := selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas):
-            raise RunSettingError(*failed)
-        if type(request.workspace_trusted) is not bool:
-            raise RunSettingError("invalid_request", "Invalid workspace_trusted. Expected a boolean.")
-        native_artifact_dir(request.artifact_dir, tools)
-        try:
-            _deadline(request.deadline_seconds)
-            if request.approval_timeout_seconds is not None:
-                _deadline(request.approval_timeout_seconds)
-        except WireError as error:
-            raise RunSettingError(error.code, error.message) from None
-        if request.approval_policy is not None and (
-            type(request.approval_policy) is not str
-            or request.approval_policy not in _tables.APPROVAL_POLICY["values"]
-        ):
-            raise RunSettingError("invalid_request", _tables.APPROVAL_POLICY["invalid"])
-        mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
-                       "resume" if request.resume_session_id is not None else request.session, features)
-        if ((mode.provider, mode.os, mode.permissions, mode.retention)
-                != ("claude", "darwin", "workspace_read", "ephemeral")
-                or features or tools or request.artifact_dir is not None
-                or request.workspace_trusted or request.answer_deltas is not False
-                or request.approval_policy is not None or request.approval_timeout_seconds is not None
-                or not eligible("max_turns", mode)):
-            raise RunSettingError(
-                "limit_unsupported", "Native turn limits (max_turns) are unverified for this run.",
-                remedy=TURN_LIMIT_REMEDY,
-            )
-    if tools or request.artifact_dir is not None:
-        try:
-            _provider(request.provider)
-            _working_directory(request.cwd)
-            _deadline(request.deadline_seconds)
-        except WireError as error:
-            raise RunSettingError(error.code, error.message) from None
-        if type(request.permissions) is not str or request.permissions not in _tables.RUN_LABELS["permissions"]:
-            raise RunSettingError(*invalid_selector("permissions"))
-        configured = request.permissions == "user_cli"
-        resume = request.resume_session_id is not None
-        if not (tools and (configured or resume)):
-            native_artifact_dir(request.artifact_dir, tools)
-        for tool in tools:
-            failed = native_tool_failure(
-                request.provider, tool, configured=configured, resume=resume,
-                permissions=request.permissions, retention=request.session, composed=bool(features),
-            )
-            if failed:
-                raise RunSettingError(*failed)
-    if request.permissions == "user_cli":
-        failed = configured_failure(request)
-        if failed:
-            raise RunSettingError(*failed)
-        return
-    if not features and request.answer_deltas is False and request.approval_policy is None and request.approval_timeout_seconds is None:
-        return
-    try:
-        _provider(request.provider)
-        _working_directory(request.cwd)
-        _deadline(request.deadline_seconds)
-    except WireError as error:
-        raise RunSettingError(error.code, error.message) from None
-    failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
-    if failed:
-        raise RunSettingError(*failed)
-    if request.approval_policy is not None or request.approval_timeout_seconds is not None:
-        from ._approval_policy import check
-        if request.approval_timeout_seconds is not None:
-            try:
-                _deadline(request.approval_timeout_seconds)
-            except WireError:
-                raise RunSettingError("invalid_request", "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.") from None
-        failed = check(request.approval_policy, operation="run", provider=request.provider,
-                       mode="ask", retention="resume" if request.resume_session_id else request.session)
-        if failed:
-            raise RunSettingError(*failed)
-        if request.approval_policy is not None:
-            raise RunSettingError("unsupported_setting", _tables.CONFIGURED_RUN["policy_route"])
-        raise RunSettingError("unsupported_setting", "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.")
-    if failed is None:
-        mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
-                       "resume" if request.resume_session_id is not None else request.session, features)
-        failed = refusal(mode, eligible)
-    if failed:
-        raise RunSettingError(*failed)
 
 
 def freeze_facts(raw: dict) -> tuple:
@@ -1091,46 +879,3 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
 
 CONFIGURED_UNAVAILABLE = _tables.CONFIGURED_RUN["unavailable"]
-
-
-def _configured_inputs_failure(request):
-    from ._wire import WireError, _deadline, _provider, _working_directory
-    try:
-        _provider(request.provider)
-        _working_directory(request.cwd)
-        _deadline(request.deadline_seconds)
-    except WireError as error:
-        return error.code, error.message
-    if request.workspace_trusted is not True:
-        return "invalid_request", _tables.CONFIGURED_RUN["consent"]
-    if request.approval_timeout_seconds is not None:
-        try:
-            _deadline(request.approval_timeout_seconds)
-            if request.approval_timeout_seconds > 315360000:
-                raise ValueError()
-        except (WireError, ValueError):
-            return "invalid_request", _tables.CONFIGURED_RUN["timeout"]
-    return None
-
-
-def configured_failure(request):
-    """The configured manual route is distinct from clean feature evidence."""
-    if failed := _configured_inputs_failure(request):
-        return failed
-    if request.approval_policy is not None:
-        from ._approval_policy import check
-        failed = check(request.approval_policy, operation="run", provider=request.provider, mode="ask", retention=request.session)
-        if failed:
-            return failed
-    failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
-    if failed:
-        return failed
-    features = tuple(name for name in FEATURES if (request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None))
-    failed = refusal(RunMode(request.provider, host_os(), "user_cli", "resume" if request.resume_session_id else request.session, features))
-    if failed:
-        return failed
-    if request.session != "ephemeral" or request.resume_session_id is not None:
-        return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
-    if ("run_user_cli", request.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
-        return "unsupported_setting", CONFIGURED_UNAVAILABLE
-    return None

@@ -6,6 +6,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
+from _refused import refused_run
 from agent_subprocess import (
     Client,
     Prompt,
@@ -23,9 +25,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         client = Client()
         run = RunRequest("codex", ".", Prompt.text("Synthetic."), permissions="user_cli",
                          workspace_trusted=True, native_tools=["image_generation"])
-        with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
-            with self.assertRaises(RunSettingError) as run_error:
-                await client.run(run)
+        with refused_run(self) as executables, self.assertRaises(RunSettingError) as run_error:
+            await Client(executables=executables).run(run)
         session = SessionRequest(provider="codex", cwd=".", workspace_trusted=True,
                                  native_tools=["image_generation"])
         with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("session reached launch")):
@@ -43,9 +44,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         tools.clear()
         self.assertEqual(request.native_tools, ("web_search",))
 
-        with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
-            with self.assertRaises(RunSettingError) as refused:
-                await Client().run(request)
+        with refused_run(self) as executables, self.assertRaises(RunSettingError) as refused:
+            await Client(executables=executables).run(request)
         checks = {row.name: row for row in ProviderInfo("codex").feature_status(operation="run", session="persistent")}
         status = checks["web_search"]
         self.assertFalse(status.available)
@@ -74,9 +74,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(permissions=permissions):
                 request = RunRequest("codex", ".", Prompt.text("Never sent."),
                                      permissions=permissions, native_tools=["web_search"])
-                with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
-                    with self.assertRaises(RunSettingError) as refused:
-                        await Client().run(request)
+                with refused_run(self) as executables, self.assertRaises(RunSettingError) as refused:
+                    await Client(executables=executables).run(request)
                 error = refused.exception
                 self.assertEqual((error.code, error.tool, error.reason),
                                  ("unsupported_setting", "web_search", "unverified"))
@@ -88,7 +87,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         _, opt_ins = prepare_run("run", request, None)
         hello = json.dumps({
             "type": "hello", "protocol": 1, "core_version": "0.8.0",
-            "features": ["native_tools", "image_generation"],
+            "features": CURRENT,
         }).encode()
         path = Path.cwd() / "unique-published-dir" / "example.png"
         finished = json.dumps({
@@ -130,10 +129,10 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     def test_an_older_core_gets_no_image_request(self):
         with self.assertRaises(MissingCoreFeature) as refused:
             self._image_frames(["native_tools"], native_tools=["image_generation"], artifact_dir=Path.cwd())
-        self.assertEqual(refused.exception.tool, "image_generation")
+        self.assertEqual((refused.exception.code, refused.exception.message), ("core_error", OLDER_CORE))
 
     def test_the_image_limit_carries_its_reset_time(self):
-        frames = self._image_frames(["native_tools", "image_generation"],
+        frames = self._image_frames(CURRENT,
                                     native_tools=["image_generation"], artifact_dir=Path.cwd())
         error = frames.accept(self._failed(
             code="quota_exceeded", tool="image_generation", reason="image_limit", remedy="Wait.",
@@ -150,12 +149,12 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         )
         for request, error in unsolicited:
             with self.subTest(error=error, request=sorted(request)):
-                frames = self._image_frames(["native_tools", "image_generation"], **request)
+                frames = self._image_frames(CURRENT, **request)
                 with self.assertRaises(WireError):
                     frames.accept(self._failed(**error))
 
     def test_quota_tool_details_need_an_image_destination(self):
-        frames = self._image_frames(["native_tools", "image_generation"], native_tools=["web_search"])
+        frames = self._image_frames(CURRENT, native_tools=["web_search"])
         with self.assertRaises(WireError):
             frames.accept(self._failed(code="quota_exceeded", tool="image_generation",
                                        reason="image_limit", remedy="Wait."))

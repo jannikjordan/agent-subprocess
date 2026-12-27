@@ -22,6 +22,7 @@ from _binaries import fake_cli, fake_core
 from _process_fixture import RELEASE_BOUND
 from _scenarios import (
     ScopedCoreTestMixin,
+    allowing,
     ANSWER,
     READ_PROMPT,
     codex_scenario,
@@ -211,8 +212,7 @@ class RunValidationTest(_FakeCodexTest):
             ReportSpec((ReportType("ok", {"n": 1}),)),
             ReportSpec((ReportType(1, {"n": "integer"}),)),
         ):
-            with self.subTest(reports=reports), patch.object(_client, "preflight",
-                    lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
+            with self.subTest(reports=reports):
                 await self.assert_rejected(self.request(reports=reports))
 
     async def test_refused_reports_raise_before_any_launch(self):
@@ -311,7 +311,7 @@ class RunValidationTest(_FakeCodexTest):
                 {"emit": {"type": "finished", "result": READY}},
                 {"wait_for_file": release.name, "timeout_ms": 60000},
             ]
-            scenario = with_run_id({"stdin": "on_demand", "steps": steps}, operation.run_id)
+            scenario = with_run_id(allowing({"stdin": "on_demand", "steps": steps}, operation.run_id), operation.run_id)
             install_sidecar(fake, binary, scenario, "core.observations.jsonl")
             transport = _core.CoreTransport(binary, operation, sink, **options)
             return transport
@@ -364,6 +364,8 @@ class ClientValidationTest(_FakeCodexTest):
             "non-path argument": {"codex": (absolute, 3)},
             "NUL character": {"codex": absolute + "\0"},
             "not a command": {"codex": 5},
+            "no mapping": 1,
+            "pairs, not a mapping": [("codex", absolute)],
         }
         for name, executables in invalid.items():
             with self.subTest(executables=name):

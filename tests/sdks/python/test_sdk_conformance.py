@@ -44,7 +44,7 @@ import _public_worker
 from _binaries import FixtureMissing, fake_core
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import ProcessHandle
-from _repository import RUNNER, SDK_CASES
+from _repository import RUNNER, SDK_CASES, CORE_FEATURES, CURRENT
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, wait_until, with_run_id
 from _transport_clock import TransportClock
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, _core, _session_api, _wire
@@ -158,7 +158,8 @@ TRIGGER = {"deadline": "deadline", "cancel": "cancel_write", "stdin_close": "std
 CAUSE = {"cancelled": "interrupt", "timeout": "deadline", "core_error": "handshake_failed"}
 # The case outcomes of this process, per scope.
 OUTCOMES = {scope: _case_outcomes.Outcomes(f"{scope} SDK conformance") for scope in ("transport", "public")}
-HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0"}}
+HELLO = {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0",
+                  "features": CORE_FEATURES["release"]}}
 STARTED = {"type": "event", "run_id": "{run_id}", "provider": "codex", "sequence": 1, "kind": "started"}
 READY = {"run_id": "{run_id}", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
 
@@ -500,7 +501,7 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     def run_operation(self, run_id: str, deadline: float = RUN_DEADLINE, executable=None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
-        return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"))
+        return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"), tags_fit=None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -632,8 +633,8 @@ class _TransportCase(_CoreCase):
             **opt_in_fields(request),
         )
         if "opt_in" in request:
-            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]))
-        return _core.RunOperation(run_id, run, overrides[provider])
+            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]), tags_fit=None)
+        return _core.RunOperation(run_id, run, overrides[provider], tags_fit=None)
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
         if cancel is None:
@@ -1200,7 +1201,7 @@ class PublicFixtureTest(_PublicRunCase):
             "operation": "run", "requires": ["answer_deltas"],
             "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "answer_deltas": True},
             "core": {"scenario": {"stdin": "on_demand", "steps": [
-                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["answer_deltas"]}},
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": CURRENT}},
                 {"read_stdin": {"lines": 1}},
                 *[{"emit": {"type": "event", "run_id": "{run_id}", "provider": "claude",
                             "sequence": sequence, "kind": "answer_delta", "text": "."}}
@@ -1282,7 +1283,7 @@ class PublicFixtureTest(_PublicRunCase):
         scenario = {
             "stdin": "on_demand",
             "steps": [
-                {"emit": {**HELLO["emit"], "features": ["session"]}},
+                {"emit": {**HELLO["emit"], "features": CURRENT}},
                 {"read_stdin": {"lines": 1}},
                 {"emit": {"type": "finished", "result": READY}},
             ],
@@ -1290,7 +1291,7 @@ class PublicFixtureTest(_PublicRunCase):
         session, events, result = await self.run_public(request, scenario, {}, RUN_DEADLINE)
         self.assert_stream(session, request, events, result)
         wire = b"".join(bytes.fromhex(entry["hex"]) for entry in self.observed() if entry["event"] == "read")
-        self.assertEqual(strict_json(wire)["session"], "persistent")
+        self.assertEqual(strict_json(wire.splitlines(keepends=True)[-1])["session"], "persistent")
 
     async def test_a_session_that_never_settles_fails_within_the_bound_and_is_torn_down(self):
         # The regression: the transport settles, the session never publishes.
@@ -1900,7 +1901,7 @@ class CoreTransportTest(_CoreCase):
         ])
         trace = RunnerTrace(self.root, {"touch_on_sdk_abort": "aborted"})
         request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=RUN_DEADLINE)
-        operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"))
+        operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"), tags_fit=None)
         transport = self.start(core, operation, releases=["aborted"], trace=trace)
         self.assertTrue(await wait_for_path(self.root / "request-pending", REAP_BOUND))
         self.assertTrue(transport._request_pending)
@@ -2211,7 +2212,7 @@ class CoreTransportTest(_CoreCase):
 
     @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
     async def test_stdin_closed_by_the_core_still_arms_the_watchdog(self):
-        hello = '{"type":"hello","protocol":1,"core_version":"0.4.0"}'
+        hello = json.dumps(HELLO["emit"], separators=(",", ":"))
         endings = {"invalid frame": "printf '[]\\n'", "stdout EOF": "exec 1>&-"}
         for index, (name, ending) in enumerate(endings.items()):
             with self.subTest(name):
@@ -2258,7 +2259,7 @@ class CoreTransportTest(_CoreCase):
 
     @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
     async def test_a_cancel_after_the_core_closed_stdin_arms_the_watchdog(self):
-        hello = '{"type":"hello","protocol":1,"core_version":"0.4.0"}'
+        hello = json.dumps(HELLO["emit"], separators=(",", ":"))
         ready = self.root / "stdin-closed"
         core = self.root / "core"
         # It reads the request, closes stdin and keeps stdout open.
@@ -2300,7 +2301,7 @@ class CoreTransportTest(_CoreCase):
 
     @unittest.skipIf(os.name == "nt", "the core here is a POSIX shell script")
     async def test_a_lifecycle_cancelled_at_the_exit_wait_after_eof_keeps_the_core(self):
-        hello = '{"type":"hello","protocol":1,"core_version":"0.4.0"}'
+        hello = json.dumps(HELLO["emit"], separators=(",", ":"))
         release, core = self.root / "release", self.root / "core"
         # It reads the request, closes stdout and lives until released.
         core.write_text(

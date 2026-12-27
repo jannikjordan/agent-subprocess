@@ -34,17 +34,36 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable
 from contextvars import copy_context
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
-from ._auth import AuthEvent, AuthFrames, AuthOperation
-from ._models import AppToolsServers, Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
-from ._session_events import SessionFailure, SessionResult
-from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings, prepare_open_session
+from ._auth import AuthFrames, AuthOperation
+from ._core_operations import (
+    InventoryOperation,
+    Operation,
+    RequestFrame,
+    RunOperation,
+    SessionOperation,
+    SessionSink,
+    Sink,
+    _Prepared,
+    _StartupEnded,
+    _StartupFailure,
+    _StartupState,
+    _request_frame,
+    asks,
+    first_request,
+    prepare,
+    with_deadline,
+)
+from ._core_check import Checked, CheckStage
+from ._core_decide import _EXPIRED, _INTERNAL, _INTERRUPTED, Decision, Facts, Instant, _interrupted, decide
+from ._models import RunError, RunEvent
+from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings
 from ._trust import TrustOperation
 from ._install import WINDOWS_INSTALL, InstallOperation
 from ._update import UpdateOperation
@@ -57,10 +76,8 @@ from ._wire import (
     MAX_OUTBOUND_FRAME_BYTES,
     MissingCoreFeature,
     WireError,
-    encode_list_providers,
-    prepare_run,
 )
-from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
+from ._wire import _deadline
 
 if os.name == "nt":
     from asyncio import windows_utils
@@ -81,22 +98,7 @@ _NEW_GROUP = (
     if os.name == "nt"
     else {"start_new_session": True}
 )
-# The request is encoded once, before the core starts, with this stand-in for
-# the deadline. Its JSON text is as wide as the longest positive float, and the
-# remaining budget replaces it padded to the same width, so the frame size the
-# 8 MiB check saw is the size written. Inside a JSON string every quote is
-# escaped, so the key and number together occur only as the real member.
-_DEADLINE_TOKEN = 1.2345678901234567e300
-_DEADLINE_KEY = b'"deadline_seconds":'
-_TOKEN_TEXT = _DEADLINE_KEY + repr(_DEADLINE_TOKEN).encode()
-_INTERRUPTED = {
-    "cancelled": "The run was cancelled.",
-    "timeout": "The run exceeded its deadline.",
-}
 _HANDSHAKE_FAILED = "The core did not complete the protocol handshake."
-_EXITED = "The core exited without a result."
-_EXPIRED = "The core did not finish within the watchdog period."
-_INTERNAL = "The SDK failed while it handled the core."
 _LOG = logging.getLogger("agent_subprocess")
 # asyncio keeps only weak references to tasks; a lifecycle still serving a
 # core must not be collected while it waits.
@@ -158,386 +160,6 @@ def _runnable(core: Path) -> bool:
         return False
 
 
-@dataclass(frozen=True, slots=True)
-class RunOperation:
-    """One run: its frame, its inbound checks and its synthesized results."""
-
-    run_id: str
-    request: RunRequest
-    executable: object = None
-    startup_error: RunError | None = field(default=None, kw_only=True)
-
-    @property
-    def configured(self) -> bool:
-        """Only requests that reach the configured driver use its control lane."""
-        return (self.request.permissions == "user_cli" and not self.request.max_used_percent
-                and not (isinstance(self.request.prompt, Prompt) and self.request.prompt.images))
-
-    @property
-    def budget(self) -> object:
-        return self.request.deadline_seconds
-
-    def prepare(
-        self, seconds: float, host_cwd: str | OSError | None = None,
-    ) -> tuple[bytes, frozenset[str]]:
-        if self.startup_error is not None:
-            raise WireError(self.startup_error.code, self.startup_error.message)
-        request = replace(self.request, deadline_seconds=seconds)
-        return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
-
-    def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
-        return InboundFrames(
-            self.run_id, self.request.provider, opt_ins, self.request.reports,
-            thresholds=self.request.max_used_percent, on_unavailable=self.request.on_unavailable,
-        )
-
-    def failure(self, error: RunError) -> Finished:
-        status = _STATUS_OF_CODE.get(error.code, "failed")
-        return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
-
-
-def _host_relative(executable: object, host_cwd: str | OSError | None) -> object:
-    """Resolve a relative program against the host's directory, as before the core.
-
-    `Client` accepts only absolute programs; a session built directly may
-    still name one relative to the host process, which the core, whose
-    path checks are absolute-only, could not resolve. It is resolved when
-    the operation is prepared, against the directory in effect then. The
-    path is not required to exist: the core reports a missing one as
-    `cli_missing`. A value that is not a path is left for the wire to reject.
-    """
-    if executable is None:
-        return None
-    items = (
-        tuple(executable)
-        if isinstance(executable, Sequence) and not isinstance(executable, str)
-        else (executable,)
-    )
-    if not items:
-        return executable
-    try:
-        program = os.fspath(items[0])  # type: ignore[call-overload]
-    except Exception:  # __fspath__ is the caller's code, so anything can fail
-        return executable
-    if not isinstance(program, str) or not program or "\0" in program:
-        return executable
-    path = Path(program)
-    if not path.is_absolute():
-        if isinstance(host_cwd, OSError):
-            raise host_cwd
-        if host_cwd is not None:
-            path = Path(host_cwd) / path
-        try:
-            program = str(path.resolve())
-        except (OSError, RuntimeError):
-            program = os.path.abspath(path)
-    return (program, *items[1:])
-
-
-@dataclass(frozen=True, slots=True)
-class InventoryOperation:
-    """One provider inventory, always answered with the codex and claude entries."""
-
-    include_usage: bool
-    deadline_seconds: float
-    executables: Mapping | None = None
-    operation: str | None = None
-    include_models: bool = False
-
-    @property
-    def budget(self) -> object:
-        return self.deadline_seconds
-
-    def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models)
-
-    def inbound(self) -> InboundFrames:
-        features = {"auth"} if self.operation == "auth" else set()
-        if self.include_models:
-            features.add("model_catalog")
-        return InboundFrames(opt_ins=frozenset(features))
-
-    def failure(self, error: RunError) -> Finished:
-        usage = "unavailable" if self.include_usage is True else "not_requested"
-        return Finished(
-            tuple(ProviderInfo(name, usage_status=usage, error=error,
-                               model_catalog_error=error if self.include_models else None) for name in _PROVIDERS)
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SessionOperation:
-    """The session handshake and its distinct terminal result."""
-
-    session_ref: str
-    request: SessionRequest
-    executable: object = None
-
-    def frame(self) -> SessionOpenEncodings:
-        return prepare_open_session(self.session_ref, self.request, self.executable)
-
-    def inbound(self) -> SessionFrames:
-        return SessionFrames(
-            self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
-            ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
-            app_tools=self.request.permissions == "app_tools",
-            app_tools_multi_server=isinstance(self.request.app_tools, AppToolsServers),
-            app_tools_system_prompt=self.request.system_prompt is not None,
-        )
-
-    def failure(self, error: RunError) -> Finished:
-        status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
-        return Finished(SessionResult(
-            self.session_ref, self.request.provider, status,
-            SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy), None,
-        ))
-
-    @staticmethod
-    def finished(frame: dict[str, Any]) -> Finished:
-        record = frame["session"]
-        error = record["error"]
-        return Finished(SessionResult(
-            record["session_ref"], record["provider"], record["status"],
-            None if error is None else SessionFailure(**error), record["native_session_id"],
-            auth_source=record.get("auth_source"),
-        ))
-
-
-Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation
-Sink = Callable[[RunEvent | AuthEvent | Finished], None]
-SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
-
-
-class RequestFrame:
-    """The encoded request, with a fixed-width slot for the deadline.
-
-    All encoding and copying happens here, before the core starts; stamping
-    the remaining budget only overwrites the slot in place, so nothing slow
-    runs between the last clock check and the write.
-    """
-
-    __slots__ = ("data", "_slot", "opt_ins")
-
-    def __init__(self, frame: bytes, opt_ins: frozenset[str] = frozenset()):
-        self.opt_ins = opt_ins
-        if frame.count(_TOKEN_TEXT) != 1:  # the encoder's own layout, never the caller's data
-            raise AssertionError("The request frame does not hold one deadline.")
-        start = frame.index(_TOKEN_TEXT) + len(_DEADLINE_KEY)
-        self.data = bytearray(frame)
-        self._slot = slice(start, start + len(_TOKEN_TEXT) - len(_DEADLINE_KEY))
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-    def stamp(self, seconds: float) -> bytearray:
-        """The frame with `seconds` in the slot, padded to the same size."""
-        self.data[self._slot] = repr(seconds).encode().ljust(self._slot.stop - self._slot.start)
-        return self.data
-
-
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:
-    """Validate the budget and encode the request once, deadline left open.
-
-    Raises `WireError` (`invalid_request`) for anything that cannot be sent.
-    """
-    budget = _deadline(operation.budget)
-    return budget, _request_frame(operation)
-
-
-def _request_frame(
-    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
-) -> RequestFrame:
-    if isinstance(operation, RunOperation):
-        return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
-    return RequestFrame(operation.frame(_DEADLINE_TOKEN))
-
-
-def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
-    """A copy of `frame` stamped with `seconds`."""
-    return bytes(frame.stamp(seconds))
-
-
-# An instant is (loop time, observation number): events on one clock tick
-# keep the order the transport observed them in.
-Instant = tuple[float, int]
-# The scheduled deadline comes before every observation on its own tick.
-_DEADLINE_ORDER = -1
-_NEVER: Instant = (math.inf, 0)
-
-
-@dataclass(slots=True)
-class Facts:
-    """What happened to one operation, each at the instant it was observed.
-
-    The transport only records facts; `decide` alone turns them into an
-    outcome and a cleanup step, so every settle point applies the same rules.
-    """
-
-    deadline: float = math.inf
-    # "pending" until the launch ends, then "running" or "never".
-    process: str = "pending"
-    rejected: RunError | None = None
-    internal_at: Instant | None = None
-    cancelled_at: Instant | None = None
-    hello_at: Instant | None = None
-    # The first handshake failure (bad first frame, EOF before hello, launch).
-    handshake_error: tuple[Instant, str | RunError] | None = None
-    cancel_written_at: Instant | None = None
-    stdin_closed_at: Instant | None = None
-    close_started_at: Instant | None = None
-    exited_at: Instant | None = None
-    reader_paused: bool = False
-    reader_resumed_at: Instant | None = None
-    # Stdout ended or the SDK closed its read handle.
-    eof: bool = False
-    finished: Finished | None = None
-    # Why the core broke the protocol after the handshake.
-    problem: str | None = None
-    session_failure: RunError | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class Decision:
-    """The outcome for a set of facts at one instant, and what to do meanwhile.
-
-    The outcome counts only the first time it is not None; the cleanup
-    fields keep applying after that, until the core is reaped and its
-    stdout is closed.
-    """
-
-    outcome: RunError | Finished | None = None
-    at: str = ""
-    # The handshake succeeded.
-    greeted: bool = False
-    # The budget to send, if the request may be written now: what is left
-    # now, on the SDK's clock. The core counts it from the frame's receipt.
-    budget: float | None = None
-    # The handshake failed: kill the core once it is attached.
-    terminate: bool = False
-    # The code of the first handshake cause, which a `terminate` arm stands for.
-    cause: str | None = None
-    # The watchdog ran out: stop serving the core.
-    expire: bool = False
-    # (instant, trigger) of the one watchdog arm, once there is one.
-    armed: tuple[Instant, str] | None = None
-    deadline_passed: bool = False
-    # When the decision can next change by time alone.
-    wake: float | None = None
-
-
-def decide(facts: Facts, now: float, watchdog: float) -> Decision:
-    """Decide the operation's outcome and cleanup from `facts` as of `now`.
-
-    Pure. An elapsed deadline counts from the deadline instant, whether or
-    not its timer ran, and a watchdog counts from its first trigger's
-    instant, so a callback still queued behind a slow frame changes nothing.
-    Before the handshake the first of cancel, deadline and handshake failure
-    wins, the core is terminated and the watchdog arms at that instant; the
-    cause settles once no core runs. After it, the first of the deadline,
-    the cancel write, giving up stdin and the core's exit arms the watchdog,
-    and the operation settles at a validated `finished` or once stdout EOF
-    and the exit were both observed. The request may be written only before
-    the deadline, with the budget left at that instant.
-    Expiry settles as `core_error` and takes precedence; until stdout is
-    closed and the core reaped, the watchdog keeps running after any
-    settlement.
-    """
-    if facts.rejected is not None:
-        return Decision(facts.rejected, "request")
-    passed = now >= facts.deadline
-    deadline = (facts.deadline, _DEADLINE_ORDER) if passed else None
-    hello = facts.hello_at or _NEVER
-    causes = [
-        (at, error)
-        for at, error in (
-            (facts.cancelled_at, _interrupted("cancelled")),
-            (deadline, _interrupted("timeout")),
-            *_handshake_failure(facts),
-        )
-        if at is not None and at < hello
-    ]
-    first = min(causes, key=lambda cause: cause[0]) if causes else None
-    greeted = facts.hello_at is not None and first is None
-    started = facts.process != "never"
-    if greeted:
-        exit_arm = facts.exited_at
-        if facts.reader_paused:
-            exit_arm = None
-        elif exit_arm is not None and facts.reader_resumed_at is not None:
-            exit_arm = max(exit_arm, facts.reader_resumed_at)
-        triggers = (
-            (deadline, "deadline"),
-            (facts.cancel_written_at, "cancel"),
-            (facts.stdin_closed_at, "stdin_close"),
-            (facts.close_started_at, "close"),
-            (exit_arm, "core_exit"),
-        )
-    else:
-        triggers = (
-            (first[0] if first is not None and started else None, "terminate"),
-            (facts.stdin_closed_at, "stdin_close"),
-            (facts.exited_at, "core_exit"),
-        )
-    armed = min(((at, cause) for at, cause in triggers if at is not None), default=None)
-    expiry = None if armed is None else armed[0][0] + watchdog
-    expired = expiry is not None and now >= expiry
-    cleaned = not started or facts.exited_at is not None and facts.eof
-    outcome, at = _outcome(facts, first, greeted, expired, deadline)
-    wakes = [] if cleaned or expired or expiry is None else [expiry]
-    if outcome is None and not passed and math.isfinite(facts.deadline):
-        wakes.append(facts.deadline)
-    writable = greeted and outcome is None and not passed
-    return Decision(
-        outcome,
-        at,
-        greeted=greeted,
-        budget=facts.deadline - now if writable else None,
-        terminate=first is not None and started and facts.exited_at is None,
-        cause=None if first is None else first[1].code,
-        expire=expired,
-        armed=armed,
-        deadline_passed=passed,
-        wake=min(wakes, default=None),
-    )
-
-
-def _outcome(facts: Facts, first, greeted: bool, expired: bool, deadline) -> tuple:
-    """The outcome and where it settles, or (None, "") while it is still open."""
-    if expired:
-        return RunError("core_error", _EXPIRED), "expiry"
-    if facts.internal_at is not None:
-        return RunError("core_error", _INTERNAL), "internal"
-    if not greeted:
-        if first is not None and (facts.process == "never" or facts.exited_at is not None):
-            return first[1], "handshake"
-        return None, ""
-    if facts.finished is not None:
-        return facts.finished, "finished"
-    if facts.eof and facts.exited_at is not None:
-        if facts.session_failure is not None:
-            return facts.session_failure, "session_failure"
-        interruptions = [
-            (at, code)
-            for at, code in ((facts.cancelled_at, "cancelled"), (deadline, "timeout"))
-            if at is not None
-        ]
-        if interruptions:
-            return _interrupted(min(interruptions)[1]), "eof_and_exit"
-        return RunError("core_error", facts.problem or _EXITED), "eof_and_exit"
-    return None, ""
-
-
-def _interrupted(code: str) -> RunError:
-    return RunError(code, _INTERRUPTED[code])
-
-
-def _handshake_failure(facts: Facts) -> list[tuple[Instant, RunError]]:
-    if facts.handshake_error is None:
-        return []
-    at, message = facts.handshake_error
-    return [(at, message if isinstance(message, RunError) else RunError("core_error", message))]
-
-
 class _CorePipe(asyncio.Protocol):
     """Connects one of the core's pipes to its transport; stderr is dropped.
 
@@ -557,7 +179,7 @@ class _CorePipe(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         if self._fd == 1:
-            self._owner._stdout.feed_data(data)
+            self._owner._feed(data)
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._owner._on_pipe_closed(self._fd)
@@ -727,35 +349,6 @@ class _ExitWatch:
             self._queue = None
 
 
-class _StartupState(Enum):
-    PREPARING = auto()
-    SPAWNING = auto()
-    OFFERED = auto()
-    ATTACHING = auto()
-    ATTACHED = auto()
-    STOPPING = auto()
-    DONE = auto()
-
-
-class _StartupEnded(Exception):
-    """The owner expired the claim before the loop finished attaching pipes."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Prepared:
-    core: Path
-    request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
-
-
-@dataclass(frozen=True, slots=True)
-class _StartupFailure:
-    error: RunError
-    at: float
-    rejected: bool = False
-    internal: bool = False
-
-
 class _CoreProcess:
     """Prepare, start and supervise one child on its dedicated owner thread.
 
@@ -866,12 +459,7 @@ class _CoreProcess:
         # A startup cancelled before validation ran still owes the caller
         # its validation result, unless the watchdog has already released it.
         try:
-            request = (
-                operation.frame() if isinstance(operation, SessionOperation)
-                else _request_frame(operation, host_cwd)
-            )
-            inbound = (operation.inbound(request.opt_ins) if isinstance(operation, RunOperation)
-                       else operation.inbound())
+            request, inbound = first_request(operation, host_cwd)
         except WireError as error:
             return self._failure(error.run_error(), rejected=True)
 
@@ -1122,7 +710,7 @@ class _CoreProcess:
                 pass  # the descriptor is lost either way
 
 
-class CoreTransport:
+class CoreTransport(CheckStage):
     """One operation over one core process.
 
     Start it inside a running loop. `sink` receives each validated event and
@@ -1153,10 +741,11 @@ class CoreTransport:
         session_can_read: Callable[[], bool] | None = None,
         session_negotiate: Callable[[bool], None] | None = None,
         trace=None,
+        started: float | None = None,
     ):
         self._loop = asyncio.get_running_loop()
-        # The budget counts from the call, so startup and the handshake count.
-        self._started = self._loop.time()
+        # The budget counts from the call (or `started`), so startup and the handshake count.
+        self._started = self._loop.time() if started is None else started
         self._observations = itertools.count()
         self._core = core
         self._operation = operation
@@ -1195,6 +784,7 @@ class CoreTransport:
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
         self._inventory_hello: tuple[str, ...] = ()
+        self._init_check(asks(operation))
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
@@ -1349,7 +939,7 @@ class CoreTransport:
         self._evaluate()
         if self._settled.done() or self._expired or not self._greeted:
             return
-        if self._request_pending or self._stdin_closed():
+        if self._request_pending or self._holding or self._stdin_closed():
             # A cancel frame must not interleave with the unsent request,
             # and a closed stdin takes none: giving it up arms the watchdog.
             self._give_up_stdin()
@@ -1493,7 +1083,7 @@ class CoreTransport:
         Only a core that outlived its lifecycle needs this: the process handle
         and the facts that decide its cleanup are all that stay reachable.
         """
-        self._operation = self._request = None  # type: ignore[assignment]
+        self._operation = self._request = self._hello = None  # type: ignore[assignment]
         self._sink = lambda frame: None
         self._session_sink = self._session_can_read = None
         self._on_settled = None
@@ -1510,10 +1100,12 @@ class CoreTransport:
                 else _deadline(self._operation.budget)
             )
         except WireError as error:
-            self._facts.rejected = error.run_error()
-            self._facts.process = "never"
-            self._evaluate()
-            return False
+            if not asks(self._operation):
+                self._facts.rejected = error.run_error()
+                self._facts.process = "never"
+                self._evaluate()
+                return False
+            budget = self._undated_check()
         self._facts.deadline = self._started + budget
         if self._expired or self._evaluate().expire:
             return False
@@ -1523,6 +1115,7 @@ class CoreTransport:
                 host_cwd = os.getcwd()  # a later chdir must not change relative launcher resolution
             except OSError as error:
                 host_cwd = error.with_traceback(None)  # only relative launchers need it
+        self._host_cwd = host_cwd
         self._startup = _CoreProcess(self, host_cwd)
         self._evaluate()
         if self._expired:
@@ -1788,6 +1381,13 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
+        if self._holding:
+            self._ask(hello, budget)
+            return
+        self._write_request(hello, budget)
+
+    def _write_request(self, hello: Hello, budget: float) -> None:
+        """Add what the hello allows to the request frame and write it."""
         if isinstance(self._operation, RunOperation):
             assert isinstance(self._inbound, InboundFrames)
             for feature, select in (("run_usage", self._inbound.select_run_usage),
@@ -1796,14 +1396,14 @@ class CoreTransport:
                     if not self._opt_in([feature], "run"):
                         return
                     select()
-        if isinstance(self._operation, RunOperation) and self._operation.configured:
+        if isinstance(self._operation, RunOperation) and self._lane:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
             if enabled:
                 from ._protocol_tables import EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES
                 import json
                 self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
-                if len(self._request) > 8 * 1024 * 1024:
+                if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:
                     self.session_failed(WireError("invalid_request", "The run request is too large."))
                     return
             self._inbound.select_credit(enabled)
@@ -1827,6 +1427,7 @@ class CoreTransport:
             if self._session_negotiate is not None:
                 self._session_negotiate(enabled)
             self._opening_hello = hello
+        self._unsent = False  # before the write: one that raises may have delivered the request
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished
@@ -1943,7 +1544,11 @@ class CoreTransport:
         if frame is None:
             return
         if isinstance(frame, Hello):
+            self._hello_line = bytes(line)
             self._on_hello(frame)
+            return
+        if isinstance(frame, Checked):
+            self._on_checked(frame, line)
             return
         if isinstance(frame, dict):
             if frame["type"] != "finished":
@@ -1953,14 +1558,7 @@ class CoreTransport:
                     await self._session_sink(frame, len(line) + 1)
                 return
             frame = self._operation.finished(frame)
-        if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
-                and isinstance(self._operation, RunOperation) and self._operation.configured):
-            assert self._session_sink is not None
-            self._evaluate()
-            if not self._settled.done():
-                await self._session_sink({"type":"event", "session_ref":frame.run_id,
-                    "provider":frame.provider, "sequence":frame.sequence, "turn_id":None,
-                    "kind":frame.kind, "data":{"text":frame.text}}, len(line) + 1)
+        if await self._routed_delta(frame, len(line) + 1):
             return
         if not isinstance(frame, Finished):
             # Validation may have crossed the deadline or the watchdog.
@@ -1981,19 +1579,13 @@ class CoreTransport:
             for entry in frame.result:
                 object.__setattr__(entry, "_hello_features", self._inventory_hello)
                 object.__setattr__(entry, "_requested_operation", self._operation.operation)
-        self._facts.finished = frame
-        self._evaluate()
-        if self._settled.done() and self._settled.result() is frame:
-            # The result is final; stdin goes, and the watchdog guards the rest.
-            self._give_up_stdin()
-            self._evaluate()
-            self._sink(frame)
+        self._conclude(frame)
 
     def _frame_error(self, error: WireError) -> None:
         if not self._greeted:
             cause = (
                 error.run_error()
-                if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
+                if isinstance(error, MissingCoreFeature)
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)
@@ -2023,17 +1615,15 @@ class CoreTransport:
             return decision
         if self._trace is not None:
             self._tell(decision)
-        if decision.deadline_passed and self._request_pending:
+        if decision.deadline_passed and self._request_pending or self._unwanted(decision):
             # A request still crossing the pipe is out of time: the core sees
             # a truncated frame and exits, and EOF and exit settle `timed_out`.
             self._give_up_stdin()
         if decision.expire and not self._expired:
             self._expired = True
             self._abandon()
-            # A killed core is still served until its exit confirms the kill;
-            # a core left running, or one the OS refused to kill, is left to
-            # its `_CoreProcess` now.
-            killed = _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation) and self._kill("expiry")
+            # A killed core is served until it exits, else left to its `_CoreProcess`. Without a request it has no CLI.
+            killed = (self._unsent or _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation)) and self._kill("expiry")
             if not killed and not self._released.done():
                 self._released.set_result(None)
         if decision.terminate:

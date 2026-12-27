@@ -23,7 +23,7 @@ from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
 from test_conformance import (
     CONFINE_HOOK, FIXTURE_ACCOUNTS, FIXTURE_SESSION_ID, HOOK_PREFIX,
-    fixture_preflight, report_scenario, report_spec,
+    report_scenario, report_spec,
 )
 
 MARKER = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'
@@ -332,7 +332,7 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
             request = RunRequest(provider, workspace, Prompt.text("Report the synthetic milestone."),
                                  deadline_seconds=20, reports=SPEC)
             reports = []
-            with patch.dict(os.environ, hooks), patch.object(_client, "preflight", fixture_preflight):
+            with patch.dict(os.environ, hooks):
                 async with Client(executables={provider: tuple(executable)}).start(request) as session:
                     async for event in session.events():
                         if event.kind == "report":

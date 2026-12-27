@@ -96,6 +96,35 @@ fn a_refusal_names_every_field_and_the_control_lane() {
 }
 
 #[test]
+fn a_launcher_beside_the_selection_changes_no_answer_and_is_not_opened() {
+    let root = TempDir::new("check-launcher");
+    let secret = "/synthetic-secret/launcher";
+    for settings in [json!({}), json!({"permissions": "user_cli"}), json!({"max_turns": 3})] {
+        let answers = [None, Some(json!([secret, "argument"]))].map(|launcher| {
+            let mut request = check(settings.clone());
+            if let Some(launcher) = launcher {
+                request["executable"] = launcher;
+            }
+            let mut core = start(&root);
+            core.send(&request);
+            core.close_stdin();
+            let answer = frame(&core);
+            assert_eq!(exit_code(&mut core), Some(0), "{settings}");
+            answer
+        });
+        assert_eq!(answers[0], answers[1], "{settings}");
+        assert!(!answers[1].to_string().contains("synthetic-secret"));
+    }
+    let mut chat = check_chat(json!({}));
+    chat["executable"] = json!([secret]);
+    let mut core = start(&root);
+    core.send(&chat);
+    core.close_stdin();
+    assert_eq!(frame(&core)["refusal"], Value::Null);
+    assert_eq!(exit_code(&mut core), Some(0));
+}
+
+#[test]
 fn only_one_request_of_the_same_id_may_follow() {
     let root = TempDir::new("check-follow");
     for next in [
@@ -111,6 +140,13 @@ fn only_one_request_of_the_same_id_may_follow() {
         assert_eq!(exit_code(&mut core), Some(2), "{next}");
     }
     assert_no_cli_started(&root);
+}
+
+/// A readable check but for this launcher.
+fn with_launcher(launcher: Value) -> String {
+    let mut request = check(json!({}));
+    request["executable"] = launcher;
+    request.to_string()
 }
 
 #[test]
@@ -135,6 +171,11 @@ fn a_check_the_core_cannot_read_completely_is_no_check() {
         run_setting.to_string(),
         bad_id.to_string(),
         check(json!({"sudo": true})).to_string(),
+        with_launcher(json!("cli")),
+        with_launcher(json!([])),
+        with_launcher(json!([""])),
+        with_launcher(json!(["cli", 1])),
+        with_launcher(json!(null)),
         check(json!({"model": {"$other": 1}})).to_string(),
         check(json!({"model": {"$text": "m", "extra": 1}})).to_string(),
         check(json!({"cwd": {"$path": "w", "images": true}})).to_string(),

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
 from agent_subprocess import Client, Prompt, ProviderInfo, RunRequest
 from _binaries import real_core
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, observations
@@ -36,11 +37,11 @@ class ModelCatalogTests(unittest.TestCase):
         reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
         with self.assertRaises(MissingCoreFeature) as raised:
             reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": []}))
-        self.assertEqual(raised.exception.code, "model_catalog_unavailable")
+        self.assertEqual((raised.exception.code, raised.exception.message), ("core_error", OLDER_CORE))
 
     def test_inventory_decodes_ids_and_selectors(self):
         reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
-        reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": ["model_catalog"]}))
+        reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": CURRENT}))
         base = dict(executable=None, version=None, compatible=True, auth_status="signed_in", plan=None,
                     limits=[], usage_status="not_requested", error=None)
         codex, claude = reader.accept(line({"type": "finished", "providers": [

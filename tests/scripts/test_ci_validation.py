@@ -34,11 +34,12 @@ def sync_pr(sha=MAIN, *, merged=False, base="dev", draft=False):
 class InventoryTest(unittest.TestCase):
     def test_inventory_covers_every_required_leg(self):
         main = ci.required_jobs("main", False)
-        self.assertEqual(len(main), 17)
+        self.assertEqual(len(main), 20)
         self.assertEqual(len(set(main)), len(main))
         self.assertEqual(ci.required_jobs("dev", True), main)
         dev = ci.required_jobs("dev", False)
-        self.assertEqual(len(dev), 6)
+        self.assertEqual(len(dev), 9)
+        self.assertIn("Core tests (windows-2025)", dev)
         self.assertIn("Fixtures (ubuntu-24.04, Python 3.11)", dev)
         self.assertIn("Fixtures (macos-26, Python 3.15)", dev)
         self.assertIn("Build artifacts / Smoke (aarch64-pc-windows-msvc)", main)
@@ -56,6 +57,32 @@ class InventoryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing, ambiguous or unsuccessful"):
                 ci.verify_inventory(inventory, ci.required_jobs("main", False))
 
+    def test_a_core_job_that_did_not_pass_blocks_both_bases(self):
+        env = dict(SYNC_HEAD="", NODE="false", DOTNET="false", PACKAGING="false",
+                   CANDIDATE="success", CORE="success", FIXTURES="success", CLASSIFY="success")
+        for base, artifacts in (("dev", "skipped"), ("main", "success")):
+            jobs = [{"name": name, "conclusion": "success"} for name in ci.required_jobs(base, False)]
+            core = [job for job in jobs if job["name"].startswith("Core tests (")]
+            self.assertEqual(len(core), 3)
+            with (patch.dict(os.environ, {**env, "ARTIFACTS": artifacts}, clear=True),
+                  patch.object(ci, "verify_pr_head")):
+                with patch.object(ci, "paged", return_value=jobs):
+                    ci.verify_ci(REPO, 17, base, MAIN, 77)
+                for result in ("skipped", "failure", "cancelled", ""):
+                    with self.subTest(base=base, needs=result), patch.dict(os.environ, CORE=result):
+                        with self.assertRaisesRegex(ValueError, "Required dependency core did not pass"):
+                            ci.verify_ci(REPO, 17, base, MAIN, 77)
+                for job in core:
+                    others = [item for item in jobs if item is not job]
+                    for conclusion in (None, "skipped", "failure", "cancelled", "missing"):
+                        inventory = others if conclusion == "missing" else [
+                            *others, {**job, "conclusion": conclusion},
+                        ]
+                        with (self.subTest(base=base, job=job["name"], conclusion=conclusion),
+                              patch.object(ci, "paged", return_value=inventory)):
+                            with self.assertRaisesRegex(ValueError, "Required job missing.*Core tests"):
+                                ci.verify_ci(REPO, 17, base, MAIN, 77)
+
     def test_stale_dispatch_is_rejected_before_fetching_ci_evidence(self):
         with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=OLDER):
             with patch.object(ci, "api") as api:
@@ -65,7 +92,7 @@ class InventoryTest(unittest.TestCase):
 
     def test_rejects_a_pr_that_changes_during_inventory_validation(self):
         env = dict(SYNC_HEAD="", NODE="false", DOTNET="false", PACKAGING="false",
-                   CANDIDATE="success", FIXTURES="success", CLASSIFY="success", ARTIFACTS="skipped")
+                   CANDIDATE="success", CORE="success", FIXTURES="success", CLASSIFY="success", ARTIFACTS="skipped")
         jobs = [{"name": name, "conclusion": "success"} for name in ci.required_jobs("dev", False)]
         live = {"state": "open", "base": {"ref": "dev"}, "head": {"sha": MAIN}}
         with (patch.dict(os.environ, env, clear=True), patch.object(ci, "paged", return_value=jobs),
@@ -75,7 +102,7 @@ class InventoryTest(unittest.TestCase):
 
     def test_sync_inventory_requires_packaging_even_with_negative_classification(self):
         env = dict(SYNC_HEAD=CHILD, NODE="false", DOTNET="false", PACKAGING="false",
-                   CANDIDATE="success", FIXTURES="success", CLASSIFY="success", ARTIFACTS="skipped")
+                   CANDIDATE="success", CORE="success", FIXTURES="success", CLASSIFY="success", ARTIFACTS="skipped")
         offline = [{"name": name, "conclusion": "success"} for name in ci.required_jobs("dev", False)]
         with (patch.dict(os.environ, env), patch.object(ci, "verify_pr_head"),
               patch.object(ci, "paged", return_value=offline)):
@@ -262,6 +289,18 @@ class BotPullRequestWorkflowTest(unittest.TestCase):
             'puts JSON.generate(Psych.safe_load(File.read(ARGV[0])))',
             str(workflow),
         ], text=True))
+
+    def test_the_verdict_waits_for_the_required_core_jobs(self):
+        jobs = self.workflow["jobs"]
+        core, verdict = jobs["core"], jobs["verdict"]
+        self.assertEqual(core["needs"], "candidate")
+        self.assertNotIn("if", core)
+        self.assertEqual(
+            [core["name"].replace("${{ matrix.os }}", runner) for runner in core["strategy"]["matrix"]["os"]],
+            [name for name in ci.required_jobs("dev", False) if name.startswith("Core tests")],
+        )
+        self.assertIn("core", verdict["needs"])
+        self.assertEqual(verdict["steps"][-1]["env"]["CORE"], "${{ needs.core.result }}")
 
     def test_pr_events_cannot_cancel_dispatches(self):
         concurrency = self.workflow["concurrency"]

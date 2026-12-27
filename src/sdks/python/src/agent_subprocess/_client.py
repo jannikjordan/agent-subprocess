@@ -8,6 +8,8 @@ cleanup belong to the core.
 """
 
 import asyncio
+import contextlib
+import time
 import uuid
 from dataclasses import replace
 from collections import deque
@@ -18,7 +20,9 @@ from typing import Literal
 
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
-from ._run_rules import preflight, session_launch_config, snapshot_usage_guard
+from ._run_tags import _RunTags, _snapshot_tags
+from ._run_rules import session_launch_config
+from ._run_check import check_frame_of, check_now, raise_refusal, refusal_result
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -48,62 +52,14 @@ def _public_run_control(frame: dict) -> RunEvent | SessionEvent:
     return public_event(frame)
 
 
-class _RunTags(Mapping[str, str]):
-    # Keep this a plain mapping so asdict delegates to the detached copy.
-    __slots__ = ("_entries",)
+class _NoCore:
+    """Stands for the transport of a run that ended before any core was started for it."""
 
-    def __init__(self, entries: tuple[tuple[str, str], ...]):
-        if hasattr(self, "_entries"):
-            raise AttributeError("Run tags are immutable.")
-        object.__setattr__(self, "_entries", entries)
+    def cancel(self) -> None:
+        pass
 
-    def __setattr__(self, name, value):
-        raise AttributeError("Run tags are immutable.")
-
-    def __delattr__(self, name):
-        raise AttributeError("Run tags are immutable.")
-
-    def __iter__(self):
-        return (key for key, _ in self._entries)
-
-    def __len__(self):
-        return len(self._entries)
-
-    def __getitem__(self, key):
-        for name, value in self._entries:
-            if key == name:
-                return value
-        raise KeyError(key)
-
-    def __reduce__(self):
-        return type(self), (self._entries,)
-
-    def __deepcopy__(self, memo):
-        return dict(self._entries)
-
-
-def _snapshot_tags(tags: Mapping[str, str] | None) -> _RunTags | None:
-    if tags is None:
-        return None
-    if not isinstance(tags, Mapping):
-        raise ValueError()
-    entries = {}
-    total = 0
-    for index, key in enumerate(tags):
-        if index == 16 or type(key) is not str or not 1 <= len(key) <= 64:
-            raise ValueError()
-        key_bytes = len(key.encode("utf-8"))
-        if key_bytes > 64 or key in entries:
-            raise ValueError()
-        value = tags[key]
-        if type(value) is not str or len(value) > 256:
-            raise ValueError()
-        value_bytes = len(value.encode("utf-8"))
-        total += key_bytes + value_bytes
-        if value_bytes > 256 or total > 2048:
-            raise ValueError()
-        entries[key] = value
-    return _RunTags(tuple(entries.items()))
+    def session_progress(self) -> None:
+        pass
 
 
 class Session:
@@ -115,8 +71,8 @@ class Session:
         executable: str | tuple[str, ...] | None,
         *,
         _core: CoreLocation | None = None,
+        _ask_first: bool = True,
     ):
-        request = snapshot_usage_guard(request)
         prompt = request.prompt
         if isinstance(prompt, Prompt):
             try:
@@ -124,14 +80,10 @@ class Session:
             except (TypeError, ValueError, AttributeError):
                 raise RunSettingError("invalid_request", "The prompt or image attachments are invalid.") from None
             request = replace(request, prompt=prompt)
-        startup_error = None
         try:
-            self._tags = _snapshot_tags(request.tags)
+            self._tags, tags_fit = _snapshot_tags(request.tags), True
         except Exception:
-            self._tags = None
-            startup_error = RunError("invalid_request", "Run tags must be a mapping of up to 16 UTF-8 string pairs within the size limits.")
-        if startup_error is None:
-            preflight(request)
+            self._tags, tags_fit = None, False
         # A client passes its captured selection, including the bundled default.
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
@@ -143,8 +95,6 @@ class Session:
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
-        operation = RunOperation(self.run_id, replace(request, tags=None), executable, startup_error=startup_error)
-        self._configured = operation.configured
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._approvals: set[str] = set()
@@ -158,16 +108,59 @@ class Session:
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
+        operation = RunOperation(self.run_id, request, executable, tags_fit=tags_fit)
+        # A client awaits the answer of the run's own core instead.
+        answer = started = None
+        if _ask_first:
+            # One deadline covers the settings, this check and the run.
+            started, since = asyncio.get_running_loop().time(), time.monotonic()
+            answer = check_frame_of(operation)
+            if not isinstance(answer, RunError):
+                answer = check_now(core, self.run_id, answer, request.deadline_seconds, since)
+        self._lane = False
+        if isinstance(answer, RunError):
+            self._settle(operation.failure(answer))
+            return
+        raise_refusal(answer)
+        if refused := refusal_result(answer):
+            self._settle(operation.failure(refused))
+            return
+        self._lane = answer is not None and answer.control_lane
         self._receipts = None
         self._transport = CoreTransport(
-            core,
-            operation,
-            self._on_frame,
-            on_settled=self._publish,
-            **({"session_sink": self._on_control, "session_negotiate": self._negotiate} if self._configured else {}),
+            core, operation, self._on_frame, on_settled=self._publish,
+            session_sink=self._on_control, session_negotiate=self._negotiate, started=started,
         )
-        if self._configured:
-            self._receipts = _ReceiptDispatcher(self._transport)
+        self._receipts = _ReceiptDispatcher(self._transport)
+
+    def _settle(self, finished: Finished) -> None:
+        """End a run that never gets a core of its own: the result and its event."""
+        self._transport, self._receipts = _NoCore(), None
+        self._publish(finished)
+
+    async def _asked(self) -> None:
+        """Wait for the core's answer, and raise if it refuses the run so. A
+        caller cancelled meanwhile gets no handle, only its cancellation back."""
+        try:
+            await self._transport.checked()
+        except asyncio.CancelledError:
+            self._transport.cancel()
+            # The transport settles on its own, within the watchdog, and
+            # publishes the result as it does.
+            settled = asyncio.ensure_future(self._transport.result())
+            while not settled.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(settled)
+            raise
+        answer = self._transport.answer
+        if answer is None:
+            return  # the run settled without an answer
+        try:
+            raise_refusal(answer)
+        except Exception:
+            await self._transport.let_go()
+            raise
+        self._lane = answer.control_lane
 
     def _negotiate(self, credited: bool) -> None:
         if credited:
@@ -181,7 +174,7 @@ class Session:
         return replace(await self._reply(request_id, decision, message, answers, next_mode), tags=self._tags)
 
     async def _reply(self, request_id, decision, message=None, answers=None, next_mode=None):
-        if not self._configured or self._result.done():
+        if not self._lane or self._result.done():
             raise SessionError(SessionFailure("session_closing", "The run is closing or has closed."))
         command_id = uuid.uuid4().hex
         try:
@@ -372,7 +365,12 @@ class Client:
 
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
         self._executables = {}
-        for provider, executable in (executables or {}).items():
+        refusal = "Use a trusted codex or claude command with an absolute executable path."
+        try:
+            overrides = [(provider, executable) for provider, executable in (executables or {}).items()]
+        except Exception:  # the caller's object; its own text stays out
+            raise ValueError(refusal) from None
+        for provider, executable in overrides:
             argv = executable if isinstance(executable, tuple) else (executable,)
             if (
                 provider not in _protocol_tables.PROVIDERS
@@ -382,9 +380,7 @@ class Client:
                 )
                 or not Path(argv[0]).is_absolute()
             ):
-                raise ValueError(
-                    "Use a trusted codex or claude command with an absolute executable path."
-                )
+                raise ValueError(refusal)
             self._executables[provider] = tuple(map(str, argv))
         self._core = configured_core()
 
@@ -543,7 +539,8 @@ class Client:
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:
         """Start one run and clean it up when leaving the context."""
-        session = Session(request, self._executables.get(request.provider), _core=self._core)
+        session = Session(request, self._executables.get(request.provider), _core=self._core, _ask_first=False)
+        await session._asked()
         try:
             yield session
         finally:

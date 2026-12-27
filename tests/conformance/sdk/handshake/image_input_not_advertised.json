@@ -54,7 +54,7 @@
     "result": {
       "status": "failed",
       "error": {
-        "code": "unsupported_input"
+        "code": "core_error"
       },
       "text": null
     },

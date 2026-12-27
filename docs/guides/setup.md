@@ -49,8 +49,6 @@ Python-side file loading uses the application's own permissions.
 3. Show provider and `installer.source` before asking for confirmation.
 4. After confirmation, call `await client.install_cli(provider)` on a supported host.
 
-Older cores may omit installer availability.
-
 | Host | Installation |
 | --- | --- |
 | Linux x86-64, macOS arm64, Windows | Official installer as worker's OS user |

@@ -20,7 +20,7 @@ from ._session_events import (
     public_event,
 )
 from ._session_queue import SessionQueue, CreditedSessionQueue
-from ._session_wire import check_permission_modes, encode_command, mode_acknowledgement
+from ._session_wire import encode_command, mode_acknowledgement
 from ._wire import Finished, WireError, _bad_frame
 
 _CLOSING = SessionFailure("session_closing", "The session is closing or has closed.")
@@ -190,7 +190,6 @@ class AssistantSession:
         self._policy_tasks: set[asyncio.Task] = set()
         self._ref = uuid4().hex
         self._provider = request.provider
-        self._features: tuple[str, ...] = ()
         self._queue = SessionQueue(self._ref, self._provider)
         self._available = asyncio.Event()
         self._consumer = False
@@ -211,13 +210,11 @@ class AssistantSession:
 
     async def _open(self) -> None:
         try:
-            hello = await self._transport.session_opened()
+            await self._transport.session_opened()
         except asyncio.CancelledError:
             self._transport.cancel()
             await self._transport.result()
             raise
-        if hello is not None:
-            self._features = hello.features
 
     async def events(self) -> AsyncIterator[SessionEvent]:
         """Read the session stream through its one terminal event."""
@@ -343,8 +340,6 @@ class AssistantSession:
         command_id = uuid4().hex
         try:
             frame = encode_command(kind, command_id, **data)
-            if kind == "set_mode":
-                check_permission_modes(data["approval_mode"], self._features)
         except WireError as error:
             raise SessionError(SessionFailure(error.code, error.message)) from None
         return self._require_result(await self._submit(command_id, frame))

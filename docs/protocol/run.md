@@ -56,6 +56,8 @@ SDK writes it ([`check`](../../src/protocol/schema/check.schema.json),
 - `refusal` is null or has every field. `raise_as` tells an SDK whether to raise a
   setting error (`setting`), a session error (`session`, chats only) or to report a
   failed result (`result`).
+- An optional `executable` beside `selection` is the launcher of the request to come,
+  shaped as in `run`. It is no setting, and only debug test seams read it.
 - `control_lane` tells whether the run takes approvals and session commands. It is
   false for a chat.
 - The answer says nothing about what needs the payload, the machine or a CLI. The
