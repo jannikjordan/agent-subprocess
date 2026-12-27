@@ -70,6 +70,17 @@ fn native_tool_route(
     })
 }
 
+/// The minimum version and live status of a route the table names.
+pub(crate) fn native_tool_facts(
+    tool: &str,
+    provider: &str,
+    platform: &str,
+    permissions: &str,
+    retention: &str,
+) -> Option<(Option<[u32; 3]>, bool)> {
+    native_tool_route(tool, provider, platform, permissions, retention).map(|row| (row.6, row.7))
+}
+
 /// The oldest CLI version of a route that names one.
 pub(crate) fn native_tool_minimum(tool: &str, provider: &str, platform: &str) -> Option<[u32; 3]> {
     native_tool_route(tool, provider, platform, "prompt_only", "ephemeral")?.6

@@ -351,7 +351,7 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 mod claude;
 mod codex;
 
-fn minimum(provider: Provider) -> [u32; 3] {
+pub(crate) fn minimum(provider: Provider) -> [u32; 3] {
     match provider {
         Provider::Claude => [2, 1, 351],
         Provider::Codex => [0, 178, 0],

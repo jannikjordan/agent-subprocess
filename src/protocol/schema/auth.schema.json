@@ -53,6 +53,14 @@
       ]
     }
   },
+  "x-auth-status": {
+    "request": "Request an auth inventory for this candidate.",
+    "cli_too_old": "Upgrade the CLI or select a compatible executable.",
+    "check_failed": "Verify the CLI installation and its authentication status.",
+    "unsupported": "Select an installation that supports the requested auth operation.",
+    "gui_unavailable": "GUI sign-in is unavailable.",
+    "terminal_remedy": "Run `claude auth login` once in a terminal on this host, then try again."
+  },
   "$defs": {
     "action": {
       "enum": [

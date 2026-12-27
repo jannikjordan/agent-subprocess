@@ -113,8 +113,11 @@ pub(crate) fn cleanup_failed() -> Failure {
     )
 }
 
+/// The text of a request no image route takes, also as `feature_status` says it.
+pub(crate) const NO_ROUTE: &str = "Image input has no live-qualified route for this request.";
+
 pub(crate) fn unsupported() -> Failure {
-    refused("Image input has no live-qualified route for this request.")
+    refused(NO_ROUTE)
 }
 
 /// The CLI cannot take these images, and the prompt was not sent.

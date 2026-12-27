@@ -213,3 +213,30 @@ pub(super) fn minimum_failure(
         ),
     )
 }
+
+/// Exactly `X.Y.Z` without zero padding and with components of at most nine
+/// digits, as an inventory states a minimum.
+pub(crate) fn is_release_triplet(text: &str) -> bool {
+    release_numbers(text).is_some_and(|(_, digits, zero)| !zero && digits <= 9)
+}
+
+/// The release a version banner names, with either provider's decoration or
+/// none. No prerelease, build data or zero padding.
+pub(crate) fn banner_release(banner: &str) -> Option<[u32; 3]> {
+    let banner = banner.strip_prefix("codex-cli ").unwrap_or(banner);
+    let banner = banner.strip_suffix(" (Claude Code)").unwrap_or(banner);
+    release_numbers(banner).and_then(|(numbers, _, zero)| (!zero).then_some(numbers))
+}
+
+/// Whether the provider's banner, build data allowed, is older than `minimum`.
+pub(crate) fn release_banner_below(provider: Provider, banner: &str, minimum: &str) -> bool {
+    let Some((minimum, ..)) = release_numbers(minimum) else {
+        return false;
+    };
+    parse_cli_version(provider, banner).is_some_and(|version| {
+        version.suffix != Some('-')
+            && !version.has_leading_zero
+            && version.max_component_digits <= 9
+            && version.numbers < minimum
+    })
+}

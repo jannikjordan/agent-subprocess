@@ -184,8 +184,15 @@ async fn dispatch(
     stop: Stop,
 ) -> i32 {
     let mut first = frames.recv().await.unwrap_or(Inbound::Eof);
+    if let Inbound::Status(status) = first {
+        // One question, then only the end of input. The answer is written first.
+        writer.answer(status.answer());
+        let ended = matches!(frames.recv().await, None | Some(Inbound::Eof));
+        writer.close();
+        return if ended { 0 } else { INVALID_FRAME_EXIT };
+    }
     if let Inbound::Check(check) = first {
-        writer.checked(check.answer());
+        writer.answer(check.answer());
         // Then nothing, or the run or chat that was asked about.
         first = frames.recv().await.unwrap_or(Inbound::Eof);
         // Anything else ends the core, after the answer it already gave.

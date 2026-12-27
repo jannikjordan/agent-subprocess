@@ -64,6 +64,57 @@ pub(crate) const CHAT_APP_SHAPE: &str = "A Claude app_tools session has to be fr
 pub(crate) const CHAT_APP_NATIVE_TOOLS: &str = "A Claude app_tools session offers only app tools. Omit native_tools.";
 pub(crate) const CHAT_MODE_UNOFFERED: &str = "The provider does not offer the requested approval mode.";
 pub(crate) const CHAT_ACKNOWLEDGEMENT_REQUIRED: &str = "Full access requires an explicit acknowledgement on this request.";
+pub(crate) const STATUS_APP_PROVIDER: &str = "The app_tools profile requires a Claude {route}.";
+pub(crate) const STATUS_APP_SHAPE: &str = "Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.";
+pub(crate) const STATUS_APP_WORKER: &str = "Upgrade the SDK and bundled core together for {bit} support.";
+pub(crate) const STATUS_APP_INVENTORY: &str = "Request a provider inventory with operation=\"{operation}\".";
+pub(crate) const STATUS_APP_MULTI_SERVER: &str = "Named app servers require permissions=\"app_tools\".";
+pub(crate) const STATUS_APP_SYSTEM_PROMPT: &str = "A system prompt requires permissions=\"app_tools\".";
+pub(crate) const STATUS_TURN_UPGRADE: &str = "Upgrade the SDK and bundled core together or omit max_turns.";
+pub(crate) const STATUS_ALIAS_ROUTE: &str = "Codex family selectors require a compatible configured ephemeral run.";
+pub(crate) const STATUS_USAGE_COMBINATION: &str = "Run usage evidence covers default options for the selected profile and retention.";
+pub(crate) const STATUS_WORKSPACE_READ_OS: &str = "workspace_read requires a verified macOS worker. Use permissions=\"prompt_only\".";
+pub(crate) const STATUS_CHAT_FEATURE: &str = "This feature is unavailable for run. Use operation=\"interactive\" for chat features.";
+pub(crate) const STATUS_TURN_USAGE_UPGRADE: &str = "Upgrade the SDK and bundled core together for turn usage.";
+pub(crate) const STATUS_TURN_USAGE_UNVERIFIED: &str = "Turn usage has no live evidence for this route.";
+pub(crate) const STATUS_POLICY_UPGRADE: &str = "The core does not support approval_policy. Upgrade the SDK and bundled core together.";
+pub(crate) const STATUS_WORKER_BIT: &str = "{label} {feature} needs a worker advertising {bit}. Upgrade the SDK and bundled core together.";
+pub(crate) const STATUS_NOT_PROBED: &str = "{label} {operation} surface was not probed. Call list_providers(operation=\"{operation}\") and query the returned inventory.";
+pub(crate) const STATUS_MISSING_EVIDENCE: &str = "Use a worker with verified {features} for {label} {profile} and {keep}.";
+pub(crate) const STATUS_SESSION_UNVERIFIED: &str = "Use a worker with verified session support.";
+pub(crate) const STATUS_CLI_MISSING: &str = "Install {label} CLI or select it with Client(executables=...).";
+pub(crate) const STATUS_NATIVE_MAX_TURNS: &str = "Native tools have no verified max_turns route.";
+pub(crate) const STATUS_NATIVE_ROUTE_MISSING: &str = "The worker did not report this native tool route.";
+pub(crate) const STATUS_NATIVE_MINIMUM: &str = "This native tool requires {label} CLI {version} or newer.";
+pub(crate) const STATUS_NATIVE_PENDING: &str = "Requestable. Live verification is pending.";
+pub(crate) const STATUS_MODEL_UPGRADE: &str = "Upgrade the SDK and bundled core together.";
+pub(crate) const STATUS_MODEL_INCLUDE: &str = "Request run inventory with include_models=True.";
+pub(crate) const STATUS_ALIAS_SHAPE: &str = "Codex family selectors require a configured ephemeral run.";
+pub(crate) const STATUS_ALIAS_INVENTORY: &str = "Request run inventory for a compatible configured Codex CLI.";
+pub(crate) const STATUS_IMAGE_WINDOWS: &str = "Windows trigger delivery has no verified quota deadline bound.";
+pub(crate) const STATUS_IMAGE_UPGRADE: &str = "Upgrade the SDK and bundled core together for {name}.";
+pub(crate) const STATUS_IMAGE_INVENTORY: &str = "Request provider inventory with operation=\"run\".";
+pub(crate) const STATUS_GUARD_MINIMUM: &str = "The usage guard requires {label} CLI {version} or newer.";
+pub(crate) const STATUS_GUARD_UNVERIFIED: &str = "The usage guard has no live verification for this provider and system.";
+pub(crate) const STATUS_IMAGE_MINIMUM: &str = "Image input requires {label} CLI {version} or newer.";
+pub(crate) const STATUS_GUARD_PARTIAL: &str = "Only the {window} window is live-verified.";
+pub(crate) const STATUS_TEMPLATE_MINIMUM: &str = "Template images require {label} CLI {version} or newer.";
+pub(crate) const STATUS_TEMPLATE_PENDING: &str = "Requestable. Templates with image generation have no live test.";
+pub(crate) const STATUS_ADMISSION_COMBINATION: &str = "This combination has no verified admission route.";
+pub(crate) const STATUS_REPORTS_CODEX: &str = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch.";
+pub(crate) const AUTH_STATUS_REQUEST: &str = "Request an auth inventory for this candidate.";
+pub(crate) const AUTH_STATUS_CLI_TOO_OLD: &str = "Upgrade the CLI or select a compatible executable.";
+pub(crate) const AUTH_STATUS_CHECK_FAILED: &str = "Verify the CLI installation and its authentication status.";
+pub(crate) const AUTH_STATUS_UNSUPPORTED: &str = "Select an installation that supports the requested auth operation.";
+pub(crate) const AUTH_STATUS_GUI_UNAVAILABLE: &str = "GUI sign-in is unavailable.";
+pub(crate) const AUTH_STATUS_TERMINAL_REMEDY: &str = "Run `claude auth login` once in a terminal on this host, then try again.";
+pub(crate) const DISCOVERY_FEATURES: &[&str] = &["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt"];
+pub(crate) const AUTH_FEATURES: &[&str] = &["auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out"];
+pub(crate) const ERROR_CODES: &[&str] = &["cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy"];
+pub(crate) const RUN_ERROR_CODES: &[&str] = &["cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"];
+pub(crate) const APPROVAL_MODES: &[&str] = &["ask", "accept_edits", "plan", "auto_review", "full_access"];
+pub(crate) const APP_TOOLS_NATIVE: &[&str] = &["Read", "Grep", "Glob"];
+pub(crate) const NATIVE_WORKER: &str = "The core does not support native_tools. Upgrade the SDK and bundled core together.";
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
@@ -103,7 +154,7 @@ pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("usage_headroom_with_images", "claude", "linux", "prompt_only", "ephemeral", "", None),
     ("usage_headroom_with_images", "claude", "win32", "prompt_only", "ephemeral", "", None),
 ];
-pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[("web_search", &["codex", "claude"]), ("web_fetch", &["claude"]), ("image_generation", &["codex"]), ("sub_agents", &["codex", "claude"]), ("codex_browser_use", &[]), ("codex_computer_use", &[]), ("codex_memories", &[]), ("codex_view_image", &[])];
+pub(crate) const NATIVE_TOOLS: &[(&str, &[&str])] = &[("web_search", &["codex", "claude"]), ("web_fetch", &["claude"]), ("image_generation", &["codex"]), ("sub_agents", &["codex", "claude"]), ("codex_browser_use", &[]), ("codex_computer_use", &[]), ("codex_memories", &[]), ("codex_view_image", &[])];
 pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral", None, false), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral", None, false), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral", None, false), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral", None, false), ("image_generation", "codex", "darwin", "run", "prompt_only", "ephemeral", Some([0, 180, 0]), true), ("image_generation", "codex", "linux", "run", "prompt_only", "ephemeral", Some([0, 180, 0]), true), ("image_generation", "codex", "win32", "run", "prompt_only", "ephemeral", Some([0, 180, 0]), true)];
 pub(super) const NATIVE_INVALID: &str = "native_tools must contain distinct registered tool names.";
 pub(super) const NATIVE_CONFIGURED: &str = "native_tools is unavailable with permissions=\"user_cli\".";
@@ -112,7 +163,7 @@ pub(super) const NATIVE_UNMAPPED: &str = "The provider has no qualified mapping 
 pub(super) const NATIVE_DEFERRED: &str = "This native tool is deferred pending reach and usage qualification.";
 pub(super) const NATIVE_CODEX_SEARCH_UNAVAILABLE: &str = "Restricted Codex web search requires a way to verify that the local exec tool is absent.";
 pub(super) const NATIVE_UNVERIFIED: &str = "This native tool or its requested combination is unavailable on this route.";
-pub(super) const NATIVE_REMEDY: &str = "Omit native_tools or use a worker with verified support for the requested tool and route.";
+pub(crate) const NATIVE_REMEDY: &str = "Omit native_tools or use a worker with verified support for the requested tool and route.";
 pub(super) const NATIVE_CONFIGURED_REMEDY: &str = "Omit native_tools for a configured run or interactive user_cli session.";
 pub(super) const NATIVE_RESUME_REMEDY: &str = "Omit native_tools or start a fresh run.";
 pub(super) const NATIVE_ARTIFACT_DIR: &str = "Provide a nonempty artifact_dir only when native_tools includes image_generation.";
@@ -236,7 +287,7 @@ pub(super) const RETENTION: &str = "ephemeral";
 pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "workspace_trusted=False", "session=\"ephemeral\"", "omit resume_session_id"];
 pub(super) const ALTERNATIVE: &str = "For {feature}, use {settings}, omit approval_policy, omit approval_timeout_seconds.";
 pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.";
-pub(super) const RUN_USAGE_FEATURES: &[&str] = &["run_usage", "live_usage"];
+pub(crate) const RUN_USAGE_FEATURES: &[&str] = &["run_usage", "live_usage"];
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
     ("output_schema", "claude", "darwin", "prompt_only", "persistent"),

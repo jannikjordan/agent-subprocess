@@ -4,11 +4,13 @@ mod check;
 mod inventory;
 mod run;
 mod session;
+mod status;
 
 pub use check::CheckFrame;
 pub use inventory::InventoryFrame;
 pub(crate) use run::REMOVED_ATTESTATION;
 pub use run::RunFrame;
+pub use status::StatusFrame;
 #[cfg(test)]
 pub(in crate::wire) use run::run_selector_failure;
 pub(in crate::wire) use session::parse_session_frame;
@@ -21,6 +23,7 @@ use inventory::{INVENTORY, parse_inventory};
 use run::parse_run_frame;
 use serde_json::{Map, Value};
 use session::SESSION_IDENTITY;
+use status::parse_status_frame;
 pub(in crate::wire) use session::OPEN_SESSION;
 
 /// Run identity echoed in every event frame.
@@ -34,6 +37,7 @@ pub struct RunIdentity {
 #[derive(Debug)]
 pub enum Inbound {
     Check(CheckFrame),
+    Status(StatusFrame),
     Run(RunFrame),
     Inventory(InventoryFrame),
     Auth(
@@ -135,6 +139,7 @@ pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> 
                 })
         }
         (Some("check"), true) => parse_check_frame(text),
+        (Some("feature_status"), true) => parse_status_frame(text),
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
