@@ -25,7 +25,8 @@ pub(crate) fn auth_gui_containment_available() -> bool {
     sys::orphan_adoption_available()
 }
 
-pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.";
+pub(crate) const AUTH_VERIFICATION_UNSAFE: &str =
+    crate::rules::run_rules::table::AUTH_MESSAGE_AUTH_CLEANUP_UNSAFE;
 
 pub(crate) enum AuthProgress<'a> {
     Quiet,
@@ -179,7 +180,7 @@ pub(crate) async fn run_auth_command(
     if restoration.is_err() {
         return Err(Failure::new(
             "auth_flow_failed",
-            "The caller's terminal settings could not be restored.",
+            crate::rules::run_rules::table::AUTH_MESSAGE_TERMINAL_RESTORE,
         )
         .into());
     }

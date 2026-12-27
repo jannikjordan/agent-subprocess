@@ -46,11 +46,11 @@
       "allOf": [
         {
           "if": {"properties": {"provider": {"const": "codex"}}},
-          "then": {"properties": {"setup_url": {"const": "https://developers.openai.com/codex/cli/"}}}
+          "then": {"properties": {"setup_url": {"$ref": "install-cli.schema.json#/$defs/codex_setup"}}}
         },
         {
           "if": {"properties": {"provider": {"const": "claude"}}},
-          "then": {"properties": {"setup_url": {"const": "https://code.claude.com/docs/en/setup"}}}
+          "then": {"properties": {"setup_url": {"$ref": "install-cli.schema.json#/$defs/claude_setup"}}}
         }
       ],
       "oneOf": [

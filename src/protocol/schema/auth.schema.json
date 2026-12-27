@@ -61,6 +61,45 @@
     "gui_unavailable": "GUI sign-in is unavailable.",
     "terminal_remedy": "Run `claude auth login` once in a terminal on this host, then try again."
   },
+  "x-auth-messages": {
+    "auth_busy": "Another operation is changing this provider's credentials.",
+    "auth_check_failed": "Verify Claude Code's authentication status and try again.",
+    "auth_cleanup_unsafe": "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.",
+    "auth_device_disabled": "Enable device code authorization for Codex in ChatGPT Settings > Security.",
+    "auth_flow_failed": "The authentication operation could not be verified. Check the CLI and try again.",
+    "auth_port_conflict": "Codex's browser callback port is in use.",
+    "auth_superseded": "The Codex account changed before sign-in completed.",
+    "bad_frame": "The core sent an invalid authentication frame.",
+    "browser_sign_in": "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.",
+    "cancelled": "The authentication operation was cancelled.",
+    "cli_too_old": "Upgrade Claude Code or select a compatible executable.",
+    "core_error": "The core could not complete authentication.",
+    "invalid_request": "The authentication request is invalid.",
+    "subscription_required": "Sign in with an eligible Claude subscription.",
+    "terminal_restore": "The caller's terminal settings could not be restored.",
+    "timeout": "The authentication operation exceeded its deadline.",
+    "unsupported_setting": "This authentication route, CLI or credential store is unsupported."
+  },
+  "x-auth-caller-terminal": {
+    "routes": [["claude", "terminal"]],
+    "no_windows_console": "Terminal sign-in needs an existing Windows console."
+  },
+  "x-auth-device-timeout-hint": "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
+  "x-auth-timeout-hints": [
+    ["codex", "device", "x-auth-device-timeout-hint"],
+    ["claude", "gui", "x-auth-status/terminal_remedy"]
+  ],
+  "x-auth-logout": {
+    "external_owner": "Codex logout failed because the App Server host owns the configured authentication.",
+    "rejected": "The Codex App Server rejected the logout request (JSON-RPC error -32600).",
+    "keyring_delete": "Codex logout failed to delete auth from the keyring.",
+    "encrypted_delete": "Codex logout failed to delete auth from encrypted storage.",
+    "keyring_load": "Codex logout failed to load auth from the keyring.",
+    "encrypted_load": "Codex logout failed to load auth from encrypted storage.",
+    "parse": "Codex logout failed to parse stored authentication.",
+    "denied": "Codex logout was denied access to the authentication store.",
+    "failed": "The Codex App Server could not complete logout (JSON-RPC error -32603)."
+  },
   "$defs": {
     "action": {
       "enum": [

@@ -75,7 +75,18 @@
           "properties": {
             "url": {
               "type": "string",
-              "maxLength": 4096
+              "maxLength": 4096,
+              "x-address": {
+                "prefix": "https://auth.openai.com/oauth/authorize?",
+                "redirect_uris": [
+                  "http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback",
+                  "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"
+                ],
+                "key_punctuation": "_",
+                "value_punctuation": "-._~+",
+                "refused": "#\\",
+                "refused_escaped": "%#\\"
+              }
             }
           }
         }
@@ -101,7 +112,9 @@
             },
             "code": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9-]{4,32}$"
+              "minLength": 4,
+              "maxLength": 32,
+              "pattern": "^[A-Za-z0-9-]*(?![\\s\\S])"
             }
           }
         }

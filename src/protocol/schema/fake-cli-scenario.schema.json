@@ -373,6 +373,11 @@
         },
         "chunk_bytes": {
           "$ref": "#/$defs/chunk_bytes"
+        },
+        "confirm": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Create this file once the text is written and flushed."
         }
       }
     },
@@ -417,6 +422,11 @@
         },
         "chunk_bytes": {
           "$ref": "#/$defs/chunk_bytes"
+        },
+        "confirm": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Create this file once the text is written and flushed."
         }
       }
     },

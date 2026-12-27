@@ -86,14 +86,14 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
         // A raw chunk can contain both a newline and the start of the next
         // frame. Both need to reach the pipe in the same write.
         match crate::stdio::unbuffered_stdout() {
-            Ok(inner) => write_text(&mut Stdout::new(inner), step, text)?,
+            Ok(inner) => write_text(base, &mut Stdout::new(inner), step, text)?,
             Err(error) => {
                 note_failure(error);
                 None
             }
         }
     } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
-        write_text(&mut io::stderr(), step, text)?
+        write_text(base, &mut io::stderr(), step, text)?
     } else if let Some(millis) = count(step, "sleep_ms")? {
         thread::sleep(Duration::from_millis(millis));
         None
@@ -173,9 +173,20 @@ fn write_json_line(
     Ok(None)
 }
 
-fn write_text(output: &mut impl Write, step: &Map<String, Value>, text: &str) -> StepResult {
+/// Write raw text. The file `confirm` names appears only once all of it is
+/// written and flushed, so a test can tell that the reader got it.
+fn write_text(
+    base: &Path,
+    output: &mut impl Write,
+    step: &Map<String, Value>,
+    text: &str,
+) -> StepResult {
     let text = repeated(text, repeat_of(step)?)?;
-    write_bytes(output, text.as_bytes(), chunk_of(step)?);
+    if write_bytes(output, text.as_bytes(), chunk_of(step)?)
+        && let Some(name) = step.get("confirm").and_then(Value::as_str)
+    {
+        touch(base, name)?;
+    }
     Ok(None)
 }
 
@@ -360,4 +371,44 @@ pub fn spawn_grandchild(base: &Path, steps: &Value) -> Result<(), String> {
         .spawn()
         .map(drop)
         .map_err(|error| format!("spawn grandchild: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A reader that is gone: every write or every flush fails.
+    struct Broken {
+        writes: bool,
+    }
+
+    impl Write for Broken {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.writes {
+                Ok(data.len())
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn only_a_written_and_flushed_text_is_confirmed() {
+        let base = std::env::temp_dir().join(format!("steps-confirm-{}", process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let step = json!({ "confirm": "sent" });
+        let step = step.as_object().unwrap();
+        for writes in [false, true] {
+            write_text(&base, &mut Broken { writes }, step, "secret").unwrap();
+            assert!(!base.join("sent").exists(), "writes: {writes}");
+        }
+        write_text(&base, &mut Vec::new(), step, "secret").unwrap();
+        assert!(base.join("sent").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

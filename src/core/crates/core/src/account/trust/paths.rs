@@ -16,11 +16,18 @@ use std::{
 };
 use tokio::time::Instant;
 
+/// An absolute path without control or bidirectional characters.
+pub(super) fn shown(path: &Path) -> bool {
+    path.is_absolute()
+        && path.to_str().is_some_and(|text| {
+            !text.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+}
+
 pub(super) fn spelling(path: &Path) -> Result<()> {
     let text = path.to_str().ok_or(UNSAFE)?;
-    if !path.is_absolute() || path.parent().is_none()
+    if !shown(path) || path.parent().is_none()
         || !path.components().map(|p| p.as_os_str()).collect::<PathBuf>().as_os_str().eq(path.as_os_str())
-        || text.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
     {
         return Err(UNSAFE);
     }
