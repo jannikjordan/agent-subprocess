@@ -633,16 +633,13 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
     if std::env::var_os(CHILD).is_none() {
         // The native writer claim must use the confined root, including on Windows.
         let root = TemporaryDirectory::for_test();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "run_schema_tests::codex_schema_resume_checks_parent_and_nested_help_separately",
-            ])
-            .env(CHILD, "1")
-            .env(crate::base::hooks::CONFINE, root.path())
-            .output()
-            .unwrap();
-        crate::child_test::assert_ran_one_test(&output);
+        crate::child_test::run_in_child(
+            "run_schema_tests::codex_schema_resume_checks_parent_and_nested_help_separately",
+            &[
+                (CHILD, "1".as_ref()),
+                (crate::base::hooks::CONFINE, root.path().as_os_str()),
+            ],
+        );
         return;
     }
     let provider = Provider::Codex;

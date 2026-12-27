@@ -489,9 +489,8 @@ mod tests {
             let path = binary.with_file_name("claude.exe.scenario.json");
             let mut scenario: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             scenario["agents"] = json!({"result": []});
-            // Sign-in trusts only the store of this process, which a fresh system lacks.
-            let host: Vec<_> = std::env::vars_os().collect();
-            let store = Provider::Claude.store(&host, &std::env::current_dir().unwrap()).unwrap();
+            // Sign-in trusts only the store it was started with.
+            let store = std::env::var("CLAUDE_CONFIG_DIR").unwrap();
             scenario["account"]["result"]["configDirectory"] = json!(store);
             std::fs::write(path, scenario.to_string()).unwrap();
             return binary;
@@ -552,6 +551,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_settlement_offers_nothing() {
+        const CHILD: &str = "AGENT_SUBPROCESS_TEST_SETTLEMENT";
+        if std::env::var_os(CHILD).is_none() {
+            // Sign-in reads the provider homes, which a fresh system lacks.
+            let home = platform::TemporaryDirectory::for_test();
+            let [claude, codex] = [".claude", ".codex"].map(|name| home.path().join(name));
+            for store in [&claude, &codex] {
+                platform::create_private_directory(store).unwrap();
+            }
+            let home = home.path().as_os_str();
+            crate::child_test::run_in_child(
+                "run::operation::tests::a_failed_settlement_offers_nothing",
+                &[
+                    (CHILD, "1".as_ref()),
+                    ("HOME", home),
+                    ("USERPROFILE", home),
+                    ("CLAUDE_CONFIG_DIR", claude.as_os_str()),
+                    ("CODEX_HOME", codex.as_os_str()),
+                ],
+            );
+            return;
+        }
         crate::system::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         for provider in [Provider::Claude, Provider::Codex] {
@@ -2859,18 +2879,13 @@ mod schema_tests {
         let Some(gate) = crate::base::hooks::exit_gate_directory("run") else {
             // The debug hook reads the environment. Isolate it from other tests.
             let gate = platform::TemporaryDirectory::for_test();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "run::operation::schema_tests::timely_validation_survives_late_provider_drain_once",
-                ])
-                .env(
+            crate::child_test::run_in_child(
+                "run::operation::schema_tests::timely_validation_survives_late_provider_drain_once",
+                &[(
                     crate::base::hooks::EXIT_GATE,
-                    format!("run:{}", gate.path().display()),
-                )
-                .output()
-                .unwrap();
-            crate::child_test::assert_ran_one_test(&output);
+                    format!("run:{}", gate.path().display()).as_ref(),
+                )],
+            );
             return;
         };
         tokio::runtime::Builder::new_current_thread()
@@ -2963,12 +2978,13 @@ mod schema_tests {
     fn assert_run_rejects_incomplete_drain(test: &str, capped: bool) {
         let Some(gate) = crate::base::hooks::exit_gate_directory("run") else {
             let gate = platform::TemporaryDirectory::for_test();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test])
-                .env(crate::base::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
-                .output()
-                .unwrap();
-            crate::child_test::assert_ran_one_test(&output);
+            crate::child_test::run_in_child(
+                test,
+                &[(
+                    crate::base::hooks::EXIT_GATE,
+                    format!("run:{}", gate.path().display()).as_ref(),
+                )],
+            );
             return;
         };
         use std::io::BufRead;
