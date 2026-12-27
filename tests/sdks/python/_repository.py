@@ -17,5 +17,10 @@ PACKAGE_SCRIPT = REPOSITORY / "scripts" / "release" / "package.py"
 RUNNER = json.loads((REPOSITORY / "tests" / "conformance" / "runner.json").read_text("utf-8"))
 # The features each core build must list in hello.features (S6).
 CORE_FEATURES = json.loads((REPOSITORY / "tests" / "conformance" / "core-features.json").read_text("utf-8"))
+#: What an SDK requires of hello; a fake core that lists it is current. Without
+#: event credit its sessions keep the legacy path, until B5 removes both.
+CURRENT = tuple(name for name in CORE_FEATURES["release"] if name != "interactive_event_credit")
+#: The one answer of every operation to an older core.
+OLDER_CORE = "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH."
 # The wire features this SDK supports in production (docs/protocol/runner-contract.md#feature-vocabulary).
 SUPPORTED_FEATURES_FILE = REPOSITORY / "src" / "sdks" / "python" / "supported-features.json"

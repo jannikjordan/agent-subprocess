@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ._models import Provider, RunError
 from ._wire import (
-    Field, Finished, MissingCoreFeature, _FORBIDDEN, _HELLO, _bad_frame,
+    Field, Finished, _FORBIDDEN, _HELLO, _bad_frame,
     _decode_hello, _encode, _is_object, _one_of, _provider, _validate, parse_frame,
 )
 
@@ -123,8 +123,6 @@ def accept_operation(operation, line, member, frames):
     _validate(frame, kind, frames[kind])
     if not operation.greeted and kind == "hello":
         hello = _decode_hello(frame)
-        if member not in hello.features:
-            raise MissingCoreFeature("unsupported_setting", f"The core does not support {member}.")
         operation.greeted = True
         return hello, None
     if not operation.greeted or operation.terminal or kind != "finished":

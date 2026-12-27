@@ -14,14 +14,14 @@ from unittest.mock import patch
 
 from _binaries import fake_core, needs_debug_core, real_core, require_schema_fixtures
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import Client, WorkspaceTrustError, _core
 from agent_subprocess._trust import TrustOperation
 from agent_subprocess._wire import WireError
 
 TOKEN = "v1:" + "a" * 64
-HELLO = {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": ["workspace_trust"]}
+HELLO = {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": CURRENT}
 
 
 def host_writer(lease, store):
@@ -160,7 +160,7 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         with patch.object(_core.CoreTransport, "_write", side_effect=AssertionError("unexpected write")):
             with self.assertRaises(WorkspaceTrustError) as failed:
                 await client.inspect_workspace_trust("codex", self.root, maintenance_window=True)
-        self.assertEqual(failed.exception.result.code, "unsupported_setting")
+        self.assertEqual(failed.exception.result.code, "core_error")
         self.assertEqual(failed.exception.result.helper_state, "stopped")
 
     async def test_partial_dispatch_and_lost_terminal_are_unknown(self):

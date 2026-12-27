@@ -1583,7 +1583,7 @@ class CoreTransport(CheckStage):
         if not self._greeted:
             cause = (
                 error.run_error()
-                if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
+                if isinstance(error, MissingCoreFeature)
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import real_core
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
     AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
@@ -77,7 +77,7 @@ class AppToolsTest(unittest.TestCase):
         inbound = InboundFrames("run", "claude", opt_ins)
         with self.assertRaises(WireError) as caught:
             self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
-        self.assertEqual(caught.exception.code, "unsupported_setting")
+        self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_system_prompt_request_and_hello_check(self):
         request = replace(self.request, system_prompt="Synthetic house rules")
@@ -90,8 +90,7 @@ class AppToolsTest(unittest.TestCase):
         inbound = InboundFrames("run", "claude", opt_ins)
         with self.assertRaises(WireError) as caught:
             self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
-        self.assertEqual(caught.exception.code, "unsupported_setting")
-        self.assertIn("app_tools_system_prompt", caught.exception.message)
+        self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_system_prompt_limits(self):
         preflight(replace(self.request, system_prompt="\u00e4" * 8192))
@@ -163,7 +162,7 @@ class AppToolsTest(unittest.TestCase):
     def test_typed_tool_inventory_and_events(self):
         provider = "claude"
         inbound = InboundFrames("run", provider, frozenset({"app_tools"}))
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["app_tools", "tool_inventory"])
+        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
         inbound.select_tool_inventory()
         raw = {"native_tools": None, "mcp_servers": [
             {"name": "app", "status": "connected", "source": "dynamic", "tools": ["ping"]},
@@ -185,7 +184,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_rejects_unsolicited_terminal_inventory(self):
         inbound = InboundFrames("run", "claude")
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["tool_inventory"])
+        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
         with self.assertRaises(WireError):
             self.send(inbound, type="finished", result={
                 "run_id": "run", "provider": "claude", "status": "succeeded", "text": "Ready.",
@@ -200,7 +199,7 @@ class AppToolsTest(unittest.TestCase):
             for code in (correct, wrong):
                 with self.subTest(reason=reason, code=code):
                     inbound = InboundFrames("run", "claude", frozenset({"app_tools"}))
-                    self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["app_tools"])
+                    self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
                     result = {"run_id": "run", "provider": "claude", "status": "failed", "text": None,
                               "error": {"code": code, "reason": reason, "message": "Synthetic."}}
                     if code == correct:
@@ -211,7 +210,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_missing_inventory_stays_unavailable(self):
         inbound = InboundFrames("run", "codex")
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0")
+        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
         finished = self.send(inbound, type="finished", result={
             "run_id": "run", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None,
         })
@@ -308,13 +307,12 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertNotIn("house rules", repr(request))
         self.assertEqual(json.loads(encode_open_session("s", request))["system_prompt"], "Synthetic house rules")
         self.assertNotIn("system_prompt", json.loads(encode_open_session("s", self.request)))
-        features = ["interactive", "interactive_ephemeral", "interactive_app_tools"]
+        features = [name for name in CURRENT if name != "app_tools_system_prompt"]
         hello = {"type": "hello", "protocol": 1, "core_version": "0.12.0", "features": features}
         operation = SessionOperation("s", request)
         with self.assertRaises(WireError) as caught:
             operation.inbound().accept(json.dumps(hello).encode())
-        self.assertEqual(caught.exception.code, "unsupported_setting")
-        self.assertIn("app_tools_system_prompt", caught.exception.message)
+        self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
         features.append("app_tools_system_prompt")
         operation.inbound().accept(json.dumps(hello).encode())
 

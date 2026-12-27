@@ -9,6 +9,7 @@ from dataclasses import fields, replace
 from decimal import Decimal
 from pathlib import Path
 
+from _repository import CURRENT
 from agent_subprocess import Prompt, RunRequest, RunUsage, _protocol_tables
 from agent_subprocess._core import SessionOperation
 from agent_subprocess._session_events import SessionResult, public_event
@@ -16,7 +17,8 @@ from agent_subprocess._models import SessionRequest
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import WireError, encode_run
 
-_HELLO = b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}'
+_HELLO = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT},
+                    separators=(",", ":")).encode()
 _MODULES = Path(_protocol_tables.__file__).parent
 
 
@@ -44,8 +46,6 @@ class SessionWireTest(unittest.TestCase):
             ):
                 decoder = SessionFrames("s1", "claude")
                 hello = json.loads(_HELLO)
-                if payload:
-                    hello["features"].append("turn_usage")
                 decoder.accept(json.dumps(hello).encode())
                 frame = {"type": "session_event", "session_ref": "s1", "provider": "claude",
                          "sequence": 1, "turn_id": "t1", "kind": kind, "data": {**data, **payload}}
@@ -60,7 +60,6 @@ class SessionWireTest(unittest.TestCase):
             with self.subTest(agent=agent):
                 decoder = SessionFrames("s1", "claude")
                 hello = json.loads(_HELLO)
-                hello["features"].append("agent_approvals")
                 decoder.accept(json.dumps(hello).encode())
                 frame = json.dumps({"type": "session_event", "session_ref": "s1", "provider": "claude",
                                     "sequence": 1, "turn_id": "t1", "kind": "approval_resolved",
@@ -71,10 +70,9 @@ class SessionWireTest(unittest.TestCase):
                 else:
                     decoder.accept(frame)
 
-    def finish(self, features=("auth_source",), **members):
+    def finish(self, **members):
         decoder = SessionFrames("s1", "claude")
         hello = json.loads(_HELLO)
-        hello["features"].extend(features)
         decoder.accept(json.dumps(hello).encode())
         return decoder.accept(json.dumps({"type": "finished", "session": {
             "session_ref": "s1", "provider": "claude", "status": "closed", "error": None,
@@ -85,7 +83,7 @@ class SessionWireTest(unittest.TestCase):
         for source in ("subscription", "api_key"):
             finished = SessionOperation.finished(self.finish(auth_source=source))
             self.assertEqual(finished.result.auth_source, source)
-        self.assertIsNone(SessionOperation.finished(self.finish(features=())).result.auth_source)
+        self.assertIsNone(SessionOperation.finished(self.finish()).result.auth_source)
         with self.assertRaises(WireError):
             self.finish(auth_source="oauth_token")
 
@@ -256,7 +254,7 @@ class SessionWireTest(unittest.TestCase):
 
     def test_session_handshake_requires_interactive(self):
         for line, code in (
-            (b'{"type":"hello","protocol":1,"core_version":"0.4.0"}', "unsupported_setting"),
+            (b'{"type":"hello","protocol":1,"core_version":"0.4.0"}', "core_error"),
             (_HELLO.replace(b'"protocol":1', b'"protocol":2'), "core_error"),
         ):
             with self.subTest(line=line), self.assertRaises(WireError) as error:

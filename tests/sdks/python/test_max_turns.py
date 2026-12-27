@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations
+from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _core, _run_rules
 from agent_subprocess._wire import InboundFrames, WireError
@@ -17,7 +18,7 @@ from test_operation_discovery import entry, statuses
 
 
 RUN_ID = "turn-limit-case"
-HELLO = {"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": ["max_turns"]}
+HELLO = {"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": CURRENT}
 PARTIAL = "Synthetic partial answer."
 
 
@@ -70,7 +71,7 @@ class TurnLimitWireTest(unittest.TestCase):
 
     def test_cutoff_preserves_opted_in_tool_inventory(self):
         inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
-        hello = {**HELLO, "features": ["max_turns", "tool_inventory"]}
+        hello = HELLO
         inbound.accept(json.dumps(hello).encode())
         inbound.select_tool_inventory()
         frame = {"type": "finished", "result": {
@@ -136,6 +137,8 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
     async def simulate(self, root, features, result, *, requested):
         binary = root / ("core.exe" if os.name == "nt" else "core")
         steps = [{"emit": {**HELLO, "features": features}}]
+        if result is not None:
+            steps.extend(checked_steps(RUN_ID))
         if result is None:
             steps.append({"read_stdin": {}})
         else:
@@ -159,16 +162,15 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
         async with self.case_directory() as directory:
             result, _, data = await self.simulate(Path(directory).resolve(), [], None, requested=1)
         self.assertEqual(result.status, "failed")
-        self.assertEqual(result.error.code, "limit_unsupported")
-        self.assertIn("Upgrade", result.error.remedy)
+        self.assertEqual((result.error.code, result.error.message), ("core_error", OLDER_CORE))
         self.assertEqual(data, b"")
 
     async def test_cutoff_delivers_partial_text_without_exposing_it_in_repr(self):
         async with self.case_directory() as directory:
             result, events, data = await self.simulate(
-                Path(directory).resolve(), ["max_turns"], cutoff(), requested=1,
+                Path(directory).resolve(), CURRENT, cutoff(), requested=1,
             )
-        self.assertEqual(json.loads(data)["max_turns"], 1)
+        self.assertEqual(json.loads(data.splitlines()[-1])["max_turns"], 1)
         self.assertEqual(result.error.code, "limit_turns", result)
         self.assertEqual(result.limits_hit, ("max_turns",))
         self.assertEqual(result.partial_text, PARTIAL)
@@ -179,7 +181,7 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
     async def test_default_request_omits_turn_limit(self):
         terminal = {"run_id": RUN_ID, "provider": "claude", "status": "succeeded", "text": "Ready.", "error": None}
         async with self.case_directory() as directory:
-            result, _, data = await self.simulate(Path(directory).resolve(), [], terminal, requested=None)
-        self.assertNotIn("max_turns", json.loads(data))
+            result, _, data = await self.simulate(Path(directory).resolve(), CURRENT, terminal, requested=None)
+        self.assertNotIn("max_turns", json.loads(data.splitlines()[-1]))
         self.assertEqual(result.limits_hit, ())
         self.assertIsNone(result.partial_text)

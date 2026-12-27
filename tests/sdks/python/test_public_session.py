@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
@@ -42,11 +43,12 @@ _BUDGET = 15
 class Script:
     """A fake core's ordered protocol writes and stdin barriers."""
 
-    def __init__(self, provider="claude", *, features=("interactive",)):
+    def __init__(self, provider="claude", *, features=(), lacking=()):
         self.provider = provider
         self.sequence = 0
         self.steps = [{"emit": {
-            "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": features,
+            "type": "hello", "protocol": 1, "core_version": "0.5.0", "features": [*(name for name in CURRENT if name not in lacking),
+                         *(name for name in features if name not in CURRENT)],
         }}]
 
     def event(self, event_kind, turn_id=None, **data):
@@ -168,19 +170,20 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(_session_api, "CreditedSessionQueue", Queue))
 
     async def test_old_core_refuses_open_without_writing(self):
-        for features, mode, retention in (
-            ((), "ask", "persistent"), (("interactive",), "auto_review", "persistent"),
-            (("interactive",), "full_access", "persistent"), (("interactive",), "ask", "ephemeral"),
+        for lacking, mode, retention in (
+            ("interactive", "ask", "persistent"), ("interactive_permission_modes", "auto_review", "persistent"),
+            ("interactive_permission_modes", "full_access", "persistent"),
+            ("interactive_ephemeral", "ask", "ephemeral"),
         ):
-            with self.subTest(features=features, mode=mode):
-                script = Script(features=features)
+            with self.subTest(lacking=lacking, mode=mode):
+                script = Script(lacking=(lacking,))
                 script.steps.append(_EOF)
                 with patch.object(_core.CoreTransport, "_write", autospec=True) as write:
                     session = await self.open(script, approval_mode=mode, session=retention)
                     event, = await self.events(session)
                     write.assert_not_called()
                 self.assertIsInstance(event, SessionFinished)
-                self.assertEqual((event.result.status, event.result.error.code), ("failed", "unsupported_setting"))
+                self.assertEqual((event.result.status, event.result.error.code), ("failed", "core_error"))
 
     async def test_open_frame_that_cannot_flush_times_out_before_returning(self):
         script = Script()
@@ -276,28 +279,32 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 "finished", "failed", "core_error",
             ))
 
-    async def test_old_core_mode_failures_leave_the_session_usable_and_omit_consent(self):
+    async def test_a_refused_mode_change_leaves_the_session_usable_and_sends_no_consent(self):
         script = Script()
-        script.steps.extend([_READ, _READ])
-        script.result("legacy")
+        script.steps.append(_READ)
+        script.result("mode", error={
+            "code": "permission_denied", "reason": "unrestricted_ack_required", "message": "Synthetic.",
+        })
+        script.steps.append(_READ)
+        script.result("send")
+        script.event("turn_started", "t1", command_id="send")
+        script.event("turn_finished", "t1", outcome="completed", error=None)
         script.steps.append(_READ)
         script.result("close")
         script.finish()
         async with asyncio.timeout(_BUDGET):
-            session = await self.open(script, "auto", "full", "legacy", "close", acknowledge_unrestricted=True)
+            session = await self.open(script, "mode", "send", "close")
             async with session:
-                for mode in ("auto_review", "full_access"):
-                    with self.assertRaises(SessionError) as error:
-                        await session.set_approval_mode(mode, acknowledge_unrestricted=True)
-                    self.assertEqual(error.exception.code, "unsupported_setting")
-                self.assertEqual(
-                    (await session.set_approval_mode("plan", acknowledge_unrestricted=True)).outcome, "accepted",
-                )
+                refused = await session.set_approval_mode("full_access")
+                self.assertEqual((refused.outcome, refused.error.reason), ("rejected", "unrestricted_ack_required"))
+                self.assertEqual((await session.send("Synthetic.")).command_id, "send")
             events = await self.events(session)
-            self.assertEqual([event.kind for event in events], ["command_result", "command_result", "finished"])
+            self.assertEqual([event.kind for event in events], [
+                "command_result", "command_result", "turn_started", "turn_finished", "command_result", "finished",
+            ])
             sent = await self.writes(session)
-        self.assertEqual([frame["type"] for frame in sent], ["open_session", "set_mode", "close"])
-        self.assertTrue(all("acknowledge_unrestricted" not in frame for frame in sent))
+        self.assertEqual([frame["type"] for frame in sent], ["open_session", "set_mode", "send", "close"])
+        self.assertIs(sent[1]["acknowledge_unrestricted"], False)
 
     async def test_shared_api_round_trip_preserves_ids_model_and_core_rejection(self):
         for provider in _protocol_tables.PROVIDERS:

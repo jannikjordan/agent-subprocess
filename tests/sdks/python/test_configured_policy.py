@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin
 
 from agent_subprocess import Prompt, RunRequest, RunSettingError
@@ -54,7 +55,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
                     self.assertEqual(caught.exception.code, 'core_error')
                 decoder = InboundFrames('configured', provider, bits)
                 decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0',
-                    features=['run_user_cli', 'approval_policy'])).encode())
+                    features=CURRENT)).encode())
 
     def test_discovery_checks_policy_bit_after_both_evidence_gates(self):
         from test_operation_discovery import entry, statuses
@@ -216,7 +217,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*(n for n in CURRENT if n != 'approval_policy'), 'interactive_event_credit'])},
                         {'read_stdin': {'lines': 1}},
                     ]}, 'observed.jsonl')
                     evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
@@ -230,7 +231,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                         result = await Client().run(RunRequest(provider, root, Prompt.text('Synthetic'),
                             permissions='user_cli', workspace_trusted=True, approval_policy=choice))
                     self.assertEqual(result.error.code, 'core_error')
-                    self.assertIn('approval_policy', result.error.message)
+                    self.assertEqual(result.error.message, OLDER_CORE)
                     self.assertEqual(writes, [])
                     self.assertFalse(any(row['event'] == 'read' and row['hex'] for row in read_observations(root / 'observed.jsonl')))
 

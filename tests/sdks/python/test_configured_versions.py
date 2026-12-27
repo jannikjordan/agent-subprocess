@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _repository import OLDER_CORE
 from _binaries import fake_cli, fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, ANSWER, READ_PROMPT, codex_scenario, write_scenario, workspace_directory, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, _client, _core, _protocol_tables, _run_rules
@@ -103,7 +104,8 @@ class ConfiguredVersionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
             if baseline:
                 async with self.core_scope():
                     result = await client.run(RunRequest('codex', self.root, Prompt.text('Synthetic')))
-                self.assertEqual(result.status, 'succeeded', result.error)
+                # A core that lacks any required bit is old for every run, a plain one too.
+                self.assertEqual((result.error.code, result.error.message), ('core_error', OLDER_CORE))
                 self.observed.unlink(missing_ok=True)
                 (self.root / "core.jsonl").unlink(missing_ok=True)
             for provider in ('claude', 'codex'):

@@ -36,7 +36,7 @@ from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run
 from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
+from _scenarios import ScopedCoreTestMixin, allowing, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -556,7 +556,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 async with self.case_directory() as root:
                     binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
                     case = exact_run_case(expected)
-                    scenario = with_run_id(case["core"]["scenario"], "fixture-run")
+                    scenario = with_run_id(allowing(case["core"]["scenario"], "fixture-run"), "fixture-run")
                     install_sidecar(fake_core(), binary, scenario, "core.jsonl")
                     with (
                         patch.object(_client, "CoreTransport", self.scoped_transport),
@@ -586,12 +586,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 steps = case["core"]["scenario"]["steps"]
                 steps.append({"wait_for_file": "release"})
                 binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
-                install_sidecar(fake_core(), binary, with_run_id(case["core"]["scenario"], "fixture-run"), "core.jsonl")
+                install_sidecar(fake_core(), binary, with_run_id(allowing(case["core"]["scenario"], "fixture-run"), "fixture-run"), "core.jsonl")
                 with (
                     patch.object(_client, "CoreTransport", start),
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
                     patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
-                    patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core=True)),
                 ):
                     request = RunRequest("codex", root, Prompt.text("Synthetic."), **exact_schema_fields(case["request"]))
                     result = await Client().run(request)

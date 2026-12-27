@@ -22,7 +22,6 @@ from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
 from ._run_rules import session_launch_config
 from ._run_check import check_now, raise_refusal, refusal_result
-from ._settings import read_run
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -84,12 +83,10 @@ class Session:
             self._tags, tags_fit = _snapshot_tags(request.tags), True
         except Exception:
             self._tags, tags_fit = None, False
-        # Each setting is read once; what is sent comes from this copy.
-        settings = read_run(request, tags_fit)
         # A client passes its captured selection, including the bundled default.
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
-        self._provider = settings.request.provider
+        self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
             maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
         )
@@ -97,7 +94,7 @@ class Session:
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
-        self._policy = settings.request.approval_policy
+        self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._approvals: set[str] = set()
         self._credited_queue = None
@@ -110,11 +107,11 @@ class Session:
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
-        operation = RunOperation(self.run_id, settings.request, executable, settings=settings)
+        operation = RunOperation(self.run_id, request, executable, tags_fit=tags_fit)
         # A client awaits the answer of the run's own core instead.
         answer = None
         if _ask_first:
-            answer = check_now(core, self.run_id, operation.check_frame(), settings.request.deadline_seconds)
+            answer = check_now(core, self.run_id, operation.check_frame(), request.deadline_seconds)
         self._lane = False
         if isinstance(answer, RunError):
             self._settle(operation.failure(answer))
@@ -143,9 +140,12 @@ class Session:
             await self._transport.checked()
         except asyncio.CancelledError:
             self._transport.cancel()
-            while not self._result.done():
+            # The transport settles on its own, within the watchdog, and
+            # publishes the result as it does.
+            settled = asyncio.ensure_future(self._transport.result())
+            while not settled.done():
                 with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(self._result)
+                    await asyncio.shield(settled)
             raise
         answer = self._transport.answer
         if answer is None:

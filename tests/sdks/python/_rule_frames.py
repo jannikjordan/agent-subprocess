@@ -16,7 +16,7 @@ from _repository import REPOSITORY
 from _rule_approvals import approval_cases, written
 from _rule_answers import settle, tracked
 from _rule_facts import _HELLO, _READ, _RUN_ID, _SENT, FakeCore, check_steps, complete, control_lane, core_read
-from _rule_older_core import REFUSED_RUNS
+from _rule_older_core import CURRENT_HELLOS, REFUSED_RUNS
 from _rule_public import reduce
 from _rule_values import CASES, request_fields
 from agent_subprocess import (
@@ -224,15 +224,15 @@ async def _replayed(recorder, cases, features: list | None = None, writes: bool 
             hello, steps = dict(_HELLO, features=extra), (_READ,)
         else:
             hello, steps = dict(_HELLO, features=features), (_READ, *extra)
-        missing = features is None and not name.endswith("/None")
-        if lane is not None and not missing:
+        older = features is None and not name.endswith(CURRENT_HELLOS)
+        if lane is not None and not older:
             steps = (*check_steps(lane), *steps)
         core, client = await cores.get()
         try:
             core.script(hello, *steps)
             with tracked():
                 try:
-                    refused = features is None and name.removesuffix("/None") in REFUSED_RUNS
+                    refused = features is None and not older and name.rsplit("/", 1)[0] in REFUSED_RUNS
                     answer = await call(real if refused else client, core)
                 except Exception as error:
                     answer = error
@@ -240,7 +240,7 @@ async def _replayed(recorder, cases, features: list | None = None, writes: bool 
             found = reduce(recorder, answer)
             if writes:
                 found = [found, recorder.scrub(written(core))]
-            if missing and core_read(core):
+            if older and core_read(core):
                 found = [found, _SENT]
         finally:
             cores.put_nowait((core, client))

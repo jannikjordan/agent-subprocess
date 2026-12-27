@@ -12,6 +12,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import install_sidecar, read_observations, wait_until
 from agent_subprocess import Prompt, RunRequest, _core
@@ -19,7 +20,7 @@ from agent_subprocess import Prompt, RunRequest, _core
 BOUND = 10
 RUN_ID = "run-check"
 _OBSERVED = "core.observations.jsonl"
-_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.18.0"}
+_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.18.0", "features": CURRENT}
 _DONE = {"type": "finished", "result": {"run_id": RUN_ID, "provider": "codex", "status": "succeeded",
                                         "text": "Ready.", "error": None}}
 _LINE = {"read_stdin": {"lines": 1}}

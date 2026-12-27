@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from _binaries import needs_debug_core
 from _process_fixture import ProcessHandle
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import wait_for_path, wait_until
 from _update_fixture import VERSIONS, FakeInstall, official_directory
 from agent_subprocess import Client
@@ -39,7 +39,7 @@ def _latest(provider, version):
 def _operation(action):
     operation = UpdateOperation("codex", action, 30, False, operation_id="r1")
     operation.accept(json.dumps({
-        "type": "hello", "protocol": 1, "core_version": "0.15.1", "features": ["cli_update"],
+        "type": "hello", "protocol": 1, "core_version": "0.15.1", "features": CURRENT,
     }).encode())
     return operation
 
@@ -91,7 +91,7 @@ class UpdateFrameTest(IsolatedAsyncioTestCase):
         hello = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": ["install_cli"]}
         with self.assertRaises(MissingCoreFeature) as refused:
             UpdateOperation("codex", "check", 30, False).accept(json.dumps(hello).encode())
-        self.assertEqual(refused.exception.code, "unsupported_setting")
+        self.assertEqual((refused.exception.code, refused.exception.message), ("core_error", OLDER_CORE))
 
 
 class UpdateHostFixture(InstallerFixture):

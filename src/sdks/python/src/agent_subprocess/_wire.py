@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
-from ._run_rules import APP_TOOLS_MULTI_SERVER, APP_TOOLS_SYSTEM_PROMPT, app_server_name, invalid_selector
+from ._run_rules import APP_TOOLS_MULTI_SERVER, app_server_name, invalid_selector
 from ._models import (
     AppToolEvent,
     McpServer,
@@ -82,28 +82,6 @@ _RFC_3339 = re.compile(
     r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
-# Opt-in request fields and the feature `hello` must list for each.
-_OPT_IN_FIELDS = {
-    "model_selector": "codex_model_aliases",
-    "run_usage": "run_usage",
-    "max_turns": "max_turns",
-    "max_used_percent": "usage_headroom",
-    "on_unavailable": "usage_headroom",
-    "images": "image_input",
-    "app_tools": "app_tools",
-    "system_prompt": APP_TOOLS_SYSTEM_PROMPT,
-    "tool_inventory": "tool_inventory",
-    "output_schema": "output_schema",
-    "session": "session",
-    "resume_session_id": "session",
-    "reports": "reports",
-    "answer_deltas": "answer_deltas",
-    "native_tools": "native_tools",
-    "artifact_dir": "native_tools",
-    "approval_policy": "approval_policy",
-    "approval_timeout_seconds": "run_user_cli",
-    "workspace_trusted": "run_user_cli",
-}
 # The exact values each declared report field type accepts (S1a numbers:
 # integral values decode to int, fractions to Decimal; bool is distinct).
 _REPORT_CHECKS: dict[str, Callable[[object], bool]] = {
@@ -1430,7 +1408,12 @@ class Hello:
 def _decode_hello(frame: dict[str, Any]) -> Hello:
     if frame["protocol"] != PROTOCOL_VERSION:
         raise _bad_frame("The core speaks an unsupported protocol version.")
-    return Hello(frame["protocol"], frame["core_version"], tuple(frame.get("features", ())))
+    features = tuple(frame.get("features", ()))
+    # The one comparison for every operation: an older core is sent nothing.
+    if not set(_protocol_tables.REQUIRED_FEATURES) <= set(features):
+        raise MissingCoreFeature(
+            "core_error", "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.")
+    return Hello(frame["protocol"], frame["core_version"], features)
 
 
 def _next_sequence(value: int | Decimal, previous: int) -> int:
@@ -1732,7 +1715,7 @@ class InboundFrames:
         if "workspace_trusted" in opt_ins and not {"images", "max_used_percent"} & opt_ins:
             from ._session_wire import SessionFrames, _TABLES as session_tables
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
-            self._controls = SessionFrames(*self._run, ephemeral=True, configured_run=True)
+            self._controls = SessionFrames(*self._run, configured_run=True)
             self._controls._greeted = True
 
     def select_operation_facts(self) -> None:
@@ -1781,34 +1764,6 @@ class InboundFrames:
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
         hello = _decode_hello(frame)
-        for field, bit, code in (
-            ("max_used_percent", "usage_headroom", "limit_unsupported"),
-            ("images", "image_input", "unsupported_input"),
-            (APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER, "unsupported_setting"),
-            ("system_prompt", APP_TOOLS_SYSTEM_PROMPT, "unsupported_setting"),
-            ("model_selector", "codex_model_aliases", "model_catalog_unavailable"),
-            ("model_catalog", "model_catalog", "model_catalog_unavailable"),
-        ):
-            if field in self._opt_ins and bit not in hello.features:
-                raise MissingCoreFeature(code, f"The core does not support {bit}. Upgrade the SDK and core together.")
-        if "max_turns" in self._opt_ins and "max_turns" not in hello.features:
-            from ._run_rules import TURN_LIMIT_UPGRADE
-
-            raise MissingCoreFeature(
-                "limit_unsupported", "The core does not support max_turns.", remedy=TURN_LIMIT_UPGRADE,
-            )
-        if "approval_policy" in self._opt_ins and "approval_policy" not in hello.features:
-            raise MissingCoreFeature("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
-        if "native_tools" in self._opt_ins and "native_tools" not in hello.features:
-            message = _protocol_tables.NATIVE_TOOL_RULES["messages"]["worker"]
-            raise MissingCoreFeature("core_error", message, "worker", "native_tools", message)
-        # An older core would refuse the tool with words that do not name the remedy.
-        if "artifact_dir" in self._opt_ins and "image_generation" not in hello.features:
-            message = _protocol_tables.NATIVE_TOOL_RULES["messages"]["worker"]
-            raise MissingCoreFeature("core_error", message, "worker", "image_generation", message)
-        needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
-        if not needed <= set(hello.features):
-            raise _bad_frame("The core does not support a feature the request uses.")
         self._greeted = True
         return hello
 

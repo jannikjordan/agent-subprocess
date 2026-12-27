@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from _binaries import debug_core, needs_debug_core
 from _process_fixture import RELEASE_BOUND, eventually, lock_held
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT
 from _scenarios import install_fake, wait_for_path
 from _session_cases import ADAPTER_HOOK, adapter_handoff
 from test_conformance import confined_environment
@@ -38,7 +38,7 @@ class UnreadTurnsTest(unittest.TestCase):
 
     def check_unread_turns(self, frames, reserve_bytes, overflow):
         decoder = SessionFrames(_SESSION, _PROVIDER)
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}')
+        decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT}).encode())
         queue = SessionQueue(_SESSION, _PROVIDER, frames=frames, reserve_bytes=reserve_bytes)
         sequence = 0
 

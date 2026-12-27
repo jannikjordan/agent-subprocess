@@ -10,6 +10,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _refused import refused_run
 from agent_subprocess import Prompt, RunRequest, RunSettingError, SessionRequest
 from agent_subprocess import _approval_policy as policy, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_api import AssistantSession
@@ -154,7 +155,7 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(next(x for x in fields if x.name == "approval_policy").kw_only)
         hello = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["interactive"]}).encode()
         with self.assertRaises(WireError) as caught:
-            SessionFrames("s", "codex", policy=True).accept(hello)
+            SessionFrames("s", "codex").accept(hello)
         self.assertEqual(caught.exception.code, "core_error")
         from agent_subprocess._wire import InboundFrames, prepare_run
         frame, options = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
@@ -265,9 +266,10 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
     async def test_public_entry_refuses_policy_before_core_allocation(self):
         from agent_subprocess import Client
         for choice in ("auto_approve", "auto_deny"):
+            with refused_run(self) as executables, self.assertRaises(RunSettingError):
+                await Client(executables=executables).run(
+                    RunRequest("codex", ".", Prompt.text("test"), approval_policy=choice))
             with patch("agent_subprocess._core.CoreTransport.__init__", side_effect=AssertionError("allocated")):
-                with self.assertRaises(RunSettingError):
-                    await Client().run(RunRequest("codex", ".", Prompt.text("test"), approval_policy=choice))
                 with self.assertRaises(SessionError):
                     await Client().open_session(SessionRequest("codex", ".", workspace_trusted=True,
                                                                approval_policy=choice))

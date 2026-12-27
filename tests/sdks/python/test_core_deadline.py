@@ -10,7 +10,7 @@ from _binaries import fake_cli, real_core
 from _repository import RUNNER
 from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, wait_for_path, workspace_directory
 from _transport_clock import TransportClock
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, Prompt, RunRequest, _core
 
 BOUND = RUNNER["reap_bound_seconds"]
 DELAY = 0.5
@@ -35,31 +35,36 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
         client = Client(executables={"codex": install_fake(self.root, "codex", codex_scenario(*steps))})
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=DEADLINE)
         budgets = []
-        async with asyncio.timeout(BOUND), client.start(request) as session:
-            transport = session._transport
+        watched = {}
+        create = _core.CoreTransport.__init__
+
+        def clocked(transport, *args, **kwargs):
+            """Take the transport over before it reads the hello, which `start` now waits for."""
+            create(transport, *args, **kwargs)
             # Use an epoch where subtracting the two timestamps rounds the budget.
             transport._started = 502.3
             clock = TransportClock(transport)
             chunk, write = transport._chunk, transport._write
-            delayed = False
 
             async def delay_hello():
-                nonlocal delayed
                 data = await chunk()
-                if not delayed:
-                    delayed = True
+                if not watched.setdefault("delayed", False):
+                    watched["delayed"] = True
                     clock.now += DELAY
                 return data
 
             def observe_write(frame):
-                budgets.append(json.loads(frame)["deadline_seconds"])
+                sent = json.loads(frame)
+                if sent["type"] == "run":
+                    budgets.append(sent["deadline_seconds"])
                 write(frame)
 
-            with (
-                patch.object(transport, "_loop", clock),
-                patch.object(transport, "_chunk", delay_hello),
-                patch.object(transport, "_write", observe_write),
-            ):
+            transport._loop, transport._chunk, transport._write = clock, delay_hello, observe_write
+            watched.update(transport=transport, clock=clock)
+
+        with patch.object(_core.CoreTransport, "__init__", clocked):
+            async with asyncio.timeout(BOUND), client.start(request) as session:
+                transport, clock = watched["transport"], watched["clock"]
                 try:
                     self.assertTrue(await wait_for_path(self.root / "ready", BOUND), "the fake did not read its prompt")
                     self.assertFalse(session._result.done(), "the run settled before the fake was released")

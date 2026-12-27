@@ -12,7 +12,7 @@
   "fake": {"claude": {"version": "2.1.351 (Claude Code)"}},
   "control": {"touch_after_result": "release"},
   "expect": {
-    "result": {"status": "failed", "error": {"code": "core_error", "tool": "native_tools", "reason": "worker"}, "text": null},
+    "result": {"status": "failed", "error": {"code": "core_error"}, "text": null},
     "core": {"stdin": "untouched", "reaped_by_sdk": true},
     "sdk_first_write": "none",
     "provider_launched": false

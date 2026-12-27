@@ -54,7 +54,7 @@
     "result": {
       "status": "failed",
       "error": {
-        "code": "limit_unsupported"
+        "code": "core_error"
       },
       "text": null
     },

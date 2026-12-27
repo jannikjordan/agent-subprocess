@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import patch
 
 import _report_timing as timing
+from _repository import CURRENT
 from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, checked_steps
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _core, _protocol_tables as tables, _run_rules as rules
 from test_operation_discovery import entry, statuses
@@ -63,7 +64,7 @@ class SelectionTest(unittest.TestCase):
     def test_unsolicited_configured_delta_is_rejected(self):
         from agent_subprocess._wire import InboundFrames, WireError
         decoder = InboundFrames('r', 'claude', opt_ins=frozenset({'workspace_trusted'}))
-        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])).encode())
+        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)).encode())
         with self.assertRaises(WireError):
             decoder.accept(json.dumps(dict(type='event', run_id='r', provider='claude', sequence=1, kind='answer_delta', text='Unsolicited')).encode())
 
@@ -72,7 +73,7 @@ class SelectionTest(unittest.TestCase):
         decoder = InboundFrames('r', 'codex', opt_ins=frozenset({'workspace_trusted', 'answer_deltas'}))
         def accept(frame):
             return decoder.accept(json.dumps(frame).encode())
-        accept(dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas']))
+        accept(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT))
         notice = accept(dict(type='session_event', session_ref='r', provider='codex', sequence=1,
                              turn_id=None, kind='notice', data=dict(reason='events_discarded', count=2)))
         self.assertEqual(notice['data']['count'], 2)
@@ -101,9 +102,11 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('core.exe' if os.name == 'nt' else 'core')
-                    bits = [bit for bit, enabled in (('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if enabled]
+                    missing = {bit for bit, enabled in (('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if not enabled}
+                    bits = [bit for bit in CURRENT if bit not in missing]
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
+                        *([] if missing else checked_steps('d', True)),
                         {'read_stdin': {'lines': 1}},
                         {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
                     ]}, 'observed.jsonl')
@@ -115,7 +118,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
                     if run_bit and delta_bit:
                         self.assertEqual(result.status, 'succeeded', result.error)
-                        self.assertIs(json.loads(sent)['answer_deltas'], True)
+                        self.assertIs(json.loads(sent.splitlines()[-1])['answer_deltas'], True)
                     else:
                         self.assertEqual(result.error.code, 'core_error')
                         self.assertEqual(sent, b'', 'incompatible core stdin was touched')
@@ -131,7 +134,8 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     def event(sequence, kind, text):
                         return dict(type='event', run_id='d', provider=provider, sequence=sequence, kind=kind, text=text)
                     steps = [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas', 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*CURRENT, 'interactive_event_credit'])},
+                        *checked_steps('d', True),
                         {'read_stdin': {'lines': 1}},
                         {'emit': event(1, 'answer_delta', 'Answer')},
                         {'read_stdin': {'lines': 1}},

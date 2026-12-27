@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT
 from _scenarios import ScopedCoreTestMixin
 
 from agent_subprocess import ProviderInfo, Client
@@ -36,6 +37,10 @@ def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
 
 def statuses(entry, **kwargs):
     return {item.name: item for item in entry.feature_status(operation='run', **kwargs)}
+
+
+SETUP_URLS = {"codex": "https://developers.openai.com/codex/cli/",
+              "claude": "https://code.claude.com/docs/en/setup"}
 
 
 class OperationDiscoveryTest(unittest.TestCase):
@@ -300,7 +305,8 @@ class OperationDiscoveryTest(unittest.TestCase):
         from agent_subprocess import _wire
         raw = info('codex', feature_checks={'future': {}})
         finished = {'type': 'finished', 'providers': [raw, info('claude')]}
-        hello = b'{"type":"hello","protocol":1,"core_version":"0.6.0"}'
+        hello = json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.6.0', 'features': CURRENT},
+                           separators=(',', ':')).encode()
         fields = {k: v for k, v in _wire._PROVIDER_INFO.items() if k != 'feature_checks'}
         with patch.dict(_wire._PROVIDER_INFO, fields, clear=True):
             stream = _wire.InboundFrames()
@@ -328,20 +334,24 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 async with self.case_directory() as directory:
                     binary = directory / fake_core().name
                     observed = "auth-inventory.observed"
-                    features = ["auth"] if mode in ("legacy", "unsolicited") else ["auth", "operation_facts_v1"]
+                    # The modes without a required bit are older cores, which get nothing.
+                    lacking = {"legacy": "operation_facts_v1", "unsolicited": "operation_facts_v1",
+                               "gui_unsolicited": "claude_gui_auth"}.get(mode)
+                    features = [name for name in CURRENT if name != lacking]
                     providers = [info(provider, compatible=True, feature_checks={"auth": auth})
                                  for provider in ("codex", "claude")]
-                    if mode in ("gui", "gui_missing", "gui_malformed"):
-                        features.append("claude_gui_auth")
-                    if mode == "valid":
-                        features.append("windows_install")
                     if mode in ("valid", "malformed", "unsolicited") or mode.startswith("gui"):
                         for entry, minimum in zip(providers, ("0.178.0", "2.1.351")):
                             entry["operation_facts_v1"] = {
                                 "auth": {"reason": [] if mode == "malformed" else None,
                                          "minimum_version": minimum},
                             }
-                            if mode in ("gui", "gui_malformed", "gui_unsolicited"):
+                            # A current core lists `install_cli`, so its auth facts carry it.
+                            entry["operation_facts_v1"]["install_cli"] = {
+                                "source": None, "reason": "custom_executable", "remedy": "update_override",
+                                "setup_url": SETUP_URLS[entry["provider"]],
+                            }
+                            if mode in ("valid", "gui", "gui_malformed", "gui_unsolicited"):
                                 entry["operation_facts_v1"]["gui_sign_in"] = {
                                     "reason": "unsupported_provider" if entry["provider"] == "codex"
                                     else ([] if mode == "gui_malformed" else None),
@@ -356,6 +366,10 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         codex, claude = await Client().list_providers(operation="auth", include_models=True)
                     received = b"".join(bytes.fromhex(row["hex"])
                                         for row in read_observations(directory / observed) if row["event"] == "read")
+                    if lacking:
+                        self.assertEqual(received, b"", "an older core was sent something")
+                        self.assertEqual((codex.error.code, claude.error.code), ("core_error", "core_error"))
+                        continue
                     request = json.loads(received)
                     self.assertNotIn("include_models", request)
                     self.assertEqual(request.get("operation_facts_v1"),
@@ -363,13 +377,12 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     # A core that does not list it never gets the Windows opt-in.
                     self.assertEqual(request.get("windows_install"),
                                      True if "windows_install" in features else None)
-                    if mode in ("legacy", "valid", "gui"):
+                    if mode in ("valid", "gui"):
                         self.assertTrue(codex.feature_status(operation="auth")[0].available)
-                        self.assertEqual(codex._auth_detection, None if mode == "legacy" else (None, "0.178.0"))
+                        self.assertEqual(codex._auth_detection, (None, "0.178.0"))
                         gui = next(check for check in claude.feature_status(operation="auth")
                                    if check.name == "gui_sign_in")
-                        self.assertEqual((gui.available, gui.reason),
-                                         (True, None) if mode == "gui" else (False, "core_unavailable"))
+                        self.assertEqual((gui.available, gui.reason), (True, None))
                     else:
                         self.assertEqual((codex.error.code, claude.error.code), ("core_error", "core_error"))
 
@@ -389,7 +402,7 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         from _scenarios import install_sidecar
         async with self.case_directory() as directory:
             binaries = []
-            for i, bits in enumerate((BITS, tuple(x for x in BITS if x != 'reports'), BITS)):
+            for i, bits in enumerate((CURRENT, tuple(x for x in CURRENT if x != 'reports'), CURRENT)):
                 root = Path(directory, str(i))
                 root.mkdir()
                 binary = root / ('fake-core.exe' if os.name == 'nt' else 'fake-core')
@@ -438,7 +451,7 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
             self.assertEqual(statuses(b[0])['reports'].code, 'core_error')
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
-            self.assertEqual(a[1]._hello_features, BITS)
+            self.assertEqual(a[1]._hello_features, CURRENT)
             self.assertIn('Upgrade the SDK and bundled core together.', statuses(old[0])['text'].message)
             self.assertNotIn('Call list_providers', statuses(old[0])['text'].message)
 

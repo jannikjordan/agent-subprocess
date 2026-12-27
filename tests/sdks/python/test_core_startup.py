@@ -543,6 +543,8 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(transport.closed(), BOUND)
 
     async def test_path_conversions_resolution_and_core_check_stay_off_loop(self):
+        # State table, row "Launching": the check's settings are read, like every
+        # path and argument, on the thread that prepares, never on the loop.
         loop = asyncio.get_running_loop()
         loop_thread = threading.current_thread()
         clock = Clock(loop)
@@ -595,7 +597,8 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 Client()
                 self.assertEqual(calls, [], "the Client constructor resolved the bundled path")
                 args = PathValue("program", "startup-provider"), PathValue("argument", "--fixed")
-                session = Session(request(PathValue("cwd", str(CORE.parent))), args)
+                # The session as `client.start` builds it: a direct one asks its core synchronously.
+                session = Session(request(PathValue("cwd", str(CORE.parent))), args, _ask_first=False)
                 self.assertEqual(calls, [], "the Session constructor resolved the bundled path")
                 transport = session._transport
                 try:

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, skipIf
 from unittest.mock import patch
 
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
@@ -72,6 +72,10 @@ def challenge(code, **fields):
         "type": "chatgptDeviceCode", "loginId": LOGIN_ID,
         "verificationUrl": "https://auth.openai.com/codex/device", "userCode": code, **fields,
     }}}
+
+
+_HELLO = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": CURRENT},
+                    separators=(",", ":")).encode()
 
 
 @needs_debug_core
@@ -1809,7 +1813,7 @@ def test_sdk_invalid_auth_frame_is_redacted():
     secret = uuid.uuid4().hex
     operation = AuthOperation("id", "codex", "sign_in", "device", 10, None)
     decoder = operation.inbound()
-    decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+    decoder.accept(_HELLO)
     invalid = json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
                           "kind": "device_challenge", "data": {"code": secret}}).encode()
     try:
@@ -1989,8 +1993,7 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
             with self.subTest(launched=launched, code=code, status=status):
                 operation = AuthOperation("id", "claude", "sign_in", "gui", 10, None)
                 decoder = operation.inbound()
-                decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.9.0",'
-                               b'"features":["auth","claude_gui_auth"]}')
+                decoder.accept(_HELLO)
                 if launched:
                     for sequence, kind in enumerate(("started", "gui_started"), 1):
                         decoder.accept(json.dumps({"type": "auth_event", **operation.identity(),
@@ -2022,8 +2025,8 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 async with Client().start_sign_in("claude", method="gui") as sign_in:
                     result = await sign_in.wait()
                     await asyncio.wait_for(sign_in._transport.closed(), 10)
-            self.assertEqual((result.error.code, result.status), ("unsupported_setting", "unknown"))
-            self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
+            self.assertEqual((result.error.code, result.status), ("core_error", "unknown"))
+            self.assertEqual(result.error.message, OLDER_CORE)
             records = read_observations(root / "core.observations.jsonl")
             self.assertTrue(any(row["event"] == "write" for row in records))
             self.assertFalse(any(row["event"] == "read" for row in records))
@@ -2044,9 +2047,8 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 auth_id = uuid.uuid4()
                 operation = AuthOperation(auth_id.hex, "claude", "sign_in", "gui", 10, None)
                 secret = uuid.uuid4().hex
-                features = ["auth", "claude_gui_auth"]
                 steps = [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0",
-                                   "features": features}}]
+                                   "features": CURRENT}}]
                 event = {"type": "auth_event", **operation.identity()}
                 steps += [{"read_stdin": {"lines": 1}},
                           {"emit": {**event, "sequence": 1, "kind": "started", "data": {}}}]
@@ -2082,7 +2084,7 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
         secret = uuid.uuid4().hex
         operation = AuthOperation("id", "codex", "sign_out", None, 10, None)
         decoder = operation.inbound()
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        decoder.accept(_HELLO)
         frame = {"type": "finished", "auth": {
             **operation.identity(), "outcome": "failed", "status": "signed_in_eligible",
             "plan": "plus", "cancellation": None, "error": {
@@ -2108,7 +2110,7 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 },
             }
             install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": [
-                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": ["auth"]}},
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": CURRENT}},
                 {"read_stdin": {"lines": 1}},
                 {"emit": {"type": "auth_event", **operation.identity(), "sequence": 1,
                           "kind": "started", "data": {}}},
@@ -2136,7 +2138,7 @@ def test_shared_auth_contradictions_violate_the_sdk_contract():
         operation = AuthOperation("id", "codex", identity["action"],
                                   "device" if identity["action"] == "sign_in" else None, 10, None)
         decoder = operation.inbound()
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        decoder.accept(_HELLO)
         decoder.accept(json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
                                    "kind": "started", "data": {}}).encode())
         if identity["action"] == "sign_in" and frame["type"] == "finished":

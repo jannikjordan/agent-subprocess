@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 import json
+import logging
 import os
 from pathlib import Path
 import pickle
@@ -11,8 +12,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations
+from _refused import refused_run
+from _scenarios import checked_steps, ScopedCoreTestMixin, install_sidecar, read_observations
 from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables
 from agent_subprocess._wire import InboundFrames, WireError
@@ -20,7 +23,7 @@ from test_operation_discovery import entry, statuses
 
 
 RUN = "usage-case"
-HELLO = dict(type="hello", protocol=1, core_version="0.11.0")
+HELLO = dict(type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
 
 
 def usage(sequence, **counts):
@@ -133,8 +136,12 @@ class UsageWireTest(unittest.TestCase):
 class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def simulate(self, root, frames, advertised=True):
         binary = root / ("test-core.exe" if os.name == "nt" else "test-core")
-        hello = {**HELLO, "features": ["run_usage"] if advertised else []}
-        steps = [{"emit": hello}, {"read_stdin": {"lines": 1}}, *({"emit": frame} for frame in frames)]
+        if advertised:
+            steps = [{"emit": HELLO}, *checked_steps(RUN), {"read_stdin": {"lines": 1}},
+                     *({"emit": frame} for frame in frames)]
+        else:
+            older = tuple(name for name in CURRENT if name != "run_usage")
+            steps = [{"emit": {**HELLO, "features": older}}, {"read_stdin": {}}]
         install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
         self.enterContext(patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}))
         self.enterContext(patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)))
@@ -145,11 +152,16 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             root = Path(directory).resolve()
             client = await self.simulate(root, [finished()], advertised=False)
             tags = {"opaque": "tag-secret"}
-            with self.assertLogs("agent_subprocess", level="DEBUG") as logs:
-                async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."), tags=tags)) as run:
-                    tags["opaque"] = "changed"
-                    events = [event async for event in run.events()]
-                    result = await run.wait()
+            logs = []
+            handler = logging.Handler(logging.DEBUG)
+            handler.emit = lambda record: logs.append(record.getMessage())
+            logging.getLogger("agent_subprocess").addHandler(handler)
+            self.addCleanup(logging.getLogger("agent_subprocess").removeHandler, handler)
+            async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."), tags=tags)) as run:
+                tags["opaque"] = "changed"
+                events = [event async for event in run.events()]
+                result = await run.wait()
+            self.assertEqual((result.error.code, result.error.message), ("core_error", OLDER_CORE))
             self.assertIsNone(result.usage_summary)
             self.assertEqual(dict(result.tags), {"opaque": "tag-secret"})
             self.assertIs(events[-1].tags, result.tags)
@@ -164,10 +176,9 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             copied["tags"]["opaque"] = "detached"
             self.assertEqual(result.tags["opaque"], "tag-secret")
             self.assertEqual(pickle.loads(pickle.dumps(events[-1])), events[-1])
-            for value in (events, logs.output, read_observations(root / "observed.jsonl")):
+            for value in (events, logs, read_observations(root / "observed.jsonl")):
                 self.assertNotIn("tag-secret", repr(value))
-            self.assertNotIn("run_usage", json.loads(request_read(root)))
-            self.assertNotIn(b"tag-secret", request_read(root))
+            self.assertEqual(request_read(root), b"", "an older core was sent something")
 
     async def test_overflow_preserves_latest_usage_for_synthetic_settlement(self):
         async with self.case_directory() as directory:
@@ -186,7 +197,7 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertEqual([event.sequence for event in events], list(range(1, len(events) + 1)))
             self.assertEqual(events[-2].activity, "stream_truncated")
             self.assertTrue(all(event.tags is result.tags for event in events))
-            self.assertIs(json.loads(request_read(root))["run_usage"], True)
+            self.assertIs(json.loads(request_read(root).splitlines()[-1])["run_usage"], True)
 
     async def test_usage_burst_coalesces_before_a_waiting_reader_resumes(self):
         async with self.case_directory() as directory:
@@ -203,7 +214,7 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             read_chunk = _core.CoreTransport._chunk
 
             async def buffered_chunk(transport):
-                if not transport._greeted:
+                if transport.answer is None:  # the hello and the check's answer
                     return await read_chunk(transport)
                 await waiting.wait()
                 data = bytearray()
@@ -267,15 +278,15 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         invalid = (oversized, [("x", "y")], {"": ""}, {4: ""}, {"x": object()},
                    {"x": "\ud800"}, {"é" * 33: ""}, {"x": "é" * 129},
                    {str(i): "a" * 256 for i in range(8)})
-        with patch.object(_core, "_spawn_core", side_effect=AssertionError("unexpected spawn")) as spawn:
-            for tags in invalid:
-                async with Client().start(replace(request, tags=tags)) as run:
+        for tags in invalid:
+            with refused_run(self) as executables:
+                async with Client(executables=executables).start(replace(request, tags=tags)) as run:
                     events = [event async for event in run.events()]
                     result = await run.wait()
-                self.assertEqual(result.error.code, "invalid_request", result)
-                self.assertEqual(events, [RunEvent(run.run_id, "codex", 1, "finished", result=result)])
-            self.assertEqual(oversized.visits, 17)
-            spawn.assert_not_called()
+                    await run._transport.closed()
+            self.assertEqual(result.error.code, "invalid_request", result)
+            self.assertEqual(events, [RunEvent(run.run_id, "codex", 1, "finished", result=result)])
+        self.assertEqual(oversized.visits, 17)
 
     async def test_concurrent_tag_snapshots_remain_distinct_on_pre_hello_failure(self):
         async with self.case_directory() as directory:

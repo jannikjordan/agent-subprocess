@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT
 from _binaries import fake_cli, fake_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar
+from _scenarios import ScopedCoreTestMixin, install_sidecar, checked_steps
 from agent_subprocess import (
     Client,
     RunRequest,
@@ -108,9 +109,10 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         type="hello",
                         protocol=1,
                         core_version="0.6.0",
-                        features=["run_user_cli", "interactive_event_credit", *(["answer_deltas"] if deltas else [])],
+                        features=[*CURRENT, "interactive_event_credit"],
                     )
                 },
+                *checked_steps(RUN, True),
                 {"read_stdin": {"lines": 1}},
                 {"emit": card(1)},
                 {

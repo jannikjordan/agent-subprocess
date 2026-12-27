@@ -8,8 +8,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _refused import refused_run
+from _repository import CURRENT
 from _binaries import fake_cli, fake_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar
+from _scenarios import ScopedCoreTestMixin, install_sidecar, checked_steps
 from agent_subprocess import (
     Client,
     Session,
@@ -71,26 +73,21 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         workspace_trusted=consent,
                         **fields,
                     )
-                    with patch.object(_client, "CoreTransport") as transport:
-                        for entry in ("direct", "start", "run"):
-                            with (
-                                self.subTest(
-                                    feature=feature, consent=consent, entry=entry
-                                ),
-                                self.assertRaises(RunSettingError) as caught,
-                            ):
-                                if entry == "direct":
-                                    Session(request, None)
-                                elif entry == "run":
-                                    await Client().run(request)
-                                else:
-                                    async with Client().start(request):
-                                        self.fail("accepted")
-                            self.assertEqual(
-                                (caught.exception.code, caught.exception.message),
-                                (code, message),
-                            )
-                        transport.assert_not_called()
+                    for entry in ("direct", "start", "run"):
+                        with (
+                            self.subTest(feature=feature, consent=consent, entry=entry),
+                            refused_run(self) as executables,
+                            self.assertRaises(RunSettingError) as caught,
+                        ):
+                            client = Client(executables=executables)
+                            if entry == "direct":
+                                Session(request, executables["codex"])
+                            elif entry == "run":
+                                await client.run(request)
+                            else:
+                                async with client.start(request):
+                                    self.fail("accepted")
+                        self.assertEqual((caught.exception.code, caught.exception.message), (code, message))
                     if consent:
                         statuses = ProviderInfo("codex").feature_status(
                             operation="run", permissions="user_cli"
@@ -150,9 +147,10 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                                 type="hello",
                                 protocol=1,
                                 core_version="0.6.0",
-                                features=["run_user_cli"],
+                                features=CURRENT,
                             )
                         },
+                        *checked_steps(RUN, True),
                         {"read_stdin": {"lines": 1}},
                     ]
                     steps += [

@@ -10,7 +10,6 @@ from typing import Any
 from ._auth import AuthEvent, AuthOperation
 from ._install import InstallOperation
 from ._models import (
-    AppToolsServers,
     ProviderInfo,
     RunError,
     RunEvent,
@@ -19,7 +18,7 @@ from ._models import (
     SessionRequest,
 )
 from ._session_events import SessionFailure, SessionResult
-from ._settings import Settings
+from ._settings import Settings, read_run
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
 from ._update import UpdateOperation
@@ -49,9 +48,11 @@ class RunOperation:
     run_id: str
     request: RunRequest
     executable: object = None
-    #: The request as read once. With it the core is asked before the request
-    #: is written; only the transport's own tests leave it out.
-    settings: Settings | None = field(default=None, kw_only=True)
+    #: The SDK's verdict on the tags. With it the core is asked before the
+    #: request is written; only the transport's own tests leave it out.
+    tags_fit: bool | None = field(default=None, kw_only=True)
+    #: The request as read once; `request` then holds the same values.
+    settings: Settings | None = field(default=None, init=False)
 
     @property
     def budget(self) -> object:
@@ -60,12 +61,18 @@ class RunOperation:
     @property
     def checks(self) -> bool:
         """Whether the core is asked before the request is written."""
-        return self.settings is not None
+        return self.tags_fit is not None
 
     def check_frame(self, host_cwd: str | OSError | None = None) -> bytes:
-        """The settings of the request as a `check` frame."""
-        assert self.settings is not None
-        return self.settings.frame(self.run_id, _host_relative(self.executable, host_cwd))
+        """The settings of the request as a `check` frame. They are read here,
+        on the thread that prepares, because reading runs the application's code."""
+        assert self.tags_fit is not None
+        executable = _host_relative(self.executable, host_cwd)  # the program is converted first
+        if self.settings is None:
+            settings = read_run(self.request, self.tags_fit)
+            object.__setattr__(self, "settings", settings)  # read once, then fixed
+            object.__setattr__(self, "request", settings.request)
+        return self.settings.frame(self.run_id, executable)
 
     def payload(self, host_cwd: str | OSError | None) -> "tuple[RequestFrame, InboundFrames]":
         """The request frame and the decoder of its answers, encoded after the core allowed it."""
@@ -170,13 +177,7 @@ class SessionOperation:
         return prepare_open_session(self.session_ref, self.request, self.executable)
 
     def inbound(self) -> SessionFrames:
-        return SessionFrames(
-            self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
-            ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
-            app_tools=self.request.permissions == "app_tools",
-            app_tools_multi_server=isinstance(self.request.app_tools, AppToolsServers),
-            app_tools_system_prompt=self.request.system_prompt is not None,
-        )
+        return SessionFrames(self.session_ref, self.request.provider)
 
     def failure(self, error: RunError) -> Finished:
         status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")

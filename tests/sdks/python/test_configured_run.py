@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar
 from _policy_cells import CODEX_OPEN
@@ -70,7 +71,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
 
     def test_control_frames_require_configured_opt_in_and_share_sequence(self):
         decoder = InboundFrames(RUN, 'claude')
-        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0')).encode())
+        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)).encode())
         with self.assertRaises(WireError):
             decoder.accept(json.dumps(control('claude', 1, 'command_result', command_id='c', outcome='accepted', error=None)).encode())
         frame, bits = prepare_run(RUN, self.request(), None)
@@ -131,7 +132,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
             root = Path(directory).resolve()
             binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
             install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])},
+                {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)},
                 *checked_steps(RUN, True),
                 {'read_stdin': {'lines': 1}},
                 {'emit': dict(type='finished', result=dict(run_id=RUN, provider='codex', status='failed', text=None,
@@ -159,11 +160,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
-                    features = ['run_user_cli']
-                    if credited:
-                        features.append('interactive_event_credit')
-                    if usage:
-                        features.append('run_usage')
+                    features = [*CURRENT, *(['interactive_event_credit'] if credited else [])]
                     steps = [
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=features)},
                         *checked_steps(RUN, True),

@@ -7,7 +7,7 @@ from typing import Any
 
 from . import _protocol_tables as tables
 from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
-from ._run_rules import APP_TOOLS_MULTI_SERVER, APP_TOOLS_SYSTEM_PROMPT, app_server_name
+from ._run_rules import app_server_name
 from ._wire import (
     CANCEL_FRAME as _CANCEL_FRAME,
     ByMember,
@@ -51,17 +51,8 @@ _NATIVE_ID = _matches(re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _REVIEW_ID_PREFIX = "review:"
 _REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
 _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
-PERMISSION_MODES_FEATURE = "interactive_permission_modes"
-EPHEMERAL_SESSIONS_FEATURE = "interactive_ephemeral"
-APP_TOOLS_FEATURE = "interactive_app_tools"
 # Sent with every session the core lists it for; the app sets nothing.
 AGENT_APPROVALS_FEATURE = "agent_approvals"
-
-
-def check_permission_modes(mode: str, features: tuple[str, ...]) -> None:
-    """Refuse modes that require a feature missing from the core handshake."""
-    if mode in ("auto_review", "full_access") and PERMISSION_MODES_FEATURE not in features:
-        raise WireError("unsupported_setting", "The core does not support this approval mode.")
 
 
 def mode_acknowledgement(mode: str, acknowledged: bool) -> dict[str, bool]:
@@ -510,21 +501,9 @@ class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
     def __init__(
-        self, session_ref: str, provider: Provider, *, approval_mode: str = "ask",
-        ephemeral: bool = False, policy: bool = False, configured_run: bool = False,
-        app_tools: bool = False, app_tools_multi_server: bool = False,
-        app_tools_system_prompt: bool = False,
+        self, session_ref: str, provider: Provider, *, configured_run: bool = False,
     ):
         self._identity = session_ref, provider
-        self._approval_mode = approval_mode
-        self._ephemeral = ephemeral
-        self._policy = policy
-        self._app_tools = app_tools
-        self._app_tools_multi_server = app_tools_multi_server
-        self._app_tools_parts = (
-            (APP_TOOLS_MULTI_SERVER, app_tools_multi_server),
-            (APP_TOOLS_SYSTEM_PROMPT, app_tools_system_prompt),
-        )
         self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
         self._greeted = False
         self._finished = False
@@ -563,18 +542,6 @@ class SessionFrames:
         _validate(frame, kind, self._tables[kind])
         if kind == "hello":
             hello = _decode_hello(frame)
-            if "interactive" not in hello.features:
-                raise WireError("unsupported_setting", "The core does not support interactive sessions.")
-            if self._policy and "approval_policy" not in hello.features:
-                raise WireError("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
-            if self._app_tools and APP_TOOLS_FEATURE not in hello.features:
-                raise WireError("unsupported_setting", "The core does not support app_tools sessions.")
-            for name, needed in self._app_tools_parts:
-                if needed and name not in hello.features:
-                    raise WireError("unsupported_setting", f"The core does not support {name} sessions.")
-            check_permission_modes(self._approval_mode, hello.features)
-            if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
-                raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")
             self._agent_approvals = AGENT_APPROVALS_FEATURE in hello.features
             self._greeted = True
             return hello

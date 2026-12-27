@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+from _repository import CURRENT, OLDER_CORE
 from agent_subprocess import Client, ImageInput, Prompt, RunRequest, RunSettingError, Session
 from agent_subprocess import _protocol_tables as _tables, _run_rules
 from agent_subprocess._core import RunOperation, _request_frame
@@ -198,13 +199,10 @@ class ImageConstructors(unittest.TestCase):
 
 class ProtocolAdmission(unittest.TestCase):
     def test_independent_hello_bits(self):
-        for opt_in, hello_feature, code in (
-            ("max_used_percent", "image_input", "limit_unsupported"),
-            ("images", "usage_headroom", "unsupported_input"),
-        ):
+        for opt_in, hello_feature in (("max_used_percent", "image_input"), ("images", "usage_headroom")):
             with self.subTest(opt_in=opt_in), self.assertRaises(MissingCoreFeature) as caught:
                 InboundFrames("test", "claude", frozenset({opt_in})).accept(hello(hello_feature))
-            self.assertEqual(caught.exception.code, code)
+            self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_guard_readings_are_ordered_requested_and_consistent(self):
         reading = {"kind": "session", "used_percent": 85, "window_minutes": 300, "resets_at": "2030-01-01T00:00:00Z"}
@@ -213,7 +211,7 @@ class ProtocolAdmission(unittest.TestCase):
             result = InboundFrames("test", "claude", frozenset(opt),
                                    thresholds={"session": 80, "weekly": 90} if opt else None,
                                    on_unavailable=policy)
-            result.accept(hello("usage_headroom", "image_input"))
+            result.accept(hello(*CURRENT))
             return result
 
         accepted = inbound("max_used_percent").accept(finished("usage_headroom", usage_readings=[reading]))
@@ -243,14 +241,14 @@ class ProtocolAdmission(unittest.TestCase):
             (("images",), "image_cleanup_failed", {**error, "path": "/synthetic"}),
         ):
             frames = InboundFrames("test", "claude", frozenset(opt))
-            frames.accept(hello("image_input"))
+            frames.accept(hello(*CURRENT))
             with self.assertRaises(WireError):
                 frames.accept(finished(code, image_cleanup_error=payload))
         for code, status in (
             ("image_cleanup_failed", "failed"), ("timeout", "timed_out"), ("cancelled", "cancelled")
         ):
             frames = InboundFrames("test", "claude", frozenset({"images"}))
-            frames.accept(hello("image_input"))
+            frames.accept(hello(*CURRENT))
             frame = json.loads(finished(code, image_cleanup_error=error))
             frame["result"]["status"] = status
             result = frames.accept(line(frame)).result
@@ -265,7 +263,7 @@ class ProtocolAdmission(unittest.TestCase):
         self.assertEqual((sent["provider"], sent["prompt"], opt_ins), ("codex", "x", frozenset({"images"})))
         self.assertEqual([base64.b64decode(image["data"], validate=True) for image in sent["images"]], list(stills))
         frames = InboundFrames("test", "codex", opt_ins)
-        frames.accept(hello("image_input"))
+        frames.accept(hello(*CURRENT))
         result = frames.accept(finished(provider="codex", actual_model="gpt-fixture")).result
         self.assertEqual((result.provider, result.status, result.text, result.actual_model),
                          ("codex", "succeeded", "OK", "gpt-fixture"))

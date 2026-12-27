@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from _rule_public import reduce
 from _rule_status import _STATUS_ROW
-from _rule_values import CASES, PROVIDERS
+from _rule_values import CASES
 from agent_subprocess import ProviderInfo, RunError, RunResult
 from agent_subprocess._auth import AuthFinished, AuthResult
 from agent_subprocess._install import InstallResult
@@ -23,11 +23,14 @@ from agent_subprocess._update import CliUpdateCheck, CliUpdateResult
 
 TEXT = "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH."
 # Cases of one system's recording that the rule covers, on every system the same.
-CASES_PER_SYSTEM = 2425
+CASES_PER_SYSTEM = 2394
 # Run cases of the fake core's handshake section that are refusals. The fake
 # core must not answer their check, so the real core does.
 REFUSED_RUNS = ("run native tools",)
-_PATTERN = re.compile(r"older_core |facts \w+/core without |replay handshake .+/(?!None$)[^/]+$")
+# Event credit is not required (until B5), so a core without it is current and
+# answers as recorded, like one with every feature.
+CURRENT_HELLOS = ("/None", "/interactive_event_credit")
+_PATTERN = re.compile(r"older_core |facts \w+/core without |replay handshake .+/(?!(?:None|interactive_event_credit)$)[^/]+$")
 _ERROR = RunError("core_error", TEXT)
 _ID = "0" * 32
 _PLAIN = SimpleNamespace(scrub=lambda text: text)
@@ -44,7 +47,7 @@ def covered(key: str) -> bool:
 def check_refusals(expected: dict) -> None:
     """The refused runs are exactly the ones the fake core leaves to the real core,
     so no refusal is answered by the fake."""
-    refused = {key for key, answer in expected.items()
+    refused = {key.replace(CURRENT_HELLOS[1], CURRENT_HELLOS[0]) for key, answer in expected.items()
                if key.startswith(("replay handshake run ", "replay approvals run/")) and not covered(key)
                and json.dumps(answer[0] if key.startswith("replay approvals") else answer).startswith('["raise"')}
     named = {f"replay handshake {name}/None" for name in REFUSED_RUNS}
@@ -81,7 +84,7 @@ def _answer(key: str, queries) -> object:
         name = key.split(" ")[1]
         if name == "list_providers":
             return [[item.provider, item.version, item.compatible, item.auth_status, list(item.features)]
-                    for item in map(_entry, PROVIDERS)]
+                    for item in map(_entry, ("codex", "claude"))]
         provider = "claude" if name == "inspect_workspace_trust" else "codex"
         return reduce(_PLAIN, _result(name, provider))
     name = key.removeprefix("replay handshake ").rsplit("/", 1)[0]
