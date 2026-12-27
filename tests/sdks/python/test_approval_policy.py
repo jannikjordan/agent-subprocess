@@ -323,6 +323,11 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(first=first, second=second), self.assertRaises(WireError):
                 decoded(f', "policy_decision": {first}, "policy_decision": {second}')
 
+    def test_a_decision_that_is_no_text_is_a_bad_frame(self):
+        for value in ("5", "true", '["accept"]', '{"decision": "accept"}'):
+            with self.subTest(value), self.assertRaises(WireError):
+                decoded(f', "policy_decision": {value}')
+
     async def test_public_entry_refuses_policy_before_core_allocation(self):
         from agent_subprocess import Client
         for choice in ("auto_approve", "auto_deny"):

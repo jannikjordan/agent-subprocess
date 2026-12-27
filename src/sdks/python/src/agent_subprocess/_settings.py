@@ -16,8 +16,9 @@ import json
 import math
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
+from functools import partial
 from typing import TypeVar
 
 from . import _protocol_tables as _tables
@@ -68,10 +69,18 @@ def snapshot(request: object, kind: type[_Request]) -> _Request:
     """Every field of the caller's request, read once, in a request of the
     library's own class, so that no code of a subclass runs again. The provider
     is kept as the characters that are checked and looked up."""
-    values = {member.name: getattr(request, member.name) for member in fields(kind)}
+    values = {member.name: _read(partial(getattr, request, member.name)) for member in fields(kind)}
     if isinstance(values["provider"], str):
         values["provider"] = str.__str__(values["provider"])
     return kind(**values)
+
+
+def _read(read: Callable[[], object]) -> object:
+    """What the caller's code gives, or what no core accepts where it raises."""
+    try:
+        return read()
+    except Exception:
+        return object()
 
 
 def read_run(request: RunRequest, tags_fit: bool) -> Settings:
@@ -109,10 +118,7 @@ def _as_tuple(value: object) -> object:
     """Any sequence of names is accepted, so it is read as a tuple."""
     if type(value) in (list, tuple) or not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         return value
-    try:
-        return tuple(itertools.islice(value, _MOST_ENTRIES))
-    except Exception:  # iterating is the caller's code
-        return object()  # sent as what no core accepts
+    return _read(lambda: tuple(itertools.islice(value, _MOST_ENTRIES)))
 
 
 class _Full(Exception):

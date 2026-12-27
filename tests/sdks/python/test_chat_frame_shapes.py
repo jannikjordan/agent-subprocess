@@ -11,11 +11,11 @@ from pathlib import Path
 from types import MappingProxyType
 
 from _scenarios import wait_until
-from agent_subprocess import AppToolsServers, Client, SessionRequest
+from agent_subprocess import AppToolsServers, Client, RunSettingError, SessionRequest
 from agent_subprocess._core_operations import SessionOperation
 from test_chat_check import ChatFixture, answer
-from test_core_check import _LINE
-from test_run_frame_shapes import CLI, SERVER, UUID, WORK, P, S, app, assert_same_settings, Moving, changing
+from test_core_check import _EOF, _LINE, refusal
+from test_run_frame_shapes import CLI, SERVER, UUID, WORK, P, S, app, assert_same_settings, Moving, changing, raising
 
 BASE = {"type": "open_session", "session_ref": "s1", "provider": "codex", "cwd": WORK, "permissions": "user_cli",
         "workspace_trusted": True, "approval_mode": "ask"}
@@ -104,6 +104,17 @@ class ChatSnapshotTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
         check, opened = await self.frames_of(self.request(cwd=path))
         assert_same_settings(self, check, opened)
         self.assertEqual(path.reads, 1)
+
+    async def test_a_getter_that_raises_is_a_value_the_core_refuses(self):
+        for name in ("provider", "title", "env_passthrough"):
+            with self.subTest(name):
+                self.script(_LINE, answer(refusal=refusal("setting")), _EOF)
+                request = raising(SessionRequest, name, ValueError("Synthetic getter."), provider="codex",
+                                  cwd=self.root, workspace_trusted=True)
+                with self.assertRaisesRegex(RunSettingError, "Synthetic refusal."):
+                    await self.opening(request)
+                check, = self.sent()
+                self.assertEqual(check["selection"][name], {"$invalid": True})
 
     async def test_a_request_subclass_is_not_built_again(self):
         request = changing(SessionRequest, "title", provider="codex", cwd=self.root, workspace_trusted=True)

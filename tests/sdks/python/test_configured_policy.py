@@ -18,7 +18,7 @@ from _policy_cells import CODEX_OPEN, close_codex, load_generator
 from _asking import evidence_off, preflight
 from _binaries import needs_debug_core
 from test_approval_policy import ScriptedTransport, answered, card
-from test_configured_run import control
+from test_configured_run import RUN, control
 from test_session_conformance import _BUDGET
 
 
@@ -218,6 +218,23 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                     transport = session._transport
                     async with asyncio.timeout(_BUDGET):
                         await session._on_control(control('claude', 1, 'approval_request', **card('tool', **answer)), 100)
+                        await asyncio.gather(*session._policy_tasks)
+                    self.assertTrue(transport.session_cancelled)
+                    self.assertFalse(transport.frames)
+
+    async def test_a_decision_the_sdk_does_not_know_cancels_the_run_unapproved(self):
+        for provider in ('claude', 'codex'):
+            for choice in ('auto_approve', 'auto_deny'):
+                with self.subTest(provider=provider, choice=choice):
+                    session = self.session(provider, choice, True)
+                    transport = session._transport
+                    decoder = InboundFrames(RUN, provider, frozenset({'workspace_trusted'}))
+                    decoder.accept(json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.18.0',
+                                               'features': list(CURRENT)}).encode())
+                    data = card('tool' if provider == 'claude' else 'command', policy_decision='allow_forever')
+                    frame = decoder.accept(json.dumps(control(provider, 1, 'approval_request', **data)).encode())
+                    async with asyncio.timeout(_BUDGET):
+                        await session._on_control(frame, 100)
                         await asyncio.gather(*session._policy_tasks)
                     self.assertTrue(transport.session_cancelled)
                     self.assertFalse(transport.frames)

@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -195,8 +196,12 @@ class AssistantSession:
 
     async def _open(self) -> None:
         """Wait until the session is ready or ended, and raise what the core
-        refuses as a setting or session error."""
-        await await_check(self._transport, self._transport.session_opened)
+        refuses as a setting or session error.
+
+        A provider that cannot be hashed is the TypeError it always was where the
+        core's refusal raises nothing.
+        """
+        await await_check(self._transport, self._transport.session_opened, partial(hash, self._provider))
 
     async def events(self) -> AsyncIterator[SessionEvent]:
         """Read the session stream through its one terminal event."""

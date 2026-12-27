@@ -13,7 +13,7 @@ import time
 import uuid
 from dataclasses import replace
 from collections import deque
-from collections.abc import AsyncIterator, Hashable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -520,11 +520,16 @@ class Client:
             raise WorkspaceTrustError(result)
         return result
 
+    def _launcher_of(self, provider: object) -> tuple[str, ...] | None:
+        """The app's launcher of `provider`; none for one that is no text, which
+        the core refuses."""
+        return self._executables.get(provider) if isinstance(provider, str) else None
+
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:
         """Start one run and clean it up when leaving the context."""
         request = snapshot(request, RunRequest)
-        session = Session(request, self._executables.get(request.provider), _core=self._core, _ask_first=False)
+        session = Session(request, self._launcher_of(request.provider), _core=self._core, _ask_first=False)
         await session._asked()
         try:
             yield session
@@ -544,11 +549,6 @@ class Client:
         Worker and provider refusals arrive on the event stream.
         """
         request = snapshot(request, SessionRequest)
-        provider = request.provider
-        # A provider that cannot be looked up is refused by the core first, and is
-        # the TypeError it always was where that refusal raises nothing.
-        launcher = self._executables.get(provider) if isinstance(provider, Hashable) else None
-        session = AssistantSession(self._core, request, launcher)
+        session = AssistantSession(self._core, request, self._launcher_of(request.provider))
         await session._open()
-        hash(provider)
         return session

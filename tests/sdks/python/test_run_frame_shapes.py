@@ -15,9 +15,10 @@ from unittest.mock import patch
 from _binaries import fake_core
 from _scenarios import install_sidecar, wait_until
 from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, ReportSpec, ReportType, RunRequest,
-                              _client, _core)
+                              RunSettingError, SessionRequest, _client, _core)
 from agent_subprocess._core_operations import RunOperation
-from test_core_check import _DONE, _EOF, _HELLO, _LINE, BOUND, RUN_ID, checked, frames_sent
+from agent_subprocess._settings import snapshot
+from test_core_check import _DONE, _EOF, _HELLO, _LINE, BOUND, RUN_ID, checked, frames_sent, refusal
 
 WORK = os.path.abspath("work")
 CLI = os.path.abspath("cli")
@@ -68,6 +69,22 @@ def changing(kind, attribute, **fields):
             return len(times)
 
     return Changing(**fields)
+
+
+def raising(kind, attribute, error, **fields):
+    """A request of a subclass of `kind` whose getter of `attribute` raises
+    `error` once the request is built."""
+    built = []
+
+    def get(self):
+        if built:
+            raise error
+        return self.__dict__[attribute]
+
+    member = property(get, lambda self, value: self.__dict__.__setitem__(attribute, value))
+    request = type("Raising", (kind,), {attribute: member})(**fields)
+    built.append(True)
+    return request
 
 
 def _value(item):
@@ -190,6 +207,27 @@ class RunSnapshotTest(unittest.IsolatedAsyncioTestCase):
         check, sent = await self.frames_of(self.request(cwd=path))
         assert_same_settings(self, check, sent)
         self.assertEqual(path.reads, 1)
+
+    async def test_a_getter_that_raises_is_a_value_the_core_refuses(self):
+        for name in ("provider", "cwd", "model", "native_tools"):
+            with self.subTest(name):
+                install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [
+                    {"emit": _HELLO}, _LINE, checked(refusal=refusal("setting")), _EOF]}, "observed.jsonl")
+                (self.root / "observed.jsonl").unlink(missing_ok=True)
+                request = raising(RunRequest, name, ValueError("Synthetic getter."), provider="codex",
+                                  cwd=str(self.root), prompt=Prompt.text("Synthetic."))
+                with self.assertRaisesRegex(RunSettingError, "Synthetic refusal."):
+                    async with asyncio.timeout(BOUND):
+                        await Client().run(request)
+                check, = frames_sent(self.root / "observed.jsonl")
+                self.assertEqual(check["selection"][name], {"$invalid": True})
+
+    def test_an_interrupt_in_a_getter_passes_through(self):
+        for kind, fields in ((RunRequest, {"prompt": "Synthetic."}), (SessionRequest, {})):
+            with self.subTest(kind.__name__):
+                request = raising(kind, "model", KeyboardInterrupt(), provider="codex", cwd=WORK, **fields)
+                with self.assertRaises(KeyboardInterrupt):
+                    snapshot(request, kind)
 
     async def test_a_request_subclass_is_not_built_again(self):
         request = changing(RunRequest, "model", provider="codex", cwd=str(self.root), prompt=Prompt.text("Synthetic."))

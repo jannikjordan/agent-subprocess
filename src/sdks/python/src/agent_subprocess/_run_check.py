@@ -41,13 +41,15 @@ def raise_refusal(answer: Checked | None) -> None:
     raise RunSettingError(**fields)
 
 
-async def await_check(transport: "_core.CoreTransport", answered: Callable[[], Awaitable[object]]) -> Checked | None:
+async def await_check(transport: "_core.CoreTransport", answered: Callable[[], Awaitable[object]],
+                      accept: Callable[[], object] = lambda: None) -> Checked | None:
     """Wait with `answered` for the core's answer and raise what a refusal says
-    to raise. A refused or cancelled caller gets that back only once the core
-    is gone."""
+    to raise, then what `accept` raises where the refusal raised nothing. Such a
+    caller, or a cancelled one, gets that back only once the core is gone."""
     try:
         await answered()
         raise_refusal(transport.answer)
+        accept()
     except (asyncio.CancelledError, Exception):
         transport.cancel()  # changes nothing once the operation settled
         await _outlast_core(transport)
