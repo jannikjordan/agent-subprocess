@@ -123,13 +123,17 @@ class EncoderTest(unittest.TestCase):
         self.assertEqual(settings.request.max_used_percent, {"session": 50.0})
         self.assertEqual(settings.request.cwd, "work")
 
-    def test_the_frame_names_the_run_and_its_launcher(self):
-        settings = _settings.read_run(request(), True)
-        frame = json.loads(settings.frame("run-1", Path("/synthetic/cli")))
+    def test_the_frame_names_the_run(self):
+        frame = json.loads(_settings.read_run(request(), True).frame("run-1"))
         self.assertEqual((frame["type"], frame["id"], frame["operation"]), ("check", "run-1", "run"))
-        self.assertEqual(frame["selection"]["executable"], [str(Path("/synthetic/cli"))])
-        self.assertNotIn("executable", json.loads(settings.frame("run-1"))["selection"])
-        self.assertEqual(json.loads(settings.frame("run-1", 5))["selection"]["executable"], [])
+        self.assertEqual(set(frame), {"type", "id", "operation", "selection"})
+
+    def test_the_launcher_goes_only_where_the_run_frame_can_carry_it(self):
+        settings = _settings.read_run(request(), True)
+        sent = json.loads(settings.frame("run-1", ("/synthetic/cli", "argument")))
+        self.assertEqual(sent["executable"], ["/synthetic/cli", "argument"])
+        for unusable in ((), ("",), (1,), object()):
+            self.assertNotIn("executable", json.loads(settings.frame("run-1", unusable)))
 
     def test_no_value_reaches_a_repr(self):
         settings = _settings.read_run(request(prompt=Prompt.text("secret prompt"), model="secret-model"), True)

@@ -43,7 +43,7 @@ def complete(features: list, missing: str | None = None) -> list:
 def check_steps(lane: bool) -> list:
     """What the fake core does before a run's request: answer the check with no
     refusal. Nothing where the SDK does not ask (`lane` is the run's control lane)."""
-    if not _core.RunOperation(_RUN_ID, None).checks:
+    if "settings" not in _core.RunOperation.__dataclass_fields__:
         return []
     return [_READ, {"emit": {"type": "checked", "id": _RUN_ID, "refusal": None, "control_lane": lane}}]
 

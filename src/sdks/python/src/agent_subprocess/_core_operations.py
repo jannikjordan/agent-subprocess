@@ -11,7 +11,6 @@ from ._auth import AuthEvent, AuthOperation
 from ._install import InstallOperation
 from ._models import (
     AppToolsServers,
-    Prompt,
     ProviderInfo,
     RunError,
     RunEvent,
@@ -20,6 +19,7 @@ from ._models import (
     SessionRequest,
 )
 from ._session_events import SessionFailure, SessionResult
+from ._settings import Settings
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
 from ._update import UpdateOperation
@@ -49,13 +49,9 @@ class RunOperation:
     run_id: str
     request: RunRequest
     executable: object = None
-    startup_error: RunError | None = field(default=None, kw_only=True)
-
-    @property
-    def configured(self) -> bool:
-        """Only requests that reach the configured driver use its control lane."""
-        return (self.request.permissions == "user_cli" and not self.request.max_used_percent
-                and not (isinstance(self.request.prompt, Prompt) and self.request.prompt.images))
+    #: The request as read once. With it the core is asked before the request
+    #: is written; only the transport's own tests leave it out.
+    settings: Settings | None = field(default=None, kw_only=True)
 
     @property
     def budget(self) -> object:
@@ -64,11 +60,12 @@ class RunOperation:
     @property
     def checks(self) -> bool:
         """Whether the core is asked before the request is written."""
-        return False
+        return self.settings is not None
 
-    def check_frame(self) -> bytes:
-        """The settings of the request, read once, as a `check` frame."""
-        raise NotImplementedError
+    def check_frame(self, host_cwd: str | OSError | None = None) -> bytes:
+        """The settings of the request as a `check` frame."""
+        assert self.settings is not None
+        return self.settings.frame(self.run_id, _host_relative(self.executable, host_cwd))
 
     def payload(self, host_cwd: str | OSError | None) -> "tuple[RequestFrame, InboundFrames]":
         """The request frame and the decoder of its answers, encoded after the core allowed it."""
@@ -78,8 +75,6 @@ class RunOperation:
     def prepare(
         self, seconds: float, host_cwd: str | OSError | None = None,
     ) -> tuple[bytes, frozenset[str]]:
-        if self.startup_error is not None:
-            raise WireError(self.startup_error.code, self.startup_error.message)
         request = replace(self.request, deadline_seconds=seconds)
         return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
 
@@ -243,8 +238,9 @@ def first_request(
 ) -> "tuple[RequestFrame | bytes | SessionOpenEncodings, InboundFrames | SessionFrames]":
     """What is written to a new core, and the decoder of its first answers."""
     if asks(operation):
-        # This decoder reads only the hello; the check brings its own.
-        return operation.check_frame(), operation.inbound(frozenset())
+        # This decoder reads only the hello, and nothing of the unchecked
+        # settings; the check brings its own.
+        return operation.check_frame(host_cwd), InboundFrames()
     request = (operation.frame() if isinstance(operation, SessionOperation)
                else _request_frame(operation, host_cwd))
     if isinstance(operation, RunOperation):

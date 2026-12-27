@@ -44,7 +44,7 @@ class Checking(_core.RunOperation):
     def checks(self) -> bool:
         return True
 
-    def check_frame(self) -> bytes:
+    def check_frame(self, host_cwd=None) -> bytes:
         return json.dumps({"type": "check", "id": self.run_id, "operation": "run", "selection": {}}).encode() + b"\n"
 
     def payload(self, host_cwd):
@@ -189,7 +189,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.frames(), ["check"])
 
     async def test_a_core_that_never_answers_is_let_go_at_the_watchdog(self):
-        transport = self.transport(_LINE, {"sleep_ms": 20000}, run=operation(deadline=0.2), watchdog_seconds=0.5)
+        transport = self.transport(_LINE, {"sleep_ms": 20000}, run=operation(deadline=2), watchdog_seconds=0.5)
         self.assert_error((await asyncio.wait_for(transport.result(), BOUND)).result, "core_error", _core._EXPIRED)
         await asyncio.wait_for(transport.closed(), 30)
 

@@ -137,7 +137,7 @@ class CheckStage:
         """Whether an allowed run uses the control lane for approvals and commands."""
         if self.answer is not None:
             return self.answer.control_lane
-        return getattr(self._operation, "configured", False)
+        return False
 
     def _on_checked(self, answer: Checked) -> None:
         """Act on the answer while the caller still waits for it."""

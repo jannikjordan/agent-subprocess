@@ -10,6 +10,7 @@ Values are the application's: nothing here logs them or repeats them in an
 error.
 """
 
+import contextlib
 import math
 import os
 import sys
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field, fields, replace
 
 from . import _protocol_tables as _tables
 from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest
-from ._wire import _encode
+from ._wire import _argv, _encode
 
 # Text beyond this goes as its length; the frame schema's `$long` minimum.
 _LONG_BYTES = 64 * 1024
@@ -41,10 +42,12 @@ class Settings:
 
     def frame(self, run_id: str, executable: object = None) -> bytes:
         """The `check` frame of a run."""
-        selection = self.selection
+        frame = {"type": "check", "id": run_id, "operation": "run", "selection": self.selection}
         if executable is not None:
-            selection = {**selection, "executable": _executable(executable)}
-        return _encode({"type": "check", "id": run_id, "operation": "run", "selection": selection})
+            # A launcher the run frame cannot carry is that frame's own error.
+            with contextlib.suppress(Exception):
+                frame["executable"] = _argv(executable)
+        return _encode(frame)
 
 
 def read_run(request: RunRequest, tags_fit: bool) -> Settings:
@@ -158,16 +161,3 @@ def _payload(kind: type):
 
 # The settings whose contents only the request frame carries.
 _PAYLOADS = {"prompt": _prompt, "output_schema": _payload(Mapping), "reports": _payload(ReportSpec)}
-
-
-def _executable(executable: object) -> object:
-    """The launcher as the run frame writes it, for the evidence that depends on it.
-
-    A value that is no list of paths is left for the run frame to refuse.
-    """
-    items = executable if isinstance(executable, (list, tuple)) else (executable,)
-    try:
-        argv = [os.fspath(item) for item in items]
-    except Exception:
-        return []
-    return argv if all(isinstance(item, str) for item in argv) else []

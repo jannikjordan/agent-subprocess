@@ -118,8 +118,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                         if name in fields:
                             fields[name] = Poison()
                     request = RunRequest(provider, '.', Prompt.text('Synthetic.'), **fields)
-                    await self.assert_entry_failure(request, 'unsupported_setting', message,
-                                                    os=os_name, eligible=_run_rules.verified)
+                    await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name)
 
     def test_verified_clean_d_selections_pass_preflight_and_encoding(self):
         for os_name in ('darwin', 'linux', 'win32'):
@@ -148,7 +147,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_malformed_s_plus_d_has_the_plan_literal_on_all_four_paths(self):
         request = RunRequest('claude', '.', Poison(), output_schema=Poison(), answer_deltas=True)
-        await self.assert_entry_failure(request, 'unsupported_setting', SD)
+        await self.assert_entry_failure(request, 'unsupported_setting', SD, os='darwin')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             argv = install_fake(root, 'claude', {'run': {'steps': []}})
@@ -190,7 +189,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         message = next(message for fields, message in cases(os_name, eligible=lambda *_: False) if fields == {
             'provider': 'claude', 'permissions': 'prompt_only', 'answer_deltas': True})
         request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=True)
-        await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name, eligible=lambda *_: False)
+        await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name, eligible=False)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             argv = install_fake(root, 'claude', {'run': {'steps': []}})
@@ -329,7 +328,7 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + 'FIXTURE_CLI': executable[0], CONFINE_HOOK: str(root)}
             request = RunRequest('claude', workspace, Prompt.text('Synthetic.'), deadline_seconds=20, answer_deltas=explicit)
             delivered, events = [], []
-            with patch.dict(os.environ, hooks), patch.object(_client, 'preflight', fixture_preflight):
+            with patch.dict(os.environ, hooks):
                 async with Client(executables={'claude': tuple(executable)}).start(request) as handle:
                     async for event in handle.events():
                         events.append(event)

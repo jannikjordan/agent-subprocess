@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar
+from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar
 from _policy_cells import CODEX_OPEN
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
@@ -132,6 +132,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
             binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
             install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
                 {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])},
+                *checked_steps(RUN, True),
                 {'read_stdin': {'lines': 1}},
                 {'emit': dict(type='finished', result=dict(run_id=RUN, provider='codex', status='failed', text=None,
                     error=dict(code='unsupported_setting', message=message)))},
@@ -165,6 +166,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         features.append('run_usage')
                     steps = [
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=features)},
+                        *checked_steps(RUN, True),
                         {'read_stdin': {'lines': 1}},
                         {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
                         {'read_stdin': {'lines': 1}},
@@ -172,7 +174,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         {'emit': control(provider, 3, 'command_result', command_id='reply', outcome='accepted', error=None)},
                     ]
                     if credited:
-                        steps[3]['read_stdin']['lines'] = 2
+                        steps[5]['read_stdin']['lines'] = 2
                         steps.append({'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
                     if text:
                         steps.append({'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text=text)})

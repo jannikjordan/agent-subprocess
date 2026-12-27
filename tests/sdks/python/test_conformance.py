@@ -917,7 +917,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
         refused = False
-        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
+        with self.confined_discovery(setup):
             try:
                 events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
             except RunSettingError as error:

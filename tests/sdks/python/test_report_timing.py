@@ -332,7 +332,7 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
             request = RunRequest(provider, workspace, Prompt.text("Report the synthetic milestone."),
                                  deadline_seconds=20, reports=SPEC)
             reports = []
-            with patch.dict(os.environ, hooks), patch.object(_client, "preflight", fixture_preflight):
+            with patch.dict(os.environ, hooks):
                 async with Client(executables={provider: tuple(executable)}).start(request) as session:
                     async for event in session.events():
                         if event.kind == "report":
