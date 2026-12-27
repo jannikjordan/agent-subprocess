@@ -42,6 +42,15 @@ def _shown(provider, action, method, sequence, status, code, raised):
     return finished.result.error.message
 
 
+def _device_shown(data):
+    """Whether the decoder hands a device challenge with `data` to the app."""
+    operation = _auth.AuthOperation(_ID, "codex", "sign_in", "device", 10.0, None)
+    frames = _auth.AuthFrames(operation)
+    frames.sequence = 1
+    return frames._event({"type": "auth_event", **operation.identity(), "sequence": 2,
+                          "kind": "device_challenge", "data": data}) is not None
+
+
 class CoreTextTests(TestCase):
     def test_every_row_reads_the_same_in_the_sdk(self):
         for row in _ROWS:
@@ -58,6 +67,16 @@ class CoreTextTests(TestCase):
             for url in _ADDRESSES[name]:
                 with self.subTest(url=url):
                     self.assertEqual(_auth._browser_url(url), accepted)
+
+    def test_the_sdk_judges_the_shared_device_addresses_and_codes_as_the_core_does(self):
+        for list_, member, other, value in (
+            ("urls", "url", "code", "ABCD"),
+            ("codes", "code", "url", tables.AUTH_DEVICE_ADDRESS["url"]),
+        ):
+            for verdict, accepted in (("accepted", True), ("refused", False)):
+                for case in _ADDRESSES["device"][list_][verdict]:
+                    with self.subTest(case=case):
+                        self.assertEqual(_device_shown({member: case, other: value}), accepted)
 
     def test_sdk_sentences_are_those_of_the_schema(self):
         # What the core writes elsewhere: the CLI detection and the OS errors.

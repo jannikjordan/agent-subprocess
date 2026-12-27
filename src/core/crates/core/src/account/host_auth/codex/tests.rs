@@ -1,4 +1,5 @@
-use super::connection::browser_url;
+use super::connection::{browser_url, challenge};
+use crate::rules::run_rules::table;
 use super::*;
 use crate::wire::protocol;
 use serde_json::Value;
@@ -237,6 +238,25 @@ fn accepts_and_refuses_the_shared_sign_in_addresses() {
     for (list, accepted) in [("accepted", true), ("refused", false)] {
         for url in file[list].as_array().unwrap() {
             assert_eq!(browser_url(url.as_str().unwrap()), accepted, "{url}");
+        }
+    }
+}
+
+#[test]
+fn accepts_and_refuses_the_shared_device_addresses_and_codes() {
+    let file: serde_json::Value = serde_json::from_str(ADDRESSES).unwrap();
+    let device = &file["device"];
+    let fixed = [
+        ("urls", "verificationUrl", "userCode", "ABCD"),
+        ("codes", "userCode", "verificationUrl", table::AUTH_DEVICE_URL),
+    ];
+    for (list, member, other, value) in fixed {
+        for (verdict, accepted) in [("accepted", true), ("refused", false)] {
+            for case in device[list][verdict].as_array().unwrap() {
+                let answer = serde_json::json!({ member: case, other: value });
+                let challenge = challenge(Method::Device, &answer);
+                assert_eq!(challenge.is_some(), accepted, "{case}");
+            }
         }
     }
 }
