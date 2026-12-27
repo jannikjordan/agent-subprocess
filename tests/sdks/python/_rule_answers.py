@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
+from _rule_replay import replaying
 from _rule_status import StatusQueries
 from _rule_selection import SKIPPED, Selection
 from _rule_values import read_app_images, CASES, PROVIDERS, executables, observations_name, pair_cases, request_fields, single_cases
@@ -162,7 +163,7 @@ def synthetic_host():
         environment.update({name: os.environ[name] for name in _FIXTURES if name in os.environ})
         # Relative paths of a case resolve against the current directory, which must not be a checkout.
         with patch.dict(os.environ, environment, clear=True), chdir(workspace), _any_kernel(), \
-                patch.object(CoreTransport, "__init__", _tracked_start):
+                patch.object(CoreTransport, "__init__", _tracked_start), replaying():
             yield root, workspace, fake
 
 

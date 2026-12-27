@@ -1,8 +1,10 @@
 """`feature_status` asked of hand-built values and of inventories of each CLI variant."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from operator import attrgetter
 
+from _rule_replay import WORKERS
 from _rule_public import reduce
 from _rule_selection import SKIPPED
 from _rule_values import CASES, PROVIDERS, executables
@@ -60,11 +62,13 @@ class StatusQueries:
         return found
 
     def _queries(self, info, inventory: str) -> dict:
-        grouped = {}
+        grouped, asked = {}, {}
         for group, name, query in _queries(info, inventory):
-            asked = self.selection.asks(f"status {info.provider}/{inventory} {group} {name}")
-            grouped.setdefault(group, {})[name] = (
-                self.status_outcome(info, query) if asked else self.outcomes.number(SKIPPED))
+            if self.selection.asks(f"status {info.provider}/{inventory} {group} {name}"):
+                asked[group, name] = query
+            grouped.setdefault(group, {})[name] = self.outcomes.number(SKIPPED)
+        for (group, name), number in self.status_outcomes(info, asked).items():
+            grouped[group][name] = number
         return grouped
 
     def _row(self, row: tuple) -> int:
@@ -75,14 +79,20 @@ class StatusQueries:
             number = self._rows[row] = self.statuses.number(self.scrub(row))
         return number
 
-    def status_outcome(self, info, query: dict) -> int:
-        """The answer of one `feature_status` call."""
-        try:
-            rows = info.feature_status(**query)
-            answer = [self._row(_STATUS_ROW(row)) for row in rows]
-        except Exception as error:
-            answer = self.failure(error)
-        return self.outcomes.number(answer)
+    def status_outcomes(self, info, queries: dict) -> dict:
+        """{key: the number of the answer} of one `feature_status` call per query."""
+        def ask(query: dict):
+            try:
+                return info.feature_status(**query)
+            except Exception as error:
+                return error
+
+        with ThreadPoolExecutor(WORKERS) as pool:
+            answers = pool.map(ask, queries.values())
+            # Numbered in the order of the queries, whichever answer came first.
+            return {key: self.outcomes.number(
+                self.failure(rows) if isinstance(rows, Exception) else [self._row(_STATUS_ROW(row)) for row in rows])
+                for key, rows in zip(queries, answers)}
 
 
 def _depth(inventory: str) -> str:

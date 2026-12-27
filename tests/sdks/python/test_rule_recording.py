@@ -29,6 +29,7 @@ from _rule_facts import _queries
 from _rule_file import cases, inline, load, pack, write
 from _rule_intended import apply
 from _rule_older_core import CASES_PER_SYSTEM, answers, check_refusals, covered
+from _rule_replay import replaying
 from _rule_selection import SKIPPED, Selection, selection
 from _rule_values import RECORDING
 from test_conformance import json_equal
@@ -92,7 +93,8 @@ def differences(groups: tuple[str, ...], every: bool) -> tuple[list, int]:
     older = [key for key in expected if covered(key)]
     if len(older) != CASES_PER_SYSTEM:
         raise RuntimeError(f"{len(older)} recorded cases lack a feature, {CASES_PER_SYSTEM} expected.")
-    expected.update(answers(older, _queries))
+    with replaying():
+        expected.update(answers(older, _queries))
     apply(expected)
     chats = not set(groups) & set(QUERY_SHARDS)
     if groups != GROUPS:
