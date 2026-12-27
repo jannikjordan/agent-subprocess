@@ -21,6 +21,20 @@ def _timeout_hints(load, pointer) -> tuple:
     return tuple((provider, method, pointer(auth, path)) for provider, method, path in auth["x-auth-timeout-hints"])
 
 
+def _addresses(load) -> tuple[dict, dict]:
+    """The constraints of the browser and the device sign-in address, from the event frame."""
+    frames = {
+        frame["properties"]["kind"]["const"]: frame["properties"]["data"].get("properties", {})
+        for frame in load("auth-event")["oneOf"]
+    }
+    url, device = frames["browser_challenge"]["url"], frames["device_challenge"]
+    code = device["code"]
+    return (
+        {**url["x-address"], "max_length": url["maxLength"]},
+        {"url": device["url"]["const"], "code_min": code["minLength"], "code_max": code["maxLength"]},
+    )
+
+
 def python_lines(load, pointer) -> list[str]:
     """What an SDK needs before a core runs, or after it died, and to check an installer answer."""
     terminal = load("auth")["x-auth-caller-terminal"]
@@ -29,9 +43,14 @@ def python_lines(load, pointer) -> list[str]:
         name: ((entry["unix"], entry["windows"]), entry["setup"])
         for name, entry in load("install-cli")["x-install-sources"].items()
     }
+    routes = ", ".join(repr(tuple(route)) for route in terminal["routes"])
+    browser, device = _addresses(load)
     return [
+        "# What a sign-in address must look like before an app may show or open it.",
+        f"AUTH_BROWSER_ADDRESS = {browser!r}",
+        f"AUTH_DEVICE_ADDRESS = {device!r}",
         "# (provider, sign-in method) of each route that runs in the caller's terminal.",
-        f"AUTH_TERMINAL_ROUTES = frozenset({set(map(tuple, terminal['routes']))!r})",
+        f"AUTH_TERMINAL_ROUTES = frozenset(({routes},))",
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
@@ -43,6 +62,20 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
     """The core's constants of the same tables."""
     rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in _timeout_hints(load, pointer))
     lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];"]
+    codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
+    lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
+    browser, device = _addresses(load)
+    redirects = ", ".join(map(rust_str, browser["redirect_uris"]))
+    lines += [f"pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &[{redirects}];"]
+    lines += [
+        f"pub(crate) const AUTH_BROWSER_{name.upper()}: &str = {rust_str(browser[name])};"
+        for name in ("prefix", "key_punctuation", "value_punctuation", "refused", "refused_escaped")
+    ]
+    lines += [
+        f"pub(crate) const AUTH_BROWSER_MAX_LENGTH: usize = {browser['max_length']};",
+        f"pub(crate) const AUTH_DEVICE_URL: &str = {rust_str(device['url'])};",
+        f"pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = ({device['code_min']}, {device['code_max']});",
+    ]
     for name, entry in load("install-cli")["x-install-sources"].items():
         lines += [
             f"pub(crate) const INSTALL_{name.upper()}_{key.upper()}: &str = {rust_str(value)};"

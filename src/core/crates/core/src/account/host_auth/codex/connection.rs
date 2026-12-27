@@ -281,7 +281,7 @@ fn completed<'a>(method: &str, params: Option<&'a Value>) -> Option<(&'a str, Co
     Some((id, completion))
 }
 
-fn challenge(method: Method, answer: &Value) -> Option<Progress> {
+pub(super) fn challenge(method: Method, answer: &Value) -> Option<Progress> {
     match method {
         Method::Browser => {
             let url = answer["authUrl"].as_str()?;
@@ -290,8 +290,9 @@ fn challenge(method: Method, answer: &Value) -> Option<Progress> {
         Method::Device => {
             let url = answer["verificationUrl"].as_str()?;
             let code = answer["userCode"].as_str()?;
-            (url == "https://auth.openai.com/codex/device"
-                && (4..=32).contains(&code.len())
+            let (min, max) = table::AUTH_DEVICE_CODE_LENGTH;
+            (url == table::AUTH_DEVICE_URL
+                && (min..=max).contains(&code.len())
                 && code
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
@@ -302,14 +303,14 @@ fn challenge(method: Method, answer: &Value) -> Option<Progress> {
 }
 
 pub(super) fn browser_url(value: &str) -> bool {
-    if value.len() > 4096
+    if value.len() > table::AUTH_BROWSER_MAX_LENGTH
         || value
             .bytes()
-            .any(|byte| !byte.is_ascii_graphic() || b"#\\".contains(&byte))
+            .any(|byte| !byte.is_ascii_graphic() || table::AUTH_BROWSER_REFUSED.as_bytes().contains(&byte))
     {
         return false;
     }
-    let Some(query) = value.strip_prefix("https://auth.openai.com/oauth/authorize?") else {
+    let Some(query) = value.strip_prefix(table::AUTH_BROWSER_PREFIX) else {
         return false;
     };
     let mut keys = std::collections::HashSet::new();
@@ -321,18 +322,18 @@ pub(super) fn browser_url(value: &str) -> bool {
         if key.is_empty()
             || !key
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                .all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || table::AUTH_BROWSER_KEY_PUNCTUATION.as_bytes().contains(&byte)
+                })
             || !keys.insert(key)
             || !valid_query_value(value)
         {
             return false;
         }
         if key == "redirect_uri" {
-            redirect = matches!(
-                value.replace("%3a", "%3A").replace("%2f", "%2F").as_str(),
-                "http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"
-                    | "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"
-            );
+            let value = value.replace("%3a", "%3A").replace("%2f", "%2F");
+            redirect = table::AUTH_BROWSER_REDIRECTS.contains(&value.as_str());
         }
     }
     redirect
@@ -349,12 +350,14 @@ fn valid_query_value(value: &str) -> bool {
                     .zip(bytes.next().and_then(|byte| char::from(byte).to_digit(16)))
                     .map(|(high, low)| high * 16 + low);
                 if !decoded.is_some_and(|byte| {
-                    (32..127).contains(&byte) && !b"%#\\".contains(&(byte as u8))
+                    (32..127).contains(&byte)
+                        && !table::AUTH_BROWSER_REFUSED_ESCAPED.as_bytes().contains(&(byte as u8))
                 }) {
                     return false;
                 }
             }
-            byte if byte.is_ascii_alphanumeric() || b"-._~+".contains(&byte) => {}
+            byte if byte.is_ascii_alphanumeric()
+                || table::AUTH_BROWSER_VALUE_PUNCTUATION.as_bytes().contains(&byte) => {}
             _ => return false,
         }
     }

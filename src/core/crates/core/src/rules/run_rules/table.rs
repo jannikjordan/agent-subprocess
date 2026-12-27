@@ -205,6 +205,17 @@ pub(super) const NATIVE_INVALID_REMEDY: &str = "Pass a list of distinct register
 pub(super) const NATIVE_ARTIFACT_REMEDY: &str = "Supply a destination with image_generation or omit artifact_dir.";
 pub(crate) const NATIVE_WORKER: &str = "The core does not support native_tools. Upgrade the SDK and bundled core together.";
 pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security."), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.")];
+#[cfg(test)]
+pub(crate) const AUTH_ERROR_CODES: &[&str] = &["auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"];
+pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &["http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback", "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"];
+pub(crate) const AUTH_BROWSER_PREFIX: &str = "https://auth.openai.com/oauth/authorize?";
+pub(crate) const AUTH_BROWSER_KEY_PUNCTUATION: &str = "_";
+pub(crate) const AUTH_BROWSER_VALUE_PUNCTUATION: &str = "-._~+";
+pub(crate) const AUTH_BROWSER_REFUSED: &str = "#\\";
+pub(crate) const AUTH_BROWSER_REFUSED_ESCAPED: &str = "%#\\";
+pub(crate) const AUTH_BROWSER_MAX_LENGTH: usize = 4096;
+pub(crate) const AUTH_DEVICE_URL: &str = "https://auth.openai.com/codex/device";
+pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = (4, 32);
 pub(crate) const INSTALL_CLAUDE_SETUP: &str = "https://code.claude.com/docs/en/setup";
 pub(crate) const INSTALL_CLAUDE_UNIX: &str = "https://claude.ai/install.sh";
 pub(crate) const INSTALL_CLAUDE_WINDOWS: &str = "https://claude.ai/install.cmd";

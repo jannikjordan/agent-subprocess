@@ -40,10 +40,9 @@ fn every_recorded_row_reads_as_the_sdk_showed_it() {
             "unknown" => Status::Unknown,
             other => panic!("unknown status {other}"),
         };
-        let code = crate::rules::run_rules::table::ERROR_CODES
+        let code = crate::rules::run_rules::table::AUTH_ERROR_CODES
             .iter()
             .copied()
-            .chain(AUTH_ONLY_CODES)
             .find(|code| *code == text(&row[5]))
             .unwrap_or_else(|| panic!("unknown code {row}"));
         let public = failure(&route, &status, Failure::new(code, text(&row[6])));
@@ -55,18 +54,3 @@ fn every_recorded_row_reads_as_the_sdk_showed_it() {
     }
     assert!(rows.len() > 200, "{}", rows.len());
 }
-
-/// The codes only a sign-in uses.
-const AUTH_ONLY_CODES: [&str; 11] = [
-    "auth_busy",
-    "auth_check_failed",
-    "auth_cleanup_unsafe",
-    "auth_device_disabled",
-    "auth_flow_failed",
-    "auth_port_conflict",
-    "auth_superseded",
-    "auth_terminal_required",
-    "cli_too_old",
-    "subscription_required",
-    "unqualified_platform",
-];
