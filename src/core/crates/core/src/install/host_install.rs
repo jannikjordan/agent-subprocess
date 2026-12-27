@@ -235,17 +235,22 @@ pub(crate) async fn run(
         Ok(()) => result["outcome"] = json!("installed"),
         Err(error) => {
             report_error(&mut result, id.provider, &error);
-            if !matches!(
-                error.code,
-                "installer_unavailable" | "installer_selection_mismatch"
-            ) {
-                result.as_object_mut().unwrap().remove("destination");
-                result.as_object_mut().unwrap().remove("selected");
-                result.as_object_mut().unwrap().remove("remedy");
-            }
+            trim_failed(&mut result, error.code);
         }
     }
     result
+}
+
+/// Drop what the stages before a failure put on the result and its code does not carry.
+fn trim_failed(result: &mut Value, code: &str) {
+    if !matches!(
+        code,
+        "installer_unavailable" | "installer_selection_mismatch"
+    ) {
+        result.as_object_mut().unwrap().remove("destination");
+        result.as_object_mut().unwrap().remove("selected");
+        result.as_object_mut().unwrap().remove("remedy");
+    }
 }
 
 /// The outcome of an operation that can launch a vendor command. A possibly

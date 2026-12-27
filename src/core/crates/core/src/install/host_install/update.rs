@@ -80,20 +80,24 @@ pub(crate) async fn run(
     .await;
     if let Err(error) = settled(outcome, stop) {
         report_error(&mut result, id.provider, &error);
-        // A failed check still names the installed CLI, and a failed update
-        // the version it started from.
-        let kept: &[&str] = match error.code {
-            "update_check_failed" => &["installed"],
-            "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
-            "installer_unavailable" => &["setup_url", "remedy"],
-            _ => &["before"],
-        };
-        result.as_object_mut().unwrap().retain(|name, _| {
-            ["operation_id", "provider", "action", "outcome", "error"].contains(&name.as_str())
-                || kept.contains(&name.as_str())
-        });
+        trim_failed(&mut result, error.code);
     }
     result
+}
+
+/// Drop what a failure's code does not carry. A failed check still names the
+/// installed CLI, and a failed update the version it started from.
+fn trim_failed(result: &mut Value, code: &str) {
+    let kept: &[&str] = match code {
+        "update_check_failed" => &["installed"],
+        "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
+        "installer_unavailable" => &["setup_url", "remedy"],
+        _ => &["before"],
+    };
+    result.as_object_mut().unwrap().retain(|name, _| {
+        ["operation_id", "provider", "action", "outcome", "error"].contains(&name.as_str())
+            || kept.contains(&name.as_str())
+    });
 }
 
 /// The CLI discovery offers first, whatever its compatibility or sign-in.
