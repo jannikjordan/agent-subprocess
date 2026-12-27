@@ -387,6 +387,63 @@ fn only_the_checked_kind_of_request_with_the_same_id_may_follow() {
     assert_no_cli_started(&root);
 }
 
+/// The check and the session of one chat with a policy no evidence qualifies,
+/// in a core with these further variables and without those dropped.
+fn disabled_policy(root: &TempDir, launcher: &[String], dropped: &str) -> (Value, Value) {
+    let hook = (
+        "AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI".to_owned(),
+        common::fake_cli().to_string_lossy().into_owned(),
+    );
+    let mut env = confined_env(&root.path, None, &[hook]);
+    env.retain(|(name, _)| name != dropped);
+    let mut core = Core::start(Launch {
+        env,
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    let settings = json!({"approval_policy": "auto_approve", "session": "ephemeral"});
+    let mut asked = check_chat(settings.clone());
+    asked["executable"] = json!(launcher);
+    core.send(&asked);
+    let refusal = frame(&core)["refusal"].clone();
+    let mut opened = open_session(root, "asked", settings);
+    opened["executable"] = json!(launcher);
+    core.send(&opened);
+    core.close_stdin();
+    (refusal, session_result(&core)["error"].clone())
+}
+
+#[test]
+fn the_test_fixture_opens_a_policy_cell_for_the_check_and_its_session_alike() {
+    let root = TempDir::new("check-chat-fixture");
+    let fixture = open_session(&root, "asked", json!({}))["executable"].clone();
+    let fixture: Vec<String> = serde_json::from_value(fixture).unwrap();
+    let other = vec![fixture[1].clone(), fixture[1].clone()];
+    let policy_refusal = |refusal: &Value, error: &Value| {
+        assert!(refusal.is_object(), "{error}");
+        for key in ["code", "message"] {
+            assert_eq!(error[key], refusal[key]);
+        }
+    };
+    let (refusal, error) = disabled_policy(&root, &fixture, "");
+    // Release builds, and a release core under test, have no hooks.
+    if cfg!(debug_assertions) && common::release_core().is_none() {
+        assert_eq!(refusal, Value::Null);
+        assert_ne!(error["code"], "unsupported_setting", "{error}");
+    } else {
+        policy_refusal(&refusal, &error);
+    }
+    for (launcher, dropped) in [
+        (&fixture, "AGENT_SUBPROCESS_CORE_TEST_CONFINE"),
+        (&other, ""),
+    ] {
+        let (refusal, error) = disabled_policy(&root, launcher, dropped);
+        policy_refusal(&refusal, &error);
+    }
+}
+
 #[test]
 fn an_open_session_without_a_required_member_is_no_session_and_starts_no_cli() {
     let root = TempDir::new("check-chat-required");
