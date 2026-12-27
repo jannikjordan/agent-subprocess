@@ -1,6 +1,7 @@
 //! The settings of one run, from a `check` frame or from a `run` frame.
 
 use super::setting::Setting;
+use crate::base::exact_json::Decimal;
 use crate::system::platform::{self, Platform};
 use serde_json::{Map, Value, json};
 
@@ -95,36 +96,81 @@ impl Selection {
             .expect("settings come from the table of defaults")
     }
 
+    /// The settings as the frame carries them, where a str subclass is text
+    /// like any other.
+    pub(crate) fn framed(&self) -> Self {
+        let framed = |setting: &Setting| match setting {
+            Setting::Text { text, .. } => Setting::text_of(text),
+            other => other.clone(),
+        };
+        Self {
+            settings: self.settings.iter().map(|(name, value)| (*name, framed(value))).collect(),
+            executable: self.executable.clone(),
+            platform: self.platform,
+        }
+    }
+
     /// The settings a `run` frame carries. A value no SDK writes there reads
     /// as invalid: a frame cannot spell a marker.
     pub(crate) fn of_run(frame: &Map<String, Value>, executable: Option<Vec<String>>) -> Self {
-        let mut members = Map::new();
-        for (name, _) in DEFAULTS {
-            let Some(value) = frame.get(*name) else {
-                continue;
-            };
-            let setting = match *name {
-                "prompt" => continue,
-                "output_schema" | "reports" => json!({"$present": true}),
-                "app_tools" => app_tools(value),
-                "max_used_percent" => thresholds(value),
-                "native_tools" => tuple(value),
-                _ => plain(value),
-            };
-            members.insert((*name).to_owned(), setting);
+        let settings = DEFAULTS
+            .iter()
+            .map(|(name, default)| {
+                let written = match (*name, frame.get(*name)) {
+                    ("prompt", value) => Some(prompt(frame, value)),
+                    // The shape of a run frame requires one. Its absence is
+                    // that frame's error, not a rule of the settings.
+                    ("cwd", None) => Some(json!("")),
+                    (_, None) => None,
+                    ("output_schema" | "reports", Some(_)) => Some(json!({"$present": true})),
+                    ("app_tools", Some(value)) => Some(app_tools(value)),
+                    ("max_used_percent", Some(value)) => Some(thresholds(value)),
+                    ("max_turns", Some(value)) => Some(whole_number(value)),
+                    ("native_tools", Some(value)) => Some(tuple(value)),
+                    ("model" | "effort", Some(value)) => Some(plain(value)),
+                    // No SDK writes null: it spells an absent setting by
+                    // leaving it out. A number beyond the range reads as null.
+                    (_, Some(Value::Null)) => Some(invalid()),
+                    (_, Some(value)) => Some(plain(value)),
+                };
+                let setting = written.map_or_else(
+                    || default.setting(),
+                    |value| {
+                        Setting::read(&value).unwrap_or(Setting::Invalid {
+                            images: false,
+                            unencodable: false,
+                        })
+                    },
+                );
+                (*name, setting)
+            })
+            .collect();
+        Self {
+            settings,
+            executable,
+            platform: platform::current(),
         }
-        let prompt = if frame.contains_key("images") {
-            json!({"$present": true, "images": true})
-        } else if frame.get("prompt").is_some_and(Value::is_string) {
-            json!({"$present": true})
-        } else {
-            json!({"$invalid": true})
-        };
-        members.insert("prompt".to_owned(), prompt);
-        let mut selection = Self::read(&members).expect("a run frame spells only known markers");
-        selection.executable = executable;
-        selection
     }
+}
+
+fn prompt(frame: &Map<String, Value>, value: Option<&Value>) -> Value {
+    if frame.contains_key("images") {
+        json!({"$present": true, "images": true})
+    } else if value.is_some_and(Value::is_string) {
+        json!({"$present": true})
+    } else {
+        invalid()
+    }
+}
+
+/// A turn limit as a run frame carries it, its exact text. The core has
+/// always taken every exact spelling of a whole number there.
+fn whole_number(value: &Value) -> Value {
+    value
+        .as_str()
+        .and_then(Decimal::read)
+        .and_then(Decimal::as_i64)
+        .map_or_else(invalid, |turns| json!(turns))
 }
 
 fn invalid() -> Value {

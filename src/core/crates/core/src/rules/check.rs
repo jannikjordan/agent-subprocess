@@ -3,12 +3,15 @@
 //!
 //! 1. the usage guard's thresholds,
 //! 2. the rules of the settings (skipped for bad tags), raised as setting errors,
-//! 3. the deadline, the tags and what the request frame can carry, as results.
+//! 3. the deadline, the tags and what the request frame can carry, as results,
+//! 4. for a run with images, the rules the run applies before an image route.
 //!
 //! Checks that need the payload, the machine or a CLI stay with the run.
 
 mod app_tools;
 mod configured;
+mod frame;
+mod images;
 pub(crate) mod selection;
 mod setting;
 #[cfg(test)]
@@ -23,6 +26,9 @@ use crate::rules::shape::Shape;
 use crate::rules::turn_limit;
 pub(crate) use selection::Selection;
 use setting::Setting;
+
+/// The `hello` feature of the `check` frame.
+pub(crate) const FEATURE: &str = "settings_check";
 
 type Checked<T = ()> = Result<T, Failure>;
 
@@ -49,7 +55,8 @@ fn refused(run: &Selection) -> Result<(), Refusal> {
     if tags {
         return Err(result(Failure::invalid_request(table::CHECK_TAGS)));
     }
-    encodable(run).map_err(result)
+    frame::encodable(run).map_err(result)?;
+    images::check(run).map_err(result)
 }
 
 fn invalid(message: &'static str) -> Failure {
@@ -339,82 +346,4 @@ fn run_features(run: &Selection, permissions: &str, features: &[&str]) -> Checke
     };
     evidence::run_feature_refusal(mode, provider, platform, run.executable.as_deref())
         .map_or(Ok(()), Err)
-}
-
-/// What stops the request frame from being written, in the order an SDK
-/// builds it.
-fn encodable(run: &Selection) -> Checked {
-    if !matches!(run.get("prompt"), Setting::Present { .. }) {
-        return Err(invalid(table::CHECK_PROMPT));
-    }
-    let permissions = run.get("permissions");
-    let spelled = permissions.is_text() || matches!(permissions, Setting::Invalid { unencodable: true, .. });
-    if !spelled {
-        let message = table::CHECK_PERMISSION_PROFILE;
-        return Err(if run.get("output_schema").is_null() {
-            Failure::unsupported(message)
-        } else {
-            invalid(message)
-        });
-    }
-    if !app_tools::check(run)? {
-        opt_ins(run)?;
-    }
-    let optional_text = |name, message| {
-        let value = run.get(name);
-        let text = value.is_null() || value.path().is_some() && !matches!(value, Setting::Path(_));
-        if text { Ok(()) } else { Err(invalid(message)) }
-    };
-    optional_text("model", table::CHECK_MODEL_TEXT)?;
-    optional_text("effort", table::CHECK_EFFORT_TEXT)?;
-    if !matches!(run.get("model_literal"), Setting::Bool(_)) {
-        return Err(invalid(table::CHECK_MODEL_LITERAL));
-    }
-    if provider(run).is_none() {
-        return Err(Failure::unsupported(table::CHECK_PROVIDER_LAUNCH));
-    }
-    if run.get("cwd").path().is_none() {
-        return Err(invalid(table::CHECK_WORKING_DIRECTORY));
-    }
-    let unencodable = ["cwd", "model", "effort", "resume_session_id", "artifact_dir"]
-        .iter()
-        .any(|name| matches!(run.get(name), Setting::Invalid { unencodable: true, .. }));
-    if unencodable {
-        return Err(invalid(table::CHECK_UNENCODABLE));
-    }
-    if matches!(run.get("output_schema"), Setting::Invalid { .. }) {
-        return Err(invalid(table::CHECK_SCHEMA_PAYLOAD));
-    }
-    if matches!(run.get("reports"), Setting::Invalid { .. }) {
-        return Err(invalid(table::CHECK_REPORT_SPEC));
-    }
-    Ok(())
-}
-
-/// The opt-in settings of a run frame outside the app_tools profile.
-fn opt_ins(run: &Selection) -> Checked {
-    let tools = tools(run)?;
-    artifact_dir(run, &tools)?;
-    if !run.get("max_turns").is_null() {
-        turn_range(run.get("max_turns"))?;
-    }
-    let policy = run.get("approval_policy");
-    if !policy.is_null() && !policy.text().is_some_and(|value| table::POLICY_VALUES.contains(&value)) {
-        return Err(invalid(table::POLICY_INVALID));
-    }
-    if !run.get("approval_timeout_seconds").is_null() {
-        deadline(run.get("approval_timeout_seconds"))?;
-    }
-    if !matches!(run.get("answer_deltas"), Setting::Bool(_)) {
-        return Err(run_rules::invalid_selector("answer_deltas"));
-    }
-    let session = run.get("session");
-    if !session.eq_text("ephemeral") && !session.eq_text("persistent") {
-        return Err(invalid(table::CHECK_SESSION));
-    }
-    let resume = run.get("resume_session_id");
-    if !resume.is_null() && !resume.is_text() {
-        return Err(invalid(table::CHECK_SESSION_ID));
-    }
-    Ok(())
 }

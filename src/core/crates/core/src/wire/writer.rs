@@ -250,6 +250,11 @@ impl Writer {
         self.with_queue(|queue| queue.frames.push_back(Pending::Hello));
     }
 
+    /// Queue the answer to a `check` frame.
+    pub(crate) fn checked(&self, frame: Value) {
+        self.with_queue(|queue| queue.frames.push_back(Pending::Barrier(frame)));
+    }
+
     /// Queue a live event, dropping it under the overflow policy.
     pub(crate) fn event(&self, event: RunEvent) {
         self.with_queue(|queue| {

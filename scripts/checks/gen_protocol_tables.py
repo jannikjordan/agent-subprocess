@@ -649,10 +649,8 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
-    for name, message in load("run")["x-configured-run"].items():
-        lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
-    for name, message in load("run")["x-run-check"].items():
-        lines.append(f"pub(crate) const CHECK_{name.upper()}: &str = {rust_str(message)};")
+    for prefix, table in (("CONFIGURED", "x-configured-run"), ("CHECK", "x-run-check")):
+        lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for name, message in load("run")[table].items()]
     for registry in ("app_tools_routes", "app_tools_session_routes",
                      "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
                      "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):

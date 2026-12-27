@@ -59,6 +59,23 @@ impl Shape<'_> {
             && !self.answer_deltas
     }
 
+    /// Whether images can take this route at all, before any evidence: a fresh
+    /// restricted run, and no native tools unless Codex takes the images as
+    /// templates for a generation.
+    pub(crate) fn takes_images(
+        &self,
+        platform: Option<Platform>,
+        guarded: bool,
+        (web_search, artifact_dir): (bool, bool),
+    ) -> bool {
+        let (selectable, templates) = match self.provider {
+            Some(Provider::Claude) => (!(platform == Some(Platform::Win32) && guarded), false),
+            Some(Provider::Codex) => (!guarded, artifact_dir && !web_search),
+            None => (false, false),
+        };
+        selectable && self.fresh_restricted() && (templates || !(web_search || artifact_dir))
+    }
+
     /// Whether the packaged evidence allows a native turn limit for this run.
     pub(crate) fn turn_limit_open(&self, platform: Platform) -> bool {
         let route = RunRoute {

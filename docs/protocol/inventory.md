@@ -12,6 +12,7 @@ Discover providers, read their model catalogs and request CLI installation.
   or `model_catalog_error`.
 - Model entries include both picker `id` and launch selector `model`.
 
+- A Codex `run` may carry `"model_literal": false` beside `model`; the core then reads a lower-case word as a family. Without the member, and with `true`, `model` is an ID.
 - A core advertising `codex_model_aliases` accepts a Codex run with `"model_selector": {"family": "luna"}` in place of `model`.
 - The two fields are mutually exclusive.
 - Plain `model` always selects a literal.

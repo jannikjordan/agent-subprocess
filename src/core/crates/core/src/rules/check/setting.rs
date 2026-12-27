@@ -7,7 +7,7 @@ use std::borrow::Cow;
 /// The size from which an SDK sends a text's length instead of the text.
 const LONG_BYTES: u64 = 64 * 1024 + 1;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Setting {
     Null,
     Bool(bool),
@@ -30,7 +30,7 @@ pub(crate) enum Setting {
     Servers(Box<AppServers>),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppTools {
     pub(crate) command: Setting,
     pub(crate) args: Setting,
@@ -38,7 +38,7 @@ pub(crate) struct AppTools {
     pub(crate) native_tools: Setting,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppServers {
     pub(crate) servers: Setting,
     pub(crate) native_tools: Setting,

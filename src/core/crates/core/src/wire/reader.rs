@@ -81,6 +81,31 @@ fn next_frame(
     }
 }
 
+/// The first request, and before it the `check` that may precede it: after
+/// one only the end of input or the run it asked about is in order. End of
+/// input once nobody reads the frames.
+fn first_request(
+    input: &mut impl BufRead,
+    sender: &mpsc::Sender<Inbound>,
+    stop: &StopHandle,
+) -> Inbound {
+    let frame = next_frame(input, false, false, true, stop);
+    let Inbound::Check(check) = &frame else {
+        return frame;
+    };
+    let id = check.id.clone();
+    if sender.blocking_send(frame).is_err() {
+        return Inbound::Eof;
+    }
+    let next = next_frame(input, false, false, true, stop);
+    match &next {
+        Inbound::Eof => next,
+        Inbound::Run(run) if run.run_id == id => next,
+        Inbound::InvalidRun { run_id, .. } if *run_id == id => next,
+        _ => Inbound::Invalid,
+    }
+}
+
 /// Apply the event window the first frame asks for, before any output.
 fn select_event_window(frame: &mut Inbound, writer: &Writer) {
     let selection = match &*frame {
@@ -118,8 +143,9 @@ pub(crate) fn read_frames(
     let mut auth = false;
     let mut trust = false;
     let mut overflow = false;
+    let mut pending = Some(first_request(input, &sender, &stop));
     loop {
-        let mut frame = next_frame(input, session, auth, first, &stop);
+        let mut frame = pending.take().unwrap_or_else(|| next_frame(input, session, auth, first, &stop));
         if first {
             select_event_window(&mut frame, &writer);
         }

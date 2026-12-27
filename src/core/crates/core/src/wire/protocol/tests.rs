@@ -37,6 +37,27 @@ fn model_family_wire_keeps_literal_values_and_rejects_ambiguous_frames() {
     }
 }
 
+#[test]
+fn model_literal_leaves_the_choice_between_id_and_family_to_the_core() {
+    let run = |members: &str| {
+        let frame = format!(r#"{{"type":"run","run_id":"run","provider":"codex","cwd":".","prompt":"test","permissions":"prompt_only","deadline_seconds":1,{members}}}"#);
+        parse_frame(frame.as_bytes(), true)
+    };
+    for (members, family) in [
+        (r#""model":"luna","model_literal":false"#, true),
+        (r#""model":"luna","model_literal":true"#, false),
+        (r#""model":"luna""#, false),
+        (r#""model":"gpt-6-luna","model_literal":false"#, false),
+    ] {
+        let Inbound::Run(request) = run(members) else {
+            panic!("{members}");
+        };
+        assert_eq!(request.model_family.is_some(), family, "{members}");
+        assert_eq!(request.selection.model.is_none(), family, "{members}");
+    }
+    assert!(matches!(run(r#""model":"luna","model_literal":1"#), Inbound::InvalidRun { .. }));
+}
+
 use crate::base::exact_json::{Payload, ReadError};
 
 #[test]

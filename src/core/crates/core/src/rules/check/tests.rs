@@ -1,6 +1,10 @@
 //! `check` against every recorded run case of all three systems. The
 //! selections are built as an SDK builds them from the case tables; what
 //! `check` leaves to the run is counted by kind.
+//!
+//! One host asks all three: the platform of a selection picks the system's
+//! rules. Path rules follow the host, so those of another system (drive,
+//! root-only, UNC) are proven only where the native rows below run.
 
 use super::{Selection, check};
 use crate::system::platform::Platform;
@@ -231,21 +235,16 @@ const LEFT: &[(&str, [usize; 3])] = &[
     ("Claude user configuration discovery is ambiguous.", [7, 7, 7]),
     ("Codex family selectors require a configured ephemeral run.", [20, 20, 20]),
     ("Codex user configuration discovery is ambiguous.", [7, 7, 7]),
-    ("Image input has no live-qualified route for this request.", [226, 234, 234]),
+    ("Image input has no live-qualified route for this request.", [6, 6, 0]),
     ("Model or effort is not a valid identifier.", [55, 55, 55]),
     ("Resuming a session needs a persistent session.", [30, 22, 22]),
-    ("Run approval bounds require a configured manual route.", [3, 3, 3]),
-    ("Run approval policies require", [3, 3, 3]),
     ("Supply a nonempty prompt within the 1 MiB limit without NUL characters.", [2, 2, 2]),
-    ("The SDK sent an invalid protocol frame.", [29, 29, 29]),
+    ("The SDK sent an invalid protocol frame.", [7, 7, 7]),
     ("The output schema is outside the supported subset.", [24, 24, 24]),
     ("The prompt exceeds the 1 MiB limit.", [4, 4, 4]),
-    ("The provider has no qualified mapping for this native tool.", [2, 2, 2]),
     ("The request frame is invalid.", [14, 14, 14]),
     ("The task report specification is invalid.", [11, 4, 4]),
     ("The terminal outcome does not match the command barrier.", [6, 6, 6]),
-    ("This native tool is deferred pending reach and usage qualification.", [16, 16, 16]),
-    ("This native tool or its requested combination is unavailable on this route.", [6, 6, 6]),
     ("Unknown permission profile.", [38, 38, 38]),
     ("Workspace-only reads are supported on macOS.", [0, 38, 38]),
 ];
@@ -340,17 +339,17 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
     let blocks = recording["systems"][system]["run"].as_object().unwrap();
     for (key, block) in blocks {
         let block = &recording["blocks"][block.as_str().unwrap()];
-        let (provider, base) = key.split_once('/').unwrap();
+        let (_, base) = key.split_once('/').unwrap();
         let base = &cases["bases"]["run"][base];
-        let name = format!("{provider}/");
-        tally.case(&name, base, &[], outcome(&block["base"]));
+        let name = key;
+        tally.case(name, base, &[], outcome(&block["base"]));
         let single = block["single"].as_object().unwrap();
         assert_eq!(single.len(), settings.len());
         for (setting, answers) in single {
             let values = values(cases, setting);
             assert_eq!(answers.as_array().unwrap().len(), values.len(), "{setting}");
             for (value, answer) in values.iter().zip(answers.as_array().unwrap()) {
-                tally.case(&name, base, &[(setting.as_str(), *value)], outcome(answer));
+                tally.case(name, base, &[(setting.as_str(), *value)], outcome(answer));
             }
         }
         let pairs = block["pairs"].as_object().unwrap();
@@ -363,7 +362,7 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
             for (one, row) in left.iter().zip(rows) {
                 assert_eq!(row.as_array().unwrap().len(), right.len(), "{pair}");
                 for (other, answer) in right.iter().zip(row.as_array().unwrap()) {
-                    tally.case(&name, base, &[(first, *one), (second, *other)], outcome(answer));
+                    tally.case(name, base, &[(first, *one), (second, *other)], outcome(answer));
                 }
             }
         }
@@ -411,4 +410,49 @@ fn check_answers_every_recorded_run_case() {
         report.push((tally.different.len(), expected == tally.kinds));
     }
     assert_eq!(report, [(0, true); 3], "different cases, counts of the kinds");
+}
+
+/// The literals an SDK encoder has to write for a str subclass.
+#[test]
+fn a_str_subclass_is_judged_per_setting_as_python_judged_it() {
+    let table = rules("str_subclass.json");
+    let answer = |selection: &Value| {
+        let read = Selection::read(selection.as_object().unwrap()).expect("only known markers");
+        check(&read).map(|refusal| refusal.to_json())
+    };
+    for row in table["rows"].as_array().unwrap() {
+        let subclass = answer(&row["selection"]);
+        let Some(raises) = row["raises"].as_str() else {
+            let mut plain = row["selection"].clone();
+            let setting = row["setting"].as_str().unwrap();
+            plain[setting] = plain[setting]["$text"].take();
+            assert_eq!(subclass, answer(&plain), "{row}");
+            continue;
+        };
+        let refusal = subclass.unwrap_or_else(|| panic!("allowed: {row}"));
+        assert_eq!(refusal["raise_as"], "setting", "{row}");
+        assert!(refusal["message"].as_str().unwrap().starts_with(raises), "{row}");
+    }
+}
+
+/// What this system takes as an absolute app tool command.
+#[test]
+fn an_app_tool_command_is_absolute_by_the_rules_of_the_system() {
+    #[cfg(not(windows))]
+    let rows = [("/opt/server", true), ("server", false), ("C:\\tools\\server.exe", false)];
+    #[cfg(windows)]
+    let rows = [
+        ("C:\\tools\\server.exe", true),
+        ("\\\\host\\share\\server.exe", true),
+        ("\\tools\\server.exe", false),
+        ("/tools/server.exe", false),
+        ("C:server.exe", false),
+        ("server.exe", false),
+    ];
+    for (command, absolute) in rows {
+        let config = app(&json!({"command": command, "allowed_tools": {"$tuple": ["ping"]}}));
+        let members = json!({"provider": "claude", "cwd": "work", "permissions": "app_tools", "app_tools": config});
+        let read = Selection::read(members.as_object().unwrap()).unwrap();
+        assert_eq!(check(&read).is_none(), absolute, "{command}");
+    }
 }

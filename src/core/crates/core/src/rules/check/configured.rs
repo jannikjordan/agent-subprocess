@@ -14,6 +14,11 @@ const LONGEST_APPROVAL_SECONDS: f64 = 315_360_000.0;
 /// The consent and bounds every configured run needs.
 pub(super) fn inputs(run: &Selection) -> Checked {
     request_base(run)?;
+    consent(run)
+}
+
+/// The workspace consent and the longest approval bound.
+pub(super) fn consent(run: &Selection) -> Checked {
     if *run.get("workspace_trusted") != super::Setting::Bool(true) {
         return Err(invalid(table::CONFIGURED_CONSENT));
     }

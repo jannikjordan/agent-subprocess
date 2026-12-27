@@ -285,15 +285,9 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     if request.selector_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
         return Err(Failure::invalid_frame().into());
     }
-    let selectable = match request.provider {
-        Provider::Claude => !(cfg!(windows) && request.usage_guard.is_some()),
-        Provider::Codex => request.usage_guard.is_none(),
-    };
-    // Codex image generation takes images as templates.
-    let templates = request.provider == Provider::Codex
-        && request.artifact_dir.is_some() && !request.native_web_search;
-    let shape = if templates { Shape::from(request).fresh_restricted() } else { Guard::eligible(request) };
-    if !selectable || !shape {
+    let native = (request.native_web_search, request.artifact_dir.is_some());
+    let guarded = request.usage_guard.is_some();
+    if !Shape::from(request).takes_images(crate::system::platform::current(), guarded, native) {
         return Err(image_input::unsupported().into());
     }
     #[cfg(test)]
@@ -320,6 +314,9 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
         return Ok(Some(ImageRoute { minimum }));
     }
     // The combination adds its floor once it has a live receipt.
+    // Codex image generation takes the images as templates.
+    let templates = request.provider == Provider::Codex
+        && request.artifact_dir.is_some() && !request.native_web_search;
     let combined = templates.then(|| admission_evidence(
         "image_generation_with_images", provider, platform.name(), "")).flatten();
     Ok(Some(ImageRoute { minimum: combined.map_or(floor, |combined| floor.max(combined)) }))

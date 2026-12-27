@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/check.schema.json",
+  "title": "check",
+  "description": "SDK to core, at most once per process and only when hello lists settings_check. Asks whether a run with these settings is allowed. The core answers with a checked frame and starts no CLI. The next frame is nothing or one run whose run_id equals id. The selection carries every setting as the application wrote it: JSON values as they are, and markers for what JSON cannot express. The core never returns a supplied value.",
+  "type": "object",
+  "required": ["type", "id", "operation", "selection"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "check"},
+    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "operation": {"const": "run"},
+    "selection": {"$ref": "#/$defs/selection"}
+  },
+  "$defs": {
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"$ref": "#/$defs/setting"}, "cwd": {"$ref": "#/$defs/setting"},
+        "prompt": {"$ref": "#/$defs/setting"}, "model": {"$ref": "#/$defs/setting"},
+        "effort": {"$ref": "#/$defs/setting"}, "permissions": {"$ref": "#/$defs/setting"},
+        "deadline_seconds": {"$ref": "#/$defs/setting"}, "session": {"$ref": "#/$defs/setting"},
+        "resume_session_id": {"$ref": "#/$defs/setting"}, "output_schema": {"$ref": "#/$defs/setting"},
+        "reports": {"$ref": "#/$defs/setting"}, "answer_deltas": {"$ref": "#/$defs/setting"},
+        "approval_policy": {"$ref": "#/$defs/setting"}, "approval_timeout_seconds": {"$ref": "#/$defs/setting"},
+        "workspace_trusted": {"$ref": "#/$defs/setting"}, "native_tools": {"$ref": "#/$defs/setting"},
+        "artifact_dir": {"$ref": "#/$defs/setting"}, "tags": {"$ref": "#/$defs/setting"},
+        "max_turns": {"$ref": "#/$defs/setting"}, "app_tools": {"$ref": "#/$defs/setting"},
+        "system_prompt": {"$ref": "#/$defs/setting"}, "max_used_percent": {"$ref": "#/$defs/setting"},
+        "on_unavailable": {"$ref": "#/$defs/setting"}, "model_literal": {"$ref": "#/$defs/setting"}
+      }
+    },
+    "setting": {
+      "description": "A plain JSON value or one marker object. Integers, floating numbers and booleans stay distinct.",
+      "anyOf": [
+        {"type": ["null", "boolean", "number", "string"]},
+        {"type": "array", "items": {"$ref": "#/$defs/setting"}},
+        {"$ref": "#/$defs/marker"}
+      ]
+    },
+    "marker": {
+      "type": "object",
+      "oneOf": [
+        {"description": "A string subclass.", "required": ["$text"], "additionalProperties": false, "properties": {"$text": {"type": "string"}}},
+        {"description": "Text over 64 KiB, by its UTF-8 size.", "required": ["$long"], "additionalProperties": false, "properties": {"$long": {"type": "integer", "minimum": 65537}}},
+        {"description": "A path object, as its text.", "required": ["$path"], "additionalProperties": false, "properties": {"$path": {"type": "string"}}},
+        {"required": ["$tuple"], "additionalProperties": false, "properties": {"$tuple": {"type": "array", "items": {"$ref": "#/$defs/setting"}}}},
+        {"description": "A mapping. Repeated keys stay visible.", "required": ["$pairs"], "additionalProperties": false,
+         "properties": {"$pairs": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/setting"}}}}},
+        {"description": "NaN, infinity, an integer above the floating range or any other object is true. Text that UTF-8 cannot carry is \"text\". images marks a prompt with image attachments.",
+         "required": ["$invalid"], "additionalProperties": false, "properties": {"$invalid": {"enum": [true, "text"]}, "images": {"const": true}}},
+        {"description": "A Prompt, schema or report specification whose contents go only into the run frame.",
+         "required": ["$present"], "additionalProperties": false, "properties": {"$present": {"const": true}, "images": {"const": true}}},
+        {"description": "An AppToolsConfig.", "required": ["$app"], "additionalProperties": false, "properties": {"$app": {
+          "type": "object", "additionalProperties": false, "properties": {
+            "command": {"$ref": "#/$defs/setting"}, "args": {"$ref": "#/$defs/setting"},
+            "allowed_tools": {"$ref": "#/$defs/setting"}, "native_tools": {"$ref": "#/$defs/setting"}}}}},
+        {"description": "An AppToolsServers.", "required": ["$servers"], "additionalProperties": false, "properties": {"$servers": {
+          "type": "object", "additionalProperties": false, "properties": {
+            "servers": {"$ref": "#/$defs/setting"}, "native_tools": {"$ref": "#/$defs/setting"}}}}}
+      ]
+    }
+  }
+}

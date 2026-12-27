@@ -3,6 +3,8 @@
 use super::{Inbound, RunIdentity, WINDOW, identity};
 use crate::base::failure::Failure;
 use crate::providers::Provider;
+use crate::rules::check::{Selection, check};
+use crate::rules::run_rules::table;
 use crate::run::run_usage::RUN_USAGE;
 use crate::wire::fields::{Fields, ModelSelection, deadline, executable, string_if_present};
 use crate::wire::members::{Field, Members, Projection, consent, members, payload, plain, raw_payload};
@@ -68,6 +70,7 @@ const RUN: &[Field] = &[
     plain("prompt"),
     plain("model"),
     raw_payload("model_selector"),
+    plain("model_literal"),
     plain("effort"),
     // A numeric decode failure must not discard the feature presence or identity.
     payload("permissions"),
@@ -140,13 +143,10 @@ pub(super) fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound
     }
 }
 
-/// Validate only the selection, before any opt-in payload is compiled.
+/// Why the settings of a run are refused before any opt-in payload is
+/// compiled. The rules are those of a `check` frame.
 pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
-    let invalid = crate::rules::run_rules::invalid_selector;
     let fields = Fields(frame);
-    let permissions = fields.str("permissions");
-    let provider = fields.str("provider").unwrap_or_default();
-    let retention = fields.retention();
     if deadline(frame).is_err() {
         return Some(crate::rules::run_rules::validation_failure("deadline"));
     }
@@ -155,86 +155,35 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
             "This core no longer runs app tools under an attested supervisor. Update the SDK.",
         ));
     }
-    if permissions == Some("app_tools") || fields.has("app_tools") || fields.has("system_prompt")
+    let named = fields.has("app_tools")
+        || fields.has("system_prompt")
+        || fields.str("permissions") == Some("app_tools");
+    if !named
+        && !matches!(fields.str("permissions"), Some("prompt_only" | "workspace_read" | "user_cli"))
     {
-        return crate::providers::claude_session::app_tools::config(frame).err();
+        return Some(crate::rules::run_rules::invalid_selector("permissions"));
     }
-    if !matches!(permissions, Some("prompt_only" | "workspace_read" | "user_cli")) {
-        return Some(invalid("permissions"));
-    }
-    if fields.has(crate::rules::turn_limit::FEATURE)
-        && fields.get("workspace_trusted").is_some_and(|value| !value.is_boolean())
-    {
-        return Some(Failure::invalid_request("Invalid workspace_trusted. Expected a boolean."));
-    }
-    let native_tool_failure = crate::rules::run_rules::native_tool_failure(
-        fields.get("native_tools"),
-        fields.get("artifact_dir"),
-        provider,
-        permissions.unwrap_or_default(),
-        retention,
-        fields.has("output_schema") || fields.has("reports") || fields.is_true("answer_deltas"),
-    );
-    if native_tool_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
-        return native_tool_failure;
-    }
-    if permissions == Some("user_cli") {
-        if !fields.is_true("workspace_trusted") {
-            return Some(Failure::invalid_request(crate::rules::run_rules::CONFIGURED_CONSENT));
-        }
-        if fields.has("approval_timeout_seconds")
-            && !fields
-                .seconds("approval_timeout_seconds")
-                .is_ok_and(|seconds| seconds <= 315360000.0)
-        {
-            return Some(Failure::invalid_request(crate::rules::run_rules::CONFIGURED_TIMEOUT));
-        }
-    }
-    let Ok(persistent) = fields.persistent() else {
-        return Some(invalid("session"));
-    };
-    if fields
-        .get("resume_session_id")
-        .is_some_and(|value| !value.as_str().is_some_and(crate::providers::is_session_id))
-    {
-        return Some(invalid("resume_session_id"));
-    }
-    if fields
-        .get("answer_deltas")
-        .is_some_and(|value| !value.is_boolean())
-    {
-        return Some(invalid("answer_deltas"));
-    }
-    let approval_failure = if let Some(policy) = fields.get("approval_policy") {
-        crate::session::approval::check_policy(Some(policy), "run", provider, "ask", retention)
-            .err()
-            .or_else(|| {
-                (permissions != Some("user_cli")).then(|| {
-                    Failure::unsupported(crate::rules::run_rules::CONFIGURED_POLICY_ROUTE)
-                })
-            })
-    } else {
-        None
-    };
-    if approval_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
-        return approval_failure;
-    }
-    let bounds_failure = if fields.has("approval_timeout_seconds") && permissions != Some("user_cli") {
-        if fields.seconds("approval_timeout_seconds").is_err() {
-            return Some(Failure::invalid_request(
-                "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.",
-            ));
-        }
-        Some(Failure::unsupported(
-            "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.",
-        ))
-    } else {
-        None
-    };
-    if fields.has("resume_session_id") && !persistent {
-        return Some(crate::rules::run_rules::validation_failure("retention_pair"));
-    }
-    native_tool_failure.or(approval_failure).or(bounds_failure)
+    // Test evidence depends on the launcher; an unreadable one fails the frame.
+    let executable = executable(fields.get("executable")).ok().flatten();
+    check(&Selection::of_run(frame, executable))
+        .map(|refusal| refusal.failure)
+        // The config parser also refuses what only a frame can get wrong:
+        // repeated and unknown members.
+        .or_else(|| {
+            named
+                .then(|| crate::providers::claude_session::app_tools::config(frame).err())
+                .flatten()
+        })
+        .or_else(|| fraction_spelling(frame))
+}
+
+/// `check` refuses `3.0` as it refuses any fraction, so a route that would
+/// take the limit refuses that spelling too. Refused routes answer as before.
+fn fraction_spelling(frame: &Map<String, Value>) -> Option<Failure> {
+    let spelled = frame.get(crate::rules::turn_limit::FEATURE)?.as_str()?;
+    spelled
+        .contains(['.', 'e', 'E'])
+        .then(|| Failure::invalid_request(table::CHECK_MAX_TURNS))
 }
 
 #[derive(serde::Deserialize)]
@@ -254,6 +203,30 @@ fn family_selection(frame: &Map<String, Value>, provider: Provider) -> Result<Op
     crate::rules::model_catalog::family_token(&selector.family).then_some(Some(selector.family)).ok_or(())
 }
 
+/// The model a run names: an ID, or a family. An SDK that sends
+/// `model_literal` leaves the difference to the core.
+fn model_choice(
+    frame: &Map<String, Value>,
+    provider: Provider,
+) -> Result<(ModelSelection, Option<String>), ()> {
+    let mut selection = ModelSelection::parse(frame)?;
+    let family = family_selection(frame, provider)?;
+    let literal = match frame.get("model_literal") {
+        None => true,
+        Some(value) => value.as_bool().ok_or(())?,
+    };
+    let named = selection.model.take_if(|model| {
+        crate::rules::model_catalog::names_family(provider, literal, model)
+    });
+    match named {
+        Some(model) if crate::rules::model_catalog::family_token(&model) => {
+            Ok((selection, Some(model)))
+        }
+        Some(_) => Err(()),
+        None => Ok((selection, family)),
+    }
+}
+
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
@@ -271,13 +244,14 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     // Keep selector errors attributable until the operation applies stop precedence.
     // Placeholder selector values cannot reach launch when selector_failure is set.
     let parsed = (|| {
+        let (selection, model_family) = model_choice(frame, provider)?;
         Ok::<_, ()>(RunFrame {
             run_id: run_id.clone(),
             provider,
             cwd: fields.string("cwd").ok_or(())?,
             prompt: fields.string("prompt").ok_or(())?,
-            selection: ModelSelection::parse(frame)?,
-            model_family: family_selection(frame, provider)?,
+            selection,
+            model_family,
             permissions: if scoped {
                 permissions.unwrap_or_default().to_owned()
             } else {

@@ -182,7 +182,12 @@ async fn dispatch(
     stop_handle: StopHandle,
     stop: Stop,
 ) -> i32 {
-    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    let mut first = frames.recv().await.unwrap_or(Inbound::Eof);
+    if let Inbound::Check(check) = first {
+        writer.checked(check.answer());
+        // Then nothing, or the run that was asked about.
+        first = frames.recv().await.unwrap_or(Inbound::Eof);
+    }
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
     let first = match first {
