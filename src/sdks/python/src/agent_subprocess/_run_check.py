@@ -76,37 +76,62 @@ def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: objec
         seconds -= time.monotonic() - since
     if seconds > _core.WATCHDOG_SECONDS:
         seconds, by_deadline = _core.WATCHDOG_SECONDS, False
+    ends = time.monotonic() + max(seconds, 0)
     path = _core._bundled_core() if core is _core._BundledCore.DEFAULT else core
     if not _core._runnable(path):
         return RunError("core_error", _core._cannot_run(path))
+    dialogue = _Dialogue()
+    threading.Thread(target=dialogue.run, args=(path, run_id, frame), name="agent-subprocess-check",
+                     daemon=True).start()
     try:
-        process = _start(path)
-    except (OSError, NotImplementedError):
-        return RunError("core_error", _core._cannot_run(path))
-    answers: list = []
-    answered = threading.Event()
-    threading.Thread(target=_converse, args=(process, run_id, frame, answers, answered),
-                     name="agent-subprocess-check", daemon=True).start()
-    try:
-        if answered.wait(max(seconds, 0)):
-            return answers[0]
+        if dialogue.answered.wait(max(ends - time.monotonic(), 0)):
+            return dialogue.answer
     finally:
-        if not answered.is_set():  # out of time, or the caller was interrupted
-            with contextlib.suppress(OSError):
-                process.kill()
+        if not dialogue.answered.is_set():  # out of time, or the caller was interrupted
+            dialogue.abandon()
     return _interrupted("timeout") if by_deadline else RunError("core_error", _EXPIRED)
 
 
-def _converse(process: subprocess.Popen, run_id: str, frame: bytes, answers: list,
-              answered: threading.Event) -> None:
-    """The dialogue with the core, then its end."""
-    try:
-        answers.append(_ask(process, run_id, frame))
-    except BaseException as error:  # the caller waits for an answer, whatever happened
-        cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
-        answers.append(cause or RunError("core_error", getattr(error, "message", _core._HANDSHAKE_FAILED)))
-    answered.set()
-    _end(process)
+class _Dialogue:
+    """One check with a core of its own, on a thread the caller can leave behind:
+    neither starting the process nor its pipes hold the caller past the deadline."""
+
+    def __init__(self):
+        self.answered = threading.Event()
+        self.answer: Checked | RunError | None = None
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen | None = None
+        self._abandoned = False
+
+    def run(self, path: os.PathLike, run_id: str, frame: bytes) -> None:
+        """Start the core, ask it and end it."""
+        try:
+            process = _start(path)
+        except Exception:  # the caller waits for an answer, whatever happened
+            self.answer = RunError("core_error", _core._cannot_run(path))
+            self.answered.set()
+            return
+        with self._lock:
+            self._process, abandoned = process, self._abandoned
+        if not abandoned:
+            try:
+                self.answer = _ask(process, run_id, frame)
+            except BaseException as error:  # the caller waits for an answer, whatever happened
+                cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
+                message = getattr(error, "message", _core._HANDSHAKE_FAILED)
+                self.answer = cause or RunError("core_error", message)
+            self.answered.set()
+        _end(process)
+
+    def abandon(self) -> None:
+        """Kill and reap the core apart from the dialogue, which may stay blocked
+        on an output that another process still holds. A core that does not exist
+        yet is ended by the dialogue as soon as it does."""
+        with self._lock:
+            self._abandoned, process = True, self._process
+        if process is not None:
+            threading.Thread(target=_stop, args=(process,), name="agent-subprocess-check-reaper",
+                             daemon=True).start()
 
 
 def _start(path: os.PathLike) -> subprocess.Popen:
@@ -146,12 +171,17 @@ def _ask(process: subprocess.Popen, run_id: str, frame: bytes) -> Checked | RunE
     return answer
 
 
+def _stop(process: subprocess.Popen) -> None:
+    """Kill a core that is still there and reap it, unless the OS refuses the kill."""
+    with contextlib.suppress(OSError):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
 def _end(process: subprocess.Popen) -> None:
-    """Close the pipes, kill a core that is still there and reap it."""
+    """Close the pipes, then end the core."""
     for pipe in (process.stdin, process.stdout):
         with contextlib.suppress(OSError):
             pipe.close()
-    if process.poll() is None:
-        with contextlib.suppress(OSError):
-            process.kill()
-    process.wait()
+    _stop(process)
