@@ -15,16 +15,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Text beyond this goes into a selection as its length only.
 const LONG: usize = 64 * 1024;
 
-fn workspace() -> &'static str {
+pub(super) fn workspace() -> &'static str {
     if cfg!(windows) { "C:\\workspace" } else { "/workspace" }
 }
 
-fn rules(name: &str) -> Value {
+pub(super) fn rules(name: &str) -> Value {
     let path = format!("{}/../../../../tests/conformance/rules/{name}", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn marker(spec: &Value) -> Option<(&str, &Value)> {
+pub(super) fn marker(spec: &Value) -> Option<(&str, &Value)> {
     let object = spec.as_object()?;
     ["$text", "$tuple", "$pairs", "$long", "$wide", "$odd", "$invalid", "$path", "$image",
      "$lazy_images", "$raw_images", "$image_path", "$image_file", "$prompt_file", "$report_spec",
@@ -34,12 +34,12 @@ fn marker(spec: &Value) -> Option<(&str, &Value)> {
         .find_map(|name| object.get(name).map(|content| (name, content)))
 }
 
-fn number(content: &Value) -> usize {
+pub(super) fn number(content: &Value) -> usize {
     usize::try_from(content.as_u64().unwrap()).unwrap()
 }
 
 /// The text a case value stands for, where it is a string.
-fn text(spec: &Value) -> Option<String> {
+pub(super) fn text(spec: &Value) -> Option<String> {
     if spec == "$cwd" {
         return Some(workspace().to_owned());
     }
@@ -73,7 +73,7 @@ fn tuple(items: impl IntoIterator<Item = Value>) -> Value {
 }
 
 /// A sequence that a config or request turns into a tuple.
-fn sequence(spec: &Value) -> Value {
+pub(super) fn sequence(spec: &Value) -> Value {
     match spec {
         Value::Array(items) => tuple(items.iter().map(encode)),
         other => encode(other),
@@ -81,7 +81,7 @@ fn sequence(spec: &Value) -> Value {
 }
 
 /// One case value as an SDK writes it into a selection.
-fn encode(spec: &Value) -> Value {
+pub(super) fn encode(spec: &Value) -> Value {
     if let Some(text) = text(spec) {
         return plain_text(text);
     }
@@ -121,7 +121,7 @@ fn ping() -> Value {
     app(&json!({"allowed_tools": {"$tuple": ["ping"]}}))
 }
 
-fn app(fields: &Value) -> Value {
+pub(super) fn app(fields: &Value) -> Value {
     let fields = fields.as_object().unwrap();
     let command = fields
         .get("command")

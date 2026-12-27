@@ -1,4 +1,5 @@
-//! The settings of one run, from a `check` frame or from a `run` frame.
+//! The settings of one run or chat, from a `check` frame or from the frame
+//! that starts it.
 
 use super::setting::Setting;
 use crate::base::exact_json::Decimal;
@@ -22,17 +23,32 @@ pub(crate) struct Selection {
     pub(crate) executable: Option<Vec<String>>,
     /// The system the run would start on. None on an unsupported one.
     pub(crate) platform: Option<Platform>,
+    /// A confined test fixture may use a disabled policy cell. Never set by
+    /// a `check` frame.
+    pub(crate) policy_fixture: bool,
 }
 
 impl Selection {
-    /// The `selection` member of a `check` frame. None for an unknown setting
-    /// or marker, which a core must not pass over.
+    /// The `selection` member of a `check` frame for a run. None for an unknown
+    /// setting or marker, which a core must not pass over.
     pub(crate) fn read(members: &Map<String, Value>) -> Option<Self> {
-        let known = |name: &String| table::CHECK_SETTINGS.iter().any(|(known, _)| known == name);
+        Self::read_from(table::CHECK_SETTINGS, members)
+    }
+
+    /// As [`Self::read`], for a chat.
+    pub(crate) fn read_chat(members: &Map<String, Value>) -> Option<Self> {
+        Self::read_from(table::CHAT_SETTINGS, members)
+    }
+
+    fn read_from(
+        defaults: &[(&'static str, &str)],
+        members: &Map<String, Value>,
+    ) -> Option<Self> {
+        let known = |name: &String| defaults.iter().any(|(known, _)| known == name);
         if !members.keys().all(known) {
             return None;
         }
-        let settings = table::CHECK_SETTINGS
+        let settings = defaults
             .iter()
             .map(|(name, default)| {
                 let setting = match members.get(*name) {
@@ -46,6 +62,7 @@ impl Selection {
             settings,
             executable: None,
             platform: platform::current(),
+            policy_fixture: false,
         })
     }
 
@@ -67,6 +84,7 @@ impl Selection {
             settings: self.settings.iter().map(|(name, value)| (*name, framed(value))).collect(),
             executable: self.executable.clone(),
             platform: self.platform,
+            policy_fixture: self.policy_fixture,
         }
     }
 
@@ -93,25 +111,56 @@ impl Selection {
                     (_, Some(Value::Null)) => Some(invalid()),
                     (_, Some(value)) => Some(plain(value)),
                 };
-                let setting = written.map_or_else(
-                    || default_setting(default),
-                    |value| {
-                        Setting::read(&value).unwrap_or(Setting::Invalid {
-                            images: false,
-                            unencodable: false,
-                            nul: false,
-                        })
-                    },
-                );
-                (*name, setting)
+                (*name, written_setting(written, default))
             })
             .collect();
         Self {
             settings,
             executable,
             platform: platform::current(),
+            policy_fixture: false,
         }
     }
+
+    /// The settings an `open_session` frame carries, read like those of a `run`
+    /// frame. A `cwd` that is no text is the frame's own refusal, later.
+    pub(crate) fn of_open_session(provider: &str, frame: &Map<String, Value>) -> Self {
+        let settings = table::CHAT_SETTINGS
+            .iter()
+            .map(|(name, default)| {
+                let written = match (*name, frame.get(*name)) {
+                    ("provider", _) => Some(json!(provider)),
+                    ("cwd", value) => Some(json!(value.and_then(Value::as_str).unwrap_or_default())),
+                    (_, None) | ("model" | "effort", Some(Value::Null)) => None,
+                    ("app_tools", Some(value)) => Some(app_tools(value)),
+                    ("native_tools", Some(value)) => Some(tuple(value)),
+                    (_, Some(Value::Null)) => Some(invalid()),
+                    (_, Some(value)) => Some(plain(value)),
+                };
+                (*name, written_setting(written, default))
+            })
+            .collect();
+        Self {
+            settings,
+            executable: None,
+            platform: platform::current(),
+            policy_fixture: false,
+        }
+    }
+}
+
+/// An absent setting is its default; one no marker spells is invalid.
+fn written_setting(written: Option<Value>, default: &str) -> Setting {
+    written.map_or_else(
+        || default_setting(default),
+        |value| {
+            Setting::read(&value).unwrap_or(Setting::Invalid {
+                images: false,
+                unencodable: false,
+                nul: false,
+            })
+        },
+    )
 }
 
 fn prompt(frame: &Map<String, Value>, value: Option<&Value>) -> Value {

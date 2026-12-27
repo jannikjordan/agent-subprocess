@@ -169,41 +169,31 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
     server_config(frame).map(Some)
 }
 
-/// Read the app config of a session, or `None` for the other profile.
+/// Ask the rules of a chat, those of `check`, and read its app config, or
+/// `None` for the other profile. A frame can also name members that are no
+/// setting at all.
 pub(crate) fn session_config(
     provider: Provider,
     frame: &Map<String, Value>,
 ) -> std::result::Result<Option<Config>, Failure> {
-    if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
-        return outside_profile(frame);
+    if let Some(refusal) = crate::rules::check::chat::check_open_session(provider, frame) {
+        return Err(refusal.failure);
     }
-    require_claude(Some(provider))?;
-    let incompatible = [
-        "resume_session_id",
-        "title",
+    if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
+        return Ok(None);
+    }
+    let foreign = [
         "workspace_trusted",
-        "trust_workspace",
         "approval_mode",
         "acknowledge_unrestricted",
-        "approval_policy",
-        "approval_timeout_seconds",
-        "env_passthrough",
         "native_tools",
     ];
-    if incompatible.iter().any(|key| frame.contains_key(*key))
+    if foreign.iter().any(|key| frame.contains_key(*key))
         || frame.get("session").and_then(Value::as_str) != Some("ephemeral")
     {
-        return Err(Failure::unsupported(
-            "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.",
-        ));
+        return Err(Failure::unsupported(crate::rules::run_rules::table::CHAT_APP_SHAPE));
     }
-    let config = server_config(frame)?;
-    if !config.native_tools.is_empty() {
-        return Err(Failure::unsupported(
-            "A Claude app_tools session offers only app tools. Omit native_tools.",
-        ));
-    }
-    Ok(Some(config))
+    server_config(frame).map(Some)
 }
 
 /// Refuse settings of this profile under any other one.

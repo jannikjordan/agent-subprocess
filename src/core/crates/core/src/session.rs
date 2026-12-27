@@ -25,7 +25,7 @@ use gate::{ProviderState, WriterClaim, cancels_one};
 use one_turn::Mode;
 pub(crate) use request::OpenSession;
 use prepare::{Prepared, prepare};
-use request::{identifier, invalid, mode_request, require_mode_mapping, validate_mode};
+use request::{identifier, invalid, mode_request, require_mode_mapping};
 
 use crate::system::claims::{Claim, Store};
 use crate::rules::evidence;
@@ -34,7 +34,7 @@ use crate::run::operation::deadline_after;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::{self, Inbound, ModelSelection, RunIdentity, SessionCapacity, Writer};
 use crate::providers::{
-    Provider, claude_session, codex_app_server, is_session_id, validate_model_effort,
+    Provider, claude_session, codex_app_server, validate_model_effort,
 };
 use crate::screening::user_cli;
 use serde_json::{Map, Value, json};

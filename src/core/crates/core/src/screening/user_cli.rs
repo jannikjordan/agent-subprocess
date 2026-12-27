@@ -76,6 +76,15 @@ pub(crate) fn launch_environment(
     }))
 }
 
+/// The spelling of an environment variable a request may name.
+pub(crate) fn is_env_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.as_bytes().split_first().is_some_and(|(&first, rest)| {
+            (first.is_ascii_alphabetic() || first == b'_')
+                && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+}
+
 fn passthrough_names(input: &[String]) -> Result<HashSet<String>, Failure> {
     let invalid = |message| Failure::invalid_request(message);
     if input.len() > 64 {
@@ -84,12 +93,7 @@ fn passthrough_names(input: &[String]) -> Result<HashSet<String>, Failure> {
 
     let mut names = HashSet::new();
     for name in input {
-        let valid = name.len() <= 128
-            && name.as_bytes().split_first().is_some_and(|(&first, rest)| {
-                (first.is_ascii_alphabetic() || first == b'_')
-                    && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            });
-        if !valid {
+        if !is_env_name(name) {
             return Err(invalid(
                 "env_passthrough requires explicit environment variable names.",
             ));

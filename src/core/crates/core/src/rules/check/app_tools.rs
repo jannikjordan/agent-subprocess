@@ -19,12 +19,7 @@ use std::collections::HashSet;
 pub(super) fn check(run: &Selection) -> Checked<bool> {
     let named = |name| !run.get(name).is_null();
     if !run.get("permissions").eq_text("app_tools") {
-        if named("app_tools") {
-            return Err(Failure::unsupported(table::CHECK_APP_TOOLS_OUTSIDE));
-        }
-        if named("system_prompt") {
-            return Err(Failure::unsupported(table::CHECK_SYSTEM_PROMPT_OUTSIDE));
-        }
+        outside_profile(run)?;
         return Ok(false);
     }
     if named("max_turns") {
@@ -55,6 +50,32 @@ pub(super) fn check(run: &Selection) -> Checked<bool> {
     servers(run.get("app_tools"))?;
     system_prompt(run.get("system_prompt"))?;
     Ok(true)
+}
+
+/// Refuse settings of this profile under any other one.
+pub(super) fn outside_profile(selection: &Selection) -> Checked {
+    let named = |name| !selection.get(name).is_null();
+    if named("app_tools") {
+        return Err(Failure::unsupported(table::CHECK_APP_TOOLS_OUTSIDE));
+    }
+    if named("system_prompt") {
+        return Err(Failure::unsupported(table::CHECK_SYSTEM_PROMPT_OUTSIDE));
+    }
+    Ok(())
+}
+
+/// The servers of a chat, which offer app tools only.
+pub(super) fn chat(value: &Setting) -> Checked {
+    servers(value)?;
+    let native = match value {
+        Setting::Servers(wrapper) => &wrapper.native_tools,
+        Setting::App(config) => &config.native_tools,
+        _ => return Ok(()),
+    };
+    if native.truthy() {
+        return Err(Failure::unsupported(table::CHAT_APP_NATIVE_TOOLS));
+    }
+    Ok(())
 }
 
 fn bad_config() -> Failure {
@@ -139,7 +160,7 @@ fn servers(value: &Setting) -> Checked {
 }
 
 /// The app's replacement for Claude's default prompt, never repeated.
-fn system_prompt(value: &Setting) -> Checked {
+pub(super) fn system_prompt(value: &Setting) -> Checked {
     let valid = value.is_null()
         || value.exact().is_some_and(system_prompt_valid);
     if valid { Ok(()) } else { Err(invalid(table::CHECK_SYSTEM_PROMPT)) }

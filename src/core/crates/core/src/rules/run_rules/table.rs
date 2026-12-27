@@ -50,6 +50,20 @@ pub(crate) const CHECK_MODEL_LITERAL: &str = "model_literal must be a boolean.";
 pub(crate) const CHECK_UNENCODABLE: &str = "The request cannot be encoded as UTF-8 JSON.";
 pub(crate) const CHECK_SCHEMA_PAYLOAD: &str = "The request payload must be a strict JSON object within its limits.";
 pub(crate) const CHECK_REPORT_SPEC: &str = "Describe reports with a ReportSpec of named ReportType entries.";
+pub(crate) const CHAT_PERMISSIONS: &str = "An interactive session requires user_cli or app_tools permissions.";
+pub(crate) const CHAT_WORKSPACE_TRUST: &str = "Workspace trust settings must be true or false.";
+pub(crate) const CHAT_MODE_IDENTIFIER: &str = "The approval mode must be an identifier.";
+pub(crate) const CHAT_NATIVE_ID: &str = "The native session ID must be a lowercase canonical UUID.";
+pub(crate) const CHAT_TITLE: &str = "The session title must be nonempty text.";
+pub(crate) const CHAT_RETENTION: &str = "Select persistent or ephemeral session retention.";
+pub(crate) const CHAT_RESUME_RETENTION: &str = "Resume and titles require a persistent interactive session.";
+pub(crate) const CHAT_CONSENT: &str = "Set workspace_trusted=True to acknowledge the workspace for a user_cli session.";
+pub(crate) const CHAT_ENV_NAMES: &str = "Supply up to 64 distinct environment variable names.";
+pub(crate) const CHAT_ACKNOWLEDGEMENT: &str = "The full-access acknowledgement must be true or false.";
+pub(crate) const CHAT_APP_SHAPE: &str = "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.";
+pub(crate) const CHAT_APP_NATIVE_TOOLS: &str = "A Claude app_tools session offers only app tools. Omit native_tools.";
+pub(crate) const CHAT_MODE_UNOFFERED: &str = "The provider does not offer the requested approval mode.";
+pub(crate) const CHAT_ACKNOWLEDGEMENT_REQUIRED: &str = "Full access requires an explicit acknowledgement on this request.";
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
@@ -59,6 +73,7 @@ pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3]
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("prompt", "{\"$present\": true}"), ("model", "null"), ("effort", "null"), ("permissions", "\"prompt_only\""), ("deadline_seconds", "120"), ("session", "\"ephemeral\""), ("resume_session_id", "null"), ("output_schema", "null"), ("reports", "null"), ("answer_deltas", "false"), ("approval_policy", "null"), ("approval_timeout_seconds", "null"), ("workspace_trusted", "false"), ("native_tools", "{\"$tuple\": []}"), ("artifact_dir", "null"), ("tags", "null"), ("max_turns", "null"), ("app_tools", "null"), ("system_prompt", "null"), ("max_used_percent", "null"), ("on_unavailable", "\"refuse\""), ("model_literal", "false")];
+pub(crate) const CHAT_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("model", "null"), ("effort", "null"), ("permissions", "\"user_cli\""), ("session", "\"persistent\""), ("resume_session_id", "null"), ("workspace_trusted", "false"), ("approval_mode", "\"ask\""), ("acknowledge_unrestricted", "false"), ("title", "null"), ("startup_timeout_seconds", "null"), ("turn_deadline_seconds", "null"), ("approval_timeout_seconds", "null"), ("idle_close_seconds", "null"), ("env_passthrough", "null"), ("trust_workspace", "null"), ("approval_policy", "null"), ("native_tools", "{\"$tuple\": []}"), ("app_tools", "null"), ("system_prompt", "null")];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
