@@ -250,6 +250,11 @@ impl Writer {
         self.with_queue(|queue| queue.frames.push_back(Pending::Hello));
     }
 
+    /// Queue the answer to a `check` frame.
+    pub(crate) fn checked(&self, frame: Value) {
+        self.with_queue(|queue| queue.frames.push_back(Pending::Barrier(frame)));
+    }
+
     /// Queue a live event, dropping it under the overflow policy.
     pub(crate) fn event(&self, event: RunEvent) {
         self.with_queue(|queue| {
@@ -371,6 +376,12 @@ impl Writer {
     #[cfg(debug_assertions)]
     pub(crate) fn observe_session_cleanup(&self, complete: bool) {
         self.with_queue(|queue| queue.session_cleanup_complete = Some(complete));
+    }
+
+    /// Whether nothing further comes and the queued frames are to be written.
+    pub(crate) fn is_closing(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed
     }
 
     /// Stop after the queued frames without a `finished` frame.

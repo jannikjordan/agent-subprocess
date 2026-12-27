@@ -9,9 +9,9 @@
 pub(crate) mod table;
 
 use crate::base::failure::Failure;
+use crate::system::platform::Platform;
 pub(crate) use table::{
-    AUTH_PLANS, CONFIGURED_CONSENT, CONFIGURED_POLICY_ROUTE, CONFIGURED_SHAPE, CONFIGURED_TIMEOUT,
-    CONFIGURED_UNAVAILABLE, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, EVIDENCE,
+    AUTH_PLANS, CONFIGURED_SHAPE, CONFIGURED_UNAVAILABLE, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, EVIDENCE,
     PERSISTENT_SESSION_COMMANDS, POLICY_ELEVATED, POLICY_EVIDENCE, POLICY_INVALID, POLICY_MODES,
     POLICY_UNAVAILABLE, POLICY_VALUES, RECEIPT_BYTES, RECEIPT_FRAMES, TITLE_PERMITS,
 };
@@ -75,62 +75,69 @@ pub(crate) fn native_tool_minimum(tool: &str, provider: &str, platform: &str) ->
     native_tool_route(tool, provider, platform, "prompt_only", "ephemeral")?.6
 }
 
-/// Refuse unsupported tools and compositions before any provider launch.
-pub(crate) fn native_tool_failure(
-    selection: Option<&serde_json::Value>,
-    artifact_dir: Option<&serde_json::Value>,
+/// A tool of the closed vocabulary and the providers that map it.
+pub(crate) type NativeTool = (&'static str, &'static [&'static str]);
+
+fn invalid_tools() -> Failure {
+    Failure::invalid_request(table::NATIVE_INVALID).with_native_tool(
+        "native_tools",
+        "invalid",
+        table::NATIVE_INVALID_REMEDY,
+    )
+}
+
+/// Check the closed vocabulary before a selection value reaches any text.
+pub(crate) fn tool_selection<'a>(
+    names: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Vec<NativeTool>, Failure> {
+    let mut selected = Vec::new();
+    for tool in names {
+        let Some(entry) = table::NATIVE_TOOLS.iter().find(|(name, _)| Some(*name) == tool) else {
+            return Err(invalid_tools());
+        };
+        if selected.contains(entry) {
+            return Err(invalid_tools());
+        }
+        selected.push(*entry);
+    }
+    Ok(selected)
+}
+
+/// Check the destination spelling without touching the filesystem. `present`
+/// tells whether the request names a destination at all.
+pub(crate) fn artifact_dir_failure(
+    selected: &[NativeTool],
+    present: bool,
+    path: Option<&str>,
+) -> Option<Failure> {
+    let image = selected.iter().any(|(name, _)| *name == "image_generation");
+    if (!present && !image)
+        || (image && path.is_some_and(|path| !path.is_empty() && !path.contains('\0')))
+    {
+        return None;
+    }
+    Some(
+        Failure::invalid_request(table::NATIVE_ARTIFACT_DIR).with_native_tool(
+            "image_generation",
+            "invalid",
+            table::NATIVE_ARTIFACT_REMEDY,
+        ),
+    )
+}
+
+/// The first tool whose route is closed. `resume` is read from `retention`.
+pub(crate) fn tool_failure(
+    selected: &[NativeTool],
     provider: &str,
     permissions: &str,
     retention: &str,
     composed: bool,
+    platform: Option<Platform>,
 ) -> Option<Failure> {
     let configured = permissions == "user_cli";
     let resume = retention == "resume";
-    let invalid = || {
-        Failure::invalid_request(table::NATIVE_INVALID).with_native_tool(
-            "native_tools",
-            "invalid",
-            table::NATIVE_INVALID_REMEDY,
-        )
-    };
-    let tools = match selection {
-        None => &[][..],
-        Some(serde_json::Value::Array(tools)) => tools,
-        Some(_) => return Some(invalid()),
-    };
-    let mut selected = Vec::new();
-    for tool in tools {
-        let Some(entry) = table::NATIVE_TOOLS
-            .iter()
-            .find(|(name, _)| Some(*name) == tool.as_str())
-        else {
-            return Some(invalid());
-        };
-        if selected.contains(entry) {
-            return Some(invalid());
-        }
-        selected.push(*entry);
-    }
-    let image = selected.iter().any(|(name, _)| *name == "image_generation");
-    if (selected.is_empty() || (!configured && !resume))
-        && (artifact_dir.is_some() || image)
-        && (!image
-            || !artifact_dir
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|path| !path.is_empty() && !path.contains('\0')))
-    {
-        return Some(
-            Failure::invalid_request(table::NATIVE_ARTIFACT_DIR).with_native_tool(
-                "image_generation",
-                "invalid",
-                table::NATIVE_ARTIFACT_REMEDY,
-            ),
-        );
-    }
-    let platform = crate::system::platform::current()
-        .map(|platform| platform.name())
-        .unwrap_or_default();
-    let (tool, providers) = selected.into_iter().find(|(tool, _)| {
+    let platform = platform.map(Platform::name).unwrap_or_default();
+    let (tool, providers) = *selected.iter().find(|(tool, _)| {
         composed || !native_tool_candidate(tool, provider, platform, permissions, retention)
     })?;
     let (reason, message, remedy) = if configured {
@@ -158,6 +165,38 @@ pub(crate) fn native_tool_failure(
         Failure::unsupported(format!("{message} {remedy}"))
             .with_native_tool(tool, reason, remedy),
     )
+}
+
+/// Refuse unsupported tools and compositions before any provider launch.
+pub(crate) fn native_tool_failure(
+    selection: Option<&serde_json::Value>,
+    artifact_dir: Option<&serde_json::Value>,
+    provider: &str,
+    permissions: &str,
+    retention: &str,
+    composed: bool,
+) -> Option<Failure> {
+    let tools = match selection {
+        None => &[][..],
+        Some(serde_json::Value::Array(tools)) => tools,
+        Some(_) => return Some(invalid_tools()),
+    };
+    let selected = match tool_selection(tools.iter().map(serde_json::Value::as_str)) {
+        Ok(selected) => selected,
+        Err(failure) => return Some(failure),
+    };
+    let closed_route = permissions == "user_cli" || retention == "resume";
+    if (selected.is_empty() || !closed_route)
+        && let Some(failure) = artifact_dir_failure(
+            &selected,
+            artifact_dir.is_some(),
+            artifact_dir.and_then(serde_json::Value::as_str),
+        )
+    {
+        return Some(failure);
+    }
+    let platform = crate::system::platform::current();
+    tool_failure(&selected, provider, permissions, retention, composed, platform)
 }
 
 /// (feature, provider, os, permissions, retention) of one verified route.

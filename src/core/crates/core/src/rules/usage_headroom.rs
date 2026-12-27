@@ -4,12 +4,11 @@ use crate::account::auth::{LimitKind, Window};
 use crate::base::failure::Failure;
 use crate::wire::protocol::RunFrame;
 use crate::providers::Provider;
+use crate::rules::shape::Shape;
 use serde::Deserialize;
 use serde_json::Value;
 
 pub(crate) const FEATURE: &str = "usage_headroom";
-const REMEDY: &str =
-    "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent.";
 
 fn percent<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<f64>, D::Error> {
     let raw = Box::<serde_json::value::RawValue>::deserialize(input)?;
@@ -70,20 +69,7 @@ impl Guard {
     }
 
     pub(crate) fn eligible(request: &RunFrame) -> bool {
-        Self::fresh_restricted(request) && !request.uses_native_tools()
-    }
-
-    /// A fresh ephemeral `prompt_only` run without other opt-ins, apart from
-    /// native tools.
-    pub(crate) fn fresh_restricted(request: &RunFrame) -> bool {
-        request.permissions == "prompt_only"
-            && !request.persistent
-            && request.resume_session_id.is_none()
-            && request.app_tools.is_none()
-            && request.max_turns.is_none()
-            && request.output_schema.is_none()
-            && request.reports.is_none()
-            && !request.answer_deltas
+        Shape::from(request).fresh_restricted() && !request.uses_native_tools()
     }
 
     pub(crate) fn threshold(&self, kind: LimitKind) -> Option<f64> {
@@ -158,9 +144,9 @@ impl Route {
 pub(crate) fn unsupported() -> Failure {
     Failure::new(
         "limit_unsupported",
-        "The usage guard is unavailable for this run.",
+        crate::rules::run_rules::table::CHECK_GUARD_ROUTE,
     )
-    .with_remedy(REMEDY)
+    .with_remedy(crate::rules::run_rules::table::CHECK_GUARD_REMEDY)
 }
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

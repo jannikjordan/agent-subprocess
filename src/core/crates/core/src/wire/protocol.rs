@@ -63,6 +63,7 @@ pub const FEATURES: &[&str] = &[
     crate::account::auth::AUTH_SOURCE,
     crate::rules::model_catalog::FEATURE,
     crate::rules::model_catalog::ALIASES,
+    crate::rules::check::FEATURE,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]

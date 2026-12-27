@@ -16,6 +16,40 @@ pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified 
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
+pub(crate) const CHECK_GUARD_THRESHOLD: &str = "Set each session or weekly usage threshold once, from 0 to 100.";
+pub(crate) const CHECK_ON_UNAVAILABLE: &str = "Choose refuse or allow for on_unavailable.";
+pub(crate) const CHECK_GUARD_ROUTE: &str = "The usage guard is unavailable for this run.";
+pub(crate) const CHECK_GUARD_REMEDY: &str = "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent.";
+pub(crate) const CHECK_TAGS: &str = "Run tags must be a mapping of up to 16 UTF-8 string pairs within the size limits.";
+pub(crate) const CHECK_IMAGE_PROMPT: &str = "Supply nonempty UTF-8 prompt text within 1 MiB.";
+pub(crate) const CHECK_APP_TOOLS_OUTSIDE: &str = "App tools settings require permissions=\"app_tools\".";
+pub(crate) const CHECK_SYSTEM_PROMPT_OUTSIDE: &str = "system_prompt requires permissions=\"app_tools\".";
+pub(crate) const CHECK_APP_TOOLS_PROVIDER: &str = "The app_tools permission profile is available only with Claude.";
+pub(crate) const CHECK_APP_TOOLS_SHAPE: &str = "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.";
+pub(crate) const CHECK_APP_CONFIG: &str = "Supply a valid app_tools config with an absolute command and distinct app tool names.";
+pub(crate) const CHECK_APP_SERVERS: &str = "Supply 1 to 8 distinct named app servers with native tools set only on the wrapper.";
+pub(crate) const CHECK_APP_NATIVE_TOOLS: &str = "Claude app_tools native tools must be distinct names from Read, Grep and Glob.";
+pub(crate) const CHECK_SYSTEM_PROMPT: &str = "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.";
+pub(crate) const CHECK_MAX_TURNS: &str = "max_turns must be an integer from 1 to 2147483647.";
+pub(crate) const CHECK_TURN_UNVERIFIED: &str = "Native turn limits (max_turns) are unverified for this run.";
+pub(crate) const CHECK_TURN_REMEDY: &str = "Omit max_turns or use a worker and Claude CLI with verified native turn limits for fresh ephemeral workspace_read runs on macOS.";
+pub(crate) const CHECK_TURN_APP_TOOLS: &str = "Claude app_tools cannot be combined with max_turns.";
+pub(crate) const CHECK_WORKSPACE_TRUSTED: &str = "Invalid workspace_trusted. Expected a boolean.";
+pub(crate) const CHECK_APPROVAL_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.";
+pub(crate) const CHECK_APPROVAL_BOUNDS: &str = "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.";
+pub(crate) const CHECK_PROVIDER: &str = "The provider must be codex or claude.";
+pub(crate) const CHECK_PROVIDER_LAUNCH: &str = "Choose the codex or claude provider.";
+pub(crate) const CHECK_WORKING_DIRECTORY: &str = "The working directory must be a path.";
+pub(crate) const CHECK_PROMPT: &str = "Supply a Prompt with text for the provider.";
+pub(crate) const CHECK_PERMISSION_PROFILE: &str = "Unknown permission profile.";
+pub(crate) const CHECK_SESSION: &str = "Choose an ephemeral or persistent session.";
+pub(crate) const CHECK_SESSION_ID: &str = "The session ID must be text.";
+pub(crate) const CHECK_MODEL_TEXT: &str = "The model must be text.";
+pub(crate) const CHECK_EFFORT_TEXT: &str = "The effort must be text.";
+pub(crate) const CHECK_MODEL_LITERAL: &str = "model_literal must be a boolean.";
+pub(crate) const CHECK_UNENCODABLE: &str = "The request cannot be encoded as UTF-8 JSON.";
+pub(crate) const CHECK_SCHEMA_PAYLOAD: &str = "The request payload must be a strict JSON object within its limits.";
+pub(crate) const CHECK_REPORT_SPEC: &str = "Describe reports with a ReportSpec of named ReportType entries.";
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
@@ -24,6 +58,7 @@ pub(crate) const APP_TOOLS_SYSTEM_PROMPT_ROUTES: &[(&str, &str, [u32; 3])] = &[(
 pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
+pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("prompt", "{\"$present\": true}"), ("model", "null"), ("effort", "null"), ("permissions", "\"prompt_only\""), ("deadline_seconds", "120"), ("session", "\"ephemeral\""), ("resume_session_id", "null"), ("output_schema", "null"), ("reports", "null"), ("answer_deltas", "false"), ("approval_policy", "null"), ("approval_timeout_seconds", "null"), ("workspace_trusted", "false"), ("native_tools", "{\"$tuple\": []}"), ("artifact_dir", "null"), ("tags", "null"), ("max_turns", "null"), ("app_tools", "null"), ("system_prompt", "null"), ("max_used_percent", "null"), ("on_unavailable", "\"refuse\""), ("model_literal", "false")];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),

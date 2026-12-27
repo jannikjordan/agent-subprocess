@@ -43,6 +43,22 @@ The core validates the remaining request fields. Each failure produces a `finish
 | `prompt` | Nonempty UTF-8, at most 1 MiB, no NUL |
 | `permissions` | Profile supported on this host |
 
+## Settings check
+
+A core that lists `settings_check` answers whether a run is allowed before the SDK
+writes it ([`check`](../../src/protocol/schema/check.schema.json),
+[`checked`](../../src/protocol/schema/checked.schema.json)). No CLI starts for it.
+
+- At most one `check` per process. Then comes the end of input (exit 0, no `finished`)
+  or one `run` with `run_id` equal to the check's `id`.
+- Anything else, and a frame the core cannot read completely, ends it with exit status 2.
+- `refusal` is null or has every field. `raise_as` tells an SDK whether to raise a
+  setting error (`setting`) or to report a failed result (`result`).
+- `control_lane` tells whether the run takes approvals and session commands.
+- The answer says nothing about what needs the payload, the machine or a CLI. The
+  run still refuses those, and asks the same rules again.
+- `run` without `check` stays valid.
+
 ## Retention and resume
 
 - `session` (opt-in feature `session`) is `ephemeral`, the default, or `persistent`.

@@ -70,16 +70,6 @@ impl<'a> Fields<'a> {
             Some(_) => Err(()),
         }
     }
-
-    /// The retention the request asks for. A `session` that is no string
-    /// reads as `ephemeral` here; [`Self::persistent`] refuses it.
-    pub(super) fn retention(self) -> &'a str {
-        if self.has("resume_session_id") {
-            "resume"
-        } else {
-            self.str("session").unwrap_or("ephemeral")
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

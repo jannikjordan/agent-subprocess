@@ -3,7 +3,8 @@
 use crate::base::failure::{Failure, Result};
 use crate::base::schema_subset::Schema;
 use crate::providers::{Permission, Provider, Session, Settings, select_run};
-use crate::rules::evidence::{self, RunOptIn, RunRoute};
+use crate::rules::evidence::{self, RunRoute};
+use crate::rules::shape::Shape;
 use crate::rules::usage_headroom;
 use crate::run::image_input;
 use crate::run::reports::ReportSpec;
@@ -67,7 +68,7 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
     }
     let platform = check_platform()?;
     if request.max_turns.is_some() {
-        crate::rules::turn_limit::check(request, platform)?;
+        crate::rules::turn_limit::check(&Shape::from(request), platform)?;
         if let Some(failure) = &request.selector_failure {
             return Err(crate::rules::turn_limit::unsupported(failure.message.clone()).into());
         }
@@ -155,7 +156,7 @@ pub(super) fn run_mode_refusal(
             .name(),
         features,
     };
-    run_feature_refusal(mode, provider, platform, executable)
+    evidence::run_feature_refusal(mode, provider, platform, executable)
 }
 
 /// Refuse configured feature selections before decoding their payloads.
@@ -168,7 +169,7 @@ pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> 
     }
     let features = requested_features(request);
     let platform = check_platform().ok()?;
-    run_feature_refusal(
+    evidence::run_feature_refusal(
         crate::rules::run_rules::RunMode {
             provider: request.provider.name(),
             os: platform.name(),
@@ -186,41 +187,6 @@ pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> 
         platform,
         request.executable.as_deref(),
     )
-}
-
-fn run_feature_refusal(
-    mode: crate::rules::run_rules::RunMode<'_>,
-    provider: Provider,
-    platform: Platform,
-    executable: Option<&[String]>,
-) -> Option<Failure> {
-    crate::rules::run_rules::refusal(mode, &|feature, target| {
-        let opt_in = RunOptIn::ALL
-            .into_iter()
-            .find(|entry| entry.name() == feature)
-            .unwrap();
-        let permission = match target.permissions {
-            "prompt_only" => Permission::PromptOnly,
-            "workspace_read" => Permission::WorkspaceRead,
-            "user_cli" => {
-                return feature == "answer_deltas"
-                    && target.retention == "ephemeral"
-                    && evidence::configured_deltas(provider, platform);
-            }
-            _ => unreachable!("generated permissions"),
-        };
-        let session = match target.retention {
-            "ephemeral" => Session::Ephemeral,
-            "persistent" => Session::Persistent,
-            "resume" => Session::Resume(""),
-            _ => unreachable!("generated retention"),
-        };
-        evidence::supports_route(
-            opt_in,
-            RunRoute::new(provider, platform, permission, session),
-            executable,
-        )
-    })
 }
 
 /// A compiled run opt-in payload.

@@ -1,9 +1,11 @@
 //! One SDK frame, from its bytes to what the core does with it.
 
+mod check;
 mod inventory;
 mod run;
 mod session;
 
+pub use check::CheckFrame;
 pub use inventory::InventoryFrame;
 pub(crate) use run::REMOVED_ATTESTATION;
 pub use run::RunFrame;
@@ -14,6 +16,7 @@ pub(in crate::wire) use session::parse_session_frame;
 use crate::providers::Provider;
 use crate::wire::fields::is_wire_id;
 use crate::wire::members::{Field, Members, members, plain};
+use check::parse_check_frame;
 use inventory::{INVENTORY, parse_inventory};
 use run::parse_run_frame;
 use serde_json::{Map, Value};
@@ -30,6 +33,7 @@ pub struct RunIdentity {
 /// What the stdin reader saw.
 #[derive(Debug)]
 pub enum Inbound {
+    Check(CheckFrame),
     Run(RunFrame),
     Inventory(InventoryFrame),
     Auth(
@@ -130,6 +134,7 @@ pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> 
                     Inbound::Auth(id, request)
                 })
         }
+        (Some("check"), true) => parse_check_frame(text),
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),

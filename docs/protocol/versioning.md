@@ -34,7 +34,8 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `app_tools` | `permissions: "app_tools"` | App tool events | [App tools](app-tools.md) |
 | `auth_source` | No request option | Optional `auth_source` | [Inventory](inventory.md#provider-inventory) |
 | `model_catalog` | `include_models: true` | Models or catalog error | [Inventory](inventory.md) |
-| `codex_model_aliases` | `model_selector` | `resolved_model`, model errors | [Inventory](inventory.md) |
+| `codex_model_aliases` | `model_selector`, `model_literal` | `resolved_model`, model errors | [Inventory](inventory.md) |
+| `settings_check` | `check` | `checked` | [Settings check](run.md#settings-check) |
 
 ## Versioning
 

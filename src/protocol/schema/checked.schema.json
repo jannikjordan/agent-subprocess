@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/checked.schema.json",
+  "title": "checked",
+  "description": "Core to SDK, the answer to a check frame. refusal is null for an allowed run. raise_as tells how the SDK reports a refusal: setting as a setting error before a run exists, result as the failed result of the run.",
+  "type": "object",
+  "required": ["type", "id", "refusal", "control_lane"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "checked"},
+    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "control_lane": {"type": "boolean", "description": "Whether the run uses the control lane for approvals and session commands."},
+    "refusal": {
+      "type": ["object", "null"],
+      "required": ["raise_as", "code", "message", "reason", "tool", "remedy"],
+      "additionalProperties": false,
+      "properties": {
+        "raise_as": {"enum": ["setting", "result"]},
+        "code": {"$ref": "common.schema.json#/$defs/run_error_code"},
+        "message": {"type": "string"},
+        "reason": {"type": ["string", "null"]},
+        "tool": {"type": ["string", "null"]},
+        "remedy": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

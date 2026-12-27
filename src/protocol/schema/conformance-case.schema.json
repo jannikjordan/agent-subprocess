@@ -1290,6 +1290,7 @@
         "auth_source",
         "model_catalog",
         "codex_model_aliases",
+        "settings_check",
         "x_test_interactive",
         "x_test_interactive_control"
       ],
