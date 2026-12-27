@@ -140,6 +140,8 @@ async fn saturated_writer_cancels_the_provider_without_publishing_a_challenge() 
     };
     let events = Event {
         finished: std::sync::atomic::AtomicBool::new(false),
+        method: Some(Method::Device),
+        gui_started: std::sync::atomic::AtomicBool::new(false),
         identity: &id,
         writer: &writer,
         stop: &stop,

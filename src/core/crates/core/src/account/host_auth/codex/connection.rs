@@ -7,6 +7,7 @@ use super::{
 use crate::account::host_auth::{Method, Progress, Snapshot, Status};
 use crate::base::failure::{Failure, Result};
 use crate::providers::codex_app_server::rpc::{self, Message, Received, RequestId};
+use crate::rules::run_rules::table;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -69,17 +70,14 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                     {
                         Failure::new(
                             "auth_device_disabled",
-                            "Enable device code authorization for Codex in ChatGPT Settings > Security.",
+                            table::AUTH_MESSAGE_AUTH_DEVICE_DISABLED,
                         )
                     } else if login == Some(Method::Browser)
                         && error.code == -32603
                         && error.message
                             == "failed to start login server: Port 127.0.0.1:1457 is already in use"
                     {
-                        Failure::new(
-                            "auth_port_conflict",
-                            "Codex's browser callback port is in use.",
-                        )
+                        Failure::new("auth_port_conflict", table::AUTH_MESSAGE_AUTH_PORT_CONFLICT)
                     } else {
                         failed()
                     };
@@ -176,7 +174,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                     settled = true;
                     return Err(Failure::new(
                         "auth_superseded",
-                        "The Codex account changed before sign-in completed.",
+                        table::AUTH_MESSAGE_AUTH_SUPERSEDED,
                     )
                     .into());
                 }
@@ -410,35 +408,35 @@ fn logout_failed(error: &rpc::RemoteError) -> Failure {
             if error.message
                 == "Configured external authentication is owned by the app-server host and cannot be changed through account RPCs." =>
         {
-            "Codex logout failed because the App Server host owns the configured authentication."
+            table::AUTH_LOGOUT_EXTERNAL_OWNER
         }
-        -32600 => "The Codex App Server rejected the logout request (JSON-RPC error -32600).",
+        -32600 => table::AUTH_LOGOUT_REJECTED,
         -32603 => {
             let detail = error.message.strip_prefix("logout failed: ").unwrap_or("");
             // Only emit fixed descriptions. Native error chains can contain credentials.
             let reason = detail.split_once(": ").map_or(detail, |(reason, _)| reason);
             match reason {
                 "failed to delete auth from keyring" => {
-                    "Codex logout failed to delete auth from the keyring."
+                    table::AUTH_LOGOUT_KEYRING_DELETE
                 }
                 "failed to delete auth from encrypted auth storage" => {
-                    "Codex logout failed to delete auth from encrypted storage."
+                    table::AUTH_LOGOUT_ENCRYPTED_DELETE
                 }
                 "failed to load CLI auth from keyring" => {
-                    "Codex logout failed to load auth from the keyring."
+                    table::AUTH_LOGOUT_KEYRING_LOAD
                 }
                 "failed to load CLI auth from encrypted auth storage" => {
-                    "Codex logout failed to load auth from encrypted storage."
+                    table::AUTH_LOGOUT_ENCRYPTED_LOAD
                 }
                 "failed to deserialize CLI auth from file"
                 | "failed to deserialize CLI auth from keyring"
                 | "failed to deserialize CLI auth from encrypted auth storage" => {
-                    "Codex logout failed to parse stored authentication."
+                    table::AUTH_LOGOUT_PARSE
                 }
                 "Permission denied (os error 13)" | "Operation not permitted (os error 1)" => {
-                    "Codex logout was denied access to the authentication store."
+                    table::AUTH_LOGOUT_DENIED
                 }
-                _ => "The Codex App Server could not complete logout (JSON-RPC error -32603).",
+                _ => table::AUTH_LOGOUT_FAILED,
             }
         }
         _ => return failed(),

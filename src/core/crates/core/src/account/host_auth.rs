@@ -1,6 +1,7 @@
 //! Dedicated host authentication operations for the installed provider.
 use crate::install::compat::{HelpCache, Installation};
 use crate::base::failure::{Error, Failure, Result};
+use crate::rules::run_rules::table;
 use crate::run::operation;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::{self, Writer};
@@ -116,6 +117,9 @@ pub(crate) struct Event<'a> {
     identity: &'a Identity,
     writer: &'a Writer,
     stop: &'a Stop,
+    method: Option<Method>,
+    /// The app has been told that the CLI started its GUI sign-in.
+    gui_started: std::sync::atomic::AtomicBool,
     finished: std::sync::atomic::AtomicBool,
 }
 
@@ -131,17 +135,29 @@ impl Event<'_> {
         result["status"] = json!(snapshot.status.name());
         result["plan"] = json!(snapshot.plan);
         result["cancellation"] = json!(cancellation);
+        let route = public::Route {
+            provider: self.identity.provider,
+            action: self.identity.action,
+            method: self.method,
+            gui_started: self.gui_started.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        let error = error.map(|error| public::failure(&route, &snapshot.status, error));
         set_outcome(&mut result, error);
         self.writer.finish_auth(result);
     }
 
     fn emit(&self, progress: Progress, deadline: Instant) -> Result<()> {
+        let gui = matches!(progress, Progress::Gui);
         if self.writer.auth_event(
             self.identity.envelope(),
             progress,
             self.stop.clone(),
             deadline,
         ) {
+            if gui {
+                self.gui_started
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(());
         }
         crate::system::process::check_deadline(deadline)?;
@@ -173,7 +189,7 @@ impl Progress {
     }
 
     pub(crate) fn timeout_failure(&self) -> Failure {
-        auth_timeout(matches!(self, Self::Device(..)))
+        public::timeout(matches!(self, Self::Device(..)))
     }
 
     pub(crate) fn is_challenge(&self) -> bool {
@@ -241,16 +257,6 @@ pub(crate) fn interruption(stop: &Stop) -> Failure {
     }
 }
 
-fn auth_timeout(device: bool) -> Failure {
-    if device {
-        return Failure::new(
-            "timeout",
-            "The authentication operation exceeded its deadline. If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
-        );
-    }
-    Failure::timeout()
-}
-
 pub(crate) async fn run(
     id: Identity,
     request: Option<Request>,
@@ -262,14 +268,12 @@ pub(crate) async fn run(
         identity: &id,
         writer,
         stop,
+        method: request.as_ref().and_then(|request| request.method),
+        gui_started: std::sync::atomic::AtomicBool::new(false),
         finished: std::sync::atomic::AtomicBool::new(false),
     };
     let mut snapshot = Snapshot::default();
     let mut cancellation = None;
-    let device = id.provider == Provider::Codex
-        && request
-            .as_ref()
-            .is_some_and(|request| request.method == Some(Method::Device));
     let gui = id.provider == Provider::Claude
         && request
             .as_ref()
@@ -305,14 +309,7 @@ pub(crate) async fn run(
         stop.reason(),
         deadline.is_some_and(|end| Instant::now() >= end),
     );
-    let error = error.map(|error| {
-        let error = if gui { error } else { legacy_failure(error) };
-        if device && error.code == "timeout" {
-            auth_timeout(true)
-        } else {
-            error
-        }
-    });
+    let error = error.map(|error| if gui { error } else { legacy_failure(error) });
     events.finish(snapshot, cancellation, error);
 }
 
@@ -350,6 +347,7 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 
 mod claude;
 mod codex;
+pub(crate) mod public;
 
 /// The reasons of a failed CLI detection, then those only the GUI route has.
 pub(crate) const DETECTION_REASONS: [&str; 4] =
