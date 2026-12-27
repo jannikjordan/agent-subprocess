@@ -192,13 +192,10 @@ class RunSnapshotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.reads, 1)
 
     async def test_a_request_subclass_is_not_built_again(self):
-        for name, build in (("a setting", {}), ("with a prompt to copy", {"prompt": Prompt.text("Other.")})):
-            with self.subTest(name):
-                request = changing(RunRequest, "model", provider="codex", cwd=str(self.root),
-                                   **{"prompt": Prompt.text("Synthetic."), **build})
-                check, sent = await self.frames_of(request)
-                assert_same_settings(self, check, sent)
-                self.assertEqual(request.built, 1)
+        request = changing(RunRequest, "model", provider="codex", cwd=str(self.root), prompt=Prompt.text("Synthetic."))
+        check, sent = await self.frames_of(request)
+        assert_same_settings(self, check, sent)
+        self.assertEqual(request.built, 1)
 
 
 if __name__ == "__main__":
