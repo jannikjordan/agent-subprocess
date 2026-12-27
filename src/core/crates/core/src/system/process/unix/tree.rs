@@ -15,8 +15,7 @@ impl Tree {
     /// Look for the leader's exit without reaping it. An error means the
     /// core no longer has this child, so its number may belong to another
     /// process. With WNOHANG it never blocks, so any error counts as that.
-    /// The tree then retires: a later answer could be about another child.
-    fn peek_leader(&mut self) -> io::Result<Option<libc::siginfo_t>> {
+    fn peek_leader(&self) -> io::Result<Option<libc::siginfo_t>> {
         // SAFETY: a zeroed siginfo_t is a valid output buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: waits on our own child without reaping it.
@@ -29,9 +28,7 @@ impl Tree {
             )
         };
         if found != 0 {
-            let error = last_error();
-            self.retire();
-            return Err(error);
+            return Err(last_error());
         }
         // SAFETY: waitid filled the SIGCHLD fields when it found the child.
         Ok((unsafe { info.si_pid() } == self.pid).then_some(info))
@@ -288,7 +285,7 @@ impl Tree {
         }
         // Asked again: a cached exit code says nothing about who holds the number now.
         let Ok(child) = self.peek_leader() else {
-            return;
+            return self.retire();
         };
         self.reaped = true;
         if !self.leave_registry() {
@@ -315,7 +312,8 @@ impl Tree {
             return;
         }
         let Ok(exit) = self.peek_leader() else {
-            return;
+            // Retired for good: a later answer could be about another child.
+            return self.retire();
         };
         if self.gated {
             let _ = signal_group(self.pid, libc::SIGKILL);

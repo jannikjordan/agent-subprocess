@@ -235,6 +235,11 @@ fn a_dropped_terminal_run_restores_the_console_modes() {
             set(before ^ ENABLE_ECHO_INPUT);
             drop(child);
             assert_eq!(mode(&console), before ^ ENABLE_ECHO_INPUT, "old modes were written back");
+            // A skipped restore forgets the console, so the drop does not wait.
+            let mut child: Child = super::spawn(&spec, StdioMode::Terminal).unwrap();
+            child.tree.restore_terminal().unwrap();
+            assert!(child.tree.console.is_none(), "the drop would wait for the job");
+            drop(child);
             // A sign-in cancelled between its start and the resume.
             set(before);
             start_test_spawner();
