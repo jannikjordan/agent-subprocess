@@ -30,7 +30,7 @@ MISSING_STATUS = "missing the commit status of its dispatched run"
 UNCOUNTED_VERDICT = (
     "from a dispatched run alone, which GitHub does not count (close and reopen the PR for a PR run)"
 )
-FIXTURE_RUNNERS = ("ubuntu-24.04", "windows-2025", "macos-26")
+TEST_RUNNERS = ("ubuntu-24.04", "windows-2025", "macos-26")
 RELEASE_TARGETS = (
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-musl",
@@ -53,10 +53,9 @@ def required_jobs(base: str, packaging: bool) -> list[str]:
     """Return all required job names as they appear in the Jobs API."""
     if base not in ("dev", "main"):
         raise ValueError(f"Unsupported verdict base {base!r}.")
-    expected = [
-        f"Fixtures ({runner}, Python {python})"
-        for runner in FIXTURE_RUNNERS
-        for python in ("3.11", "3.15")
+    expected = [f"Core tests ({runner})" for runner in TEST_RUNNERS]
+    expected += [
+        f"Fixtures ({runner}, Python {python})" for runner in TEST_RUNNERS for python in ("3.11", "3.15")
     ]
     if base == "main" or packaging:
         expected.append("Build artifacts / Python wheels and sdist")
@@ -101,7 +100,7 @@ def verify_pr_head(repo: str, number: int, base: str, sha: str) -> None:
 def verify_ci(repo: str, number: int, base: str, sha: str, run_id: int) -> None:
     """Require the full CI inventory for the live PR candidate."""
     verify_pr_head(repo, number, base, sha)
-    for dependency in ("CANDIDATE", "FIXTURES", "CLASSIFY"):
+    for dependency in ("CANDIDATE", "CORE", "FIXTURES", "CLASSIFY"):
         if os.environ.get(dependency) != "success":
             raise ValueError(f"Required dependency {dependency.lower()} did not pass.")
     packaging = classifier_flags()["packaging"] or bool(os.environ.get("SYNC_HEAD"))

@@ -10,9 +10,11 @@ Review the required checks, artifact builds, dependency updates and sync.
 - Any repository workflow can emit a check from that app, so the repository trusts its collaborators and reviews their automation changes.
 - GitHub applies the live target branch rules when merging.
 
-The verdict checks all six fixture jobs and requires the artifact builds
-and packaged smoke tests for main, sync PRs and dev changes that require
-packaging. The base revision's classifier decides whether a dev change
+The verdict checks three core test jobs and all six fixture jobs.
+The core test jobs run the Rust suite, one per system.
+
+It also requires the artifact builds and packaged smoke tests for main,
+sync PRs and dev changes that require packaging. The base revision's classifier decides whether a dev change
 needs packaging.
 
 ### When CI runs
