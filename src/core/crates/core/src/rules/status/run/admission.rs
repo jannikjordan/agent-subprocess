@@ -72,13 +72,11 @@ pub(super) fn status(ask: &Ask, name: &'static str, generating: bool) -> Status 
         return pending(name);
     }
     let combined = ADMISSION.iter().all(|feature| names.contains(feature));
-    match route(ask, name, combined) {
-        Ok(status) | Err(status) => status,
-    }
+    reported(ask, name, combined).unwrap_or_else(|| route(ask, name, combined))
 }
 
-fn route(ask: &Ask, name: &'static str, combined: bool) -> Result<Status, Status> {
-    reported(ask, name, combined)?;
+/// What the live receipts of a reported route say about the candidate.
+fn route(ask: &Ask, name: &'static str, combined: bool) -> Status {
     let evidence: &[&str] = if combined {
         &[COMBINED, ADMISSION[0], ADMISSION[1]]
     } else {
@@ -100,24 +98,22 @@ fn route(ask: &Ask, name: &'static str, combined: bool) -> Result<Status, Status
         && ask.version().zip(highest).is_some_and(|(version, floor)| version >= floor);
     let minimum = highest.map(text);
     if !verified {
-        return Err(unverified(ask, name, combined, minimum));
+        return unverified(ask, name, combined, minimum);
     }
-    Ok(open(ask, name, guard_only, minimum))
+    open(ask, name, guard_only, minimum)
 }
 
-/// The core bit and the launch switches of the candidate.
-fn reported(ask: &Ask, name: &'static str, combined: bool) -> Result<(), Status> {
+/// What the core bit or the launch switches of the candidate refuse.
+fn reported(ask: &Ask, name: &'static str, combined: bool) -> Option<Status> {
     if combined && ask.platform.name() == "win32" {
-        return Err(refused(name, table::STATUS_IMAGE_WINDOWS));
+        return Some(refused(name, table::STATUS_IMAGE_WINDOWS));
     }
     if !ask.facts.has_core(name) {
-        return Err(refused(name, table::STATUS_IMAGE_UPGRADE.replace("{name}", name)));
+        return Some(refused(name, table::STATUS_IMAGE_UPGRADE.replace("{name}", name)));
     }
-    let key = format!("prompt_only/ephemeral/{name}");
-    match ask.route(&key) {
-        None => Err(refused(name, table::STATUS_IMAGE_INVENTORY)),
-        Some(Some(problem)) => Err(refused(name, problem.clone())),
-        Some(None) => Ok(()),
+    match ask.route(&format!("prompt_only/ephemeral/{name}")) {
+        None => Some(refused(name, table::STATUS_IMAGE_INVENTORY)),
+        Some(problem) => problem.clone().map(|problem| refused(name, problem)),
     }
 }
 

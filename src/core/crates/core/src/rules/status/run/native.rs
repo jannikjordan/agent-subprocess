@@ -24,7 +24,15 @@ pub(super) fn status(
         let text = table::STATUS_USAGE_COMBINATION;
         return refused(Status::closed(name, "unsupported_setting", text));
     }
-    open_status(ask, name, names, tools).unwrap_or_else(refused)
+    let (profile, keep) = route(ask, names);
+    let provider = ask.facts.provider.name();
+    selection(ask, name, names, (profile, keep), tools)
+        .or_else(|| worker(ask, name, names, tools))
+        .or_else(|| routes_reported(ask, name, profile, keep, tools))
+        .map_or_else(
+            || by_version(ask, name, (provider, profile, keep), tools),
+            refused,
+        )
 }
 
 /// (profile, retention) of the route the names take.
@@ -47,26 +55,32 @@ fn route<'a>(ask: &'a Ask, names: &[&str]) -> (&'a str, &'a str) {
     (profile, keep)
 }
 
-fn open_status(
+/// What the native tool rules of `check` refuse.
+fn selection(
     ask: &Ask,
     name: &'static str,
     names: &[&str],
+    (profile, keep): (&str, &str),
     tools: &[NativeTool],
-) -> Result<Status, Status> {
-    let (profile, keep) = route(ask, names);
+) -> Option<Status> {
     let provider = ask.facts.provider.name();
     let composed = RunOptIn::ALL.iter().any(|feature| names.contains(&feature.name()));
-    if let Some(failure) =
-        run_rules::tool_failure(tools, provider, profile, keep, composed, Some(ask.platform))
-    {
-        return Err(Status {
-            reason: failure.reason().map(str::to_owned),
-            remedy: failure.remedy().map(str::to_owned),
-            ..Status::closed(name, failure.code, failure.message.clone())
-        });
-    }
-    worker(ask, name, names, tools)?;
-    routes_reported(ask, name, profile, keep, tools)?;
+    let failure =
+        run_rules::tool_failure(tools, provider, profile, keep, composed, Some(ask.platform))?;
+    Some(Status {
+        reason: failure.reason().map(str::to_owned),
+        remedy: failure.remedy().map(str::to_owned),
+        ..Status::closed(name, failure.code, failure.message.clone())
+    })
+}
+
+/// Open unless a route needs a newer candidate.
+fn by_version(
+    ask: &Ask,
+    name: &'static str,
+    (provider, profile, keep): (&str, &str, &str),
+    tools: &[NativeTool],
+) -> Status {
     let rows: Vec<_> = tools
         .iter()
         .filter_map(|(tool, _)| {
@@ -81,31 +95,29 @@ fn open_status(
         let message = table::STATUS_NATIVE_MINIMUM
             .replace("{label}", ask.label())
             .replace("{version}", text.as_deref().unwrap_or_default());
-        return Err(Status {
+        return Status {
             minimum_version: text,
             reason: Some("capability_missing".to_owned()),
             remedy: Some(table::NATIVE_REMEDY.to_owned()),
+            live_verified: Some(false),
             ..Status::closed(name, "unsupported_setting", message)
-        });
+        };
     }
-    Ok(open(ask, name, tools, text, rows.iter().all(|(_, verified)| *verified)))
+    open(ask, name, tools, text, rows.iter().all(|(_, verified)| *verified))
 }
 
 /// The core bits and the rules of the other features.
-fn worker(ask: &Ask, name: &'static str, names: &[&str], tools: &[NativeTool]) -> Result<(), Status> {
+fn worker(ask: &Ask, name: &'static str, names: &[&str], tools: &[NativeTool]) -> Option<Status> {
     let images = tools.iter().any(|(tool, _)| *tool == super::IMAGE_GENERATION);
     if !ask.facts.has_core(CORE_BIT) || images && !ask.facts.has_core(super::IMAGE_GENERATION) {
-        return Err(Status {
+        return Some(Status {
             reason: Some("worker".to_owned()),
             remedy: Some(table::NATIVE_WORKER.to_owned()),
             ..Status::closed(name, "core_error", table::NATIVE_WORKER)
         });
     }
     let names = if names.is_empty() { &["text"] } else { names };
-    match evaluate::refusal(ask, names) {
-        Some((code, message)) => Err(Status::closed(name, &code, message)),
-        None => Ok(()),
-    }
+    evaluate::refusal(ask, names).map(|(code, message)| Status::closed(name, &code, message))
 }
 
 fn routes_reported(
@@ -114,20 +126,16 @@ fn routes_reported(
     profile: &str,
     keep: &str,
     tools: &[NativeTool],
-) -> Result<(), Status> {
-    for (tool, _) in tools {
-        match ask.route(&format!("{profile}/{keep}/{tool}")) {
-            None => {
-                let text = table::STATUS_NATIVE_ROUTE_MISSING;
-                return Err(Status::closed(name, "core_error", text));
-            }
-            Some(Some(problem)) => {
-                return Err(Status::closed(name, "unsupported_setting", problem.clone()));
-            }
-            Some(None) => {}
+) -> Option<Status> {
+    tools.iter().find_map(|(tool, _)| match ask.route(&format!("{profile}/{keep}/{tool}")) {
+        None => {
+            let text = table::STATUS_NATIVE_ROUTE_MISSING;
+            Some(Status::closed(name, "core_error", text))
         }
-    }
-    Ok(())
+        Some(problem) => problem
+            .clone()
+            .map(|problem| Status::closed(name, "unsupported_setting", problem)),
+    })
 }
 
 fn open(
