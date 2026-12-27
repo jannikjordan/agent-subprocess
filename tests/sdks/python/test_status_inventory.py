@@ -17,7 +17,7 @@ from _repository import CURRENT, OLDER_CORE
 from _rule_values import CASES
 from _rule_facts import FakeCore, ask_real_core, changed_entries, complete, listing_steps
 from _scenarios import READ_PROMPT, install_fake, read_observations
-from agent_subprocess import Client, ProviderInfo, _core, _run_check, _status, _wire
+from agent_subprocess import Client, ProviderInfo, _core, _core_check, _run_check, _status, _wire
 from agent_subprocess import _protocol_tables as tables
 
 _STALE = _status._STALE
@@ -295,9 +295,40 @@ class DeliveredAnswersTest(unittest.TestCase):
                 ("a short key", dict(good, queries=[[key[:4], [0]]])),
                 ("a row with another member", dict(good, answers=[dict(row, other=1)])),
                 ("a row of another type", dict(good, answers=[dict(row, available=1)])),
+                ("a number for resume", dict(good, queries=[[[*key[:3], 0, key[4]], [0]]])),
+                ("an unknown operation", dict(good, queries=[[["chat", *key[1:]], [0]]])),
+                ("an unknown profile", dict(good, queries=[[[key[0], "all", *key[2:]], [0]]])),
+                ("an unknown session", dict(good, queries=[[[*key[:2], "kept", *key[3:]], [0]]])),
+                ("an unknown approval mode", dict(good, queries=[[[*key[:4], "never"], [0]]])),
+                ("a key twice", dict(good, queries=[[key, [0]], [key, [0]]])),
+                ("an answer without rows", dict(good, queries=[[key, []]])),
+                ("an unknown row name", dict(good, answers=[dict(row, name="bogus")])),
+                ("a row name twice", dict(good, queries=[[key, [0, 0]]])),
                 ("no object", [])):
             with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
                 _wire._status_answers(json.loads(json.dumps(value)))
+
+    def test_a_wrong_fresh_answer_is_refused(self):
+        row = {"name": "text", "available": True, "code": None, "message": None, "minimum_version": None,
+               "reason": None, "remedy": None, "live_verified": None, "deferred_checks": [],
+               "eligible_native_tools": []}
+        refusal = {"raise_as": "setting", "code": "invalid_request", "message": "No.",
+                   "reason": None, "tool": None, "remedy": None}
+
+        def answer(**members):
+            frame = {"type": "status", "id": "q", "refusal": None, "features": [row], **members}
+            return _core_check.StatusFrames("q").accept(json.dumps(frame).encode())
+
+        self.assertEqual(len(answer().features), 1)
+        self.assertEqual(answer(refusal=refusal, features=[]).refusal, refusal)
+        for name, members in (
+                ("no rows", {"features": []}),
+                ("a refusal beside rows", {"refusal": refusal}),
+                ("a refusal as the run's result", {"refusal": dict(refusal, raise_as="result"), "features": []}),
+                ("an unknown row name", {"features": [dict(row, name="bogus")]}),
+                ("a row name twice", {"features": [row, row]})):
+            with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
+                answer(**members)
 
 
 if __name__ == "__main__":

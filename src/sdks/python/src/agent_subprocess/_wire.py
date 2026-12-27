@@ -1396,8 +1396,23 @@ def _rate_limit(raw: dict[str, Any]) -> RateLimitWindow:
     )
 
 
+# Every name a status row may have.
+_ROW_NAMES = (
+    *_protocol_tables.AUTH_FEATURES, "gui_sign_in", "app_tools", *_protocol_tables.DISCOVERY_FEATURES,
+    *(feature["name"] for feature in _protocol_tables.RUN_FEATURES),
+    *_protocol_tables.NATIVE_TOOL_RULES["tools"],
+)
+# The values of each member of an answer's key, beside null:
+# (operation, permissions, session, resume, approval_mode).
+_KEY_VALUES = (
+    ("run", "interactive", "auth"),
+    (*_protocol_tables.RUN_LABELS["permissions"], "app_tools"),
+    ("ephemeral", "persistent"),
+    (False, True),
+    tuple(_protocol_tables.APPROVAL_MODES),
+)
 _STATUS_ROW = {
-    "name": Field(_is_str),
+    "name": Field(_one_of(*_ROW_NAMES)),
     "available": Field(_is_bool),
     **{name: Field(_is_optional_str) for name in ("code", "message", "minimum_version", "reason", "remedy")},
     "live_verified": Field(lambda value: value is None or type(value) is bool),
@@ -1414,6 +1429,22 @@ def _status_row(raw: object) -> FeatureStatus:
     return FeatureStatus(**{name: tuple(value) if type(value) is list else value for name, value in raw.items()})
 
 
+def _status_rows(rows: list[FeatureStatus]) -> tuple[FeatureStatus, ...]:
+    """The rows of one answer: at least one, and no name twice."""
+    if not rows or len({row.name for row in rows}) != len(rows):
+        raise _bad_frame("The core sent an invalid status row.")
+    return tuple(rows)
+
+
+def _status_key(key: object) -> tuple:
+    """The question of an answer. The types are exact, so 0 never stands for False."""
+    if type(key) is not list or len(key) != len(_KEY_VALUES) or any(
+            value is not None and (type(value) is not type(known[0]) or value not in known)
+            for value, known in zip(key, _KEY_VALUES)):
+        raise ValueError
+    return tuple(key)
+
+
 def _status_answers(value: Any) -> dict:
     """The default answers of one entry by their question:
     (operation, permissions, session, resume, approval_mode)."""
@@ -1424,10 +1455,11 @@ def _status_answers(value: Any) -> dict:
             raise ValueError
         rows = [_status_row(row) for row in value["answers"]]
         found = {}
-        for key, numbers in value["queries"]:
-            if len(key) != 5 or any(type(number) is not int or not 0 <= number < len(rows) for number in numbers):
+        for written, numbers in value["queries"]:
+            key = _status_key(written)
+            if key in found or any(type(number) is not int or not 0 <= number < len(rows) for number in numbers):
                 raise ValueError
-            found[tuple(key)] = tuple(rows[number] for number in numbers)
+            found[key] = _status_rows([rows[number] for number in numbers])
         return found
     except (AttributeError, TypeError, ValueError):
         raise _bad_frame("The core sent an invalid providers (status_answers).") from None
