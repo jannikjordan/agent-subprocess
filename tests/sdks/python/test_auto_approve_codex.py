@@ -6,7 +6,7 @@ from unittest.mock import patch
 from _refused import assert_hides_run_id, refused_run
 
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, Session
-from agent_subprocess import _client, _core, _run_rules
+from agent_subprocess import _client, _core
 from _policy_cells import CODEX_OPEN
 from _asking import evidence_off, own_rows, preflight
 
@@ -18,8 +18,7 @@ class CodexApprovalTest(unittest.IsolatedAsyncioTestCase):
                 request = RunRequest("codex", ".", Prompt.text("Synthetic"),
                                      permissions="user_cli", workspace_trusted=trusted,
                                      approval_policy="auto_approve")
-                with self.subTest(os=os_name, trusted=trusted), \
-                        patch.object(_run_rules, "host_os", return_value=os_name):
+                with self.subTest(os=os_name, trusted=trusted):
                     if trusted and os_name in CODEX_OPEN:
                         preflight(request)
                     else:
