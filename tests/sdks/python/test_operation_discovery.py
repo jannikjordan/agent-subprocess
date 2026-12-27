@@ -4,18 +4,42 @@ import asyncio
 import dataclasses
 import json
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
+from _binaries import real_core
 from _repository import CURRENT
 from _scenarios import ScopedCoreTestMixin
 
-from agent_subprocess import ProviderInfo, Client
+from agent_subprocess import ProviderInfo, Client, _status
+from agent_subprocess._models import _Origin
 from agent_subprocess._wire import _provider_info, WireError
 from test_wire import info
 
 BITS = ('output_schema', 'reports', 'answer_deltas', 'session', 'interactive',
         'interactive_ephemeral', 'interactive_permission_modes')
+
+
+class Listed(ProviderInfo):
+    """A `ProviderInfo` as a core with the features of its origin listed it. The
+    real core answers, told those features instead of the ones its hello names."""
+
+    __slots__ = ()
+
+    def feature_status(self, **query):
+        origin = self._inventory.origin
+        ask = _status.ask_core
+
+        def as_listed(core, question, seconds):
+            def told(hello):
+                return question(dataclasses.replace(
+                    hello, core_version=origin.core_version, features=origin.features))
+
+            return ask(core, told, seconds)
+
+        with patch.object(_status, 'ask_core', as_listed):
+            return ProviderInfo.feature_status(self, **query)
 
 
 def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
@@ -30,8 +54,12 @@ def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
                             minimum_version='0.177.4', ephemeral_error=None, route_checks={f'user_cli/{retention}': None for retention in ('ephemeral', 'persistent', 'resume')},
                             deferred=['account', 'workspace_trust', 'runtime', 'rpc', 'credentials']),
     }
-    result = _provider_info(raw, provider)
-    object.__setattr__(result, '_hello_features', bits)
+    listed = _provider_info(raw, provider)
+    object.__setattr__(listed, '_inventory', dataclasses.replace(
+        listed._inventory, origin=_Origin(real_core(), 'synthetic', tuple(bits), sys.platform)))
+    result = object.__new__(Listed)
+    for member in dataclasses.fields(ProviderInfo):
+        object.__setattr__(result, member.name, getattr(listed, member.name))
     return result
 
 
