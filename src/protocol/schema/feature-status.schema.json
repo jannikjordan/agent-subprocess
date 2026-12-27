@@ -23,15 +23,15 @@
         "auth_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_status"},
         "auth_source": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_source"},
         "plan": {"$ref": "common.schema.json#/$defs/provider_info/properties/plan", "maxLength": 32768},
-        "limits": {"$ref": "common.schema.json#/$defs/provider_info/properties/limits", "maxItems": 512},
+        "limits": {"$ref": "common.schema.json#/$defs/provider_info/properties/limits", "maxItems": 512, "items": {"additionalProperties": false, "properties": {"kind": true, "used_percent": true, "resets_at": true, "window_minutes": true}}},
         "usage_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/usage_status"},
-        "error": {"$ref": "common.schema.json#/$defs/provider_info/properties/error", "properties": {"message": {"maxLength": 4096}}},
+        "error": {"$ref": "common.schema.json#/$defs/provider_info/properties/error", "allOf": [{"$ref": "#/$defs/closed_error"}]},
         "features": {"$ref": "common.schema.json#/$defs/provider_info/properties/features", "maxItems": 512, "items": {"maxLength": 32768}},
         "models": {"$ref": "common.schema.json#/$defs/provider_info/properties/models"},
-        "model_catalog_error": {"$ref": "common.schema.json#/$defs/provider_info/properties/model_catalog_error", "properties": {"message": {"maxLength": 4096}}},
-        "feature_checks": {"$ref": "common.schema.json#/$defs/provider_info/properties/feature_checks", "properties": {
-          "run": {"allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 128}}},
-          "interactive": {"allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 512}}},
+        "model_catalog_error": {"$ref": "common.schema.json#/$defs/provider_info/properties/model_catalog_error", "allOf": [{"$ref": "#/$defs/closed_error"}]},
+        "feature_checks": {"$ref": "common.schema.json#/$defs/provider_info/properties/feature_checks", "additionalProperties": false, "properties": {
+          "run": {"$ref": "common.schema.json#/$defs/run_candidate_checks", "allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 128}}, "unevaluatedProperties": false},
+          "interactive": {"$ref": "common.schema.json#/$defs/interactive_candidate_checks", "allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 512}, "ephemeral_error": {"$ref": "#/$defs/closed_error"}}, "unevaluatedProperties": false},
           "auth": {"maxProperties": 128, "additionalProperties": {"maxLength": 4096}}
         }},
         "operation_facts_v1": {"$ref": "common.schema.json#/$defs/provider_info/properties/operation_facts_v1"}
@@ -41,13 +41,14 @@
     "requested_operation": {"enum": ["run", "interactive", "auth", null]}
   },
   "$defs": {
-    "problem": {"properties": {"problem": {"maxLength": 4096}}},
+    "problem": {"additionalProperties": false, "properties": {"problem": {"maxLength": 4096}, "minimum_version": true}},
+    "closed_error": {"additionalProperties": false, "properties": {"code": true, "message": {"maxLength": 4096}, "reason": true, "tool": true, "remedy": true, "resets_at": true}},
     "candidate_limits": {
       "properties": {
         "problem": {"maxLength": 4096},
         "deferred": {"maxItems": 16, "items": {"maxLength": 64, "pattern": "^[a-z_]*$"}},
         "route_checks": {"maxProperties": 128, "additionalProperties": {"maxLength": 4096}},
-        "probe_error": {"properties": {"message": {"maxLength": 4096}}},
+        "probe_error": {"$ref": "#/$defs/closed_error"},
         "app_tools": {"$ref": "#/$defs/problem"},
         "app_tools_multi_server": {"$ref": "#/$defs/problem"},
         "app_tools_system_prompt": {"$ref": "#/$defs/problem"}

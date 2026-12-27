@@ -3,6 +3,7 @@
 //! which `check` does not know and the start of a run asks again.
 
 use super::{Asked, facts_cases, inventories, rules, workspace};
+use crate::rules::run_rules::table;
 use crate::system::platform;
 use crate::wire::protocol::{Inbound, parse_frame};
 use serde_json::{Value, json};
@@ -26,10 +27,14 @@ fn setting(name: &str) -> Option<Value> {
         "max_turns" => json!({"max_turns": 1}),
         "usage_headroom" => json!({"max_used_percent": {"$pairs": [["session", 50]]}}),
         "image_input" => json!({"prompt": {"$present": true, "images": true}}),
-        "web_search" => json!({"native_tools": {"$tuple": [name]}}),
         "image_generation" => json!({"native_tools": {"$tuple": [name]}, "artifact_dir": workspace()}),
+        _ if is_tool(name) => json!({"native_tools": {"$tuple": [name]}}),
         _ => return None,
     })
+}
+
+fn is_tool(name: &str) -> bool {
+    table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name)
 }
 
 /// The refusal of `check` for the run one status question describes.
@@ -63,13 +68,13 @@ const COMPARED: [(&str, usize); 6] = [
     ("app_tools", 612),
     ("feature", 8364),
     ("feature pair", 52020),
-    ("feature and tool", 16728),
-    ("tool", 1224),
-    ("tool pair", 612),
+    ("feature and tool", 66912),
+    ("tool", 4896),
+    ("tool pair", 17136),
 ];
 
 fn group(names: &[String]) -> &'static str {
-    let tools = names.iter().filter(|name| matches!(name.as_str(), "web_search" | "image_generation")).count();
+    let tools = names.iter().filter(|name| is_tool(name)).count();
     match (names.first().map(String::as_str), names.len(), tools) {
         (Some("app_tools"), ..) => "app_tools",
         (_, 1, 0) => "feature",
@@ -127,7 +132,7 @@ fn bases(permissions: &str) -> impl Iterator<Item = Value> {
 fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Value, Value) {
     let mut query = base.clone();
     let (tools, selected): (Vec<&str>, Vec<&str>) =
-        names.iter().partition(|name| matches!(**name, "web_search" | "image_generation"));
+        names.iter().partition(|name| is_tool(name));
     query["selected"] = json!(selected);
     query["native_tools"] = json!(tools);
     (names.iter().map(|&name| name.to_owned()).collect(), query, settings)

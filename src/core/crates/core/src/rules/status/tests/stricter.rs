@@ -324,3 +324,34 @@ fn the_schema_allows_the_entries_the_core_reads() {
     }
     assert!(asked_entries > 100, "{asked_entries}");
 }
+
+/// The frame schema closes every object of the facts that the reader closes.
+#[test]
+fn an_unknown_nested_member_is_invalid_for_the_schema_and_the_reader() {
+    let cases = super::rules("cases.json");
+    let entry = &cases["facts"]["entries"]["claude"];
+    let query = json!({"operation": "auth"});
+    let frame = |facts: &Value| {
+        json!({"type": "feature_status", "id": "asked", "query": query, "facts": facts, "core_features": []})
+    };
+    assert!(super::valid("feature-status.schema.json", &frame(entry)));
+    let error = json!({"code": "cli_missing", "message": "Synthetic."});
+    let mut base = entry.clone();
+    base["error"] = error.clone();
+    base["limits"] = json!([{"kind": "weekly", "used_percent": 1, "resets_at": null, "window_minutes": 1}]);
+    base["feature_checks"]["run"]["probe_error"] = error;
+    assert!(super::valid("feature-status.schema.json", &frame(&base)));
+    for pointer in [
+        "/error",
+        "/limits/0",
+        "/feature_checks",
+        "/feature_checks/run",
+        "/feature_checks/run/app_tools",
+        "/feature_checks/run/probe_error",
+    ] {
+        let mut changed = base.clone();
+        changed.pointer_mut(pointer).unwrap()["other"] = json!(1);
+        assert!(!super::valid("feature-status.schema.json", &frame(&changed)), "{pointer}");
+        assert!(super::Facts::read(&changed, &json!([]), None).is_none(), "{pointer}");
+    }
+}
