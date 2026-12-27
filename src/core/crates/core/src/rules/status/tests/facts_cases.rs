@@ -118,11 +118,15 @@ fn queries(cases: &Value, operation: &str) -> Vec<(String, Value)> {
     queries
 }
 
-/// The recorded inventory names a fact the SDK refused: the core refuses the
-/// frame, and the answers are those of an entry without facts.
-fn refused(recording: &Recording, block: &serde_json::Map<String, Value>) -> bool {
-    let inventory = recording.outcome(&block["inventory"]);
-    inventory[2][0] == "core_error" && inventory[2][1].as_str().is_some_and(|text| text.starts_with("The core reported"))
+/// Whether every row says that no core answered: what an SDK shows for a frame
+/// the core refuses.
+fn closed(rows: &Value) -> bool {
+    rows.as_array().is_some_and(|rows| {
+        !rows.is_empty()
+            && rows.iter().all(|row| {
+                row[1] == false && row[2] == "core_error" && row[3] == "The core exited without a result."
+            })
+    })
 }
 
 struct Case<'a> {
@@ -203,20 +207,6 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
     let recorded = recording.data["systems"][system.0]["facts"].as_object().unwrap();
     let mut blocks = 0;
     for case in cases_of(&recording.cases) {
-        let asked = |entry: &Value| Asked {
-            entry: entry.clone(),
-            features: case.features.clone(),
-            requested: requested(case.operation),
-        };
-        let unreadable = case.entries.iter().any(|entry| !asked(entry).readable());
-        if let Some(block) = recorded.get(&case.name) {
-            // The whole listing failed: at least one entry is unreadable.
-            blocks += 1;
-            assert!(recording.block(block).contains_key("list_providers"), "{}", case.name);
-            assert!(unreadable, "{}", case.name);
-            *tally.later.entry("listing refused as a whole").or_default() += 1;
-            continue;
-        }
         for entry in &case.entries {
             let provider = entry["provider"].as_str().unwrap();
             let name = format!("{}/{provider}", case.name);
@@ -227,23 +217,28 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
                 *tally.later.entry("listing refused by an SDK check").or_default() += queries.len();
                 continue;
             }
+            let asked = Asked {
+                entry: entry.clone(),
+                features: case.features.clone(),
+                requested: requested(case.operation),
+            };
             if CORE_REFUSES.contains(&case.name.as_str()) {
                 for (_, arguments) in &queries {
-                    assert_eq!(asked(entry).ask(arguments, system.1), None, "{name}");
+                    assert_eq!(asked.ask(arguments, system.1), None, "{name}");
                 }
                 *tally.later.entry("refused by the core only").or_default() += queries.len();
                 continue;
             }
-            // One unreadable entry fails the listing, and no entry keeps its facts.
-            let refused = refused(recording, block);
-            if refused != unreadable {
-                tally.different.push(format!("{name}: refused by the SDK {refused}, by the core {unreadable}: {entry}"));
-            }
-            let asked = if refused { Asked::hand_built(provider) } else { asked(entry) };
+            let readable = asked.readable();
             for (key, arguments) in queries {
                 let expected = recording.outcome(&block[&key]);
-                let found = asked.ask(&arguments, system.1).unwrap_or(json!("frame refused"));
-                tally.compare(|| format!("{} facts {name} {key}", system.0), &expected, &found);
+                let label = || format!("{} facts {name} {key}", system.0);
+                match asked.ask(&arguments, system.1) {
+                    Some(found) => tally.compare(label, &expected, &found),
+                    // Facts that contradict their entry: nothing is available.
+                    None if !readable && closed(&expected) => tally.equal += 1,
+                    None => tally.compare(label, &expected, &json!("frame refused")),
+                }
             }
         }
     }
