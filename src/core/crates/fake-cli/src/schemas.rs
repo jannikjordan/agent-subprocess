@@ -27,8 +27,6 @@ pub const SCHEMAS: [(&str, &str); 29] = embed!(
     "cancel.schema.json",
     "check.schema.json",
     "checked.schema.json",
-    "feature-status.schema.json",
-    "status.schema.json",
     "cli-update.schema.json",
     "codec-vectors.schema.json",
     "commands-done.schema.json",
@@ -38,6 +36,7 @@ pub const SCHEMAS: [(&str, &str); 29] = embed!(
     "event.schema.json",
     "fake-cli-scenario.schema.json",
     "fake-core-scenario.schema.json",
+    "feature-status.schema.json",
     "finished.schema.json",
     "hello.schema.json",
     "install-cli.schema.json",
@@ -50,6 +49,7 @@ pub const SCHEMAS: [(&str, &str); 29] = embed!(
     "session-case.schema.json",
     "session-command.schema.json",
     "session-event.schema.json",
+    "status.schema.json",
     "workspace-trust.schema.json",
 );
 
