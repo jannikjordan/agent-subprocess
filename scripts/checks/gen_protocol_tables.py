@@ -15,6 +15,9 @@ import sys
 import textwrap
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parent))
+import host_tables  # noqa: E402  (a sibling, also when a test loads this file by path)
+
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMAS = ROOT / "src" / "protocol" / "schema"
 RUNNER = ROOT / "tests" / "conformance" / "runner.json"
@@ -31,13 +34,7 @@ TARGETS = {
 # Table name, schema file and JSON pointer of an enum or const.
 ENUMS = (
     ("AUTH_ACTIONS", "auth", "/$defs/action"), ("CHECK_RAISE_AS", "checked", "/properties/refusal/properties/raise_as"),
-    ("AUTH_METHODS", "auth", "/$defs/method"),
-    ("AUTH_STATES", "auth", "/$defs/state"),
-    ("AUTH_OUTCOMES", "auth", "/$defs/outcome"),
-    ("AUTH_CANCELLATIONS", "auth", "/$defs/cancellation"),
-    ("AUTH_PLANS", "auth", "/$defs/plan"),
-    ("AUTH_ERROR_CODES", "auth", "/$defs/error_code"),
-    ("AUTH_FEATURES", "auth", "/$defs/feature"),
+    *host_tables.AUTH_ENUMS,
     ("TRUST_STORED", "workspace-trust", "/$defs/state/properties/stored"),
     ("TRUST_EFFECTIVE", "workspace-trust", "/$defs/state/properties/effective"),
     ("TRUST_DISPOSITIONS", "workspace-trust", "/$defs/report/properties/disposition"),
@@ -427,15 +424,7 @@ def render_python(data: dict) -> str:
     lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {native_tool_candidates()!r}")
-    terminal = load("auth")["x-auth-caller-terminal"]
-    lines.append("# (provider, sign-in method) of each route that runs in the caller's terminal.")
-    lines.append(f"AUTH_TERMINAL_ROUTES = frozenset({set(map(tuple, terminal['routes']))!r})")
-    lines.append(f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}")
-    hints = {(provider, method): hint for provider, method, hint in auth_timeout_hints()}
-    lines.append(f"AUTH_TIMEOUT_HINTS = {hints!r}")
-    sources = {name: ((entry["unix"], entry["windows"]), entry["setup"]) for name, entry in install_sources().items()}
-    lines.append("# ((Unix source, Windows source), setup page) of each provider's installer.")
-    lines.append(f"INSTALL_SOURCES = {sources!r}")
+    lines += host_tables.python_lines(load, pointer)
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
@@ -628,17 +617,6 @@ def app_server_reserved_names() -> tuple[str, ...]:
     return tuple(load("common")["$defs"]["app_server_name"]["not"]["enum"])
 
 
-def auth_timeout_hints() -> tuple:
-    """(provider, method, hint) of each sign-in route whose timeout says what to try."""
-    auth = load("auth")
-    return tuple((provider, method, pointer(auth, path)) for provider, method, path in auth["x-auth-timeout-hints"])
-
-
-def install_sources() -> dict:
-    """The Unix and Windows recipe source and the setup page of each provider's installer."""
-    return load("install-cli")["x-install-sources"]
-
-
 def rust_str(text: str) -> str:
     """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
     if not text.isascii():
@@ -699,10 +677,7 @@ def render_rust(data: dict) -> str:
     )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
     lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]
-    rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in auth_timeout_hints())
-    lines.append(f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];")
-    for name, entry in install_sources().items():
-        lines += [f"pub(crate) const INSTALL_{name.upper()}_{key.upper()}: &str = {rust_str(value)};" for key, value in entry.items()]
+    lines += host_tables.rust_lines(load, pointer, rust_str)
     config = load("run")["x-approval-policy"]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]
