@@ -97,7 +97,7 @@ def request(cwd=CORE.parent, prompt="Synthetic.", **fields):
 
 
 def start(run=None, trace=None):
-    return _core.CoreTransport(CORE, run or _core.RunOperation("run-startup", request()), lambda _: None, trace=trace)
+    return _core.CoreTransport(CORE, run or _core.RunOperation("run-startup", request(), tags_fit=None), lambda _: None, trace=trace)
 
 
 async def result(transport):
@@ -222,7 +222,7 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
 
     async def begin(self, child, *, watchdog=_core.WATCHDOG_SECONDS):
         transport = _core.CoreTransport(
-            CORE, _core.RunOperation("run-startup", request()), lambda _: None,
+            CORE, _core.RunOperation("run-startup", request(), tags_fit=None), lambda _: None,
             watchdog_seconds=watchdog, trace=child,
         )
         await asyncio.wait_for(child.entered.wait(), BOUND)
@@ -420,7 +420,7 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
 
 class PreparationTest(unittest.IsolatedAsyncioTestCase):
     async def test_watchdog_before_the_first_step_skips_the_owner_and_closes(self):
-        run = _core.RunOperation("run-startup", request(prompt=None))
+        run = _core.RunOperation("run-startup", request(prompt=None), tags_fit=None)
         with patch.object(_core._CoreProcess, "start") as start_owner:
             transport = start(run)
             transport._started -= BUDGET + _core.WATCHDOG_SECONDS + 1
@@ -459,7 +459,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(_core, "_spawn_core") as spawn,
             ):
                 prompt = None if rejected else "Synthetic."
-                transport = start(_core.RunOperation("run-startup", request(prompt=prompt)))
+                transport = start(_core.RunOperation("run-startup", request(prompt=prompt), tags_fit=None))
                 try:
                     await asyncio.wait_for(captured.wait(), BOUND)
                     self.assertFalse(transport._settled.done())
@@ -487,7 +487,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 raise SystemExit("synthetic private path text")
 
         with self.assertLogs("agent_subprocess", "ERROR") as logged, patch.object(_core, "_spawn_core") as spawn:
-            transport = start(_core.RunOperation("run-startup", request(ExitingPath())))
+            transport = start(_core.RunOperation("run-startup", request(ExitingPath()), tags_fit=None))
             error = (await result(transport)).error
             self.assertEqual((error.code, error.message), ("core_error", _core._INTERNAL))
             await asyncio.wait_for(transport.closed(), BOUND)
@@ -511,7 +511,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
         try:
             loop.set_task_factory(asyncio.eager_task_factory)
             with patch.object(_core._CoreProcess, "start", finish_before_returning):
-                transport = start(_core.RunOperation("run-startup", request(prompt=None)))
+                transport = start(_core.RunOperation("run-startup", request(prompt=None), tags_fit=None))
                 self.assertNotIn(transport._task, _core._LIVE)
                 self.assertEqual((await result(transport)).error.code, "invalid_request")
                 await asyncio.wait_for(transport.closed(), BOUND)
@@ -530,7 +530,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
             return original_prepare(owner)
 
         with patch.object(_core._CoreProcess, "_prepare_and_spawn", held_prepare):
-            transport = start(_core.RunOperation("run-startup", request(prompt=None)))
+            transport = start(_core.RunOperation("run-startup", request(prompt=None), tags_fit=None))
             try:
                 await asyncio.wait_for(entered.wait(), BOUND)
                 launch = transport._launching
@@ -605,7 +605,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(entered.wait(), BOUND)
                     self.assertNotIn((blocked, loop_thread), calls)
                     # A second operation can complete while the first is blocked.
-                    invalid = start(_core.RunOperation("run-invalid", request(prompt=None)))
+                    invalid = start(_core.RunOperation("run-invalid", request(prompt=None), tags_fit=None))
                     self.assertEqual((await result(invalid)).error.code, "invalid_request")
                     await asyncio.wait_for(invalid.closed(), BOUND)
                     clock.advance_to(transport._facts.deadline)
@@ -642,7 +642,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(loop, "slow_callback_duration", float("inf")),
                 patch.object(_core, "_spawn_core") as spawn,
             ):
-                transport = start(_core.RunOperation("run-startup", request(Unusable())))
+                transport = start(_core.RunOperation("run-startup", request(Unusable()), tags_fit=None))
                 try:
                     await asyncio.wait_for(entered.wait(), BOUND)
                     self.assertIsNot(conversion_thread, loop_thread)
@@ -688,7 +688,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(Path, "resolve", observed_resolution),
                 patch.object(_core, "_spawn_core") as spawn,
             ):
-                transport = start(_core.RunOperation("run-startup", run, program))
+                transport = start(_core.RunOperation("run-startup", run, program, tags_fit=None))
                 transport._started -= BUDGET + 1
                 observed = await result(transport)
                 await asyncio.wait_for(transport.closed(), BOUND)
@@ -710,7 +710,7 @@ class StoppedLoopTest(unittest.TestCase):
                 raise SystemExit("synthetic private path text")
 
         async def launch():
-            transport = start(_core.RunOperation("run-startup", request(ExitingPath())))
+            transport = start(_core.RunOperation("run-startup", request(ExitingPath()), tags_fit=None))
             await asyncio.wait_for(entered.wait(), BOUND)
             return transport
 

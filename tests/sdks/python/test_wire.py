@@ -602,7 +602,7 @@ class ExactSnapshotTest(unittest.TestCase):
         from agent_subprocess import ReportSpec, ReportType
 
         run = request(reports=ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),)))
-        frame, opt_ins = _core.RunOperation("r1", run).prepare(100)
+        frame, opt_ins = _core.RunOperation("r1", run, tags_fit=None).prepare(100)
         self.assertEqual(opt_ins, frozenset({"reports"}))
         self.assertTrue(frame.endswith(
             b',"reports":{"reports":[{"name":"checks_finished","fields":{"passed":"boolean"}}]}}\n'))
@@ -612,7 +612,7 @@ class ExactSnapshotTest(unittest.TestCase):
     def test_run_frame_snapshots_the_schema_once(self):
         source = self.CustomMapping([("precision", decimal.Decimal("0.1234567890123456789"))])
         run = request(output_schema={"private_schema": source})
-        operation = _core.RunOperation("r1", run)
+        operation = _core.RunOperation("r1", run, tags_fit=None)
         frame, opt_ins = operation.prepare(100)
         self.assertEqual(opt_ins, frozenset({"output_schema"}))
         self.assertEqual(source.iterations, 1)
@@ -889,7 +889,7 @@ class FeatureTest(unittest.TestCase):
         )
         for fields, expected in cases:
             with self.subTest(**fields):
-                self.assertEqual(_core.RunOperation("r1", request(**fields)).prepare(100)[1], expected)
+                self.assertEqual(_core.RunOperation("r1", request(**fields), tags_fit=None).prepare(100)[1], expected)
 
     def test_an_opt_in_the_core_does_not_list_fails_the_handshake(self):
         for listed in (None, [], ["other_feature"]):

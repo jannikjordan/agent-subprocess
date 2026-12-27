@@ -273,7 +273,7 @@ class ProtocolAdmission(unittest.TestCase):
         # operand fill the final frame with its fixed-width deadline slot.
         images = (ImageInput.from_bytes(bytes(1_048_576)),)
         request = RunRequest("claude", Path.cwd(), Prompt.text("\x01" * 1_048_576, images=images))
-        operation = RunOperation("test", request, ("/synthetic", "x"))
+        operation = RunOperation("test", request, ("/synthetic", "x"), tags_fit=None)
         size = len(_request_frame(operation).data)
         operand = "x" * (1 + 8 * 1024 * 1024 - size)
         operation = replace(operation, executable=("/synthetic", operand))

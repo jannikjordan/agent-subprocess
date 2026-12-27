@@ -501,7 +501,7 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     def run_operation(self, run_id: str, deadline: float = RUN_DEADLINE, executable=None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
-        return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"))
+        return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"), tags_fit=None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -633,8 +633,8 @@ class _TransportCase(_CoreCase):
             **opt_in_fields(request),
         )
         if "opt_in" in request:
-            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]))
-        return _core.RunOperation(run_id, run, overrides[provider])
+            return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]), tags_fit=None)
+        return _core.RunOperation(run_id, run, overrides[provider], tags_fit=None)
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
         if cancel is None:
@@ -1901,7 +1901,7 @@ class CoreTransportTest(_CoreCase):
         ])
         trace = RunnerTrace(self.root, {"touch_on_sdk_abort": "aborted"})
         request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=RUN_DEADLINE)
-        operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"))
+        operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"), tags_fit=None)
         transport = self.start(core, operation, releases=["aborted"], trace=trace)
         self.assertTrue(await wait_for_path(self.root / "request-pending", REAP_BOUND))
         self.assertTrue(transport._request_pending)

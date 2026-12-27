@@ -83,7 +83,7 @@ class WatchdogKillTest(unittest.IsolatedAsyncioTestCase):
         )
         executable = install_fake(self.root, "codex", scenario)
         request = RunRequest("codex", self.root / "workspace", Prompt.text("Synthetic."), deadline_seconds=60)
-        operation = _core.RunOperation("run-windows-kill", request, executable)
+        operation = _core.RunOperation("run-windows-kill", request, executable, tags_fit=None)
         trace = Trace(self.root)
         events = []
         with patch.dict(os.environ, {CLEANUP_FAULT: f"run:{FAULT_MS}"}):

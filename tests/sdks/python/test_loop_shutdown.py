@@ -186,7 +186,7 @@ class LoopShutdownTest(unittest.TestCase):
             ],
             asked=False,
         )
-        operation = _core.RunOperation(run_id, self.request, self.executable)
+        operation = _core.RunOperation(run_id, self.request, self.executable, tags_fit=None)
 
         late_calls = []
 
@@ -280,7 +280,7 @@ class LoopShutdownTest(unittest.TestCase):
         """
         run_id = uuid.uuid4().hex
         self.install(run_id, steps, asked=False)
-        operation = _core.RunOperation(run_id, self.request, self.executable)
+        operation = _core.RunOperation(run_id, self.request, self.executable, tags_fit=None)
         loop = asyncio.new_event_loop()
 
         async def start():
@@ -412,7 +412,7 @@ class CoreProcessTest(unittest.TestCase):
 
     def transport(self, core: Path, report=lambda *args, **kwargs: None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=READY_BOUND)
-        operation = _core.RunOperation("run-owner", request)
+        operation = _core.RunOperation("run-owner", request, tags_fit=None)
         return _core.CoreTransport(core, operation, lambda _: None, trace=types.SimpleNamespace(record=report))
 
     def run_owned(self, core: Path, kill: bool):
