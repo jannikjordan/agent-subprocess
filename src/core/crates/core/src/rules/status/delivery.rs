@@ -74,10 +74,10 @@ fn questions() -> impl Iterator<Item = (Value, Query)> {
     });
     // The form without an operation knows the profiles of the run rules only.
     let legacy = run_rules::permissions().flat_map(|permissions| {
-            RETENTIONS
-                .into_iter()
-                .filter_map(move |retention| legacy(permissions, retention))
-        });
+        RETENTIONS
+            .into_iter()
+            .filter_map(move |retention| legacy(permissions, retention))
+    });
     let auth = (json!(["auth", null, null, null, null]), Query::Auth);
     operations.chain([auth]).chain(legacy)
 }
