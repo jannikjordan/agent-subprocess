@@ -5,10 +5,8 @@
 """
 
 import dataclasses
-import functools
 import json
 import os
-import subprocess
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -18,6 +16,7 @@ from _binaries import fake_core, real_core
 from _repository import REPOSITORY
 from _rule_answers import error_fields, settle, tracked
 from _rule_public import reduce
+from _rule_replay import real_hello
 from _rule_values import CASES
 from _scenarios import install_sidecar, read_observations, write_scenario
 from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core
@@ -102,22 +101,15 @@ class FakeCore:
                 await settle()
 
 
-@functools.cache
-def _real_hello() -> dict:
-    """What the real core of this run says about itself."""
-    finished = subprocess.run([str(real_core())], input=b"\n", capture_output=True, check=False, timeout=60)
-    return json.loads(finished.stdout.splitlines()[0])
-
-
 def ask_real_core(info) -> None:
     """Point the status queries of an inventory the fake core listed at the real
     one, which holds every rule of the answers. The fake delivers no default
     answers, so each query asks."""
     if info._inventory is None or info._inventory.origin is None:
         return
-    hello = _real_hello()
-    origin = dataclasses.replace(info._inventory.origin, path=real_core(), core_version=hello["core_version"],
-                                 features=tuple(hello["features"]), system=sys.platform)
+    hello = real_hello(real_core())
+    origin = dataclasses.replace(info._inventory.origin, path=real_core(), core_version=hello.core_version,
+                                 features=hello.features, system=sys.platform)
     object.__setattr__(info, "_inventory", dataclasses.replace(info._inventory, origin=origin, answers={}))
 
 

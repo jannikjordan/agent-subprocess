@@ -21,9 +21,13 @@ WORKERS = 4
 
 @functools.cache
 def real_hello(core) -> Hello:
-    """What the core of this run says about itself."""
-    finished = subprocess.run([str(core)], input=b"\n", capture_output=True, check=False, timeout=60)
-    hello = json.loads(finished.stdout.splitlines()[0])
+    """What the core of this run says about itself. The input ends only after the
+    hello: a core that reads it earlier may exit without writing one."""
+    with subprocess.Popen([str(core)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        line = process.stdout.readline()
+        process.communicate(b"\n", timeout=60)
+    hello = json.loads(line)
     return Hello(hello["protocol"], hello["core_version"], tuple(hello["features"]))
 
 
