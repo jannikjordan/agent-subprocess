@@ -68,14 +68,15 @@ A core that lists `feature_status` answers which features a run or a chat could 
 which sign-in routes are open
 ([`feature_status`](../../src/protocol/schema/feature-status.schema.json),
 [`status`](../../src/protocol/schema/status.schema.json)). No CLI starts and no provider
-file is read. A query with `operation: null` asks the static rules of schema, reports and
-answer deltas.
+file is read.
 
 - One question per process, as its first frame. Then only the end of input follows
   (exit 0, no `finished`); anything else ends the core with exit status 2.
 - `facts` is one provider's [inventory](inventory.md#provider-inventory) entry as the
   core sent it, without `status_answers`. An unknown member or value, a value beyond its
   limit or facts that contradict one another make the frame invalid.
+- A query with `operation: null` asks the static rules of schema, reports and answer
+  deltas.
 - A name repeated in `selected` counts once. `permissions: "app_tools"` answers before
   `native_tools` is read.
 - The answer shares the selection rules of `check`. What a check defers stays in
