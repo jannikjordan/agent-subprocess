@@ -9,7 +9,7 @@ pub(super) const QUERIES: usize = 26354;
 pub(super) const SKIPPED: [(&str, usize); 2] =
     [("listing refused by an SDK check", 6), ("refused by the core only", 346)];
 /// How many changed entries of each operation are read, so none drops out unseen.
-const READABLE: [(&str, usize); 4] = 
+const READABLE: [(&str, usize); 4] =
     [("run", 52), ("interactive", 34), ("auth", 31), ("models", 4)];
 /// Parts the app profile is asked for.
 const APP_PARTS: [&str; 5] = [
