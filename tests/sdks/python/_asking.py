@@ -4,12 +4,12 @@ import os
 from unittest.mock import patch
 
 from _binaries import real_core
+from _repository import host_os
 from _run_fixture_rules import HOOK_PREFIX
 
 from agent_subprocess import RunError, RunRequest, SessionRequest
 from agent_subprocess._core_operations import RunOperation, SessionOperation
 from agent_subprocess._run_check import check_now, raise_refusal, refusal_result
-from agent_subprocess._run_rules import host_os
 
 
 def own_rows(*systems: str) -> tuple[str]:

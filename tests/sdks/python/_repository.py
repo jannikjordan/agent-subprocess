@@ -2,6 +2,14 @@
 
 import json
 from pathlib import Path
+import sys
+
+
+
+def host_os() -> str:
+    """The closed host label of the packaged evidence tables, for this system."""
+    return "linux" if sys.platform.startswith("linux") else sys.platform
+
 
 # The nearest ancestor with the shared protocol sources, so moving the tests
 # deeper or shallower needs no edit here.
