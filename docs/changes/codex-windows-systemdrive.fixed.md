@@ -1,1 +1,1 @@
-**Codex on Windows:** configured runs without `SystemDrive` now name the variable to set.
+**Codex on Windows:** configured runs screen the system settings folder Codex reads.

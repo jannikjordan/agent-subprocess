@@ -162,6 +162,7 @@ def synthetic_host():
         if sys.platform == "win32":
             # Windows expands its ProgramData folder, where Codex reads system settings, from this.
             environment["SystemDrive"] = str(root)
+            (root / "ProgramData").mkdir()
         # Relative paths of a case resolve against the current directory, which must not be a checkout.
         with patch.dict(os.environ, environment, clear=True), chdir(workspace), _any_kernel(), \
                 patch.object(CoreTransport, "__init__", _tracked_start):
