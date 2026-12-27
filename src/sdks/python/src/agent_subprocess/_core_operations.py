@@ -61,6 +61,20 @@ class RunOperation:
     def budget(self) -> object:
         return self.request.deadline_seconds
 
+    @property
+    def checks(self) -> bool:
+        """Whether the core is asked before the request is written."""
+        return False
+
+    def check_frame(self) -> bytes:
+        """The settings of the request, read once, as a `check` frame."""
+        raise NotImplementedError
+
+    def payload(self, host_cwd: str | OSError | None) -> "tuple[RequestFrame, InboundFrames]":
+        """The request frame and the decoder of its answers, encoded after the core allowed it."""
+        frame = _request_frame(self, host_cwd)
+        return frame, self.inbound(frame.opt_ins)
+
     def prepare(
         self, seconds: float, host_cwd: str | OSError | None = None,
     ) -> tuple[bytes, frozenset[str]]:
@@ -192,6 +206,11 @@ Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
 
+def asks(operation: object) -> bool:
+    """Whether the core is asked before the operation's request is written."""
+    return isinstance(operation, RunOperation) and operation.checks
+
+
 class RequestFrame:
     """The encoded request, with a fixed-width slot for the deadline.
 
@@ -217,6 +236,20 @@ class RequestFrame:
         """The frame with `seconds` in the slot, padded to the same size."""
         self.data[self._slot] = repr(seconds).encode().ljust(self._slot.stop - self._slot.start)
         return self.data
+
+
+def first_request(
+    operation: Operation, host_cwd: str | OSError | None,
+) -> "tuple[RequestFrame | bytes | SessionOpenEncodings, InboundFrames | SessionFrames]":
+    """What is written to a new core, and the decoder of its first answers."""
+    if asks(operation):
+        # This decoder reads only the hello; the check brings its own.
+        return operation.check_frame(), operation.inbound(frozenset())
+    request = (operation.frame() if isinstance(operation, SessionOperation)
+               else _request_frame(operation, host_cwd))
+    if isinstance(operation, RunOperation):
+        return request, operation.inbound(request.opt_ins)
+    return request, operation.inbound()
 
 
 def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:

@@ -30,7 +30,7 @@ TARGETS = {
 
 # Table name, schema file and JSON pointer of an enum or const.
 ENUMS = (
-    ("AUTH_ACTIONS", "auth", "/$defs/action"),
+    ("AUTH_ACTIONS", "auth", "/$defs/action"), ("CHECK_RAISE_AS", "checked", "/properties/refusal/properties/raise_as"),
     ("AUTH_METHODS", "auth", "/$defs/method"),
     ("AUTH_STATES", "auth", "/$defs/state"),
     ("AUTH_OUTCOMES", "auth", "/$defs/outcome"),

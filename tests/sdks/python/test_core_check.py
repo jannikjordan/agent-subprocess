@@ -1,0 +1,231 @@
+"""The `check` stage of the transport: one test per row of its state table.
+
+The core is fake-core, which reads exactly the lines the SDK wrote, so the
+observed bytes show whether a request followed the check.
+"""
+
+import asyncio
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from _binaries import fake_core
+from _scenarios import install_sidecar, read_observations, wait_until
+from agent_subprocess import Prompt, RunRequest, _core
+
+BOUND = 10
+RUN_ID = "run-check"
+_OBSERVED = "core.observations.jsonl"
+_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.18.0"}
+_DONE = {"type": "finished", "result": {"run_id": RUN_ID, "provider": "codex", "status": "succeeded",
+                                        "text": "Ready.", "error": None}}
+_LINE = {"read_stdin": {"lines": 1}}
+_EOF = {"read_stdin": {}}
+
+
+def checked(**changes) -> dict:
+    return {"emit": {"type": "checked", "id": RUN_ID, "refusal": None, "control_lane": False, **changes}}
+
+
+def refusal(raise_as="result", **changes) -> dict:
+    return {"raise_as": raise_as, "code": "invalid_request", "message": "Synthetic refusal.", "reason": None,
+            "tool": None, "remedy": None, **changes}
+
+
+class Checking(_core.RunOperation):
+    """A run whose core is asked first, with an optional payload hook."""
+
+    hook = None
+
+    @property
+    def checks(self) -> bool:
+        return True
+
+    def check_frame(self) -> bytes:
+        return json.dumps({"type": "check", "id": self.run_id, "operation": "run", "selection": {}}).encode() + b"\n"
+
+    def payload(self, host_cwd):
+        if self.hook is not None:
+            self.hook()
+        return super().payload(host_cwd)
+
+
+def operation(hook=None, deadline=30) -> Checking:
+    run = Checking(RUN_ID, RunRequest("codex", ".", Prompt.text("Synthetic."), deadline_seconds=deadline))
+    object.__setattr__(run, "hook", hook) if hook is not None else None
+    return run
+
+
+class CheckStageTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.core = self.root / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
+
+    def transport(self, *steps, run=None, **options):
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
+                        _OBSERVED)
+        for name in (_OBSERVED, "asked"):
+            self.core.with_name(name).unlink(missing_ok=True)
+        return _core.CoreTransport(self.core, run or operation(), lambda _: None, **options)
+
+    async def settle(self, transport):
+        result = (await asyncio.wait_for(transport.result(), BOUND)).result
+        await asyncio.wait_for(transport.closed(), BOUND)
+        return result
+
+    def frames(self) -> list:
+        """What the SDK wrote, frame by frame."""
+        log = self.core.with_name(_OBSERVED)
+        read = b"".join(bytes.fromhex(entry["hex"]) for entry in read_observations(log) if entry["event"] == "read")
+        return [json.loads(line)["type"] for line in read.splitlines()]
+
+    def assert_error(self, result, code, message=None):
+        self.assertEqual(result.error.code, code, result.error)
+        if message is not None:
+            self.assertEqual(result.error.message, message)
+
+    async def test_an_allowed_run_gets_one_check_then_its_request(self):
+        transport = self.transport(_LINE, checked(), _LINE, {"emit": _DONE}, _EOF)
+        self.assertEqual((await self.settle(transport)).status, "succeeded")
+        self.assertEqual(self.frames(), ["check", "run"])
+        self.assertIsNone(transport.answer.refusal)
+
+    async def test_a_refusal_settles_and_writes_no_request(self):
+        transport = self.transport(_LINE, checked(refusal=refusal()), _EOF)
+        self.assert_error(await self.settle(transport), "invalid_request", "Synthetic refusal.")
+        self.assertEqual(self.frames(), ["check"])
+        self.assertEqual(transport.answer.refusal["raise_as"], "result")
+
+    async def test_a_bad_answer_is_a_bad_frame(self):
+        bad = "The core sent an invalid "
+        rows = {
+            "wrong id": (checked(id="other"), bad + "checked (id)."),
+            "unknown raise_as": (checked(refusal=refusal("never")), None),
+            "extra member": (checked(extra=1), None),
+            "extra refusal member": (checked(refusal=refusal(extra=1)), None),
+            "another frame": ({"emit": _DONE}, "The core sent an unexpected or out-of-order frame."),
+        }
+        for name, (step, message) in rows.items():
+            with self.subTest(name):
+                transport = self.transport(_LINE, step, _EOF)
+                self.assert_error(await self.settle(transport), "core_error", message)
+                self.assertIsNone(transport.answer)
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_a_second_answer_is_a_bad_frame(self):
+        transport = self.transport(_LINE, checked(), _LINE, checked(), _EOF)
+        self.assert_error(await self.settle(transport), "core_error",
+                          "The core sent an unexpected or out-of-order frame.")
+
+    async def test_an_early_end_of_the_core_is_a_core_error(self):
+        for name, steps in (("exit", [_LINE]), ("closed output", [_LINE, {"close_stdout": True}, _EOF])):
+            with self.subTest(name):
+                self.assert_error(await self.settle(self.transport(*steps)), "core_error")
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_cancel_once_or_twice_while_checking_writes_no_request(self):
+        for times in (1, 2):
+            with self.subTest(times=times):
+                transport = self.transport(_LINE, {"touch": "asked"}, _EOF, checked())
+                await self.wait_for("asked")
+                for _ in range(times):
+                    transport.cancel()
+                self.assert_error(await self.settle(transport), "cancelled")
+                self.assertEqual(self.frames(), ["check"])
+                self.assertIsNone(transport.answer)
+
+    async def test_a_deadline_that_passes_while_checking_is_a_timeout_and_a_late_answer_changes_nothing(self):
+        transport = self.transport(_LINE, _EOF, checked(refusal=refusal()), run=operation(deadline=0.5))
+        self.assert_error(await self.settle(transport), "timeout")
+        self.assertEqual(self.frames(), ["check"])
+        self.assertIsNone(transport.answer)
+
+    async def test_an_expired_deadline_writes_nothing(self):
+        transport = self.transport(_EOF, run=operation(deadline=1e-9))
+        self.assert_error(await self.settle(transport), "timeout")
+        self.assertEqual(self.frames(), [])
+
+    async def test_an_unusable_deadline_is_never_written_whatever_the_answer(self):
+        for name, answer, code in (("allowed", checked(), "invalid_request"),
+                                   ("refused", checked(refusal=refusal(code="unsupported_setting")),
+                                    "unsupported_setting")):
+            with self.subTest(name):
+                transport = self.transport(_LINE, answer, _EOF, run=operation(deadline=float("inf")))
+                self.assert_error(await self.settle(transport), code)
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_cancel_and_deadline_while_the_payload_is_encoded_drop_it(self):
+        for code, deadline in (("cancelled", 30), ("timeout", 1)):
+            with self.subTest(code):
+                entered, release = threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+                run = operation(lambda: (entered.set(), release.wait(BOUND)), deadline)
+                transport = self.transport(_LINE, checked(), _EOF, run=run)
+                await asyncio.to_thread(entered.wait, BOUND)
+                if code == "cancelled":
+                    transport.cancel()
+                self.assert_error(await self.settle(transport), code)
+                release.set()
+                await self.gone()
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_a_payload_that_cannot_be_encoded_fails_the_run(self):
+        def fail():
+            raise _core.WireError("invalid_request", "Synthetic payload.")
+
+        def crash():
+            raise RuntimeError("synthetic")
+
+        rows = ((fail, "invalid_request", "Synthetic payload."), (crash, "core_error", _core._INTERNAL))
+        for hook, code, message in rows:
+            with self.subTest(code), self.assertLogs("agent_subprocess", "ERROR") if hook is crash else _nothing():
+                transport = self.transport(_LINE, checked(), _EOF, run=operation(hook))
+                self.assert_error(await self.settle(transport), code, message)
+                self.assertEqual(self.frames(), ["check"])
+
+    async def test_a_core_that_never_answers_is_let_go_at_the_watchdog(self):
+        transport = self.transport(_LINE, {"sleep_ms": 20000}, run=operation(deadline=0.2), watchdog_seconds=0.5)
+        self.assert_error((await asyncio.wait_for(transport.result(), BOUND)).result, "core_error", _core._EXPIRED)
+        await asyncio.wait_for(transport.closed(), 30)
+
+    async def wait_for(self, name: str) -> None:
+        self.assertTrue(await wait_until((self.root / name).exists, BOUND), f"the fake core never wrote {name}")
+
+    async def gone(self) -> None:
+        """No payload thread stays behind."""
+        def none():
+            return not [thread for thread in threading.enumerate() if thread.name == "agent-subprocess-payload"]
+
+        self.assertTrue(await wait_until(none, BOUND), "a payload thread stayed")
+
+
+class LoopShutdownTest(unittest.TestCase):
+    def test_a_loop_that_closes_while_checking_ends_the_core(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            core = Path(folder) / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
+            install_sidecar(fake_core(), core, {"stdin": "on_demand", "steps": [
+                {"emit": _HELLO}, _LINE, {"touch": "asked"}, _EOF]}, _OBSERVED)
+
+            async def abandon():
+                transport = _core.CoreTransport(core, operation(), lambda _: None)
+                await wait_until((Path(folder) / "asked").exists, BOUND)
+                return transport
+
+            transport = asyncio.run(asyncio.wait_for(abandon(), BOUND))
+            self.assertEqual(transport._settled.result().result.status, "cancelled")
+            self.assertTrue(asyncio.run(wait_until(lambda: transport._process.returncode is not None, BOUND)))
+
+
+def _nothing():
+    import contextlib
+
+    return contextlib.nullcontext()
+
+
+if __name__ == "__main__":
+    unittest.main()

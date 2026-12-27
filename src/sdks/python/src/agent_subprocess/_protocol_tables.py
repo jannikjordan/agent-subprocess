@@ -4,6 +4,7 @@ Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 """
 
 AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
+CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
 AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
 AUTH_STATES = frozenset({"signed_in_eligible", "signed_in_ineligible", "signed_out", "unknown"})
 AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})

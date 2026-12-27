@@ -55,9 +55,12 @@ from ._core_operations import (
     _StartupFailure,
     _StartupState,
     _request_frame,
+    asks,
+    first_request,
     prepare,
     with_deadline,
 )
+from ._core_check import Checked, CheckStage
 from ._core_decide import _EXPIRED, _INTERNAL, _INTERRUPTED, Decision, Facts, Instant, _interrupted, decide
 from ._models import RunError, RunEvent
 from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings
@@ -456,12 +459,7 @@ class _CoreProcess:
         # A startup cancelled before validation ran still owes the caller
         # its validation result, unless the watchdog has already released it.
         try:
-            request = (
-                operation.frame() if isinstance(operation, SessionOperation)
-                else _request_frame(operation, host_cwd)
-            )
-            inbound = (operation.inbound(request.opt_ins) if isinstance(operation, RunOperation)
-                       else operation.inbound())
+            request, inbound = first_request(operation, host_cwd)
         except WireError as error:
             return self._failure(error.run_error(), rejected=True)
 
@@ -712,7 +710,7 @@ class _CoreProcess:
                 pass  # the descriptor is lost either way
 
 
-class CoreTransport:
+class CoreTransport(CheckStage):
     """One operation over one core process.
 
     Start it inside a running loop. `sink` receives each validated event and
@@ -785,6 +783,7 @@ class CoreTransport:
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
         self._inventory_hello: tuple[str, ...] = ()
+        self._init_check(asks(operation))
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
@@ -939,7 +938,7 @@ class CoreTransport:
         self._evaluate()
         if self._settled.done() or self._expired or not self._greeted:
             return
-        if self._request_pending or self._stdin_closed():
+        if self._request_pending or self._holding or self._stdin_closed():
             # A cancel frame must not interleave with the unsent request,
             # and a closed stdin takes none: giving it up arms the watchdog.
             self._give_up_stdin()
@@ -1083,7 +1082,7 @@ class CoreTransport:
         Only a core that outlived its lifecycle needs this: the process handle
         and the facts that decide its cleanup are all that stay reachable.
         """
-        self._operation = self._request = None  # type: ignore[assignment]
+        self._operation = self._request = self._hello = None  # type: ignore[assignment]
         self._sink = lambda frame: None
         self._session_sink = self._session_can_read = None
         self._on_settled = None
@@ -1100,10 +1099,12 @@ class CoreTransport:
                 else _deadline(self._operation.budget)
             )
         except WireError as error:
-            self._facts.rejected = error.run_error()
-            self._facts.process = "never"
-            self._evaluate()
-            return False
+            if not asks(self._operation):
+                self._facts.rejected = error.run_error()
+                self._facts.process = "never"
+                self._evaluate()
+                return False
+            budget = self._undated_check()
         self._facts.deadline = self._started + budget
         if self._expired or self._evaluate().expire:
             return False
@@ -1113,6 +1114,7 @@ class CoreTransport:
                 host_cwd = os.getcwd()  # a later chdir must not change relative launcher resolution
             except OSError as error:
                 host_cwd = error.with_traceback(None)  # only relative launchers need it
+        self._host_cwd = host_cwd
         self._startup = _CoreProcess(self, host_cwd)
         self._evaluate()
         if self._expired:
@@ -1378,6 +1380,13 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
+        if self._holding:
+            self._ask(hello, budget)
+            return
+        self._write_request(hello, budget)
+
+    def _write_request(self, hello: Hello, budget: float) -> None:
+        """Add what the hello allows to the request frame and write it."""
         if isinstance(self._operation, RunOperation):
             assert isinstance(self._inbound, InboundFrames)
             for feature, select in (("run_usage", self._inbound.select_run_usage),
@@ -1386,7 +1395,7 @@ class CoreTransport:
                     if not self._opt_in([feature], "run"):
                         return
                     select()
-        if isinstance(self._operation, RunOperation) and self._operation.configured:
+        if isinstance(self._operation, RunOperation) and self._lane:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
             if enabled:
@@ -1533,7 +1542,11 @@ class CoreTransport:
         if frame is None:
             return
         if isinstance(frame, Hello):
+            self._hello_line = bytes(line)
             self._on_hello(frame)
+            return
+        if isinstance(frame, Checked):
+            self._on_checked(frame)
             return
         if isinstance(frame, dict):
             if frame["type"] != "finished":
@@ -1543,14 +1556,7 @@ class CoreTransport:
                     await self._session_sink(frame, len(line) + 1)
                 return
             frame = self._operation.finished(frame)
-        if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
-                and isinstance(self._operation, RunOperation) and self._operation.configured):
-            assert self._session_sink is not None
-            self._evaluate()
-            if not self._settled.done():
-                await self._session_sink({"type":"event", "session_ref":frame.run_id,
-                    "provider":frame.provider, "sequence":frame.sequence, "turn_id":None,
-                    "kind":frame.kind, "data":{"text":frame.text}}, len(line) + 1)
+        if await self._routed_delta(frame, len(line) + 1):
             return
         if not isinstance(frame, Finished):
             # Validation may have crossed the deadline or the watchdog.
@@ -1571,13 +1577,7 @@ class CoreTransport:
             for entry in frame.result:
                 object.__setattr__(entry, "_hello_features", self._inventory_hello)
                 object.__setattr__(entry, "_requested_operation", self._operation.operation)
-        self._facts.finished = frame
-        self._evaluate()
-        if self._settled.done() and self._settled.result() is frame:
-            # The result is final; stdin goes, and the watchdog guards the rest.
-            self._give_up_stdin()
-            self._evaluate()
-            self._sink(frame)
+        self._conclude(frame)
 
     def _frame_error(self, error: WireError) -> None:
         if not self._greeted:
@@ -1613,7 +1613,7 @@ class CoreTransport:
             return decision
         if self._trace is not None:
             self._tell(decision)
-        if decision.deadline_passed and self._request_pending:
+        if decision.deadline_passed and self._request_pending or self._unwanted(decision):
             # A request still crossing the pipe is out of time: the core sees
             # a truncated frame and exits, and EOF and exit settle `timed_out`.
             self._give_up_stdin()
