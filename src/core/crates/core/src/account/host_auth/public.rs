@@ -80,12 +80,18 @@ fn hint(route: &Route, status: &Status, code: &str) -> Option<&'static str> {
     if code != "timeout" {
         return None;
     }
-    if route.provider == Provider::Codex && route.method == Some(Method::Device) {
-        return Some(table::AUTH_MESSAGE_DEVICE_TIMEOUT_HINT);
+    let (provider, method) = (route.provider.name(), route.method?);
+    let listed = table::AUTH_TIMEOUT_HINTS
+        .iter()
+        .find(|row| row.0 == provider && row.1 == method.name())
+        .map(|row| row.2)?;
+    if method != Method::Gui {
+        return Some(listed);
     }
+    // The GUI sign-in says what the account looks like once the CLI has started.
     match status {
         _ if !route.gui_started => None,
-        Status::Out | Status::Unknown => Some(table::AUTH_STATUS_TERMINAL_REMEDY),
+        Status::Out | Status::Unknown => Some(listed),
         Status::Ineligible => Some(table::AUTH_MESSAGE_SUBSCRIPTION_REQUIRED),
         Status::Eligible => None,
     }

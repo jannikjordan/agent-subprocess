@@ -6,11 +6,13 @@ give one answer until the SDK copies are gone.
 """
 
 import json
+from pathlib import Path
 from unittest import TestCase
 
 from _repository import REPOSITORY, SCHEMA_DIR
 
-from agent_subprocess import _auth
+from agent_subprocess import RunError, _auth, _core
+from agent_subprocess import _protocol_tables as tables
 
 _AUTH = json.loads((SCHEMA_DIR / "auth.schema.json").read_text("utf-8"))
 _MESSAGES = _AUTH["x-auth-messages"]
@@ -58,4 +60,22 @@ class CoreTextTests(TestCase):
         self.assertEqual(_auth._CODEX_LOGOUT_MESSAGES, set(_AUTH["x-auth-logout"].values()))
         self.assertEqual(_auth._BROWSER, _MESSAGES["browser_sign_in"])
         self.assertEqual(_auth._PROBLEM, _MESSAGES["bad_frame"])
-        self.assertEqual(_auth._DEVICE_TIMEOUT, _MESSAGES["device_timeout_hint"])
+        self.assertEqual(_auth._DEVICE_TIMEOUT, _AUTH["x-auth-device-timeout-hint"])
+
+    def test_the_terminal_table_is_what_the_sdk_decides(self):
+        for provider in tables.PROVIDERS:
+            for method in (*tables.AUTH_METHODS, None):
+                with self.subTest(provider=provider, method=method):
+                    operation = _auth.AuthOperation(_ID, provider, "sign_in", method, 10.0, None)
+                    self.assertEqual(operation.needs_caller_terminal,
+                                     (provider, method) in tables.AUTH_TERMINAL_ROUTES)
+        self.assertIn(f'"{tables.AUTH_NO_CONSOLE}"', Path(_core.__file__).read_text("utf-8"))
+
+    def test_the_timeout_hints_are_what_the_sdk_adds_without_a_core(self):
+        for provider in tables.PROVIDERS:
+            for method in tables.AUTH_METHODS:
+                with self.subTest(provider=provider, method=method):
+                    operation = _auth.AuthOperation(_ID, provider, "sign_in", method, 10.0, None)
+                    finished = operation.failure(RunError("timeout", "Late."), gui_started=operation.is_gui)
+                    hint = tables.AUTH_TIMEOUT_HINTS.get((provider, method))
+                    self.assertEqual(finished.result.error.message, f"Late. {hint}" if hint else "Late.")

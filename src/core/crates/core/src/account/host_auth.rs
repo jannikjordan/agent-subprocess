@@ -35,6 +35,17 @@ enum Method {
     Terminal,
 }
 
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Device => "device",
+            Self::Gui => "gui",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Identity {
     id: String,

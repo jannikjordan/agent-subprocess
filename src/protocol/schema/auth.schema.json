@@ -74,13 +74,21 @@
     "cancelled": "The authentication operation was cancelled.",
     "cli_too_old": "Upgrade Claude Code or select a compatible executable.",
     "core_error": "The core could not complete authentication.",
-    "device_timeout_hint": "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
     "invalid_request": "The authentication request is invalid.",
     "subscription_required": "Sign in with an eligible Claude subscription.",
     "terminal_restore": "The caller's terminal settings could not be restored.",
     "timeout": "The authentication operation exceeded its deadline.",
     "unsupported_setting": "This authentication route, CLI or credential store is unsupported."
   },
+  "x-auth-caller-terminal": {
+    "routes": [["claude", "terminal"]],
+    "no_windows_console": "Terminal sign-in needs an existing Windows console."
+  },
+  "x-auth-device-timeout-hint": "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
+  "x-auth-timeout-hints": [
+    ["codex", "device", "x-auth-device-timeout-hint"],
+    ["claude", "gui", "x-auth-status/terminal_remedy"]
+  ],
   "x-auth-logout": {
     "external_owner": "Codex logout failed because the App Server host owns the configured authentication.",
     "rejected": "The Codex App Server rejected the logout request (JSON-RPC error -32600).",

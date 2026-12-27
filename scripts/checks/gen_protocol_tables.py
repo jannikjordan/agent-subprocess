@@ -427,6 +427,12 @@ def render_python(data: dict) -> str:
     lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {native_tool_candidates()!r}")
+    terminal = load("auth")["x-auth-caller-terminal"]
+    lines.append("# (provider, sign-in method) of each route that runs in the caller's terminal.")
+    lines.append(f"AUTH_TERMINAL_ROUTES = frozenset({set(map(tuple, terminal['routes']))!r})")
+    lines.append(f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}")
+    hints = {(provider, method): hint for provider, method, hint in auth_timeout_hints()}
+    lines.append(f"AUTH_TIMEOUT_HINTS = {hints!r}")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
@@ -619,6 +625,12 @@ def app_server_reserved_names() -> tuple[str, ...]:
     return tuple(load("common")["$defs"]["app_server_name"]["not"]["enum"])
 
 
+def auth_timeout_hints() -> tuple:
+    """(provider, method, hint) of each sign-in route whose timeout says what to try."""
+    auth = load("auth")
+    return tuple((provider, method, pointer(auth, path)) for provider, method, path in auth["x-auth-timeout-hints"])
+
+
 def rust_str(text: str) -> str:
     """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
     if not text.isascii():
@@ -679,6 +691,8 @@ def render_rust(data: dict) -> str:
     )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
     lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]
+    rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in auth_timeout_hints())
+    lines.append(f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];")
     config = load("run")["x-approval-policy"]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]
