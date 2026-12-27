@@ -7,7 +7,7 @@ use crate::base::failure::{Failure, Result};
 use crate::run::operation::{self, ProviderInfo};
 use crate::system::process::{self, AuthProgress, Spec, Stop};
 use crate::providers::Provider;
-use crate::rules::run_rules::table::AUTH_STATUS_TERMINAL_REMEDY;
+use crate::rules::run_rules::table::{self, AUTH_STATUS_TERMINAL_REMEDY};
 use serde_json::json;
 use std::ffi::OsString;
 use std::time::Duration;
@@ -412,12 +412,12 @@ impl Bound<'_> {
         match snapshot.status {
             Status::Ineligible => Err(Failure::new(
                 "subscription_required",
-                "Sign in with an eligible Claude subscription.",
+                table::AUTH_MESSAGE_SUBSCRIPTION_REQUIRED,
             )
             .into()),
             Status::Unknown => Err(Failure::new(
                 "auth_check_failed",
-                "Verify Claude Code's authentication status and try again.",
+                table::AUTH_MESSAGE_AUTH_CHECK_FAILED,
             )
             .into()),
             Status::Out if launched.get() => Err(terminal_required().into()),

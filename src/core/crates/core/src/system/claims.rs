@@ -16,6 +16,7 @@ pub(crate) use windows::Namespace;
 pub(crate) use windows::{Container, drive_letter, verified_drive, verified_volume_root};
 
 use crate::base::failure::Failure;
+use crate::rules::run_rules::table;
 use crate::system::platform::{self, Identity};
 use crate::system::process::{self, Stop};
 use crate::providers::{Provider, is_session_id};
@@ -381,10 +382,9 @@ fn lock_auth_keys(
                 Failure::unsupported("The credential-store lock namespace is unavailable.")
             })?;
             LockedFile::try_lock(file).map_err(|error| match error {
-                TryLockError::WouldBlock => Failure::new(
-                    "auth_busy",
-                    "Another operation is changing this provider's credentials.",
-                ),
+                TryLockError::WouldBlock => {
+                    Failure::new("auth_busy", table::AUTH_MESSAGE_AUTH_BUSY)
+                }
                 TryLockError::Error(_) => Failure::unsupported(
                     "The credential store cannot be locked.",
                 ),

@@ -145,6 +145,10 @@ problems! {
     CONFIG => ("provider_error", "config", "The provider config is malformed or ambiguous."),
     DENIED => ("unsupported_setting", "denied", "The provider has an explicit workspace denial."),
     SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
+    // The argument refusals an app reads, in the order `validate` answers them.
+    RELATIVE => ("invalid_request", "path", "Use an absolute workspace path without control characters."),
+    INSPECT_DRY_RUN => ("invalid_request", "invalid", "Workspace trust inspection cannot be a dry run."),
+    MALFORMED_TOKEN => ("invalid_request", "preview", "Invalid workspace trust preview token."),
 }
 
 #[cfg(any(unix, test))]
@@ -276,9 +280,17 @@ fn validate(id: &RunIdentity, request: Option<Request>) -> Result<Request> {
         || request.deadline_seconds <= 0.0
         || request.executable.as_ref().is_some_and(Vec::is_empty)
         || check_executable(request.executable.as_deref()).is_err()
-        || (request.action == Action::Inspect && request.dry_run)
     {
         return Err(INVALID);
+    }
+    if !paths::shown(Path::new(&request.folder)) {
+        return Err(RELATIVE);
+    }
+    if request.action == Action::Inspect && request.dry_run {
+        return Err(INSPECT_DRY_RUN);
+    }
+    if request.preview_token.as_deref().is_some_and(|token| !preview::well_formed(token)) {
+        return Err(MALFORMED_TOKEN);
     }
     if !request.maintenance_window {
         return Err(WINDOW);
@@ -291,18 +303,7 @@ fn validate(id: &RunIdentity, request: Option<Request>) -> Result<Request> {
         if !request.consent {
             return Err(CONSENT);
         }
-        let Some(hash) = request
-            .preview_token
-            .as_deref()
-            .and_then(|s| s.strip_prefix("v1:"))
-        else {
-            return Err(TOKEN);
-        };
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if request.preview_token.is_none() {
             return Err(TOKEN);
         }
     }

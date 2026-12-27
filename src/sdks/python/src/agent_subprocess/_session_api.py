@@ -4,10 +4,12 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
 from ._core import CoreLocation, CoreTransport, SessionOperation
+from ._run_check import await_check
 from ._models import SessionRequest
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._session_events import (
@@ -20,7 +22,7 @@ from ._session_events import (
     public_event,
 )
 from ._session_queue import SessionQueue, CreditedSessionQueue
-from ._session_wire import encode_command, mode_acknowledgement
+from ._session_wire import encode_command
 from ._wire import Finished, WireError, _bad_frame
 
 _CLOSING = SessionFailure("session_closing", "The session is closing or has closed.")
@@ -170,22 +172,6 @@ class AssistantSession:
     def __init__(
         self, core: CoreLocation, request: SessionRequest, executable: tuple[str, ...] | None,
     ):
-        from ._models import RunSettingError
-        from ._run_rules import native_tool_failure, native_tool_selection
-
-        try:
-            tools = native_tool_selection(request.native_tools)
-        except RunSettingError as error:
-            raise SessionError(SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy)) from None
-        if tools:
-            failed = native_tool_failure(request.provider, tools[0], configured=True, resume=False)
-            assert failed is not None
-            raise SessionError(SessionFailure(*failed))
-        from ._approval_policy import check
-        failed = check(request.approval_policy, operation="interactive", provider=request.provider,
-                       mode=request.approval_mode, retention="resume" if request.resume_session_id else request.session)
-        if failed:
-            raise SessionError(SessionFailure(*failed))
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._ref = uuid4().hex
@@ -209,12 +195,13 @@ class AssistantSession:
             self._queue = CreditedSessionQueue(self._ref, self._provider)
 
     async def _open(self) -> None:
-        try:
-            await self._transport.session_opened()
-        except asyncio.CancelledError:
-            self._transport.cancel()
-            await self._transport.result()
-            raise
+        """Wait until the session is ready or ended, and raise what the core
+        refuses as a setting or session error.
+
+        A provider that cannot be hashed is the TypeError it always was where the
+        core's refusal raises nothing.
+        """
+        await await_check(self._transport, self._transport.session_opened, partial(hash, self._provider))
 
     async def events(self) -> AsyncIterator[SessionEvent]:
         """Read the session stream through its one terminal event."""
@@ -267,11 +254,11 @@ class AssistantSession:
     ) -> CommandResult:
         """Request a mode switch between turns, with fresh consent for full access."""
         self._check_open()
-        try:
-            acknowledgement = mode_acknowledgement(mode, acknowledge_unrestricted)
-        except WireError as error:
-            raise SessionError(SessionFailure(error.code, error.message)) from None
-        return await self._command("set_mode", approval_mode=mode, **acknowledgement)
+        if type(acknowledge_unrestricted) is not bool:  # the frame's own constraint
+            raise SessionError(SessionFailure(
+                "invalid_request", "The full-access acknowledgement must be true or false."))
+        return await self._command(
+            "set_mode", approval_mode=mode, acknowledge_unrestricted=acknowledge_unrestricted)
 
     async def set_title(self, title: str) -> CommandResult:
         """Request a change to the native session's title."""
@@ -393,8 +380,8 @@ class AssistantSession:
             raise
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import decision
-        choice = decision(self._policy, data)
+        from ._approval_policy import offered_decision
+        choice = offered_decision(data)
         try:
             if choice is not None:
                 result = await self._command("approval_reply", request_id=data["request_id"], decision=choice)

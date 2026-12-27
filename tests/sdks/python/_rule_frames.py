@@ -186,6 +186,7 @@ def _handshake_cases(recorder):
             return [event.result async for event in session.events() if event.kind == "finished"]
 
         calls[f"open_session {name}"] = open_session
+        lanes[f"open_session {name}"] = False
     calls.update({
         "list_providers": lambda client, core: client.list_providers(operation="auth"),
         "auth_status": lambda client, core: client.auth_status("codex"),
@@ -207,8 +208,8 @@ async def _replayed(recorder, cases, features: list | None = None, writes: bool 
     """{name: outcome number} of each case, with as many fake cores as `_CORES`.
 
     A case is (name, call, steps): with `features` the steps follow the hello,
-    else the case names the features of its own hello. A fourth member is the
-    control lane of a run, whose check the fake core answers.
+    else the case names the features of its own hello. A fourth member says that
+    the fake core answers the check of this run or chat, with that control lane.
     """
     cores = asyncio.Queue()
     for number in range(_CORES):

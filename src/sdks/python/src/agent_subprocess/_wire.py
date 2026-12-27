@@ -223,7 +223,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     from ._models import RunSettingError
-    from ._run_rules import _app_tools_server_config, native_tool_selection
+    from ._run_rules import app_tools_fields, native_tool_selection
 
     fields: dict[str, Any] = {}
     if request.max_used_percent:
@@ -231,7 +231,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["on_unavailable"] = request.on_unavailable
     try:
         if request.permissions == "app_tools":
-            fields["app_tools"] = _app_tools_server_config(request.app_tools)
+            fields["app_tools"] = app_tools_fields(request.app_tools)
             if request.system_prompt is not None:
                 fields["system_prompt"] = request.system_prompt
             return fields
@@ -250,7 +250,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         from . import _protocol_tables as tables
         if request.approval_policy not in tables.APPROVAL_POLICY["values"]:
             raise WireError("invalid_request", tables.APPROVAL_POLICY["invalid"])
-        fields["approval_policy"] = request.approval_policy
+        fields.update(approval_policy=request.approval_policy, policy_decision=True)
     if request.approval_timeout_seconds is not None:
         fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
     if type(request.answer_deltas) is not bool:
@@ -347,7 +347,7 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
-    features = frozenset(opt_ins)
+    features = frozenset(opt_ins) - {"policy_decision"}  # required of every core
     if "servers" in opt_ins.get("app_tools", {}):
         features |= {APP_TOOLS_MULTI_SERVER}
     return line, features
@@ -991,7 +991,7 @@ def _members(
     while True:
         key, pos = _key(text, pos)
         field = fields.get(key)
-        if pending is None or field is None or isinstance(field.inner, ExactPayload):
+        if pending is None or field is None or field.unique or isinstance(field.inner, ExactPayload):
             pos = _store(text, pos, key, field, members, budget)
         else:
             prior = pending.get(key)

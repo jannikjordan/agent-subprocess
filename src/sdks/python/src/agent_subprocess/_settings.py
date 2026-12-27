@@ -11,15 +11,18 @@ error.
 """
 
 import contextlib
+import itertools
 import json
 import math
 import os
 import sys
-from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields
+from functools import partial
+from typing import TypeVar
 
 from . import _protocol_tables as _tables
-from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest
+from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest
 from ._wire import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
 # Text beyond this goes as its length; the frame schema's `$long` minimum.
@@ -46,16 +49,38 @@ class Settings:
     holds the same values, from which its frame is written."""
 
     selection: dict = field(repr=False)
-    request: RunRequest = field(repr=False)
+    request: RunRequest | SessionRequest = field(repr=False)
 
-    def frame(self, run_id: str, executable: object = None) -> bytes:
-        """The `check` frame of a run."""
-        frame = {"type": "check", "id": run_id, "operation": "run", "selection": self.selection}
+    def frame(self, request_id: str, executable: object = None) -> bytes:
+        """The `check` frame of a run or a chat."""
+        operation = "open_session" if isinstance(self.request, SessionRequest) else "run"
+        frame = {"type": "check", "id": request_id, "operation": operation, "selection": self.selection}
         if executable is not None:
             # A launcher the run frame cannot carry is that frame's own error.
             with contextlib.suppress(Exception):
                 frame["executable"] = _argv(executable)
         return _encode(frame)
+
+
+_Request = TypeVar("_Request", RunRequest, SessionRequest)
+
+
+def snapshot(request: object, kind: type[_Request]) -> _Request:
+    """Every field of the caller's request, read once, in a request of the
+    library's own class, so that no code of a subclass runs again. The provider
+    is kept as the characters that are checked and looked up."""
+    values = {member.name: _read(partial(getattr, request, member.name)) for member in fields(kind)}
+    if isinstance(values["provider"], str):
+        values["provider"] = str.__str__(values["provider"])
+    return kind(**values)
+
+
+def _read(read: Callable[[], object]) -> object:
+    """What the caller's code gives, or what no core accepts where it raises."""
+    try:
+        return read()
+    except Exception:
+        return object()
 
 
 def read_run(request: RunRequest, tags_fit: bool) -> Settings:
@@ -74,7 +99,26 @@ def read_run(request: RunRequest, tags_fit: bool) -> Settings:
             selection[name], kept[name] = payload(value), value
         else:
             selection[name], kept[name] = encode(value)
-    return Settings(selection, replace(request, tags=None, **kept))
+    return Settings(selection, RunRequest(**kept, tags=None))
+
+
+def read_chat(request: SessionRequest) -> Settings:
+    """Read every setting of a chat."""
+    selection: dict = {}
+    kept: dict = {}
+    for name in _tables.CHECK_CHAT_SETTINGS:
+        value = getattr(request, name)
+        if name == "env_passthrough":
+            value = _as_tuple(value)
+        selection[name], kept[name] = encode(value)
+    return Settings(selection, SessionRequest(**kept))
+
+
+def _as_tuple(value: object) -> object:
+    """Any sequence of names is accepted, so it is read as a tuple."""
+    if type(value) in (list, tuple) or not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return value
+    return _read(lambda: tuple(itertools.islice(value, _MOST_ENTRIES)))
 
 
 class _Full(Exception):

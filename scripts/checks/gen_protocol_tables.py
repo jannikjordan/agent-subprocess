@@ -15,6 +15,9 @@ import sys
 import textwrap
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parent))
+import host_tables  # noqa: E402  (a sibling, also when a test loads this file by path)
+
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMAS = ROOT / "src" / "protocol" / "schema"
 RUNNER = ROOT / "tests" / "conformance" / "runner.json"
@@ -31,13 +34,7 @@ TARGETS = {
 # Table name, schema file and JSON pointer of an enum or const.
 ENUMS = (
     ("AUTH_ACTIONS", "auth", "/$defs/action"), ("CHECK_RAISE_AS", "checked", "/properties/refusal/properties/raise_as"),
-    ("AUTH_METHODS", "auth", "/$defs/method"),
-    ("AUTH_STATES", "auth", "/$defs/state"),
-    ("AUTH_OUTCOMES", "auth", "/$defs/outcome"),
-    ("AUTH_CANCELLATIONS", "auth", "/$defs/cancellation"),
-    ("AUTH_PLANS", "auth", "/$defs/plan"),
-    ("AUTH_ERROR_CODES", "auth", "/$defs/error_code"),
-    ("AUTH_FEATURES", "auth", "/$defs/feature"),
+    *host_tables.AUTH_ENUMS,
     ("TRUST_STORED", "workspace-trust", "/$defs/state/properties/stored"),
     ("TRUST_EFFECTIVE", "workspace-trust", "/$defs/state/properties/effective"),
     ("TRUST_DISPOSITIONS", "workspace-trust", "/$defs/report/properties/disposition"),
@@ -180,7 +177,7 @@ def tables() -> dict:
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
     for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits"):
         result[name.upper()] = runner[name]
-    result["CHECK_RUN_SETTINGS"], result["REQUIRED_FEATURES"], result["RUN_MODE"] = tuple(load("check")["$defs"]["selection"]["properties"]), tuple(name for name in json.loads(CORE_FEATURES.read_text(encoding="utf-8"))["release"] if name != "interactive_event_credit"), run_mode()  # one exception: B5 removes the path without event credit and its tests
+    result["CHECK_RUN_SETTINGS"], result["CHECK_CHAT_SETTINGS"], result["REQUIRED_FEATURES"], result["RUN_MODE"] = *(tuple(load("check")["$defs"][name]["properties"]) for name in ("selection", "chat_selection")), tuple(name for name in json.loads(CORE_FEATURES.read_text(encoding="utf-8"))["release"] if name != "interactive_event_credit"), run_mode()  # one exception: B5 removes the path without event credit and its tests
     return result
 
 
@@ -427,6 +424,7 @@ def render_python(data: dict) -> str:
     lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {native_tool_candidates()!r}")
+    lines += host_tables.python_lines(load, pointer)
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
@@ -646,10 +644,10 @@ def render_rust(data: dict) -> str:
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
-    lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status")) for name, message in load(schema)[table].items()]
+    lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in load(schema)[table].items()]
     common = load("common")
     codes = [value for name in ("error_code", "run_error_code", "configured_run_only_error_code") for value in values(common["$defs"][name]["anyOf"][1] if name == "run_error_code" else common["$defs"][name])]
-    lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(items)};" for name, items in (("AUTH_PLANS", load("auth")["$defs"]["plan"]["enum"]), ("PERSISTENT_SESSION_COMMANDS", common["x-persistent-session-commands"]), ("APP_SERVER_RESERVED_NAMES", app_server_reserved_names()), ("DISCOVERY_FEATURES", common["x-discovery-features"]), ("AUTH_FEATURES", load("auth")["$defs"]["feature"]["enum"]), ("ERROR_CODES", values(common["$defs"]["error_code"])), ("RUN_ERROR_CODES", codes), ("APPROVAL_MODES", values(common["$defs"]["approval_mode"])), ("AUTH_SOURCES", values(common["$defs"]["auth_source"])), ("AUTH_STATUSES", common["$defs"]["provider_info"]["properties"]["auth_status"]["enum"]), ("USAGE_STATUSES", common["$defs"]["provider_info"]["properties"]["usage_status"]["enum"]), ("APP_TOOLS_NATIVE", load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"]))]
+    lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(items)};" for name, items in (("AUTH_PLANS", load("auth")["$defs"]["plan"]["enum"]), ("PERSISTENT_SESSION_COMMANDS", common["x-persistent-session-commands"]), ("APP_SERVER_RESERVED_NAMES", app_server_reserved_names()), ("DISCOVERY_FEATURES", common["x-discovery-features"]), ("AUTH_FEATURES", load("auth")["$defs"]["feature"]["enum"]), ("AUTH_LOGOUT_MESSAGES", load("auth")["x-auth-logout"].values()), ("ERROR_CODES", values(common["$defs"]["error_code"])), ("RUN_ERROR_CODES", codes), ("APPROVAL_MODES", values(common["$defs"]["approval_mode"])), ("AUTH_SOURCES", values(common["$defs"]["auth_source"])), ("AUTH_STATUSES", common["$defs"]["provider_info"]["properties"]["auth_status"]["enum"]), ("USAGE_STATUSES", common["$defs"]["provider_info"]["properties"]["usage_status"]["enum"]), ("APP_TOOLS_NATIVE", load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"]))]
     for registry in ("app_tools_routes", "app_tools_session_routes",
                      "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
                      "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
@@ -679,6 +677,7 @@ def render_rust(data: dict) -> str:
     )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
     lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]
+    lines += host_tables.rust_lines(load, pointer, rust_str)
     config = load("run")["x-approval-policy"]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]

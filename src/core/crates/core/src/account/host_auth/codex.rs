@@ -3,6 +3,7 @@
 use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status, interruption};
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
+use crate::rules::run_rules::table;
 use crate::run::operation;
 use crate::system::process::{self, Spec, Stop};
 use crate::providers::codex_app_server::rpc;
@@ -18,8 +19,7 @@ use tokio::time::Instant;
 mod connection;
 use connection::Connection;
 
-const BROWSER_REFUSAL: &str =
-    "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.";
+const BROWSER_REFUSAL: &str = table::AUTH_MESSAGE_BROWSER_SIGN_IN;
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const SNAPSHOT_GRACE: Duration = Duration::from_secs(3);
 const LOGOUT_POLL_INTERVAL: Duration = Duration::from_millis(100);

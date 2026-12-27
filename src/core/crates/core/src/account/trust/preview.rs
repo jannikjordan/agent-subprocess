@@ -51,3 +51,13 @@ impl Transaction<'_> {
         ))
     }
 }
+
+/// Whether `token` has the form `preview_token` issues.
+pub(super) fn well_formed(token: &str) -> bool {
+    token.strip_prefix("v1:").is_some_and(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}

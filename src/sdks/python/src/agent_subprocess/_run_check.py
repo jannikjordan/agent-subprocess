@@ -5,13 +5,14 @@ has no chance to await, so it asks a core of its own first, in one short
 synchronous call: hello, one `check` frame, one answer, end of input.
 """
 
+import asyncio
 import contextlib
 import logging
 import os
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from . import _core
@@ -38,6 +39,40 @@ def raise_refusal(answer: Checked | None) -> None:
     if fields.pop("raise_as") == "session":
         raise SessionError(SessionFailure(**fields))
     raise RunSettingError(**fields)
+
+
+async def await_check(transport: "_core.CoreTransport", answered: Callable[[], Awaitable[object]],
+                      accept: Callable[[], object] = lambda: None) -> Checked | None:
+    """Wait with `answered` for the core's answer and raise what a refusal says
+    to raise, then what `accept` raises where the refusal raised nothing. Such a
+    caller, or a cancelled one, gets that back only once the core is gone."""
+    try:
+        await answered()
+        raise_refusal(transport.answer)
+        accept()
+    except (asyncio.CancelledError, Exception):
+        transport.cancel()  # changes nothing once the operation settled
+        await _outlast_core(transport)
+        raise
+    return transport.answer
+
+
+async def _outlast_core(transport: "_core.CoreTransport") -> None:
+    """Wait until the operation settled and its core is let go, however often
+    the caller is cancelled meanwhile; the cancellation is raised afterwards."""
+    async def gone() -> None:
+        await transport.result()
+        await transport.let_go()
+
+    waiting = asyncio.ensure_future(gone())
+    cancelled = False
+    while not waiting.done():
+        try:
+            await asyncio.shield(waiting)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def refusal_result(answer: Checked | None) -> RunError | None:

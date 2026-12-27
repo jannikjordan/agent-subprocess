@@ -13,6 +13,7 @@ from _rule_public import reduce
 from _rule_values import CASES, PROVIDERS, request_fields
 from agent_subprocess import RunRequest, SessionRequest
 from agent_subprocess._session_events import ApprovalRequest, SessionError
+from agent_subprocess._session_wire import _DATA
 
 _PAUSE = {"sleep_ms": 200}
 
@@ -31,7 +32,15 @@ def _finished(operation: str, provider: str) -> dict:
         "native_session_id": "synthetic"}}}
 
 
-def _script(operation: str, provider: str, decisions: list, receipt: str, policy: bool) -> list:
+def _core_answer(policy: str, decisions: list) -> str | None:
+    """What the core names on the cards of the case table (`approval::policy_decision`)."""
+    refused = next((choice for choice in ("deny", "decline", "cancel") if choice in decisions), None)
+    proven = [choice for choice in ("allow", "accept") if choice in decisions]
+    eligible = policy == "auto_approve" and refused and len(proven) == 1
+    return proven[0] if eligible else refused
+
+
+def _script(operation: str, provider: str, decisions: list, receipt: str, policy: str | None) -> list:
     """The steps after the request. The core answers the reply it was sent."""
     number = 1
     steps = []
@@ -44,8 +53,10 @@ def _script(operation: str, provider: str, decisions: list, receipt: str, policy
     kind = "tool" if set(decisions) <= set(CASES["approvals"]["tool_decisions"]) else "command"
     if kind == "command":
         action = {"command": "echo synthetic", "cwd": "/synthetic"}
-    steps.append(_frame(number, provider, "approval_request", "turn-1", {
-        "request_id": "a1", "kind": kind, "preview_complete": True, "decisions": decisions, "action": action}))
+    data = {"request_id": "a1", "kind": kind, "preview_complete": True, "decisions": decisions, "action": action}
+    if policy and "policy_decision" in _DATA["approval_request"]:
+        data["policy_decision"] = _core_answer(policy, decisions)
+    steps.append(_frame(number, provider, "approval_request", "turn-1", data))
     error = None if receipt == "accepted" else {"code": "invalid_request", "message": "Synthetic."}
     steps += [_READ, _frame(number + 1, provider, "command_result", None, {
         "command_id": _RUN_ID, "outcome": receipt, "error": error})]
@@ -75,8 +86,8 @@ def approval_cases(recorder):
                     for receipt in ("accepted", "rejected"):
                         name = f"{operation}/{provider}/{policy}/{','.join(decisions)}/{reply}/{receipt}"
                         call = _asked(operation, fields, decisions, reply)
-                        lane = control_lane(fields) if operation == "run" else None
-                        yield name, call, _script(operation, provider, decisions, receipt, bool(policy)), lane
+                        lane = control_lane(fields) if operation == "run" else False
+                        yield name, call, _script(operation, provider, decisions, receipt, policy), lane
     for provider in PROVIDERS:
         fields = request_fields(provider, CASES["bases"]["run"]["plain"], {}, workspace)
         steps = [_PAUSE, _finished("run", provider)]

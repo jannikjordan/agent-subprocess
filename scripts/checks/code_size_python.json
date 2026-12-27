@@ -1,11 +1,11 @@
 {
   "files": {
-    "scripts/checks/gen_protocol_tables.py": [775],
+    "scripts/checks/gen_protocol_tables.py": [774],
     "scripts/ci/ci_validation.py": [840],
     "scripts/release/package.py": [1007],
     "scripts/release/release.py": [810],
-    "src/sdks/python/src/agent_subprocess/_core.py": [1682],
-    "src/sdks/python/src/agent_subprocess/_run_rules.py": [881],
+    "src/sdks/python/src/agent_subprocess/_core.py": [1677],
+    "src/sdks/python/src/agent_subprocess/_run_rules.py": [776],
     "src/sdks/python/src/agent_subprocess/_wire.py": [1923],
     "tests/live/live-run": [2686],
     "tests/live/live_boundary.py": [834],

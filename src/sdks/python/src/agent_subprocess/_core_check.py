@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ._core_decide import _INTERNAL, Decision
+from ._core_operations import SessionOperation
 from ._models import RunError, RunEvent
 from ._protocol_tables import CHECK_RAISE_AS, ERROR_CODES, RUN_ONLY_ERROR_CODES, RUN_VALIDATION_MESSAGES
 from ._wire import Field, Finished, Hello, WireError, parse_frame
@@ -56,10 +57,10 @@ class Checked:
 
 
 class CheckFrames:
-    """The decoder between `hello` and the request: one answer, to this run."""
+    """The decoder between `hello` and the request: one answer, to this request."""
 
-    def __init__(self, run_id: str):
-        self._run_id = run_id
+    def __init__(self, request_id: str):
+        self._request_id = request_id
         self._answered = False
 
     def accept(self, line: bytes | bytearray) -> Checked:
@@ -67,7 +68,7 @@ class CheckFrames:
         if self._answered or frame["type"] != "checked":
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
         _validate(frame, "checked", _CHECKED)
-        if frame["id"] != self._run_id:
+        if frame["id"] != self._request_id:
             raise _bad_frame("The core sent an invalid checked (id).")
         self._answered = True
         return Checked(frame["refusal"], frame["control_lane"])
@@ -120,8 +121,11 @@ class CheckStage:
 
     def _ask(self, hello: Hello, budget: float) -> None:
         """Write the check, and read what follows with its own decoder."""
+        if isinstance(self._operation, SessionOperation) and self._stdin_closed():
+            self._failed_session_open()
+            return
         self._hello = hello
-        self._inbound = CheckFrames(self._operation.run_id)
+        self._inbound = CheckFrames(self._operation.request_id)
         self._send_request(budget)
 
     def _unwanted(self, decision: Decision) -> bool:

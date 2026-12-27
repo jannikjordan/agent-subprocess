@@ -48,6 +48,16 @@ impl Failure {
         Self::unsupported("Windows requires a native .exe provider launcher.")
     }
 
+    /// The operating system refused to start or reach the CLI.
+    pub(crate) fn permission_denied() -> Self {
+        Self::new("permission_denied", "The host denied access to the CLI.")
+    }
+
+    /// The CLI could not be run, for any other reason of the operating system.
+    pub(crate) fn provider_unrunnable() -> Self {
+        Self::new("provider_error", "The host could not run the provider CLI.")
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn preferences_unreadable() -> Self {
         Self::new("core_error", "The preferences could not be read.")
@@ -183,10 +193,8 @@ impl Error {
 pub fn os_failure(error: &io::Error) -> Failure {
     match error.kind() {
         io::ErrorKind::NotFound => Failure::cli_missing(),
-        io::ErrorKind::PermissionDenied => {
-            Failure::new("permission_denied", "The host denied access to the CLI.")
-        }
-        _ => Failure::new("provider_error", "The host could not run the provider CLI."),
+        io::ErrorKind::PermissionDenied => Failure::permission_denied(),
+        _ => Failure::provider_unrunnable(),
     }
 }
 

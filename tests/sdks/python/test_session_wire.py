@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from _repository import CURRENT
+from _asking import chat_refusal
 from agent_subprocess import Prompt, RunRequest, RunUsage, _protocol_tables
 from agent_subprocess._core import SessionOperation
 from agent_subprocess._session_events import SessionResult, public_event
@@ -192,9 +193,8 @@ class SessionWireTest(unittest.TestCase):
             {"session": "ephemeral", "resume_session_id": "abcdef00-0000-0000-0000-000000000000"},
         )
         for options in invalid:
-            with self.subTest(options=options), self.assertRaises(WireError) as error:
-                encode_open_session("s1", replace(request, **options))
-            self.assertEqual(error.exception.code, "invalid_request")
+            with self.subTest(options=options):
+                self.assertEqual(chat_refusal(replace(request, **options)).code, "invalid_request")
         frame = json.loads(encode_open_session("s1", request))
         self.assertEqual(frame["cwd"], "work")
         self.assertTrue(frame["workspace_trusted"])

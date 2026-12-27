@@ -118,7 +118,7 @@ if profile.available:
 
 | Failure | Result |
 | --- | --- |
-| Invalid app tool settings | `RunSettingError` before core launch |
+| Invalid app tool settings | `RunSettingError`; no provider starts |
 | Worker or provider failure | `SessionFinished` on stream |
 
 [App-only session contract](../reference/app-tool-sessions.md#app-tools-in-interactive-sessions).

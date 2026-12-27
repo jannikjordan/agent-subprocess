@@ -67,17 +67,8 @@ from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEn
 from ._trust import TrustOperation
 from ._install import WINDOWS_INSTALL, InstallOperation
 from ._update import UpdateOperation
-from ._wire import (
-    CANCEL_FRAME,
-    Finished,
-    Hello,
-    InboundFrames,
-    LineReader,
-    MAX_OUTBOUND_FRAME_BYTES,
-    MissingCoreFeature,
-    WireError,
-)
-from ._wire import _deadline
+from ._wire import (CANCEL_FRAME, Finished, Hello, InboundFrames, LineReader, MAX_OUTBOUND_FRAME_BYTES,
+                    MissingCoreFeature, WireError, _deadline)
 
 if os.name == "nt":
     from asyncio import windows_utils
@@ -358,6 +349,7 @@ class _CoreProcess:
     """
 
     CHECK = 0.25
+    requested = False  # set by the loop before it writes the operation's request
     # Without a watch, the poll interval doubles from the first to the second.
     POLL = (0.005, 0.05)
     _clock = staticmethod(time.monotonic)
@@ -697,6 +689,8 @@ class _CoreProcess:
                 if self._loop.is_closed():
                     self._close_owned_pipes()
                     self._release_lifecycle()
+                    if not self.requested:  # no provider to clean up, and no loop that could end it
+                        _close_resource(self.kill)
         finally:
             self._drop_watch()
 
@@ -1428,6 +1422,7 @@ class CoreTransport(CheckStage):
                 self._session_negotiate(enabled)
             self._opening_hello = hello
         self._unsent = False  # before the write: one that raises may have delivered the request
+        self._process.requested = True  # type: ignore[union-attr]
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished

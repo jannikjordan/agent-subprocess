@@ -7,6 +7,7 @@ use super::{
 use crate::account::host_auth::{Method, Progress, Snapshot, Status};
 use crate::base::failure::{Failure, Result};
 use crate::providers::codex_app_server::rpc::{self, Message, Received, RequestId};
+use crate::rules::run_rules::table;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -69,17 +70,14 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                     {
                         Failure::new(
                             "auth_device_disabled",
-                            "Enable device code authorization for Codex in ChatGPT Settings > Security.",
+                            table::AUTH_MESSAGE_AUTH_DEVICE_DISABLED,
                         )
                     } else if login == Some(Method::Browser)
                         && error.code == -32603
                         && error.message
                             == "failed to start login server: Port 127.0.0.1:1457 is already in use"
                     {
-                        Failure::new(
-                            "auth_port_conflict",
-                            "Codex's browser callback port is in use.",
-                        )
+                        Failure::new("auth_port_conflict", table::AUTH_MESSAGE_AUTH_PORT_CONFLICT)
                     } else {
                         failed()
                     };
@@ -176,7 +174,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                     settled = true;
                     return Err(Failure::new(
                         "auth_superseded",
-                        "The Codex account changed before sign-in completed.",
+                        table::AUTH_MESSAGE_AUTH_SUPERSEDED,
                     )
                     .into());
                 }
@@ -283,7 +281,7 @@ fn completed<'a>(method: &str, params: Option<&'a Value>) -> Option<(&'a str, Co
     Some((id, completion))
 }
 
-fn challenge(method: Method, answer: &Value) -> Option<Progress> {
+pub(super) fn challenge(method: Method, answer: &Value) -> Option<Progress> {
     match method {
         Method::Browser => {
             let url = answer["authUrl"].as_str()?;
@@ -292,11 +290,13 @@ fn challenge(method: Method, answer: &Value) -> Option<Progress> {
         Method::Device => {
             let url = answer["verificationUrl"].as_str()?;
             let code = answer["userCode"].as_str()?;
-            (url == "https://auth.openai.com/codex/device"
-                && (4..=32).contains(&code.len())
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+            let (min, max) = table::AUTH_DEVICE_CODE_LENGTH;
+            (url == table::AUTH_DEVICE_URL
+                && (min..=max).contains(&code.len())
+                && code.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || table::AUTH_DEVICE_CODE_PUNCTUATION.as_bytes().contains(&byte)
+                }))
             .then(|| Progress::Device(url.into(), code.into()))
         }
         Method::Terminal | Method::Gui => None,
@@ -304,14 +304,14 @@ fn challenge(method: Method, answer: &Value) -> Option<Progress> {
 }
 
 pub(super) fn browser_url(value: &str) -> bool {
-    if value.len() > 4096
+    if value.len() > table::AUTH_BROWSER_MAX_LENGTH
         || value
             .bytes()
-            .any(|byte| !byte.is_ascii_graphic() || b"#\\".contains(&byte))
+            .any(|byte| !byte.is_ascii_graphic() || table::AUTH_BROWSER_REFUSED.as_bytes().contains(&byte))
     {
         return false;
     }
-    let Some(query) = value.strip_prefix("https://auth.openai.com/oauth/authorize?") else {
+    let Some(query) = value.strip_prefix(table::AUTH_BROWSER_PREFIX) else {
         return false;
     };
     let mut keys = std::collections::HashSet::new();
@@ -323,18 +323,18 @@ pub(super) fn browser_url(value: &str) -> bool {
         if key.is_empty()
             || !key
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                .all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || table::AUTH_BROWSER_KEY_PUNCTUATION.as_bytes().contains(&byte)
+                })
             || !keys.insert(key)
             || !valid_query_value(value)
         {
             return false;
         }
         if key == "redirect_uri" {
-            redirect = matches!(
-                value.replace("%3a", "%3A").replace("%2f", "%2F").as_str(),
-                "http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"
-                    | "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"
-            );
+            let value = value.replace("%3a", "%3A").replace("%2f", "%2F");
+            redirect = table::AUTH_BROWSER_REDIRECTS.contains(&value.as_str());
         }
     }
     redirect
@@ -351,12 +351,14 @@ fn valid_query_value(value: &str) -> bool {
                     .zip(bytes.next().and_then(|byte| char::from(byte).to_digit(16)))
                     .map(|(high, low)| high * 16 + low);
                 if !decoded.is_some_and(|byte| {
-                    (32..127).contains(&byte) && !b"%#\\".contains(&(byte as u8))
+                    (32..127).contains(&byte)
+                        && !table::AUTH_BROWSER_REFUSED_ESCAPED.as_bytes().contains(&(byte as u8))
                 }) {
                     return false;
                 }
             }
-            byte if byte.is_ascii_alphanumeric() || b"-._~+".contains(&byte) => {}
+            byte if byte.is_ascii_alphanumeric()
+                || table::AUTH_BROWSER_VALUE_PUNCTUATION.as_bytes().contains(&byte) => {}
             _ => return false,
         }
     }
@@ -410,35 +412,35 @@ fn logout_failed(error: &rpc::RemoteError) -> Failure {
             if error.message
                 == "Configured external authentication is owned by the app-server host and cannot be changed through account RPCs." =>
         {
-            "Codex logout failed because the App Server host owns the configured authentication."
+            table::AUTH_LOGOUT_EXTERNAL_OWNER
         }
-        -32600 => "The Codex App Server rejected the logout request (JSON-RPC error -32600).",
+        -32600 => table::AUTH_LOGOUT_REJECTED,
         -32603 => {
             let detail = error.message.strip_prefix("logout failed: ").unwrap_or("");
             // Only emit fixed descriptions. Native error chains can contain credentials.
             let reason = detail.split_once(": ").map_or(detail, |(reason, _)| reason);
             match reason {
                 "failed to delete auth from keyring" => {
-                    "Codex logout failed to delete auth from the keyring."
+                    table::AUTH_LOGOUT_KEYRING_DELETE
                 }
                 "failed to delete auth from encrypted auth storage" => {
-                    "Codex logout failed to delete auth from encrypted storage."
+                    table::AUTH_LOGOUT_ENCRYPTED_DELETE
                 }
                 "failed to load CLI auth from keyring" => {
-                    "Codex logout failed to load auth from the keyring."
+                    table::AUTH_LOGOUT_KEYRING_LOAD
                 }
                 "failed to load CLI auth from encrypted auth storage" => {
-                    "Codex logout failed to load auth from encrypted storage."
+                    table::AUTH_LOGOUT_ENCRYPTED_LOAD
                 }
                 "failed to deserialize CLI auth from file"
                 | "failed to deserialize CLI auth from keyring"
                 | "failed to deserialize CLI auth from encrypted auth storage" => {
-                    "Codex logout failed to parse stored authentication."
+                    table::AUTH_LOGOUT_PARSE
                 }
                 "Permission denied (os error 13)" | "Operation not permitted (os error 1)" => {
-                    "Codex logout was denied access to the authentication store."
+                    table::AUTH_LOGOUT_DENIED
                 }
-                _ => "The Codex App Server could not complete logout (JSON-RPC error -32603).",
+                _ => table::AUTH_LOGOUT_FAILED,
             }
         }
         _ => return failed(),

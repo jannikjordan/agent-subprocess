@@ -107,7 +107,9 @@ fn auth_frame(
 ) -> Option<Value> {
     if progress.is_challenge() {
         *undelivered = if stop.is_set() {
-            Some(crate::account::host_auth::interruption(&stop))
+            Some(crate::account::host_auth::public::stopped(
+                crate::account::host_auth::interruption(&stop),
+            ))
         } else if Instant::now() >= deadline {
             Some(progress.timeout_failure())
         } else {
