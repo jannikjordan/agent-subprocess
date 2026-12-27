@@ -1,1 +1,1 @@
-**Codex on Windows:** configured runs screen the system settings folder Codex reads.
+**Windows:** CLI processes get the Windows drive as `SystemDrive`, not the app's value.

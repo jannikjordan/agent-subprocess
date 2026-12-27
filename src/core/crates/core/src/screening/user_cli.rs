@@ -20,14 +20,12 @@ const CLAUDE_SKIP_CRITICAL_PATH_PROMPT: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSL
 const ENV_KEYS: [&str; 8] = [
     "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "TMPDIR", "USER",
 ];
-const WINDOWS_ENV_KEYS: [&str; 11] = [
+const WINDOWS_ENV_KEYS: [&str; 10] = [
     "APPDATA",
     "HOMEDRIVE",
     "HOMEPATH",
     "LOCALAPPDATA",
     "PROGRAMDATA",
-    // Codex resolves the folder of its system settings with it.
-    "SYSTEMDRIVE",
     "SYSTEMROOT",
     "TEMP",
     "TMP",
@@ -132,6 +130,8 @@ fn build_child_environment(
         (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)) || additional(key))
             && !reserved_name(key)
             && key != "PATH"
+            // Set below from Windows itself, never from the application.
+            && !(windows && key == "SYSTEMDRIVE")
     };
     let mut env: Vec<(OsString, OsString)> = source
         .iter()
@@ -158,12 +158,35 @@ fn build_child_environment(
         path.push("/bin:/usr/bin");
     }
     env.push(("PATH".into(), path));
+    // Codex resolves the folder of its system settings with it.
+    #[cfg(windows)]
+    env.extend(platform::system_drive().map(|drive| ("SystemDrive".into(), drive)));
     env
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_child_gets_the_drive_of_windows_and_not_the_applications_value() {
+        let source = [("SYSTEMDRIVE", "Z:")]
+            .map(|(key, value)| (key.into(), value.into()))
+            .into();
+        let drive = platform::system_drive().unwrap();
+        for env in [
+            build_child_environment(&source, |_| false),
+            launch_environment(&source, &["SystemDrive".into()]).unwrap(),
+        ] {
+            let values: Vec<_> = env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("SystemDrive"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(values, [&drive]);
+        }
+    }
 
     #[test]
     fn child_environment_is_allowlisted() {

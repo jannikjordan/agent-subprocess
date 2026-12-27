@@ -110,7 +110,7 @@ block.
 | Core lacks a required feature | `core_error` [4] |
 | Earlier SDK sends a bare `permissions="user_cli"` | `invalid_request` [5] |
 | Invalid event-window bounds or missing members | `invalid_request`, before the CLI starts |
-| Codex on Windows without a usable `SystemDrive` variable | `unsupported_setting` [6] |
+| Codex on Windows where `SystemDrive` does not name the Windows drive | `unsupported_setting` [6] |
 
 **[1]** The message is:
 
@@ -132,9 +132,8 @@ A missing policy feature gives the exact message:
 
 **[5]** This also applies when no schema, reports or deltas were requested.
 
-**[6]** Windows resolves the `ProgramData` folder, which holds Codex system settings, with this
-variable. The library screens the folder Codex reads: set the variable in the application's
-environment to the Windows drive, such as `C:`. Codex and Claude Code processes receive it.
+**[6]** Set `SystemDrive` in the application's environment to the Windows drive, such as `C:`.
+Every Codex and Claude Code process gets the drive Windows itself reports, never the application's value.
 
 ## Features the core must announce
 

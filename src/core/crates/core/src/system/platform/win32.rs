@@ -54,6 +54,25 @@ fn known_folder_for_token(
     directory
 }
 
+/// The drive Windows is installed on, such as `C:`, asked of the system itself:
+/// no environment variable changes the answer.
+pub(crate) fn system_drive() -> Option<OsString> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = [0; 260];
+    // SAFETY: the buffer holds the stated number of code units.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 || length as usize >= buffer.len() {
+        return None;
+    }
+    // SAFETY: success wrote a NUL-terminated path into the buffer.
+    let directory = PathBuf::from(unsafe { wide_string(buffer.as_ptr()) });
+    match directory.components().next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_owned()),
+        _ => None,
+    }
+}
+
 /// Open the process account's token with the requested access.
 pub(crate) fn process_token(
     access: windows_sys::Win32::Security::TOKEN_ACCESS_MASK,
