@@ -37,7 +37,8 @@ def _addresses(load) -> tuple[dict, dict]:
     code = device["code"]
     return (
         {**url["x-address"], "max_length": url["maxLength"]},
-        {"url": device["url"]["const"], "code_min": code["minLength"], "code_max": code["maxLength"]},
+        {"url": device["url"]["const"], "code_min": code["minLength"], "code_max": code["maxLength"],
+         "code_punctuation": _device_code_punctuation(load)},
     )
 
 
@@ -100,7 +101,7 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
         f"pub(crate) const AUTH_BROWSER_MAX_LENGTH: usize = {browser['max_length']};",
         f"pub(crate) const AUTH_DEVICE_URL: &str = {rust_str(device['url'])};",
         f"pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = ({device['code_min']}, {device['code_max']});",
-        f"pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = {rust_str(_device_code_punctuation(load))};",
+        f"pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = {rust_str(device['code_punctuation'])};",
     ]
     for name, entry in _install_sources(load, pointer).items():
         lines += [

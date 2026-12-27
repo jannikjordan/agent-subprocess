@@ -145,7 +145,7 @@ ADMISSION_ROUTES = (('image_generation_with_images', 'codex', 'darwin', 'prompt_
 NATIVE_TOOL_CANDIDATES = (('web_search', 'claude', 'darwin', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'linux', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'win32', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'darwin', 'run', 'workspace_read', 'ephemeral', None, False), ('image_generation', 'codex', 'darwin', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True), ('image_generation', 'codex', 'linux', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True), ('image_generation', 'codex', 'win32', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True))
 # What a sign-in address must look like before an app may show or open it.
 AUTH_BROWSER_ADDRESS = {'prefix': 'https://auth.openai.com/oauth/authorize?', 'redirect_uris': ['http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback', 'http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback'], 'key_punctuation': '_', 'value_punctuation': '-._~+', 'refused': '#\\', 'refused_escaped': '%#\\', 'max_length': 4096}
-AUTH_DEVICE_ADDRESS = {'url': 'https://auth.openai.com/codex/device', 'code_min': 4, 'code_max': 32}
+AUTH_DEVICE_ADDRESS = {'url': 'https://auth.openai.com/codex/device', 'code_min': 4, 'code_max': 32, 'code_punctuation': '-'}
 # (provider, sign-in method) of each route that runs in the caller's terminal.
 AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
 AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'

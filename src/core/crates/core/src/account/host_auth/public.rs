@@ -19,9 +19,10 @@ pub(super) fn failure(route: &Route, status: &Status, error: Failure) -> Failure
     let gui = route.provider == Provider::Claude && route.method == Some(Method::Gui);
     let message = match error.code {
         _ if kept(route, &error) => error.message,
-        "unsupported_setting" if route.method == Some(Method::Browser) => {
-            table::AUTH_MESSAGE_BROWSER_SIGN_IN.into()
-        }
+        "unsupported_setting" if route.method == Some(Method::Browser) => match route.provider {
+            Provider::Claude => table::AUTH_MESSAGE_CLAUDE_BROWSER_SIGN_IN.into(),
+            Provider::Codex => table::AUTH_MESSAGE_BROWSER_SIGN_IN.into(),
+        },
         "protocol_error" if gui => table::AUTH_MESSAGE_BAD_FRAME.into(),
         "permission_denied" if gui => Failure::permission_denied().message,
         code => by_code(code),

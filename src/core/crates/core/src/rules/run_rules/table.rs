@@ -120,6 +120,7 @@ pub(crate) const AUTH_MESSAGE_AUTH_SUPERSEDED: &str = "The Codex account changed
 pub(crate) const AUTH_MESSAGE_BAD_FRAME: &str = "The core sent an invalid authentication frame.";
 pub(crate) const AUTH_MESSAGE_BROWSER_SIGN_IN: &str = "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.";
 pub(crate) const AUTH_MESSAGE_CANCELLED: &str = "The authentication operation was cancelled.";
+pub(crate) const AUTH_MESSAGE_CLAUDE_BROWSER_SIGN_IN: &str = "Claude Code has no browser sign-in. Use the gui or terminal method.";
 pub(crate) const AUTH_MESSAGE_CLI_TOO_OLD: &str = "Upgrade Claude Code or select a compatible executable.";
 pub(crate) const AUTH_MESSAGE_CORE_ERROR: &str = "The core could not complete authentication.";
 pub(crate) const AUTH_MESSAGE_INVALID_REQUEST: &str = "The authentication request is invalid.";
