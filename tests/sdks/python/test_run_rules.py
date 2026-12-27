@@ -37,15 +37,15 @@ DOMAINS = {
 }
 
 
-def eligible_evidence(feature, provider, os_name, permissions):
-    """Whether the packaged evidence has a fresh ephemeral receipt for the route."""
-    route = (provider, os_name, permissions, "ephemeral")
+def verified(feature, provider, os_name, permissions, retention="ephemeral"):
+    """Whether the packaged evidence has a receipt for the route."""
+    route = (provider, os_name, permissions, retention)
     return (feature, *route) in _protocol_tables.RUN_EVIDENCE and (
         permissions != "user_cli" or ("run_user_cli", *route) in _protocol_tables.RUN_EVIDENCE
     )
 
 
-def expected_alternative(feature, provider, os_name, text, *, permissions="prompt_only", eligible=eligible_evidence):
+def expected_alternative(feature, provider, os_name, text, *, permissions="prompt_only", eligible=verified):
     """Keep literal remedy wording while deriving its route from the evidence."""
     target = permissions
     if not eligible(feature, provider, os_name, target):
