@@ -50,6 +50,10 @@ from ._core_operations import (
     SessionOperation,
     SessionSink,
     Sink,
+    _Prepared,
+    _StartupEnded,
+    _StartupFailure,
+    _StartupState,
     _request_frame,
     prepare,
     with_deadline,
@@ -340,35 +344,6 @@ class _ExitWatch:
         if self._queue is not None:
             self._queue.close()
             self._queue = None
-
-
-class _StartupState(Enum):
-    PREPARING = auto()
-    SPAWNING = auto()
-    OFFERED = auto()
-    ATTACHING = auto()
-    ATTACHED = auto()
-    STOPPING = auto()
-    DONE = auto()
-
-
-class _StartupEnded(Exception):
-    """The owner expired the claim before the loop finished attaching pipes."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Prepared:
-    core: Path
-    request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
-
-
-@dataclass(frozen=True, slots=True)
-class _StartupFailure:
-    error: RunError
-    at: float
-    rejected: bool = False
-    internal: bool = False
 
 
 class _CoreProcess:

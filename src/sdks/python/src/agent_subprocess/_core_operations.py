@@ -3,6 +3,7 @@
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
@@ -238,3 +239,32 @@ def _request_frame(
 def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
     """A copy of `frame` stamped with `seconds`."""
     return bytes(frame.stamp(seconds))
+
+
+class _StartupState(Enum):
+    PREPARING = auto()
+    SPAWNING = auto()
+    OFFERED = auto()
+    ATTACHING = auto()
+    ATTACHED = auto()
+    STOPPING = auto()
+    DONE = auto()
+
+
+class _StartupEnded(Exception):
+    """The owner expired the claim before the loop finished attaching pipes."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    core: Path
+    request: RequestFrame | bytes | SessionOpenEncodings
+    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
+
+
+@dataclass(frozen=True, slots=True)
+class _StartupFailure:
+    error: RunError
+    at: float
+    rejected: bool = False
+    internal: bool = False
