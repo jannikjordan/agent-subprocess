@@ -358,5 +358,11 @@ fn an_open_session_without_a_required_member_is_no_session_and_starts_no_cli() {
         assert_eq!(error["code"], "invalid_request", "{member}");
         assert_eq!(error["message"], "The SDK sent an invalid protocol frame.", "{member}");
     }
+    // A broken shape answers before any setting is judged.
+    let broken = json!({"model": "bad model", "executable": "not-a-list"});
+    let mut core = start(&root);
+    core.send(&open_session(&root, "asked", broken));
+    let message = session_result(&core)["error"]["message"].clone();
+    assert_eq!(message, "The SDK sent an invalid protocol frame.");
     assert_no_cli_started(&root);
 }

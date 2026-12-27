@@ -237,8 +237,13 @@ fn launchable(chat: &Selection) -> Checked {
             .collect();
         user_cli::passthrough_names(&names, chat.platform == Some(Platform::Win32))?;
     }
+    // A name sent as its length is too long to be one.
+    let name = |setting| match chat.get(setting) {
+        Setting::Long { .. } => Some(""),
+        other => other.text(),
+    };
     provider(chat).map_or(Ok(()), |provider| {
-        validate_model_effort(provider, chat.get("model").text(), chat.get("effort").text())
+        validate_model_effort(provider, name("model"), name("effort"))
     })
 }
 

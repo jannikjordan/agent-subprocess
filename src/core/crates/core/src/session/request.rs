@@ -97,7 +97,8 @@ fn readable(frame: &Map<String, Value>) -> Result<()> {
             value
                 .as_array()
                 .is_some_and(|names| names.iter().all(Value::is_string))
-        });
+        })
+        && protocol::executable(frame.get("executable")).is_ok();
     if readable { Ok(()) } else { Err(invalid()) }
 }
 

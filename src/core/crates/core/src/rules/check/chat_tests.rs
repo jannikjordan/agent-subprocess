@@ -183,6 +183,10 @@ fn accepted(platform: Platform, system: &str, cases: &Value, recording: &Value) 
         .collect();
     assert_eq!(chats, started_beside(system, cases, recording), "{system}");
     for name in &chats {
+        let accepted = &recording["systems"][system]["accepted"][format!("open_session/{name}")];
+        let block = &recording["blocks"][accepted.as_str().unwrap()];
+        let argv = &recording["outcomes"][number(&block["argv"])];
+        assert!(argv.as_array().is_some_and(|argv| !argv.is_empty()), "{system} {name}");
             let mut parts = name.split('/');
             let (provider, base) = (parts.next().unwrap(), parts.next().unwrap());
             let single = parts.next().map(|single| single.split_once('=').unwrap());
@@ -258,10 +262,17 @@ fn a_chat_check_refuses_what_only_the_launch_of_a_system_would() {
         refusal(Platform::Win32, reserved).as_deref(),
         Some("env_passthrough cannot include a reserved name.")
     );
-    assert_eq!(
-        refusal(Platform::Linux, json!({"model": "bad model"})).as_deref(),
-        Some("Model or effort is not a valid identifier.")
-    );
+    for settings in [
+        json!({"model": "bad model"}),
+        json!({"model": {"$long": 70000}}),
+        json!({"effort": {"$long": 70000}}),
+    ] {
+        assert_eq!(
+            refusal(Platform::Linux, settings.clone()).as_deref(),
+            Some("Model or effort is not a valid identifier."),
+            "{settings}"
+        );
+    }
 }
 
 /// A raw frame leaves settings out; each has the default an SDK would send.
