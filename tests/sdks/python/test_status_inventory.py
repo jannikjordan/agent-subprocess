@@ -1,10 +1,135 @@
-"""`feature_status` of an inventory whose core or system is not the current one,
-and of a `ProviderInfo` no core made."""
+"""`feature_status` of an inventory and of a `ProviderInfo` no core made: what it
+starts, and what it answers when the core of the inventory is not the current one."""
 
+import asyncio
+import copy
+import dataclasses
+import json
+import pickle
+import sys
+import tempfile
+import threading
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from _binaries import real_core
-from agent_subprocess import ProviderInfo
+from _binaries import fake_core, real_core
+from _repository import CURRENT, OLDER_CORE
+from _rule_facts import FakeCore
+from _scenarios import READ_PROMPT, install_fake, read_observations
+from agent_subprocess import Client, ProviderInfo, _core, _run_check, _status, _wire
+from agent_subprocess import _protocol_tables as tables
+
+_STALE = _status._STALE
+_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.12.0", "features": list(CURRENT)}
+_QUERY = dict(operation="run", selected=("reports",))
+
+
+def listed(executables) -> dict:
+    """{provider: inventory entry} of one real listing for runs."""
+    client = Client(executables=executables)
+    return {info.provider: info for info in asyncio.run(client.list_providers(operation="run"))}
+
+
+def moved(info: ProviderInfo, **changes) -> ProviderInfo:
+    """A copy of `info` whose inventory came from another core or system."""
+    result = copy.copy(info)
+    inventory = info._inventory
+    origin = dataclasses.replace(inventory.origin, **changes)
+    object.__setattr__(result, "_inventory", dataclasses.replace(inventory, origin=origin))
+    return result
+
+
+class Starts:
+    """The processes `feature_status` starts while this is active."""
+
+    def __init__(self):
+        self.processes = []
+        self._start = _run_check._start
+
+    def __enter__(self):
+        self._patch = patch.object(_run_check, "_start", self._record)
+        self._patch.start()
+        return self.processes
+
+    def __exit__(self, *error):
+        self._patch.stop()
+
+    def _record(self, path):
+        self.processes.append(self._start(path))
+        return self.processes[-1]
+
+
+class InventoryTest(unittest.TestCase):
+    """A listing of a fake Codex and a missing Claude under the real core."""
+
+    @classmethod
+    def setUpClass(cls):
+        real_core()
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        root = Path(cls.folder.name).resolve()
+        codex = install_fake(root, "codex", {"steps": [READ_PROMPT]})
+        cls.observed = root / "codex.observations.jsonl"
+        cls.info = listed({"codex": codex, "claude": str(root / "absent-claude")})["codex"]
+
+    def assert_closed(self, rows, message):
+        self.assertTrue(rows)
+        self.assertEqual({(row.available, row.code, row.message) for row in rows}, {(False, "core_error", message)})
+
+    def names(self, **query):
+        return [row.name for row in self.info.feature_status(**query)]
+
+    def test_a_default_query_starts_nothing(self):
+        with Starts() as started:
+            for query in ({}, {"operation": "run"}, {"operation": "auth"}):
+                self.assertTrue(self.info.feature_status(**query))
+        self.assertEqual(started, [])
+
+    def test_any_other_query_starts_one_core_and_no_provider(self):
+        before = read_observations(self.observed)
+        with Starts() as started:
+            self.info.feature_status(**_QUERY)
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].wait(timeout=30))
+        self.assertEqual(read_observations(self.observed), before)
+
+    def test_an_exchanged_or_foreign_core_is_not_asked(self):
+        origin = self.info._inventory.origin
+        cases = {
+            "version": moved(self.info, core_version="0.0.0"),
+            "features": moved(self.info, features=origin.features[1:]),
+            "system": moved(self.info, system="plan9"),
+        }
+        for name, info in cases.items():
+            with self.subTest(changed=name), Starts() as started:
+                self.assert_closed(info.feature_status(**_QUERY), _STALE)
+                self.assertEqual(len(started), 0 if name == "system" else 1)
+                for process in started:
+                    self.assertIsNotNone(process.wait(timeout=30))
+
+    def test_a_missing_core_gives_the_rows_of_a_successful_answer(self):
+        gone = Path(self.folder.name) / "absent-core"
+        info = moved(self.info, path=gone)
+        for query in (_QUERY, dict(operation="interactive", selected=("interrupt",)),
+                      dict(permissions="prompt_only", selected=("reports",)),
+                      dict(operation="run", permissions="app_tools", selected=("turn_usage",))):
+            with self.subTest(query=query), Starts() as started:
+                rows = info.feature_status(**query)
+                self.assert_closed(rows, _core._cannot_run(gone))
+                default = {key: value for key, value in query.items() if key != "selected"}
+                self.assertEqual([row.name for row in rows], self.names(**default))
+                self.assertEqual(started, [])
+        app = info.feature_status(operation="run", permissions="app_tools", selected=("turn_usage",))
+        self.assertEqual(len(self.info.feature_status(operation="run", permissions="app_tools")), 1)
+        self.assertEqual([row.name for row in app], ["app_tools"])
+
+    def test_a_copy_and_a_pickle_answer_alike(self):
+        expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
+        for name, info in (("copy", copy.copy(self.info)), ("deep copy", copy.deepcopy(self.info)),
+                           ("pickle", pickle.loads(pickle.dumps(self.info)))):
+            with self.subTest(made_by=name):
+                self.assertEqual([info.feature_status(), info.feature_status(**_QUERY)], expected)
 
 
 class HandBuiltTest(unittest.TestCase):
@@ -23,6 +148,102 @@ class HandBuiltTest(unittest.TestCase):
                     operation=operation, permissions="user_cli")}
                 self.assertFalse(rows[feature].available)
                 self.assertIn(f"needs a worker advertising {advertised}.", rows[feature].message)
+
+    def test_an_old_pickle_answers_like_a_hand_built_value(self):
+        # The layout of release 0.17.0: its private members are dropped.
+        state = ["codex", None, None, False, "unknown", None, (), "not_requested", None, (),
+                 ("auth",), (), "auth", None, None, None, None, None, None]
+        old = object.__new__(ProviderInfo)
+        old.__setstate__(state)
+        for query in ({}, {"operation": "run"}, {"operation": "auth"}):
+            with self.subTest(query=query):
+                self.assertEqual(old.feature_status(**query), ProviderInfo("codex").feature_status(**query))
+
+    def test_without_a_core_the_generated_names_answer(self):
+        with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
+            run = ProviderInfo("codex").feature_status(operation="run")
+            app = ProviderInfo("claude").feature_status(operation="run", permissions="app_tools")
+        self.assertEqual({row.name for row in run}, set(tables.DISCOVERY_FEATURES))
+        self.assertEqual({row.code for row in (*run, *app)}, {"core_error"})
+        self.assertEqual([row.name for row in app], ["app_tools"])
+
+
+class ScriptedCoreTest(unittest.TestCase):
+    """A fake core of its own, which answers wrong or not at all."""
+
+    @classmethod
+    def setUpClass(cls):
+        fake_core()
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.core = FakeCore(Path(cls.folder.name).resolve())
+
+    def ask(self, hello=_HELLO, *steps):
+        self.core.script(hello, *steps)
+        with patch.object(_core, "configured_core", return_value=self.core.path), Starts() as started:
+            rows = ProviderInfo("codex").feature_status(operation="run", selected=("reports",))
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].wait(timeout=30))
+        return {(row.available, row.code, row.message) for row in rows}
+
+    def test_a_bad_status_frame_closes_every_row(self):
+        for frame in ({"type": "feature_status"}, {"type": "feature_status", "id": "other", "features": []}):
+            with self.subTest(frame=frame):
+                ((available, code, _),) = self.ask(_HELLO, {"read_stdin": {"lines": 1}}, {"emit": frame})
+                self.assertEqual((available, code), (False, "core_error"))
+
+    def test_an_older_core_is_refused_at_its_hello(self):
+        hello = dict(_HELLO, features=[])
+        self.assertEqual(self.ask(hello), {(False, "core_error", OLDER_CORE)})
+
+    def test_a_silent_core_is_killed_at_the_watchdog(self):
+        with patch.object(_core, "WATCHDOG_SECONDS", 1):
+            answer = self.ask(_HELLO, {"read_stdin": {}})
+        self.assertEqual(answer, {(False, "core_error", _core._EXPIRED)})
+
+    def test_an_interrupted_question_leaves_no_core_behind(self):
+        class Interrupted(threading.Event):
+            def wait(self, timeout=None):
+                raise KeyboardInterrupt
+
+        class Dialogue(_run_check._Dialogue):
+            def __init__(self):
+                super().__init__()
+                self.answered = Interrupted()
+
+        self.core.script(_HELLO, {"read_stdin": {}})
+        with patch.object(_core, "configured_core", return_value=self.core.path), \
+                patch.object(_run_check, "_Dialogue", Dialogue), Starts() as started:
+            with self.assertRaises(KeyboardInterrupt):
+                ProviderInfo("codex").feature_status(operation="run", selected=("reports",))
+            # The thread may still be starting the core.
+            for thread in threading.enumerate():
+                if thread.name.startswith("agent-subprocess-check"):
+                    thread.join(timeout=30)
+        for process in started:
+            self.assertIsNotNone(process.wait(timeout=30))
+
+
+class DeliveredAnswersTest(unittest.TestCase):
+    """The default answers as a core sends them: a wrong shape is a bad frame."""
+
+    def test_a_wrong_shape_is_refused(self):
+        row = {"name": "text", "available": True, "code": None, "message": None, "minimum_version": None,
+               "reason": None, "remedy": None, "live_verified": None, "deferred_checks": [],
+               "eligible_native_tools": []}
+        key = ["run", "prompt_only", None, False, "ask"]
+        good = {"queries": [[key, [0]]], "answers": [row]}
+        self.assertEqual(len(_wire._status_answers(good)), 1)
+        for name, value in (
+                ("no queries", {"answers": [row]}),
+                ("a row beyond the list", dict(good, queries=[[key, [1]]])),
+                ("a number that is none", dict(good, queries=[[key, [True]]])),
+                ("a short key", dict(good, queries=[[key[:4], [0]]])),
+                ("a row with another member", dict(good, answers=[dict(row, other=1)])),
+                ("a row of another type", dict(good, answers=[dict(row, available=1)])),
+                ("no object", [])):
+            with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
+                _wire._status_answers(json.loads(json.dumps(value)))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ from ._wire import Hello, _encode
 
 _STALE = "The core or the system differs from the one of this inventory. Call list_providers() again."
 _PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
+# The app profile has one row, named after it: apps unpack it. B2 should generate this name.
+_APP_TOOLS = "app_tools"
 # The most tool names a question carries; a longer list is refused all the same.
 _MOST_TOOLS = 1024
 
@@ -97,13 +99,14 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
     """Ask the core of the inventory, or the configured one for a value no
     inventory made. Raises what the core refuses as a wrong setting."""
     inventory = info._inventory
+    answers = {} if inventory is None else inventory.answers
     origin = None if inventory is None else inventory.origin
     if origin is not None and origin.system != sys.platform:
-        return _closed(query, RunError("core_error", _STALE))
+        return _closed(query, RunError("core_error", _STALE), answers)
     try:
         core = _core.configured_core() if origin is None else origin.path
     except ValueError as error:
-        return _closed(query, RunError("core_error", str(error)))
+        return _closed(query, RunError("core_error", str(error)), answers)
     request_id = uuid.uuid4().hex
 
     def question(hello: Hello):
@@ -121,14 +124,25 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
 
     answer = ask_core(core, question, _core.WATCHDOG_SECONDS)
     if isinstance(answer, RunError):
-        return _closed(query, answer)
+        return _closed(query, answer, answers)
     raise_refusal(answer)
     return answer.features
 
 
-def _closed(query: dict, error: RunError) -> tuple[FeatureStatus, ...]:
-    """Every name the question could ask about, unavailable for `error`."""
-    if query["operation"] == "auth":
+def _delivered_names(query: dict, answers: dict) -> tuple[str, ...]:
+    """The row names of the default answers for this operation and these
+    permissions, empty where none came."""
+    asked = (query["operation"], query.get("permissions"))
+    return next((tuple(row.name for row in rows) for key, rows in answers.items() if key[:2] == asked), ())
+
+
+def _closed(query: dict, error: RunError, answers: dict) -> tuple[FeatureStatus, ...]:
+    """Every row the question would answer with, unavailable for `error`."""
+    if delivered := _delivered_names(query, answers):
+        names = delivered
+    elif query.get("permissions") == _APP_TOOLS:
+        names = (_APP_TOOLS,)
+    elif query["operation"] == "auth":
         names = (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
     elif query["operation"] is None:
         names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
