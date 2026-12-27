@@ -27,7 +27,7 @@ cell:
 
 OS labels are `macOS`, `Linux` and `Windows`. A disabled Codex cell reports `file-change scope qualification incomplete`.
 
-The [feature table](support-table.md#feature-support) shows the open cells per OS. A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry with `unsupported_setting`. The core decides this before the request is sent to it, so no provider CLI starts.
+The [feature table](support-table.md#feature-support) shows the open cells per OS. A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry with `unsupported_setting`. The core decides this before the SDK sends the request, so no provider CLI starts.
 
 `approval_timeout_seconds=None` is also present on run requests, with positive finite
 overrides for configured runs, with or without a policy.
