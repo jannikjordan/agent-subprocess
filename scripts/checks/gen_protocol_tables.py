@@ -649,8 +649,7 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
-    for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"),
-                                  ("CHAT", "open-session", "x-chat-check")):
+    for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check")):
         lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for name, message in load(schema)[table].items()]
     for registry in ("app_tools_routes", "app_tools_session_routes",
                      "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
@@ -659,10 +658,7 @@ def render_rust(data: dict) -> str:
                            for os, arch, version in app_tools_routes(registry))
         lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
     lines += ['#[cfg(target_os = "macos")]', f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};"]
-    for constant, selection in (("CHECK_SETTINGS", "selection"), ("CHAT_SETTINGS", "chat_selection")):
-        entries = load("check")["$defs"][selection]["properties"].items()
-        settings = ", ".join(f"({rust_str(name)}, {rust_str(json.dumps(entry['default']))})" for name, entry in entries)
-        lines.append(f"pub(crate) const {constant}: &[(&str, &str)] = &[{settings}];")
+    lines += [f"pub(crate) const {constant}: &[(&str, &str)] = &[{', '.join(f'({rust_str(name)}, {rust_str(json.dumps(entry['default']))})' for name, entry in load('check')['$defs'][selection]['properties'].items())}];" for constant, selection in (("CHECK_SETTINGS", "selection"), ("CHAT_SETTINGS", "chat_selection"))]
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum in admission_routes():
         lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")

@@ -91,7 +91,8 @@
         {"description": "A mapping. Repeated keys stay visible.", "required": ["$pairs"], "additionalProperties": false,
          "properties": {"$pairs": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/setting"}}}}},
         {"description": "NaN, infinity, an integer above the floating range or any other object is true. Text that UTF-8 cannot carry is \"text\", with nul where it holds a NUL. images marks a prompt with image attachments.",
-         "required": ["$invalid"], "additionalProperties": false, "properties": {"$invalid": {"enum": [true, "text"]}, "images": {"const": true}, "nul": {"const": true}}},
+         "required": ["$invalid"], "additionalProperties": false, "properties": {"$invalid": {"enum": [true, "text"]}, "images": {"const": true}, "nul": {"const": true}},
+         "if": {"properties": {"$invalid": {"const": true}}}, "then": {"not": {"required": ["nul"]}}},
         {"description": "A Prompt, schema or report specification whose contents go only into the run frame.",
          "required": ["$present"], "additionalProperties": false, "properties": {"$present": {"const": true}, "images": {"const": true}}},
         {"description": "An AppToolsConfig.", "required": ["$app"], "additionalProperties": false, "properties": {"$app": {

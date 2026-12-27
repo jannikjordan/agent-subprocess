@@ -69,15 +69,31 @@ pub(crate) struct OpenSession {
 /// The types a frame's settings have to have. Which values are allowed is for
 /// the check to say.
 fn readable(frame: &Map<String, Value>) -> Result<()> {
-    let boolean = ["workspace_trusted", "trust_workspace", "acknowledge_unrestricted"];
-    let text = ["permissions", "approval_mode", "session", "resume_session_id", "title"];
-    let typed = boolean
-        .iter()
-        .all(|key| frame.get(*key).is_none_or(Value::is_boolean))
-        && text
-            .iter()
-            .all(|key| frame.get(*key).is_none_or(Value::is_string));
-    if typed { Ok(()) } else { Err(invalid()) }
+    let typed = |keys: &[&str], fits: fn(&Value) -> bool| {
+        keys.iter().all(|key| frame.get(*key).is_none_or(fits))
+    };
+    let readable = typed(
+        &["workspace_trusted", "trust_workspace", "acknowledge_unrestricted"],
+        Value::is_boolean,
+    ) && typed(
+        &["permissions", "approval_mode", "session", "resume_session_id", "title"],
+        Value::is_string,
+    ) && typed(&["model", "effort"], |value| value.is_string() || value.is_null())
+        && typed(
+            &[
+                "startup_timeout_seconds",
+                "turn_deadline_seconds",
+                "approval_timeout_seconds",
+                "idle_close_seconds",
+            ],
+            Value::is_number,
+        )
+        && typed(&["env_passthrough"], |value| {
+            value
+                .as_array()
+                .is_some_and(|names| names.iter().all(Value::is_string))
+        });
+    if readable { Ok(()) } else { Err(invalid()) }
 }
 
 impl OpenSession {

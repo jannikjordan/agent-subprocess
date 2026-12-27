@@ -642,11 +642,6 @@ fn incomplete_previews_strip_approval_decisions() {
     }
 }
 
-/// The name of a system in the policy evidence.
-fn system(platform: Option<Platform>) -> &'static str {
-    platform.map_or("unknown", Platform::name)
-}
-
 /// Refuse unqualified policy cells before discovery or provider startup, for
 /// the system a request would run on.
 pub(crate) fn check_policy(
@@ -666,7 +661,7 @@ pub(crate) fn check_policy(
     if !POLICY_MODES.contains(&mode) {
         return Err(Failure::unsupported(POLICY_ELEVATED));
     }
-    let os = system(platform);
+    let os = platform.map_or("unknown", Platform::name);
     if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
         return Err(Failure::unsupported(
             policy_unavailable(operation, provider, os, mode, retention, policy),
@@ -692,7 +687,7 @@ pub(crate) fn check_policy_or_fixture(
     fixture: impl FnOnce() -> bool,
 ) -> Result<Option<String>> {
     check_policy(platform, value, operation, provider, mode, retention).or_else(|failure| {
-        let os = system(platform);
+        let os = platform.map_or("unknown", Platform::name);
         let value = value.and_then(Value::as_str);
         let disabled = value.is_some_and(|value| {
             failure.message

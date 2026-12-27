@@ -128,6 +128,10 @@ For persistent sessions:
   either operation.
 - A missing bit gives `core_error` without a request write.
 - The bit grants no route eligibility.
+- A `run` or `open_session` with `policy_decision: true` (needs the `policy_decision`
+  hello feature) gets `policy_decision` on every approval event: the decision the
+  app's policy gives, always one of the offered `decisions`, or null. The core still
+  checks every reply itself.
 - Qualified policy evidence is keyed by operation, provider, OS, mode, retention and
   policy value in `src/protocol/run-evidence.json`.
 - Both providers support configured `auto_deny` on macOS, Linux and Windows.
