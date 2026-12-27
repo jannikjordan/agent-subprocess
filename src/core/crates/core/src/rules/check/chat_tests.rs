@@ -186,7 +186,11 @@ fn accepted(platform: Platform, system: &str, cases: &Value, recording: &Value) 
         let accepted = &recording["systems"][system]["accepted"][format!("open_session/{name}")];
         let block = &recording["blocks"][accepted.as_str().unwrap()];
         let argv = &recording["outcomes"][number(&block["argv"])];
-        assert!(argv.as_array().is_some_and(|argv| !argv.is_empty()), "{system} {name}");
+        // Either the session was launched, or the sign-in probe of a CLI
+        // answered before the launch (app configs with many servers).
+        let launched = argv.as_array().is_some_and(|argv| !argv.is_empty());
+        let told = recording["outcomes"][number(&block["told"])].to_string();
+        assert!(launched || told.contains("auth_check_failed"), "{system} {name}");
             let mut parts = name.split('/');
             let (provider, base) = (parts.next().unwrap(), parts.next().unwrap());
             let single = parts.next().map(|single| single.split_once('=').unwrap());
