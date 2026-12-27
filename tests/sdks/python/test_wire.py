@@ -997,6 +997,13 @@ class FeatureTest(unittest.TestCase):
                     self.assertEqual(stream.accept(dump(frame)).result.error.code, code)
                 else:
                     self.assert_core_error(stream, frame)
+        # Image and usage guard runs never reach the control route, which claims the ID.
+        frame["result"]["error"]["code"] = "session_busy"
+        for field, bit in (("images", "image_input"), ("max_used_percent", "usage_headroom")):
+            with self.subTest(field=field):
+                stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted", field}))
+                stream.accept(dump({**HELLO, "features": ["run_user_cli", bit]}))
+                self.assert_core_error(stream, frame)
 
 
 class RunFramesTest(unittest.TestCase):

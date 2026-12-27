@@ -115,7 +115,7 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `usage_unavailable` | Requested quota reading missing or unverified | Inspect the [missing reading policy](usage-guard.md#unavailable-readings) |
 | `usage_probe_failed` | Quota probe failed or could not settle without a specific diagnosis | Check provider status before retrying |
 
-For run resume, `session_not_found` applies only when resuming. `session_busy` applies when resuming, and to a fresh configured run (`permissions="user_cli"`) or an interactive session whose reported native session ID is already in use. The SDK reserves `consumer_stalled` for itself; the core never sends it.
+For run resume, `session_not_found` applies only when resuming. `session_busy` applies when resuming, and to a fresh configured run (`permissions="user_cli"`, without images or `max_used_percent`) or an interactive session whose reported native session ID is already in use. The SDK reserves `consumer_stalled` for itself; the core never sends it.
 
 `auth_check_failed` for a missing Codex home on a fresh operation, including ephemeral configured runs: check `CODEX_HOME`. Run `codex login` in the same environment.
 
