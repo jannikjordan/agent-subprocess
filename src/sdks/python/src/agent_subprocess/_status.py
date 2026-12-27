@@ -1,0 +1,136 @@
+"""`ProviderInfo.feature_status`: the default answers an inventory came with,
+and the core that answers every other question.
+
+The core holds every rule of the answers. Here are only the checks of the
+argument types, the question's frame and what to show where no core answers.
+"""
+
+import sys
+import uuid
+from typing import Any
+
+from . import _core
+from . import _protocol_tables as tables
+from ._core_check import StatusFrames
+from ._models import FeatureStatus, ProviderInfo, RunError
+from ._run_check import ask_core, raise_refusal
+from ._wire import Hello, _encode
+
+_STALE = "The core or the system differs from the one of this inventory. Call list_providers() again."
+_PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
+# The most tool names a question carries; a longer list is refused all the same.
+_MOST_TOOLS = 1024
+
+
+def feature_status(info: ProviderInfo, *, permissions: str, session: str | None, resume: bool,
+                   selected: tuple[str, ...], operation: str | None, approval_mode: str,
+                   native_tools: object) -> tuple[FeatureStatus, ...]:
+    """The status of one question about `info`; see `ProviderInfo.feature_status`."""
+    named = not (type(native_tools) in (tuple, list) and not native_tools)
+    if operation == "auth":
+        query: dict[str, Any] = {"operation": "auth"}
+        key = ("auth", None, None, None, None)
+    elif operation is None:
+        if native_tools != () and native_tools != []:
+            raise ValueError('native_tools requires operation="run" or operation="interactive".')
+        _check_legacy(permissions, session, resume, selected)
+        query = {"operation": None, "permissions": permissions, "session": session, "resume": resume,
+                 "selected": list(selected)}
+        key = (None, permissions, session, resume, None) if not selected else None
+    else:
+        _check_operation(operation, permissions, session, resume, selected, approval_mode)
+        query = {"operation": operation, "permissions": permissions, "session": session, "resume": resume,
+                 "selected": list(selected), "approval_mode": approval_mode,
+                 "native_tools": _written(native_tools)}
+        key = (operation, permissions, session, resume, approval_mode) if not selected and not named else None
+    inventory = info._inventory
+    if inventory is not None and key in inventory.answers:
+        return inventory.answers[key]
+    return _fresh(info, query)
+
+
+def _check_legacy(permissions: object, session: object, resume: object, selected: object) -> None:
+    """Refuse an argument no question without an operation can carry."""
+    if type(resume) is not bool:
+        raise ValueError("resume must be a boolean.")
+    session = "ephemeral" if session is None else session
+    for parameter, value, domain in (("permissions", permissions, tables.RUN_LABELS["permissions"]),
+                                     ("session", session, ("ephemeral", "persistent"))):
+        if type(value) is not str or value not in domain:
+            raise ValueError(tables.RUN_VALIDATION_MESSAGES["selector"].format(
+                parameter=parameter, domain=tables.RUN_SELECTOR_DOMAINS[parameter]))
+    if resume and session != "persistent":
+        raise ValueError(tables.RUN_VALIDATION_MESSAGES["retention_pair"])
+    names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
+    if type(selected) is not tuple or any(type(name) is not str or name not in names for name in selected):
+        raise ValueError("selected must be a tuple of registered run feature names.")
+
+
+def _check_operation(operation: object, permissions: object, session: object, resume: object,
+                     selected: object, approval_mode: object) -> None:
+    """Refuse an argument no question about a run or a chat can carry."""
+    if operation not in ("run", "interactive"):
+        raise ValueError("operation must be run or interactive.")
+    # A chat's session is persistent unless it says otherwise.
+    persistent = session == "persistent" or session is None and operation == "interactive"
+    if (type(resume) is not bool or session not in (None, "ephemeral", "persistent")
+            or resume and not persistent):
+        raise ValueError("Invalid session or resume selector.")
+    if permissions not in _PERMISSIONS:
+        raise ValueError("Invalid permissions selector.")
+    if approval_mode not in tables.APPROVAL_MODES:
+        raise ValueError("Invalid approval_mode selector.")
+    if type(selected) is not tuple or any(
+            type(name) is not str or name not in tables.DISCOVERY_FEATURES for name in selected):
+        raise ValueError("selected must be a tuple of registered feature names.")
+
+
+def _written(native_tools: object) -> object:
+    """Native tools as the question carries them. The core refuses every value
+    that is no list of registered names, so only the names keep their text."""
+    if type(native_tools) not in (tuple, list):
+        return bool(native_tools)
+    return [name if type(name) is str else None for name in native_tools[:_MOST_TOOLS]]
+
+
+def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
+    """Ask the core of the inventory, or the configured one for a value no
+    inventory made. Raises what the core refuses as a wrong setting."""
+    inventory = info._inventory
+    origin = None if inventory is None else inventory.origin
+    if origin is not None and origin.system != sys.platform:
+        return _closed(query, RunError("core_error", _STALE))
+    try:
+        core = _core.configured_core() if origin is None else origin.path
+    except ValueError as error:
+        return _closed(query, RunError("core_error", str(error)))
+    request_id = uuid.uuid4().hex
+
+    def question(hello: Hello):
+        features = tuple(hello.features)
+        if origin is not None and (hello.core_version, features) != (origin.core_version, origin.features):
+            return RunError("core_error", _STALE)
+        frame = {
+            "type": "feature_status", "id": request_id, "query": query,
+            "facts": {"provider": info.provider} if inventory is None else inventory.facts,
+            "core_features": list(features),
+            "requested_operation": None if inventory is None else inventory.requested,
+        }
+        return _encode(frame), StatusFrames(request_id)
+
+    answer = ask_core(core, question, _core.WATCHDOG_SECONDS)
+    if isinstance(answer, RunError):
+        return _closed(query, answer)
+    raise_refusal(answer)
+    return answer.features
+
+
+def _closed(query: dict, error: RunError) -> tuple[FeatureStatus, ...]:
+    """Every name the question could ask about, unavailable for `error`."""
+    if query["operation"] == "auth":
+        names = (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
+    elif query["operation"] is None:
+        names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
+    else:
+        names = tables.DISCOVERY_FEATURES
+    return tuple(FeatureStatus(name, False, error.code, error.message) for name in names)

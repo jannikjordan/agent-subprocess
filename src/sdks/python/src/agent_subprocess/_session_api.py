@@ -22,7 +22,7 @@ from ._session_events import (
     public_event,
 )
 from ._session_queue import SessionQueue, CreditedSessionQueue
-from ._session_wire import encode_command
+from ._session_wire import encode_command, offered_decision
 from ._wire import Finished, WireError, _bad_frame
 
 _CLOSING = SessionFailure("session_closing", "The session is closing or has closed.")
@@ -380,7 +380,6 @@ class AssistantSession:
             raise
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import offered_decision
         choice = offered_decision(data)
         try:
             if choice is not None:

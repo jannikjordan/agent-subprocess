@@ -194,7 +194,8 @@ class InventoryOperation:
         return self.deadline_seconds
 
     def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models)
+        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models,
+                                     status_answers=True)
 
     def inbound(self) -> InboundFrames:
         features = {"auth"} if self.operation == "auth" else set()

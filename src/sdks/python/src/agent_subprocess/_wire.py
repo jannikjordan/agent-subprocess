@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
-from ._run_rules import APP_TOOLS_MULTI_SERVER, app_server_name, invalid_selector
 from ._models import (
+    RunSettingError,
+    FeatureStatus,
+    _Inventory,
     AppToolEvent,
     McpServer,
     ToolInventory,
@@ -219,12 +221,43 @@ def _optional_text(value: object, what: str) -> str | None:
     return value
 
 
+APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
+
+
+def app_server_name(name: object) -> bool:
+    """Match the server names used by the app tools wire contract."""
+    return (type(name) is str and 1 <= len(name) <= 32
+            and name not in _protocol_tables.APP_SERVER_RESERVED_NAMES
+            and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
+
+
+def app_tools_fields(config: Any) -> dict[str, Any]:
+    """The app tool servers of a request the core allowed, as its frame carries them."""
+    from ._models import AppToolsServers
+
+    def server(one):
+        return {"command": os.fspath(one.command), "args": one.args, "allowed_tools": one.allowed_tools}
+
+    if isinstance(config, AppToolsServers):
+        return {"servers": [(name, server(one)) for name, one in config.servers.items()],
+                "native_tools": config.native_tools}
+    return {**server(config), "native_tools": config.native_tools}
+
+
+def native_tool_selection(value: object) -> tuple[str, ...]:
+    """The tool names a frame can carry: distinct names of the generated table."""
+    if type(value) not in (tuple, list) or any(
+        type(name) is not str or name not in _protocol_tables.NATIVE_TOOL_NAMES for name in value
+    ) or len(set(value)) != len(value):
+        messages = _protocol_tables.NATIVE_TOOL_RULES["messages"]
+        raise RunSettingError("invalid_request", messages["invalid"], "invalid", "native_tools",
+                              messages["invalid_remedy"])
+    return tuple(value)
+
+
 def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
-    from ._models import RunSettingError
-    from ._run_rules import app_tools_fields, native_tool_selection
-
     fields: dict[str, Any] = {}
     if request.max_used_percent:
         fields["max_used_percent"] = {key: float(value) for key, value in request.max_used_percent.items()}
@@ -254,7 +287,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     if request.approval_timeout_seconds is not None:
         fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
     if type(request.answer_deltas) is not bool:
-        raise WireError(*invalid_selector("answer_deltas"))
+        raise _bad_request(_protocol_tables.RUN_VALIDATION_MESSAGES["selector"].format(
+            parameter="answer_deltas", domain=_protocol_tables.RUN_SELECTOR_DOMAINS["answer_deltas"]))
     if request.answer_deltas:
         fields["answer_deltas"] = True
     if request.session != "ephemeral":
@@ -373,6 +407,7 @@ def encode_list_providers(
     executables: Mapping[Provider, object] | None = None,
     operation: str | None = None,
     include_models: bool = False,
+    status_answers: bool = False,
 ) -> bytes:
     """Encode the `list_providers` frame, with its trailing newline."""
     if not isinstance(include_usage, bool):
@@ -382,6 +417,8 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if status_answers:
+        frame["status_answers"] = True
     if include_models and operation in (None, "run"):
         frame["include_models"] = True
         operation = "run"
@@ -1295,6 +1332,7 @@ _PROVIDER_INFO = {
     "features": _FEATURE_LIST,
     "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
     "operation_facts_v1": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
+    "status_answers": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
@@ -1538,93 +1576,63 @@ def _rate_limit(raw: dict[str, Any]) -> RateLimitWindow:
     )
 
 
-def _feature_checks(raw: dict) -> tuple:
-    """Validate known candidate facts and freeze them without retaining extensions."""
-    from ._run_rules import freeze_facts
-    if isinstance(raw.get("feature_checks"), _ExactPayload):
-        raw = {**raw, "feature_checks": raw["feature_checks"].value()}
+_STATUS_ROW = {
+    "name": Field(_is_str),
+    "available": Field(_is_bool),
+    **{name: Field(_is_optional_str) for name in ("code", "message", "minimum_version", "reason", "remedy")},
+    "live_verified": Field(lambda value: value is None or type(value) is bool),
+    "deferred_checks": Field(lambda value: _is_list(value) and all(map(_is_str, value)), inner=(None,)),
+    "eligible_native_tools": Field(lambda value: _is_list(value) and all(map(_is_str, value)), inner=(None,)),
+}
+
+
+def _status_row(raw: object) -> FeatureStatus:
+    """One row of a status answer, of exactly the members a `FeatureStatus` has."""
+    if type(raw) is not dict or raw.keys() != _STATUS_ROW.keys():
+        raise _bad_frame("The core sent an invalid status row.")
+    _validate(raw, "status row", _STATUS_ROW)
+    return FeatureStatus(**{name: tuple(value) if type(value) is list else value for name, value in raw.items()})
+
+
+def _status_answers(raw: object) -> dict:
+    """The default answers of one entry by their question:
+    (operation, permissions, session, resume, approval_mode)."""
+    if raw is None:
+        return {}
+    value = raw.value() if isinstance(raw, _ExactPayload) else raw
     try:
-        return freeze_facts(raw)
-    except (ValueError, TypeError, KeyError):
-        raise _bad_frame("The core reported invalid feature checks.") from None
+        if value.keys() != {"queries", "answers"}:
+            raise ValueError
+        rows = [_status_row(row) for row in value["answers"]]
+        found = {}
+        for key, numbers in value["queries"]:
+            if len(key) != 5 or any(type(number) is not int or not 0 <= number < len(rows) for number in numbers):
+                raise ValueError
+            found[tuple(key)] = tuple(rows[number] for number in numbers)
+        return found
+    except (AttributeError, TypeError, ValueError):
+        raise _bad_frame("The core sent an invalid providers (status_answers).") from None
 
 
-def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
-    from ._run_rules import AUTH_DETECTION_REASONS
-
-    facts = raw["operation_facts_v1"]
-    if isinstance(facts, _ExactPayload):
-        facts = facts.value()
-    auth = facts.get("auth")
-    if type(auth) is not dict or set(auth) != {"reason", "minimum_version"}:
-        raise _bad_frame("The core reported invalid auth detection facts.")
-    reason, minimum = auth["reason"], auth["minimum_version"]
-    triplet = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
-    error = raw["error"]
-    if (type(minimum) is not str or re.fullmatch(triplet, minimum) is None
-            or reason is not None and (type(reason) is not str or reason not in AUTH_DETECTION_REASONS)
-            or (reason is None) != (error is None)
-            or raw["compatible"] != (reason is None)):
-        raise _bad_frame("The core reported invalid auth detection facts.")
-    if reason is None:
-        return reason, minimum
-
-    legacy = {"cli_missing": "cli_missing", "cli_too_old": "unsupported_setting",
-              "unsupported_setting": "unsupported_setting"}
-    code = error["code"]
-    if (reason in legacy and code != legacy[reason]
-            or reason == "auth_check_failed" and code in legacy.values()):
-        raise _bad_frame("The core reported inconsistent auth detection errors.")
-    if reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None):
-        raise _bad_frame("The core reported an executable for a missing CLI.")
-    if reason == "cli_too_old":
-        stable = rf"({triplet})(?:\+(.{{1,41}}))?"
-        banner = rf"codex-cli {stable}" if raw["provider"] == "codex" else rf"{stable} \(Claude Code\)"
-        match = re.fullmatch(banner, raw["version"] or "")
-        if (not raw["executable"] or match is None
-                or match[2] is not None and re.fullmatch(_CLI_BUILD_METADATA, match[2]) is None
-                or tuple(map(int, match[1].split("."))) >= tuple(map(int, minimum.split(".")))):
-            raise _bad_frame("The core reported invalid evidence for an outdated CLI.")
-    return reason, minimum
-
-
-def _gui_auth_status(provider, facts, detection, compatible):
-    from ._auth import _TERMINAL_REMEDY
-    from ._models import FeatureStatus
-    from ._run_rules import AUTH_DETECTION_REASONS
-
-    remedies = {
-        **AUTH_DETECTION_REASONS,
-        "unqualified_platform": _TERMINAL_REMEDY,
-        "desktop_unavailable": _TERMINAL_REMEDY,
-        "unsupported_provider": None,
-    }
-    if type(facts) is not dict or set(facts) != {"reason"}:
-        raise _bad_frame("The core reported invalid GUI auth facts.")
-    reason = facts["reason"]
-    if (reason is not None and (type(reason) is not str or reason not in remedies)
-            or (reason == "unsupported_provider") != (provider == "codex")
-            or reason is None and not compatible):
-        raise _bad_frame("The core reported inconsistent GUI auth facts.")
-    codes = {"desktop_unavailable": "auth_terminal_required",
-             "unsupported_provider": "unsupported_setting"}
-    return FeatureStatus(
-        "gui_sign_in", reason is None, codes.get(reason, reason),
-        None if reason is None else "GUI sign-in is unavailable.",
-        minimum_version=detection[1] if provider == "claude" else None,
-        deferred_checks=("browser", "callback") if reason is None else (),
-        reason=reason, remedy=remedies.get(reason),
-    )
+def _inventory_facts(raw: dict[str, Any]) -> dict:
+    """The entry as the core takes it back in a status question: its known members,
+    in plain values."""
+    facts = {name: raw[name] for name in _PROVIDER_INFO if name in raw and name != "status_answers"}
+    plain = {name: value.value() if isinstance(value, _ExactPayload) else value for name, value in facts.items()}
+    # A copy of its own, with no number type that JSON cannot write.
+    return json.loads(json.dumps(plain, default=float))
 
 
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
     executable = raw["executable"]
-    detection = _auth_detection(raw) if "operation_facts_v1" in raw else None
+    facts = _inventory_facts(raw)
+    negotiated = facts.get("operation_facts_v1")
     error = _run_error(raw["error"])
-    if detection is not None and detection[0] == "cli_too_old":
-        assert error is not None  # checked with the extension
+    auth = None if negotiated is None else negotiated.get("auth")
+    # The core's reason names the public code; the facts keep the core's own.
+    if error is not None and type(auth) is dict and auth.get("reason") == "cli_too_old":
         error = RunError("cli_too_old", error.message)
     result = ProviderInfo(
         provider=provider,
@@ -1645,20 +1653,11 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         model_catalog_error=_run_error(raw.get("model_catalog_error")),
     )
 
-    object.__setattr__(result, "_feature_checks", _feature_checks(raw))
-    object.__setattr__(result, "_auth_detection", detection)
-    if detection is not None:
+    object.__setattr__(result, "_inventory", _Inventory(facts, _status_answers(raw.get("status_answers"))))
+    if negotiated is not None and "install_cli" in negotiated:
         from ._install import availability
 
-        facts = raw["operation_facts_v1"]
-        if isinstance(facts, _ExactPayload):
-            facts = facts.value()
-        if "gui_sign_in" in facts:
-            object.__setattr__(result, "_gui_auth", _gui_auth_status(
-                provider, facts["gui_sign_in"], detection, result.compatible,
-            ))
-        if "install_cli" in facts:
-            object.__setattr__(result, "installer", availability(provider, facts["install_cli"]))
+        object.__setattr__(result, "installer", availability(provider, negotiated["install_cli"]))
     return result
 
 
