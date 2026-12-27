@@ -11,10 +11,11 @@ from unittest.mock import patch
 from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core
 from _asking import own_rows, preflight
+from _repository import host_os
 from _run_fixture_rules import HOOK_PREFIX
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _core, _run_rules
+from agent_subprocess import _client, _core
 from agent_subprocess._wire import InboundFrames, WireError
 from test_operation_discovery import entry, statuses
 
@@ -40,20 +41,13 @@ class TurnLimitWireTest(unittest.TestCase):
             (True, None, True),
         ):
             candidate = entry("claude", bits=("max_turns", "native_tools"))
-            facts = dict(candidate._feature_checks)
-            run = dict(facts["run"])
-            run["evidence"] = (("max_turns", "workspace_read", "ephemeral"),) if qualified else ()
-            run["route_checks"] = (
-                *run["route_checks"], ("workspace_read/ephemeral/max_turns", problem),
-                ("workspace_read/ephemeral/web_search", None),
-            )
-            facts["run"] = tuple(run.items())
-            object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-            evidence = _run_rules._tables.RUN_EVIDENCE | {
-                ("max_turns", "claude", "darwin", "workspace_read", "ephemeral")
-            }
-            with (patch.object(_run_rules, "host_os", return_value="darwin"),
-                  patch.object(_run_rules._tables, "RUN_EVIDENCE", evidence)):
+            run = candidate._inventory.facts["feature_checks"]["run"]
+            run["evidence"] = [["max_turns", "workspace_read", "ephemeral"]] if qualified else []
+            run["route_checks"] |= {"workspace_read/ephemeral/max_turns": problem,
+                                    "workspace_read/ephemeral/web_search": None}
+            # Turn limits are open on macOS only, and the core decides for its own system.
+            available = available and host_os() == "darwin"
+            with self.subTest(qualified=qualified, problem=problem):
                 check = statuses(candidate, permissions="workspace_read")["max_turns"]
                 self.assertEqual(check.available, available)
                 self.assertEqual(check.code, None if available else "limit_unsupported")
@@ -148,12 +142,8 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
             steps.extend([{"read_stdin": {"lines": 1}}, {"emit": {"type": "finished", "result": result}}])
         install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
         request = RunRequest("claude", root, Prompt.text("Synthetic."), permissions="workspace_read", max_turns=requested)
-        route = ("max_turns", "claude", "darwin", "workspace_read", "ephemeral")
-        evidence = _run_rules._tables.RUN_EVIDENCE | {route}
         with (patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
-              patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)),
-              patch.object(_run_rules, "host_os", return_value="darwin"),
-              patch.object(_run_rules._tables, "RUN_EVIDENCE", evidence)):
+              patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID))):
             async with Client().start(request) as run:
                 events = [event async for event in run.events()]
                 settled = await run.wait()

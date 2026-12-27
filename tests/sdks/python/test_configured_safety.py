@@ -19,7 +19,6 @@ from agent_subprocess import (
     _client,
     _core,
     _protocol_tables,
-    _run_rules,
 )
 from agent_subprocess._session_queue import CreditedSessionQueue
 from agent_subprocess._wire import WireError
@@ -171,22 +170,8 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                 if enabled:
                     run._credited_queue._frames = 1
 
-            evidence = frozenset(
-                {
-                    (
-                        "run_user_cli",
-                        "codex",
-                        _run_rules.host_os(),
-                        "user_cli",
-                        "ephemeral",
-                    )
-                }
-            )
-            if deltas:
-                evidence = evidence | {("answer_deltas", "codex", _run_rules.host_os(), "user_cli", "ephemeral")}
             with (
                 patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
-                patch.object(_protocol_tables, "RUN_EVIDENCE", evidence),
                 patch.object(
                     _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
                 ),

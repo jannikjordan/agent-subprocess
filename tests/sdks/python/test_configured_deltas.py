@@ -11,13 +11,13 @@ import unittest
 from unittest.mock import patch
 
 import _report_timing as timing
-from _asking import evidence_off, own_rows, preflight
+from _asking import configured_facts, evidence_off, own_rows, preflight
 from _binaries import needs_debug_core
-from _repository import CURRENT
+from _repository import CURRENT, host_os
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, checked_steps
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _core, _protocol_tables as tables, _run_rules as rules
+from agent_subprocess import _client, _core, _protocol_tables as tables
 from test_operation_discovery import entry, statuses
 
 PROVIDERS = ('claude', 'codex')
@@ -26,7 +26,7 @@ SYSTEMS = ('darwin', 'linux', 'win32')
 
 def evidence(provider, system=None, *, ordinary=True, delta=True):
     """Independent qualification rows for one configured provider and host."""
-    return frozenset((feature, provider, system or rules.host_os(), 'user_cli', 'ephemeral')
+    return frozenset((feature, provider, system or host_os(), 'user_cli', 'ephemeral')
                      for feature, enabled in (('run_user_cli', ordinary), ('answer_deltas', delta)) if enabled)
 
 
@@ -98,11 +98,10 @@ class SelectionTest(unittest.TestCase):
         for provider, run_bit, delta_bit in itertools.product(PROVIDERS, (False, True), (False, True)):
             candidate = entry(provider, bits=tuple(bit for bit, enabled in (
                 ('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if enabled))
-            facts = dict(dict(candidate._feature_checks)['run'])
-            facts['evidence'] = (('run_user_cli', 'user_cli', 'ephemeral'), ('answer_deltas', 'user_cli', 'ephemeral'))
-            facts['route_checks'] = (('user_cli/ephemeral', None), ('user_cli/ephemeral/answer_deltas', None))
-            object.__setattr__(candidate, '_feature_checks', (('run', tuple(facts.items())),))
-            with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)):
+            run = configured_facts(candidate)
+            run['evidence'] = [['run_user_cli', 'user_cli', 'ephemeral'], ['answer_deltas', 'user_cli', 'ephemeral']]
+            run['route_checks'] = {'user_cli/ephemeral': None, 'user_cli/ephemeral/answer_deltas': None}
+            with self.subTest(provider=provider, run_bit=run_bit, delta_bit=delta_bit):
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertEqual(checks['answer_deltas'].available, run_bit and delta_bit)
                 self.assertEqual(checks['text'].available, run_bit)
@@ -123,9 +122,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         {'read_stdin': {'lines': 1}},
                         {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
                     ]}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-                        tables, 'RUN_EVIDENCE', evidence(provider)
-                    ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
                         result = await Client().run(request(provider))
                     records = read_observations(root / 'observed.jsonl')
                     sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
@@ -164,9 +161,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                             error=dict(code='cancelled', message='Cancelled.') if cancel else None))},
                     ]
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-                        tables, 'RUN_EVIDENCE', evidence(provider)
-                    ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
                         async with Client().start(request(provider)) as run:
                             seen = []
                             async with asyncio.timeout(15):
@@ -321,7 +316,7 @@ while data := os.read(read, 65536):
                               permissions='user_cli', workspace_trusted=True, answer_deltas=True,
                               model=descriptor['model'], effort=descriptor['effort'],
                               deadline_seconds=descriptor['deadline_seconds'])
-        with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)), patch.object(
+        with patch.object(
             _core, '_spawn_core', connect
         ), patch.object(_core._CorePipe, 'data_received', capture_stderr), patch.dict(
             os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}
