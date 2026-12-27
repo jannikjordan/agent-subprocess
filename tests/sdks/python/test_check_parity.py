@@ -286,18 +286,21 @@ class SynchronousDeadlineTest(unittest.TestCase):
 
         return observe
 
-    def ask(self, start, core=None, frame=b"") -> None:
-        """One check with 0.5 seconds, which times out in that time."""
+    #: A deadline long after the process exists, also where starting one is slow.
+    STARTED = 5
+
+    def ask(self, start, core=None, frame=b"", budget=STARTED) -> None:
+        """One check which times out in its budget."""
         answers = []
         with patch.object(_run_check, "_start", self.observed(start)):
             began = time.monotonic()
             caller = threading.Thread(target=lambda: answers.append(
-                _run_check.check_now(core or real_core(), "held", frame, 0.5)), daemon=True)
+                _run_check.check_now(core or real_core(), "held", frame, budget)), daemon=True)
             caller.start()
             caller.join(BOUND)
             elapsed = time.monotonic() - began
         self.assertEqual([answer.code for answer in answers], ["timeout"])
-        self.assertLess(elapsed, 5)
+        self.assertLess(elapsed, budget + 4)
 
     def reaped(self, thread: str) -> None:
         """The core was reaped, by `thread` alone, and nothing signalled it later."""
@@ -357,7 +360,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
             process.kill = kill
             return process
 
-        self.ask(unkillable, self.fake({"sleep_ms": 3000}))
+        self.ask(unkillable, self.fake({"sleep_ms": 10_000}))
         self.reaped("agent-subprocess-check-reaper")
         self.dialogue_ends()
 
@@ -380,7 +383,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
             release.wait(BOUND)
             return start(path)
 
-        self.ask(hung)
+        self.ask(hung, budget=0.5)
         self.assertEqual(self.processes, [])
         release.set()
         self.dialogue_ends()
