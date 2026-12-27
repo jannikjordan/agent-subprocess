@@ -57,7 +57,8 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         tls = self.certificate() if self.secure else None
         self.requests = []
         self.reply = (200, b":\n", {})
-        self.before_reply = lambda: None
+        self.before_reply = self.after_reply = lambda: None
+        self.served = []
         case = self
 
         class Bootstrap(Handler):
@@ -85,6 +86,8 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         self.wfile.write(b"0\r\n\r\n")
                     else:
                         self.wfile.write(body)
+                    case.served.append((status, body, headers))
+                    case.after_reply()
 
         self.port = self.enterContext(serve(Bootstrap, tls))
         self.host_path = os.environ.get("PATH", os.defpath)
