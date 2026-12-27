@@ -7,10 +7,9 @@ Evaluation reads only the selection and packaged evidence: no probe, flag,
 path or login.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import os
-from pathlib import Path
 import re
 import sys
 
@@ -221,68 +220,8 @@ TURN_LIMIT_REMEDY = (
 TURN_LIMIT_UPGRADE = "Upgrade the SDK and bundled core together or omit max_turns."
 
 
-def _refuse_app_settings(request):
-    """Refuse settings of the app profile under any other one."""
-    from ._models import RunSettingError
-
-    if request.app_tools is not None:
-        raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
-    if request.system_prompt is not None:
-        raise RunSettingError("unsupported_setting", 'system_prompt requires permissions="app_tools".')
-
-
-def _check_system_prompt(text):
-    """Check the app's replacement for Claude's default prompt without repeating it."""
-    from ._models import RunSettingError
-
-    try:
-        valid = text is None or (
-            type(text) is str and bool(text.strip()) and "\0" not in text
-            and len(text.encode()) <= MAX_SYSTEM_PROMPT_BYTES
-        )
-    except UnicodeEncodeError:
-        valid = False
-    if not valid:
-        raise RunSettingError(
-            "invalid_request",
-            "Supply a nonempty system_prompt of at most 16 KiB of UTF-8 text without NUL characters.",
-        )
-
-
-def session_launch_config(request):
-    """Check session consent and return the validated app server config, if selected."""
-    from ._models import RunSettingError
-
-    if request.permissions != "app_tools":
-        _refuse_app_settings(request)
-        if request.permissions == "user_cli" and request.workspace_trusted is not True:
-            raise RunSettingError(
-                "invalid_request",
-                'Set workspace_trusted=True to acknowledge the workspace for a user_cli session.',
-            )
-        return None
-    if request.provider != "claude":
-        raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")
-    if (request.session != "ephemeral" or request.resume_session_id is not None
-            or request.title is not None or request.env_passthrough is not None
-            or request.workspace_trusted is not False or request.trust_workspace is not None
-            or request.approval_mode != "ask" or request.acknowledge_unrestricted is not False
-            or request.approval_policy is not None or request.approval_timeout_seconds is not None
-            or request.native_tools != ()):
-        raise RunSettingError(
-            "unsupported_setting",
-            "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.",
-        )
-    fields = _app_tools_server_config(request.app_tools)
-    if fields.pop("native_tools"):
-        raise RunSettingError("unsupported_setting", "A Claude app_tools session offers only app tools. Omit native_tools.")
-    _check_system_prompt(request.system_prompt)
-    return fields
-
-
 APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
 APP_TOOLS_SYSTEM_PROMPT = "app_tools_system_prompt"
-MAX_SYSTEM_PROMPT_BYTES = 16 * 1024
 # Parts of the app profile with live evidence of their own.
 _APP_TOOLS_PARTS = {
     APP_TOOLS_MULTI_SERVER: 'Named app servers require permissions="app_tools".',
@@ -308,64 +247,6 @@ def app_tools_fields(config):
         return {"servers": [(name, server(one)) for name, one in config.servers.items()],
                 "native_tools": config.native_tools}
     return {**server(config), "native_tools": config.native_tools}
-
-
-def _app_tools_server_config(config):
-    from ._models import AppToolsConfig, AppToolsServers, RunSettingError
-
-    if not isinstance(config, AppToolsServers):
-        return _one_app_server(config)[0]
-    bad = ("invalid_request", "Supply 1 to 8 distinct named app servers with native tools set only on the wrapper.")
-    if not isinstance(config.servers, Mapping) or not 1 <= len(config.servers) <= 8:
-        raise RunSettingError(*bad)
-    servers, launch_bytes = [], 0
-    for name, server in config.servers.items():
-        if not app_server_name(name) or not isinstance(server, AppToolsConfig) or server.native_tools:
-            raise RunSettingError(*bad)
-        fields, size = _one_app_server(server)
-        del fields["native_tools"]
-        launch_bytes += size + len(name) * (1 + len(fields["allowed_tools"]))
-        servers.append((name, fields))
-    if launch_bytes > 8192:
-        raise RunSettingError(*bad)
-    return dict(servers=servers, native_tools=_app_native_tools(config.native_tools))
-
-
-def _one_app_server(config):
-    from ._models import AppToolsConfig, RunSettingError
-    from ._wire import WireError, _path_text
-
-    bad = ("invalid_request", "Supply a valid app_tools config with an absolute command and distinct app tool names.")
-    if not isinstance(config, AppToolsConfig):
-        raise RunSettingError(*bad)
-    try:
-        command = _path_text(config.command, "app tools command")
-    except WireError:
-        raise RunSettingError(*bad) from None
-    args, allowed, native = config.args, config.allowed_tools, config.native_tools
-    if (not Path(command).is_absolute() or type(args) is not tuple or len(args) > 64
-            or any(type(arg) is not str or "\0" in arg or "${" in arg for arg in (command, *args))
-            or type(allowed) is not tuple or not 1 <= len(allowed) <= 32
-            or any(type(name) is not str or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) for name in allowed)
-            or len(set(allowed)) != len(allowed)):
-        raise RunSettingError(*bad)
-    try:
-        launch_bytes = sum(len(text.encode()) for text in (command, *args, *allowed))
-    except UnicodeEncodeError:
-        raise RunSettingError(*bad) from None
-    if launch_bytes > 8192:
-        raise RunSettingError(*bad)
-    return dict(command=command, args=args, allowed_tools=allowed, native_tools=_app_native_tools(native)), launch_bytes
-
-
-def _app_native_tools(native):
-    from ._models import RunSettingError
-
-    if (type(native) is not tuple
-            or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
-            or len(set(native)) != len(native)):
-        raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
-    return native
 
 
 IMAGE_REFUSAL = "Image input has no live-qualified route for this request."
