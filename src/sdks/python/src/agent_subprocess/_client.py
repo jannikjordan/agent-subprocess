@@ -537,7 +537,7 @@ class Client:
         """Open the interactive transport and report readiness on its event stream.
 
         Invalid app_tools selections and missing workspace consent raise
-        RunSettingError before any provider CLI starts.
+        RunSettingError before launch.
         Worker and provider refusals arrive on the event stream.
         """
         session = AssistantSession(self._core, request, self._executables.get(request.provider))
