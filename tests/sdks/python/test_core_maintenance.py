@@ -15,7 +15,7 @@ from _binaries import needs_debug_core
 from _scenarios import install_sidecar
 from _update_fixture import FakeInstall, official_directory
 from test_install_unix import InstallerFixture, installer_host
-import test_install_windows as windows
+from test_install_windows import WindowsInstallerFixture
 
 from agent_subprocess import Client, _install
 from agent_subprocess import _protocol_tables as tables
@@ -111,14 +111,7 @@ class UnixPairingTest(Pairing, InstallerFixture):
 
 @needs_debug_core
 @skipUnless(sys.platform == "win32", "the Windows recipes")
-class WindowsPairingTest(Pairing, InstallerFixture):
-    asyncSetUp = windows.WindowsInstallTest.asyncSetUp
-    powershell = windows.WindowsInstallTest.powershell
-    cli_file = windows.WindowsInstallTest.cli_file
-    serve_script = windows.WindowsInstallTest.serve_script
-    offer = windows.WindowsInstallTest.offer
-    fail = windows.WindowsInstallTest.fail
-
+class WindowsPairingTest(Pairing, WindowsInstallerFixture):
     async def test_a_failed_installer_and_a_second_copy(self):
         for provider in _PROVIDERS:
             with self.subTest(provider=provider):

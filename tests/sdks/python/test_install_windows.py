@@ -27,9 +27,7 @@ _CODEX_ARGUMENTS = [
 _ENV = ["CODEX_NON_INTERACTIVE", "NoDefaultCurrentDirectoryInExePath", "PSModulePath"]
 
 
-@needs_debug_core
-@skipUnless(os.name == "nt", "the Windows recipes")
-class WindowsInstallTest(InstallerFixture):
+class WindowsInstallerFixture(InstallerFixture):
     """What the vendors' installers leave behind, from scripted stand-ins."""
 
     async def asyncSetUp(self):
@@ -118,6 +116,11 @@ class WindowsInstallTest(InstallerFixture):
 
     async def install(self, provider, deadline=30):
         return await self.client.install_cli(provider, deadline_seconds=deadline)
+
+@needs_debug_core
+@skipUnless(os.name == "nt", "the Windows recipes")
+class WindowsInstallTest(WindowsInstallerFixture):
+    """The recipes through the public installer."""
 
     async def test_success_no_change_and_failure(self):
         for provider in _PROVIDERS:

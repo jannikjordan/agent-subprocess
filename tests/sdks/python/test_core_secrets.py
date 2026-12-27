@@ -15,7 +15,7 @@ import test_host_auth as host_auth
 from _binaries import needs_debug_core
 from _update_fixture import VERSIONS, FakeInstall, official_directory
 from test_install_unix import InstallerFixture, installer_host
-import test_install_windows as windows
+from test_install_windows import WindowsInstallerFixture
 from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, completed, read_account, start
 
 from agent_subprocess import Client
@@ -303,14 +303,7 @@ class UnixMaintenanceSecretTest(MaintenanceSecrets, InstallerFixture):
 
 @needs_debug_core
 @skipUnless(os.name == "nt", "the Windows recipes")
-class WindowsMaintenanceSecretTest(MaintenanceSecrets, InstallerFixture):
-    asyncSetUp = windows.WindowsInstallTest.asyncSetUp
-    powershell = windows.WindowsInstallTest.powershell
-    cli_file = windows.WindowsInstallTest.cli_file
-    serve_script = windows.WindowsInstallTest.serve_script
-    offer = windows.WindowsInstallTest.offer
-    scenario = windows.WindowsInstallTest.scenario
-
+class WindowsMaintenanceSecretTest(MaintenanceSecrets, WindowsInstallerFixture):
     async def test_install_routes(self):
         for provider in _PROVIDERS:
             for way in _INSTALLED:
