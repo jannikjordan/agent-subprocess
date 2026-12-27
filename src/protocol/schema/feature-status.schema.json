@@ -17,7 +17,7 @@
       "additionalProperties": false,
       "properties": {
         "provider": {"$ref": "common.schema.json#/$defs/provider"},
-        "executable": {"$ref": "common.schema.json#/$defs/provider_info/properties/executable", "maxLength": 32768},
+        "executable": {"$ref": "common.schema.json#/$defs/provider_info/properties/executable", "maxLength": 98304},
         "version": {"$ref": "common.schema.json#/$defs/provider_info/properties/version", "maxLength": 32768},
         "compatible": {"$ref": "common.schema.json#/$defs/provider_info/properties/compatible"},
         "auth_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_status"},
