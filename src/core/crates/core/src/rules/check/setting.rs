@@ -24,8 +24,9 @@ pub(crate) enum Setting {
     Pairs(Vec<(Setting, Setting)>),
     /// A payload that goes only into the run frame.
     Present { images: bool },
-    /// What JSON cannot carry. `unencodable` marks text that is not UTF-8.
-    Invalid { images: bool, unencodable: bool },
+    /// What JSON cannot carry. `unencodable` marks text that is not UTF-8,
+    /// of which only whether it holds a NUL came.
+    Invalid { images: bool, unencodable: bool, nul: bool },
     App(Box<AppTools>),
     Servers(Box<AppServers>),
 }
@@ -84,7 +85,7 @@ impl Setting {
         let (name, value) = content.next()?;
         if content.next().is_some()
             || images && !matches!(name.as_str(), "$present" | "$invalid")
-            || nul && name != "$long"
+            || nul && !(name == "$long" || name == "$invalid" && value == "text")
         {
             return None;
         }
@@ -113,6 +114,7 @@ impl Setting {
             "$invalid" if value == &Value::Bool(true) || value == "text" => Self::Invalid {
                 images,
                 unencodable: value == "text",
+                nul,
             },
             "$app" => {
                 let mut fields = members(value, &["command", "args", "allowed_tools", "native_tools"])?;
@@ -167,11 +169,11 @@ impl Setting {
     }
 
     /// What `os.fspath` gives for a string or path. A long or unencodable one
-    /// stands in as a placeholder, which keeps a NUL of a long one.
+    /// stands in as a placeholder, which keeps its NUL.
     pub(crate) fn path(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Text { text, .. } | Self::Path(text) => Some(text.into()),
-            Self::Long { nul: true } => Some("\0".into()),
+            Self::Long { nul: true } | Self::Invalid { nul: true, .. } => Some("\0".into()),
             Self::Long { .. } | Self::Invalid { unencodable: true, .. } => Some("\u{fffd}".into()),
             _ => None,
         }

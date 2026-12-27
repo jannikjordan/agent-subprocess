@@ -99,6 +99,7 @@ impl Selection {
                         Setting::read(&value).unwrap_or(Setting::Invalid {
                             images: false,
                             unencodable: false,
+                            nul: false,
                         })
                     },
                 );

@@ -526,15 +526,20 @@ fn refused_for(settings: Value) -> Option<String> {
 }
 
 #[test]
-fn a_long_path_keeps_its_nul() {
+fn a_path_sent_without_its_text_keeps_its_nul() {
     let generation = |artifact_dir: Value| {
         refused_for(json!({"provider": "codex", "native_tools": {"$tuple": ["image_generation"]}, "artifact_dir": artifact_dir}))
     };
     let destination = Some("Provide a nonempty artifact_dir only when native_tools includes image_generation.".to_owned());
     assert_eq!(generation(json!({"$long": 70000, "nul": true})), destination);
     assert_ne!(generation(json!({"$long": 70000})), destination);
+    // Text UTF-8 cannot carry comes without a length, however long it is.
+    assert_eq!(generation(json!({"$invalid": "text", "nul": true})), destination);
+    assert_ne!(generation(json!({"$invalid": "text"})), destination);
+    let other = json!({"cwd": {"$invalid": true, "nul": true}});
+    assert!(Selection::read(other.as_object().unwrap()).is_none(), "nul marks text only");
     let marked = json!({"cwd": {"$path": "w", "nul": true}});
-    assert!(Selection::read(marked.as_object().unwrap()).is_none(), "nul marks a long text only");
+    assert!(Selection::read(marked.as_object().unwrap()).is_none(), "nul marks text only");
 }
 
 /// A string UTF-8 cannot carry is a string until the frame is written.
