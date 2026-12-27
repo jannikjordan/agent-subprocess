@@ -657,8 +657,11 @@ def render_rust(data: dict) -> str:
         routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes(registry))
         lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
-    lines += ['#[cfg(target_os = "macos")]', f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};"]
-    lines.append(f"pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[{', '.join(f'({rust_str(name)}, {rust_str(json.dumps(entry['default']))})' for name, entry in load('check')['$defs']['selection']['properties'].items())}];")
+    lines.append('#[cfg(target_os = "macos")]')
+    lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
+    settings = load("check")["$defs"]["selection"]["properties"].items()
+    pairs = ", ".join(f"({rust_str(name)}, {rust_str(json.dumps(entry['default']))})" for name, entry in settings)
+    lines.append(f"pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[{pairs}];")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum in admission_routes():
         lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")
@@ -671,12 +674,9 @@ def render_rust(data: dict) -> str:
         for row in native_tool_candidates()
     )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
-    for name, message in native["messages"].items():
-        if name != "worker":
-            lines.append(f"pub(super) const NATIVE_{name.upper()}: &str = {rust_str(message)};")
+    lines += [f"pub(super) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items() if name != "worker"]
     config = load("run")["x-approval-policy"]
-    for name in ("invalid", "elevated", "unavailable"):
-        lines.append(f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};")
+    lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
     for name in ("values", "modes"):
         lines.append(f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};")
     rows = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_evidence())
