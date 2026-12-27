@@ -87,7 +87,6 @@ CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
 _RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-_CLI_BUILD_METADATA = r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
 _CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
