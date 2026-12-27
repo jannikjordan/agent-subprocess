@@ -34,27 +34,29 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable
 from contextvars import copy_context
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
-from ._auth import AuthEvent, AuthFrames, AuthOperation
-from ._core_decide import (
-    _EXPIRED,
-    _INTERNAL,
-    _INTERRUPTED,
-    Decision,
-    Facts,
-    Instant,
-    _interrupted,
-    decide,
+from ._auth import AuthFrames, AuthOperation
+from ._core_operations import (
+    InventoryOperation,
+    Operation,
+    RequestFrame,
+    RunOperation,
+    SessionOperation,
+    SessionSink,
+    Sink,
+    _request_frame,
+    prepare,
+    with_deadline,
 )
-from ._models import AppToolsServers, Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
-from ._session_events import SessionFailure, SessionResult
-from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings, prepare_open_session
+from ._core_decide import _EXPIRED, _INTERNAL, _INTERRUPTED, Decision, Facts, Instant, _interrupted, decide
+from ._models import RunError, RunEvent
+from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings
 from ._trust import TrustOperation
 from ._install import WINDOWS_INSTALL, InstallOperation
 from ._update import UpdateOperation
@@ -67,10 +69,8 @@ from ._wire import (
     MAX_OUTBOUND_FRAME_BYTES,
     MissingCoreFeature,
     WireError,
-    encode_list_providers,
-    prepare_run,
 )
-from ._wire import _PROVIDERS, _STATUS_OF_CODE, _deadline
+from ._wire import _deadline
 
 if os.name == "nt":
     from asyncio import windows_utils
@@ -91,14 +91,6 @@ _NEW_GROUP = (
     if os.name == "nt"
     else {"start_new_session": True}
 )
-# The request is encoded once, before the core starts, with this stand-in for
-# the deadline. Its JSON text is as wide as the longest positive float, and the
-# remaining budget replaces it padded to the same width, so the frame size the
-# 8 MiB check saw is the size written. Inside a JSON string every quote is
-# escaped, so the key and number together occur only as the real member.
-_DEADLINE_TOKEN = 1.2345678901234567e300
-_DEADLINE_KEY = b'"deadline_seconds":'
-_TOKEN_TEXT = _DEADLINE_KEY + repr(_DEADLINE_TOKEN).encode()
 _HANDSHAKE_FAILED = "The core did not complete the protocol handshake."
 _LOG = logging.getLogger("agent_subprocess")
 # asyncio keeps only weak references to tasks; a lifecycle still serving a
@@ -159,205 +151,6 @@ def _runnable(core: Path) -> bool:
         return stat.S_ISREG(os.stat(core).st_mode) and os.access(core, os.X_OK)
     except (OSError, ValueError):
         return False
-
-
-@dataclass(frozen=True, slots=True)
-class RunOperation:
-    """One run: its frame, its inbound checks and its synthesized results."""
-
-    run_id: str
-    request: RunRequest
-    executable: object = None
-    startup_error: RunError | None = field(default=None, kw_only=True)
-
-    @property
-    def configured(self) -> bool:
-        """Only requests that reach the configured driver use its control lane."""
-        return (self.request.permissions == "user_cli" and not self.request.max_used_percent
-                and not (isinstance(self.request.prompt, Prompt) and self.request.prompt.images))
-
-    @property
-    def budget(self) -> object:
-        return self.request.deadline_seconds
-
-    def prepare(
-        self, seconds: float, host_cwd: str | OSError | None = None,
-    ) -> tuple[bytes, frozenset[str]]:
-        if self.startup_error is not None:
-            raise WireError(self.startup_error.code, self.startup_error.message)
-        request = replace(self.request, deadline_seconds=seconds)
-        return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
-
-    def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
-        return InboundFrames(
-            self.run_id, self.request.provider, opt_ins, self.request.reports,
-            thresholds=self.request.max_used_percent, on_unavailable=self.request.on_unavailable,
-        )
-
-    def failure(self, error: RunError) -> Finished:
-        status = _STATUS_OF_CODE.get(error.code, "failed")
-        return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
-
-
-def _host_relative(executable: object, host_cwd: str | OSError | None) -> object:
-    """Resolve a relative program against the host's directory, as before the core.
-
-    `Client` accepts only absolute programs; a session built directly may
-    still name one relative to the host process, which the core, whose
-    path checks are absolute-only, could not resolve. It is resolved when
-    the operation is prepared, against the directory in effect then. The
-    path is not required to exist: the core reports a missing one as
-    `cli_missing`. A value that is not a path is left for the wire to reject.
-    """
-    if executable is None:
-        return None
-    items = (
-        tuple(executable)
-        if isinstance(executable, Sequence) and not isinstance(executable, str)
-        else (executable,)
-    )
-    if not items:
-        return executable
-    try:
-        program = os.fspath(items[0])  # type: ignore[call-overload]
-    except Exception:  # __fspath__ is the caller's code, so anything can fail
-        return executable
-    if not isinstance(program, str) or not program or "\0" in program:
-        return executable
-    path = Path(program)
-    if not path.is_absolute():
-        if isinstance(host_cwd, OSError):
-            raise host_cwd
-        if host_cwd is not None:
-            path = Path(host_cwd) / path
-        try:
-            program = str(path.resolve())
-        except (OSError, RuntimeError):
-            program = os.path.abspath(path)
-    return (program, *items[1:])
-
-
-@dataclass(frozen=True, slots=True)
-class InventoryOperation:
-    """One provider inventory, always answered with the codex and claude entries."""
-
-    include_usage: bool
-    deadline_seconds: float
-    executables: Mapping | None = None
-    operation: str | None = None
-    include_models: bool = False
-
-    @property
-    def budget(self) -> object:
-        return self.deadline_seconds
-
-    def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models)
-
-    def inbound(self) -> InboundFrames:
-        features = {"auth"} if self.operation == "auth" else set()
-        if self.include_models:
-            features.add("model_catalog")
-        return InboundFrames(opt_ins=frozenset(features))
-
-    def failure(self, error: RunError) -> Finished:
-        usage = "unavailable" if self.include_usage is True else "not_requested"
-        return Finished(
-            tuple(ProviderInfo(name, usage_status=usage, error=error,
-                               model_catalog_error=error if self.include_models else None) for name in _PROVIDERS)
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SessionOperation:
-    """The session handshake and its distinct terminal result."""
-
-    session_ref: str
-    request: SessionRequest
-    executable: object = None
-
-    def frame(self) -> SessionOpenEncodings:
-        return prepare_open_session(self.session_ref, self.request, self.executable)
-
-    def inbound(self) -> SessionFrames:
-        return SessionFrames(
-            self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
-            ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
-            app_tools=self.request.permissions == "app_tools",
-            app_tools_multi_server=isinstance(self.request.app_tools, AppToolsServers),
-            app_tools_system_prompt=self.request.system_prompt is not None,
-        )
-
-    def failure(self, error: RunError) -> Finished:
-        status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
-        return Finished(SessionResult(
-            self.session_ref, self.request.provider, status,
-            SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy), None,
-        ))
-
-    @staticmethod
-    def finished(frame: dict[str, Any]) -> Finished:
-        record = frame["session"]
-        error = record["error"]
-        return Finished(SessionResult(
-            record["session_ref"], record["provider"], record["status"],
-            None if error is None else SessionFailure(**error), record["native_session_id"],
-            auth_source=record.get("auth_source"),
-        ))
-
-
-Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation
-Sink = Callable[[RunEvent | AuthEvent | Finished], None]
-SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
-
-
-class RequestFrame:
-    """The encoded request, with a fixed-width slot for the deadline.
-
-    All encoding and copying happens here, before the core starts; stamping
-    the remaining budget only overwrites the slot in place, so nothing slow
-    runs between the last clock check and the write.
-    """
-
-    __slots__ = ("data", "_slot", "opt_ins")
-
-    def __init__(self, frame: bytes, opt_ins: frozenset[str] = frozenset()):
-        self.opt_ins = opt_ins
-        if frame.count(_TOKEN_TEXT) != 1:  # the encoder's own layout, never the caller's data
-            raise AssertionError("The request frame does not hold one deadline.")
-        start = frame.index(_TOKEN_TEXT) + len(_DEADLINE_KEY)
-        self.data = bytearray(frame)
-        self._slot = slice(start, start + len(_TOKEN_TEXT) - len(_DEADLINE_KEY))
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-    def stamp(self, seconds: float) -> bytearray:
-        """The frame with `seconds` in the slot, padded to the same size."""
-        self.data[self._slot] = repr(seconds).encode().ljust(self._slot.stop - self._slot.start)
-        return self.data
-
-
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:
-    """Validate the budget and encode the request once, deadline left open.
-
-    Raises `WireError` (`invalid_request`) for anything that cannot be sent.
-    """
-    budget = _deadline(operation.budget)
-    return budget, _request_frame(operation)
-
-
-def _request_frame(
-    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
-) -> RequestFrame:
-    if isinstance(operation, RunOperation):
-        return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
-    return RequestFrame(operation.frame(_DEADLINE_TOKEN))
-
-
-def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
-    """A copy of `frame` stamped with `seconds`."""
-    return bytes(frame.stamp(seconds))
 
 
 class _CorePipe(asyncio.Protocol):
