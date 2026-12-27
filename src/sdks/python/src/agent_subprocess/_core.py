@@ -379,6 +379,11 @@ class _CoreProcess:
         self._changed = threading.Event()
         self._reserved: set[int] = set()
         self._kill_requests: list[str] = []
+        #: Set by the loop before it writes the operation's request.
+        self.requested = False
+        # How long a core that got none may stay once the loop is closed.
+        self._grace = transport._watchdog_seconds
+        self._unasked_until: float | None = None
         self._close_attempts: dict[int, int] = {}
         self._lock = threading.Lock()
         self._popen: subprocess.Popen | None = None
@@ -661,6 +666,19 @@ class _CoreProcess:
         if transport is not None:
             _LIVE.discard(transport._task)
 
+    def _end_unasked(self) -> None:
+        """Without a loop, kill a core that got no request and outstayed the
+        bound: it has no provider cleanup to finish and nothing else ends it."""
+        if self.requested:
+            return
+        if self._unasked_until is None:
+            self._unasked_until = self._clock() + self._grace
+        elif self._clock() >= self._unasked_until:
+            try:
+                self.kill()
+            except OSError:
+                pass  # the core is reaped when it exits by itself
+
     def _await_exit(self, *, retry_stdin: bool = False) -> None:
         """Return once the core exited, unreaped on POSIX unless polled under the lock."""
         assert self._popen is not None
@@ -697,6 +715,7 @@ class _CoreProcess:
                 if self._loop.is_closed():
                     self._close_owned_pipes()
                     self._release_lifecycle()
+                    self._end_unasked()
         finally:
             self._drop_watch()
 
@@ -1428,6 +1447,8 @@ class CoreTransport(CheckStage):
                 self._session_negotiate(enabled)
             self._opening_hello = hello
         self._unsent = False  # before the write: one that raises may have delivered the request
+        assert self._process is not None
+        self._process.requested = True
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
             self.cancel()  # a cancel that came while the handshake finished

@@ -6,6 +6,7 @@ meets them, through the public entry.
 """
 
 import asyncio
+import json
 import os
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from unittest.mock import patch
 from _binaries import fake_core
 from _scenarios import install_sidecar, wait_until
 from agent_subprocess import Client, RunSettingError, SessionRequest, _core, _session_api
-from test_core_check import _EOF, _HELLO, _LINE, checked, frames_read, refusal
+from test_core_check import _EOF, _HELLO, _LINE, checked, core_is_gone, frames_read, frames_sent, refusal
 
 _BOUND = 15
 _REF = "chat-check"
@@ -28,7 +29,10 @@ def answer(**changes) -> dict:
     return checked(**{"id": _REF, **changes})
 
 
-class ChatCheckTest(unittest.IsolatedAsyncioTestCase):
+class ChatFixture(unittest.TestCase):
+    """A scripted core behind `Client.open_session`. Also for a test with a loop
+    of its own: an `IsolatedAsyncioTestCase` cannot undo its patches outside a run."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
@@ -55,12 +59,21 @@ class ChatCheckTest(unittest.IsolatedAsyncioTestCase):
             self.core.with_name(name).unlink(missing_ok=True)
         self.transports.clear()
 
-    def opening(self):
-        return Client().open_session(SessionRequest("codex", self.root, workspace_trusted=True))
+    def request(self, **settings) -> SessionRequest:
+        return SessionRequest(**{"provider": "codex", "cwd": self.root, "workspace_trusted": True, **settings})
+
+    def opening(self, request=None):
+        return Client().open_session(request or self.request())
 
     def frames(self) -> list:
         return frames_read(self.core.with_name(_OBSERVED))
 
+    def sent(self) -> list:
+        return frames_sent(self.core.with_name(_OBSERVED))
+
+
+
+class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
     async def ended(self):
         """The failed result on the event stream of a chat that did not open."""
         async with asyncio.timeout(_BOUND):
@@ -106,6 +119,23 @@ class ChatCheckTest(unittest.IsolatedAsyncioTestCase):
         result = await self.ended()
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
 
+    async def test_a_second_answer_that_is_already_there_writes_no_request(self):
+        """Both answers arrive in one write, before anything can be sent."""
+        both = (json.dumps(answer()["emit"]) + "\n") * 2
+        self.script(_LINE, {"stdout_hex": both.encode().hex()}, _EOF)
+        result = await self.ended()
+        self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
+        self.assertEqual(self.frames(), ["check"])
+        await self.nothing_stays()
+
+    async def test_a_refusal_with_a_second_answer_stays_the_refusal(self):
+        both = json.dumps(answer(refusal=refusal("setting"))["emit"]) + "\n" + json.dumps(answer()["emit"]) + "\n"
+        self.script(_LINE, {"stdout_hex": both.encode().hex()}, _EOF)
+        with self.assertRaisesRegex(RunSettingError, "Synthetic refusal."):
+            await self.opening()
+        self.assertEqual(self.frames(), ["check"])
+        await self.nothing_stays()
+
     async def test_a_late_answer_changes_nothing(self):
         self.script(_LINE, _EOF, answer())
         with patch.object(_core, "_SESSION_HANDSHAKE_SECONDS", 5.0):
@@ -137,6 +167,19 @@ class ChatCheckTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.frames(), ["check"])
                 await self.nothing_stays()
 
+    async def test_a_caller_cancelled_while_a_refusal_ends_the_core_waits_for_it(self):
+        self.script(_LINE, answer(refusal=refusal("setting")), {"sleep_ms": 60000})
+        self.watchdog = 1.0
+        opening = asyncio.create_task(self.opening())
+        self.assertTrue(await wait_until(lambda: self.transports and self.transports[0].answer, _BOUND))
+        for _ in range(2):
+            await asyncio.sleep(0.05)
+            opening.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            async with asyncio.timeout(_BOUND):
+                await opening
+        self.assertIsNotNone(self.transports[0]._process.returncode)
+
     async def test_a_refusal_does_not_wait_for_a_core_the_system_will_not_kill(self):
         self.script(_LINE, answer(refusal=refusal("setting")), {"sleep_ms": 8000})
         self.watchdog = 0.5
@@ -147,23 +190,30 @@ class ChatCheckTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.transports[0].closed(), _BOUND)
 
 
-class ChatLoopShutdownTest(unittest.TestCase):
+class ChatLoopShutdownTest(ChatFixture):
+    async def asked(self) -> asyncio.Task:
+        opening = asyncio.create_task(self.opening())
+        await wait_until((self.root / "asked").exists, _BOUND)
+        return opening
+
     def test_a_loop_that_closes_while_checking_ends_the_core(self):
-        case = ChatCheckTest("setUp")
-        case.setUp()
-        self.addCleanup(case.doCleanups)
-        case.script(_LINE, {"touch": "asked"}, _EOF)
-
-        async def abandon():
-            opening = asyncio.create_task(case.opening())
-            await wait_until((case.root / "asked").exists, _BOUND)
-            return opening
-
-        opening = asyncio.run(asyncio.wait_for(abandon(), _BOUND))
+        self.script(_LINE, {"touch": "asked"}, _EOF)
+        opening = asyncio.run(asyncio.wait_for(self.asked(), _BOUND))
         self.assertTrue(opening.cancelled())
-        transport, = case.transports
+        transport, = self.transports
         self.assertTrue(asyncio.run(wait_until(lambda: transport._process.returncode is not None, _BOUND)))
-        self.assertEqual(case.frames(), ["check"])
+        self.assertEqual(self.frames(), ["check"])
+
+    def test_a_loop_closed_hard_leaves_no_core_behind_that_got_no_request(self):
+        """The core ignores the end of its input, and nothing of the loop runs again."""
+        self.script(_LINE, {"touch": "asked"}, {"sleep_ms": 60000})
+        self.watchdog = 0.5
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(asyncio.wait_for(self.asked(), _BOUND))
+        loop.close()
+        transport, = self.transports
+        transport._process._thread.join(_BOUND)
+        core_is_gone(self, transport)
 
 
 if __name__ == "__main__":

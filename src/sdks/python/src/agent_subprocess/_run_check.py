@@ -43,24 +43,34 @@ def raise_refusal(answer: Checked | None) -> None:
 
 async def await_check(transport: "_core.CoreTransport", answered: Callable[[], Awaitable[object]]) -> Checked | None:
     """Wait with `answered` for the core's answer and raise what a refusal says
-    to raise. A caller cancelled meanwhile gets only its cancellation back,
-    once the operation has settled."""
+    to raise. A refused or cancelled caller gets that back only once the core
+    is gone."""
     try:
         await answered()
-    except asyncio.CancelledError:
-        transport.cancel()
-        # The transport settles on its own, within the watchdog.
-        settled = asyncio.ensure_future(transport.result())
-        while not settled.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(settled)
-        raise
-    try:
         raise_refusal(transport.answer)
-    except Exception:
-        await transport.let_go()
+    except (asyncio.CancelledError, Exception):
+        transport.cancel()  # changes nothing once the operation settled
+        await _outlast_core(transport)
         raise
     return transport.answer
+
+
+async def _outlast_core(transport: "_core.CoreTransport") -> None:
+    """Wait until the operation settled and its core is let go, however often
+    the caller is cancelled meanwhile; the cancellation is raised afterwards."""
+    async def gone() -> None:
+        await transport.result()
+        await transport.let_go()
+
+    waiting = asyncio.ensure_future(gone())
+    cancelled = False
+    while not waiting.done():
+        try:
+            await asyncio.shield(waiting)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def refusal_result(answer: Checked | None) -> RunError | None:
