@@ -304,10 +304,11 @@ pub(crate) fn system_root(platform: Platform) -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        // Windows expands this folder with the process environment: without
-        // SystemDrive it returns the unexpanded text. Codex then reads a fixed
-        // default that need not be the real folder, so nothing is assumed here.
-        crate::system::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+        // Screen the folder Codex reads: it asks Windows the same way, and the
+        // child gets the SystemDrive this answer is expanded with. When Windows
+        // gives no existing absolute folder, Codex falls back to a fixed default
+        // or a relative path, so the run is refused.
+        crate::system::platform::existing_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
             .filter(|p| p.is_absolute())
             .map(|p| p.join("OpenAI/Codex"))
             .ok_or_else(|| refusal(Provider::Codex, Refusal::SystemFolder))

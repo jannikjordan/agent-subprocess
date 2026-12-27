@@ -588,10 +588,11 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
     let environment =
         configured_run_environment(&crate::system::platform::environment(), request.provider)?;
     let home = crate::system::platform::home_directory().ok_or_else(invalid)?;
-    let system = screen::codex::system_root(crate::run::operation::check_platform()?)?;
+    // Only a Codex run has a system folder to screen, so only it can fail to find one.
+    let system: Option<std::path::PathBuf> = None;
     #[cfg(test)]
     let (environment, home, system) = FIXTURE
-        .try_with(|f| (f.environment.clone(), f.home.clone(), f.home.join("system")))
+        .try_with(|f| (f.environment.clone(), f.home.clone(), Some(f.home.join("system"))))
         .unwrap_or((environment, home, system));
     {
         let selected = match request.provider {
@@ -606,7 +607,10 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
             Provider::Codex => screen::codex::discover(
                 Path::new(&request.cwd),
                 &home,
-                &system,
+                &match system {
+                    Some(fixture) => fixture,
+                    None => screen::codex::system_root(crate::run::operation::check_platform()?)?,
+                },
                 environment.clone(),
                 screen::codex::Selection {
                     model: request.selection.model.as_deref(),

@@ -20,12 +20,14 @@ const CLAUDE_SKIP_CRITICAL_PATH_PROMPT: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSL
 const ENV_KEYS: [&str; 8] = [
     "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "TMPDIR", "USER",
 ];
-const WINDOWS_ENV_KEYS: [&str; 10] = [
+const WINDOWS_ENV_KEYS: [&str; 11] = [
     "APPDATA",
     "HOMEDRIVE",
     "HOMEPATH",
     "LOCALAPPDATA",
     "PROGRAMDATA",
+    // Codex resolves the folder of its system settings with it.
+    "SYSTEMDRIVE",
     "SYSTEMROOT",
     "TEMP",
     "TMP",
