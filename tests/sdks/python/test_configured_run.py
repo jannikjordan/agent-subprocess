@@ -225,22 +225,36 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
         self.assertIn("config/read", methods)
         self.assertNotIn("turn/start", methods)
         if os.name == "nt":
-            # The child resolves the folder of its system settings as the core does.
-            seen = [row["env"] for row in rows if "env" in row]
-            self.assertTrue(seen)
-            for environment in seen:
-                self.assertEqual(environment.get("SystemDrive"), os.environ["SystemDrive"])
+            self.assert_child_sees_the_drive_of_windows(rows)
+
+    def assert_child_sees_the_drive_of_windows(self, rows):
+        import ctypes
+
+        directory = ctypes.create_unicode_buffer(260)
+        self.assertTrue(ctypes.windll.kernel32.GetSystemWindowsDirectoryW(directory, len(directory)))
+        seen = [row["env"] for row in rows if "env" in row]
+        self.assertTrue(seen)
+        for environment in seen:
+            self.assertEqual(environment.get("SystemDrive"), Path(directory.value).drive)
 
     @unittest.skipUnless(os.name == "nt", "Windows resolves ProgramData with SystemDrive")
-    async def test_configured_codex_run_without_a_usable_system_drive_names_the_variable(self):
-        for drive in (None, "no-such-drive:"):
+    async def test_an_application_system_drive_never_reaches_a_child(self):
+        for drive in (None, os.environ.get("SystemDrive"), "elsewhere"):
+            with self.subTest(drive=drive):
+                _, rows = await self.codex_configured_run(system_drive=drive, permissions="prompt_only",
+                                                          workspace_trusted=False)
+                self.assert_child_sees_the_drive_of_windows(rows)
+
+    @unittest.skipUnless(os.name == "nt", "Windows resolves ProgramData with SystemDrive")
+    async def test_configured_codex_run_without_the_drive_of_windows_names_the_variable(self):
+        for drive in (None, "elsewhere"):
             with self.subTest(drive=drive):
                 result, rows = await self.codex_configured_run(system_drive=drive)
                 self.assertEqual(result.error.code, "unsupported_setting", result.error)
                 self.assertIn("SystemDrive environment variable", result.error.message)
                 self.assertEqual(rows, [])
 
-    async def codex_configured_run(self, **system_drive):
+    async def codex_configured_run(self, permissions="user_cli", workspace_trusted=True, **system_drive):
         """A configured Codex run on the real core against a fake CLI that trusts no workspace."""
         async with self.case_directory() as root:
             home = root / "home"
@@ -270,10 +284,15 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                                           "CODEX_HOME": str(profile), "APPDATA": str(home)}):
                 if system_drive:
                     os.environ.pop("SystemDrive", None)
-                    if system_drive["system_drive"]:
-                        os.environ["SystemDrive"] = system_drive["system_drive"]
+                    if (drive := system_drive["system_drive"]) is not None:
+                        # A wrong value names a place that has a ProgramData folder of its own.
+                        if drive == "elsewhere":
+                            (root / drive / "ProgramData").mkdir(parents=True, exist_ok=True)
+                            drive = str(root / drive)
+                        os.environ["SystemDrive"] = drive
                 result = await client.run(RunRequest(
-                    "codex", workspace, Prompt.text("Synthetic"), permissions="user_cli", workspace_trusted=True,
+                    "codex", workspace, Prompt.text("Synthetic"), permissions=permissions,
+                    workspace_trusted=workspace_trusted,
                 ))
             return result, observations(root)
 

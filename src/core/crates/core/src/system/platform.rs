@@ -19,6 +19,7 @@ use home::{Lookup, windows_home_text};
 #[cfg(windows)]
 pub(crate) use win32::{
     SecurityDescriptor, account_known_folder, existing_known_folder, handle_class, handle_info, known_folder, process_token,
+    system_drive,
     wide_path, wide_string,
 };
 

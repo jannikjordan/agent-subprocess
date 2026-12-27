@@ -37,7 +37,7 @@ _EXPECTED_FRAMES = tuple(f'method was "{method}", expected "account/rateLimits/r
                          for method in ("config/read", "getAuthStatus"))
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
-_KEPT_ENVIRONMENT = ("PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG")
+_KEPT_ENVIRONMENT = ("PATHEXT", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG")
 # The built fixtures, where the caller names them.
 _FIXTURES = ("AGENT_SUBPROCESS_CORE_PATH", "AGENT_SUBPROCESS_FAKE_CLI", "AGENT_SUBPROCESS_FAKE_CORE")
 
@@ -91,14 +91,15 @@ def _system_settings():
     claude = {"darwin": "/Library/Application Support/ClaudeCode",
               "win32": os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "ClaudeCode")}
     managed = Path(claude.get(sys.platform, "/etc/claude-code"))
-    if sys.platform != "win32":
-        yield codex / "config.toml"
+    if sys.platform == "win32":
+        codex = _program_data() / "OpenAI/Codex"
+    yield codex / "config.toml"
     yield managed / "managed-settings.json"
     yield from sorted((managed / "managed-settings.d").glob("*.json"))
 
 
 def _program_data() -> Path:
-    """The folder Windows names for system wide program data, asked as the core asks it."""
+    """The folder Windows names for system wide program data."""
     import ctypes
     from ctypes import wintypes
 
@@ -159,17 +160,9 @@ def synthetic_host():
                            CODEX_HOME=str(home / ".codex"), CLAUDE_CONFIG_DIR=str(home / ".claude"),
                            TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
         environment.update({name: os.environ[name] for name in _FIXTURES if name in os.environ})
-        if sys.platform == "win32":
-            # Windows expands its ProgramData folder, where Codex reads system settings, from this.
-            environment["SystemDrive"] = str(root)
-            (root / "ProgramData").mkdir()
         # Relative paths of a case resolve against the current directory, which must not be a checkout.
         with patch.dict(os.environ, environment, clear=True), chdir(workspace), _any_kernel(), \
                 patch.object(CoreTransport, "__init__", _tracked_start):
-            # The core reads Codex system settings from this folder, past any variable it gets.
-            if sys.platform == "win32" and not _program_data().resolve().is_relative_to(root):
-                raise RuntimeError("The recording needs Windows to name a ProgramData folder inside its test "
-                                   f"folder, where no Codex system settings are. It names {_program_data()}.")
             yield root, workspace, fake
 
 

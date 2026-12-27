@@ -28,7 +28,6 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE
 const PASSED: &[&str] = &[
     "TEMP",
     "TMP",
-    "SystemDrive",
     "windir",
     "ProgramData",
     "ProgramFiles",
