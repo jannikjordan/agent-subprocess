@@ -13,7 +13,7 @@ const PARTS: [(&str, &str); 2] = [
 ];
 
 /// A part asked for outside the profile; None for any other feature.
-pub(super) fn part_refusal(_ask: &Ask, name: &str) -> Option<Status> {
+pub(super) fn part_refusal(name: &str) -> Option<Status> {
     PARTS.iter().find(|(part, _)| *part == name).map(|&(part, message)| Status {
         reason: Some("unsupported_route".to_owned()),
         live_verified: Some(false),

@@ -112,7 +112,7 @@ pub(super) fn statuses(
 
 /// One registry feature; None where it does not belong to a run.
 fn feature(ask: &Ask, name: &'static str) -> Option<Status> {
-    if let Some(part) = app::part_refusal(ask, name) {
+    if let Some(part) = app::part_refusal(name) {
         return ask.query.selected.contains(&name).then_some(part);
     }
     if name == crate::run::run_usage::TURN_USAGE {

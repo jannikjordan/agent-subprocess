@@ -13,6 +13,7 @@ use crate::session::approval::check_policy;
 /// (code, message)
 pub(super) type Closed = (String, String);
 
+/// Features only a chat has. The last one does not shape a configured run.
 const INTERACTIVE_FEATURES: [&str; 11] = [
     "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt",
     "set_mode", "set_title", "usage", "approval_forwarding",
