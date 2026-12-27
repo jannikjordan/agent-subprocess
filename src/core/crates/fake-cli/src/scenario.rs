@@ -117,8 +117,31 @@ pub struct Opened<'a> {
     pub args: &'a [String],
 }
 
+/// The arguments after the program's own name, as a scripted binary reads them.
+pub fn arguments() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `open`, or end the process with exit code 2 and the reason under the name
+/// `program`. `unopened` runs first, with that reason.
+pub fn open_or_exit<'a>(
+    args: &'a [String],
+    usage: &str,
+    program: &str,
+    unopened: impl FnOnce(&str),
+) -> Opened<'a> {
+    open(args, usage).unwrap_or_else(|message| {
+        unopened(&message);
+        eprintln!("{program}: {message}");
+        process::exit(2);
+    })
+}
+
 /// Find and load the scenario named by the launcher arguments or the sidecar.
-pub fn open<'a>(args: &'a [String], usage: &str) -> Result<Opened<'a>, String> {
+fn open<'a>(args: &'a [String], usage: &str) -> Result<Opened<'a>, String> {
     let (path, args) = locate(args, usage)?;
     let scenario = load(&path)?;
     let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
