@@ -990,7 +990,7 @@ class FeatureTest(unittest.TestCase):
                 self.assertEqual(resumed.accept(dump(frame)).result.error.code, code)
 
     def test_a_configured_run_can_be_busy_without_a_resume(self):
-        hello = {**HELLO, "features": ["run_user_cli"]}
+        hello = HELLO
         for code in ("session_not_found", "session_busy"):
             with self.subTest(code=code):
                 frame = {"type": "finished", "result": {**RESULT, "status": "failed", "text": None,
@@ -1003,10 +1003,10 @@ class FeatureTest(unittest.TestCase):
                     self.assert_core_error(stream, frame)
         # Image and usage guard runs never reach the control route, which claims the ID.
         frame["result"]["error"]["code"] = "session_busy"
-        for field, bit in (("images", "image_input"), ("max_used_percent", "usage_headroom")):
+        for field in ("images", "max_used_percent"):
             with self.subTest(field=field):
                 stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted", field}))
-                stream.accept(dump({**HELLO, "features": ["run_user_cli", bit]}))
+                stream.accept(dump(HELLO))
                 self.assert_core_error(stream, frame)
 
 
