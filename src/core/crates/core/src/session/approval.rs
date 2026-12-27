@@ -662,7 +662,9 @@ pub(crate) fn check_policy(
         return Err(Failure::unsupported(POLICY_ELEVATED));
     }
     let os = platform.map_or("unknown", Platform::name);
-    if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
+    if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy))
+        || crate::base::hooks::evidence_off(provider, policy)
+    {
         return Err(Failure::unsupported(
             policy_unavailable(operation, provider, os, mode, retention, policy),
         ));
