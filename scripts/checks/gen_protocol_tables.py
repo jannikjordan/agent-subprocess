@@ -646,19 +646,10 @@ def render_rust(data: dict) -> str:
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
-    lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
-    lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
-    lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
     lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status")) for name, message in load(schema)[table].items()]
-    common = load("common")["$defs"]
-    codes = [*values(common["error_code"]), *values(common["run_error_code"]["anyOf"][1]), *values(common["configured_run_only_error_code"])]
-    for name, items in (("DISCOVERY_FEATURES", load("common")["x-discovery-features"]),
-                        ("AUTH_FEATURES", load("auth")["$defs"]["feature"]["enum"]),
-                        ("ERROR_CODES", values(common["error_code"])), ("RUN_ERROR_CODES", codes),
-                        ("APPROVAL_MODES", values(common["approval_mode"])),
-                        ("APP_TOOLS_NATIVE", load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"])):
-        lines.append(f"pub(crate) const {name}: &[&str] = {rust_strs(items)};")
-    lines.append(f"pub(crate) const NATIVE_WORKER: &str = {rust_str(native_tool_rules()['messages']['worker'])};")
+    common = load("common")
+    codes = [value for name in ("error_code", "run_error_code", "configured_run_only_error_code") for value in values(common["$defs"][name]["anyOf"][1] if name == "run_error_code" else common["$defs"][name])]
+    lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(items)};" for name, items in (("AUTH_PLANS", load("auth")["$defs"]["plan"]["enum"]), ("PERSISTENT_SESSION_COMMANDS", common["x-persistent-session-commands"]), ("APP_SERVER_RESERVED_NAMES", app_server_reserved_names()), ("DISCOVERY_FEATURES", common["x-discovery-features"]), ("AUTH_FEATURES", load("auth")["$defs"]["feature"]["enum"]), ("ERROR_CODES", values(common["$defs"]["error_code"])), ("RUN_ERROR_CODES", codes), ("APPROVAL_MODES", values(common["$defs"]["approval_mode"])), ("APP_TOOLS_NATIVE", load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"]))]
     for registry in ("app_tools_routes", "app_tools_session_routes",
                      "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
                      "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
@@ -687,7 +678,7 @@ def render_rust(data: dict) -> str:
         for row in native_tool_candidates()
     )
     lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
-    lines += [f"pub({'crate' if name == 'remedy' else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items() if name != "worker"]
+    lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]
     config = load("run")["x-approval-policy"]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]

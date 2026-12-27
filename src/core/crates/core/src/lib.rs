@@ -175,6 +175,32 @@ async fn run_inventory(request: InventoryFrame, writer: &Writer, stop: &Stop, st
     ));
 }
 
+/// Answer a leading `check` or `feature_status` frame and give the request that
+/// follows, or the exit code of a process that only asked.
+async fn first_request(writer: &Writer, frames: &mut mpsc::Receiver<Inbound>) -> Result<Inbound, i32> {
+    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    match first {
+        Inbound::Status(status) => {
+            // One question, then only the end of input. The answer is written first.
+            writer.answer(status.answer());
+            let ended = matches!(frames.recv().await, None | Some(Inbound::Eof));
+            writer.close();
+            Err(if ended { 0 } else { INVALID_FRAME_EXIT })
+        }
+        Inbound::Check(check) => {
+            writer.answer(check.answer());
+            // Then nothing, or the run or chat that was asked about.
+            let next = frames.recv().await.unwrap_or(Inbound::Eof);
+            // Anything else ends the core, after the answer it already gave.
+            if matches!(next, Inbound::Invalid) {
+                writer.close();
+            }
+            Ok(next)
+        }
+        other => Ok(other),
+    }
+}
+
 async fn dispatch(
     writer: &Writer,
     identity: &Mutex<Option<RunIdentity>>,
@@ -183,23 +209,10 @@ async fn dispatch(
     stop_handle: StopHandle,
     stop: Stop,
 ) -> i32 {
-    let mut first = frames.recv().await.unwrap_or(Inbound::Eof);
-    if let Inbound::Status(status) = first {
-        // One question, then only the end of input. The answer is written first.
-        writer.answer(status.answer());
-        let ended = matches!(frames.recv().await, None | Some(Inbound::Eof));
-        writer.close();
-        return if ended { 0 } else { INVALID_FRAME_EXIT };
-    }
-    if let Inbound::Check(check) = first {
-        writer.answer(check.answer());
-        // Then nothing, or the run or chat that was asked about.
-        first = frames.recv().await.unwrap_or(Inbound::Eof);
-        // Anything else ends the core, after the answer it already gave.
-        if matches!(first, Inbound::Invalid) {
-            writer.close();
-        }
-    }
+    let first = match first_request(writer, &mut frames).await {
+        Ok(first) => first,
+        Err(code) => return code,
+    };
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
     let first = match first {
