@@ -281,7 +281,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
     async def test_a_refused_mode_change_leaves_the_session_usable_and_sends_no_consent(self):
         script = Script()
-        script.steps.append(_READ)
+        script.steps.extend([_READ, _READ])  # the open request, then the mode change
         script.result("mode", error={
             "code": "permission_denied", "reason": "unrestricted_ack_required", "message": "Synthetic.",
         })
