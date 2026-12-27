@@ -8,7 +8,7 @@ import test_native_sessions as sessions
 from _binaries import fake_cli, needs_debug_core
 from _scenarios import observations, wait_for_path, write_scenario
 from agent_subprocess import (
-    ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished, _core, _protocol_tables, _run_rules,
+    ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished, _core,
 )
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input,
@@ -306,21 +306,19 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             task("task_notification", status="completed"),
         )
         script["version"] = "2.1.347 (Claude Code)"
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("claude", script, **hooks) as client:
-                async with await self.open(client, "claude", effort=None, session="ephemeral",
-                                           approval_policy="auto_deny") as session:
-                    events = session.events()
-                    await self.accepted(session.send("First"))
-                    request = await self.until(events, ApprovalRequest)
-                    self.assertIsNotNone(request.agent_id)
-                    await self.until(events, TurnFinished, outcome="completed")
-                    await self.written("refused")
-                    await self.accepted(session.close())
-                    async for event in events:
-                        self.assertNotIsInstance(event, ApprovalRequest)
+        async with self.client("claude", script, **hooks) as client:
+            async with await self.open(client, "claude", effort=None, session="ephemeral",
+                                       approval_policy="auto_deny") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                request = await self.until(events, ApprovalRequest)
+                self.assertIsNotNone(request.agent_id)
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.written("refused")
+                await self.accepted(session.close())
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
 
     @needs_debug_core
     async def test_claude_accepted_plan_ends_its_children_with_the_process(self):
@@ -424,13 +422,11 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             scenario["version"] = "2.1.347 (Claude Code)"
             return scenario
 
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", policy)
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
         outcomes = []
         for negotiated in ("agent_approvals", "absent"):
             (self.root / "decided").unlink(missing_ok=True)
-            with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)), \
-                    patch.object(_core, "AGENT_APPROVALS_FEATURE", negotiated):
+            with patch.object(_core, "AGENT_APPROVALS_FEATURE", negotiated):
                 async with self.client("claude", script(), **hooks) as client:
                     async with await self.open(client, "claude", effort=None, session="ephemeral",
                                                approval_policy=policy) as session:
@@ -670,18 +666,16 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *self.codex_end(child_turn("started"), *self.child_asks(decision="decline")),
         )
         script["version"] = "codex-cli 0.177.10"
-        row = ("interactive", "codex", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("codex", script, **hooks) as client:
-                async with await self.open(client, "codex", effort="low", session="ephemeral",
-                                           approval_policy="auto_deny") as session:
-                    events = session.events()
-                    await self.accepted(session.send("First"))
-                    await self.until(events, SessionNotice, reason="unsupported_request",
-                                     method="item/commandExecution/requestApproval")
-                    await self.until(events, TurnFinished, outcome="completed")
-                    await self.ended(session, events)
+        async with self.client("codex", script, **hooks) as client:
+            async with await self.open(client, "codex", effort="low", session="ephemeral",
+                                       approval_policy="auto_deny") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, SessionNotice, reason="unsupported_request",
+                                 method="item/commandExecution/requestApproval")
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
 
     @needs_debug_core
     async def test_codex_full_access_child_that_is_named_after_its_request_fails(self):
@@ -1242,20 +1236,18 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *claude_child_approval("old", **DENIAL), native("claude.result", uuid=SECOND_RESULT),
         )
         script["version"] = "2.1.347 (Claude Code)"
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("claude", script, **hooks) as client:
-                session, events = await self.claude_session(
-                    client, effort=None, session="ephemeral", approval_policy="auto_deny")
-                async with session:
-                    await self.until(events, TurnFinished, outcome="completed")
-                    await self.accepted(session.send("Second"))
-                    async for event in events:
-                        self.assertNotIsInstance(event, ApprovalRequest)
-                        if isinstance(event, TurnFinished):
-                            break
-                    await self.ended(session, events)
+        async with self.client("claude", script, **hooks) as client:
+            session, events = await self.claude_session(
+                client, effort=None, session="ephemeral", approval_policy="auto_deny")
+            async with session:
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.accepted(session.send("Second"))
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
+                    if isinstance(event, TurnFinished):
+                        break
+                await self.ended(session, events)
 
     async def stop_unplaced_child(self, *before, **after):
         """A known agent whose start names no user turn, and a stop that it ignores."""
@@ -1419,14 +1411,12 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def policy_session(self, script, policy):
         """A Claude session whose driver decides by an automatic policy."""
         script["version"] = "2.1.347 (Claude Code)"
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", policy)
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("claude", script, **hooks) as client:
-                session, events = await self.claude_session(
-                    client, effort=None, session="ephemeral", approval_policy=policy)
-                async with session:
-                    yield session, events
+        async with self.client("claude", script, **hooks) as client:
+            session, events = await self.claude_session(
+                client, effort=None, session="ephemeral", approval_policy=policy)
+            async with session:
+                yield session, events
 
     async def still_waiting(self, events, kind, seconds):
         """The next event of a kind, which must not come within `seconds`.

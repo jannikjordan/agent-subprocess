@@ -16,7 +16,7 @@ from agent_subprocess import (
     SessionError, SessionNotice, SessionRequest, SessionState, TitleChanged, TurnFinished, TurnStarted,
 )
 from agent_subprocess._session_queue import SessionQueue
-from agent_subprocess import _protocol_tables, _run_rules
+from agent_subprocess import _protocol_tables
 from test_conformance import HOOK_PREFIX, _CaseMixin, confined_environment
 
 ELEVATED_MODES = ("auto_review", "full_access")
@@ -341,16 +341,14 @@ class NativeSessionTest(NativeSessionCase):
                 for name in ("approval-effect", "policy-finished"):
                     (self.root / name).unlink(missing_ok=True)
                 scenario = self.policy_scenario(provider, automatic, codex_choices)
-                row = ("interactive", provider, _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
                 hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-                with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-                    async with self.client(provider, scenario, **hooks) as client:
-                        async with await self.open(
-                            client, provider, effort="low" if provider == "codex" else None,
-                            approval_mode="ask", session="ephemeral",
-                            approval_policy="auto_deny" if automatic else None,
-                        ) as session:
-                            await self.check_policy_turns(session, provider, automatic, codex_choices)
+                async with self.client(provider, scenario, **hooks) as client:
+                    async with await self.open(
+                        client, provider, effort="low" if provider == "codex" else None,
+                        approval_mode="ask", session="ephemeral",
+                        approval_policy="auto_deny" if automatic else None,
+                    ) as session:
+                        await self.check_policy_turns(session, provider, automatic, codex_choices)
 
     async def check_policy_turns(self, session, provider, automatic, codex_choices):
         events = session.events()
