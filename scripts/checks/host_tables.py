@@ -35,13 +35,22 @@ def _addresses(load) -> tuple[dict, dict]:
     )
 
 
+def _install_sources(load, pointer) -> dict:
+    """The setup page and installer scripts of each provider, each URL defined once."""
+    schema = load("install-cli")
+    return {
+        provider: {name: pointer(schema, node["$ref"][1:])["const"] for name, node in entry.items()}
+        for provider, entry in schema["x-install-sources"].items()
+    }
+
+
 def python_lines(load, pointer) -> list[str]:
     """What an SDK needs before a core runs, or after it died, and to check an installer answer."""
     terminal = load("auth")["x-auth-caller-terminal"]
     hints = {(provider, method): hint for provider, method, hint in _timeout_hints(load, pointer)}
     sources = {
         name: ((entry["unix"], entry["windows"]), entry["setup"])
-        for name, entry in load("install-cli")["x-install-sources"].items()
+        for name, entry in _install_sources(load, pointer).items()
     }
     routes = ", ".join(repr(tuple(route)) for route in terminal["routes"])
     browser, device = _addresses(load)
@@ -76,7 +85,7 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
         f"pub(crate) const AUTH_DEVICE_URL: &str = {rust_str(device['url'])};",
         f"pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = ({device['code_min']}, {device['code_max']});",
     ]
-    for name, entry in load("install-cli")["x-install-sources"].items():
+    for name, entry in _install_sources(load, pointer).items():
         lines += [
             f"pub(crate) const INSTALL_{name.upper()}_{key.upper()}: &str = {rust_str(value)};"
             for key, value in entry.items()

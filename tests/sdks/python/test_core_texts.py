@@ -116,11 +116,16 @@ class CoreTextTests(TestCase):
     def test_installer_sources_and_codes_are_those_of_the_schemas(self):
         install = _schema("install-cli")
         self.assertEqual(_install._SOURCES, tables.INSTALL_SOURCES)
-        # The frame constraint of a source and a setup page lists the same addresses.
+        # The frame constraints of a source and a setup page name the same definitions.
         sources = {source for pair, _ in tables.INSTALL_SOURCES.values() for source in pair}
         definitions = install["$defs"]
-        self.assertEqual(set(definitions["availability"]["properties"]["source"]["enum"]), sources | {None})
-        self.assertEqual(set(definitions["setup_url"]["enum"]),
+
+        def named(node):
+            return {definitions[choice["$ref"].rsplit("/", 1)[1]]["const"]
+                    for choice in node["anyOf"] if "$ref" in choice}
+
+        self.assertEqual(named(definitions["availability"]["properties"]["source"]), sources)
+        self.assertEqual(named(definitions["setup_url"]),
                          {setup for _, setup in tables.INSTALL_SOURCES.values()})
         self.assertEqual(set(_install._REASONS), set(definitions["reason"]["enum"]))
         error = definitions["result"]["properties"]["error"]["properties"]
