@@ -9,6 +9,7 @@ use crate::rules::run_rules::table;
 
 const EPHEMERAL: &str = "interactive_ephemeral";
 const PERMISSION_MODES_BIT: &str = "interactive_permission_modes";
+
 /// The profile, controls and approval policies of a chat.
 pub(super) fn selection(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     if selected.profile != "user_cli" {

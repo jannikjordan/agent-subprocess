@@ -589,7 +589,8 @@
           }
         },
         "model_catalog_error": {"$ref": "#/$defs/run_error"},
-        "status_answers": {"$ref": "status.schema.json#/$defs/status_answers"}, "feature_checks": {
+        "status_answers": {"$ref": "status.schema.json#/$defs/status_answers"},
+        "feature_checks": {
           "description": "Privacy-safe facts from separate run and interactive candidate selections. No extra executable paths or raw output.",
           "type": "object",
           "properties": {
