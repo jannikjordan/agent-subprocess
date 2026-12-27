@@ -444,6 +444,43 @@ mod tests {
         }
     }
 
+    /// Whether the delivered default chat answers call `interactive` available.
+    fn chat_offered(entries: &mut [Value]) -> bool {
+        let features = json!(crate::wire::protocol::FEATURES);
+        let platform = platform::current().unwrap();
+        crate::rules::status::delivery::attach(entries, &features, Some("interactive"), platform);
+        let delivered = &entries[0]["status_answers"];
+        let key = json!(["interactive", "user_cli", null, false, "ask"]);
+        let queries = delivered["queries"].as_array().unwrap();
+        let numbers = &queries.iter().find(|query| query[0] == key).unwrap()[1];
+        let mut rows = numbers
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|number| &delivered["answers"][number.as_u64().unwrap() as usize]);
+        rows.find(|row| row["name"] == "interactive").unwrap()["available"] == true
+    }
+
+    #[tokio::test]
+    async fn a_failed_settlement_closes_chats() {
+        crate::system::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.352 (Claude Code)", &[]);
+        let executable = [binary.to_str().unwrap().to_owned()];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for failed in [false, true] {
+            let (_handle, stop) = crate::system::process::stop_channel();
+            let info = provider_info_for(Provider::Claude, Some(&executable), false, Some("interactive"), &stop, deadline).await;
+            let mut entries = finish_inventory(vec![info], &stop, failed.then(Failure::timeout), None);
+            let chat = entries[0]["feature_checks"]["interactive"].clone();
+            assert_eq!(chat["compatible"], !failed, "{chat}");
+            if failed {
+                assert_eq!(chat["problem"], Failure::timeout().message);
+            }
+            assert_eq!(chat_offered(&mut entries), !failed, "{chat}");
+        }
+    }
+
     #[tokio::test]
     async fn unknown_inventory_status_omits_auth_source_and_plan() {
         crate::system::process::start_test_spawner();

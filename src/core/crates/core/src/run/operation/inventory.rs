@@ -299,6 +299,11 @@ pub fn finish_inventory(
                     info.model_catalog_error = Some(failure.clone());
                 }
                 info.model_aliases = false;
+                // The probes of chats ran before the failure, so their success no longer holds.
+                if let Some(chat) = info.feature_checks.as_mut().and_then(|checks| checks.get_mut("interactive")) {
+                    chat["compatible"] = json!(false);
+                    chat["problem"] = json!(failure.message);
+                }
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
