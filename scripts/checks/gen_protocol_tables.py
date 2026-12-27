@@ -180,7 +180,7 @@ def tables() -> dict:
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
     for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits"):
         result[name.upper()] = runner[name]
-    result["RUN_MODE"] = run_mode()
+    result["CHECK_RUN_SETTINGS"], result["RUN_MODE"] = tuple(load("check")["$defs"]["selection"]["properties"]), run_mode()
     return result
 
 
