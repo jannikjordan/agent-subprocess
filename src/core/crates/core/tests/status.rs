@@ -210,6 +210,8 @@ fn listed(root: &TempDir, operation: &str, answers: Option<Value>) -> (Value, Ve
     core.send(&frame);
     let finished = frame_of(&core);
     core.close_stdin();
+    // A caller reuses the root, and Windows refuses to replace a CLI that still runs.
+    assert_eq!(exit_code(&mut core), Some(0));
     (features, finished["providers"].as_array().unwrap().clone())
 }
 
