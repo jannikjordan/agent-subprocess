@@ -14,6 +14,13 @@ _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _DIRECTORY = 0x10
 _REPARSE = 0x400
 _SHARE_READ = 1
+# Held folders let other programs write into them: without this, a rename into a
+# folder fails while an image below it is read. They stay safe to walk:
+# - No handle shares delete, so no held folder or file can be renamed, removed or replaced.
+# - A folder whose child is open is not empty, so it cannot become a reparse point.
+# - Before that, an emptied folder can become a junction, but Windows refuses to
+#   open a child relative to it.
+_SHARE_FOLDER = _SHARE_READ | 2  # FILE_SHARE_WRITE
 _SYNC = 0x100000
 _READ_ATTRIBUTES = 0x80
 _READ_DATA = 1
@@ -91,7 +98,7 @@ def read_image_path(path: Path) -> bytes:
     directory_access = _TRAVERSE | _READ_ATTRIBUTES | _SYNC
     file_access = _READ_DATA | _READ_ATTRIBUTES | _SYNC
     with ExitStack() as stack:
-        root = create(path.anchor, directory_access, _SHARE_READ, None, 3,
+        root = create(path.anchor, directory_access, _SHARE_FOLDER, None, 3,
                       _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT, None)
         if root == _INVALID_HANDLE:
             raise OSError()
@@ -116,7 +123,8 @@ def read_image_path(path: Path) -> bytes:
             options = _OPEN_REPARSE_POINT | 0x20 | (1 if directory else 0x40)
             access = directory_access if directory else file_access
             if relative_open(ctypes.byref(handle), access, ctypes.byref(address), ctypes.byref(status),
-                             None, 0, _SHARE_READ, 1, options, None, 0) != 0:
+                             None, 0, _SHARE_FOLDER if directory else _SHARE_READ, 1, options,
+                             None, 0) != 0:
                 if handle.value:
                     close(handle)
                 raise OSError()
