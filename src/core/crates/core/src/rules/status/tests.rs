@@ -6,6 +6,7 @@
 //! probed, so each host asks those of its own system. Chats and the form without
 //! an operation are counted, not asked.
 
+mod agreement;
 mod facts_cases;
 mod inventories;
 
@@ -30,6 +31,11 @@ const FIELDS: [&str; 10] = [
 fn rules(name: &str) -> Value {
     let path = format!("{}/../../../../tests/conformance/rules/{name}", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// A folder that is absolute on this system.
+fn workspace() -> &'static str {
+    if cfg!(windows) { "C:\\workspace" } else { "/workspace" }
 }
 
 struct Recording {

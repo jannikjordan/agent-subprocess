@@ -35,6 +35,7 @@
     "model_catalog",
     "codex_model_aliases",
     "settings_check",
+    "feature_status",
     "policy_decision"
   ],
   "debug": [
@@ -72,6 +73,7 @@
     "model_catalog",
     "codex_model_aliases",
     "settings_check",
+    "feature_status",
     "policy_decision",
     "x_test_interactive",
     "x_test_interactive_control"

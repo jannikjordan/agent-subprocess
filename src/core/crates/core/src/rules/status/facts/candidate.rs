@@ -1,7 +1,7 @@
 //! The facts of the candidate that `list_providers` checked for runs or chats.
 
 use super::{MAX_ITEMS, list, object, optional_member, optional_text, problems, text, texts};
-use crate::install::compat::is_release;
+use crate::install::compat::is_release_triplet;
 use crate::providers::claude_session::app_tools::{MULTI_SERVER, SYSTEM_PROMPT};
 use crate::rules::run_rules::table;
 use serde_json::{Map, Value};
@@ -89,7 +89,7 @@ fn app(facts: &Map<String, Value>) -> Option<Vec<(&'static str, AppProfile)>> {
         let part = object(part, &["problem", "minimum_version"])?;
         let problem = optional_text(part.get("problem")?)?;
         let minimum_version = optional_text(part.get("minimum_version")?)?;
-        let versioned = minimum_version.as_deref().map(is_release);
+        let versioned = minimum_version.as_deref().map(is_release_triplet);
         if versioned == Some(false) || versioned.is_none() && problem.is_none() {
             return None;
         }
@@ -130,7 +130,7 @@ pub(super) fn interactive(value: &Value, entry: &Entry) -> Option<()> {
     let source = facts.get("source")?.as_str()?;
     if !matches!(source, "base" | "fallback")
         || source == "base" && shared.version.as_deref() != entry.version
-        || !is_release(facts.get("minimum_version")?.as_str()?)
+        || !is_release_triplet(facts.get("minimum_version")?.as_str()?)
     {
         return None;
     }

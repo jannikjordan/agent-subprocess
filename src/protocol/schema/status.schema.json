@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/status.schema.json",
+  "title": "status",
+  "description": "Core to SDK, the answer to a feature_status frame: every feature of the question in the order an application shows it. refusal is set, and features empty, for native tools no request can name.",
+  "type": "object",
+  "required": ["type", "id", "refusal", "features"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "status"},
+    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "refusal": {
+      "type": ["object", "null"],
+      "required": ["raise_as", "code", "message", "reason", "tool", "remedy"],
+      "additionalProperties": false,
+      "properties": {
+        "raise_as": {"const": "setting"},
+        "code": {"$ref": "common.schema.json#/$defs/run_error_code"},
+        "message": {"type": "string"},
+        "reason": {"type": ["string", "null"]},
+        "tool": {"type": ["string", "null"]},
+        "remedy": {"type": ["string", "null"]}
+      }
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "available", "code", "message", "minimum_version", "deferred_checks", "reason", "remedy", "live_verified", "eligible_native_tools"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string"},
+          "available": {"type": "boolean"},
+          "code": {"type": ["string", "null"]},
+          "message": {"type": ["string", "null"]},
+          "minimum_version": {"type": ["string", "null"]},
+          "deferred_checks": {"type": "array", "items": {"type": "string"}},
+          "reason": {"type": ["string", "null"]},
+          "remedy": {"type": ["string", "null"]},
+          "live_verified": {"type": ["boolean", "null"]},
+          "eligible_native_tools": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

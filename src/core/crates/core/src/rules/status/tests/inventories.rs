@@ -5,6 +5,7 @@ use crate::rules::evidence::schema_fake_cli;
 use crate::system::process::stop_channel;
 use crate::wire::protocol::{FEATURES, Inbound, parse_frame};
 use serde_json::{Map, Value, json};
+use std::sync::OnceLock;
 use tokio::time::Instant;
 
 pub(super) const HAND_BUILT_QUERIES: usize = 1466;
@@ -135,8 +136,14 @@ async fn inventory(frame: &Value) -> Vec<Value> {
     crate::run::operation::finish_inventory(entries, &stop, None, installers)
 }
 
-/// The facts of every probed inventory, keyed as the recording names it.
-pub(super) fn probe(cases: &Value) -> Vec<(String, Asked)> {
+/// The facts of every probed inventory, keyed as the recording names it. The
+/// tests that need them share one probe.
+pub(super) fn probe(cases: &Value) -> &'static [(String, Asked)] {
+    static PROBED: OnceLock<Vec<(String, Asked)>> = OnceLock::new();
+    PROBED.get_or_init(|| probe_all(cases))
+}
+
+fn probe_all(cases: &Value) -> Vec<(String, Asked)> {
     crate::system::process::start_test_spawner();
     let root = crate::system::platform::TemporaryDirectory::for_test();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
