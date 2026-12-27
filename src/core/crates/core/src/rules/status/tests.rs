@@ -9,12 +9,14 @@
 mod agreement;
 mod facts_cases;
 mod inventories;
+mod stricter;
 
 use super::facts::Facts;
 use crate::system::platform::{self, Platform};
 use crate::wire::protocol::{Inbound, parse_frame};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 const SYSTEMS: [(&str, Platform); 3] = [
     ("darwin", Platform::Darwin),
@@ -142,7 +144,13 @@ impl Asked {
             return None;
         };
         frame.platform = platform;
-        Some(recorded_form(&frame.answer()))
+        let answer = frame.answer();
+        static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+            let registry = fake_cli::schemas::registry().unwrap();
+            fake_cli::schemas::validator(&registry, "status.schema.json").unwrap()
+        });
+        assert!(SCHEMA.is_valid(&answer), "{answer}");
+        Some(recorded_form(&answer))
     }
 }
 
@@ -155,8 +163,13 @@ fn recorded_form(frame: &Value) -> Value {
             .map(|status| FIELDS.iter().map(|&field| status[field].clone()).collect::<Value>())
             .collect();
     }
+    // The exception an SDK raises for this way of refusing.
+    let class = match refusal["raise_as"].as_str() {
+        Some("setting") => "RunSettingError",
+        _ => "another exception",
+    };
     json!([
-        "raise", "RunSettingError", refusal["code"], refusal["message"], refusal["reason"],
+        "raise", class, refusal["code"], refusal["message"], refusal["reason"],
         refusal["tool"], refusal["remedy"],
     ])
 }

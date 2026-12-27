@@ -102,11 +102,7 @@ fn gui(facts: &Facts) -> Status {
         };
     };
     let reason = reason.as_deref();
-    let code = reason.map(|reason| match reason {
-        "desktop_unavailable" => "auth_terminal_required",
-        "unsupported_provider" => "unsupported_setting",
-        other => other,
-    });
+    let code = reason.map(host_auth::gui_failure_code);
     Status {
         name: GUI,
         available: reason.is_none(),

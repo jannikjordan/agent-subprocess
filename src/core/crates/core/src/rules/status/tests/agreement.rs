@@ -2,7 +2,7 @@
 //! Status may refuse more, from what the inventory found about a candidate,
 //! which `check` does not know and the start of a run asks again.
 
-use super::{inventories, rules, workspace};
+use super::{Asked, facts_cases, inventories, rules, workspace};
 use crate::system::platform;
 use crate::wire::protocol::{Inbound, parse_frame};
 use serde_json::{Value, json};
@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 fn setting(name: &str) -> Option<Value> {
     Some(match name {
         "text" | "timeout" => json!({}),
-        "workspace_read" | "user_cli" => json!({"permissions": name, "workspace_trusted": true}),
+        "workspace_read" => json!({"permissions": name}),
+        "user_cli" => json!({"permissions": name, "workspace_trusted": true}),
         "output_schema" | "reports" => json!({name: {"$present": true}}),
         "answer_deltas" => json!({"answer_deltas": true}),
         "persistent" => json!({"session": "persistent", "workspace_trusted": true}),
@@ -55,66 +56,152 @@ fn checked(provider: &str, query: &Value, asked: &Value) -> Option<String> {
     refusal["message"].as_str().map(str::to_owned)
 }
 
-/// (name, query selectors, check settings) of every single setting.
-fn questions(cases: &Value) -> Vec<(String, Value, Value)> {
+/// (names, status selectors, check settings) of every single setting, every
+/// pair of them and every app_tools question.
+fn questions(cases: &Value) -> Vec<(Vec<String>, Value, Value)> {
     let grid = &cases["queries"]["operation"];
+    let names: Vec<&str> = cases["queries"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(cases["queries"]["tools"].as_array().unwrap())
+        .map(|name| name.as_str().unwrap())
+        .collect();
     let mut questions = Vec::new();
     for permissions in ["prompt_only", "workspace_read", "user_cli"] {
-        for (session, resume) in [(Value::Null, false), (json!("persistent"), false), (json!("persistent"), true)] {
-            let query = json!({"operation": "run", "permissions": permissions, "session": session, "resume": resume});
-            for name in cases["queries"]["features"].as_array().unwrap() {
-                let name = name.as_str().unwrap();
-                if let Some(settings) = setting(name) {
-                    // A configured run has one profile; no run carries both.
-                    if permissions == "user_cli" && name == "workspace_read" {
-                        continue;
+        for base in bases(permissions) {
+            // A configured run has one profile; no run carries both.
+            let settings: Vec<_> = names
+                .iter()
+                .filter(|name| permissions != "user_cli" || **name != "workspace_read")
+                .filter_map(|&name| Some((name, setting(name)?)))
+                .collect();
+            for (index, (first, one)) in settings.iter().enumerate() {
+                questions.push(question(&base, &[first], one.clone()));
+                for (second, other) in &settings[index + 1..] {
+                    if let Some(both) = merged(one, other) {
+                        questions.push(question(&base, &[first, second], both));
                     }
-                    let mut query = query.clone();
-                    query["selected"] = json!([name]);
-                    questions.push((name.to_owned(), query, settings));
                 }
-            }
-            for tool in cases["queries"]["tools"].as_array().unwrap() {
-                let mut query = query.clone();
-                query["native_tools"] = json!([tool]);
-                let mut settings = json!({"native_tools": {"$tuple": [tool]}});
-                if tool == "image_generation" {
-                    settings["artifact_dir"] = json!(workspace());
-                }
-                questions.push((tool.as_str().unwrap().to_owned(), query, settings));
             }
         }
     }
-    assert_eq!(grid["permissions"].as_array().unwrap().len(), 4, "app_tools has one entry of its own");
+    questions.extend(app_questions());
+    assert_eq!(grid["permissions"].as_array().unwrap().len(), 4);
     questions
+}
+
+/// The status query of one permission with each retention.
+fn bases(permissions: &str) -> impl Iterator<Item = Value> {
+    [(Value::Null, false), (json!("persistent"), false), (json!("persistent"), true)]
+        .into_iter()
+        .map(move |(session, resume)| {
+            json!({"operation": "run", "permissions": permissions, "session": session, "resume": resume})
+        })
+}
+
+fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Value, Value) {
+    let mut query = base.clone();
+    let (tools, selected): (Vec<&str>, Vec<&str>) =
+        names.iter().partition(|name| matches!(**name, "web_search" | "image_generation"));
+    query["selected"] = json!(selected);
+    query["native_tools"] = json!(tools);
+    (names.iter().map(|&name| name.to_owned()).collect(), query, settings)
+}
+
+/// Both settings in one run; None where one member would need two values.
+fn merged(one: &Value, other: &Value) -> Option<Value> {
+    let mut both = one.as_object().unwrap().clone();
+    for (name, value) in other.as_object().unwrap() {
+        match both.get_mut(name) {
+            None => {
+                both.insert(name.clone(), value.clone());
+            }
+            Some(found) if found == value => {}
+            Some(found) if name == "native_tools" => {
+                let tools = value["$tuple"].as_array().unwrap().clone();
+                found["$tuple"].as_array_mut().unwrap().extend(tools);
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(Value::Object(both))
+}
+
+/// The profile alone and with each of its parts, on every retention.
+fn app_questions() -> Vec<(Vec<String>, Value, Value)> {
+    let server = json!({"$app": {
+        "command": workspace(), "args": {"$tuple": []}, "allowed_tools": {"$tuple": ["ping"]},
+        "native_tools": {"$tuple": []},
+    }});
+    let single = json!({"permissions": "app_tools", "app_tools": server});
+    let several = json!({"permissions": "app_tools", "app_tools": {"$servers": {
+        "servers": {"$pairs": [["one", server], ["two", server]]}, "native_tools": {"$tuple": []},
+    }}});
+    let prompted = json!({"permissions": "app_tools", "app_tools": server, "system_prompt": "Synthetic."});
+    let mut questions = Vec::new();
+    for base in bases("app_tools") {
+        for (names, settings) in [
+            (vec![], &single),
+            (vec!["app_tools_multi_server"], &several),
+            (vec!["app_tools_system_prompt"], &prompted),
+        ] {
+            let (_, query, _) = question(&base, &names, Value::Null);
+            let names = ["app_tools"].into_iter().chain(names).map(str::to_owned).collect();
+            questions.push((names, query, settings.clone()));
+        }
+    }
+    questions
+}
+
+/// The probed inventories of runs, then the changed facts of `cases.json`, which
+/// contradict one another in every way the core still reads.
+fn inventories_to_ask(cases: &Value) -> Vec<(String, String, Asked, bool)> {
+    let mut found = Vec::new();
+    for (key, asked) in inventories::probe(cases) {
+        if let Some((provider, variant)) = key.strip_suffix("/run").and_then(|key| key.split_once('/')) {
+            found.push((key.clone(), provider.to_owned(), asked.clone(), variant == "current"));
+        }
+    }
+    for (name, asked) in facts_cases::readable_runs(cases) {
+        let provider = asked.entry["provider"].as_str().unwrap().to_owned();
+        found.push((name, provider, asked, false));
+    }
+    found
 }
 
 #[test]
 fn status_never_calls_available_what_check_refuses() {
     let cases = rules("cases.json");
     let platform = platform::current().unwrap();
+    let questions = questions(&cases);
     let mut promised = Vec::new();
     let mut stricter: BTreeMap<String, usize> = BTreeMap::new();
     let (mut agreed, mut narrower) = (0, 0);
-    for (key, asked) in inventories::probe(&cases) {
-        let Some((provider, variant)) = key.strip_suffix("/run").and_then(|key| key.split_once('/')) else {
-            continue;
-        };
-        for (name, query, settings) in questions(&cases) {
-            let rows = asked.ask(&query, platform).unwrap();
-            let row = rows.as_array().unwrap().iter().find(|row| row[0] == name.as_str()).unwrap();
-            match (row[1].as_bool().unwrap(), checked(provider, &query, &settings)) {
-                (true, Some(refusal)) => promised.push(format!("{key} {name} {query}: {refusal}")),
-                (false, None) if variant == "current" => {
-                    *stricter.entry(format!("{key} {name}: {}", row[3])).or_default() += 1;
+    for (key, provider, asked, current) in inventories_to_ask(&cases) {
+        for (names, query, settings) in &questions {
+            let rows = asked.ask(query, platform).unwrap();
+            let refusal = checked(&provider, query, settings);
+            // A selection is offered only where every selected row is open. The
+            // rows of `text` and `timeout` do not judge the other names.
+            let closed: Vec<&Value> = names
+                .iter()
+                .filter_map(|name| rows.as_array().unwrap().iter().find(|row| row[0] == name.as_str()))
+                .filter(|row| row[1] == false)
+                .collect();
+            match (closed.first(), &refusal) {
+                (None, Some(refusal)) => promised.push(format!("{key} {names:?} {query}: {refusal}")),
+                (Some(row), None) if current && names.len() == 1 => {
+                    *stricter.entry(format!("{key} {names:?}: {}", row[3])).or_default() += 1;
                 }
-                (false, None) => narrower += 1,
+                (Some(_), None) => narrower += 1,
                 _ => agreed += 1,
             }
         }
     }
     eprintln!("agreed {agreed}, narrower from the candidate's facts {narrower}");
-    assert_eq!(promised, [""; 0], "check refuses what status offers");
+    let shown: Vec<_> = promised.iter().take(8).collect();
+    assert!(promised.is_empty(), "check refuses what status offers, {}: {shown:#?}", promised.len());
     // With a current CLI and every report, the two decide alike.
     assert_eq!(stricter, BTreeMap::new());
 }

@@ -1,8 +1,10 @@
 //! The app_tools profile: one entry, and a part only where a query selects it.
 
 use super::{Ask, Status};
+use crate::base::failure::Failure;
+use crate::install::compat::release_triplet;
 use crate::providers::Provider;
-use crate::providers::claude_session::app_tools::{MULTI_SERVER, SYSTEM_PROMPT};
+use crate::providers::claude_session::app_tools::{MULTI_SERVER, Needs, Route, SYSTEM_PROMPT, minimum};
 use crate::rules::run_rules::table;
 
 const PROFILE: &str = "app_tools";
@@ -53,9 +55,37 @@ fn problem(ask: &Ask, name: &'static str) -> (Option<String>, &'static str, Opti
         let text = table::STATUS_APP_INVENTORY.replace("{operation}", "run");
         (Some(text), "missing_inventory", minimum)
     } else {
-        let reason = if minimum.is_some() { "candidate" } else { "unqualified_platform" };
-        (problem, reason, minimum)
+        match (floor(ask, name), minimum) {
+            (Ok(floor), Some(claimed)) if release_triplet(&claimed) >= Some(floor) => {
+                (problem, "candidate", Some(claimed))
+            }
+            // The facts claim what a run of this platform would refuse.
+            (Err(failure), Some(_)) => (Some(failure.message), "unqualified_platform", None),
+            (Ok(_), Some(_)) => (Some(table::STATUS_APP_INVENTORY.replace("{operation}", "run")), "missing_inventory", None),
+            (_, None) => (problem, "unqualified_platform", None),
+        }
     }
+}
+
+/// The lowest version the run accepts for one part, over the machines of this system.
+fn floor(ask: &Ask, name: &str) -> Result<[u32; 3], Failure> {
+    let needs = Needs {
+        route: Route::Run,
+        named: name == MULTI_SERVER,
+        system_prompt: name == SYSTEM_PROMPT,
+    };
+    let os = ask.platform.name();
+    let run = |machine| minimum(ask.facts.provider, ask.platform, machine, needs);
+    let mut found = run("");
+    for &(_, machine, _) in table::APP_TOOLS_ROUTES.iter().filter(|row| row.0 == os) {
+        let next = run(machine);
+        found = match (found, next) {
+            (Ok(one), Ok(other)) => Ok(one.min(other)),
+            (Err(_), next) => next,
+            (found, Err(_)) => found,
+        };
+    }
+    found
 }
 
 fn status(ask: &Ask, name: &'static str) -> Status {

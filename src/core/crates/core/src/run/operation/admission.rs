@@ -7,7 +7,7 @@ use crate::account::auth::{AuthSource, Window, account_launch, check_subscriptio
 use crate::account::auth::guard::{claude_state, preflight};
 use crate::base::failure::{Failure, Result};
 use crate::providers::{Provider, Session, claude_session, codex_app_server};
-use crate::rules::run_rules::admission_evidence;
+use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
 use crate::run::image_input;
@@ -299,20 +299,17 @@ pub(super) fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     }
     let platform = platform::current().ok_or_else(image_input::unsupported)?;
     let provider = request.provider.name();
-    let floor = admission_evidence(image_input::FEATURE, provider, platform.name(), "")
-        .ok_or_else(image_input::unsupported)?;
     if let Some(guard) = &request.usage_guard {
-        let combined = admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
+        let windows: Vec<_> = crate::account::auth::LimitKind::ALL
+            .into_iter()
+            .filter(|kind| guard.threshold(*kind).is_some())
+            .collect();
+        let minimum = image_floor(provider, "claude", platform.name(), &windows)
             .ok_or_else(image_input::unsupported)?;
-        let mut minimum = floor.max(combined);
-        for kind in crate::account::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
-            let window_floor = admission_evidence(
-                usage_headroom::FEATURE, "claude", platform.name(), kind.name(),
-            ).ok_or_else(image_input::unsupported)?;
-            minimum = minimum.max(window_floor);
-        }
         return Ok(Some(ImageRoute { minimum }));
     }
+    let floor = image_floor(provider, provider, platform.name(), &[])
+        .ok_or_else(image_input::unsupported)?;
     // The combination adds its floor once it has a live receipt.
     // Codex image generation takes the images as templates.
     let templates = request.provider == Provider::Codex

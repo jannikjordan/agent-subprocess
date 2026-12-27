@@ -77,6 +77,8 @@ No CLI starts and no provider file is read.
   contradict one another make the frame invalid.
 - The answer shares the selection rules of `check`. What a check defers stays in
   `deferred_checks`, so the run asks again.
+- The core does not check where `facts` come from. The SDK sends each entry only to
+  the core that reported it, on the same system.
 
 ## Retention and resume
 

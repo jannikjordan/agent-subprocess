@@ -3,7 +3,11 @@
 
 use super::{ADMISSION, Ask, IMAGE_GENERATION, IMAGE_INPUT, Status, USAGE_HEADROOM, native};
 use crate::providers::Provider;
-use crate::rules::run_rules::table;
+use crate::account::auth::LimitKind;
+use crate::install::compat::release_triplet;
+use crate::rules::run_rules::{admission_evidence, image_floor, table};
+use crate::rules::shape::Shape;
+use crate::rules::usage_headroom::window_floors;
 use crate::run::image_input::NO_ROUTE;
 
 /// The receipt of both at once.
@@ -27,15 +31,12 @@ fn text(version: [u32; 3]) -> String {
     format!("{}.{}.{}", version[0], version[1], version[2])
 }
 
-/// The receipts of one route on this system, as (feature, window, minimum).
-fn receipts<'a>(
-    ask: &'a Ask,
-) -> impl Iterator<Item = (&'static str, &'static str, Option<[u32; 3]>)> + 'a {
-    let (provider, os) = (ask.facts.provider.name(), ask.platform.name());
-    table::ADMISSION_ROUTES
-        .iter()
-        .filter(move |row| (row.1, row.2) == (provider, os))
-        .map(|&(feature, _, _, _, _, window, minimum)| (feature, window, minimum))
+fn receipt(ask: &Ask, feature: &str) -> Option<[u32; 3]> {
+    admission_evidence(feature, ask.facts.provider.name(), ask.platform.name(), "")
+}
+
+fn windows(ask: &Ask) -> Vec<(LimitKind, [u32; 3])> {
+    window_floors(ask.facts.provider, ask.platform)
 }
 
 /// The status of a refused route, before it says more.
@@ -60,8 +61,13 @@ fn refused(name: &'static str, message: impl Into<String>) -> Status {
 
 /// Whether the query's shape takes an admission route at all.
 fn shaped(ask: &Ask, names: &[&str], generating: bool) -> bool {
-    ask.query.permissions == "prompt_only"
-        && ask.retention() == "ephemeral"
+    let shape = Shape {
+        permissions: &ask.query.permissions,
+        persistent: ask.retention() == "persistent",
+        resume: ask.retention() == "resume",
+        ..Shape::default()
+    };
+    shape.fresh_restricted()
         && (generating || ask.tools.is_empty())
         && names.iter().all(|name| *name == "text" || ADMISSION.contains(name))
 }
@@ -77,25 +83,24 @@ pub(super) fn status(ask: &Ask, name: &'static str, generating: bool) -> Status 
 
 /// What the live receipts of a reported route say about the candidate.
 fn route(ask: &Ask, name: &'static str, combined: bool) -> Status {
-    let evidence: &[&str] = if combined {
-        &[COMBINED, ADMISSION[0], ADMISSION[1]]
-    } else {
-        std::slice::from_ref(&name)
-    };
-    let minimums: Vec<[u32; 3]> = receipts(ask)
-        .filter(|(feature, ..)| evidence.contains(feature))
-        .filter_map(|(.., minimum)| minimum)
-        .collect();
+    let (provider, os) = (ask.facts.provider.name(), ask.platform.name());
+    let guard = || windows(ask).into_iter().map(|(_, floor)| floor);
     // One verified window opens the guard. The core treats the other as unavailable.
     let guard_only = name == USAGE_HEADROOM && !combined;
-    let complete = if guard_only {
-        !minimums.is_empty()
+    let floor = if combined {
+        image_floor(provider, provider, os, &LimitKind::ALL)
+    } else if guard_only {
+        guard().max()
     } else {
-        minimums.len() == if combined { 4 } else { 1 }
+        receipt(ask, name)
     };
-    let highest = minimums.iter().max().copied();
-    let verified = complete
-        && ask.version().zip(highest).is_some_and(|(version, floor)| version >= floor);
+    // An incomplete combination still says how new the receipts it has are.
+    let highest = floor.or_else(|| {
+        combined
+            .then(|| guard().chain([receipt(ask, COMBINED), receipt(ask, IMAGE_INPUT)].into_iter().flatten()).max())
+            .flatten()
+    });
+    let verified = floor.is_some() && ask.version().zip(floor).is_some_and(|(version, floor)| version >= floor);
     let minimum = highest.map(text);
     if !verified {
         return unverified(ask, name, combined, minimum);
@@ -154,10 +159,7 @@ fn open(ask: &Ask, name: &'static str, guard_only: bool, minimum: Option<String>
     } else {
         vec!["account", "clock", "quota_probe", "thresholds"]
     };
-    let windows: Vec<&str> = receipts(ask)
-        .filter(|(feature, _, floor)| *feature == name && floor.is_some())
-        .map(|(_, window, _)| window)
-        .collect();
+    let windows: Vec<&str> = windows(ask).iter().map(|(window, _)| window.name()).collect();
     let partial = guard_only && windows.len() < 2;
     Status {
         message: partial
@@ -178,10 +180,8 @@ pub(super) fn templated(ask: &Ask, name: &'static str) -> Status {
     if let Some(closed) = [&generation, &images].into_iter().find(|part| !part.available) {
         return Status { name, ..closed.clone() };
     }
-    let floor = receipts(ask)
-        .find_map(|(feature, _, floor)| (feature == TEMPLATES).then_some(floor))
-        .flatten();
-    let release = |part: &Status| part.minimum_version.as_deref().and_then(crate::install::compat::banner_release);
+    let floor = receipt(ask, TEMPLATES);
+    let release = |part: &Status| part.minimum_version.as_deref().and_then(release_triplet);
     let minimum = [floor, release(&generation), release(&images)].into_iter().flatten().max().map(text);
     if let Some(floor) = floor
         && ask.version().is_none_or(|version| version < floor)

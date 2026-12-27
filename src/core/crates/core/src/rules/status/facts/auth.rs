@@ -1,7 +1,8 @@
 //! The sign-in facts, which must agree with the entry that carries them.
 
 use super::{object, optional_member, optional_text, problems, text};
-use crate::install::compat::{is_release_triplet, release_banner_below};
+use crate::account::host_auth::{DETECTION_REASONS, GUI_REASONS};
+use crate::install::compat::{release_banner_below, release_triplet};
 use crate::providers::Provider;
 use crate::rules::run_rules::table;
 use serde_json::Value;
@@ -28,19 +29,9 @@ pub(super) struct Reported<'a> {
     pub(super) code: Option<&'a str>,
 }
 
-const DETECTION_REASONS: [&str; 4] =
-    ["cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"];
-/// The reasons only the GUI route has.
-const GUI_REASONS: [&str; 3] =
-    ["unqualified_platform", "desktop_unavailable", "unsupported_provider"];
-
 /// The problem of each sign-in route.
 pub(super) fn routes(value: &Value) -> Option<Vec<(String, Option<String>)>> {
-    let routes = problems(value)?;
-    routes
-        .iter()
-        .all(|(name, _)| table::AUTH_FEATURES.contains(&name.as_str()))
-        .then_some(routes)
+    problems(value, |name| table::AUTH_FEATURES.contains(&name))
 }
 
 pub(super) fn negotiated(value: &Value, reported: &Reported) -> Option<Negotiated> {
@@ -70,14 +61,15 @@ fn detection(value: &Value, reported: &Reported) -> Option<Detection> {
     let known = reason.as_deref().is_none_or(|reason| DETECTION_REASONS.contains(&reason));
     let compatible = reported.compatible?;
     if !known
-        || !is_release_triplet(&minimum_version)
+        || release_triplet(&minimum_version).is_none()
         || reason.is_none() != reported.code.is_none()
         || compatible != reason.is_none()
     {
         return None;
     }
     let agrees = match reason.as_deref() {
-        None => true,
+        // A successful detection names the CLI it found.
+        None => reported.executable.is_some_and(|path| !path.is_empty()) && reported.version.is_some(),
         Some("auth_check_failed") => {
             !matches!(reported.code, Some("cli_missing" | "unsupported_setting"))
         }

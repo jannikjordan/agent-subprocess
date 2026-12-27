@@ -75,7 +75,27 @@ impl Ask<'_> {
 
     /// The facts of the candidate's version as numbers.
     fn version(&self) -> Option<[u32; 3]> {
-        crate::install::compat::banner_release(self.run_facts()?.version.as_deref()?)
+        crate::install::compat::banner_release(self.facts.provider, self.run_facts()?.version.as_deref()?)
+    }
+
+    /// (profile, retention) the selected names take.
+    fn route_of<'b>(&'b self, names: &[&str]) -> (&'b str, &'b str) {
+        let has = |name| names.contains(&name);
+        let profile = if has("user_cli") {
+            "user_cli"
+        } else if has("workspace_read") {
+            "workspace_read"
+        } else {
+            &self.query.permissions
+        };
+        let keep = if has("resume") {
+            "resume"
+        } else if has("persistent") {
+            "persistent"
+        } else {
+            self.retention()
+        };
+        (profile, keep)
     }
 
     fn selects_admission(&self) -> bool {

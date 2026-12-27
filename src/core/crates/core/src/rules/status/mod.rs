@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 pub(crate) const FEATURE: &str = "feature_status";
 
 /// One feature's answer, with the fields an SDK's `FeatureStatus` carries.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Status {
     pub(crate) name: &'static str,
     pub(crate) available: bool,

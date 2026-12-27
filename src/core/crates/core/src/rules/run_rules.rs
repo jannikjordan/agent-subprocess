@@ -190,6 +190,25 @@ tokio::task_local! {
     pub(crate) static TEST_ADMISSION_ROUTES: Vec<AdmissionRoute>;
 }
 
+/// The floor of an image run, with the guard's where windows are asked for.
+/// None unless every receipt of the combination exists.
+pub(crate) fn image_floor(
+    provider: &str,
+    guard_provider: &str,
+    os: &str,
+    windows: &[crate::account::auth::LimitKind],
+) -> Option<[u32; 3]> {
+    let floor = admission_evidence(crate::run::image_input::FEATURE, provider, os, "")?;
+    if windows.is_empty() {
+        return Some(floor);
+    }
+    let combined = admission_evidence("usage_headroom_with_images", guard_provider, os, "")?;
+    windows.iter().try_fold(floor.max(combined), |minimum, window| {
+        let guard = crate::rules::usage_headroom::FEATURE;
+        admission_evidence(guard, guard_provider, os, window.name()).map(|own| minimum.max(own))
+    })
+}
+
 pub(crate) fn admission_evidence(
     feature: &str, provider: &str, os: &str, window: &str,
 ) -> Option<[u32; 3]> {

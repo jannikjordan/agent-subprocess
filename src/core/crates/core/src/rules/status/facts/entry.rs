@@ -1,6 +1,6 @@
 //! The members of one inventory entry.
 
-use super::{Facts, MAX_ITEMS, auth, candidate, list, object, optional_member, optional_text, text, texts};
+use super::{Facts, MAX_ITEMS, auth, candidate, list, object, optional_member, optional_text, problem, text, texts};
 use crate::providers::Provider;
 use crate::rules::run_rules::table;
 use serde_json::Value;
@@ -21,8 +21,15 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
         None => None,
         Some(value) => Some(value.as_bool()?),
     };
-    for name in ["auth_status", "auth_source", "plan", "usage_status"] {
-        optional_member(entry, name)?;
+    optional_member(entry, "plan")?;
+    for (name, states) in [
+        ("auth_status", table::AUTH_STATUSES),
+        ("auth_source", table::AUTH_SOURCES),
+        ("usage_status", table::USAGE_STATUSES),
+    ] {
+        if let Some(state) = optional_member(entry, name)? {
+            states.contains(&state.as_str()).then_some(())?;
+        }
     }
     if let Some(limits) = entry.get("limits") {
         list(limits, MAX_ITEMS)?.iter().try_for_each(window)?;
@@ -35,6 +42,7 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
     };
     let check = |name| checks.and_then(|checks| checks.get(name));
     let binding = candidate::Entry {
+        provider,
         version: version.as_deref(),
         compatible,
     };
@@ -88,7 +96,7 @@ fn error(value: &Value) -> Option<Option<(String, String)>> {
     if !table::RUN_ERROR_CODES.contains(&code.as_str()) {
         return None;
     }
-    Some(Some((code, text(error.get("message")?)?)))
+    Some(Some((code, problem(error.get("message")?)?)))
 }
 
 fn window(value: &Value) -> Option<()> {

@@ -24,7 +24,7 @@ pub(super) fn status(
         let text = table::STATUS_USAGE_COMBINATION;
         return refused(Status::closed(name, "unsupported_setting", text));
     }
-    let (profile, keep) = route(ask, names);
+    let (profile, keep) = ask.route_of(names);
     let provider = ask.facts.provider.name();
     selection(ask, name, names, (profile, keep), tools)
         .or_else(|| worker(ask, name, names, tools))
@@ -33,26 +33,6 @@ pub(super) fn status(
             || by_version(ask, name, (provider, profile, keep), tools),
             refused,
         )
-}
-
-/// (profile, retention) of the route the names take.
-fn route<'a>(ask: &'a Ask, names: &[&str]) -> (&'a str, &'a str) {
-    let has = |name| names.contains(&name);
-    let profile = if has("user_cli") {
-        "user_cli"
-    } else if has("workspace_read") {
-        "workspace_read"
-    } else {
-        &ask.query.permissions
-    };
-    let keep = if has("resume") {
-        "resume"
-    } else if has("persistent") {
-        "persistent"
-    } else {
-        ask.retention()
-    };
-    (profile, keep)
 }
 
 /// What the native tool rules of `check` refuse.

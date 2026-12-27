@@ -34,23 +34,12 @@ struct Selected<'a> {
 impl<'a> Selected<'a> {
     fn new(ask: &'a Ask, names: &'a [&'a str]) -> Self {
         let has = |name: &str| names.contains(&name);
-        let permissions = ask.query.permissions.as_str();
+        let (profile, keep) = ask.route_of(names);
         Self {
             names,
-            profile: if permissions == "user_cli" || has("user_cli") {
-                "user_cli"
-            } else if has("workspace_read") {
-                "workspace_read"
-            } else {
-                permissions
-            },
-            keep: if has("resume") {
-                "resume"
-            } else if has("persistent") {
-                "persistent"
-            } else {
-                ask.retention()
-            },
+            // A configured query stays configured whatever else is selected.
+            profile: if ask.query.permissions == "user_cli" { "user_cli" } else { profile },
+            keep,
             features: RunOptIn::ALL.map(RunOptIn::name).into_iter().filter(|name| has(name)).collect(),
             usage: table::RUN_USAGE_FEATURES.iter().copied().filter(|name| has(name)).collect(),
             limit: has(turn_limit::FEATURE),

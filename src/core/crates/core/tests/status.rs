@@ -91,6 +91,19 @@ fn anything_after_the_question_ends_the_core_with_a_frame_error() {
 }
 
 #[test]
+fn a_refused_fact_reaches_no_output() {
+    const MARK: &str = "zz_marked_value";
+    let root = TempDir::new("status-marked");
+    let mut core = start(&root);
+    let mut asked = question(json!({"operation": "auth"}));
+    asked["facts"]["auth_status"] = json!(MARK);
+    core.send(&asked);
+    assert_eq!(exit_code(&mut core), Some(2));
+    let said = core.stderr_text();
+    assert!(!said.contains(MARK), "{said}");
+}
+
+#[test]
 fn a_malformed_question_gets_no_answer() {
     let mut unknown_member = question(json!({"operation": "auth"}));
     unknown_member["other"] = json!(1);

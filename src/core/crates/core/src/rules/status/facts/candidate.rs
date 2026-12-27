@@ -1,13 +1,21 @@
 //! The facts of the candidate that `list_providers` checked for runs or chats.
 
-use super::{MAX_ITEMS, list, object, optional_member, optional_text, problems, text, texts};
-use crate::install::compat::is_release_triplet;
+use super::{
+    MAX_CHECKS, MAX_CHECK_NAME, MAX_ROUTES, list, object, optional_member, optional_problem, optional_text,
+    problem, problems, text, texts,
+};
+use crate::install::compat::{banner_release, configured_minimum, is_provider_banner, release_triplet};
+use crate::providers::Provider;
+use crate::rules::evidence::{self, RunOptIn};
+use crate::rules::{turn_limit, usage_headroom};
+use crate::run::image_input;
 use crate::providers::claude_session::app_tools::{MULTI_SERVER, SYSTEM_PROMPT};
 use crate::rules::run_rules::table;
 use serde_json::{Map, Value};
 
 /// What the facts must agree with.
 pub(super) struct Entry<'a> {
+    pub(super) provider: Provider,
     pub(super) version: Option<&'a str>,
     pub(super) compatible: Option<bool>,
 }
@@ -55,11 +63,11 @@ fn common(facts: &Map<String, Value>) -> Option<Common> {
         facts.get(name)?;
     }
     facts.get("compatible")?.as_bool()?;
-    optional_text(facts.get("problem")?)?;
+    optional_problem(facts.get("problem")?)?;
     Some(Common {
         version: optional_text(facts.get("version")?)?,
-        deferred: texts(facts.get("deferred")?)?,
-        route_checks: facts.get("route_checks").map_or(Some(Vec::new()), problems)?,
+        deferred: deferred(facts.get("deferred")?)?,
+        route_checks: facts.get("route_checks").map_or(Some(Vec::new()), |routes| problems(routes, known_route))?,
         probe_error: match facts.get("probe_error") {
             None | Some(Value::Null) => None,
             Some(error) => Some(coded(error, table::ERROR_CODES)?),
@@ -77,7 +85,7 @@ fn coded(value: &Value, codes: &[&str]) -> Option<(String, String)> {
     }
     codes
         .contains(&code.as_str())
-        .then_some((code, text(error.get("message")?)?))
+        .then_some((code, problem(error.get("message")?)?))
 }
 
 fn app(facts: &Map<String, Value>) -> Option<Vec<(&'static str, AppProfile)>> {
@@ -87,15 +95,67 @@ fn app(facts: &Map<String, Value>) -> Option<Vec<(&'static str, AppProfile)>> {
             continue;
         };
         let part = object(part, &["problem", "minimum_version"])?;
-        let problem = optional_text(part.get("problem")?)?;
+        let problem = optional_problem(part.get("problem")?)?;
         let minimum_version = optional_text(part.get("minimum_version")?)?;
-        let versioned = minimum_version.as_deref().map(is_release_triplet);
+        let versioned = minimum_version.as_deref().map(|version| release_triplet(version).is_some());
         if versioned == Some(false) || versioned.is_none() && problem.is_none() {
             return None;
         }
         found.push((name, AppProfile { problem, minimum_version }));
     }
     Some(found)
+}
+
+/// What a core cannot send: the other provider's banner, or a configured route
+/// that is fine below the version a configured run requires.
+fn real_candidate(entry: &Entry, shared: &Common) -> Option<()> {
+    let provider = entry.provider;
+    if let Some(version) = entry.version {
+        is_provider_banner(provider, version).then_some(())?;
+    }
+    let configured = shared
+        .route_checks
+        .iter()
+        .any(|(route, problem)| route.starts_with("user_cli/") && problem.is_none());
+    let new_enough = || {
+        entry.version.and_then(|version| banner_release(provider, version))
+            >= Some(configured_minimum(provider))
+    };
+    (!configured || new_enough()).then_some(())
+}
+
+/// Deferred checks are not registered anywhere; only their shape is closed.
+fn deferred(value: &Value) -> Option<Vec<String>> {
+    let names = texts(value)?;
+    let shaped = |name: &String| {
+        name.len() <= MAX_CHECK_NAME
+            && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+    };
+    (names.len() <= MAX_CHECKS && names.iter().all(shaped)).then_some(names)
+}
+
+const PERMISSIONS: [&str; 3] = ["prompt_only", "workspace_read", "user_cli"];
+const RETENTIONS: [&str; 3] = ["ephemeral", "persistent", "resume"];
+
+/// `permissions/retention`, alone or with one addition a core checks.
+fn known_route(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let known = |part: Option<&str>, names: &[&str]| part.is_some_and(|part| names.contains(&part));
+    known(parts.next(), &PERMISSIONS)
+        && known(parts.next(), &RETENTIONS)
+        && parts.next().is_none_or(|option| {
+            [turn_limit::FEATURE, usage_headroom::FEATURE, image_input::FEATURE].contains(&option)
+                || table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == option)
+                || RunOptIn::ALL.iter().any(|opt_in| opt_in.name() == option)
+        })
+        && parts.next().is_none()
+}
+
+/// (feature, permissions, retention) of registered names.
+fn known_row([feature, permissions, retention]: &[String; 3]) -> bool {
+    (feature == "run_user_cli" || table::DISCOVERY_FEATURES.contains(&feature.as_str()))
+        && PERMISSIONS.contains(&permissions.as_str())
+        && RETENTIONS.contains(&retention.as_str())
 }
 
 pub(super) fn run(value: &Value, entry: &Entry) -> Option<RunFacts> {
@@ -107,11 +167,12 @@ pub(super) fn run(value: &Value, entry: &Entry) -> Option<RunFacts> {
     {
         return None;
     }
-    let evidence = list(facts.get("evidence")?, MAX_ITEMS)?
+    let evidence = list(facts.get("evidence")?, MAX_ROUTES)?
         .iter()
-        .map(|row| <[String; 3]>::try_from(texts(row)?).ok())
+        .map(|row| <[String; 3]>::try_from(texts(row)?).ok().filter(known_row))
         .collect::<Option<_>>()?;
-    problems(facts.get("capabilities")?)?;
+    problems(facts.get("capabilities")?, |name| table::DISCOVERY_FEATURES.contains(&name))?;
+    real_candidate(entry, &shared)?;
     Some(RunFacts {
         version: shared.version,
         evidence,
@@ -130,11 +191,14 @@ pub(super) fn interactive(value: &Value, entry: &Entry) -> Option<()> {
     let source = facts.get("source")?.as_str()?;
     if !matches!(source, "base" | "fallback")
         || source == "base" && shared.version.as_deref() != entry.version
-        || !is_release_triplet(facts.get("minimum_version")?.as_str()?)
+        || release_triplet(facts.get("minimum_version")?.as_str()?).is_none()
     {
         return None;
     }
-    texts(facts.get("evidence")?)?;
+    let names = texts(facts.get("evidence")?)?;
+    if !names.iter().all(|name| evidence::known_interactive_evidence(name)) {
+        return None;
+    }
     let error = facts.get("ephemeral_error")?;
     if !error.is_null() {
         coded(error, &["unsupported_setting"])?;
