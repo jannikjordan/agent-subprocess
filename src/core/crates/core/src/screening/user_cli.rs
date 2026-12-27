@@ -165,12 +165,34 @@ fn build_child_environment(
         path.push("/bin:/usr/bin");
     }
     env.push(("PATH".into(), path));
+    // Codex resolves the folder of its system settings with it.
+    platform::set_system_drive(&mut env);
     env
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_child_gets_the_drive_of_windows_and_not_the_applications_value() {
+        let source = [("SYSTEMDRIVE", "Z:")]
+            .map(|(key, value)| (key.into(), value.into()))
+            .into();
+        let drive = platform::system_drive().unwrap();
+        for env in [
+            build_child_environment(&source, |_| false),
+            launch_environment(&source, &["SystemDrive".into()]).unwrap(),
+        ] {
+            let values: Vec<_> = env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("SystemDrive"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(values, [&drive]);
+        }
+    }
 
     #[test]
     fn child_environment_is_allowlisted() {

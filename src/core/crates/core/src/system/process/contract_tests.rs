@@ -246,9 +246,11 @@ async fn a_spawn_gate_judges_the_moment_a_queued_start_is_served() {
             Ok(())
         }
     });
+    // A first spec may build the fake CLI, which must not use up the deadline.
+    let (held_spec, queued_spec) = (helper.spec(), helper.spec());
     let deadline = Instant::now() + PATIENCE;
-    let first = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(blocker));
-    let queued = start(helper.spec(), &stop, deadline, StdioMode::Pipes, None, Some(gate));
+    let first = start(held_spec, &stop, deadline, StdioMode::Pipes, None, Some(blocker));
+    let queued = start(queued_spec, &stop, deadline, StdioMode::Pipes, None, Some(gate));
     tokio::pin!(first, queued);
     // One poll sends each request; the held gate keeps both unanswered.
     tokio::select! {
@@ -272,21 +274,21 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
     start_test_spawner();
     let directory = TemporaryDirectory::for_test();
     let path = |name: &str| directory.path().join(name);
-    // The leader has to be gone before the drop, which would otherwise end its group.
+    // The descendant starts its own session: one left in the group ends with the drop.
     // Both loops give up on their own, so a failed test leaves no process behind.
     // The late write is far more than a pipe holds: it needs a live reader.
     let script = r#"
-        (
+        perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' /bin/sh -c '
             n=0
             while :; do
-                case "$(ps -o stat= -p $$)" in ''|Z*) break;; esac
+                case "$(ps -o stat= -p $1)" in ""|Z*) break;; esac
                 n=$((n+1)); [ $n -lt 3000 ] || exit 1; sleep 0.01
             done
             : > leader_gone
             n=0
             while [ ! -e go ]; do n=$((n+1)); [ $n -lt 3000 ] || exit 1; sleep 0.01; done
             dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null && : > wrote
-        ) </dev/null >/dev/null &
+        ' sh $$ </dev/null >/dev/null &
     "#;
     let spec = Spec {
         argv: ["/bin/sh", "-c", script].map(OsString::from).to_vec(),
@@ -320,4 +322,128 @@ async fn a_dropped_exchange_leaves_stderr_readable_for_a_descendant() {
     }
     std::fs::write(path("go"), b"").unwrap();
     appears("wrote").await;
+}
+
+/// A started run whose leader left one descendant in its group. Nothing here
+/// is signalled by number: each process answers when the test lets it go, and
+/// gives up on its own.
+#[cfg(unix)]
+struct Grouped {
+    helper: Helper,
+    child: Child,
+}
+
+#[cfg(unix)]
+impl Grouped {
+    /// With `leader_stays` the leader waits like its descendant, else it has exited.
+    async fn start(leader_stays: bool) -> Self {
+        let descendant = serde_json::json!([
+            {"touch":"ready"},
+            {"wait_for_file":"go", "timeout_ms":30000},
+            {"touch":"answered"}
+        ]);
+        let mut steps = vec![
+            serde_json::json!({"write_pid":"leader"}),
+            serde_json::json!({"spawn":{"steps":descendant}}),
+            serde_json::json!({"wait_for_file":"ready"}),
+        ];
+        if leader_stays {
+            steps.push(serde_json::json!({"wait_for_file":"go", "timeout_ms":30000}));
+            steps.push(serde_json::json!({"touch":"leader_answered"}));
+        }
+        let helper = Helper::new(steps.into());
+        let spec = helper.spec();
+        let (_handle, stop) = stop_channel();
+        let mut child = start(spec, &stop, Instant::now() + PATIENCE, StdioMode::Pipes, None, None)
+            .await
+            .map_err(|failure| failure.error)
+            .unwrap();
+        if leader_stays {
+            assert!(helper.appears("ready", PATIENCE).await);
+        } else {
+            assert_eq!(child.tree.wait().await, 0);
+        }
+        Self { helper, child }
+    }
+}
+
+#[cfg(unix)]
+impl Helper {
+    /// Whether the scenario file `name` shows up within `limit`.
+    async fn appears(&self, name: &str, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while !self.directory.path().join(name).exists() {
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// Let the waiting processes go.
+    fn release_processes(&self) {
+        std::fs::write(self.directory.path().join("go"), b"").unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn descendants_end_with_a_dropped_run_whose_leader_exited() {
+    let run = Grouped::start(false).await;
+    drop(run.child);
+    run.helper.release_processes();
+    let answered = run.helper.appears("answered", Duration::from_secs(2)).await;
+    assert!(!answered, "the descendant outlived its run");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_released_tree_signals_nothing_more() {
+    for leader_stays in [false, true] {
+        let mut run = Grouped::start(leader_stays).await;
+        run.child.tree.release();
+        drop(run.child);
+        run.helper.release_processes();
+        assert!(run.helper.appears("answered", PATIENCE).await, "the descendant was signalled");
+        if leader_stays {
+            assert!(run.helper.appears("leader_answered", PATIENCE).await, "the leader was signalled");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_exit_poll_leaves_the_tree_able_to_stop() {
+    let mut run = Grouped::start(true).await;
+    let leader = std::fs::read_to_string(run.helper.directory.path().join("leader")).unwrap();
+    let leader: i32 = leader.parse().unwrap();
+    let mut status = 0;
+    // SAFETY: ends and reaps the leader of this test's run in place of the tree.
+    unsafe {
+        assert_eq!(libc::kill(leader, libc::SIGKILL), 0);
+        assert_eq!(libc::waitpid(leader, &mut status, 0), leader);
+    }
+    let polled = tokio::time::timeout(Duration::from_millis(100), run.child.tree.wait()).await;
+    assert!(polled.is_err(), "no exit can be seen");
+    // The descendant still holds the group, so the number is still this run's.
+    assert!(run.child.tree.stop(true).await, "the group was not signalled");
+    run.helper.release_processes();
+    let answered = run.helper.appears("answered", Duration::from_millis(500)).await;
+    assert!(!answered, "the descendant was not ended");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_drop_signals_nothing_once_the_leader_is_not_the_core_child() {
+    let run = Grouped::start(false).await;
+    let leader = std::fs::read_to_string(run.helper.directory.path().join("leader")).unwrap();
+    let leader: i32 = leader.parse().unwrap();
+    let mut status = 0;
+    // SAFETY: reaps the exited leader of this test's run in place of the tree.
+    assert_eq!(unsafe { libc::waitpid(leader, &mut status, 0) }, leader);
+    drop(run.child);
+    run.helper.release_processes();
+    let answered = run.helper.appears("answered", PATIENCE).await;
+    assert!(answered, "the drop signalled a number it no longer owned");
 }

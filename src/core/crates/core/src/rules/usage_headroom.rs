@@ -1,5 +1,6 @@
 //! Opt-in guard selection and admission. Only bound, current readings reach the result.
 
+use crate::system::platform::Platform;
 use crate::account::auth::{LimitKind, Window};
 use crate::base::failure::Failure;
 use crate::wire::protocol::RunFrame;
@@ -126,10 +127,7 @@ impl Route {
             return (!windows.is_empty()).then_some(Self { minimum: [0, 1, 0], windows });
         }
         let platform = crate::system::platform::current()?;
-        let floors: Vec<_> = LimitKind::ALL.into_iter().filter_map(|kind| {
-            crate::rules::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
-                .map(|minimum| (kind, minimum))
-        }).collect();
+        let floors = window_floors(provider, platform);
         Some(Self {
             minimum: floors.iter().map(|&(_, minimum)| minimum).max()?,
             windows: floors.into_iter().map(|(kind, _)| kind).collect(),
@@ -139,6 +137,17 @@ impl Route {
     pub(crate) fn covers(&self, kind: LimitKind) -> bool {
         self.windows.contains(&kind)
     }
+}
+
+/// The windows of the guard with a live receipt, each with its floor.
+pub(crate) fn window_floors(provider: Provider, platform: Platform) -> Vec<(LimitKind, [u32; 3])> {
+    LimitKind::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            crate::rules::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
+                .map(|minimum| (kind, minimum))
+        })
+        .collect()
 }
 
 pub(crate) fn unsupported() -> Failure {

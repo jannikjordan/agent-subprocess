@@ -1,0 +1,80 @@
+//! The reader of an inventory entry: what makes it unreadable.
+
+use super::Facts;
+use serde_json::{Value, json};
+
+/// A complete run and auth entry, from the facts of `cases.json`.
+fn entry() -> Value {
+    let path = format!("{}/../../../../tests/conformance/rules/cases.json", env!("CARGO_MANIFEST_DIR"));
+    let cases: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    cases["facts"]["entries"]["claude"].clone()
+}
+
+fn readable(entry: &Value) -> bool {
+    Facts::read(entry, &json!(["app_tools"]), None).is_some()
+}
+
+fn changed(pointer: &str, value: Value) -> Value {
+    let mut entry = entry();
+    let (parent, name) = pointer.rsplit_once('/').unwrap();
+    entry.pointer_mut(parent).unwrap()[name] = value;
+    entry
+}
+
+#[test]
+fn an_unknown_member_of_any_object_is_unreadable() {
+    assert!(readable(&entry()));
+    for pointer in [
+        "/other",
+        "/feature_checks/other",
+        "/feature_checks/run/other",
+        "/feature_checks/run/app_tools/other",
+        "/feature_checks/auth/other",
+    ] {
+        assert!(!readable(&changed(pointer, json!(null))), "{pointer}");
+    }
+}
+
+#[test]
+fn a_value_outside_its_set_is_unreadable() {
+    for (pointer, value) in [
+        ("/provider", json!("other")),
+        ("/compatible", json!("yes")),
+        ("/executable", json!(1)),
+        ("/error", json!({"code": "other", "message": "Synthetic."})),
+        ("/feature_checks/run/source", json!("other")),
+        ("/feature_checks/run/session", json!(1)),
+        ("/feature_checks/run/evidence", json!([["text", "prompt_only"]])),
+        ("/feature_checks/run/app_tools/minimum_version", json!("1.02.3")),
+    ] {
+        assert!(!readable(&changed(pointer, value)), "{pointer}");
+    }
+}
+
+#[test]
+fn facts_about_another_candidate_are_unreadable() {
+    for (pointer, value) in [
+        ("/feature_checks/run/version", json!("2.0.0 (Claude Code)")),
+        ("/version", json!(null)),
+        ("/compatible", json!(false)),
+    ] {
+        assert!(!readable(&changed(pointer, value)), "{pointer}");
+    }
+}
+
+#[test]
+fn a_list_or_text_beyond_its_limit_is_unreadable() {
+    let text = "x".repeat(super::MAX_TEXT + 1);
+    assert!(!readable(&changed("/feature_checks/run/problem", json!(text))));
+    let many = vec!["account"; super::MAX_ITEMS + 1];
+    assert!(!readable(&changed("/feature_checks/run/deferred", json!(many))));
+    let features = json!(vec!["app_tools"; super::MAX_FEATURES + 1]);
+    assert!(Facts::read(&entry(), &features, None).is_none());
+    assert!(Facts::read(&entry(), &json!([]), Some(&json!("other"))).is_none());
+}
+
+#[test]
+fn facts_do_not_show_themselves() {
+    let facts = Facts::read(&entry(), &json!([]), None).unwrap();
+    assert_eq!(format!("{facts:?}"), "Facts");
+}

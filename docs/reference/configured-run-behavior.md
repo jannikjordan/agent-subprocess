@@ -110,6 +110,7 @@ block.
 | Core is older than the SDK | `core_error` [4] |
 | Earlier SDK sends a bare `permissions="user_cli"` | `invalid_request` [5] |
 | Invalid event-window bounds or missing members | `invalid_request`, before the CLI starts |
+| Codex on Windows where `SystemDrive` does not name the Windows drive | `unsupported_setting` [6] |
 
 **[1]** The message is:
 
@@ -128,6 +129,9 @@ route still needs its own qualification.
 > The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.
 
 **[5]** This also applies when no schema, reports or deltas were requested.
+
+**[6]** Set `SystemDrive` in the application's environment to the Windows drive, such as `C:`.
+Every Codex and Claude Code process gets the drive Windows itself reports, never the application's value.
 
 ## Features the core must announce
 

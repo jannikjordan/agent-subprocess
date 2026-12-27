@@ -84,6 +84,11 @@ impl Failure {
         self.reason
     }
 
+    /// What to do about a refused setting.
+    pub(crate) fn remedy(&self) -> Option<&'static str> {
+        self.setting.as_deref().map(|setting| setting.1)
+    }
+
     pub(crate) fn with_reason(mut self, reason: &'static str) -> Self {
         self.reason = Some(reason);
         self

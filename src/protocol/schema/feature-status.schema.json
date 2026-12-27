@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/feature-status.schema.json",
+  "title": "feature_status",
+  "description": "SDK to core, the first and only frame of a process, sent only when hello lists feature_status. Asks which features a run could use, or which sign-in routes are open. The core answers with a status frame, starts no CLI and reads no provider file. After it only the end of input may follow. facts is one provider's inventory entry as list_providers sent it, or only its provider for a value no inventory made; core_features is the hello.features of the core that sent it, and requested_operation the operation that inventory asked for. The core takes the facts as data: an unknown member or value, a value beyond its limit or facts that contradict one another make the frame invalid.",
+  "type": "object",
+  "required": ["type", "id", "query", "facts", "core_features"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "feature_status"},
+    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "query": {"oneOf": [{"$ref": "#/$defs/auth_query"}, {"$ref": "#/$defs/run_query"}]},
+    "facts": {
+      "description": "One provider's entry, with the shapes of the list_providers answer and the limits the core enforces.",
+      "type": "object",
+      "required": ["provider"],
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"$ref": "common.schema.json#/$defs/provider"},
+        "executable": {"$ref": "common.schema.json#/$defs/provider_info/properties/executable", "maxLength": 32768},
+        "version": {"$ref": "common.schema.json#/$defs/provider_info/properties/version", "maxLength": 32768},
+        "compatible": {"$ref": "common.schema.json#/$defs/provider_info/properties/compatible"},
+        "auth_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_status"},
+        "auth_source": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_source"},
+        "plan": {"$ref": "common.schema.json#/$defs/provider_info/properties/plan", "maxLength": 32768},
+        "limits": {"$ref": "common.schema.json#/$defs/provider_info/properties/limits", "maxItems": 512},
+        "usage_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/usage_status"},
+        "error": {"$ref": "common.schema.json#/$defs/provider_info/properties/error", "properties": {"message": {"maxLength": 4096}}},
+        "features": {"$ref": "common.schema.json#/$defs/provider_info/properties/features", "maxItems": 512, "items": {"maxLength": 32768}},
+        "models": {"$ref": "common.schema.json#/$defs/provider_info/properties/models"},
+        "model_catalog_error": {"$ref": "common.schema.json#/$defs/provider_info/properties/model_catalog_error", "properties": {"message": {"maxLength": 4096}}},
+        "feature_checks": {"$ref": "common.schema.json#/$defs/provider_info/properties/feature_checks", "properties": {
+          "run": {"allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 128}}},
+          "interactive": {"allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 512}}},
+          "auth": {"maxProperties": 128, "additionalProperties": {"maxLength": 4096}}
+        }},
+        "operation_facts_v1": {"$ref": "common.schema.json#/$defs/provider_info/properties/operation_facts_v1"}
+      }
+    },
+    "core_features": {"type": "array", "maxItems": 128, "items": {"type": "string"}},
+    "requested_operation": {"enum": ["run", "interactive", "auth", null]}
+  },
+  "$defs": {
+    "problem": {"properties": {"problem": {"maxLength": 4096}}},
+    "candidate_limits": {
+      "properties": {
+        "problem": {"maxLength": 4096},
+        "deferred": {"maxItems": 16, "items": {"maxLength": 64, "pattern": "^[a-z_]*$"}},
+        "route_checks": {"maxProperties": 128, "additionalProperties": {"maxLength": 4096}},
+        "probe_error": {"properties": {"message": {"maxLength": 4096}}},
+        "app_tools": {"$ref": "#/$defs/problem"},
+        "app_tools_multi_server": {"$ref": "#/$defs/problem"},
+        "app_tools_system_prompt": {"$ref": "#/$defs/problem"}
+      }
+    },
+    "auth_query": {
+      "type": "object",
+      "required": ["operation"],
+      "additionalProperties": false,
+      "properties": {"operation": {"const": "auth"}}
+    },
+    "run_query": {
+      "type": "object",
+      "required": ["operation", "permissions", "session", "resume", "selected", "approval_mode", "native_tools"],
+      "additionalProperties": false,
+      "properties": {
+        "operation": {"const": "run"},
+        "permissions": {"enum": ["prompt_only", "workspace_read", "user_cli", "app_tools"]},
+        "session": {"enum": ["ephemeral", "persistent", null]},
+        "resume": {"type": "boolean", "description": "True only with a persistent session."},
+        "selected": {"type": "array", "items": {"type": "string"}, "description": "Registered feature names."},
+        "approval_mode": {"$ref": "common.schema.json#/$defs/approval_mode"},
+        "native_tools": {"description": "As the application wrote it. What is no list of registered tool names is refused in the answer."}
+      }
+    }
+  }
+}
