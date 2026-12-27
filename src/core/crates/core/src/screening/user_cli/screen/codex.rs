@@ -304,9 +304,13 @@ pub(crate) fn system_root(platform: Platform) -> Result<PathBuf> {
     }
     #[cfg(windows)]
     {
+        // Windows expands this folder with the process environment: without
+        // SystemDrive it returns the unexpanded text. Codex then reads a fixed
+        // default that need not be the real folder, so nothing is assumed here.
         crate::system::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+            .filter(|p| p.is_absolute())
             .map(|p| p.join("OpenAI/Codex"))
-            .ok_or_else(|| refusal(Provider::Codex, Refusal::Discovery))
+            .ok_or_else(|| refusal(Provider::Codex, Refusal::SystemFolder))
     }
     #[cfg(not(windows))]
     {
