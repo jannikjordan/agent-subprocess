@@ -13,8 +13,7 @@ pub(super) fn encodable(run: &Selection) -> Checked {
         return Err(invalid(table::CHECK_PROMPT));
     }
     let permissions = run.get("permissions");
-    let spelled = permissions.is_text() || matches!(permissions, Setting::Invalid { unencodable: true, .. });
-    if !spelled {
+    if !permissions.is_text() {
         let message = table::CHECK_PERMISSION_PROFILE;
         return Err(if run.get("output_schema").is_null() {
             Failure::unsupported(message)
@@ -41,7 +40,7 @@ pub(super) fn encodable(run: &Selection) -> Checked {
     if run.get("cwd").path().is_none() {
         return Err(invalid(table::CHECK_WORKING_DIRECTORY));
     }
-    let unencodable = ["cwd", "model", "effort", "resume_session_id", "artifact_dir"]
+    let unencodable = ["permissions", "cwd", "model", "effort", "resume_session_id", "artifact_dir"]
         .iter()
         .any(|name| matches!(run.get(name), Setting::Invalid { unencodable: true, .. }));
     if unencodable {

@@ -24,11 +24,12 @@ pub(super) fn check(run: &Selection) -> Checked {
     if judged.as_ref().is_err_and(|failure| failure.code == "invalid_request") {
         return Err(Failure::invalid_frame());
     }
-    // Only its length came for a long model, so whether the frame carries it as
-    // a family, which no family is that long, is for the run to say.
+    // An SDK sends a long lower-case model as a family, which the frame refuses
+    // as unreadable, and any other long model as an ID. Only the length came
+    // here, so which of the two answers it gets is for the run to say.
     let maybe_family = run.get("provider").eq_text("codex")
         && *run.get("model_literal") == Setting::Bool(false)
-        && matches!(run.get("model"), Setting::Long(_));
+        && matches!(run.get("model"), Setting::Long { .. });
     if maybe_family {
         return Ok(());
     }

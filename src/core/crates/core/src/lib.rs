@@ -137,7 +137,8 @@ pub(crate) async fn serve<F: FnOnce()>(
         return STARTUP_EXIT;
     };
     let code = dispatch(&writer, &identity, frames, close, stop_handle, stop).await;
-    if code == 0 {
+    // A closing writer still holds frames the SDK has to get.
+    if code == 0 || writer.is_closing() {
         finish_output();
     }
     code
@@ -187,6 +188,10 @@ async fn dispatch(
         writer.checked(check.answer());
         // Then nothing, or the run that was asked about.
         first = frames.recv().await.unwrap_or(Inbound::Eof);
+        // Anything else ends the core, after the answer it already gave.
+        if matches!(first, Inbound::Invalid) {
+            writer.close();
+        }
     }
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
@@ -312,5 +317,19 @@ mod tests {
         let finished = Instant::now();
         assert!(finished > hello + budget);
         assert!(finished < hello + before_write + budget);
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_check_is_written_before_a_bad_frame_ends_the_core() {
+        let check = r#"{"type":"check","id":"c","operation":"run","selection":{}}"#;
+        let check = wire::protocol::parse_frame(check.as_bytes(), true);
+        let (written, mut drained) = oneshot::channel();
+        let start_io = |_, sender: mpsc::Sender<Inbound>, _, _| {
+            assert!(sender.try_send(check).is_ok());
+            assert!(sender.try_send(Inbound::Invalid).is_ok());
+            Ok((Writer::new(), move || written.send(()).unwrap()))
+        };
+        assert_eq!(serve(start_io).await, 2);
+        assert_eq!(drained.try_recv(), Ok(()), "the core exits without draining its writer");
     }
 }

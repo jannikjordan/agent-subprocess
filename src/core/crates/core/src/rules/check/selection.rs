@@ -2,57 +2,17 @@
 
 use super::setting::Setting;
 use crate::base::exact_json::Decimal;
+use crate::rules::run_rules::table;
 use crate::system::platform::{self, Platform};
 use serde_json::{Map, Value, json};
 
-/// Every setting of a run. An absent one has its default.
-const DEFAULTS: &[(&str, Default)] = &[
-    ("provider", Default::Null),
-    ("cwd", Default::Null),
-    ("prompt", Default::Present),
-    ("model", Default::Null),
-    ("effort", Default::Null),
-    ("permissions", Default::Text("prompt_only")),
-    ("deadline_seconds", Default::Deadline),
-    ("session", Default::Text("ephemeral")),
-    ("resume_session_id", Default::Null),
-    ("output_schema", Default::Null),
-    ("reports", Default::Null),
-    ("answer_deltas", Default::False),
-    ("approval_policy", Default::Null),
-    ("approval_timeout_seconds", Default::Null),
-    ("workspace_trusted", Default::False),
-    ("native_tools", Default::Empty),
-    ("artifact_dir", Default::Null),
-    ("tags", Default::Null),
-    ("max_turns", Default::Null),
-    ("app_tools", Default::Null),
-    ("system_prompt", Default::Null),
-    ("max_used_percent", Default::Null),
-    ("on_unavailable", Default::Text("refuse")),
-    ("model_literal", Default::False),
-];
-
-enum Default {
-    Null,
-    False,
-    Text(&'static str),
-    Empty,
-    Present,
-    Deadline,
-}
-
-impl Default {
-    fn setting(&self) -> Setting {
-        match self {
-            Self::Null => Setting::Null,
-            Self::False => Setting::Bool(false),
-            Self::Text(text) => Setting::text_of(text),
-            Self::Empty => Setting::Tuple(Vec::new()),
-            Self::Present => Setting::Present { images: false },
-            Self::Deadline => Setting::Integer(120),
-        }
-    }
+/// The setting an absent one stands for, from the schema of `check`.
+fn default_setting(written: &str) -> Setting {
+    serde_json::from_str(written)
+        .ok()
+        .as_ref()
+        .and_then(Setting::read)
+        .expect("a generated default is a setting")
 }
 
 #[derive(Debug)]
@@ -68,16 +28,16 @@ impl Selection {
     /// The `selection` member of a `check` frame. None for an unknown setting
     /// or marker, which a core must not pass over.
     pub(crate) fn read(members: &Map<String, Value>) -> Option<Self> {
-        let known = |name: &String| DEFAULTS.iter().any(|(known, _)| known == name);
+        let known = |name: &String| table::CHECK_SETTINGS.iter().any(|(known, _)| known == name);
         if !members.keys().all(known) {
             return None;
         }
-        let settings = DEFAULTS
+        let settings = table::CHECK_SETTINGS
             .iter()
             .map(|(name, default)| {
                 let setting = match members.get(*name) {
                     Some(value) => Setting::read(value)?,
-                    None => default.setting(),
+                    None => default_setting(default),
                 };
                 Some((*name, setting))
             })
@@ -113,7 +73,7 @@ impl Selection {
     /// The settings a `run` frame carries. A value no SDK writes there reads
     /// as invalid: a frame cannot spell a marker.
     pub(crate) fn of_run(frame: &Map<String, Value>, executable: Option<Vec<String>>) -> Self {
-        let settings = DEFAULTS
+        let settings = table::CHECK_SETTINGS
             .iter()
             .map(|(name, default)| {
                 let written = match (*name, frame.get(*name)) {
@@ -134,7 +94,7 @@ impl Selection {
                     (_, Some(value)) => Some(plain(value)),
                 };
                 let setting = written.map_or_else(
-                    || default.setting(),
+                    || default_setting(default),
                     |value| {
                         Setting::read(&value).unwrap_or(Setting::Invalid {
                             images: false,

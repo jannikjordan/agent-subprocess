@@ -4,10 +4,12 @@
 use super::setting::{AppTools, Setting};
 use super::{Checked, Selection, invalid, turn_range};
 use crate::base::failure::Failure;
+use crate::providers::CLAUDE_READ_TOOLS;
+use crate::providers::claude_session::app_tools::MAX_LAUNCH_BYTES;
 use crate::providers::claude_session::app_tools::config::{
-    ServerConfig, launch_bytes, native_names_ok, server_name,
+    MAX_ALLOWED_TOOLS, MAX_ARGS, ServerConfig, launch_bytes, native_names_ok, server_count_ok,
+    server_entry_ok, system_prompt_valid,
 };
-use crate::providers::claude_session::app_tools::{MAX_LAUNCH_BYTES, MAX_SYSTEM_PROMPT_BYTES};
 use crate::rules::run_rules::table;
 use crate::rules::turn_limit;
 use std::collections::HashSet;
@@ -60,14 +62,14 @@ fn bad_config() -> Failure {
 }
 
 /// An absolute command and distinct tool names, as `str` and tuples only.
+/// Counts are judged before anything is copied, and a text that came as its
+/// length is past every limit of the profile.
 fn server(config: &AppTools) -> Checked<ServerConfig> {
-    // Only the lengths of a long text matter past the launch limit.
-    let exact = |setting: &Setting| match setting {
-        Setting::Long(_) => Ok("x".repeat(MAX_LAUNCH_BYTES + 1)),
-        other => other.exact().map(str::to_owned).ok_or_else(bad_config),
-    };
-    let tuple = |setting: &Setting| match setting {
-        Setting::Tuple(items) => items.iter().map(exact).collect::<Checked<Vec<_>>>(),
+    let exact = |setting: &Setting| setting.exact().map(str::to_owned).ok_or_else(bad_config);
+    let tuple = |setting: &Setting, most: usize| match setting {
+        Setting::Tuple(items) if items.len() <= most => {
+            items.iter().map(exact).collect::<Checked<Vec<_>>>()
+        }
         _ => Err(bad_config()),
     };
     let command = match &config.command {
@@ -76,8 +78,8 @@ fn server(config: &AppTools) -> Checked<ServerConfig> {
     };
     Ok(ServerConfig {
         command,
-        args: tuple(&config.args)?,
-        allowed_tools: tuple(&config.allowed_tools)?,
+        args: tuple(&config.args, MAX_ARGS)?,
+        allowed_tools: tuple(&config.allowed_tools, MAX_ALLOWED_TOOLS)?,
         native_tools: Vec::new(),
     })
 }
@@ -94,8 +96,11 @@ fn checked_server(config: &AppTools, name: Option<&String>) -> Checked<usize> {
 }
 
 fn native_tools(value: &Setting) -> Checked {
+    // More names than Claude offers repeat one or name a foreign one.
     let names: Option<Vec<String>> = match value {
-        Setting::Tuple(items) => items.iter().map(|item| item.exact().map(str::to_owned)).collect(),
+        Setting::Tuple(items) if items.len() <= CLAUDE_READ_TOOLS.len() => {
+            items.iter().map(|item| item.exact().map(str::to_owned)).collect()
+        }
         _ => None,
     };
     match names {
@@ -112,18 +117,17 @@ fn servers(value: &Setting) -> Checked {
     };
     let bad_servers = || invalid(table::CHECK_APP_SERVERS);
     let pairs = match &wrapper.servers {
-        Setting::Pairs(pairs) if (1..=8).contains(&pairs.len()) => pairs,
+        Setting::Pairs(pairs) if server_count_ok(pairs.len()) => pairs,
         _ => return Err(bad_servers()),
     };
     let mut names = HashSet::new();
     let mut total = 0;
     for (name, config) in pairs {
-        let name = name.exact().map(str::to_owned);
-        match (name, config) {
+        match (name.exact(), config) {
             (Some(name), Setting::App(config))
-                if server_name(&name) && !config.native_tools.truthy() && names.insert(name.clone()) =>
+                if server_entry_ok(name, !config.native_tools.truthy(), &mut names) =>
             {
-                total += checked_server(config, Some(&name))?;
+                total += checked_server(config, Some(&name.to_owned()))?;
             }
             _ => return Err(bad_servers()),
         }
@@ -137,10 +141,6 @@ fn servers(value: &Setting) -> Checked {
 /// The app's replacement for Claude's default prompt, never repeated.
 fn system_prompt(value: &Setting) -> Checked {
     let valid = value.is_null()
-        || value.exact().is_some_and(|text| {
-            !text.chars().all(crate::run::operation::is_python_space)
-                && !text.contains('\0')
-                && text.len() <= MAX_SYSTEM_PROMPT_BYTES
-        });
+        || value.exact().is_some_and(system_prompt_valid);
     if valid { Ok(()) } else { Err(invalid(table::CHECK_SYSTEM_PROMPT)) }
 }

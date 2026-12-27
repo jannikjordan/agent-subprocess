@@ -379,6 +379,12 @@ impl Writer {
     }
 
     /// Stop after the queued frames without a `finished` frame.
+    /// Whether nothing further comes and the queued frames are to be written.
+    pub(crate) fn is_closing(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed
+    }
+
     pub fn close(&self) {
         self.with_queue(|queue| queue.closed = true);
     }

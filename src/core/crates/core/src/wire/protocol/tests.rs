@@ -37,6 +37,16 @@ fn model_family_wire_keeps_literal_values_and_rejects_ambiguous_frames() {
     }
 }
 
+/// A run without any opt-in asks the rules of `check` too.
+#[test]
+fn a_plain_run_asks_check() {
+    let frame = r#"{"type":"run","run_id":"run","provider":"claude","cwd":".","prompt":"test","permissions":"prompt_only","deadline_seconds":1,"max_used_percent":[]}"#;
+    let Inbound::Run(request) = parse_frame(frame.as_bytes(), true) else {
+        panic!("{frame}");
+    };
+    assert_eq!(request.selector_failure.expect("refused").code, "invalid_request");
+}
+
 #[test]
 fn model_literal_leaves_the_choice_between_id_and_family_to_the_core() {
     let run = |members: &str| {

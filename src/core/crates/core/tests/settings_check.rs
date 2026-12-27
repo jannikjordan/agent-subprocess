@@ -210,3 +210,25 @@ fn result(core: &Core) -> Value {
         }
     }
 }
+
+#[test]
+fn an_accepted_check_allows_no_other_run() {
+    let root = TempDir::new("check-changed");
+    let mut core = start(&root);
+    core.send(&check(json!({})));
+    assert_eq!(frame(&core)["refusal"], Value::Null);
+    core.send(&run(&root, "asked", json!({"permissions": "user_cli", "workspace_trusted": false})));
+    assert_eq!(result(&core)["error"]["code"], "invalid_request");
+    assert_no_cli_started(&root);
+}
+
+#[test]
+fn the_answer_arrives_although_a_bad_frame_follows_at_once() {
+    let root = TempDir::new("check-pipelined");
+    for _ in 0..20 {
+        let mut core = start(&root);
+        let _ = core.send_raw(format!("{}\nnot a frame\n", check(json!({}))).as_bytes());
+        assert_eq!(frame(&core)["type"], "checked");
+        assert_eq!(exit_code(&mut core), Some(2));
+    }
+}

@@ -16,8 +16,8 @@ pub(crate) enum Setting {
     Float(f64),
     /// `exact` is false for a string subclass.
     Text { text: String, exact: bool },
-    /// Text over 64 KiB, by its UTF-8 size.
-    Long(u64),
+    /// Text over 64 KiB, of which only its size and whether it holds a NUL came.
+    Long { nul: bool },
     Path(String),
     List(Vec<Setting>),
     Tuple(Vec<Setting>),
@@ -72,14 +72,20 @@ impl Setting {
     }
 
     fn marker(marker: &Map<String, Value>) -> Option<Self> {
-        let images = match marker.get("images") {
-            None => false,
-            Some(Value::Bool(true)) => true,
-            Some(_) => return None,
+        let flag = |name| match marker.get(name) {
+            None => Some(false),
+            Some(Value::Bool(true)) => Some(true),
+            Some(_) => None,
         };
-        let mut names = marker.keys().filter(|name| *name != "images");
-        let (name, value) = (names.next()?, &marker[marker.keys().find(|name| *name != "images")?]);
-        if names.next().is_some() || images && !matches!(name.as_str(), "$present" | "$invalid") {
+        let (images, nul) = (flag("images")?, flag("nul")?);
+        let mut content = marker
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "images" | "nul"));
+        let (name, value) = content.next()?;
+        if content.next().is_some()
+            || images && !matches!(name.as_str(), "$present" | "$invalid")
+            || nul && name != "$long"
+        {
             return None;
         }
         Some(match name.as_str() {
@@ -87,7 +93,10 @@ impl Setting {
                 text: value.as_str()?.to_owned(),
                 exact: false,
             },
-            "$long" => Self::Long(value.as_u64().filter(|&bytes| bytes >= LONG_BYTES)?),
+            "$long" => {
+                value.as_u64().filter(|&bytes| bytes >= LONG_BYTES)?;
+                Self::Long { nul }
+            }
             "$path" => Self::Path(value.as_str()?.to_owned()),
             "$tuple" => Self::Tuple(read_all(value.as_array()?)?),
             "$pairs" => Self::Pairs(
@@ -129,9 +138,12 @@ impl Setting {
         *self == Self::Null
     }
 
-    /// Whether it is a string of any class.
+    /// Whether it is a string of any class, one UTF-8 cannot carry included.
     pub(crate) fn is_text(&self) -> bool {
-        matches!(self, Self::Text { .. } | Self::Long(_))
+        matches!(
+            self,
+            Self::Text { .. } | Self::Long { .. } | Self::Invalid { unencodable: true, .. }
+        )
     }
 
     /// The content of a string of any class, where it was sent.
@@ -155,11 +167,12 @@ impl Setting {
     }
 
     /// What `os.fspath` gives for a string or path. A long or unencodable one
-    /// stands in as a placeholder.
+    /// stands in as a placeholder, which keeps a NUL of a long one.
     pub(crate) fn path(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Text { text, .. } | Self::Path(text) => Some(text.into()),
-            Self::Long(_) | Self::Invalid { unencodable: true, .. } => Some("\u{fffd}".into()),
+            Self::Long { nul: true } => Some("\0".into()),
+            Self::Long { .. } | Self::Invalid { unencodable: true, .. } => Some("\u{fffd}".into()),
             _ => None,
         }
     }

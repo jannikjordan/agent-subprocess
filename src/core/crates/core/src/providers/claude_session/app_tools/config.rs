@@ -24,11 +24,7 @@ impl SystemPrompt {
     fn parse(value: &Value) -> std::result::Result<Self, Failure> {
         value
             .as_str()
-            .filter(|text| {
-                text.len() <= MAX_SYSTEM_PROMPT_BYTES
-                    && !text.contains('\0')
-                    && !text.chars().all(crate::run::operation::is_python_space)
-            })
+            .filter(|text| system_prompt_valid(text))
             .map(|text| Self(text.to_owned()))
             .ok_or_else(|| {
                 Failure::invalid_request(crate::rules::run_rules::table::CHECK_SYSTEM_PROMPT)
@@ -55,6 +51,28 @@ struct NamedConfig {
     native_tools: Vec<String>,
 }
 
+pub(crate) const MAX_ARGS: usize = 64;
+pub(crate) const MAX_ALLOWED_TOOLS: usize = 32;
+
+pub(crate) fn system_prompt_valid(text: &str) -> bool {
+    text.len() <= MAX_SYSTEM_PROMPT_BYTES
+        && !text.contains('\0')
+        && !text.chars().all(crate::run::operation::is_python_space)
+}
+
+pub(crate) fn server_count_ok(count: usize) -> bool {
+    (1..=8).contains(&count)
+}
+
+/// A named server has its own name and no read tools of its own.
+pub(crate) fn server_entry_ok<'a>(
+    name: &'a str,
+    reads_nothing: bool,
+    taken: &mut HashSet<&'a str>,
+) -> bool {
+    server_name(name) && reads_nothing && taken.insert(name)
+}
+
 impl ServerConfig {
     pub(super) fn allows(&self, name: &str) -> bool {
         self.allowed_tools.iter().any(|allowed| allowed == name)
@@ -63,11 +81,11 @@ impl ServerConfig {
     /// The command, arguments and tool names of one server are well formed.
     pub(crate) fn valid(&self) -> bool {
         Path::new(&self.command).is_absolute()
-            && self.args.len() <= 64
+            && self.args.len() <= MAX_ARGS
             && std::iter::once(&self.command)
                 .chain(&self.args)
                 .all(|s| !s.contains('\0') && !s.contains("${"))
-            && (1..=32).contains(&self.allowed_tools.len())
+            && (1..=MAX_ALLOWED_TOOLS).contains(&self.allowed_tools.len())
             && self.allowed_tools.iter().all(|name| app_name(name))
             && distinct(&self.allowed_tools)
     }
@@ -136,37 +154,16 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
         return outside_profile(frame);
     }
-    if frame.contains_key(crate::rules::turn_limit::FEATURE) {
-        return Err(crate::rules::turn_limit::app_tools_conflict());
-    }
-    require_claude(
-        (frame.get("provider").and_then(Value::as_str) == Some("claude"))
-            .then_some(Provider::Claude),
-    )?;
-    let incompatible = [
-        "resume_session_id",
-        "artifact_dir",
+    // The profile's rules are those of `check`, which every run asks. A frame
+    // can also name members that are no setting at all.
+    let foreign = [
         "workspace_trusted",
-        "approval_policy",
-        "approval_timeout_seconds",
         "approval_mode",
         "acknowledge_unrestricted",
         "env_passthrough",
         "trust_workspace",
-        "output_schema",
-        "reports",
     ];
-    if incompatible.iter().any(|key| frame.contains_key(*key))
-        || frame
-            .get("session")
-            .is_some_and(|session| session != "ephemeral")
-        || frame
-            .get("native_tools")
-            .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
-        || frame
-            .get("answer_deltas")
-            .is_some_and(|deltas| deltas != false)
-    {
+    if foreign.iter().any(|key| frame.contains_key(*key)) {
         return Err(Failure::unsupported(crate::rules::run_rules::table::CHECK_APP_TOOLS_SHAPE));
     }
     server_config(frame).map(Some)
@@ -255,9 +252,9 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
             native_tools,
         }) => {
             let mut names = HashSet::new();
-            if !(1..=8).contains(&servers.len())
-                || servers.iter().any(|(name, server)| {
-                    !server_name(name) || !names.insert(name) || !server.native_tools.is_empty()
+            if !server_count_ok(servers.len())
+                || !servers.iter().all(|(name, server)| {
+                    server_entry_ok(name, server.native_tools.is_empty(), &mut names)
                 })
             {
                 return Err(bad_config());

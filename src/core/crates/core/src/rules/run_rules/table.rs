@@ -58,6 +58,7 @@ pub(crate) const APP_TOOLS_SYSTEM_PROMPT_ROUTES: &[(&str, &str, [u32; 3])] = &[(
 pub(crate) const APP_TOOLS_SYSTEM_PROMPT_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
+pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("prompt", "{\"$present\": true}"), ("model", "null"), ("effort", "null"), ("permissions", "\"prompt_only\""), ("deadline_seconds", "120"), ("session", "\"ephemeral\""), ("resume_session_id", "null"), ("output_schema", "null"), ("reports", "null"), ("answer_deltas", "false"), ("approval_policy", "null"), ("approval_timeout_seconds", "null"), ("workspace_trusted", "false"), ("native_tools", "{\"$tuple\": []}"), ("artifact_dir", "null"), ("tags", "null"), ("max_turns", "null"), ("app_tools", "null"), ("system_prompt", "null"), ("max_used_percent", "null"), ("on_unavailable", "\"refuse\""), ("model_literal", "false")];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),

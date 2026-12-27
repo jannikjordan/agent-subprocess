@@ -143,6 +143,18 @@ pub(super) fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound
     }
 }
 
+/// Whether a run names an opt-in, so that a refusal keeps its own text.
+fn is_scoped(fields: Fields<'_>) -> bool {
+    matches!(fields.str("permissions"), Some("user_cli" | "app_tools"))
+        || SCOPED_MEMBERS.iter().any(|&key| fields.has(key))
+        || fields
+            .get("native_tools")
+            .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
+        || fields
+            .get("answer_deltas")
+            .is_some_and(|value| value != &Value::Bool(false))
+}
+
 /// Why the settings of a run are refused before any opt-in payload is
 /// compiled. The rules are those of a `check` frame.
 pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
@@ -158,7 +170,10 @@ pub(in crate::wire) fn run_selector_failure(frame: &Map<String, Value>) -> Optio
     let named = fields.has("app_tools")
         || fields.has("system_prompt")
         || fields.str("permissions") == Some("app_tools");
+    // A run without any opt-in has its unknown profile refused further on, with
+    // the text it always had.
     if !named
+        && is_scoped(fields)
         && !matches!(fields.str("permissions"), Some("prompt_only" | "workspace_read" | "user_cli"))
     {
         return Some(crate::rules::run_rules::invalid_selector("permissions"));
@@ -233,14 +248,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     };
     let fields = Fields(frame);
     let permissions = fields.str("permissions");
-    let scoped = matches!(permissions, Some("user_cli" | "app_tools"))
-        || SCOPED_MEMBERS.iter().any(|&key| fields.has(key))
-        || fields
-            .get("native_tools")
-            .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
-        || fields
-            .get("answer_deltas")
-            .is_some_and(|value| value != &Value::Bool(false));
+    let scoped = is_scoped(fields);
     // Keep selector errors attributable until the operation applies stop precedence.
     // Placeholder selector values cannot reach launch when selector_failure is set.
     let parsed = (|| {
@@ -263,10 +271,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             approval_timeout_seconds: fields
                 .get("approval_timeout_seconds")
                 .and_then(Value::as_f64),
-            selector_failure: scoped
-                .then(|| run_selector_failure(frame))
-                .flatten()
-                .map(Box::new),
+            // Every run asks again, whatever an SDK checked before.
+            selector_failure: run_selector_failure(frame).map(Box::new),
             deadline_seconds: if scoped {
                 deadline(frame).unwrap_or(120.0)
             } else {

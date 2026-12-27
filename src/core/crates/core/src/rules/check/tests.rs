@@ -7,9 +7,10 @@
 //! root-only, UNC) are proven only where the native rows below run.
 
 use super::{Selection, check};
+use crate::rules::run_rules::table;
 use crate::system::platform::Platform;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Text beyond this goes into a selection as its length only.
 const LONG: usize = 64 * 1024;
@@ -54,7 +55,9 @@ fn text(spec: &Value) -> Option<String> {
 }
 
 fn plain_text(text: String) -> Value {
-    if text.len() > LONG {
+    if text.len() > LONG && text.contains('\0') {
+        json!({"$long": text.len(), "nul": true})
+    } else if text.len() > LONG {
         json!({"$long": text.len()})
     } else {
         json!(text)
@@ -249,6 +252,9 @@ const LEFT: &[(&str, [usize; 3])] = &[
     ("Workspace-only reads are supported on macOS.", [0, 38, 38]),
 ];
 
+/// The accepted runs recorded beside the grid, on macOS, Linux, Windows.
+const ACCEPTED: [usize; 3] = [214, 212, 212];
+
 struct Tally {
     system: String,
     platform: Platform,
@@ -337,6 +343,12 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
     let outcome = |index: &Value| &outcomes[number(index)];
     let settings = cases["settings"]["run"].as_object().unwrap();
     let blocks = recording["systems"][system]["run"].as_object().unwrap();
+    let bases = cases["bases"]["run"].as_object().unwrap();
+    let asked: BTreeSet<String> = ["claude", "codex"]
+        .iter()
+        .flat_map(|provider| bases.keys().map(move |base| format!("{provider}/{base}")))
+        .collect();
+    assert_eq!(blocks.keys().cloned().collect::<BTreeSet<_>>(), asked, "every provider and base");
     for (key, block) in blocks {
         let block = &recording["blocks"][block.as_str().unwrap()];
         let (_, base) = key.split_once('/').unwrap();
@@ -344,7 +356,7 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
         let name = key;
         tally.case(name, base, &[], outcome(&block["base"]));
         let single = block["single"].as_object().unwrap();
-        assert_eq!(single.len(), settings.len());
+        assert!(single.keys().eq(settings.keys()), "{key}: every setting alone");
         for (setting, answers) in single {
             let values = values(cases, setting);
             assert_eq!(answers.as_array().unwrap().len(), values.len(), "{setting}");
@@ -353,7 +365,18 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
             }
         }
         let pairs = block["pairs"].as_object().unwrap();
-        assert_eq!(pairs.len(), settings.len() * (settings.len() - 1) / 2);
+        let met: BTreeSet<[&str; 2]> = pairs
+            .keys()
+            .map(|pair| {
+                let (first, second) = pair.split_once('+').unwrap();
+                assert!(first != second && settings.contains_key(first) && settings.contains_key(second));
+                let mut two = [first, second];
+                two.sort_unstable();
+                two
+            })
+            .collect();
+        assert_eq!(met.len(), settings.len() * (settings.len() - 1) / 2, "{key}: every two settings");
+        assert_eq!(pairs.len(), met.len(), "{key}: each once");
         for (pair, rows) in pairs {
             let (first, second) = pair.split_once('+').unwrap();
             let [left, right] = pair_values(cases, first, second);
@@ -367,8 +390,37 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
             }
         }
     }
-    assert_eq!(blocks.len(), 8, "every provider and base");
     tally
+}
+
+/// The runs recorded as started beside the grid; `check` allows every one.
+fn accepted(platform: Platform, system: &str, cases: &Value, recording: &Value) -> usize {
+    let names = recording["systems"][system]["accepted"].as_object().unwrap().keys();
+    let runs = names.filter_map(|name| name.strip_prefix("run/"));
+    runs.map(|name| {
+        let mut parts = name.split('/');
+        let (provider, base) = (parts.next().unwrap(), parts.next().unwrap());
+        let mut fields = cases["bases"]["run"][base].as_object().unwrap().clone();
+        fields.insert("provider".to_owned(), json!(provider));
+        match parts.next().map(|single| single.split_once('=').unwrap()) {
+            Some((setting, index)) => {
+                let value = values(cases, setting)[index.parse::<usize>().unwrap()];
+                fields.insert(setting.to_owned(), value.clone());
+            }
+            None => {
+                let chosen = &cases["accepted"][format!("run/{name}")];
+                fields.extend(chosen.as_object().unwrap().clone());
+            }
+        }
+        let members = fields
+            .iter()
+            .filter_map(|(name, spec)| Some((name.clone(), setting(name, spec)?)))
+            .collect();
+        let mut selection = Selection::read(&members).expect("only known markers");
+        selection.platform = Some(platform);
+        assert_eq!(check(&selection).map(|refusal| refusal.to_json()), None, "{system} {name}");
+    })
+    .count()
 }
 
 #[test]
@@ -408,6 +460,9 @@ fn check_answers_every_recorded_run_case() {
             .map(|(kind, counts)| ((*kind).to_owned(), counts[index]))
             .collect();
         report.push((tally.different.len(), expected == tally.kinds));
+        let beside = accepted(platform, system, &cases, &recording);
+        println!("  {beside} accepted runs beside the grid");
+        assert_eq!(beside, ACCEPTED[index], "{system}");
     }
     assert_eq!(report, [(0, true); 3], "different cases, counts of the kinds");
 }
@@ -415,7 +470,12 @@ fn check_answers_every_recorded_run_case() {
 /// The literals an SDK encoder has to write for a str subclass.
 #[test]
 fn a_str_subclass_is_judged_per_setting_as_python_judged_it() {
-    let table = rules("str_subclass.json");
+    let mut table = rules("str_subclass.json");
+    // The app tool command of the table is absolute on the system that runs it.
+    if cfg!(windows) {
+        let spelled = table.to_string().replace("/synthetic/server", "C:\\\\synthetic\\\\server");
+        table = serde_json::from_str(&spelled).unwrap();
+    }
     let answer = |selection: &Value| {
         let read = Selection::read(selection.as_object().unwrap()).expect("only known markers");
         check(&read).map(|refusal| refusal.to_json())
@@ -454,5 +514,47 @@ fn an_app_tool_command_is_absolute_by_the_rules_of_the_system() {
         let members = json!({"provider": "claude", "cwd": "work", "permissions": "app_tools", "app_tools": config});
         let read = Selection::read(members.as_object().unwrap()).unwrap();
         assert_eq!(check(&read).is_none(), absolute, "{command}");
+    }
+}
+
+/// The refusal message of a run with these further settings.
+fn refused_for(settings: Value) -> Option<String> {
+    let mut members = json!({"provider": "claude", "cwd": "work", "prompt": {"$present": true}});
+    members.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+    let read = Selection::read(members.as_object().unwrap()).expect("only known markers");
+    check(&read).map(|refusal| refusal.to_json()["message"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_long_path_keeps_its_nul() {
+    let generation = |artifact_dir: Value| {
+        refused_for(json!({"provider": "codex", "native_tools": {"$tuple": ["image_generation"]}, "artifact_dir": artifact_dir}))
+    };
+    let destination = Some("Provide a nonempty artifact_dir only when native_tools includes image_generation.".to_owned());
+    assert_eq!(generation(json!({"$long": 70000, "nul": true})), destination);
+    assert_ne!(generation(json!({"$long": 70000})), destination);
+    let marked = json!({"cwd": {"$path": "w", "nul": true}});
+    assert!(Selection::read(marked.as_object().unwrap()).is_none(), "nul marks a long text only");
+}
+
+/// A string UTF-8 cannot carry is a string until the frame is written.
+#[test]
+fn an_unencodable_text_is_still_text() {
+    let surrogate = json!({"$invalid": "text"});
+    let unencodable = Some(table::CHECK_UNENCODABLE.to_owned());
+    assert_eq!(refused_for(json!({"permissions": surrogate})), unencodable);
+    let resumed = json!({"session": "persistent", "resume_session_id": surrogate});
+    assert_eq!(refused_for(resumed), unencodable);
+}
+
+#[test]
+fn more_app_tool_texts_than_the_profile_takes_are_refused_unread() {
+    let long = json!({"$long": 70000});
+    for (member, most) in [("args", 64), ("allowed_tools", 32), ("native_tools", 3)] {
+        let mut config = json!({"command": "/synthetic/server", "args": {"$tuple": []},
+            "allowed_tools": {"$tuple": ["ping"]}, "native_tools": {"$tuple": []}});
+        config[member] = json!({"$tuple": vec![long.clone(); most + 1]});
+        let refusal = refused_for(json!({"permissions": "app_tools", "app_tools": {"$app": config}}));
+        assert!(refusal.is_some(), "{member}");
     }
 }

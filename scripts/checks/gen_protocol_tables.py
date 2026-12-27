@@ -657,8 +657,8 @@ def render_rust(data: dict) -> str:
         routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes(registry))
         lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
-    lines.append('#[cfg(target_os = "macos")]')
-    lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
+    lines += ['#[cfg(target_os = "macos")]', f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};"]
+    lines.append(f"pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[{', '.join(f'({rust_str(name)}, {rust_str(json.dumps(entry['default']))})' for name, entry in load('check')['$defs']['selection']['properties'].items())}];")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum in admission_routes():
         lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")
