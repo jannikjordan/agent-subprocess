@@ -25,6 +25,7 @@ _AUTH = _schema("auth")
 _MESSAGES = _AUTH["x-auth-messages"]
 _REMEDY = _AUTH["x-auth-status"]["terminal_remedy"]
 _ROWS = json.loads((REPOSITORY / "tests" / "conformance" / "auth-texts.json").read_text("utf-8"))["rows"]
+_ADDRESSES = json.loads((REPOSITORY / "tests" / "conformance" / "auth-addresses.json").read_text("utf-8"))
 _ID = "0" * 32
 
 
@@ -51,6 +52,12 @@ class CoreTextTests(TestCase):
         codes = {row[5] for row in _ROWS}
         self.assertEqual(set(_AUTH["$defs"]["error_code"]["enum"]) - codes, set())
         self.assertEqual(set(_AUTH["x-auth-logout"].values()) - {row[6] for row in _ROWS}, set())
+
+    def test_the_sdk_judges_the_shared_sign_in_addresses_as_the_core_does(self):
+        for name, accepted in (("accepted", True), ("refused", False)):
+            for url in _ADDRESSES[name]:
+                with self.subTest(url=url):
+                    self.assertEqual(_auth._browser_url(url), accepted)
 
     def test_sdk_sentences_are_those_of_the_schema(self):
         # What the core writes elsewhere: the CLI detection and the OS errors.

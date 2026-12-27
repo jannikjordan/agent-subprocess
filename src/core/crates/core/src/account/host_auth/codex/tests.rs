@@ -226,3 +226,17 @@ async fn saturated_writer_cancels_the_provider_without_publishing_a_challenge() 
     .await
     .unwrap();
 }
+
+/// The list every SDK checks too.
+const ADDRESSES: &str =
+    include_str!("../../../../../../../../tests/conformance/auth-addresses.json");
+
+#[test]
+fn accepts_and_refuses_the_shared_sign_in_addresses() {
+    let file: serde_json::Value = serde_json::from_str(ADDRESSES).unwrap();
+    for (list, accepted) in [("accepted", true), ("refused", false)] {
+        for url in file[list].as_array().unwrap() {
+            assert_eq!(browser_url(url.as_str().unwrap()), accepted, "{url}");
+        }
+    }
+}
