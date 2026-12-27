@@ -1570,7 +1570,7 @@ class CoreTransport(CheckStage):
                 self._frame_error(WireError("protocol_error", "Invalid GUI auth facts presence."))
                 return
             assert isinstance(self._core, Path)
-            origin = _Origin(self._core, self._inventory_hello.core_version, self._inventory_hello.features, sys.platform)
+            origin = _Origin(str(self._core), self._inventory_hello.core_version, self._inventory_hello.features, sys.platform)
             for entry in frame.result:
                 object.__setattr__(entry, "_inventory", replace(
                     entry._inventory, origin=origin, requested=self._operation.operation))

@@ -7,6 +7,7 @@ argument types, the question's frame and what to show where no core answers.
 
 import sys
 import uuid
+from pathlib import Path
 from typing import Any
 
 from . import _core
@@ -99,11 +100,13 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
     """Ask the core of the inventory, or the configured one for a value no
     inventory made. Raises what the core refuses as a wrong setting."""
     inventory = info._inventory
+    if inventory is not None and inventory.failure is not None:
+        return _closed(query, inventory.failure)
     origin = None if inventory is None else inventory.origin
     if origin is not None and origin.system != sys.platform:
         return _closed(query, RunError("core_error", _STALE))
     try:
-        core = _core.configured_core() if origin is None else origin.path
+        core = _core.configured_core() if origin is None else Path(origin.path)
     except ValueError as error:
         return _closed(query, RunError("core_error", str(error)))
     request_id = uuid.uuid4().hex

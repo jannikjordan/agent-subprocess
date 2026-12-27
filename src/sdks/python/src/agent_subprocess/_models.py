@@ -394,7 +394,8 @@ class ModelInfo:
 class _Origin:
     """The core that listed an inventory, and the system it ran on."""
 
-    path: Path
+    #: Text: a pickled path of one system does not load on another.
+    path: str = field(repr=False)
     core_version: str
     features: tuple[str, ...]
     system: str
@@ -403,12 +404,14 @@ class _Origin:
 @dataclass(frozen=True, slots=True)
 class _Inventory:
     """What `feature_status` needs of one listed entry: the facts as the core
-    sent them and its default answers. The origin is added once they are read."""
+    sent them and its default answers. The origin is added once they are read.
+    A listing that failed has its error only, and no core is asked for it."""
 
-    facts: dict
-    answers: dict
-    origin: _Origin | None = None
+    facts: dict = field(default_factory=dict, repr=False)
+    answers: dict = field(default_factory=dict, repr=False)
+    origin: _Origin | None = field(default=None, repr=False)
     requested: str | None = None
+    failure: "RunError | None" = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -123,6 +123,27 @@ class InventoryTest(unittest.TestCase):
                 self.assertEqual([row.name for row in rows], answered + unlisted)
                 self.assertEqual(started, [])
 
+    def test_a_failed_listing_never_goes_to_another_core(self):
+        client = Client()
+        client._core = Path(self.folder.name) / "absent-core"
+        info = asyncio.run(client.list_providers())[0]
+        with patch.object(_core, "configured_core", return_value=real_core()), Starts() as started:
+            for query in ({}, _QUERY, {"operation": "auth"}):
+                with self.subTest(query=query):
+                    rows = pickle.loads(pickle.dumps(info)).feature_status(**query)
+                    self.assert_closed(rows, info.error.message)
+        self.assertEqual(started, [])
+
+    def test_a_pickle_and_a_repr_carry_no_path_of_the_core(self):
+        absent = listed({"codex": str(Path(self.folder.name) / "absent-codex"),
+                         "claude": str(Path(self.folder.name) / "absent-claude")})["codex"]
+        self.assertIsNone(absent.executable)
+        # A path of one system does not load on another.
+        self.assertNotIn(b"pathlib", pickle.dumps(absent))
+        for private in (str(real_core()), "_Origin(", "cli_missing"):
+            self.assertNotIn(private, repr(absent._inventory))
+        self.assertNotIn(str(real_core()), repr(absent._inventory.origin))
+
     def test_a_copy_and_a_pickle_answer_alike(self):
         expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
         for name, info in (("copy", copy.copy(self.info)), ("deep copy", copy.deepcopy(self.info)),
