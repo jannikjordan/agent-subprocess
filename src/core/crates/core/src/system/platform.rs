@@ -80,6 +80,18 @@ pub type Environment = HashMap<OsString, OsString>;
 /// The separator of PATH-style lists on this host.
 pub const LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
+/// On Windows a child gets the drive Windows reports as `SystemDrive`, or none
+/// when it cannot be read, never a value of the source in any spelling.
+pub(crate) fn set_system_drive(
+    #[cfg_attr(not(windows), allow(unused_variables))] env: &mut Vec<(OsString, OsString)>,
+) {
+    #[cfg(windows)]
+    {
+        env.retain(|(key, _)| !key.eq_ignore_ascii_case("SystemDrive"));
+        env.extend(system_drive().map(|drive| ("SystemDrive".into(), drive)));
+    }
+}
+
 /// The core's own environment. Windows names are case-insensitive, so they
 /// are upper-cased there.
 pub fn environment() -> Environment {

@@ -70,7 +70,7 @@ pub(super) fn environment(home: &Path) -> Vec<(OsString, OsString)> {
     if let Some(root) = platform::known_folder(&FOLDERID_Windows) {
         env.push(("SystemRoot".into(), root.into_os_string()));
     }
-    env.extend(platform::system_drive().map(|drive| ("SystemDrive".into(), drive)));
+    platform::set_system_drive(&mut env);
     // Windows names ignore case, so each proxy is passed once.
     env.extend(proxies(PROXY_NAMES.iter().step_by(2)));
     env

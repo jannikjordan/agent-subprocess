@@ -131,6 +131,24 @@ fn only_the_codex_update_process_skips_the_server_restart() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn the_update_command_gets_the_drive_of_windows_and_not_the_applications_value() {
+    let drive = crate::system::platform::system_drive().unwrap();
+    for provider in [Provider::Codex, Provider::Claude] {
+        let environment = [("SYSTEMDRIVE", "Z:"), ("systemdrive", "Y:")]
+            .map(|(name, value)| (name.into(), value.into()))
+            .into();
+        let env = update_environment(provider, environment, Path::new("/home/store"));
+        let values: Vec<_> = env
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("SystemDrive"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(values, [&drive]);
+    }
+}
+
 #[test]
 fn the_terminal_variable_never_reaches_the_update_command() {
     let name = crate::system::process::INHERIT_TERMINAL;

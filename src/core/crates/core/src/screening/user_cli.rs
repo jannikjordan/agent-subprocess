@@ -130,8 +130,6 @@ fn build_child_environment(
         (listed(&ENV_KEYS) || (windows && listed(&WINDOWS_ENV_KEYS)) || additional(key))
             && !reserved_name(key)
             && key != "PATH"
-            // Set below from Windows itself, never from the application.
-            && !(windows && key == "SYSTEMDRIVE")
     };
     let mut env: Vec<(OsString, OsString)> = source
         .iter()
@@ -159,8 +157,7 @@ fn build_child_environment(
     }
     env.push(("PATH".into(), path));
     // Codex resolves the folder of its system settings with it.
-    #[cfg(windows)]
-    env.extend(platform::system_drive().map(|drive| ("SystemDrive".into(), drive)));
+    platform::set_system_drive(&mut env);
     env
 }
 
