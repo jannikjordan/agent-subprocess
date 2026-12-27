@@ -61,6 +61,20 @@ def _install_sources(load, pointer) -> dict:
     }
 
 
+def _installer_codes(load) -> dict:
+    """The codes and reasons a failed install or update can name, for the core's tests."""
+    definitions = load("install-cli")["$defs"]
+    update = []
+    for case in load("cli-update")["$defs"]["result"]["oneOf"]:
+        code = case["properties"].get("error", {}).get("properties", {}).get("code", {})
+        update += code.get("enum", [code["const"]] if "const" in code else [])
+    return {
+        "INSTALL_ERROR_CODES": definitions["result"]["properties"]["error"]["properties"]["code"]["enum"],
+        "INSTALL_REASONS": definitions["reason"]["enum"],
+        "UPDATE_ERROR_CODES": list(dict.fromkeys(update)),
+    }
+
+
 def python_lines(load, pointer) -> list[str]:
     """What an SDK needs before a core runs, or after it died, and to check an installer answer."""
     terminal = load("auth")["x-auth-caller-terminal"]
@@ -90,6 +104,8 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
     lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];"]
     codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
     lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
+    for name, values in _installer_codes(load).items():
+        lines += ["#[cfg(test)]", f"pub(crate) const {name}: &[&str] = &[{', '.join(map(rust_str, values))}];"]
     browser, device = _addresses(load)
     redirects = ", ".join(map(rust_str, browser["redirect_uris"]))
     lines += [f"pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &[{redirects}];"]

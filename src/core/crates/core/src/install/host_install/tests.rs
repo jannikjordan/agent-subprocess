@@ -160,3 +160,32 @@ fn installer_requires_a_framed_successful_body() {
         redirect
     );
 }
+
+#[test]
+fn a_failed_install_result_carries_only_what_its_code_does() {
+    use crate::rules::run_rules::table;
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let artifact = json!({"executable": std::env::temp_dir().join("codex"), "version": "1.2.3"});
+    for &code in table::INSTALL_ERROR_CODES {
+        let errors: Vec<Failure> = match code {
+            "installer_unavailable" => table::INSTALL_REASONS.iter().map(|&reason| refusal(reason)).collect(),
+            _ => vec![Failure::new(code, "Failed.")],
+        };
+        for error in errors {
+            // The stages set these before a mismatch; a refusal comes before any stage.
+            let mut result = json!({"operation_id": "r1", "provider": "codex"});
+            if code != "installer_unavailable" {
+                result["destination"] = artifact.clone();
+                result["selected"] = artifact.clone();
+                result["remedy"] = json!("use_verified_executable");
+            }
+            report_error(&mut result, Provider::Codex, &error);
+            trim_failed(&mut result, error.code);
+            assert!(
+                validator.is_valid(&json!({"type": "finished", "install_cli": result})),
+                "{result}"
+            );
+        }
+    }
+}

@@ -167,3 +167,57 @@ fn a_held_claim_makes_the_next_operation_busy() {
     drop(held);
     claim(home.path()).unwrap();
 }
+
+#[test]
+fn a_failed_update_result_carries_only_what_its_code_does() {
+    use crate::rules::run_rules::table;
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let artifact = json!({"executable": std::env::temp_dir().join("codex"), "version": "1.2.3"});
+    // Every member the stages of an action set before they can fail.
+    let stages: [(&str, &[&str]); 2] = [
+        ("check", &["installed", "available_version", "update_available"]),
+        ("update", &["before", "after", "selected", "remedy"]),
+    ];
+    for &code in table::UPDATE_ERROR_CODES {
+        let error = match code {
+            "installer_unavailable" => refusal("custom_executable"),
+            _ => Failure::new(code, "Failed."),
+        };
+        // The claim raises this one before any stage sets a member.
+        let set: &[(&str, &[&str])] = match code {
+            "installer_busy" => &[("update", &[])],
+            _ => &stages,
+        };
+        let valid = set.iter().any(|(action, members)| {
+            let mut result = json!({"operation_id": "r1", "provider": "codex", "action": action});
+            for &member in *members {
+                result[member] = match member {
+                    "available_version" => json!("1.2.4"),
+                    "update_available" => json!(true),
+                    "remedy" => json!("use_verified_executable"),
+                    _ => artifact.clone(),
+                };
+            }
+            report_error(&mut result, Provider::Codex, &error);
+            trim_failed(&mut result, error.code);
+            validator.is_valid(&json!({"type": "finished", "cli_update": result}))
+        });
+        assert!(valid, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_request_names_no_action_and_no_reason() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let (_handle, stop) = process::stop_channel();
+    let id = protocol::RunIdentity {
+        run_id: "r1".into(),
+        provider: Provider::Codex,
+    };
+    let result = run(id, None, &stop, Instant::now()).await;
+    assert_eq!(result["error"]["code"], "invalid_request");
+    assert!(result.get("action").is_none() && result["error"].get("reason").is_none());
+    assert!(validator.is_valid(&json!({"type": "finished", "cli_update": result})));
+}
