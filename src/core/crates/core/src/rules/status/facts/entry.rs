@@ -1,7 +1,11 @@
 //! The members of one inventory entry.
 
-use super::{Facts, MAX_ITEMS, auth, candidate, list, object, optional_member, optional_text, problem, text, texts};
+use super::{
+    Facts, MAX_ITEMS, MAX_PATH, auth, candidate, list, object, optional_member, optional_text,
+    problem, text, text_within, texts,
+};
 use crate::providers::Provider;
+use crate::rules::model_catalog::REPLY_BUDGET;
 use crate::rules::run_rules::table;
 use serde_json::Value;
 
@@ -15,7 +19,10 @@ const MEMBERS: [&str; 15] = [
 pub(super) fn read(value: &Value) -> Option<Facts> {
     let entry = object(value, &MEMBERS)?;
     let provider = Provider::parse(entry.get("provider")?.as_str()?)?;
-    let executable = optional_member(entry, "executable")?;
+    let executable = match entry.get("executable") {
+        None | Some(Value::Null) => None,
+        Some(path) => Some(text_within(path, MAX_PATH)?),
+    };
     let version = optional_member(entry, "version")?;
     let compatible = match entry.get("compatible") {
         None => None,
@@ -47,9 +54,8 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
         compatible,
     };
     let run = check("run").map_or(Some(None), |facts| candidate::run(facts, &binding).map(Some))?;
-    if let Some(facts) = check("interactive") {
-        candidate::interactive(facts, &binding)?;
-    }
+    let interactive = check("interactive")
+        .map_or(Some(None), |facts| candidate::interactive(facts, &binding).map(Box::new).map(Some))?;
     let routes = check("auth").map_or(Some(Vec::new()), auth::routes)?;
     let negotiated = match entry.get("operation_facts_v1") {
         None => auth::Negotiated::default(),
@@ -77,6 +83,7 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
         },
         model_catalog_error: catalog.map(|error| error.1),
         run,
+        interactive,
         auth: routes,
         detection: negotiated.detection,
         gui: negotiated.gui,
@@ -108,16 +115,19 @@ fn window(value: &Value) -> Option<()> {
     (matches!(kind, "session" | "weekly") && (0.0..=100.0).contains(&used)).then_some(())
 }
 
-/// Whether models were listed, after their shape is checked.
+/// Whether models were listed, after their shape is checked. A CLI's reply
+/// bounds its texts and lists only as a whole.
 fn models(value: &Value) -> Option<bool> {
     const ROW: [&str; 6] = ["id", "model", "display_name", "effort_levels", "context_window", "aliases"];
+    let bounded = |value| text_within(value, REPLY_BUDGET);
+    let names = |value| list(value, REPLY_BUDGET)?.iter().map(bounded).collect::<Option<Vec<_>>>();
     for model in list(value, MAX_ITEMS)? {
         let model = object(model, &ROW)?;
         for name in ["id", "model", "display_name"] {
-            text(model.get(name)?)?;
+            bounded(model.get(name)?)?;
         }
-        texts(model.get("effort_levels")?)?;
-        texts(model.get("aliases")?)?;
+        names(model.get("effort_levels")?)?;
+        names(model.get("aliases")?)?;
         let window = model.get("context_window")?;
         if !window.is_null() {
             window.as_u64()?;

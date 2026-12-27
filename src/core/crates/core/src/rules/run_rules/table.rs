@@ -99,6 +99,11 @@ pub(crate) const STATUS_TEMPLATE_MINIMUM: &str = "Template images require {label
 pub(crate) const STATUS_TEMPLATE_PENDING: &str = "Requestable. Templates with image generation have no live test.";
 pub(crate) const STATUS_ADMISSION_COMBINATION: &str = "This combination has no verified admission route.";
 pub(crate) const STATUS_REPORTS_CODEX: &str = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch.";
+pub(crate) const STATUS_CHAT_PROFILE: &str = "Interactive sessions require permissions=\"user_cli\" and workspace_trusted=True.";
+pub(crate) const STATUS_CHAT_PERSISTENT_CONTROL: &str = "This control requires session=\"persistent\". Use session=\"persistent\" to change the mode or title.";
+pub(crate) const STATUS_CHAT_RUN_ONLY: &str = "Run-only features are unavailable for interactive sessions. Use operation=\"run\".";
+pub(crate) const STATUS_CHAT_MODE_UNVERIFIED: &str = "Use a worker with verified interactive mode support.";
+pub(crate) const STATUS_CHAT_INCOMPATIBLE: &str = "Select a compatible {label} CLI with Client(executables=...).";
 pub(crate) const AUTH_STATUS_REQUEST: &str = "Request an auth inventory for this candidate.";
 pub(crate) const AUTH_STATUS_CLI_TOO_OLD: &str = "Upgrade the CLI or select a compatible executable.";
 pub(crate) const AUTH_STATUS_CHECK_FAILED: &str = "Verify the CLI installation and its authentication status.";

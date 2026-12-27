@@ -149,6 +149,7 @@ async fn run_inventory(request: InventoryFrame, writer: &Writer, stop: &Stop, st
     let overrides = [request.codex.is_some(), request.claude.is_some()];
     let operation_facts = request.operation_facts_v1;
     let windows_install = request.windows_install;
+    let answers = request.status_answers.then(|| request.requested_operation.clone());
     let entries = run::operation::inventory(request, stop, start).await;
     let installer_facts = if operation_facts {
         // Prerequisites are optional inventory facts. Leave time to
@@ -167,12 +168,15 @@ async fn run_inventory(request: InventoryFrame, writer: &Writer, stop: &Stop, st
         None
     };
     let cleanup = system::process::settle_orphans(deadline).await;
-    writer.finish_inventory(run::operation::finish_inventory(
-        entries,
-        stop,
-        cleanup.err(),
-        installer_facts,
-    ));
+    let mut entries =
+        run::operation::finish_inventory(entries, stop, cleanup.err(), installer_facts);
+    if let Some(requested) = answers
+        && let Some(platform) = system::platform::current()
+    {
+        let features = serde_json::json!(wire::protocol::FEATURES);
+        rules::status::delivery::attach(&mut entries, &features, requested.as_deref(), platform);
+    }
+    writer.finish_inventory(entries);
 }
 
 /// Answer a leading `check` or `feature_status` frame and give the request that

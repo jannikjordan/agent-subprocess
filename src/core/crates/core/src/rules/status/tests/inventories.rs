@@ -8,8 +8,12 @@ use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 use tokio::time::Instant;
 
-pub(super) const HAND_BUILT_QUERIES: usize = 1466;
-pub(super) const PROBED_QUERIES: usize = 18592;
+pub(super) const HAND_BUILT_QUERIES: usize = 4286;
+pub(super) const PROBED_QUERIES: usize = 47944;
+/// What is no status query of a core: the inventory's own answer, and a list
+/// where Python wants a tuple.
+pub(super) const HAND_BUILT_SKIPPED: [(&str, usize); 2] = [("bad, argument type of the SDK", 2), ("info (not a status)", 2)];
+pub(super) const PROBED_SKIPPED: [(&str, usize); 2] = [("bad, argument type of the SDK", 80), ("info (not a status)", 80)];
 
 /// Whether a bad query only passes a list where Python wants a tuple.
 pub(super) fn language_type(cases: &Value, key: &str) -> bool {
@@ -22,6 +26,21 @@ pub(super) fn arguments(cases: &Value, group: &str, key: &str) -> Value {
     let parts: Vec<&str> = group.split('|').collect();
     if group == "auth" {
         return json!({"operation": "auth"});
+    }
+    if parts[0] == "legacy" {
+        // A number stands where Python wrote 1.
+        let value = |text: &str| match text {
+            "None" => Value::Null,
+            "True" => json!(true),
+            "False" => json!(false),
+            "1" => json!(1),
+            other => json!(other),
+        };
+        let selected: Vec<&str> = key.split(',').filter(|name| !name.is_empty()).collect();
+        return json!({
+            "permissions": value(parts[1]), "session": value(parts[2]),
+            "resume": value(parts[3]), "selected": selected,
+        });
     }
     if group == "bad" {
         let mut bad = cases["queries"]["bad"][key.parse::<usize>().unwrap()].clone();

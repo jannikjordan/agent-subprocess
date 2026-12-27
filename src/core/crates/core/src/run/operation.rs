@@ -444,6 +444,189 @@ mod tests {
         }
     }
 
+    /// Whether the delivered default chat answers call `interactive` available.
+    fn chat_offered(entries: &mut [Value]) -> bool {
+        let features = json!(crate::wire::protocol::FEATURES);
+        let platform = platform::current().unwrap();
+        crate::rules::status::delivery::attach(entries, &features, Some("interactive"), platform);
+        let delivered = &entries[0]["status_answers"];
+        let key = json!(["interactive", "user_cli", null, false, "ask"]);
+        let queries = delivered["queries"].as_array().unwrap();
+        let numbers = &queries.iter().find(|query| query[0] == key).unwrap()[1];
+        let mut rows = numbers
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|number| &delivered["answers"][number.as_u64().unwrap() as usize]);
+        rows.find(|row| row["name"] == "interactive").unwrap()["available"] == true
+    }
+
+    #[tokio::test]
+    async fn a_failed_settlement_closes_chats() {
+        crate::system::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.352 (Claude Code)", &[]);
+        let executable = [binary.to_str().unwrap().to_owned()];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for failed in [false, true] {
+            let (_handle, stop) = crate::system::process::stop_channel();
+            let info = provider_info_for(Provider::Claude, Some(&executable), false, Some("interactive"), &stop, deadline).await;
+            let mut entries = finish_inventory(vec![info], &stop, failed.then(Failure::timeout), None);
+            let chat = entries[0]["feature_checks"]["interactive"].clone();
+            assert_eq!(chat["compatible"], !failed, "{chat}");
+            if failed {
+                assert_eq!(chat["probe_error"]["message"], Failure::timeout().message);
+            }
+            assert_eq!(chat_offered(&mut entries), !failed, "{chat}");
+        }
+    }
+
+    /// A signed-in CLI of `provider` that takes no argument of its own, as sign-in requires.
+    fn settled_candidate(root: &Path, provider: Provider, operation: &str) -> PathBuf {
+        if provider == Provider::Claude {
+            let binary = inventory_candidate(root, operation, "2.1.400 (Claude Code)", &[]);
+            // Sign-in also asks for the agents, which it does not list by itself.
+            let path = binary.with_file_name("claude.exe.scenario.json");
+            let mut scenario: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            scenario["agents"] = json!({"result": []});
+            // Sign-in trusts only the store it was started with.
+            let store = std::env::var("CLAUDE_CONFIG_DIR").unwrap();
+            scenario["account"]["result"]["configDirectory"] = json!(store);
+            std::fs::write(path, scenario.to_string()).unwrap();
+            return binary;
+        }
+        let help = concat!(
+            include_str!("../../../../../../tests/conformance/help/codex-exec.txt"),
+            "\n",
+            include_str!("../../../../../../tests/conformance/help/codex-app-server.txt"),
+        );
+        let account = json!({"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true});
+        let mut scenario = json!({"version": "codex-cli 0.200.0", "help": {"raw": help}});
+        if operation == "auth" {
+            scenario["session"] = json!({"script": [
+                {"expect": {"id": 1, "method": "initialize"}},
+                {"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": {"$var": "codex_home"},
+                                              "platformFamily": "synthetic", "platformOs": "synthetic"}}},
+                {"expect": {"method": "initialized"}},
+                {"expect": {"id": 2, "method": "account/read"}},
+                {"send": {"id": 2, "result": account}},
+            ]});
+        } else {
+            scenario["account"] = json!({"result": account});
+        }
+        let directory = root.join(operation);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("codex.exe");
+        fake_cli::executable::copy(evidence::schema_fake_cli(), &path).unwrap();
+        std::fs::write(directory.join("codex.exe.scenario.json"), scenario.to_string()).unwrap();
+        path
+    }
+
+    /// The default answers of `entry` that depend on it, each key with its rows.
+    /// A question without an operation reads the static rules only.
+    fn delivered_rows(entry: &Value, operation: &str) -> Vec<(Value, Vec<Value>)> {
+        let mut entries = [entry.clone()];
+        let features = json!(crate::wire::protocol::FEATURES);
+        let platform = platform::current().unwrap();
+        crate::rules::status::delivery::attach(&mut entries, &features, Some(operation), platform);
+        let delivered = &entries[0]["status_answers"];
+        let queries = delivered["queries"].as_array().unwrap_or_else(|| panic!("unreadable: {entry}"));
+        queries
+            .iter()
+            .filter(|query| !query[0][0].is_null())
+            .map(|query| {
+                let numbers = query[1].as_array().unwrap().iter();
+                let rows = numbers.map(|number| delivered["answers"][number.as_u64().unwrap() as usize].clone());
+                (query[0].clone(), rows.collect())
+            })
+            .collect()
+    }
+
+    fn open_rows(answers: &[(Value, Vec<Value>)]) -> Vec<String> {
+        let rows = answers.iter().flat_map(|(key, rows)| rows.iter().map(move |row| (key, row)));
+        rows.filter(|(_, row)| row["available"] == true)
+            .map(|(key, row)| format!("{key} {}", row["name"]))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_settlement_offers_nothing() {
+        const CHILD: &str = "AGENT_SUBPROCESS_TEST_SETTLEMENT";
+        if std::env::var_os(CHILD).is_none() {
+            // Sign-in reads the provider homes, which a fresh system lacks.
+            let home = platform::TemporaryDirectory::for_test();
+            let [claude, codex] = [".claude", ".codex"].map(|name| home.path().join(name));
+            for store in [&claude, &codex] {
+                platform::create_private_directory(store).unwrap();
+            }
+            let home = home.path().as_os_str();
+            crate::child_test::run_in_child(
+                "run::operation::tests::a_failed_settlement_offers_nothing",
+                &[
+                    (CHILD, "1".as_ref()),
+                    ("HOME", home),
+                    ("USERPROFILE", home),
+                    ("CLAUDE_CONFIG_DIR", claude.as_os_str()),
+                    ("CODEX_HOME", codex.as_os_str()),
+                ],
+            );
+            return;
+        }
+        crate::system::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        for provider in [Provider::Claude, Provider::Codex] {
+            // A sign-in inventory carries the installer's facts only where the SDK asks for them.
+            for (operation, negotiated) in [("run", false), ("interactive", false), ("auth", true), ("auth", false)] {
+                let directory = root.path().join(provider.name()).join(negotiated.to_string());
+                let binary = settled_candidate(&directory, provider, operation);
+                let executable = [binary.to_str().unwrap().to_owned()];
+                for cause in [None, Some("cleanup"), Some("invalid frame")] {
+                    let (handle, stop) = crate::system::process::stop_channel();
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    // As [`inventory`] asks Claude when the entry carries sign-in facts.
+                    let probed = if negotiated && provider == Provider::Claude { "auth_with_gui" } else { operation };
+                    let info = provider_info_for(provider, Some(&executable), false, Some(probed), &stop, deadline).await;
+                    if cause == Some("invalid frame") {
+                        handle.request(StopReason::Invalid);
+                    }
+                    let failure = match cause {
+                        Some("cleanup") => Some(Failure::timeout()),
+                        Some(_) => Some(Failure::invalid_frame()),
+                        None => None,
+                    };
+                    let installers = negotiated.then(|| {
+                        [(); 2].map(|()| json!({"reason": null, "source": null, "setup_url": null, "remedy": null}))
+                    });
+                    let cleanup = (cause == Some("cleanup")).then(Failure::timeout);
+                    let entries = finish_inventory(vec![info], &stop, cleanup, installers);
+                    let answers = delivered_rows(&entries[0], operation);
+                    let case = format!("{} {operation} {negotiated} {cause:?}", provider.name());
+                    let Some(failure) = failure else {
+                        let open = open_rows(&answers);
+                        let expected = if operation == "auth" { "\"auth_status\"" } else { "" };
+                        assert!(open.iter().any(|row| row.ends_with(expected)), "{case}: {}", entries[0]);
+                        continue;
+                    };
+                    assert_eq!(open_rows(&answers), Vec::<String>::new(), "{case}");
+                    let (key, name) = match operation {
+                        "run" => (json!([operation, "prompt_only", null, false, "ask"]), "text"),
+                        "interactive" => (json!([operation, "user_cli", null, false, "ask"]), "interactive"),
+                        _ => (json!([operation, null, null, null, null]), "auth_status"),
+                    };
+                    let rows = &answers.iter().find(|(known, _)| *known == key).unwrap().1;
+                    let row = rows.iter().find(|row| row["name"] == name).unwrap();
+                    let code = match (operation, negotiated) {
+                        ("auth", true) => "auth_check_failed",
+                        ("auth", false) => "unsupported_setting",
+                        _ => failure.code,
+                    };
+                    assert_eq!(row["code"], code, "{case}: {row}");
+                    assert_eq!(row["message"], failure.message, "{case}: {row}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unknown_inventory_status_omits_auth_source_and_plan() {
         crate::system::process::start_test_spawner();
@@ -2696,18 +2879,13 @@ mod schema_tests {
         let Some(gate) = crate::base::hooks::exit_gate_directory("run") else {
             // The debug hook reads the environment. Isolate it from other tests.
             let gate = platform::TemporaryDirectory::for_test();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "run::operation::schema_tests::timely_validation_survives_late_provider_drain_once",
-                ])
-                .env(
+            crate::child_test::run_in_child(
+                "run::operation::schema_tests::timely_validation_survives_late_provider_drain_once",
+                &[(
                     crate::base::hooks::EXIT_GATE,
-                    format!("run:{}", gate.path().display()),
-                )
-                .output()
-                .unwrap();
-            crate::child_test::assert_ran_one_test(&output);
+                    format!("run:{}", gate.path().display()).as_ref(),
+                )],
+            );
             return;
         };
         tokio::runtime::Builder::new_current_thread()
@@ -2800,12 +2978,13 @@ mod schema_tests {
     fn assert_run_rejects_incomplete_drain(test: &str, capped: bool) {
         let Some(gate) = crate::base::hooks::exit_gate_directory("run") else {
             let gate = platform::TemporaryDirectory::for_test();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test])
-                .env(crate::base::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
-                .output()
-                .unwrap();
-            crate::child_test::assert_ran_one_test(&output);
+            crate::child_test::run_in_child(
+                test,
+                &[(
+                    crate::base::hooks::EXIT_GATE,
+                    format!("run:{}", gate.path().display()).as_ref(),
+                )],
+            );
             return;
         };
         use std::io::BufRead;

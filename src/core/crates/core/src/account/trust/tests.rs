@@ -575,15 +575,10 @@ fn sidecar_serializes_processes_even_after_config_replacement() {
     let lock = paths.lock().unwrap();
     fs::rename(&paths.store, paths.profile.join("before")).unwrap();
     fs::write(&paths.store, "absent\nkeep").unwrap();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "account::trust::tests::sidecar_serializes_processes_even_after_config_replacement",
-        ])
-        .env(CHILD, dir.path())
-        .output()
-        .unwrap();
-    crate::child_test::assert_ran_one_test(&result);
+    crate::child_test::run_in_child(
+        "account::trust::tests::sidecar_serializes_processes_even_after_config_replacement",
+        &[(CHILD, dir.path().as_os_str())],
+    );
     drop(lock);
     assert!(paths.lock().is_ok());
 }

@@ -1,13 +1,15 @@
 //! The app_tools profile: one entry, and a part only where a query selects it.
 
-use super::{Ask, Status};
+use super::{Ask, Status, chat};
 use crate::base::failure::Failure;
 use crate::install::compat::release_triplet;
 use crate::providers::Provider;
 use crate::providers::claude_session::app_tools::{MULTI_SERVER, Needs, Route, SYSTEM_PROMPT, minimum};
 use crate::rules::run_rules::table;
+use crate::run::run_usage::TURN_USAGE;
 
-const PROFILE: &str = "app_tools";
+pub(crate) const PROFILE: &str = "app_tools";
+const CHAT_PROFILE: &str = "interactive_app_tools";
 /// Parts of the profile with live evidence of their own.
 const PARTS: [(&str, &str); 2] = [
     (MULTI_SERVER, table::STATUS_APP_MULTI_SERVER),
@@ -23,61 +25,101 @@ pub(super) fn part_refusal(name: &str) -> Option<Status> {
     })
 }
 
+/// What a query of the profile can ask beside it. A chat reports turn usage too.
+fn parts(ask: &Ask) -> impl Iterator<Item = &'static str> {
+    let usage = ask.query.chat.then_some(TURN_USAGE);
+    PARTS.iter().map(|&(part, _)| part).chain(usage)
+}
+
 pub(super) fn statuses(ask: &Ask) -> Vec<Status> {
-    let parts = PARTS.iter().map(|&(part, _)| part);
+    let parts = parts(ask);
     std::iter::once(PROFILE)
         .chain(parts.filter(|part| ask.query.selected.contains(part)))
         .map(|name| status(ask, name))
         .collect()
 }
 
+/// The problem, reason and minimum version of one part, before a chat's turn
+/// usage is judged.
+type Found = (Option<String>, Option<String>, bool);
+
+/// The part the inventory reports for `name`, and whether it reports one.
+fn reported(ask: &Ask, name: &'static str) -> Found {
+    // Turn usage has no part of its own: it rides on the profile.
+    let source = if name == TURN_USAGE { PROFILE } else { name };
+    let part = ask.candidate().and_then(|facts| {
+        facts.app.iter().find_map(|(part, found)| (*part == source).then_some(found))
+    });
+    let problem = part.and_then(|found| found.problem.clone());
+    let minimum = part.and_then(|found| found.minimum_version.clone());
+    if name == TURN_USAGE
+        && problem.is_none()
+        && !chat::turn_usage_verified(ask, &ask.query.permissions, ask.retention())
+    {
+        let unverified = table::STATUS_TURN_USAGE_UNVERIFIED.to_owned();
+        return (Some(unverified), None, part.is_some());
+    }
+    (problem, minimum, part.is_some())
+}
+
+/// The worker bits a part needs.
+fn bits(ask: &Ask, name: &'static str) -> Vec<&'static str> {
+    let base = if ask.query.chat { CHAT_PROFILE } else { PROFILE };
+    let bit = if name == PROFILE { base } else { name };
+    let session = ["interactive", "interactive_ephemeral", base];
+    let mut bits = if ask.query.chat { session.to_vec() } else { vec![base] };
+    bits.push(bit);
+    bits
+}
+
 /// Why this query cannot take the profile, with the reason.
 fn problem(ask: &Ask, name: &'static str) -> (Option<String>, &'static str, Option<String>) {
-    let profile = ask.run_facts().and_then(|facts| {
-        facts.app.iter().find_map(|(part, found)| (*part == name).then_some(found))
-    });
-    let problem = profile.and_then(|found| found.problem.clone());
-    let minimum = profile.and_then(|found| found.minimum_version.clone());
-    let foreign = ask.query.selected.iter().any(|name| PARTS.iter().all(|(part, _)| part != name));
+    let (problem, minimum, known) = reported(ask, name);
+    let route = if ask.query.chat { "session" } else { "run" };
+    let foreign = ask.query.selected.iter().any(|name| parts(ask).all(|part| part != *name));
+    let missing = bits(ask, name).into_iter().find(|bit| !ask.facts.has_core(bit));
+    let inventory = || table::STATUS_APP_INVENTORY.replace("{operation}", ask.operation());
     if ask.facts.provider != Provider::Claude {
-        let text = table::STATUS_APP_PROVIDER.replace("{route}", "run");
+        let text = table::STATUS_APP_PROVIDER.replace("{route}", route);
         (Some(text), "unsupported_route", minimum)
     } else if ask.retention() != "ephemeral"
         || foreign
-        || !ask.tools.is_empty()
+        || ask.query.names_native_tools()
         || ask.query.approval_mode != "ask"
     {
-        let text = table::STATUS_APP_SHAPE.replace("{route}", "run");
+        let text = table::STATUS_APP_SHAPE.replace("{route}", route);
         (Some(text), "unsupported_combination", minimum)
-    } else if !ask.facts.has_core(PROFILE) || !ask.facts.has_core(name) {
-        (Some(table::STATUS_APP_WORKER.replace("{bit}", name)), "worker", minimum)
-    } else if profile.is_none() {
-        let text = table::STATUS_APP_INVENTORY.replace("{operation}", "run");
-        (Some(text), "missing_inventory", minimum)
+    } else if missing.is_some() {
+        let bit = bits(ask, name).pop().unwrap_or(name);
+        (Some(table::STATUS_APP_WORKER.replace("{bit}", bit)), "worker", minimum)
+    } else if !known {
+        (Some(inventory()), "missing_inventory", minimum)
     } else {
         match (floor(ask, name), minimum) {
             (Ok(floor), Some(claimed)) if release_triplet(&claimed) >= Some(floor) => {
                 (problem, "candidate", Some(claimed))
             }
-            // The facts claim what a run of this platform would refuse.
+            // The facts claim what a request of this platform would refuse.
             (Err(failure), Some(_)) => (Some(failure.message), "unqualified_platform", None),
-            (Ok(_), Some(_)) => (Some(table::STATUS_APP_INVENTORY.replace("{operation}", "run")), "missing_inventory", None),
+            (Ok(_), Some(_)) => (Some(inventory()), "missing_inventory", None),
             (_, None) => (problem, "unqualified_platform", None),
         }
     }
 }
 
-/// The lowest version the run accepts for one part, over the machines of this system.
+/// The lowest version a request accepts for one part, over the machines of
+/// this system.
 fn floor(ask: &Ask, name: &str) -> Result<[u32; 3], Failure> {
     let needs = Needs {
-        route: Route::Run,
+        route: if ask.query.chat { Route::Session } else { Route::Run },
         named: name == MULTI_SERVER,
         system_prompt: name == SYSTEM_PROMPT,
     };
     let os = ask.platform.name();
     let run = |machine| minimum(ask.facts.provider, ask.platform, machine, needs);
+    let routes = if ask.query.chat { table::APP_TOOLS_SESSION_ROUTES } else { table::APP_TOOLS_ROUTES };
     let mut found = run("");
-    for &(_, machine, _) in table::APP_TOOLS_ROUTES.iter().filter(|row| row.0 == os) {
+    for &(_, machine, _) in routes.iter().filter(|row| row.0 == os) {
         let next = run(machine);
         found = match (found, next) {
             (Ok(one), Ok(other)) => Ok(one.min(other)),
@@ -92,6 +134,7 @@ fn status(ask: &Ask, name: &'static str) -> Status {
     let (problem, reason, minimum) = problem(ask, name);
     let qualified = minimum.is_some();
     let open = problem.is_none();
+    let native: &[&str] = if qualified && !ask.query.chat { table::APP_TOOLS_NATIVE } else { &[] };
     Status {
         name,
         available: open,
@@ -106,6 +149,6 @@ fn status(ask: &Ask, name: &'static str) -> Status {
         minimum_version: minimum,
         remedy: None,
         live_verified: Some(qualified),
-        eligible_native_tools: if qualified { table::APP_TOOLS_NATIVE } else { &[] },
+        eligible_native_tools: native,
     }
 }

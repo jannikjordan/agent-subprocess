@@ -9,11 +9,13 @@ mod entry;
 mod tests;
 
 use crate::providers::Provider;
-pub(crate) use candidate::RunFacts;
+pub(crate) use candidate::{APP_PARTS, Candidate, ChatFacts, RunFacts};
 use serde_json::{Map, Value};
 
 /// Longer texts are no fact a core sends.
 const MAX_TEXT: usize = 32 * 1024;
+/// The longest path a core can start: 32767 UTF-16 units on Windows.
+const MAX_PATH: usize = 3 * MAX_TEXT;
 /// The limit of a text an answer may repeat. The longest message a core writes
 /// has under 2 KiB.
 const MAX_PROBLEM: usize = 4 * 1024;
@@ -41,6 +43,7 @@ pub(crate) struct Facts {
     pub(crate) models_listed: bool,
     pub(crate) model_catalog_error: Option<String>,
     pub(crate) run: Option<RunFacts>,
+    pub(crate) interactive: Option<Box<ChatFacts>>,
     pub(crate) auth: Vec<(String, Option<String>)>,
     pub(crate) detection: Option<auth::Detection>,
     /// The GUI route's reason, where the entry reports the route.
@@ -93,9 +96,13 @@ fn list(value: &Value, limit: usize) -> Option<&Vec<Value>> {
 }
 
 fn text(value: &Value) -> Option<String> {
+    text_within(value, MAX_TEXT)
+}
+
+fn text_within(value: &Value, limit: usize) -> Option<String> {
     value
         .as_str()
-        .filter(|text| text.len() <= MAX_TEXT)
+        .filter(|text| text.len() <= limit)
         .map(str::to_owned)
 }
 

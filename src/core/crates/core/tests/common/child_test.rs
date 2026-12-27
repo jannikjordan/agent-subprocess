@@ -11,3 +11,14 @@ pub fn assert_ran_one_test(output: &std::process::Output) {
         "the child ran no test: {report}"
     );
 }
+
+/// Run `test` of this binary again with `env` added, and require that it passed.
+/// What reads the environment gets its own values there, apart from other tests.
+pub fn run_in_child(test: &str, env: &[(&str, &std::ffi::OsStr)]) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert_ran_one_test(&output);
+}

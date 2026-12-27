@@ -139,7 +139,7 @@ fn an_answer_repeats_a_fact_only_as_message_or_deferred_check() {
             }
         }
     }
-    assert!(readable_facts.len() > 10, "{readable_facts:?}");
+    assert_eq!(readable_facts.len(), 109, "{readable_facts:?}");
     assert_eq!(fields, BTreeSet::from(["deferred_checks", "message"]));
 }
 
@@ -234,6 +234,25 @@ fn run_facts_of_the_other_provider_or_below_the_configured_floor_are_refused() {
 }
 
 #[test]
+fn chat_facts_that_open_ephemeral_routes_below_the_session_floor_are_refused() {
+    for (provider, old) in [("claude", "2.0.0 (Claude Code)"), ("codex", "codex-cli 0.100.0")] {
+        let mut entry = entry(provider);
+        entry["feature_checks"].as_object_mut().unwrap().remove("run");
+        let chat = &mut entry["feature_checks"]["interactive"];
+        chat["source"] = json!("fallback");
+        chat["version"] = json!(old);
+        assert!(!readable(&entry), "{provider} with an open ephemeral route and no refusal");
+        let mut refused = entry.clone();
+        refused["feature_checks"]["interactive"]["ephemeral_error"] =
+            json!({"code": "unsupported_setting", "message": "Synthetic."});
+        assert!(readable(&refused), "{provider} with the refusal of the version");
+        // Without route checks the probe never compared the version.
+        entry["feature_checks"]["interactive"]["route_checks"] = json!({});
+        assert!(readable(&entry), "{provider} without route checks");
+    }
+}
+
+#[test]
 fn a_name_no_core_registers_is_refused() {
     let change = |pointer: &str, name: &str, value: Value| {
         let mut entry = entry("claude");
@@ -323,4 +342,90 @@ fn the_schema_allows_the_entries_the_core_reads() {
         asked_entries += 1;
     }
     assert!(asked_entries > 100, "{asked_entries}");
+}
+
+/// The frame schema closes every object of the facts that the reader closes.
+#[test]
+fn an_unknown_nested_member_is_invalid_for_the_schema_and_the_reader() {
+    let cases = super::rules("cases.json");
+    let entry = &cases["facts"]["entries"]["claude"];
+    let query = json!({"operation": "auth"});
+    let frame = |facts: &Value| {
+        json!({"type": "feature_status", "id": "asked", "query": query, "facts": facts, "core_features": []})
+    };
+    assert!(super::valid("feature-status.schema.json", &frame(entry)));
+    let error = json!({"code": "cli_missing", "message": "Synthetic."});
+    let mut base = entry.clone();
+    base["error"] = error.clone();
+    base["limits"] = json!([{"kind": "weekly", "used_percent": 1, "resets_at": null, "window_minutes": 1}]);
+    base["feature_checks"]["run"]["probe_error"] = error;
+    assert!(super::valid("feature-status.schema.json", &frame(&base)));
+    for pointer in [
+        "/error",
+        "/limits/0",
+        "/feature_checks",
+        "/feature_checks/run",
+        "/feature_checks/run/app_tools",
+        "/feature_checks/run/probe_error",
+    ] {
+        let mut changed = base.clone();
+        changed.pointer_mut(pointer).unwrap()["other"] = json!(1);
+        assert!(!super::valid("feature-status.schema.json", &frame(&changed)), "{pointer}");
+        assert!(super::Facts::read(&changed, &json!([]), None).is_none(), "{pointer}");
+    }
+}
+
+#[test]
+fn a_repeated_name_answers_like_a_single_one() {
+    let asked = asked(entry("claude"), "run");
+    let repeated = |names: &[&str]| json!(names.repeat(20));
+    let legacy = json!({"operation": null, "permissions": "prompt_only", "session": null, "resume": false});
+    let run = json!({
+        "operation": "run", "permissions": "prompt_only", "session": null, "resume": false,
+        "approval_mode": "ask", "native_tools": [],
+    });
+    for (query, names) in [
+        (legacy, &["reports", "output_schema"][..]),
+        (run, &["auto_deny", "reports", "auto_approve"][..]),
+    ] {
+        let answer = |selected: Value| {
+            let mut query = query.clone();
+            query["selected"] = selected;
+            let frame = json!({
+                "type": "feature_status", "id": "asked", "query": query, "facts": entry("claude"),
+                "core_features": [],
+            });
+            assert!(valid("feature-status.schema.json", &frame), "{query}");
+            asked.ask(&query, Platform::Darwin)
+        };
+        let once = answer(json!(names));
+        assert!(once.is_some());
+        assert_eq!(answer(repeated(names)), once, "{query}");
+    }
+}
+
+#[test]
+fn the_app_profile_answers_before_the_tool_names_are_checked() {
+    for (operation, session) in [("run", Value::Null), ("interactive", json!("ephemeral"))] {
+        let mut entry = entry("claude");
+        let facts = &mut entry["feature_checks"][operation];
+        facts["app_tools"] = json!({"problem": null, "minimum_version": "2.1.354"});
+        let asked = asked(entry, operation);
+        let answer = |tools: Value| {
+            let query = json!({
+                "operation": operation, "permissions": "app_tools", "session": session, "resume": false,
+                "selected": [], "approval_mode": "ask", "native_tools": tools,
+            });
+            asked.answer(&query, Platform::Darwin).unwrap()
+        };
+        for empty in [Value::Null, json!([]), json!(""), json!(false), json!(0), json!({})] {
+            let found = answer(empty.clone());
+            assert_eq!(found["features"][0]["available"], true, "{operation} {empty}: {found}");
+        }
+        let named = answer(json!(["web_search"]));
+        assert_eq!(named["features"][0]["available"], false, "{operation}: {named}");
+        for unknown in [json!(["bogus"]), json!(["web_search", "web_search"]), json!("bogus"), json!(true), json!(1)] {
+            assert_eq!(answer(unknown.clone()), named, "{operation} {unknown}");
+        }
+    }
 }

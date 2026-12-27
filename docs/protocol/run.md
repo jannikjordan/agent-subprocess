@@ -8,7 +8,7 @@ Encode one-shot run requests and interpret the terminal result.
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../../src/protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
 | SDK to core | `run` | [run](../../src/protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
-| SDK to core | `list_providers` | [list-providers](../../src/protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
+| SDK to core | `list_providers` | [list-providers](../../src/protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider, optional [`status_answers`](#delivered-status-answers) |
 | SDK to core | `cancel` | [cancel](../../src/protocol/schema/cancel.schema.json) | No fields |
 | core to SDK | `event` | [event](../../src/protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
 | core to SDK, last | `finished` | [finished](../../src/protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
@@ -66,21 +66,40 @@ SDK writes it ([`check`](../../src/protocol/schema/check.schema.json),
 
 ## Status questions
 
-A core that lists `feature_status` answers which features a run could use, or which
-sign-in routes are open
+A core that lists `feature_status` answers which features a run or a chat could use, or
+which sign-in routes are open
 ([`feature_status`](../../src/protocol/schema/feature-status.schema.json),
-[`status`](../../src/protocol/schema/status.schema.json)). Chats are not answered yet.
-No CLI starts and no provider file is read.
+[`status`](../../src/protocol/schema/status.schema.json)). No CLI starts and no provider
+file is read.
 
 - One question per process, as its first frame. Then only the end of input follows
   (exit 0, no `finished`); anything else ends the core with exit status 2.
 - `facts` is one provider's [inventory](inventory.md#provider-inventory) entry as the
-  core sent it. An unknown member or value, a value beyond its limit or facts that
-  contradict one another make the frame invalid.
+  core sent it, without `status_answers`. An unknown member or value, a value beyond its
+  limit or facts that contradict one another make the frame invalid.
+- A query with `operation: null` asks the static rules of schema, reports and answer
+  deltas.
+- A name repeated in `selected` counts once. `permissions: "app_tools"` answers before
+  `native_tools` is read.
 - The answer shares the selection rules of `check`. What a check defers stays in
   `deferred_checks`, so the run asks again.
 - The core does not check where `facts` come from. The SDK sends each entry only to
   the core that reported it, on the same system.
+
+### Delivered status answers
+
+With `status_answers: true`, `list_providers` adds to each entry the answer to every
+question without selected features or native tools, so an SDK can read it without
+another process. Without the member, or with `false`, the frame does not change.
+
+- `answers` holds each row once. `queries` lists `[key, numbers]`, where each number is
+  an index into `answers`. The reader checks that it is below the length of `answers`.
+- A key is `[operation, permissions, session, resume, approval_mode]`, `null` where the
+  question carries no such member. Sign-in has one key, `["auth", null, null, null, null]`.
+- A delivered answer equals the answer to the same fresh question.
+- An entry the core cannot read back gets no `status_answers`. A fresh question about it
+  is invalid too.
+- Remove `status_answers` from an entry before sending it as `facts`.
 
 ## Retention and resume
 

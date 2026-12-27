@@ -40,11 +40,7 @@ pub(super) fn statuses(facts: &Facts) -> Vec<Status> {
 /// A route can refuse the caller on its own, even with a failed CLI probe.
 /// Only the routes that need that probe take its reason.
 fn route(facts: &Facts, name: &'static str, problem: Option<&str>, shared: Option<&str>) -> Status {
-    let dependent = match facts.provider {
-        Provider::Codex => "device_sign_in",
-        Provider::Claude => "terminal_sign_in",
-    };
-    let dependent = ["auth_status", "sign_out", dependent].contains(&name);
+    let dependent = host_auth::probe_routes(facts.provider).contains(&name);
     let reason = facts
         .detection
         .as_ref()

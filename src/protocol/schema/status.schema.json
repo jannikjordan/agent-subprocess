@@ -24,7 +24,11 @@
     },
     "features": {
       "type": "array",
-      "items": {
+      "items": {"$ref": "#/$defs/row"}
+    }
+  },
+  "$defs": {
+    "row": {
         "type": "object",
         "required": ["name", "available", "code", "message", "minimum_version", "deferred_checks", "reason", "remedy", "live_verified", "eligible_native_tools"],
         "additionalProperties": false,
@@ -40,6 +44,45 @@
           "live_verified": {"type": ["boolean", "null"]},
           "eligible_native_tools": {"type": "array", "items": {"type": "string"}}
         }
+      },
+    "status_answers": {
+      "description": "The default answers of one inventory entry, asked for with status_answers in list_providers: every feature_status question without selected features or native tools. answers holds each row once; queries lists each question by its key [operation, permissions, session, resume, approval_mode], null where the question carries no such member, with the numbers of its rows in answers.",
+      "type": "object",
+      "required": ["queries", "answers"],
+      "additionalProperties": false,
+      "properties": {
+        "queries": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "description": "[operation, permissions, session, resume, approval_mode]",
+                "type": "array",
+                "minItems": 5,
+                "maxItems": 5,
+                "prefixItems": [
+                  {"enum": ["run", "interactive", "auth", null]},
+                  {"enum": ["prompt_only", "workspace_read", "user_cli", "app_tools", null]},
+                  {"enum": ["ephemeral", "persistent", null]},
+                  {"enum": [true, false, null]},
+                  {"anyOf": [{"$ref": "common.schema.json#/$defs/approval_mode"}, {"type": "null"}]}
+                ]
+              },
+              {
+                "description": "Indexes into answers. A schema cannot bound them by its length, so a reader checks that each is below it.",
+                "type": "array",
+                "maxItems": 128,
+                "items": {"type": "integer", "minimum": 0}
+              }
+            ],
+            "items": false
+          }
+        },
+        "answers": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/row"}}
       }
     }
   }
