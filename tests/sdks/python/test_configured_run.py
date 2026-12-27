@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar
+from _binaries import fake_core, real_core
+from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, observations
 from _policy_cells import CODEX_OPEN
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
@@ -215,9 +215,23 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                                                       *(['usage'] if usage else []), 'finished'])
 
     async def test_configured_codex_workspace_untrusted_survives_sdk_transport(self):
-        from _scenarios import install_fake, observations
-        from _binaries import real_core
+        result, methods = await self.codex_configured_run()
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error.code, "unsupported_setting", result.error)
+        self.assertEqual(result.error.reason, "workspace_untrusted", result.error)
+        self.assertIsNone(result.error.tool)
+        self.assertIsNone(result.error.remedy)
+        self.assertIn("config/read", methods)
+        self.assertNotIn("turn/start", methods)
 
+    @unittest.skipUnless(os.name == "nt", "Windows resolves ProgramData with SystemDrive")
+    async def test_configured_codex_run_without_system_drive_names_the_variable(self):
+        result, _ = await self.codex_configured_run(without=("SystemDrive",))
+        self.assertEqual(result.error.code, "unsupported_setting", result.error)
+        self.assertIn("SystemDrive environment variable", result.error.message)
+
+    async def codex_configured_run(self, without=()):
+        """A configured Codex run on the real core against a fake CLI that trusts no workspace."""
         async with self.case_directory() as root:
             home = root / "home"
             profile = home / ".codex"
@@ -243,17 +257,12 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
             client._core = real_core()
             with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home),
                                           "CODEX_HOME": str(profile), "APPDATA": str(home)}):
+                for name in without:
+                    os.environ.pop(name, None)
                 result = await client.run(RunRequest(
                     "codex", workspace, Prompt.text("Synthetic"), permissions="user_cli", workspace_trusted=True,
                 ))
-            self.assertEqual(result.status, "failed")
-            self.assertEqual(result.error.code, "unsupported_setting", result.error)
-            self.assertEqual(result.error.reason, "workspace_untrusted", result.error)
-            self.assertIsNone(result.error.tool)
-            self.assertIsNone(result.error.remedy)
-            methods = [row.get("received", {}).get("method") for row in observations(root)]
-            self.assertIn("config/read", methods)
-            self.assertNotIn("turn/start", methods)
+            return result, [row.get("received", {}).get("method") for row in observations(root)]
 
     async def test_missing_run_bit_leaves_core_stdin_untouched(self):
         from _scenarios import read_observations

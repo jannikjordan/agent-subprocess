@@ -110,6 +110,7 @@ block.
 | Core lacks a required feature | `core_error` [4] |
 | Earlier SDK sends a bare `permissions="user_cli"` | `invalid_request` [5] |
 | Invalid event-window bounds or missing members | `invalid_request`, before the CLI starts |
+| Codex on Windows without the `SystemDrive` variable | `unsupported_setting` [6] |
 
 **[1]** The message is:
 
@@ -130,6 +131,9 @@ A missing policy feature gives the exact message:
 > The core does not support approval_policy. Upgrade the SDK and bundled core together.
 
 **[5]** This also applies when no schema, reports or deltas were requested.
+
+**[6]** Windows needs the variable to resolve the `ProgramData` folder, which holds Codex system
+settings. Set it in the application's environment, such as `C:`. The message names it.
 
 ## Features the core must announce
 
