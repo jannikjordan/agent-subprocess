@@ -13,6 +13,18 @@
     "custom_executable": {"type": "boolean"},
     "windows_install": {"type": "boolean"}
   },
+  "x-install-sources": {
+    "claude": {
+      "setup": "https://code.claude.com/docs/en/setup",
+      "unix": "https://claude.ai/install.sh",
+      "windows": "https://claude.ai/install.cmd"
+    },
+    "codex": {
+      "setup": "https://developers.openai.com/codex/cli/",
+      "unix": "https://chatgpt.com/codex/install.sh",
+      "windows": "https://chatgpt.com/codex/install.ps1"
+    }
+  },
   "$defs": {
     "reason": {
       "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"]

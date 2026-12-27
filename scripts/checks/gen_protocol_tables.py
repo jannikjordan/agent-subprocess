@@ -433,6 +433,9 @@ def render_python(data: dict) -> str:
     lines.append(f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}")
     hints = {(provider, method): hint for provider, method, hint in auth_timeout_hints()}
     lines.append(f"AUTH_TIMEOUT_HINTS = {hints!r}")
+    sources = {name: ((entry["unix"], entry["windows"]), entry["setup"]) for name, entry in install_sources().items()}
+    lines.append("# ((Unix source, Windows source), setup page) of each provider's installer.")
+    lines.append(f"INSTALL_SOURCES = {sources!r}")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
@@ -631,6 +634,11 @@ def auth_timeout_hints() -> tuple:
     return tuple((provider, method, pointer(auth, path)) for provider, method, path in auth["x-auth-timeout-hints"])
 
 
+def install_sources() -> dict:
+    """The Unix and Windows recipe source and the setup page of each provider's installer."""
+    return load("install-cli")["x-install-sources"]
+
+
 def rust_str(text: str) -> str:
     """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
     if not text.isascii():
@@ -693,6 +701,8 @@ def render_rust(data: dict) -> str:
     lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]
     rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in auth_timeout_hints())
     lines.append(f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];")
+    for name, entry in install_sources().items():
+        lines += [f"pub(crate) const INSTALL_{name.upper()}_{key.upper()}: &str = {rust_str(value)};" for key, value in entry.items()]
     config = load("run")["x-approval-policy"]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]

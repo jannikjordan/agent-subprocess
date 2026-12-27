@@ -2,6 +2,7 @@
 use crate::system::claims::LockedFile;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
+use crate::rules::run_rules::table;
 use crate::{run::operation, system::process, wire::protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,11 +45,11 @@ fn recipe(provider: Provider) -> Recipe {
     match provider {
         Provider::Claude => Recipe {
             source: if cfg!(windows) {
-                "https://claude.ai/install.cmd"
+                table::INSTALL_CLAUDE_WINDOWS
             } else {
-                "https://claude.ai/install.sh"
+                table::INSTALL_CLAUDE_UNIX
             },
-            setup: "https://code.claude.com/docs/en/setup",
+            setup: table::INSTALL_CLAUDE_SETUP,
             #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
             hosts: ["claude.ai", "downloads.claude.ai"],
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -60,11 +61,11 @@ fn recipe(provider: Provider) -> Recipe {
         },
         Provider::Codex => Recipe {
             source: if cfg!(windows) {
-                "https://chatgpt.com/codex/install.ps1"
+                table::INSTALL_CODEX_WINDOWS
             } else {
-                "https://chatgpt.com/codex/install.sh"
+                table::INSTALL_CODEX_UNIX
             },
-            setup: "https://developers.openai.com/codex/cli/",
+            setup: table::INSTALL_CODEX_SETUP,
             #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
             hosts: ["chatgpt.com", "releases.openai.com"],
             #[cfg(any(target_os = "linux", target_os = "macos"))]
