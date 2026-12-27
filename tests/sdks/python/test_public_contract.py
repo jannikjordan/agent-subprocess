@@ -364,6 +364,8 @@ class ClientValidationTest(_FakeCodexTest):
             "non-path argument": {"codex": (absolute, 3)},
             "NUL character": {"codex": absolute + "\0"},
             "not a command": {"codex": 5},
+            "no mapping": 1,
+            "pairs, not a mapping": [("codex", absolute)],
         }
         for name, executables in invalid.items():
             with self.subTest(executables=name):

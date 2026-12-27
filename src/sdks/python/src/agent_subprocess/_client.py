@@ -360,7 +360,11 @@ class Client:
 
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
         self._executables = {}
-        for provider, executable in (executables or {}).items():
+        refusal = "Use a trusted codex or claude command with an absolute executable path."
+        items = getattr(executables or {}, "items", None)
+        if items is None:
+            raise ValueError(refusal)
+        for provider, executable in items():
             argv = executable if isinstance(executable, tuple) else (executable,)
             if (
                 provider not in _protocol_tables.PROVIDERS
@@ -370,9 +374,7 @@ class Client:
                 )
                 or not Path(argv[0]).is_absolute()
             ):
-                raise ValueError(
-                    "Use a trusted codex or claude command with an absolute executable path."
-                )
+                raise ValueError(refusal)
             self._executables[provider] = tuple(map(str, argv))
         self._core = configured_core()
 
