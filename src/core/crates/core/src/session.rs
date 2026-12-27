@@ -613,7 +613,7 @@ mod tests {
         ),
     ) {
         let mut run = one_turn::State::for_test(Provider::Codex);
-        with_mode_turn(Mode::OneTurn(&mut run), None, None, test);
+        with_mode_turn(Mode::OneTurn(&mut run), None, false, None, test);
     }
 
     fn with_policy_turn(
@@ -629,6 +629,20 @@ mod tests {
         with_request_turn(policy, None, test);
     }
 
+    /// A chat whose app asks the approval events for the policy's decision.
+    fn with_asking_turn(
+        policy: Option<&str>,
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::system::process::StopHandle,
+        ),
+    ) {
+        with_mode_turn(Mode::Chat, policy, true, None, test);
+    }
+
     fn with_request_turn(
         policy: Option<&str>,
         app_tools: Option<Arc<claude_session::app_tools::Config>>,
@@ -640,12 +654,13 @@ mod tests {
             crate::system::process::StopHandle,
         ),
     ) {
-        with_mode_turn(Mode::Chat, policy, app_tools, test);
+        with_mode_turn(Mode::Chat, policy, false, app_tools, test);
     }
 
     fn with_mode_turn(
         mode: Mode<'_>,
         policy: Option<&str>,
+        policy_decision: bool,
         app_tools: Option<Arc<claude_session::app_tools::Config>>,
         test: impl FnOnce(
             Session<'_>,
@@ -678,6 +693,7 @@ mod tests {
             turn: app_tools.as_ref().map(|_| 5.0),
             approval_timeout: None,
             approval_policy: policy.map(str::to_owned),
+            policy_decision,
             child_requests: authority::ChildRequests::Detached,
             app_tools,
             idle: None,
@@ -1309,6 +1325,101 @@ mod tests {
                     assert!(!session.closing);
                 });
             }
+        }
+    }
+
+    /// The card of a Claude tool or a Codex command, offering `decisions`.
+    fn card(kind: &str, decisions: &Value, proven: bool) -> approval::Request {
+        let mut native = request("native");
+        if kind == "command" {
+            native.preview["kind"] = json!(kind);
+            native.preview["action"] = json!({"command":"echo test","cwd":std::env::temp_dir()});
+        }
+        native.preview["decisions"] = decisions.clone();
+        if proven {
+            approval::qualify_test(&mut native);
+        }
+        native
+    }
+
+    /// The published card of `native`, or None where none is shown, and whether
+    /// each offered reply is then taken.
+    fn published(
+        policy: Option<&str>,
+        asks: bool,
+        native: approval::Request,
+    ) -> Option<(Value, Vec<(String, bool)>)> {
+        let mut shown = None;
+        let observe = |mut session: Session<'_>,
+                       _: mpsc::Receiver<Control>,
+                       provider: ProviderEvents,
+                       mut events: mpsc::Receiver<ProviderEvent>,
+                       _: crate::system::process::StopHandle| {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                provider.send(ProviderEvent::Approval(native)).await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let Some(frame) = session.writer.take_session_event() else {
+                    return;
+                };
+                let data = frame["data"].clone();
+                let taken = data["decisions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|choice| {
+                        let reply = json!({"request_id":data["request_id"], "decision":choice});
+                        let pending = &session.approvals[0];
+                        let allowed = session.request.approval_policy.as_deref().is_none_or(
+                            |policy| approval::policy_decision(policy, &pending.request)
+                                == choice.as_str(),
+                        );
+                        let valid = pending.validate_reply(reply.as_object().unwrap()).is_ok();
+                        (choice.as_str().unwrap().to_owned(), allowed && valid)
+                    })
+                    .collect();
+                shown = Some((data, taken));
+            });
+        };
+        if asks {
+            with_asking_turn(policy, observe);
+        } else {
+            with_policy_turn(policy, observe);
+        }
+        shown
+    }
+
+    #[test]
+    fn an_approval_event_names_only_an_offered_decision_of_the_policy() {
+        let claude = json!(["allow", "deny", "cancel"]);
+        let codex = json!(["accept", "decline", "cancel"]);
+        // Kind, offered, proven, then the decision under auto_approve and auto_deny.
+        for (kind, offered, proven, approve, deny) in [
+            ("tool", &claude, true, Some("allow"), Some("deny")),
+            ("tool", &claude, false, Some("deny"), Some("deny")),
+            ("tool", &json!(["allow", "cancel"]), true, Some("allow"), Some("cancel")),
+            ("command", &codex, true, Some("accept"), Some("decline")),
+            ("command", &codex, false, Some("decline"), Some("decline")),
+            ("command", &json!(["decline"]), true, Some("decline"), Some("decline")),
+            ("tool", &json!(["allow"]), true, None, None),
+        ] {
+            for (policy, expected) in [("auto_approve", approve), ("auto_deny", deny)] {
+                let name = format!("{kind} {offered} {proven} {policy}");
+                let Some((data, taken)) = published(Some(policy), true, card(kind, offered, proven))
+                else {
+                    assert_eq!(expected, None, "{name}");
+                    continue;
+                };
+                assert_eq!(data["policy_decision"], json!(expected), "{name}");
+                assert!(data["decisions"].as_array().unwrap().contains(&data["policy_decision"]), "{name}");
+                for (choice, accepted) in taken {
+                    assert_eq!(accepted, Some(choice.as_str()) == expected, "{name} {choice}");
+                }
+            }
+            let (data, _) = published(None, true, card(kind, offered, proven)).unwrap();
+            assert_eq!(data.get("policy_decision"), Some(&Value::Null), "{kind} {offered}");
+            let unasked = published(None, false, card(kind, offered, proven)).unwrap().0;
+            assert_eq!(unasked.get("policy_decision"), None, "{kind} {offered}");
         }
     }
 

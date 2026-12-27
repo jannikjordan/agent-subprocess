@@ -1332,6 +1332,7 @@ mod schema_tests {
             workspace_trusted: false,
             approval_timeout_seconds: None,
             approval_policy: None,
+            policy_decision: false,
             run_id: "schema-wire".to_owned(),
             provider,
             cwd: cwd.to_str().unwrap().to_owned(),

@@ -59,6 +59,8 @@ pub(crate) struct OpenSession {
     pub(super) idle: Option<f64>,
     pub(super) approval_timeout: Option<f64>,
     pub(super) approval_policy: Option<String>,
+    /// Approval events name the decision the policy gives.
+    pub(super) policy_decision: bool,
     pub(crate) child_requests: authority::ChildRequests,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
@@ -149,6 +151,10 @@ impl OpenSession {
                 Some(_) => return Err(invalid()),
             },
             approval_policy,
+            policy_decision: match frame.get(approval::POLICY_DECISION) {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(invalid)?,
+            },
             app_tools: app_tools.map(Arc::new),
         })
     }

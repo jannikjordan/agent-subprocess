@@ -11,6 +11,9 @@ use crate::wire::protocol::is_wire_id;
 use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
+/// The `hello` feature of an approval event's `policy_decision` member.
+pub(crate) const POLICY_DECISION: &str = "policy_decision";
+
 /// The sub-agent that asked for an approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {

@@ -34,7 +34,8 @@
     "auth_source",
     "model_catalog",
     "codex_model_aliases",
-    "settings_check"
+    "settings_check",
+    "policy_decision"
   ],
   "debug": [
     "auth",
@@ -71,6 +72,7 @@
     "model_catalog",
     "codex_model_aliases",
     "settings_check",
+    "policy_decision",
     "x_test_interactive",
     "x_test_interactive_control"
   ],

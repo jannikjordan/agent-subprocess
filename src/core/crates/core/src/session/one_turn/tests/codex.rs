@@ -2764,11 +2764,13 @@ async fn policy_turn(
     codex.script(codex.turn(traffic));
     let mut request = codex.request();
     request.approval_policy = policy.map(str::to_owned);
+    request.policy_decision = policy.is_some();
+    let asked = request.policy_decision;
     let work = codex.case.run_controlled(
         request,
         codex.case.fixture(),
         vec![],
-        |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
+        |writer, _, inbound| policy_reply(writer, inbound, "accept", granted, asked),
     );
     let (result, events) = with_network_effect_observers(codex, work).await;
     assert_eq!(result["result"]["status"], "succeeded", "{label}: {result}");

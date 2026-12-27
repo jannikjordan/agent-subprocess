@@ -157,6 +157,7 @@
     },
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
+    "policy_decision": {"type": "boolean", "description": "Every approval_request names the decision the approval policy gives. Requires policy_decision in hello.features."},
     "approval_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
     "type": {
       "const": "run"

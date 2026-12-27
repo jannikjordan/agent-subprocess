@@ -120,6 +120,7 @@ async fn stalled(provider: Provider) {
         turn: None,
         approval_timeout: None,
         approval_policy: Some("auto_deny".into()),
+        policy_decision: false,
         idle: None,
     };
     let id = RunIdentity {

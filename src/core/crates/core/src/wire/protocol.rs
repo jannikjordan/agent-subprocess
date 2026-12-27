@@ -64,6 +64,7 @@ pub const FEATURES: &[&str] = &[
     crate::rules::model_catalog::FEATURE,
     crate::rules::model_catalog::ALIASES,
     crate::rules::check::FEATURE,
+    crate::session::approval::POLICY_DECISION,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]

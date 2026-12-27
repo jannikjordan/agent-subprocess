@@ -77,6 +77,10 @@ impl<'a> Session<'a> {
         frame.as_object_mut().unwrap().remove("_automatic_scope");
         frame["request_id"] = json!(id);
         name_agent(&mut frame, &pending.request.key);
+        if self.request.policy_decision {
+            let decision = policy.and_then(|policy| approval::policy_decision(policy, &pending.request));
+            frame[approval::POLICY_DECISION] = json!(decision);
+        }
         let frame = self.event_frame("approval_request", Some(turn), frame);
         if let Some(slot) = self.writer.approval_slot() {
             if self.writer.session_event(frame, SessionCapacity::Event) {

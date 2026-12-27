@@ -1,6 +1,7 @@
 //! `open_session` and the commands of an open session.
 
 use super::{Inbound, REMOVED_ATTESTATION, WINDOW};
+use crate::session::approval::POLICY_DECISION;
 use crate::wire::fields::is_wire_id;
 use crate::wire::members::{Field, Members, Projection, consent, payload, plain, raw_payload};
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ pub(in crate::wire) const OPEN_SESSION: &[Field] = &[
     plain("idle_close_seconds"),
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
+    consent(POLICY_DECISION),
     consent("agent_approvals"),
     payload("native_tools"),
     raw_payload("app_tools"),

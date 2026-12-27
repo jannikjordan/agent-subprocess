@@ -1611,12 +1611,14 @@ mod claude_configured {
     /// Forward one native tool request and check the single policy reply and its effect.
     async fn policy_turn(
         case: &Case,
-        request: RunFrame,
+        mut request: RunFrame,
         fixture: Fixture,
         tool: &str,
         input: Value,
         granted: bool,
     ) {
+        request.policy_decision = true;
+        let asked = request.policy_decision;
         let label = format!("{:?} {tool} {input}", request.approval_policy);
         let payload = if granted {
             json!({"behavior":"allow","updatedInput":input})
@@ -1635,7 +1637,7 @@ mod claude_configured {
         });
         let (result, events) = case
             .run_controlled(request, fixture, vec![], |writer, _, inbound| {
-                policy_reply(writer, inbound, "allow", granted)
+                policy_reply(writer, inbound, "allow", granted, asked)
             })
             .await;
         assert_eq!(result["result"]["status"], "succeeded", "{label}: {result}");
@@ -2552,8 +2554,9 @@ async fn policy_reply(
     inbound: mpsc::Sender<Inbound>,
     positive: &str,
     granted: bool,
+    asked: bool,
 ) {
-    policy_reply_collect(writer, inbound, positive, granted).await;
+    policy_reply_collect(writer, inbound, positive, granted, asked).await;
 }
 
 async fn policy_reply_collect(
@@ -2561,6 +2564,7 @@ async fn policy_reply_collect(
     inbound: mpsc::Sender<Inbound>,
     positive: &str,
     granted: bool,
+    asked: bool,
 ) -> Vec<Value> {
     let mut consumed = Vec::new();
     let card = poll_fixture(|| {
@@ -2580,6 +2584,9 @@ async fn policy_reply_collect(
     } else {
         approval::offered_refusal(&card["data"]).expect("safe refusal")
     };
+    // Only an app that asked is told what the policy answers.
+    let named = asked.then(|| json!(choice));
+    assert_eq!(card["data"].get("policy_decision"), named.as_ref(), "{card}");
     if !granted {
         let forged = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":positive});
         inbound

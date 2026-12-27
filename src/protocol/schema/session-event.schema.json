@@ -177,7 +177,11 @@
           "description": "Opaque, core-assigned, bound to one provider request in one provider process.",
           "$ref": "#/$defs/approval_request_id"
         },
-        "agent_id": {"$ref": "#/$defs/agent_id"}
+        "agent_id": {"$ref": "#/$defs/agent_id"},
+        "policy_decision": {
+          "description": "Only when the request set policy_decision. The offered decision the approval policy gives, or null without a policy.",
+          "oneOf": [{"type": "null"}, {"$ref": "#/$defs/decision"}]
+        }
       },
       "allOf": [{"$ref": "#/$defs/approval"}]
     },
