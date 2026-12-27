@@ -107,31 +107,51 @@ class CoreTextTests(TestCase):
         error = definitions["result"]["properties"]["error"]["properties"]
         self.assertEqual(set(_install._CODES), set(error["code"]["enum"]))
 
-    def test_trust_requests_the_sdk_refuses_get_the_core_s_own_sentences(self):
-        # Argument checks that run before any core: the SDK keeps these sentences,
-        # and a core sent the same request answers more generally.
+    def test_trust_requests_the_sdk_refuses_read_the_same_from_the_core(self):
+        # Each case also breaks a later rule, so the order shows too. The type
+        # check of the flags stays in the SDK, which the core answers generally.
         absolute = str(Path.cwd().resolve())
-        for changes, sdk, core in (
-            ({"folder": "relative"}, "Use an absolute workspace path without control characters.",
-             "Use an unambiguous absolute workspace path."),
-            ({"dry_run": True}, "Workspace trust inspection cannot be a dry run.",
-             "Invalid workspace trust request."),
-            ({"action": "grant", "consent": True, "preview_token": "nonsense"}, "Invalid workspace trust preview token.",
-             "A current preview token for this change is required."),
-            ({"consent": "yes"}, "Workspace trust flags must be booleans.", "Invalid workspace trust request."),
+        grant = {"action": "grant", "consent": True}
+        relative = "Use an absolute workspace path without control characters."
+        dry_run = "Workspace trust inspection cannot be a dry run."
+        token = "Invalid workspace trust preview token."
+        for changes, sentence in (
+            ({"folder": "relative"}, relative),
+            ({"folder": ""}, relative),
+            ({"folder": absolute + "\x07"}, relative),
+            ({"folder": absolute + "\x85"}, relative),
+            ({"folder": absolute + "\u202e"}, relative),
+            ({"folder": "relative", "dry_run": True, "preview_token": "x", "maintenance_window": False}, relative),
+            ({"dry_run": True}, dry_run),
+            ({"dry_run": True, "preview_token": "x", "maintenance_window": False}, dry_run),
+            ({**grant, "preview_token": "nonsense"}, token),
+            ({**grant, "preview_token": "v1:" + "A" * 64}, token),
+            ({**grant, "preview_token": "v1:" + "a" * 63}, token),
+            ({**grant, "preview_token": "", "consent": False}, token),
+            ({"preview_token": "nonsense", "maintenance_window": False}, token),
         ):
-            request = {"folder": absolute, "action": "inspect", "maintenance_window": True,
-                       "dry_run": False, "consent": False, "preview_token": None, **changes}
             with self.subTest(changes=changes):
-                operation = _trust.TrustOperation("codex", budget=10.0, executable=None, **request)
+                request = self._trust_request(absolute, changes)
                 with self.assertRaises(WireError) as refused:
-                    operation.frame(10.0)
-                self.assertEqual(str(refused.exception), sdk)
-                self.assertEqual(_core_answer(request), core)
+                    _trust.TrustOperation("codex", budget=10.0, executable=None, **request).frame(10.0)
+                self.assertEqual((refused.exception.code, str(refused.exception)), ("invalid_request", sentence))
+                self.assertEqual(_core_answer(request), ("invalid_request", sentence))
+
+    def test_a_trust_flag_of_the_wrong_type_stays_an_sdk_check(self):
+        request = self._trust_request(str(Path.cwd().resolve()), {"consent": "yes"})
+        with self.assertRaises(WireError) as refused:
+            _trust.TrustOperation("codex", budget=10.0, executable=None, **request).frame(10.0)
+        self.assertEqual(str(refused.exception), "Workspace trust flags must be booleans.")
+        self.assertEqual(_core_answer(request), ("invalid_request", "Invalid workspace trust request."))
+
+    @staticmethod
+    def _trust_request(folder, changes):
+        return {"folder": folder, "action": "inspect", "maintenance_window": True,
+                "dry_run": False, "consent": False, "preview_token": None, **changes}
 
 
 def _core_answer(request):
-    """The message of the real core for a trust request sent as it is."""
+    """The code and message of the real core for a trust request sent as it is."""
     frame = {"type": "workspace_trust", "operation_id": _ID, "provider": "codex", "deadline_seconds": 10.0,
              **{key: value for key, value in request.items() if value is not None}}
     with subprocess.Popen([real_core()], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
@@ -140,4 +160,5 @@ def _core_answer(request):
         core.stdin.flush()
         answer = json.loads(core.stdout.readline())
         core.stdin.close()
-    return answer["workspace_trust"]["error"]["message"]
+    error = answer["workspace_trust"]["error"]
+    return error["code"], error["message"]
