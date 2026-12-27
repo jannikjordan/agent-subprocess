@@ -15,16 +15,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Text beyond this goes into a selection as its length only.
 const LONG: usize = 64 * 1024;
 
-fn workspace() -> &'static str {
+pub(super) fn workspace() -> &'static str {
     if cfg!(windows) { "C:\\workspace" } else { "/workspace" }
 }
 
-fn rules(name: &str) -> Value {
+pub(super) fn rules(name: &str) -> Value {
     let path = format!("{}/../../../../tests/conformance/rules/{name}", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn marker(spec: &Value) -> Option<(&str, &Value)> {
+pub(super) fn marker(spec: &Value) -> Option<(&str, &Value)> {
     let object = spec.as_object()?;
     ["$text", "$tuple", "$pairs", "$long", "$wide", "$odd", "$invalid", "$path", "$image",
      "$lazy_images", "$raw_images", "$image_path", "$image_file", "$prompt_file", "$report_spec",
@@ -34,12 +34,12 @@ fn marker(spec: &Value) -> Option<(&str, &Value)> {
         .find_map(|name| object.get(name).map(|content| (name, content)))
 }
 
-fn number(content: &Value) -> usize {
+pub(super) fn number(content: &Value) -> usize {
     usize::try_from(content.as_u64().unwrap()).unwrap()
 }
 
 /// The text a case value stands for, where it is a string.
-fn text(spec: &Value) -> Option<String> {
+pub(super) fn text(spec: &Value) -> Option<String> {
     if spec == "$cwd" {
         return Some(workspace().to_owned());
     }
@@ -73,7 +73,7 @@ fn tuple(items: impl IntoIterator<Item = Value>) -> Value {
 }
 
 /// A sequence that a config or request turns into a tuple.
-fn sequence(spec: &Value) -> Value {
+pub(super) fn sequence(spec: &Value) -> Value {
     match spec {
         Value::Array(items) => tuple(items.iter().map(encode)),
         other => encode(other),
@@ -81,7 +81,7 @@ fn sequence(spec: &Value) -> Value {
 }
 
 /// One case value as an SDK writes it into a selection.
-fn encode(spec: &Value) -> Value {
+pub(super) fn encode(spec: &Value) -> Value {
     if let Some(text) = text(spec) {
         return plain_text(text);
     }
@@ -121,7 +121,7 @@ fn ping() -> Value {
     app(&json!({"allowed_tools": {"$tuple": ["ping"]}}))
 }
 
-fn app(fields: &Value) -> Value {
+pub(super) fn app(fields: &Value) -> Value {
     let fields = fields.as_object().unwrap();
     let command = fields
         .get("command")
@@ -344,19 +344,14 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
     let settings = cases["settings"]["run"].as_object().unwrap();
     let blocks = recording["systems"][system]["run"].as_object().unwrap();
     let bases = cases["bases"]["run"].as_object().unwrap();
-    let asked: BTreeSet<String> = ["claude", "codex"]
-        .iter()
-        .flat_map(|provider| bases.keys().map(move |base| format!("{provider}/{base}")))
-        .collect();
-    assert_eq!(blocks.keys().cloned().collect::<BTreeSet<_>>(), asked, "every provider and base");
+    assert_blocks(blocks, bases);
     for (key, block) in blocks {
         let block = &recording["blocks"][block.as_str().unwrap()];
         let (_, base) = key.split_once('/').unwrap();
         let base = &cases["bases"]["run"][base];
         let name = key;
         tally.case(name, base, &[], outcome(&block["base"]));
-        let single = block["single"].as_object().unwrap();
-        assert!(single.keys().eq(settings.keys()), "{key}: every setting alone");
+        let (single, pairs) = grid(key, block, settings);
         for (setting, answers) in single {
             let values = values(cases, setting);
             assert_eq!(answers.as_array().unwrap().len(), values.len(), "{setting}");
@@ -364,19 +359,6 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
                 tally.case(name, base, &[(setting.as_str(), *value)], outcome(answer));
             }
         }
-        let pairs = block["pairs"].as_object().unwrap();
-        let met: BTreeSet<[&str; 2]> = pairs
-            .keys()
-            .map(|pair| {
-                let (first, second) = pair.split_once('+').unwrap();
-                assert!(first != second && settings.contains_key(first) && settings.contains_key(second));
-                let mut two = [first, second];
-                two.sort_unstable();
-                two
-            })
-            .collect();
-        assert_eq!(met.len(), settings.len() * (settings.len() - 1) / 2, "{key}: every two settings");
-        assert_eq!(pairs.len(), met.len(), "{key}: each once");
         for (pair, rows) in pairs {
             let (first, second) = pair.split_once('+').unwrap();
             let [left, right] = pair_values(cases, first, second);
@@ -391,6 +373,39 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
         }
     }
     tally
+}
+
+/// Every provider with every base has its block.
+pub(super) fn assert_blocks(blocks: &Map<String, Value>, bases: &Map<String, Value>) {
+    let asked: BTreeSet<String> = ["claude", "codex"]
+        .iter()
+        .flat_map(|provider| bases.keys().map(move |base| format!("{provider}/{base}")))
+        .collect();
+    assert_eq!(blocks.keys().cloned().collect::<BTreeSet<_>>(), asked, "every provider and base");
+}
+
+/// The answers of a block: every setting alone and every two of them, once.
+pub(super) fn grid<'a>(
+    key: &str,
+    block: &'a Value,
+    settings: &Map<String, Value>,
+) -> (&'a Map<String, Value>, &'a Map<String, Value>) {
+    let single = block["single"].as_object().unwrap();
+    assert!(single.keys().eq(settings.keys()), "{key}: every setting alone");
+    let pairs = block["pairs"].as_object().unwrap();
+    let met: BTreeSet<[&str; 2]> = pairs
+        .keys()
+        .map(|pair| {
+            let (first, second) = pair.split_once('+').unwrap();
+            assert!(first != second && settings.contains_key(first) && settings.contains_key(second));
+            let mut two = [first, second];
+            two.sort_unstable();
+            two
+        })
+        .collect();
+    assert_eq!(met.len(), settings.len() * (settings.len() - 1) / 2, "{key}: every two settings");
+    assert_eq!(pairs.len(), met.len(), "{key}: each once");
+    (single, pairs)
 }
 
 /// The runs recorded as started beside the grid; `check` allows every one.

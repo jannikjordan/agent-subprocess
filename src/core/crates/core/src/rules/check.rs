@@ -1,5 +1,5 @@
-//! Whether a run is allowed. `check` answers a `check` frame and every `run`,
-//! in the order an application sees the refusals:
+//! Whether a run is allowed (`chat` answers the same for a chat). `check`
+//! answers a `check` frame and every `run`, in the order an application sees the refusals:
 //!
 //! 1. the usage guard's thresholds,
 //! 2. the rules of the settings (skipped for bad tags), raised as setting errors,
@@ -9,11 +9,14 @@
 //! Checks that need the payload, the machine or a CLI stay with the run.
 
 mod app_tools;
+pub(crate) mod chat;
+#[cfg(test)]
+mod chat_tests;
 mod configured;
 mod frame;
 mod images;
 pub(crate) mod selection;
-mod setting;
+pub(crate) mod setting;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +27,7 @@ use crate::rules::refusal::{RaiseAs, Refusal};
 use crate::rules::run_rules::{self, table};
 use crate::rules::shape::Shape;
 use crate::rules::turn_limit;
+pub(crate) use chat::check_chat;
 pub(crate) use selection::Selection;
 use setting::Setting;
 

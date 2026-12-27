@@ -147,6 +147,17 @@ impl Evidence {
     }
 }
 
+/// What a policy answers on a card it restricted: the grant left on it, else
+/// its refusal. It reads only what the card shows; the reply is checked again.
+pub(crate) fn published_decision(preview: &Value) -> Option<&str> {
+    preview["decisions"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|choice| !["deny", "decline", "cancel"].contains(choice))
+        .or_else(|| offered_refusal(preview))
+}
+
 /// Sole action eligibility evaluator, reused at publication, reply validation
 /// and native write. Public JSON never supplies native qualification proof.
 pub(super) fn evaluate(request: &Request) -> Option<&'static str> {

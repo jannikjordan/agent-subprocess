@@ -119,7 +119,10 @@ fn a_check_the_core_cannot_read_completely_is_no_check() {
     let mut unknown_member = check(json!({}));
     unknown_member["checked"] = json!(true);
     let mut other_operation = check(json!({}));
-    other_operation["operation"] = json!("open_session");
+    other_operation["operation"] = json!("list_providers");
+    // A chat has no prompt.
+    let mut run_setting = check(json!({}));
+    run_setting["operation"] = json!("open_session");
     let mut bad_id = check(json!({}));
     bad_id["id"] = json!("no id");
     let repeated = check(json!({})).to_string().replace("\"id\":", "\"id\":\"asked\",\"id\":");
@@ -129,6 +132,7 @@ fn a_check_the_core_cannot_read_completely_is_no_check() {
     let lines = [
         unknown_member.to_string(),
         other_operation.to_string(),
+        run_setting.to_string(),
         bad_id.to_string(),
         check(json!({"sudo": true})).to_string(),
         check(json!({"model": {"$other": 1}})).to_string(),
@@ -231,4 +235,134 @@ fn the_answer_arrives_although_a_bad_frame_follows_at_once() {
         assert_eq!(frame(&core)["type"], "checked");
         assert_eq!(exit_code(&mut core), Some(2));
     }
+}
+
+/// A `check` frame for a `user_cli` chat with these further settings.
+fn check_chat(settings: Value) -> Value {
+    let mut selection = json!({"provider": "claude", "cwd": "work", "workspace_trusted": true});
+    extend(&mut selection, settings);
+    json!({"type": "check", "id": "asked", "operation": "open_session", "selection": selection})
+}
+
+/// An `open_session` frame for the fake CLI with these further members.
+fn open_session(root: &TempDir, id: &str, members: Value) -> Value {
+    let scenario = json!({"version": "2.1.400 (Claude Code)"});
+    let mut frame = json!({
+        "type": "open_session", "session_ref": id, "provider": "claude", "cwd": root.path,
+        "permissions": "user_cli", "workspace_trusted": true, "approval_mode": "ask",
+        "executable": fake_override(&root.path, "claude", &scenario),
+    });
+    extend(&mut frame, members);
+    frame
+}
+
+/// The settings of a chat check and the members of the frame that carries the
+/// same ones, each a refusal.
+fn refused_chats() -> Vec<(Value, Value)> {
+    let same = |settings: Value| (settings.clone(), settings);
+    vec![
+        same(json!({"workspace_trusted": false})),
+        same(json!({"permissions": "prompt_only"})),
+        same(json!({"approval_mode": "full_access"})),
+        same(json!({"approval_mode": "unheard_of"})),
+        same(json!({"approval_policy": "auto_approve"})),
+        same(json!({"session": "ephemeral", "title": "Synthetic"})),
+        same(json!({"native_tools": ["web_search"]})),
+        same(json!({"system_prompt": "Synthetic house rules"})),
+        same(json!({"model": "bad model"})),
+        same(json!({"effort": ""})),
+        same(json!({"env_passthrough": ["DO_NOT_TRACK"]})),
+    ]
+}
+
+#[test]
+fn what_a_chat_check_refuses_the_open_session_refuses_and_starts_no_cli() {
+    let root = TempDir::new("check-chat-agrees");
+    for (selection, members) in refused_chats() {
+        let mut core = start(&root);
+        core.send(&check_chat(selection));
+        let answer = frame(&core);
+        assert_eq!(answer["control_lane"], false);
+        let refusal = answer["refusal"].clone();
+        assert!(refusal.is_object(), "{members}");
+        core.send(&open_session(&root, "asked", members.clone()));
+        let after_check = session_result(&core);
+        assert_eq!(after_check["status"], "failed", "{members}");
+        for key in ["code", "message"] {
+            assert_eq!(after_check["error"][key], refusal[key], "{members}");
+        }
+        core.close_stdin();
+        assert_eq!(exit_code(&mut core), Some(0));
+
+        // An older SDK opens without a check and gets the same answer.
+        let mut core = start(&root);
+        core.send(&open_session(&root, "asked", members.clone()));
+        assert_eq!(session_result(&core), after_check, "{members}");
+    }
+    assert_no_cli_started(&root);
+}
+
+fn session_result(core: &Core) -> Value {
+    loop {
+        let frame = frame(core);
+        if frame["type"] == "finished" {
+            return frame["session"].clone();
+        }
+    }
+}
+
+#[test]
+fn an_accepted_chat_check_allows_no_other_settings() {
+    let root = TempDir::new("check-chat-changed");
+    let mut core = start(&root);
+    core.send(&check_chat(json!({})));
+    assert_eq!(frame(&core)["refusal"], Value::Null);
+    core.send(&open_session(&root, "asked", json!({"approval_mode": "full_access"})));
+    assert_eq!(session_result(&core)["error"]["code"], "permission_denied");
+    assert_no_cli_started(&root);
+}
+
+#[test]
+fn only_the_checked_kind_of_request_with_the_same_id_may_follow() {
+    let root = TempDir::new("check-chat-follow");
+    for (asked, next) in [
+        (check_chat(json!({})), run(&root, "asked", json!({}))),
+        (check_chat(json!({})), open_session(&root, "another", json!({}))),
+        (check_chat(json!({})), check_chat(json!({}))),
+        (check(json!({})), open_session(&root, "asked", json!({}))),
+    ] {
+        let mut core = start(&root);
+        core.send(&asked);
+        assert_eq!(frame(&core)["type"], "checked");
+        core.send(&next);
+        assert_eq!(exit_code(&mut core), Some(2), "{next}");
+    }
+    // The end of input after the answer is a clean exit.
+    let mut core = start(&root);
+    core.send(&check_chat(json!({})));
+    core.close_stdin();
+    assert_eq!(frame(&core)["type"], "checked");
+    assert_eq!(exit_code(&mut core), Some(0));
+    assert_no_cli_started(&root);
+}
+
+#[test]
+fn an_open_session_without_a_required_member_is_no_session_and_starts_no_cli() {
+    let root = TempDir::new("check-chat-required");
+    for member in ["permissions", "workspace_trusted", "approval_mode"] {
+        let mut incomplete = open_session(&root, "asked", json!({}));
+        assert!(incomplete.as_object_mut().unwrap().remove(member).is_some());
+        let mut core = start(&root);
+        core.send(&incomplete);
+        let error = session_result(&core)["error"].clone();
+        assert_eq!(error["code"], "invalid_request", "{member}");
+        assert_eq!(error["message"], "The SDK sent an invalid protocol frame.", "{member}");
+    }
+    // A broken shape answers before any setting is judged.
+    let broken = json!({"model": "bad model", "executable": "not-a-list"});
+    let mut core = start(&root);
+    core.send(&open_session(&root, "asked", broken));
+    let message = session_result(&core)["error"]["message"].clone();
+    assert_eq!(message, "The SDK sent an invalid protocol frame.");
+    assert_no_cli_started(&root);
 }

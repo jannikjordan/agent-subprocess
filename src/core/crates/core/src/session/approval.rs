@@ -2,13 +2,17 @@
 
 pub(crate) mod filesystem;
 mod scope;
-pub(crate) use scope::{Evidence, Qualification};
+pub(crate) use scope::{Evidence, Qualification, published_decision};
 
 use super::{Command, Result, identifier, invalid};
 use crate::base::failure::Failure;
+use crate::system::platform::Platform;
 use crate::wire::protocol::is_wire_id;
 use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
+
+/// The `hello` feature of an approval event's `policy_decision` member.
+pub(crate) const POLICY_DECISION: &str = "policy_decision";
 
 /// The sub-agent that asked for an approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,8 +642,10 @@ fn incomplete_previews_strip_approval_decisions() {
     }
 }
 
-/// Refuse unqualified policy cells before discovery or provider startup.
+/// Refuse unqualified policy cells before discovery or provider startup, for
+/// the system a request would run on.
 pub(crate) fn check_policy(
+    platform: Option<Platform>,
     value: Option<&Value>,
     operation: &str,
     provider: &str,
@@ -655,15 +661,46 @@ pub(crate) fn check_policy(
     if !POLICY_MODES.contains(&mode) {
         return Err(Failure::unsupported(POLICY_ELEVATED));
     }
-    let os = crate::system::platform::current()
-        .map(|os| os.name())
-        .unwrap_or("unknown");
+    let os = platform.map_or("unknown", Platform::name);
     if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
         return Err(Failure::unsupported(
             policy_unavailable(operation, provider, os, mode, retention, policy),
         ));
     }
     Ok(Some(policy.to_owned()))
+}
+
+/// The policy a selection names, as `check_policy` reads it. A string subclass
+/// is no policy.
+pub(crate) fn policy_value(setting: &crate::rules::check::setting::Setting) -> Option<Value> {
+    (!setting.is_null()).then(|| setting.exact().map_or(Value::Null, Value::from))
+}
+
+/// `check_policy`, where a confined test fixture may use a disabled cell.
+pub(crate) fn check_policy_or_fixture(
+    platform: Option<Platform>,
+    value: Option<&Value>,
+    operation: &str,
+    provider: &str,
+    mode: &str,
+    retention: &str,
+    fixture: impl FnOnce() -> bool,
+) -> Result<Option<String>> {
+    check_policy(platform, value, operation, provider, mode, retention).or_else(|failure| {
+        let os = platform.map_or("unknown", Platform::name);
+        let value = value.and_then(Value::as_str);
+        let disabled = value.is_some_and(|value| {
+            failure.message
+                == crate::rules::run_rules::policy_unavailable(
+                    operation, provider, os, mode, retention, value,
+                )
+        });
+        if disabled && fixture() {
+            Ok(value.map(str::to_owned))
+        } else {
+            Err(failure)
+        }
+    })
 }
 
 /// Select only an offered refusal, never an invented cancellation.
@@ -837,6 +874,7 @@ fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() 
                         if enabled {
                             assert_eq!(
                                 check_policy(
+                                    crate::system::platform::current(),
                                     Some(&json!(policy)),
                                     operation,
                                     provider,
@@ -849,6 +887,7 @@ fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() 
                             continue;
                         }
                         let failure = check_policy(
+                            crate::system::platform::current(),
                             Some(&json!(policy)),
                             operation,
                             provider,
@@ -879,7 +918,7 @@ fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() 
     }
     for invalid in [json!(null), json!(false), json!("allow"), json!([])] {
         assert_eq!(
-            check_policy(Some(&invalid), "interactive", "codex", "ask", "persistent")
+            check_policy(None, Some(&invalid), "interactive", "codex", "ask", "persistent")
                 .unwrap_err()
                 .code,
             "invalid_request"
@@ -890,7 +929,7 @@ fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() 
 /// Reuse the confined fake-CLI evidence hook without qualifying installed CLIs.
 pub(crate) fn policy_fixture(_frame: &Map<String, Value>) -> bool {
     #[cfg(debug_assertions)]
-    if let Some(argv) = _frame["executable"].as_array()
+    if let Some(argv) = _frame.get("executable").and_then(Value::as_array)
         && let [binary, scenario] = argv.as_slice()
         && let (Some(binary), Some(scenario)) = (binary.as_str(), scenario.as_str())
         && crate::base::hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref()

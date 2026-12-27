@@ -4,6 +4,7 @@ pub(crate) mod filesystem;
 pub(crate) mod screen;
 
 use crate::base::failure::Failure;
+use crate::rules::run_rules::table::MAX_ENV_NAMES;
 use crate::system::platform::{self, Environment};
 use crate::system::process;
 use std::collections::HashSet;
@@ -68,7 +69,7 @@ pub(crate) fn launch_environment(
     source: &Environment,
     env_passthrough: &[String],
 ) -> Result<Vec<(OsString, OsString)>, Failure> {
-    let names = passthrough_names(env_passthrough)?;
+    let names = passthrough_names(env_passthrough, cfg!(windows))?;
     Ok(build_child_environment(source, |key| {
         key.to_str().is_some_and(|key| {
             key.starts_with("LC_") || USER_CONFIG_KEYS.contains(&key) || names.contains(key)
@@ -76,25 +77,33 @@ pub(crate) fn launch_environment(
     }))
 }
 
-fn passthrough_names(input: &[String]) -> Result<HashSet<String>, Failure> {
+/// The spelling of an environment variable a request may name.
+pub(crate) fn is_env_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.as_bytes().split_first().is_some_and(|(&first, rest)| {
+            (first.is_ascii_alphabetic() || first == b'_')
+                && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+}
+
+/// The variables a request may pass through, folded as a system compares them.
+pub(crate) fn passthrough_names(
+    input: &[String],
+    windows: bool,
+) -> Result<HashSet<String>, Failure> {
     let invalid = |message| Failure::invalid_request(message);
-    if input.len() > 64 {
+    if input.len() > MAX_ENV_NAMES {
         return Err(invalid("env_passthrough accepts at most 64 names."));
     }
 
     let mut names = HashSet::new();
     for name in input {
-        let valid = name.len() <= 128
-            && name.as_bytes().split_first().is_some_and(|(&first, rest)| {
-                (first.is_ascii_alphabetic() || first == b'_')
-                    && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            });
-        if !valid {
+        if !is_env_name(name) {
             return Err(invalid(
                 "env_passthrough requires explicit environment variable names.",
             ));
         }
-        let name = if cfg!(windows) {
+        let name = if windows {
             name.to_ascii_uppercase()
         } else {
             name.clone()

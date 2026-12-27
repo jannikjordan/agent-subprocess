@@ -93,16 +93,15 @@ fn first_request(
     let Inbound::Check(check) = &frame else {
         return frame;
     };
-    let id = check.id.clone();
+    let asked = check.asked();
     if sender.blocking_send(frame).is_err() {
         return Inbound::Eof;
     }
     let next = next_frame(input, false, false, true, stop);
-    match &next {
-        Inbound::Eof => next,
-        Inbound::Run(run) if run.run_id == id => next,
-        Inbound::InvalidRun { run_id, .. } if *run_id == id => next,
-        _ => Inbound::Invalid,
+    if asked.allows(&next) {
+        next
+    } else {
+        Inbound::Invalid
     }
 }
 

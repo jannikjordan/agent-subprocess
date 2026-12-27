@@ -8,11 +8,13 @@ use serde_json::{Value, json};
 pub(crate) enum RaiseAs {
     /// A setting error, raised before a run exists.
     Setting,
+    /// A session error, raised before a chat exists.
+    Session,
     /// The failed result of the run and its `finished` event.
     Result,
 }
 
-/// Why the settings of a run are not allowed.
+/// Why the settings of a run or chat are not allowed.
 #[derive(Debug)]
 pub(crate) struct Refusal {
     pub(crate) raise_as: RaiseAs,
@@ -30,6 +32,7 @@ impl Refusal {
         }
         frame["raise_as"] = json!(match self.raise_as {
             RaiseAs::Setting => "setting",
+            RaiseAs::Session => "session",
             RaiseAs::Result => "result",
         });
         frame

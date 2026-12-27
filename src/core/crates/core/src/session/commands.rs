@@ -129,7 +129,7 @@ impl<'a> Session<'a> {
                 {
                     return Err(Failure::unsupported(crate::rules::run_rules::POLICY_ELEVATED));
                 }
-                validate_mode(self.id.provider, mode, acknowledged)?;
+                crate::rules::check::chat::validate_mode(self.id.provider, mode, acknowledged)?;
                 require_mode_mapping(mode, self.permission_modes)?;
                 Ok(mode)
             }) {

@@ -186,7 +186,7 @@ async fn dispatch(
     let mut first = frames.recv().await.unwrap_or(Inbound::Eof);
     if let Inbound::Check(check) = first {
         writer.checked(check.answer());
-        // Then nothing, or the run that was asked about.
+        // Then nothing, or the run or chat that was asked about.
         first = frames.recv().await.unwrap_or(Inbound::Eof);
         // Anything else ends the core, after the answer it already gave.
         if matches!(first, Inbound::Invalid) {

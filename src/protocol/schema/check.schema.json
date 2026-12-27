@@ -2,16 +2,19 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/check.schema.json",
   "title": "check",
-  "description": "SDK to core, at most once per process and only when hello lists settings_check. Asks whether a run with these settings is allowed. The core answers with a checked frame and starts no CLI. The next frame is nothing or one run whose run_id equals id. The selection carries every setting as the application wrote it: JSON values as they are, and markers for what JSON cannot express; an absent one has the default given here. The core never returns a supplied value.",
+  "description": "SDK to core, at most once per process and only when hello lists settings_check. Asks whether a run or a chat with these settings is allowed. The core answers with a checked frame and starts no CLI. The next frame is nothing, or one run whose run_id equals id, or one open_session whose session_ref equals id, as operation says. The selection carries every setting as the application wrote it: JSON values as they are, and markers for what JSON cannot express; an absent one has the default given here. The core never returns a supplied value.",
   "type": "object",
   "required": ["type", "id", "operation", "selection"],
   "additionalProperties": false,
   "properties": {
     "type": {"const": "check"},
     "id": {"$ref": "common.schema.json#/$defs/run_id"},
-    "operation": {"const": "run"},
-    "selection": {"$ref": "#/$defs/selection"}
+    "operation": {"enum": ["run", "open_session"]},
+    "selection": {"type": "object"}
   },
+  "if": {"properties": {"operation": {"const": "run"}}},
+  "then": {"properties": {"selection": {"$ref": "#/$defs/selection"}}},
+  "else": {"properties": {"selection": {"$ref": "#/$defs/chat_selection"}}},
   "$defs": {
     "selection": {
       "type": "object",
@@ -43,6 +46,33 @@
         "model_literal": {"$ref": "#/$defs/setting", "default": false}
       }
     },
+    "chat_selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"$ref": "#/$defs/setting", "default": null},
+        "cwd": {"$ref": "#/$defs/setting", "default": null},
+        "model": {"$ref": "#/$defs/setting", "default": null},
+        "effort": {"$ref": "#/$defs/setting", "default": null},
+        "permissions": {"$ref": "#/$defs/setting", "default": "user_cli"},
+        "session": {"$ref": "#/$defs/setting", "default": "persistent"},
+        "resume_session_id": {"$ref": "#/$defs/setting", "default": null},
+        "workspace_trusted": {"$ref": "#/$defs/setting", "default": false},
+        "approval_mode": {"$ref": "#/$defs/setting", "default": "ask"},
+        "acknowledge_unrestricted": {"$ref": "#/$defs/setting", "default": false},
+        "title": {"$ref": "#/$defs/setting", "default": null},
+        "startup_timeout_seconds": {"$ref": "#/$defs/setting", "default": null},
+        "turn_deadline_seconds": {"$ref": "#/$defs/setting", "default": null},
+        "approval_timeout_seconds": {"$ref": "#/$defs/setting", "default": null},
+        "idle_close_seconds": {"$ref": "#/$defs/setting", "default": null},
+        "env_passthrough": {"$ref": "#/$defs/setting", "default": null},
+        "trust_workspace": {"$ref": "#/$defs/setting", "default": null},
+        "approval_policy": {"$ref": "#/$defs/setting", "default": null},
+        "native_tools": {"$ref": "#/$defs/setting", "default": {"$tuple": []}},
+        "app_tools": {"$ref": "#/$defs/setting", "default": null},
+        "system_prompt": {"$ref": "#/$defs/setting", "default": null}
+      }
+    },
     "setting": {
       "description": "A plain JSON value or one marker object. Integers, floating numbers and booleans stay distinct.",
       "anyOf": [
@@ -61,7 +91,8 @@
         {"description": "A mapping. Repeated keys stay visible.", "required": ["$pairs"], "additionalProperties": false,
          "properties": {"$pairs": {"type": "array", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/setting"}}}}},
         {"description": "NaN, infinity, an integer above the floating range or any other object is true. Text that UTF-8 cannot carry is \"text\", with nul where it holds a NUL. images marks a prompt with image attachments.",
-         "required": ["$invalid"], "additionalProperties": false, "properties": {"$invalid": {"enum": [true, "text"]}, "images": {"const": true}, "nul": {"const": true}}},
+         "required": ["$invalid"], "additionalProperties": false, "properties": {"$invalid": {"enum": [true, "text"]}, "images": {"const": true}, "nul": {"const": true}},
+         "if": {"properties": {"$invalid": {"const": true}}}, "then": {"not": {"required": ["nul"]}}},
         {"description": "A Prompt, schema or report specification whose contents go only into the run frame.",
          "required": ["$present"], "additionalProperties": false, "properties": {"$present": {"const": true}, "images": {"const": true}}},
         {"description": "An AppToolsConfig.", "required": ["$app"], "additionalProperties": false, "properties": {"$app": {

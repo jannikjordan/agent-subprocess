@@ -649,19 +649,23 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     lines.append(f"pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = {rust_strs(app_server_reserved_names())};")
-    for prefix, table in (("CONFIGURED", "x-configured-run"), ("CHECK", "x-run-check")):
-        lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for name, message in load("run")[table].items()]
+    lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check")) for name, message in load(schema)[table].items()]
     for registry in ("app_tools_routes", "app_tools_session_routes",
                      "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
                      "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
         routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes(registry))
         lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
+    chat = load("open-session")
+    lines.append(f"pub(crate) const MAX_ENV_NAMES: usize = {chat['properties']['env_passthrough']['maxItems']};")
+    required = [key for key in chat["required"] if key not in ("type", "session_ref", "provider", "cwd")]
+    lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(keys)};" for name, keys in (("CHAT_REQUIRED", required), ("CHAT_USER_REQUIRED", chat["else"]["required"]))]
     lines.append('#[cfg(target_os = "macos")]')
     lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
-    settings = load("check")["$defs"]["selection"]["properties"].items()
-    pairs = ", ".join(f"({rust_str(name)}, {rust_str(json.dumps(entry['default']))})" for name, entry in settings)
-    lines.append(f"pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[{pairs}];")
+    for constant, selection in (("CHECK_SETTINGS", "selection"), ("CHAT_SETTINGS", "chat_selection")):
+        settings = load("check")["$defs"][selection]["properties"].items()
+        pairs = ", ".join(f"({rust_str(name)}, {rust_str(json.dumps(entry['default']))})" for name, entry in settings)
+        lines.append(f"pub(crate) const {constant}: &[(&str, &str)] = &[{pairs}];")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum in admission_routes():
         lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")
@@ -677,8 +681,7 @@ def render_rust(data: dict) -> str:
     lines += [f"pub(super) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items() if name != "worker"]
     config = load("run")["x-approval-policy"]
     lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
-    for name in ("values", "modes"):
-        lines.append(f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};")
+    lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]
     rows = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_evidence())
     lines.append(f"pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[{rows}];")
     disabled = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_tables()[1])
@@ -710,11 +713,8 @@ def render_rust(data: dict) -> str:
     lines.append("];")
     lines.append("pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["selectors"].items()) + "];")
     lines.append("pub(super) const VALIDATION_MESSAGES: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["validation_messages"].items()) + "];")
-    for name, value in run["remedy"].items():
-        if isinstance(value, tuple):
-            lines.append(f"pub(super) const {name.upper()}: &[&str] = {rust_strs(value)};")
-        else:
-            lines.append(f"pub(super) const {name.upper()}: &str = {rust_str(value)};")
+    lines += [f"pub(super) const {name.upper()}: {'&[&str] = ' + rust_strs(value) if isinstance(value, tuple) else '&str = ' + rust_str(value)};"
+              for name, value in run["remedy"].items()]
     lines.append(f"pub(super) const RUN_USAGE_FEATURES: &[&str] = {rust_strs(run['usage_features'])};")
     lines.append("pub(crate) const EVIDENCE: &[Route] = &[")
     lines.extend(f"    ({', '.join(rust_str(item) for item in key)})," for key in run["evidence"])

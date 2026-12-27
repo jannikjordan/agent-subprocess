@@ -1,26 +1,18 @@
 //! What a session is opened with, checked from its frame.
 
 use super::*;
+use crate::rules::check::chat;
+use crate::rules::run_rules::table;
 
 pub(super) fn invalid() -> Failure {
     Failure::invalid_frame()
 }
 
 pub(super) fn identifier(value: &Value) -> Result<&str> {
-    let value = value.as_str().ok_or_else(invalid)?;
-    let name = value
-        .strip_prefix("--")
-        .or_else(|| value.strip_prefix('-'))
-        .unwrap_or(value);
-    let mut bytes = name.bytes();
-    if name.len() <= 64
-        && bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-    {
-        Ok(value)
-    } else {
-        Err(invalid())
-    }
+    value
+        .as_str()
+        .filter(|value| chat::is_identifier(value))
+        .ok_or_else(invalid)
 }
 
 pub(super) fn mode_request(frame: &Map<String, Value>) -> Result<(&str, bool)> {
@@ -30,27 +22,6 @@ pub(super) fn mode_request(frame: &Map<String, Value>) -> Result<(&str, bool)> {
         None => false,
     };
     Ok((mode, acknowledged))
-}
-
-pub(super) fn validate_mode(provider: Provider, mode: &str, acknowledged: bool) -> Result<()> {
-    if matches!(mode, "ask" | "accept_edits" | "plan") {
-        return Ok(());
-    }
-    if !evidence::permission_mode_feature(mode)
-        .is_some_and(|feature| evidence::supports(provider, feature))
-    {
-        return Err(Failure::unsupported(
-            "The provider does not offer the requested approval mode.",
-        ));
-    }
-    if mode == "full_access" && !acknowledged {
-        return Err(Failure::new(
-            "permission_denied",
-            "Full access requires an explicit acknowledgement on this request.",
-        )
-        .with_reason("unrestricted_ack_required"));
-    }
-    Ok(())
 }
 
 pub(super) fn require_mode_mapping(mode: &str, mapped: &[&str]) -> Result<()> {
@@ -89,60 +60,68 @@ pub(crate) struct OpenSession {
     pub(super) idle: Option<f64>,
     pub(super) approval_timeout: Option<f64>,
     pub(super) approval_policy: Option<String>,
+    /// Approval events name the decision the policy gives.
+    pub(super) policy_decision: bool,
     pub(crate) child_requests: authority::ChildRequests,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
 
-impl OpenSession {
-    /// Check the consent settings of a `user_cli` session and return its mode.
-    fn configured_mode(provider: Provider, frame: &Map<String, Value>) -> Result<&str> {
-        if let Some(failure) = crate::rules::run_rules::native_tool_failure(
-            frame.get("native_tools"),
-            None,
-            provider.name(),
-            "user_cli",
-            "ephemeral",
-            false,
-        ) {
-            return Err(failure);
-        }
-        if frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
-            || frame.get("workspace_trusted").and_then(Value::as_bool) != Some(true)
-            || frame
-                .get("trust_workspace")
-                .is_some_and(|value| !value.is_boolean())
-        {
-            return Err(invalid());
-        }
-        let (mode, acknowledged) = mode_request(frame)?;
-        validate_mode(provider, mode, acknowledged)?;
-        Ok(mode)
-    }
+/// The members a frame has to have, and their types. Which values are allowed
+/// is for the check to say.
+fn readable(frame: &Map<String, Value>) -> Result<()> {
+    let typed = |keys: &[&str], fits: fn(&Value) -> bool| {
+        keys.iter().all(|key| frame.get(*key).is_none_or(fits))
+    };
+    let present = |keys: &[&str]| keys.iter().all(|key| frame.contains_key(*key));
+    let app_only = frame.get("permissions").and_then(Value::as_str) == Some("app_tools");
+    let readable = present(table::CHAT_REQUIRED)
+        && (app_only || present(table::CHAT_USER_REQUIRED))
+        && typed(
+        &["workspace_trusted", "trust_workspace", "acknowledge_unrestricted"],
+        Value::is_boolean,
+    ) && typed(
+        &["permissions", "approval_mode", "session", "resume_session_id", "title"],
+        Value::is_string,
+    ) && typed(&["model", "effort"], |value| value.is_string() || value.is_null())
+        && typed(
+            &[
+                "startup_timeout_seconds",
+                "turn_deadline_seconds",
+                "approval_timeout_seconds",
+                "idle_close_seconds",
+            ],
+            Value::is_number,
+        )
+        && typed(&["env_passthrough"], |value| {
+            value
+                .as_array()
+                .is_some_and(|names| names.iter().all(Value::is_string))
+        })
+        && protocol::executable(frame.get("executable")).is_ok();
+    if readable { Ok(()) } else { Err(invalid()) }
+}
 
+impl OpenSession {
     pub(super) fn parse(provider: Provider, frame: Map<String, Value>, one_turn: bool) -> Result<Self> {
         if frame.contains_key(crate::wire::protocol::REMOVED_ATTESTATION) {
             return Err(invalid());
         }
-        let app_tools = claude_session::app_tools::session_config(provider, &frame)?;
-        let mode = if app_tools.is_some() {
-            "ask"
-        } else {
-            Self::configured_mode(provider, &frame)?
-        };
+        readable(&frame)?;
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
+        // A run that uses this session had its settings asked as a run.
+        let app_tools = if one_turn {
+            None
+        } else {
+            claude_session::app_tools::session_config(provider, &frame)?
+        };
+        let mode = match app_tools {
+            Some(_) => "ask",
+            None => frame.get("approval_mode").and_then(Value::as_str).ok_or_else(invalid)?,
+        };
         let title = optional("title")?;
         let resume = optional("resume_session_id")?;
-        let ephemeral = match optional("session")?.as_deref() {
-            None | Some("persistent") => false,
-            Some("ephemeral") if title.is_none() && resume.is_none() => true,
-            _ => return Err(invalid()),
-        };
-        if title.as_ref().is_some_and(String::is_empty)
-            || resume.as_deref().is_some_and(|id| !is_session_id(id))
-        {
-            return Err(invalid());
-        }
+        let ephemeral = optional("session")?.as_deref() == Some("ephemeral");
         let retention = if resume.is_some() {
             "resume"
         } else if ephemeral {
@@ -150,7 +129,12 @@ impl OpenSession {
         } else {
             "persistent"
         };
-        let approval_policy = checked_policy(provider, &frame, mode, one_turn, retention)?;
+        // The check of a chat has judged its policy.
+        let approval_policy = if one_turn {
+            checked_policy(provider, &frame, mode, retention)?
+        } else {
+            optional("approval_policy")?
+        };
         let executable = protocol::executable(frame.get("executable")).map_err(|()| invalid())?;
         let names = match frame.get("env_passthrough") {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
@@ -163,7 +147,6 @@ impl OpenSession {
             user_cli::launch_environment(&crate::system::platform::environment(), &names)?
         };
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
-        validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
             .get("cwd")
             .and_then(Value::as_str)
@@ -193,6 +176,10 @@ impl OpenSession {
                 Some(_) => return Err(invalid()),
             },
             approval_policy,
+            policy_decision: match frame.get(approval::POLICY_DECISION) {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(invalid)?,
+            },
             app_tools: app_tools.map(Arc::new),
         })
     }
@@ -203,38 +190,15 @@ fn checked_policy(
     provider: Provider,
     frame: &Map<String, Value>,
     mode: &str,
-    one_turn: bool,
     retention: &str,
 ) -> std::result::Result<Option<String>, Failure> {
-    let policy_operation = if one_turn {
-        "run"
-    } else {
-        "interactive"
-    };
-    approval::check_policy(
+    approval::check_policy_or_fixture(
+        crate::system::platform::current(),
         frame.get("approval_policy"),
-        policy_operation,
+        "run",
         provider.name(),
         mode,
         retention,
+        || approval::policy_fixture(frame) || one_turn::fixture_enabled(),
     )
-    .or_else(|failure| {
-        if failure.message
-            == crate::rules::run_rules::policy_unavailable(
-                policy_operation,
-                provider.name(),
-                crate::system::platform::current()
-                    .map(|os| os.name())
-                    .unwrap_or("unknown"),
-                mode,
-                retention,
-                frame["approval_policy"].as_str().unwrap_or(""),
-            )
-            && (approval::policy_fixture(frame) || one_turn::fixture_enabled())
-        {
-            Ok(frame["approval_policy"].as_str().map(str::to_owned))
-        } else {
-            Err(failure)
-        }
-    })
 }

@@ -167,38 +167,6 @@ pub(crate) fn tool_failure(
     )
 }
 
-/// Refuse unsupported tools and compositions before any provider launch.
-pub(crate) fn native_tool_failure(
-    selection: Option<&serde_json::Value>,
-    artifact_dir: Option<&serde_json::Value>,
-    provider: &str,
-    permissions: &str,
-    retention: &str,
-    composed: bool,
-) -> Option<Failure> {
-    let tools = match selection {
-        None => &[][..],
-        Some(serde_json::Value::Array(tools)) => tools,
-        Some(_) => return Some(invalid_tools()),
-    };
-    let selected = match tool_selection(tools.iter().map(serde_json::Value::as_str)) {
-        Ok(selected) => selected,
-        Err(failure) => return Some(failure),
-    };
-    let closed_route = permissions == "user_cli" || retention == "resume";
-    if (selected.is_empty() || !closed_route)
-        && let Some(failure) = artifact_dir_failure(
-            &selected,
-            artifact_dir.is_some(),
-            artifact_dir.and_then(serde_json::Value::as_str),
-        )
-    {
-        return Some(failure);
-    }
-    let platform = crate::system::platform::current();
-    tool_failure(&selected, provider, permissions, retention, composed, platform)
-}
-
 /// (feature, provider, os, permissions, retention) of one verified route.
 pub(crate) type AdmissionRoute = (
     &'static str, &'static str, &'static str, &'static str, &'static str, &'static str,
@@ -935,6 +903,7 @@ mod policy_disabled_tests {
                     );
                     if os == crate::system::platform::current().unwrap().name() {
                         let failure = crate::session::approval::check_policy(
+                            crate::system::platform::current(),
                             Some(&serde_json::json!("auto_approve")),
                             "run",
                             provider,

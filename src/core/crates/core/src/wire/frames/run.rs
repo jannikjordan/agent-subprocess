@@ -6,6 +6,7 @@ use crate::providers::Provider;
 use crate::rules::check::{Selection, check};
 use crate::rules::run_rules::table;
 use crate::run::run_usage::RUN_USAGE;
+use crate::session::approval::POLICY_DECISION;
 use crate::wire::fields::{Fields, ModelSelection, deadline, executable, string_if_present};
 use crate::wire::members::{Field, Members, Projection, consent, members, payload, plain, raw_payload};
 use serde_json::value::RawValue;
@@ -25,6 +26,8 @@ pub struct RunFrame {
     pub(crate) workspace_trusted: bool,
     pub(crate) approval_timeout_seconds: Option<f64>,
     pub(crate) approval_policy: Option<String>,
+    /// Approval events name the decision the policy gives.
+    pub(crate) policy_decision: bool,
     pub(crate) selector_failure: Option<Box<Failure>>,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
@@ -98,6 +101,7 @@ const RUN: &[Field] = &[
     payload("trust_workspace"),
     payload("artifact_dir"),
     payload("approval_policy"),
+    consent(POLICY_DECISION),
     payload("approval_timeout_seconds"),
 ];
 
@@ -268,6 +272,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             event_window: fields.get("event_window").cloned(),
             workspace_trusted: fields.is_true("workspace_trusted"),
             approval_policy: fields.string("approval_policy"),
+            policy_decision: fields.switch(POLICY_DECISION)?,
             approval_timeout_seconds: fields
                 .get("approval_timeout_seconds")
                 .and_then(Value::as_f64),

@@ -45,19 +45,22 @@ The core validates the remaining request fields. Each failure produces a `finish
 
 ## Settings check
 
-A core that lists `settings_check` answers whether a run is allowed before the SDK
-writes it ([`check`](../../src/protocol/schema/check.schema.json),
+A core that lists `settings_check` answers whether a run or a chat is allowed before the
+SDK writes it ([`check`](../../src/protocol/schema/check.schema.json),
 [`checked`](../../src/protocol/schema/checked.schema.json)). No CLI starts for it.
 
 - At most one `check` per process. Then comes the end of input (exit 0, no `finished`)
-  or one `run` with `run_id` equal to the check's `id`.
+  or the checked request: one `run` with `run_id`, or for `operation: "open_session"`
+  one `open_session` with `session_ref`, equal to the check's `id`.
 - Anything else, and a frame the core cannot read completely, ends it with exit status 2.
 - `refusal` is null or has every field. `raise_as` tells an SDK whether to raise a
-  setting error (`setting`) or to report a failed result (`result`).
-- `control_lane` tells whether the run takes approvals and session commands.
+  setting error (`setting`), a session error (`session`, chats only) or to report a
+  failed result (`result`).
+- `control_lane` tells whether the run takes approvals and session commands. It is
+  false for a chat.
 - The answer says nothing about what needs the payload, the machine or a CLI. The
-  run still refuses those, and asks the same rules again.
-- `run` without `check` stays valid.
+  run or chat still refuses those, and asks the same rules again.
+- `run` and `open_session` without `check` stay valid.
 
 ## Retention and resume
 
