@@ -82,9 +82,8 @@ pub const LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 
 /// On Windows a child gets the drive Windows reports as `SystemDrive`, or none
 /// when it cannot be read, never a value of the source in any spelling.
-pub(crate) fn set_system_drive(
-    #[cfg_attr(not(windows), allow(unused_variables))] env: &mut Vec<(OsString, OsString)>,
-) {
+#[cfg_attr(not(windows), allow(unused_variables, clippy::ptr_arg))]
+pub(crate) fn set_system_drive(env: &mut Vec<(OsString, OsString)>) {
     #[cfg(windows)]
     {
         env.retain(|(key, _)| !key.eq_ignore_ascii_case("SystemDrive"));
