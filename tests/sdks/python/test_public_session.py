@@ -985,10 +985,7 @@ class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(events[-1].kind, "finished")
 
     async def test_terminal_policy_approval_backlog_preserves_lossless_output(self):
-        from agent_subprocess import _run_rules
         self.use_credited_queue()
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "persistent", "auto_approve")
-        self.enterContext(patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)))
         script = Script(features=("interactive", "interactive_event_credit", "approval_policy"))
         script.steps.append(_READ)
         script.event("answer_snapshot", "t1", text="first")
