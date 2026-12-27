@@ -269,6 +269,9 @@ fn refused_chats() -> Vec<(Value, Value)> {
         same(json!({"session": "ephemeral", "title": "Synthetic"})),
         same(json!({"native_tools": ["web_search"]})),
         same(json!({"system_prompt": "Synthetic house rules"})),
+        same(json!({"model": "bad model"})),
+        same(json!({"effort": ""})),
+        same(json!({"env_passthrough": ["DO_NOT_TRACK"]})),
     ]
 }
 
@@ -340,5 +343,20 @@ fn only_the_checked_kind_of_request_with_the_same_id_may_follow() {
     core.close_stdin();
     assert_eq!(frame(&core)["type"], "checked");
     assert_eq!(exit_code(&mut core), Some(0));
+    assert_no_cli_started(&root);
+}
+
+#[test]
+fn an_open_session_without_a_required_member_is_no_session_and_starts_no_cli() {
+    let root = TempDir::new("check-chat-required");
+    for member in ["permissions", "workspace_trusted", "approval_mode"] {
+        let mut incomplete = open_session(&root, "asked", json!({}));
+        assert!(incomplete.as_object_mut().unwrap().remove(member).is_some());
+        let mut core = start(&root);
+        core.send(&incomplete);
+        let error = session_result(&core)["error"].clone();
+        assert_eq!(error["code"], "invalid_request", "{member}");
+        assert_eq!(error["message"], "The SDK sent an invalid protocol frame.", "{member}");
+    }
     assert_no_cli_started(&root);
 }

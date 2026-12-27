@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::rules::check::chat;
+use crate::rules::run_rules::table;
 
 pub(super) fn invalid() -> Failure {
     Failure::invalid_frame()
@@ -66,13 +67,17 @@ pub(crate) struct OpenSession {
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
 
-/// The types a frame's settings have to have. Which values are allowed is for
-/// the check to say.
+/// The members a frame has to have, and their types. Which values are allowed
+/// is for the check to say.
 fn readable(frame: &Map<String, Value>) -> Result<()> {
     let typed = |keys: &[&str], fits: fn(&Value) -> bool| {
         keys.iter().all(|key| frame.get(*key).is_none_or(fits))
     };
-    let readable = typed(
+    let present = |keys: &[&str]| keys.iter().all(|key| frame.contains_key(*key));
+    let app_only = frame.get("permissions").and_then(Value::as_str) == Some("app_tools");
+    let readable = present(table::CHAT_REQUIRED)
+        && (app_only || present(table::CHAT_USER_REQUIRED))
+        && typed(
         &["workspace_trusted", "trust_workspace", "acknowledge_unrestricted"],
         Value::is_boolean,
     ) && typed(
@@ -109,10 +114,9 @@ impl OpenSession {
         } else {
             claude_session::app_tools::session_config(provider, &frame)?
         };
-        let mode = match frame.get("approval_mode") {
-            _ if app_tools.is_some() => "ask",
-            Some(mode) => mode.as_str().ok_or_else(invalid)?,
-            None => return Err(invalid()),
+        let mode = match app_tools {
+            Some(_) => "ask",
+            None => frame.get("approval_mode").and_then(Value::as_str).ok_or_else(invalid)?,
         };
         let title = optional("title")?;
         let resume = optional("resume_session_id")?;
@@ -124,7 +128,12 @@ impl OpenSession {
         } else {
             "persistent"
         };
-        let approval_policy = checked_policy(provider, &frame, mode, one_turn, retention)?;
+        // The check of a chat has judged its policy.
+        let approval_policy = if one_turn {
+            checked_policy(provider, &frame, mode, retention)?
+        } else {
+            optional("approval_policy")?
+        };
         let executable = protocol::executable(frame.get("executable")).map_err(|()| invalid())?;
         let names = match frame.get("env_passthrough") {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
@@ -137,7 +146,6 @@ impl OpenSession {
             user_cli::launch_environment(&crate::system::platform::environment(), &names)?
         };
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
-        validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
             .get("cwd")
             .and_then(Value::as_str)
@@ -181,18 +189,12 @@ fn checked_policy(
     provider: Provider,
     frame: &Map<String, Value>,
     mode: &str,
-    one_turn: bool,
     retention: &str,
 ) -> std::result::Result<Option<String>, Failure> {
-    let policy_operation = if one_turn {
-        "run"
-    } else {
-        "interactive"
-    };
     approval::check_policy_or_fixture(
         crate::system::platform::current(),
         frame.get("approval_policy"),
-        policy_operation,
+        "run",
         provider.name(),
         mode,
         retention,

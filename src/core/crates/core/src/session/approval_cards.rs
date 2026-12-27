@@ -78,7 +78,7 @@ impl<'a> Session<'a> {
         frame["request_id"] = json!(id);
         name_agent(&mut frame, &pending.request.key);
         if self.request.policy_decision {
-            let decision = policy.and_then(|policy| approval::policy_decision(policy, &pending.request));
+            let decision = policy.and_then(|_| approval::published_decision(&frame));
             frame[approval::POLICY_DECISION] = json!(decision);
         }
         let frame = self.event_frame("approval_request", Some(turn), frame);

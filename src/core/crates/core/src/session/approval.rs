@@ -2,7 +2,7 @@
 
 pub(crate) mod filesystem;
 mod scope;
-pub(crate) use scope::{Evidence, Qualification};
+pub(crate) use scope::{Evidence, Qualification, published_decision};
 
 use super::{Command, Result, identifier, invalid};
 use crate::base::failure::Failure;

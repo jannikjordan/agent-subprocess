@@ -188,12 +188,10 @@ pub(crate) fn session_config(
         "acknowledge_unrestricted",
         "native_tools",
     ];
-    if foreign.iter().any(|key| frame.contains_key(*key))
-        || frame.get("session").and_then(Value::as_str) != Some("ephemeral")
-    {
+    if foreign.iter().any(|key| frame.contains_key(*key)) {
         return Err(Failure::unsupported(crate::rules::run_rules::table::CHAT_APP_SHAPE));
     }
-    server_config(frame).map(Some)
+    read_config(frame).map(Some)
 }
 
 /// Refuse settings of this profile under any other one.
@@ -218,7 +216,41 @@ pub(super) fn require_claude(provider: Option<Provider>) -> std::result::Result<
     Ok(())
 }
 
+/// The config of a run frame, held to the rules of the profile.
 fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Failure> {
+    let bad_config = || {
+        Failure::invalid_request(crate::rules::run_rules::table::CHECK_APP_CONFIG)
+    };
+    let config = read_config(frame)?;
+    let mut names = HashSet::new();
+    let entries_ok = !config.named
+        || server_count_ok(config.servers.len())
+            && config.servers.iter().all(|(name, server)| {
+                server_entry_ok(name, server.native_tools.is_empty(), &mut names)
+            });
+    if !entries_ok {
+        return Err(bad_config());
+    }
+    if !config.servers.iter().all(|(_, server)| server.valid()) {
+        return Err(bad_config());
+    }
+    if !native_names_ok(&config.native_tools) {
+        return Err(Failure::unsupported(crate::rules::run_rules::table::CHECK_APP_NATIVE_TOOLS));
+    }
+    let launch_bytes = config
+        .servers
+        .iter()
+        .map(|(name, server)| launch_bytes(config.named.then_some(name), server))
+        .sum::<usize>();
+    if launch_bytes > MAX_LAUNCH_BYTES {
+        return Err(bad_config());
+    }
+    Ok(config)
+}
+
+/// The config a frame carries: its shape only. The rules of a chat's config
+/// are those the check has asked.
+fn read_config(frame: &Map<String, Value>) -> std::result::Result<Config, Failure> {
     let bad_config = || {
         Failure::invalid_request(crate::rules::run_rules::table::CHECK_APP_CONFIG)
     };
@@ -240,37 +272,13 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
         Input::Named(NamedConfig {
             servers,
             native_tools,
-        }) => {
-            let mut names = HashSet::new();
-            if !server_count_ok(servers.len())
-                || !servers.iter().all(|(name, server)| {
-                    server_entry_ok(name, server.native_tools.is_empty(), &mut names)
-                })
-            {
-                return Err(bad_config());
-            }
-            Config {
-                servers,
-                native_tools,
-                named: true,
-                system_prompt: None,
-            }
-        }
+        }) => Config {
+            servers,
+            native_tools,
+            named: true,
+            system_prompt: None,
+        },
     };
-    if !config.servers.iter().all(|(_, server)| server.valid()) {
-        return Err(bad_config());
-    }
-    if !native_names_ok(&config.native_tools) {
-        return Err(Failure::unsupported(crate::rules::run_rules::table::CHECK_APP_NATIVE_TOOLS));
-    }
-    let launch_bytes = config
-        .servers
-        .iter()
-        .map(|(name, server)| launch_bytes(config.named.then_some(name), server))
-        .sum::<usize>();
-    if launch_bytes > MAX_LAUNCH_BYTES {
-        return Err(bad_config());
-    }
     config.system_prompt = frame
         .get("system_prompt")
         .map(SystemPrompt::parse)

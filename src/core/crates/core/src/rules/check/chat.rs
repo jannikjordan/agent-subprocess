@@ -10,16 +10,15 @@
 use super::setting::Setting;
 use super::{Checked, Selection, app_tools, invalid, provider, tools};
 use crate::base::failure::Failure;
-use crate::providers::{Provider, is_session_id};
+use crate::providers::{Provider, is_session_id, validate_model_effort};
 use crate::rules::evidence;
 use crate::rules::refusal::{RaiseAs, Refusal};
 use crate::rules::run_rules::{self, table};
+use crate::screening::user_cli;
 use crate::session::{approval, one_turn};
+use crate::system::platform::Platform;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-
-/// The longest list of variables a chat passes through.
-const MAX_ENV_NAMES: usize = 64;
 
 /// The refusal of a chat with these settings, or None.
 pub(crate) fn check_chat(chat: &Selection) -> Option<Refusal> {
@@ -42,7 +41,8 @@ fn refused(chat: &Selection) -> Result<(), Refusal> {
     policy(chat).map_err(session)?;
     let result = raise(RaiseAs::Result);
     encodable(chat).map_err(result)?;
-    mode_offered(chat).map_err(result)
+    mode_offered(chat).map_err(result)?;
+    launchable(chat).map_err(result)
 }
 
 fn app_only(chat: &Selection) -> bool {
@@ -199,13 +199,13 @@ fn deadlines(chat: &Selection) -> Checked {
 fn env_names(value: &Setting) -> Checked {
     let names = match value {
         Setting::Null => return Ok(()),
-        Setting::List(names) | Setting::Tuple(names) if names.len() <= MAX_ENV_NAMES => names,
+        Setting::List(names) | Setting::Tuple(names) if names.len() <= table::MAX_ENV_NAMES => names,
         _ => return Err(invalid(table::CHAT_ENV_NAMES)),
     };
     let mut seen = HashSet::new();
     if names.iter().all(|name| {
         name.text()
-            .is_some_and(|name| crate::screening::user_cli::is_env_name(name) && seen.insert(name))
+            .is_some_and(|name| user_cli::is_env_name(name) && seen.insert(name))
     }) {
         Ok(())
     } else {
@@ -223,6 +223,23 @@ fn mode_offered(chat: &Selection) -> Checked {
         ),
         _ => Ok(()),
     }
+}
+
+/// What the launch refuses without a look at the machine or a CLI: reserved
+/// variables, and the model and effort names.
+fn launchable(chat: &Selection) -> Checked {
+    if !app_only(chat)
+        && let Setting::List(names) | Setting::Tuple(names) = chat.get("env_passthrough")
+    {
+        let names: Vec<String> = names
+            .iter()
+            .filter_map(|name| name.text().map(str::to_owned))
+            .collect();
+        user_cli::passthrough_names(&names, chat.platform == Some(Platform::Win32))?;
+    }
+    provider(chat).map_or(Ok(()), |provider| {
+        validate_model_effort(provider, chat.get("model").text(), chat.get("effort").text())
+    })
 }
 
 /// A name of the wire's open identifiers, such as an approval mode.

@@ -1,14 +1,14 @@
 //! `check_chat` against every recorded chat case of all three systems, built
 //! as an SDK builds them from the case tables.
 
-use super::tests::{encode, marker, number, rules, sequence};
+use super::tests::{assert_blocks, encode, grid, marker, number, rules, sequence};
 use super::chat::check_open_session;
 use super::{Selection, check_chat};
 use crate::providers::Provider;
 use crate::rules::run_rules::table;
 use crate::system::platform::Platform;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 fn setting(name: &str, spec: &Value) -> Value {
     match name {
@@ -111,7 +111,7 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
     let settings = cases["settings"]["open_session"].as_object().unwrap();
     let blocks = recording["systems"][system]["open_session"].as_object().unwrap();
     let bases = cases["bases"]["open_session"].as_object().unwrap();
-    assert_eq!(blocks.len(), 2 * bases.len(), "every provider and base");
+    assert_blocks(blocks, bases);
     for (key, block) in blocks {
         let block = &recording["blocks"][block.as_str().unwrap()];
         let (provider, base) = key.split_once('/').unwrap();
@@ -120,8 +120,7 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
             tally.case(key, &fields, platform, outcome(answer));
         };
         case(&[], &block["base"]);
-        let single = block["single"].as_object().unwrap();
-        assert!(single.keys().eq(settings.keys()), "{key}: every setting alone");
+        let (single, pairs) = grid(key, block, settings);
         for (setting, answers) in single {
             let values = values(cases, setting);
             assert_eq!(answers.as_array().unwrap().len(), values.len(), "{setting}");
@@ -129,8 +128,6 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
                 case(&[(setting.as_str(), *value)], answer);
             }
         }
-        let pairs = block["pairs"].as_object().unwrap();
-        assert_eq!(pairs.len(), settings.len() * (settings.len() - 1) / 2, "{key}: every two");
         for (pair, rows) in pairs {
             let (first, second) = pair.split_once('+').unwrap();
             let [left, right] = pair_values(cases, first, second);
@@ -147,12 +144,45 @@ fn ask(system: &str, platform: Platform, cases: &Value, recording: &Value) -> Ta
     tally
 }
 
+/// The chats a recording has to hold beside the grid: those the case tables
+/// name, and every single setting recorded as reaching a CLI (a value no
+/// provider process can take is none of them).
+fn started_beside(system: &str, cases: &Value, recording: &Value) -> BTreeSet<String> {
+    let outcomes = recording["outcomes"].as_array().unwrap();
+    let named = cases["accepted"].as_object().unwrap().keys();
+    let mut names: BTreeSet<String> = named
+        .filter_map(|name| name.strip_prefix("open_session/"))
+        .map(str::to_owned)
+        .collect();
+    for (key, block) in recording["systems"][system]["open_session"].as_object().unwrap() {
+        let block = &recording["blocks"][block.as_str().unwrap()];
+        for (setting, answers) in block["single"].as_object().unwrap() {
+            let values = values(cases, setting);
+            for (index, (value, answer)) in
+                values.iter().zip(answers.as_array().unwrap()).enumerate()
+            {
+                let text = value.to_string();
+                let outcome = &outcomes[number(answer)];
+                let outcome = outcome.get("start").unwrap_or(outcome).as_array().unwrap();
+                let reaches = outcome[0] != "raise" && outcome.last().unwrap().as_u64() > Some(0);
+                if reaches && !text.contains("$long") && !text.contains("$bytes") {
+                    names.insert(format!("{key}/{setting}={index}"));
+                }
+            }
+        }
+    }
+    names
+}
+
 /// The chats recorded as started beside the grid; `check` allows every one.
-fn accepted(platform: Platform, system: &str, cases: &Value, recording: &Value) -> usize {
+fn accepted(platform: Platform, system: &str, cases: &Value, recording: &Value) {
     let names = recording["systems"][system]["accepted"].as_object().unwrap().keys();
-    let chats = names.filter_map(|name| name.strip_prefix("open_session/"));
-    chats
-        .map(|name| {
+    let chats: BTreeSet<String> = names
+        .filter_map(|name| name.strip_prefix("open_session/"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(chats, started_beside(system, cases, recording), "{system}");
+    for name in &chats {
             let mut parts = name.split('/');
             let (provider, base) = (parts.next().unwrap(), parts.next().unwrap());
             let single = parts.next().map(|single| single.split_once('=').unwrap());
@@ -175,24 +205,23 @@ fn accepted(platform: Platform, system: &str, cases: &Value, recording: &Value) 
             selection.platform = Some(platform);
             let refusal = check_chat(&selection).map(|refusal| refusal.to_json());
             assert_eq!(refusal, None, "{system} {name}");
-        })
-        .count()
+    }
 }
 
 #[test]
 fn check_answers_every_recorded_chat_case() {
     let cases = rules("cases.json");
     let recording = rules("recording.json");
-    let mut report = BTreeMap::new();
+    let mut different = Vec::new();
     for (system, platform) in [
         ("darwin", Platform::Darwin),
         ("linux", Platform::Linux),
         ("win32", Platform::Win32),
     ] {
         let tally = ask(system, platform, &cases, &recording);
-        let beside = accepted(platform, system, &cases, &recording);
+        accepted(platform, system, &cases, &recording);
         println!(
-            "{system}: {} cases, {} equal refusals, {} allowed and started, {} different, {beside} accepted beside the grid",
+            "{system}: {} cases, {} equal refusals, {} allowed and started, {} different",
             tally.total,
             tally.equal_refused,
             tally.started,
@@ -201,12 +230,38 @@ fn check_answers_every_recorded_chat_case() {
         for line in tally.different.iter().take(30) {
             println!("  DIFF {}", line.chars().take(600).collect::<String>());
         }
-        report.insert(system, (tally.total, tally.equal_refused, tally.started, beside, tally.different.len()));
+        different.push(tally.different.len());
     }
-    // Cases, equal refusals, started, beside the grid, different. A case that
-    // is skipped changes a count.
-    let expected = (2812, 2647, 165, 106, 0);
-    assert!(report.values().all(|row| *row == expected), "{report:?}");
+    assert_eq!(different, [0; 3]);
+}
+
+/// Windows compares the names of variables without their case.
+#[test]
+fn a_chat_check_refuses_what_only_the_launch_of_a_system_would() {
+    let cwd = std::env::temp_dir().display().to_string();
+    let refusal = |platform, settings: Value| {
+        let mut members = json!({"provider": "claude", "cwd": cwd, "workspace_trusted": true});
+        members.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        let mut chat = Selection::read_chat(members.as_object().unwrap()).unwrap();
+        chat.platform = Some(platform);
+        check_chat(&chat).map(|refusal| refusal.failure.message)
+    };
+    let twice = json!({"env_passthrough": ["Path_A", "PATH_A"]});
+    assert_eq!(refusal(Platform::Linux, twice.clone()), None);
+    assert_eq!(
+        refusal(Platform::Win32, twice).as_deref(),
+        Some("env_passthrough cannot include duplicate names.")
+    );
+    let reserved = json!({"env_passthrough": ["do_not_track"]});
+    assert_eq!(refusal(Platform::Darwin, reserved.clone()), None);
+    assert_eq!(
+        refusal(Platform::Win32, reserved).as_deref(),
+        Some("env_passthrough cannot include a reserved name.")
+    );
+    assert_eq!(
+        refusal(Platform::Linux, json!({"model": "bad model"})).as_deref(),
+        Some("Model or effort is not a valid identifier.")
+    );
 }
 
 /// A raw frame leaves settings out; each has the default an SDK would send.
