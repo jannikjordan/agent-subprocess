@@ -216,6 +216,7 @@ pub(crate) const AUTH_BROWSER_REFUSED_ESCAPED: &str = "%#\\";
 pub(crate) const AUTH_BROWSER_MAX_LENGTH: usize = 4096;
 pub(crate) const AUTH_DEVICE_URL: &str = "https://auth.openai.com/codex/device";
 pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = (4, 32);
+pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = "-";
 pub(crate) const INSTALL_CLAUDE_SETUP: &str = "https://code.claude.com/docs/en/setup";
 pub(crate) const INSTALL_CLAUDE_UNIX: &str = "https://claude.ai/install.sh";
 pub(crate) const INSTALL_CLAUDE_WINDOWS: &str = "https://claude.ai/install.cmd";

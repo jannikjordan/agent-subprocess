@@ -109,6 +109,7 @@
         "ABCD_1",
         "AB CD",
         "ABCD\n",
+        "ABC\n",
         "ABCD\u0000",
         "ABCD\u007f",
         "\u00c4BCD",

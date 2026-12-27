@@ -6,6 +6,7 @@ give one answer until the SDK copies are gone.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from unittest import TestCase
@@ -77,6 +78,16 @@ class CoreTextTests(TestCase):
                 for case in _ADDRESSES["device"][list_][verdict]:
                     with self.subTest(case=case):
                         self.assertEqual(_device_shown({member: case, other: value}), accepted)
+
+    def test_the_device_code_constraint_of_the_schema_judges_the_shared_codes(self):
+        # Read as Python reads a pattern, whose `$` would also match before a last line break.
+        (code,) = [data["code"] for frame in _schema("auth-event")["oneOf"]
+                   if "code" in (data := frame["properties"]["data"].get("properties", {}))]
+        for verdict, accepted in (("accepted", True), ("refused", False)):
+            for case in _ADDRESSES["device"]["codes"][verdict]:
+                with self.subTest(case=case):
+                    self.assertEqual(code["minLength"] <= len(case) <= code["maxLength"]
+                                     and re.search(code["pattern"], case) is not None, accepted)
 
     def test_sdk_sentences_are_those_of_the_schema(self):
         # What the core writes elsewhere: the CLI detection and the OS errors.

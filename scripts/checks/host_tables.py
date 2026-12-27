@@ -3,6 +3,12 @@
 Each function takes the generator's schema reader, so there is one of each.
 """
 
+import re
+
+# A character class of ASCII letters, digits and some punctuation, and nothing after it.
+# Not `$`, which lets Python read past a final line break.
+_CODE_PATTERN = re.compile(r"\^\[A-Za-z0-9([^\]\\^]*)\]\*\(\?!\[\\s\\S\]\)")
+
 # Table name, schema file and JSON pointer, as in the generator's ENUMS.
 AUTH_ENUMS = (
     ("AUTH_METHODS", "auth", "/$defs/method"),
@@ -33,6 +39,16 @@ def _addresses(load) -> tuple[dict, dict]:
         {**url["x-address"], "max_length": url["maxLength"]},
         {"url": device["url"]["const"], "code_min": code["minLength"], "code_max": code["maxLength"]},
     )
+
+
+def _device_code_punctuation(load) -> str:
+    """The punctuation a device code may hold, read from the pattern of the event frame."""
+    frames = [frame["properties"]["data"].get("properties", {}) for frame in load("auth-event")["oneOf"]]
+    (pattern,) = [data["code"]["pattern"] for data in frames if "code" in data]
+    found = _CODE_PATTERN.fullmatch(pattern)
+    if found is None:
+        raise ValueError(f"the device code pattern {pattern!r} has another shape than the core can check")
+    return found[1]
 
 
 def _install_sources(load, pointer) -> dict:
@@ -84,6 +100,7 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
         f"pub(crate) const AUTH_BROWSER_MAX_LENGTH: usize = {browser['max_length']};",
         f"pub(crate) const AUTH_DEVICE_URL: &str = {rust_str(device['url'])};",
         f"pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = ({device['code_min']}, {device['code_max']});",
+        f"pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = {rust_str(_device_code_punctuation(load))};",
     ]
     for name, entry in _install_sources(load, pointer).items():
         lines += [

@@ -260,3 +260,24 @@ fn accepts_and_refuses_the_shared_device_addresses_and_codes() {
         }
     }
 }
+
+#[test]
+fn the_device_code_constraint_of_the_schema_judges_the_shared_codes() {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../../../src/protocol/schema/auth-event.schema.json"
+    ))
+    .unwrap();
+    let code = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|frame| frame["properties"]["data"]["properties"].get("code"))
+        .unwrap();
+    let validator = jsonschema::validator_for(code).unwrap();
+    let file: serde_json::Value = serde_json::from_str(ADDRESSES).unwrap();
+    for (verdict, accepted) in [("accepted", true), ("refused", false)] {
+        for case in file["device"]["codes"][verdict].as_array().unwrap() {
+            assert_eq!(validator.is_valid(case), accepted, "{case}");
+        }
+    }
+}

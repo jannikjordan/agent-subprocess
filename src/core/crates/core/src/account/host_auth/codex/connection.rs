@@ -293,9 +293,10 @@ pub(super) fn challenge(method: Method, answer: &Value) -> Option<Progress> {
             let (min, max) = table::AUTH_DEVICE_CODE_LENGTH;
             (url == table::AUTH_DEVICE_URL
                 && (min..=max).contains(&code.len())
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+                && code.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || table::AUTH_DEVICE_CODE_PUNCTUATION.as_bytes().contains(&byte)
+                }))
             .then(|| Progress::Device(url.into(), code.into()))
         }
         Method::Terminal | Method::Gui => None,
