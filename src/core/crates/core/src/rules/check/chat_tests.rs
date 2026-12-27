@@ -2,7 +2,10 @@
 //! as an SDK builds them from the case tables.
 
 use super::tests::{encode, marker, number, rules, sequence};
+use super::chat::check_open_session;
 use super::{Selection, check_chat};
+use crate::providers::Provider;
+use crate::rules::run_rules::table;
 use crate::system::platform::Platform;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -200,5 +203,22 @@ fn check_answers_every_recorded_chat_case() {
         }
         report.insert(system, (tally.total, tally.equal_refused, tally.started, beside, tally.different.len()));
     }
-    assert!(report.values().all(|row| row.4 == 0), "{report:?}");
+    // Cases, equal refusals, started, beside the grid, different. A case that
+    // is skipped changes a count.
+    let expected = (2812, 2647, 165, 106, 0);
+    assert!(report.values().all(|row| *row == expected), "{report:?}");
+}
+
+/// A raw frame leaves settings out; each has the default an SDK would send.
+#[test]
+fn an_open_session_frame_is_judged_with_the_defaults_of_what_it_leaves_out() {
+    let cwd = std::env::temp_dir().display().to_string();
+    let refusal = |members: Value| {
+        let frame = members.as_object().unwrap().clone();
+        check_open_session(Provider::Claude, &frame).map(|refusal| refusal.failure.message)
+    };
+    let chat = json!({"cwd": cwd, "permissions": "user_cli", "workspace_trusted": true});
+    assert_eq!(refusal(chat), None);
+    let untrusted = json!({"cwd": cwd, "permissions": "user_cli"});
+    assert_eq!(refusal(untrusted).as_deref(), Some(table::CHAT_CONSENT));
 }

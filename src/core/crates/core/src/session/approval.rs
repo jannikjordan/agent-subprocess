@@ -718,11 +718,6 @@ pub(crate) fn policy_decision<'a>(policy: &str, request: &'a Request) -> Option<
         .then(|| scope::evaluate(request))
         .flatten()
         .or_else(|| offered_refusal(&request.preview))
-        .filter(|choice| {
-            request.preview["decisions"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item == choice))
-        })
 }
 
 impl Request {

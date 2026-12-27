@@ -1401,6 +1401,7 @@ mod tests {
             ("command", &codex, true, Some("accept"), Some("decline")),
             ("command", &codex, false, Some("decline"), Some("decline")),
             ("command", &json!(["decline"]), true, Some("decline"), Some("decline")),
+            ("tool", &json!(["deny", "cancel"]), true, Some("deny"), Some("deny")),
             ("tool", &json!(["allow"]), true, None, None),
         ] {
             for (policy, expected) in [("auto_approve", approve), ("auto_deny", deny)] {
