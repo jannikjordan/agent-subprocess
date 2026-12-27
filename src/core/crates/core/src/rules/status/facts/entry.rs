@@ -48,7 +48,7 @@ pub(super) fn read(value: &Value) -> Option<Facts> {
     };
     let run = check("run").map_or(Some(None), |facts| candidate::run(facts, &binding).map(Some))?;
     let interactive = check("interactive")
-        .map_or(Some(None), |facts| candidate::interactive(facts, &binding).map(Some))?;
+        .map_or(Some(None), |facts| candidate::interactive(facts, &binding).map(Box::new).map(Some))?;
     let routes = check("auth").map_or(Some(Vec::new()), auth::routes)?;
     let negotiated = match entry.get("operation_facts_v1") {
         None => auth::Negotiated::default(),

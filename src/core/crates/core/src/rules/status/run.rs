@@ -99,7 +99,7 @@ impl Ask<'_> {
     }
 
     fn chat_facts(&self) -> Option<&ChatFacts> {
-        self.facts.interactive.as_ref()
+        self.facts.interactive.as_deref()
     }
 
     /// The facts of the operation asked about.

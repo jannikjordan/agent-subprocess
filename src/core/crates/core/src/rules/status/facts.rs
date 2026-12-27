@@ -41,7 +41,7 @@ pub(crate) struct Facts {
     pub(crate) models_listed: bool,
     pub(crate) model_catalog_error: Option<String>,
     pub(crate) run: Option<RunFacts>,
-    pub(crate) interactive: Option<ChatFacts>,
+    pub(crate) interactive: Option<Box<ChatFacts>>,
     pub(crate) auth: Vec<(String, Option<String>)>,
     pub(crate) detection: Option<auth::Detection>,
     /// The GUI route's reason, where the entry reports the route.
