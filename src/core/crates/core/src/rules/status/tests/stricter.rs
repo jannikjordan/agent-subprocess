@@ -1,7 +1,7 @@
 //! Where the core refuses more than a recorded answer says, only for facts no
 //! core sends, and what an answer may repeat of the facts it was given.
 
-use super::{Asked, PROVIDERS, rules};
+use super::{Asked, PROVIDERS, facts_cases, inventories, rules, valid};
 use crate::system::platform::Platform;
 use crate::wire::protocol::{Inbound, MAX_CORE_FRAME, parse_frame};
 use serde_json::{Value, json};
@@ -201,11 +201,9 @@ fn a_successful_detection_names_the_cli_it_found() {
     for provider in PROVIDERS {
         let usable = usable_auth_entry(provider);
         assert!(readable(&usable), "{provider}");
-        for member in ["executable", "version"] {
-            let mut entry = usable.clone();
-            entry[member] = Value::Null;
-            assert!(!readable(&entry), "{provider} without {member}");
-        }
+        let mut entry = usable.clone();
+        entry["executable"] = Value::Null;
+        assert!(!readable(&entry), "{provider} without an executable");
     }
 }
 
@@ -273,4 +271,56 @@ fn an_app_profile_below_the_run_floor_is_unavailable() {
     let low = claim("1.0.0");
     assert_eq!((&low[1], &low[2]), (&json!(false), &json!("unsupported_setting")));
     assert_eq!(low[4], Value::Null);
+}
+
+/// The schema states the limits the core enforces: both take a value at its
+/// limit and refuse the next.
+#[test]
+fn the_schema_states_the_limits_of_the_facts() {
+    const PROBLEM: usize = 4 * 1024;
+    let text = |length| json!("x".repeat(length));
+    let checks = |length| json!(vec!["account"; length]);
+    let names = |length| json!((0..length).map(|number| format!("f{number}")).collect::<Vec<_>>());
+    let row = |length| json!(vec![["reports", "prompt_only", "ephemeral"]; length]);
+    for (pointer, name, at, over) in [
+        ("/feature_checks/run", "problem", text(PROBLEM), text(PROBLEM + 1)),
+        ("/feature_checks/run/route_checks", "prompt_only/ephemeral", text(PROBLEM), text(PROBLEM + 1)),
+        ("/feature_checks/run/app_tools", "problem", text(PROBLEM), text(PROBLEM + 1)),
+        ("/feature_checks/auth", "sign_out", text(PROBLEM), text(PROBLEM + 1)),
+        ("/feature_checks/run", "deferred", checks(16), checks(17)),
+        ("/feature_checks/run", "deferred", json!(["a".repeat(64)]), json!(["a".repeat(65)])),
+        ("/feature_checks/run", "evidence", row(128), row(129)),
+        ("", "plan", text(32 * 1024), text(32 * 1024 + 1)),
+        ("", "features", names(512), names(513)),
+    ] {
+        for (value, allowed) in [(at, true), (over, false)] {
+            let mut entry = entry("claude");
+            entry.pointer_mut(pointer).unwrap()[name] = value;
+            let frame = json!({
+                "type": "feature_status", "id": "asked", "query": {"operation": "auth"},
+                "facts": entry, "core_features": [],
+            });
+            assert_eq!(readable(&frame["facts"]), allowed, "{pointer} {name}");
+            assert_eq!(valid("feature-status.schema.json", &frame), allowed, "{pointer} {name}");
+        }
+    }
+}
+
+/// The entries the inventory makes, and the changed ones the core reads, all
+/// have the shapes the schema states.
+#[test]
+fn the_schema_allows_the_entries_the_core_reads() {
+    let cases = rules("cases.json");
+    let changed = ["run", "interactive", "auth"].map(|operation| facts_cases::readable(&cases, operation));
+    let probed = inventories::probe(&cases).iter();
+    let mut asked_entries = 0;
+    for (key, asked) in probed.chain(changed.iter().flatten()) {
+        let frame = json!({
+            "type": "feature_status", "id": "asked", "query": {"operation": "auth"}, "facts": asked.entry,
+            "core_features": asked.features, "requested_operation": asked.requested,
+        });
+        assert!(valid("feature-status.schema.json", &frame), "{key}: {frame}");
+        asked_entries += 1;
+    }
+    assert!(asked_entries > 100, "{asked_entries}");
 }

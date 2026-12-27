@@ -68,8 +68,8 @@ fn detection(value: &Value, reported: &Reported) -> Option<Detection> {
         return None;
     }
     let agrees = match reason.as_deref() {
-        // A successful detection names the CLI it found.
-        None => reported.executable.is_some_and(|path| !path.is_empty()) && reported.version.is_some(),
+        // A successful detection names the CLI it found, not always its version.
+        None => reported.executable.is_some_and(|path| !path.is_empty()),
         Some("auth_check_failed") => {
             !matches!(reported.code, Some("cli_missing" | "unsupported_setting"))
         }
@@ -81,7 +81,7 @@ fn detection(value: &Value, reported: &Reported) -> Option<Detection> {
         Some("cli_too_old") => {
             reported.code == Some("unsupported_setting")
                 && reported.executable.is_some_and(|path| !path.is_empty())
-                && reported.version.is_some_and(|banner| {
+                && reported.version.is_none_or(|banner| {
                     release_banner_below(reported.provider, banner, &minimum_version)
                 })
         }

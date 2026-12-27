@@ -3,8 +3,9 @@
 
 mod common;
 
-use common::{Core, Launch, Line, TempDir, confined_env, observations};
+use common::{Core, Launch, Line, TempDir, canonical, confined_env, observations, write_scenario};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -36,7 +37,7 @@ fn run_query(native_tools: Value) -> Value {
     })
 }
 
-fn frame(core: &Core) -> Value {
+fn frame_of(core: &Core) -> Value {
     match core.next_line(LIMIT) {
         Some(Line::Frame(frame)) => frame,
         other => panic!("expected a frame, got {other:?}"),
@@ -56,7 +57,7 @@ fn answered(label: &str, query: Value) -> Value {
     let mut core = start(&root);
     core.send(&question(query));
     core.close_stdin();
-    let answer = frame(&core);
+    let answer = frame_of(&core);
     assert_eq!(exit_code(&mut core), Some(0));
     let started = observations(&root.path.join("claude.observations.jsonl")).unwrap();
     assert!(started.is_empty(), "{started:?}");
@@ -85,7 +86,7 @@ fn anything_after_the_question_ends_the_core_with_a_frame_error() {
     let root = TempDir::new("status-second");
     let mut core = start(&root);
     core.send(&question(json!({"operation": "auth"})));
-    assert_eq!(frame(&core)["type"], "status");
+    assert_eq!(frame_of(&core)["type"], "status");
     core.send(&question(json!({"operation": "auth"})));
     assert_eq!(exit_code(&mut core), Some(2));
 }
@@ -120,5 +121,118 @@ fn a_malformed_question_gets_no_answer() {
         let mut core = start(&root);
         core.send(&asked);
         assert_eq!(exit_code(&mut core), Some(2), "{asked}");
+    }
+}
+
+/// A compatible CLI with a ten-digit component: the inventory leaves its
+/// version out.
+const UNNAMED: [(&str, &str); 2] = [
+    ("claude", "2.1.1000000000 (Claude Code)"),
+    ("codex", "codex-cli 0.200.1000000000"),
+];
+
+/// A fake CLI that takes no argument of its own, as sign-in requires.
+fn sidecar(root: &std::path::Path, provider: &str, version: &str, operation: &str) -> PathBuf {
+    let signed_in = if provider == "claude" {
+        json!({"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+               "subscriptionType": "max", "configDirectory": root.join(".claude")})
+    } else {
+        json!({"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true})
+    };
+    let mut scenario = json!({"version": version, "agents": {"result": []}});
+    if provider == "codex" && operation == "auth" {
+        scenario["session"] = json!({"script": [
+            {"expect": {"id": 1, "method": "initialize"}},
+            {"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": {"$var": "codex_home"},
+                                          "platformFamily": "synthetic", "platformOs": "synthetic"}}},
+            {"expect": {"method": "initialized"}},
+            {"expect": {"id": 2, "method": "account/read"}},
+            {"send": {"id": 2, "result": signed_in}},
+        ]});
+    } else {
+        scenario["account"] = json!({"result": signed_in});
+    }
+    let executable = root.join(format!("{provider}{}", std::env::consts::EXE_SUFFIX));
+    fake_cli::executable::copy(common::fake_cli(), &executable).unwrap();
+    let mut path = executable.clone().into_os_string();
+    path.push(".scenario.json");
+    write_scenario(
+        std::path::Path::new(&path),
+        &scenario,
+        &format!("{provider}.observations.jsonl"),
+    );
+    executable
+}
+
+/// The `list_providers` entries of one operation, with the core's features.
+fn inventory(operation: &str) -> (Value, Vec<Value>, TempDir) {
+    let root = TempDir::new(&format!("status-unnamed-{operation}"));
+    let home = canonical(&root.path);
+    for store in [".claude", ".codex"] {
+        std::fs::create_dir_all(home.join(store)).unwrap();
+    }
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let host = [
+        ("HOME".to_owned(), text(&home)),
+        ("USERPROFILE".to_owned(), text(&home)),
+        ("CODEX_HOME".to_owned(), text(&home.join(".codex"))),
+    ];
+    let executables: serde_json::Map<_, _> = UNNAMED
+        .into_iter()
+        .map(|(provider, version)| {
+            let executable = sidecar(&home, provider, version, operation);
+            (provider.to_owned(), json!([executable]))
+        })
+        .collect();
+    let mut frame = json!({
+        "type": "list_providers", "include_usage": false, "deadline_seconds": 60,
+        "operation": operation, "executables": executables,
+    });
+    if operation == "auth" {
+        frame["operation_facts_v1"] = json!(true);
+    }
+    let mut core = Core::start(Launch {
+        env: confined_env(&home, None, &host),
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    let features = core.hello()["features"].clone();
+    core.send(&frame);
+    let finished = frame_of(&core);
+    core.close_stdin();
+    (features, finished["providers"].as_array().unwrap().clone(), root)
+}
+
+#[test]
+fn the_entry_of_a_compatible_cli_without_a_version_is_readable() {
+    for operation in ["run", "auth"] {
+        let (features, entries, _inventory) = inventory(operation);
+        for entry in entries {
+            let provider = entry["provider"].clone();
+            assert_eq!(entry["version"], Value::Null, "{entry}");
+            assert_eq!(entry["compatible"], true, "{entry}");
+            let (query, open) = if operation == "run" {
+                let mut query = run_query(json!([]));
+                query["permissions"] = json!("user_cli");
+                (query, "user_cli")
+            } else {
+                assert_eq!(entry["operation_facts_v1"]["auth"]["reason"], Value::Null, "{entry}");
+                (json!({"operation": "auth"}), "auth_status")
+            };
+            let mut asked = question(query);
+            asked["facts"] = entry;
+            asked["core_features"] = features.clone();
+            asked["requested_operation"] = json!(operation);
+            let root = TempDir::new(&format!("status-unnamed-asked-{operation}"));
+            let mut core = start(&root);
+            core.send(&asked);
+            core.close_stdin();
+            let answer = frame_of(&core);
+            assert_eq!(exit_code(&mut core), Some(0), "{provider} {operation}");
+            let rows = answer["features"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["name"] == open);
+            assert_eq!(row.map(|row| &row["available"]), Some(&json!(true)), "{provider}: {answer}");
+        }
     }
 }

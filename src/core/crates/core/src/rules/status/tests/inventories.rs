@@ -130,8 +130,8 @@ async fn inventory(frame: &Value) -> Vec<Value> {
     let entries = crate::run::operation::inventory(request, &stop, Instant::now()).await;
     // Installer facts are only checked for their shape, so none are looked up.
     let installers = negotiated.then(|| {
-        let none = json!({"reason": null, "source": null, "setup_url": null, "remedy": null});
-        [none.clone(), none]
+        ["https://developers.openai.com/codex/cli/", "https://code.claude.com/docs/en/setup"]
+            .map(|url| json!({"reason": null, "source": null, "setup_url": url, "remedy": null}))
     });
     crate::run::operation::finish_inventory(entries, &stop, None, installers)
 }

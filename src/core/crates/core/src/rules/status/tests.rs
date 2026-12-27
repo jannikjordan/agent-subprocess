@@ -35,6 +35,17 @@ fn rules(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
+/// Whether the schema file called `name` allows the frame.
+fn valid(name: &str, frame: &Value) -> bool {
+    static SCHEMAS: LazyLock<[(&str, jsonschema::Validator); 2]> = LazyLock::new(|| {
+        let registry = fake_cli::schemas::registry().unwrap();
+        ["feature-status.schema.json", "status.schema.json"]
+            .map(|name| (name, fake_cli::schemas::validator(&registry, name).unwrap()))
+    });
+    let (_, schema) = SCHEMAS.iter().find(|(known, _)| *known == name).unwrap();
+    schema.is_valid(frame)
+}
+
 /// A folder that is absolute on this system.
 fn workspace() -> &'static str {
     if cfg!(windows) { "C:\\workspace" } else { "/workspace" }
@@ -145,11 +156,7 @@ impl Asked {
         };
         frame.platform = platform;
         let answer = frame.answer();
-        static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-            let registry = fake_cli::schemas::registry().unwrap();
-            fake_cli::schemas::validator(&registry, "status.schema.json").unwrap()
-        });
-        assert!(SCHEMA.is_valid(&answer), "{answer}");
+        assert!(valid("status.schema.json", &answer), "{answer}");
         Some(recorded_form(&answer))
     }
 }

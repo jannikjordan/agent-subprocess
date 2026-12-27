@@ -26,6 +26,8 @@ fn setting(name: &str) -> Option<Value> {
         "max_turns" => json!({"max_turns": 1}),
         "usage_headroom" => json!({"max_used_percent": {"$pairs": [["session", 50]]}}),
         "image_input" => json!({"prompt": {"$present": true, "images": true}}),
+        "web_search" => json!({"native_tools": {"$tuple": [name]}}),
+        "image_generation" => json!({"native_tools": {"$tuple": [name]}, "artifact_dir": workspace()}),
         _ => return None,
     })
 }
@@ -54,6 +56,28 @@ fn checked(provider: &str, query: &Value, asked: &Value) -> Option<String> {
     };
     let refusal = &check.answer()["refusal"];
     refusal["message"].as_str().map(str::to_owned)
+}
+
+/// How many selections of each kind are compared.
+const COMPARED: [(&str, usize); 6] = [
+    ("app_tools", 612),
+    ("feature", 8364),
+    ("feature pair", 52020),
+    ("feature and tool", 16728),
+    ("tool", 1224),
+    ("tool pair", 612),
+];
+
+fn group(names: &[String]) -> &'static str {
+    let tools = names.iter().filter(|name| matches!(name.as_str(), "web_search" | "image_generation")).count();
+    match (names.first().map(String::as_str), names.len(), tools) {
+        (Some("app_tools"), ..) => "app_tools",
+        (_, 1, 0) => "feature",
+        (_, 1, _) => "tool",
+        (_, _, 0) => "feature pair",
+        (_, _, 1) => "feature and tool",
+        _ => "tool pair",
+    }
 }
 
 /// (names, status selectors, check settings) of every single setting, every
@@ -163,7 +187,7 @@ fn inventories_to_ask(cases: &Value) -> Vec<(String, String, Asked, bool)> {
             found.push((key.clone(), provider.to_owned(), asked.clone(), variant == "current"));
         }
     }
-    for (name, asked) in facts_cases::readable_runs(cases) {
+    for (name, asked) in facts_cases::readable(cases, "run") {
         let provider = asked.entry["provider"].as_str().unwrap().to_owned();
         found.push((name, provider, asked, false));
     }
@@ -178,17 +202,21 @@ fn status_never_calls_available_what_check_refuses() {
     let mut promised = Vec::new();
     let mut stricter: BTreeMap<String, usize> = BTreeMap::new();
     let (mut agreed, mut narrower) = (0, 0);
+    let mut compared: BTreeMap<&str, usize> = BTreeMap::new();
     for (key, provider, asked, current) in inventories_to_ask(&cases) {
         for (names, query, settings) in &questions {
             let rows = asked.ask(query, platform).unwrap();
             let refusal = checked(&provider, query, settings);
             // A selection is offered only where every selected row is open. The
             // rows of `text` and `timeout` do not judge the other names.
-            let closed: Vec<&Value> = names
-                .iter()
-                .filter_map(|name| rows.as_array().unwrap().iter().find(|row| row[0] == name.as_str()))
-                .filter(|row| row[1] == false)
-                .collect();
+            let row = |name: &String| {
+                let rows = rows.as_array().unwrap().iter();
+                rows.clone()
+                    .find(|row| row[0] == name.as_str())
+                    .unwrap_or_else(|| panic!("{key} has no row {name}: {query}"))
+            };
+            *compared.entry(group(names)).or_default() += 1;
+            let closed: Vec<&Value> = names.iter().map(row).filter(|row| row[1] == false).collect();
             match (closed.first(), &refusal) {
                 (None, Some(refusal)) => promised.push(format!("{key} {names:?} {query}: {refusal}")),
                 (Some(row), None) if current && names.len() == 1 => {
@@ -202,6 +230,8 @@ fn status_never_calls_available_what_check_refuses() {
     eprintln!("agreed {agreed}, narrower from the candidate's facts {narrower}");
     let shown: Vec<_> = promised.iter().take(8).collect();
     assert!(promised.is_empty(), "check refuses what status offers, {}: {shown:#?}", promised.len());
+    // Every question is compared on every inventory, so no kind can fall out.
+    assert_eq!(compared, BTreeMap::from(COMPARED));
     // With a current CLI and every report, the two decide alike.
     assert_eq!(stricter, BTreeMap::new());
 }

@@ -107,21 +107,20 @@ fn app(facts: &Map<String, Value>) -> Option<Vec<(&'static str, AppProfile)>> {
 }
 
 /// What a core cannot send: the other provider's banner, or a configured route
-/// that is fine below the version a configured run requires.
+/// that is fine below the version a configured run requires. A compatible CLI
+/// can go without a version, which then contradicts nothing.
 fn real_candidate(entry: &Entry, shared: &Common) -> Option<()> {
     let provider = entry.provider;
-    if let Some(version) = entry.version {
-        is_provider_banner(provider, version).then_some(())?;
-    }
+    let Some(version) = entry.version else {
+        return Some(());
+    };
+    is_provider_banner(provider, version).then_some(())?;
     let configured = shared
         .route_checks
         .iter()
         .any(|(route, problem)| route.starts_with("user_cli/") && problem.is_none());
-    let new_enough = || {
-        entry.version.and_then(|version| banner_release(provider, version))
-            >= Some(configured_minimum(provider))
-    };
-    (!configured || new_enough()).then_some(())
+    (!configured || banner_release(provider, version) >= Some(configured_minimum(provider)))
+        .then_some(())
 }
 
 /// Deferred checks are not registered anywhere; only their shape is closed.

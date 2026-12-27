@@ -162,17 +162,19 @@ const SDK_LISTING_CHECKS: [&str; 3] = ["auth/gui_missing", "auth/install_missing
 /// Shapes the SDK passes over and the core refuses as a bad frame.
 const CORE_REFUSES: [&str; 1] = ["run/checks_not_object"];
 
-/// Every changed `run` entry the core reads, as the question carries it.
-pub(super) fn readable_runs(cases: &Value) -> Vec<(String, Asked)> {
+/// Every changed entry of one operation that the core reads and an SDK sends on,
+/// as the question carries it.
+pub(super) fn readable(cases: &Value, operation: &str) -> Vec<(String, Asked)> {
     let mut found = Vec::new();
-    for case in cases_of(cases).into_iter().filter(|case| case.operation == "run") {
+    let sent = |case: &Case| case.operation == operation && !SDK_LISTING_CHECKS.contains(&case.name.as_str());
+    for case in cases_of(cases).into_iter().filter(sent) {
         for entry in case.entries {
             let provider = entry["provider"].as_str().unwrap();
             let name = format!("{}/{provider}", case.name);
             let asked = Asked {
                 entry,
                 features: case.features.clone(),
-                requested: Some("run".to_owned()),
+                requested: Some(operation.to_owned()),
             };
             if asked.readable() {
                 found.push((name, asked));

@@ -176,8 +176,6 @@ pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
         .collect()
 }
 
-/// Content-free worker evidence for operation-aware inventory, including revocations.
-/// Usage receipts qualify default options and do not authorize any launch.
 /// Whether an inventory of chats can name this as evidence.
 pub(crate) fn known_interactive_evidence(name: &str) -> bool {
     name == INTERACTIVE
@@ -185,6 +183,8 @@ pub(crate) fn known_interactive_evidence(name: &str) -> bool {
         || TURN_USAGE_ROWS.iter().any(|row| row.2 == name)
 }
 
+/// Content-free worker evidence for operation-aware inventory, including revocations.
+/// Usage receipts qualify default options and do not authorize any launch.
 pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
     let Some(platform) = crate::system::platform::current() else {
         return Vec::new();
