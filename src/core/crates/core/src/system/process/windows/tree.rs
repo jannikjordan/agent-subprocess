@@ -197,6 +197,10 @@ impl Tree {
     /// [`Self::gone`] confirms nothing until it is resolved. Returns true
     /// when the job was terminated.
     pub async fn stop(&mut self, _force: bool) -> bool {
+        self.terminate()
+    }
+
+    fn terminate(&mut self) -> bool {
         if hooks::cleanup_fault(self.label) {
             return false;
         }
@@ -238,20 +242,20 @@ impl Tree {
 /// A dropped terminal run still gives the caller its console back.
 impl Drop for Tree {
     fn drop(&mut self) {
-        if self.console.is_none() {
+        // A provider that never resumed changed nothing, and the saved modes may be old.
+        if self.console.is_none() || self.suspended_thread.is_some() {
             return;
         }
-        // The job ends first, so the provider cannot change the console again.
-        self.release();
-        if let Some((_, leader)) = self.members.first() {
-            // SAFETY: the handle is open; the wait is bounded.
-            unsafe {
-                WaitForSingleObject(leader.0, DROP_EXIT_MILLIS);
-            }
+        // End the job first and see it gone, so nothing in it changes the console again.
+        self.terminate();
+        let end = std::time::Instant::now() + DROP_SETTLE;
+        while !self.gone() && std::time::Instant::now() < end {
+            std::thread::sleep(super::POLL);
         }
+        // A process still ending after the limit may change the modes once more.
         let _ = self.restore_terminal();
     }
 }
 
-/// How long a drop waits for the leader to end before it restores the console.
-const DROP_EXIT_MILLIS: u32 = 500;
+/// How long a drop waits for the job to be gone before it restores the console.
+const DROP_SETTLE: Duration = Duration::from_millis(500);
