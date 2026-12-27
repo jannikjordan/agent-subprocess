@@ -82,9 +82,10 @@ def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: objec
     if not _core._runnable(path):
         return RunError("core_error", _core._cannot_run(path))
     dialogue = _Dialogue()
-    threading.Thread(target=dialogue.run, args=(path, run_id, frame), name="agent-subprocess-check",
-                     daemon=True).start()
+    thread = threading.Thread(target=dialogue.run, args=(path, run_id, frame), name="agent-subprocess-check",
+                              daemon=True)
     try:
+        thread.start()  # inside the guard: an interrupt may arrive when the thread already runs
         if dialogue.answered.wait(max(ends - time.monotonic(), 0)):
             return dialogue.answer
     finally:

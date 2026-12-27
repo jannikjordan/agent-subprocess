@@ -311,9 +311,11 @@ class SynchronousDeadlineTest(unittest.TestCase):
         self.assertEqual({name for _, name in self.events}, {thread})
         self.assertEqual(self.events[-1][0], "reap")
 
-    def dialogue_ends(self) -> None:
+    def dialogue_ends(self, reaper: str) -> None:
+        """The dialogue ends, and `reaper` stays the only thread that ever signalled the core."""
         self.threads[0].join(BOUND)
         self.assertFalse(self.threads[0].is_alive())
+        self.reaped(reaper)
 
     def fake(self, *steps) -> Path:
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -346,7 +348,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
         self.reaped("agent-subprocess-check-reaper")
         self.assertTrue(self.threads[0].is_alive())  # blocked on the pipe, without the core
         close()
-        self.dialogue_ends()
+        self.dialogue_ends("agent-subprocess-check-reaper")
 
     def test_a_core_the_system_will_not_kill_is_reaped_when_it_exits(self):
         start = _run_check._start
@@ -362,7 +364,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
 
         self.ask(unkillable, self.fake({"sleep_ms": 10_000}))
         self.reaped("agent-subprocess-check-reaper")
-        self.dialogue_ends()
+        self.dialogue_ends("agent-subprocess-check-reaper")
 
     def test_a_core_that_answered_and_stays_is_the_reapers(self):
         """The deadline passes while the dialogue waits for the exit."""
@@ -372,7 +374,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
                          {"sleep_ms": 30_000})
         self.ask(_run_check._start, core, b"{}\n")
         self.reaped("agent-subprocess-check-reaper")
-        self.dialogue_ends()
+        self.dialogue_ends("agent-subprocess-check-reaper")
 
     def test_a_start_that_hangs_is_left_and_its_process_reaped(self):
         release = threading.Event()
@@ -386,8 +388,31 @@ class SynchronousDeadlineTest(unittest.TestCase):
         self.ask(hung, budget=0.5)
         self.assertEqual(self.processes, [])
         release.set()
-        self.dialogue_ends()
-        self.reaped("agent-subprocess-check")
+        self.dialogue_ends("agent-subprocess-check")
+
+    def test_an_interrupt_while_the_dialogue_starts_still_abandons_it(self):
+        begin = threading.Thread.start
+
+        def interrupted(thread):
+            begin(thread)
+            if thread.name == "agent-subprocess-check":
+                raise KeyboardInterrupt
+
+        core = self.fake({"sleep_ms": 10_000})
+        with patch.object(_run_check, "_start", self.observed(_run_check._start)), \
+                patch.object(threading.Thread, "start", interrupted), self.assertRaises(KeyboardInterrupt):
+            _run_check.check_now(core, "held", b"", self.STARTED)
+        deadline = time.monotonic() + BOUND
+        while not self.threads and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.threads[0].join(BOUND)
+        self.assertFalse(self.threads[0].is_alive())
+        self.assertIsNotNone(self.processes[0].returncode)
+
+    def test_a_dialogue_that_cannot_start_raises_to_the_caller(self):
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("synthetic")), \
+                self.assertRaisesRegex(RuntimeError, "synthetic"):
+            _run_check.check_now(real_core(), "held", b"", self.STARTED)
 
 
 if __name__ == "__main__":
