@@ -485,6 +485,15 @@ async fn select<'a, T>(
     }))
 }
 
+/// The sign-in routes that rest on the CLI probe; the others refuse on their own.
+pub(crate) fn probe_routes(provider: Provider) -> [&'static str; 3] {
+    let sign_in = match provider {
+        Provider::Codex => "device_sign_in",
+        Provider::Claude => "terminal_sign_in",
+    };
+    ["auth_status", "sign_out", sign_in]
+}
+
 pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
     let [a, b, c] = minimum(info.provider);
     let code = info.error.as_ref().map(|error| error.code);

@@ -1,7 +1,7 @@
 //! Whether a selection of features is open: the selection rules `check` uses,
 //! then what the worker and candidate reported.
 
-use super::{Ask, RunFacts};
+use super::{Ask, RunFacts, chat};
 use crate::providers::Provider;
 use crate::rules::evidence::{self, RunOptIn};
 use crate::rules::run_rules::{self, table};
@@ -21,13 +21,13 @@ const INTERACTIVE_FEATURES: [&str; 11] = [
 const POLICIES: [&str; 2] = ["auto_approve", "auto_deny"];
 
 /// What the selected names make of the query.
-struct Selected<'a> {
-    names: &'a [&'a str],
-    profile: &'a str,
-    keep: &'a str,
+pub(super) struct Selected<'a> {
+    pub(super) names: &'a [&'a str],
+    pub(super) profile: &'a str,
+    pub(super) keep: &'a str,
     /// The run features among the names, in table order.
-    features: Vec<&'static str>,
-    usage: Vec<&'static str>,
+    pub(super) features: Vec<&'static str>,
+    pub(super) usage: Vec<&'static str>,
     limit: bool,
 }
 
@@ -46,12 +46,17 @@ impl<'a> Selected<'a> {
         }
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub(super) fn has(&self, name: &str) -> bool {
         self.names.contains(&name)
     }
 
     fn any(&self, names: &[&str]) -> bool {
         names.iter().any(|name| self.has(name))
+    }
+
+    /// The approval policies among the names, in the order written.
+    pub(super) fn policies(&self) -> impl Iterator<Item = &'a str> {
+        self.names.iter().copied().filter(|name| POLICIES.contains(name))
     }
 
     fn evidence(&self, facts: &RunFacts, feature: &str) -> bool {
@@ -63,11 +68,11 @@ fn listed(facts: &RunFacts, feature: &str, profile: &str, keep: &str) -> bool {
     facts.evidence.iter().any(|row| *row == [feature, profile, keep].map(str::to_owned))
 }
 
-fn closed(code: &str, message: impl Into<String>) -> Closed {
+pub(super) fn closed(code: &str, message: impl Into<String>) -> Closed {
     (code.to_owned(), message.into())
 }
 
-fn unsupported(message: impl Into<String>) -> Closed {
+pub(super) fn unsupported(message: impl Into<String>) -> Closed {
     closed("unsupported_setting", message)
 }
 
@@ -80,7 +85,11 @@ pub(super) fn refusal(ask: &Ask, names: &[&str]) -> Option<Closed> {
 fn closed_by(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     turn_limit(ask, selected)?;
     model_families(ask, selected)?;
-    run_selection(ask, selected)?;
+    if ask.query.chat {
+        chat::selection(ask, selected)?;
+    } else {
+        run_selection(ask, selected)?;
+    }
     opt_ins(ask, selected)?;
     worker(ask, selected)?;
     candidate(ask, selected)
@@ -89,6 +98,9 @@ fn closed_by(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
 fn turn_limit(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     if !selected.limit {
         return Ok(());
+    }
+    if ask.query.chat {
+        return Err(closed("limit_unsupported", turn_limit::REMEDY));
     }
     let shape = Shape {
         provider: Some(ask.facts.provider),
@@ -115,7 +127,8 @@ fn turn_limit(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
 fn model_families(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     let name = crate::rules::model_catalog::ALIASES;
     if !selected.has(name)
-        || ask.facts.provider == Provider::Codex
+        || !ask.query.chat
+            && ask.facts.provider == Provider::Codex
             && selected.profile == "user_cli"
             && selected.keep == "ephemeral"
             && ask.facts.has_core(name)
@@ -138,22 +151,28 @@ fn run_selection(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     {
         return Err(unsupported(table::STATUS_USAGE_COMBINATION));
     }
-    for policy in selected.names.iter().filter(|name| POLICIES.contains(name)) {
-        check_policy(
-            Some(ask.platform),
-            Some(&serde_json::Value::from(*policy)),
-            "run",
-            ask.facts.provider.name(),
-            "ask",
-            selected.keep,
-        )
-        .map_err(|failure| (failure.code.to_owned(), failure.message))?;
+    for policy in selected.policies() {
+        policy_route(ask, policy, "ask", selected.keep)?;
         if selected.profile != "user_cli" {
             return Err(unsupported(table::CONFIGURED_POLICY_ROUTE));
         }
     }
     run_mode(ask, selected)?;
     profile(ask, selected)
+}
+
+/// What the approval policy rules refuse on the route of the operation.
+pub(super) fn policy_route(ask: &Ask, policy: &str, mode: &str, keep: &str) -> Result<(), Closed> {
+    check_policy(
+        Some(ask.platform),
+        Some(&serde_json::Value::from(policy)),
+        ask.operation(),
+        ask.facts.provider.name(),
+        mode,
+        keep,
+    )
+    .map(drop)
+    .map_err(|failure| (failure.code.to_owned(), failure.message))
 }
 
 fn run_mode(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
@@ -196,16 +215,22 @@ fn profile(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     Ok(())
 }
 
-/// Opt-ins a run has no route for, or whose core bit is missing.
+/// Opt-ins an operation has no route for, or whose core bit is missing.
 fn opt_ins(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     if selected.has(TURN_USAGE) {
-        return Err(if ask.facts.has_core(TURN_USAGE) {
-            unsupported(table::STATUS_TURN_USAGE_UNVERIFIED)
-        } else {
-            closed("core_error", table::STATUS_TURN_USAGE_UPGRADE)
-        });
+        if !ask.facts.has_core(TURN_USAGE) {
+            return Err(closed("core_error", table::STATUS_TURN_USAGE_UPGRADE));
+        }
+        // No run has live evidence for turn usage.
+        let verified = ask.query.chat
+            && ask.tools.is_empty()
+            && selected.policies().next().is_none()
+            && chat::turn_usage_verified(ask, selected.profile, selected.keep);
+        if !verified {
+            return Err(unsupported(table::STATUS_TURN_USAGE_UNVERIFIED));
+        }
     }
-    if selected.any(&POLICIES) && !ask.facts.has_core("approval_policy") {
+    if !ask.query.chat && selected.any(&POLICIES) && !ask.facts.has_core("approval_policy") {
         return Err(closed("core_error", table::STATUS_POLICY_UPGRADE));
     }
     Ok(())
@@ -222,6 +247,19 @@ fn needs(ask: &Ask, feature: &str, bit: &str) -> Closed {
 
 /// The feature bits the core must have listed.
 fn worker(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
+    let bits = if ask.query.chat {
+        chat::worker_bits(ask, selected)
+    } else {
+        run_bits(selected)
+    };
+    let last = selected.names.last().copied().unwrap_or_default();
+    match bits.iter().find(|bit| !ask.facts.has_core(bit)) {
+        Some(bit) => Err(needs(ask, last, bit)),
+        None => Ok(()),
+    }
+}
+
+fn run_bits(selected: &Selected) -> Vec<&'static str> {
     let mut bits = selected.features.clone();
     if !selected.usage.is_empty() {
         bits.push(RUN_USAGE);
@@ -232,21 +270,34 @@ fn worker(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     if selected.keep != "ephemeral" {
         bits.push(evidence::SESSION);
     }
-    let last = selected.names.last().copied().unwrap_or_default();
-    match bits.iter().find(|bit| !ask.facts.has_core(bit)) {
-        Some(bit) => Err(needs(ask, last, bit)),
-        None => Ok(()),
-    }
+    bits
 }
 
 /// What the inventory found about the candidate.
 fn candidate(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
-    let Some(facts) = ask.run_facts() else {
+    let Some(facts) = ask.candidate() else {
         return Err(not_probed(ask));
     };
     if let Some(error) = &facts.probe_error {
         return Err(error.clone());
     }
+    match ask.run_facts() {
+        _ if ask.query.chat => chat::evidence(ask, selected)?,
+        Some(facts) => run_receipts(ask, selected, facts)?,
+        None => return Err(not_probed(ask)),
+    }
+    if !ask.facts.executable {
+        let text = table::STATUS_CLI_MISSING.replace("{label}", ask.label());
+        return Err(closed("cli_missing", text));
+    }
+    if ask.query.chat {
+        chat::compatible(ask)?;
+    }
+    routes(ask, selected)
+}
+
+/// The routes of a run the worker has live receipts for.
+fn run_receipts(ask: &Ask, selected: &Selected, facts: &RunFacts) -> Result<(), Closed> {
     if selected.profile == "user_cli" && !listed(facts, "run_user_cli", "user_cli", "ephemeral") {
         return Err(unsupported(table::CONFIGURED_UNAVAILABLE));
     }
@@ -268,24 +319,22 @@ fn candidate(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     if selected.keep != "ephemeral" && !facts.session {
         return Err(unsupported(table::STATUS_SESSION_UNVERIFIED));
     }
-    if !ask.facts.executable {
-        let text = table::STATUS_CLI_MISSING.replace("{label}", ask.label());
-        return Err(closed("cli_missing", text));
-    }
-    routes(ask, selected)
+    Ok(())
 }
 
 fn not_probed(ask: &Ask) -> Closed {
-    if ask.facts.requested.as_deref() == Some("run") {
-        return needs(ask, "run", "feature_checks");
+    let operation = ask.operation();
+    if ask.facts.requested.as_deref() == Some(operation) {
+        return needs(ask, operation, "feature_checks");
     }
     let text = table::STATUS_NOT_PROBED
         .replace("{label}", ask.label())
-        .replace("{operation}", "run");
+        .replace("{operation}", operation);
     unsupported(text)
 }
 
-/// The launch switches the candidate declares for the route and each option.
+/// The launch switches the candidate declares for the route, and for each
+/// option of a run.
 fn routes(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     let key = format!("{}/{}", selected.profile, selected.keep);
     let last = selected.names.last().copied().unwrap_or_default();
@@ -293,6 +342,9 @@ fn routes(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     let problem = ask.route(&key).ok_or_else(unreported)?;
     if let Some(problem) = problem {
         return Err(unsupported(problem.clone()));
+    }
+    if ask.query.chat {
+        return chat::ephemeral(ask, selected);
     }
     let limit = selected.limit.then_some(turn_limit::FEATURE);
     for option in selected.features.iter().copied().chain(limit) {

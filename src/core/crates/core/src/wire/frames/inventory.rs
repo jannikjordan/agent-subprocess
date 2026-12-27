@@ -11,6 +11,10 @@ pub struct InventoryFrame {
     pub operation_facts_v1: bool,
     pub windows_install: bool,
     pub operation: Option<String>,
+    /// The operation the application wrote, before `include_models` implies one.
+    pub requested_operation: Option<String>,
+    /// Whether each entry carries the default status answers.
+    pub status_answers: bool,
     pub include_usage: bool,
     pub include_models: bool,
     pub deadline_seconds: f64,
@@ -25,6 +29,7 @@ pub(super) const INVENTORY: &[Field] = &[
     plain("include_usage"),
     plain("include_models"),
     plain("operation"),
+    plain("status_answers"),
     plain("deadline_seconds"),
     Field {
         name: "executables",
@@ -60,7 +65,12 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             None => false,
             Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
         };
+        let requested_operation = operation.clone();
         let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
+        let status_answers = match frame.get("status_answers") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(())?,
+        };
         let auth_opt_in = |name| match frame.get(name) {
             None | Some(Value::Bool(false)) => Ok(false),
             Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => Ok(true),
@@ -72,6 +82,8 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             operation_facts_v1,
             windows_install,
             operation,
+            requested_operation,
+            status_answers,
             include_usage,
             include_models,
             deadline_seconds,

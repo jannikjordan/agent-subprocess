@@ -78,3 +78,21 @@ fn facts_do_not_show_themselves() {
     let facts = Facts::read(&entry(), &json!([]), None).unwrap();
     assert_eq!(format!("{facts:?}"), "Facts");
 }
+
+#[test]
+fn what_the_core_accepts_from_a_cli_stays_readable() {
+    let budget = crate::rules::model_catalog::REPLY_BUDGET;
+    let model = |display_name: String, effort_levels: Vec<&str>| {
+        json!([{
+            "id": "m", "model": "m", "display_name": display_name,
+            "effort_levels": effort_levels, "context_window": null, "aliases": [],
+        }])
+    };
+    // A model catalog is bounded by the bytes of the reply it was read from.
+    assert!(readable(&changed("/models", model("x".repeat(budget), vec!["low"]))));
+    assert!(readable(&changed("/models", model("m".to_owned(), vec!["low"; budget / 8]))));
+    assert!(!readable(&changed("/models", model("x".repeat(budget + 1), vec!["low"]))));
+    // The longest path Windows starts, in characters of three bytes each.
+    assert!(readable(&changed("/executable", json!("\u{20ac}".repeat(32_767)))));
+    assert!(!readable(&changed("/executable", json!("x".repeat(super::MAX_PATH + 1)))));
+}

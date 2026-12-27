@@ -3,7 +3,9 @@
 //! describes a possible request, so consent, payload and account stay deferred.
 
 mod auth;
+pub(crate) mod delivery;
 pub(crate) mod facts;
+mod legacy;
 mod run;
 #[cfg(test)]
 mod tests;
@@ -66,14 +68,24 @@ impl Status {
     }
 }
 
+/// The profiles a `run` or `interactive` question may name: those of the run
+/// rules, then the app profile.
+pub(crate) fn profiles() -> Vec<&'static str> {
+    run_rules::permissions().chain([run::APP_PROFILE]).collect()
+}
+
 /// The question of one `feature_status` frame. The frame reader has checked
 /// every value against its closed set.
 #[derive(Debug)]
 pub(crate) enum Query {
     Auth,
-    Run(run::RunQuery),
+    /// A run or a chat.
+    Run(RunQuery),
+    /// The form without an operation.
+    Legacy(LegacyQuery),
 }
 
+pub(crate) use legacy::LegacyQuery;
 pub(crate) use run::RunQuery;
 
 /// The complete tuple, in the order an application shows it. Native tools no
@@ -85,13 +97,17 @@ pub(crate) fn answer(
 ) -> Result<Vec<Status>, Refusal> {
     match query {
         Query::Auth => Ok(auth::statuses(facts)),
+        Query::Legacy(query) => Ok(legacy::statuses(query, facts.provider, platform)),
         Query::Run(query) => {
-            let tools = run_rules::tool_selection(query.native_tools()).map_err(|failure| {
-                Refusal {
+            // The app profile takes no native tools and answers before their names are read.
+            let tools = if query.permissions == run::APP_PROFILE {
+                Vec::new()
+            } else {
+                run_rules::tool_selection(query.native_tools()).map_err(|failure| Refusal {
                     raise_as: RaiseAs::Setting,
                     failure,
-                }
-            })?;
+                })?
+            };
             Ok(run::statuses(query, &tools, facts, platform))
         }
     }

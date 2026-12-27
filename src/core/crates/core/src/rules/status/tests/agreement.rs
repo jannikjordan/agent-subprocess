@@ -27,10 +27,14 @@ fn setting(name: &str) -> Option<Value> {
         "max_turns" => json!({"max_turns": 1}),
         "usage_headroom" => json!({"max_used_percent": {"$pairs": [["session", 50]]}}),
         "image_input" => json!({"prompt": {"$present": true, "images": true}}),
-        "web_search" => json!({"native_tools": {"$tuple": [name]}}),
         "image_generation" => json!({"native_tools": {"$tuple": [name]}, "artifact_dir": workspace()}),
+        _ if is_tool(name) => json!({"native_tools": {"$tuple": [name]}}),
         _ => return None,
     })
+}
+
+fn is_tool(name: &str) -> bool {
+    table::NATIVE_TOOLS.iter().any(|(tool, _)| *tool == name)
 }
 
 /// The refusal of `check` for the run one status question describes.
@@ -64,13 +68,13 @@ const COMPARED: [(&str, usize); 6] = [
     ("app_tools", 612),
     ("feature", 8364),
     ("feature pair", 52020),
-    ("feature and tool", 16728),
-    ("tool", 1224),
-    ("tool pair", 612),
+    ("feature and tool", 66912),
+    ("tool", 4896),
+    ("tool pair", 17136),
 ];
 
 fn group(names: &[String]) -> &'static str {
-    let tools = names.iter().filter(|name| matches!(name.as_str(), "web_search" | "image_generation")).count();
+    let tools = names.iter().filter(|name| is_tool(name)).count();
     match (names.first().map(String::as_str), names.len(), tools) {
         (Some("app_tools"), ..) => "app_tools",
         (_, 1, 0) => "feature",
@@ -125,17 +129,17 @@ fn bases(permissions: &str) -> impl Iterator<Item = Value> {
         })
 }
 
-fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Value, Value) {
+pub(super) fn question(base: &Value, names: &[&str], settings: Value) -> (Vec<String>, Value, Value) {
     let mut query = base.clone();
     let (tools, selected): (Vec<&str>, Vec<&str>) =
-        names.iter().partition(|name| matches!(**name, "web_search" | "image_generation"));
+        names.iter().partition(|name| is_tool(name));
     query["selected"] = json!(selected);
     query["native_tools"] = json!(tools);
     (names.iter().map(|&name| name.to_owned()).collect(), query, settings)
 }
 
 /// Both settings in one run; None where one member would need two values.
-fn merged(one: &Value, other: &Value) -> Option<Value> {
+pub(super) fn merged(one: &Value, other: &Value) -> Option<Value> {
     let mut both = one.as_object().unwrap().clone();
     for (name, value) in other.as_object().unwrap() {
         match both.get_mut(name) {
@@ -206,22 +210,23 @@ fn status_never_calls_available_what_check_refuses() {
     let mut compared: BTreeMap<&str, usize> = BTreeMap::new();
     for (key, provider, asked, current) in inventories_to_ask(&cases) {
         for (names, query, settings) in &questions {
-            let rows = asked.ask(query, platform).unwrap();
+            let answer = asked.answer(query, platform).unwrap();
+            let rows = answer["features"].clone();
             let refusal = checked(&provider, query, settings);
             // A selection is offered only where every selected row is open. The
             // rows of `text` and `timeout` do not judge the other names.
             let row = |name: &String| {
                 let rows = rows.as_array().unwrap().iter();
                 rows.clone()
-                    .find(|row| row[0] == name.as_str())
+                    .find(|row| row["name"] == name.as_str())
                     .unwrap_or_else(|| panic!("{key} has no row {name}: {query}"))
             };
             *compared.entry(group(names)).or_default() += 1;
-            let closed: Vec<&Value> = names.iter().map(row).filter(|row| row[1] == false).collect();
+            let closed: Vec<&Value> = names.iter().map(row).filter(|row| row["available"] == false).collect();
             match (closed.first(), &refusal) {
                 (None, Some(refusal)) => promised.push(format!("{key} {names:?} {query}: {refusal}")),
                 (Some(row), None) if current && names.len() == 1 => {
-                    *stricter.entry(format!("{key} {names:?}: {}", row[3])).or_default() += 1;
+                    *stricter.entry(format!("{key} {names:?}: {}", row["message"])).or_default() += 1;
                 }
                 (Some(_), None) => narrower += 1,
                 _ => agreed += 1,

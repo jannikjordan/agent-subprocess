@@ -1,19 +1,22 @@
-//! `feature_status` against the recorded answers: every `run` and `auth` query,
-//! complete tuples in order.
+//! `feature_status` against the recorded answers: every query, complete tuples
+//! in order.
 //!
 //! The hand-built values and the changed facts of `cases.json` are asked for
 //! all three systems on every host. The inventories of the CLI variants are
-//! probed, so each host asks those of its own system. Chats and the form without
-//! an operation are counted, not asked.
+//! probed, so each host asks those of its own system. Only the answers that are
+//! no status, and a selection with the wrong argument type, are counted instead.
 
 mod agreement;
+mod agreement_chat;
+mod delivery;
 mod facts_cases;
 mod inventories;
 mod stricter;
 
 use super::facts::Facts;
 use crate::system::platform::{self, Platform};
-use crate::wire::protocol::{Inbound, parse_frame};
+
+use crate::wire::protocol::{Inbound, StatusFrame, parse_frame};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -137,27 +140,43 @@ impl Asked {
     /// The answer to the keyword arguments of one recorded call, in the
     /// recording's form; None for a frame the core refuses.
     fn ask(&self, arguments: &Value, platform: Platform) -> Option<Value> {
-        let mut query = arguments.clone();
-        if arguments["operation"] == "run" {
-            query = json!({
+        let answer = self.answer(arguments, platform)?;
+        assert!(valid("status.schema.json", &answer), "{answer}");
+        Some(recorded_form(&answer))
+    }
+
+    /// The `status` frame alone, for the grids too large to validate each time.
+    fn answer(&self, arguments: &Value, platform: Platform) -> Option<Value> {
+        let mut frame = self.frame(arguments)?;
+        frame.platform = platform;
+        Some(frame.answer())
+    }
+
+    /// The frame of one question, as the core reads it.
+    fn frame(&self, arguments: &Value) -> Option<Box<StatusFrame>> {
+        let mut query = match arguments["operation"].as_str() {
+            Some("auth") => arguments.clone(),
+            Some(_) => json!({
                 "operation": "run", "permissions": "prompt_only", "session": null,
                 "resume": false, "selected": [], "approval_mode": "ask", "native_tools": [],
-            });
-            for (name, value) in arguments.as_object().unwrap() {
-                query[name] = value.clone();
-            }
+            }),
+            // The form without an operation.
+            None => json!({
+                "operation": null, "permissions": "prompt_only", "session": null,
+                "resume": false, "selected": [],
+            }),
+        };
+        for (name, value) in arguments.as_object().unwrap() {
+            query[name] = value.clone();
         }
         let frame = json!({
             "type": "feature_status", "id": "asked", "query": query, "facts": self.entry,
             "core_features": self.features, "requested_operation": self.requested,
         });
-        let Inbound::Status(mut frame) = parse_frame(frame.to_string().as_bytes(), true) else {
-            return None;
-        };
-        frame.platform = platform;
-        let answer = frame.answer();
-        assert!(valid("status.schema.json", &answer), "{answer}");
-        Some(recorded_form(&answer))
+        match parse_frame(frame.to_string().as_bytes(), true) {
+            Inbound::Status(frame) => Some(Box::new(frame)),
+            _ => None,
+        }
     }
 }
 
@@ -193,11 +212,6 @@ fn ask_inventory(
     for (group, name) in groups {
         let block = recording.block(name);
         let kind = group.split('|').next().unwrap();
-        if kind == "interactive" || kind == "legacy" {
-            *tally.later.entry(if kind == "legacy" { "legacy" } else { "interactive" }).or_default() +=
-                block.len();
-            continue;
-        }
         for (key, number) in block {
             // A list where the SDK wants a tuple is its own language check.
             if kind == "bad" && inventories::language_type(&recording.cases, key) {
@@ -213,12 +227,6 @@ fn ask_inventory(
             let arguments = inventories::arguments(&recording.cases, group, key);
             match asked.ask(&arguments, system.1) {
                 Some(found) => tally.compare(label, &expected, &found),
-                None if arguments.get("operation").is_none() => {
-                    *tally.later.entry("bad, form without operation").or_default() += 1;
-                }
-                None if arguments["operation"] == "interactive" => {
-                    *tally.later.entry("interactive").or_default() += 1;
-                }
                 // A value outside its set: the SDK raises ValueError, the core refuses the frame.
                 None => tally.compare(label, &expected[1], &json!("ValueError")),
             }
@@ -237,6 +245,7 @@ fn hand_built_values_answer_as_recorded_on_every_system() {
         }
         tally.assert_equal(&format!("{} hand_built", system.0));
         assert_eq!(tally.equal, inventories::HAND_BUILT_QUERIES);
+        assert_eq!(tally.later, BTreeMap::from(inventories::HAND_BUILT_SKIPPED));
     }
 }
 
@@ -248,6 +257,7 @@ fn changed_facts_answer_as_recorded_on_every_system() {
         facts_cases::ask(&recording, &mut tally, system);
         tally.assert_equal(&format!("{} facts", system.0));
         assert_eq!(tally.equal, facts_cases::QUERIES);
+        assert_eq!(tally.later, BTreeMap::from(facts_cases::SKIPPED));
     }
 }
 
@@ -266,4 +276,5 @@ fn probed_inventories_of_this_system_answer_as_recorded() {
     // Every recorded inventory is asked: these, the hand-built pair and the listing refusals.
     assert_eq!(recorded.len(), probed.len() + PROVIDERS.len() + 1);
     assert_eq!(tally.equal, inventories::PROBED_QUERIES);
+    assert_eq!(tally.later, BTreeMap::from(inventories::PROBED_SKIPPED));
 }
