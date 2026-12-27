@@ -52,7 +52,8 @@
               "model_catalog",
               "codex_model_aliases",
               "settings_check",
-              "policy_decision"
+              "policy_decision",
+              "feature_status"
             ]
           }
         },
