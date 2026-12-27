@@ -15,7 +15,7 @@ from _binaries import needs_debug_core
 from _scenarios import install_sidecar
 from _update_fixture import FakeInstall, official_directory
 from test_install_unix import InstallerFixture, installer_host
-from test_install_windows import WindowsInstallerFixture
+from test_install_windows import _OLD, WindowsInstallerFixture
 
 from agent_subprocess import Client, _install
 from agent_subprocess import _protocol_tables as tables
@@ -115,11 +115,11 @@ class WindowsPairingTest(Pairing, WindowsInstallerFixture):
     async def test_a_failed_installer_and_a_second_copy(self):
         for provider in _PROVIDERS:
             with self.subTest(provider=provider):
-                self.fail(provider)
+                self.broken(provider)
                 self.assert_answer(provider, await self.client.install_cli(provider),
                                    "installer_execution_failed")
+                other = self.cli_file(self.path, provider, _OLD[provider])
                 self.offer(provider)
-                other = self.cli_file(self.path, provider, "0.0.1")
                 result = await self.client.install_cli(provider)
                 self.assert_answer(provider, result, "installer_selection_mismatch")
                 self.assertEqual(result.selected.executable, other)

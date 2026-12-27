@@ -86,7 +86,8 @@ class WindowsInstallerFixture(InstallerFixture):
                       for path, target in ((source, native), (sidecar, native.with_name("codex.exe.scenario.json")))]
             self.powershell([*steps, *({"copy": pair} for pair in copies)])
 
-    def fail(self, provider):
+    def broken(self, provider):
+        """An installer that exits with an error. Never name this `fail`: the assertions call that."""
         if provider == "claude":
             self.serve_script("exit /b 1")
         else:
@@ -133,7 +134,7 @@ class WindowsInstallTest(WindowsInstallerFixture):
                 self.assertEqual(first.selected, first.destination)
                 self.nothing(provider)
                 self.assertEqual((await self.install(provider)).error.code, "installer_no_change")
-                self.fail(provider)
+                self.broken(provider)
                 self.assertEqual((await self.install(provider)).error.code, "installer_execution_failed")
                 self.offer(provider)
                 updated = await self.install(provider)
