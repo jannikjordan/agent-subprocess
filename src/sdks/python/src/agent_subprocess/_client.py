@@ -213,8 +213,8 @@ class Session:
         self._available.set()
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import decision
-        choice = decision(self._policy, data)
+        from ._approval_policy import offered_decision
+        choice = offered_decision(data)
         try:
             if choice is not None:
                 result = await self._reply(data["request_id"], choice)

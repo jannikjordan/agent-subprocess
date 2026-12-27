@@ -375,8 +375,8 @@ class AssistantSession:
             raise
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import decision
-        choice = decision(self._policy, data)
+        from ._approval_policy import offered_decision
+        choice = offered_decision(data)
         try:
             if choice is not None:
                 result = await self._command("approval_reply", request_id=data["request_id"], decision=choice)

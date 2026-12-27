@@ -85,8 +85,8 @@ class RunFrameShapeTest(unittest.TestCase):
              {"permissions": "app_tools", "app_tools": {**server, "native_tools": []}, "system_prompt": "Be brief."}),
             ("policy", {"approval_policy": "auto_deny", "permissions": "user_cli", "workspace_trusted": True,
                         "approval_timeout_seconds": 30},
-             {"approval_policy": "auto_deny", "permissions": "user_cli", "workspace_trusted": True,
-              "approval_timeout_seconds": 30}),
+             {"approval_policy": "auto_deny", "policy_decision": True, "permissions": "user_cli",
+              "workspace_trusted": True, "approval_timeout_seconds": 30}),
         )
         for name, settings, members in rows:
             with self.subTest(name):

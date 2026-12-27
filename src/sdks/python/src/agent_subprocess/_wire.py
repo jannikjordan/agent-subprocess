@@ -250,7 +250,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         from . import _protocol_tables as tables
         if request.approval_policy not in tables.APPROVAL_POLICY["values"]:
             raise WireError("invalid_request", tables.APPROVAL_POLICY["invalid"])
-        fields["approval_policy"] = request.approval_policy
+        fields.update(approval_policy=request.approval_policy, policy_decision=True)
     if request.approval_timeout_seconds is not None:
         fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
     if type(request.answer_deltas) is not bool:
@@ -347,7 +347,7 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
-    features = frozenset(opt_ins)
+    features = frozenset(opt_ins) - {"policy_decision"}  # required of every core
     if "servers" in opt_ins.get("app_tools", {}):
         features |= {APP_TOOLS_MULTI_SERVER}
     return line, features

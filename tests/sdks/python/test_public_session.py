@@ -89,6 +89,7 @@ class PublicEventTest(unittest.TestCase):
                 specified = set(_DATA[kind])
                 if kind == "approval_request":
                     specified.remove("kind")
+                    specified.remove("policy_decision")  # the SDK's own, never public
                     specified.add("approval_kind")
                 if kind == "notice":
                     specified.update(("core_count", "sdk_count"))

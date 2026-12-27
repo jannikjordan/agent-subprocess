@@ -101,6 +101,8 @@ def encode_open_session(
             frame["system_prompt"] = request.system_prompt
     else:
         frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
+    if request.approval_policy is not None:
+        frame["policy_decision"] = True  # every card then names the answer
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,
@@ -295,6 +297,7 @@ _DATA = {
         "action": Field(_is_object, inner=_ACTION),
         "truncated": _TRUNCATED,
         "agent_id": _AGENT_ID,
+        "policy_decision": Field(lambda value: value is None or _DECISION(value), required=False),
     },
     "approval_resolved": {
         "request_id": _REQUEST_ID,

@@ -17,7 +17,7 @@ from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 from _policy_cells import CODEX_OPEN, close_codex, load_generator
 from _asking import evidence_off, preflight
 from _binaries import needs_debug_core
-from test_approval_policy import ScriptedTransport, card
+from test_approval_policy import ScriptedTransport, answered, card
 from test_configured_run import control
 from test_session_conformance import _BUDGET
 
@@ -163,7 +163,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             transport.delay = delayed
                             for i in range(256):
                                 session._emit('activity', activity='synthetic')
-                            data = card('tool' if provider == 'claude' else 'command')
+                            data = answered(choice, card('tool' if provider == 'claude' else 'command'))
                             # Feed the production control callback without starting an iterator.
                             async with asyncio.timeout(_BUDGET):
                                 await session._on_control(control(provider, 1, 'approval_request', **data), 100)
@@ -197,6 +197,8 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             data['decisions'] = [refusal]
                         elif variant == 'accept_only':
                             data['decisions'] = data['decisions'][:1]
+                        # The core names no answer for a card that offers no refusal.
+                        data = {**data, 'policy_decision': None} if variant == 'accept_only' else answered(choice, data)
                         transport.reject = variant == 'rejected'
                         async with asyncio.timeout(_BUDGET):
                             await session._on_control(control(provider, 1, 'approval_request', **data), 100)
@@ -207,6 +209,18 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             self.assertTrue(transport.session_cancelled)
                             if variant == 'accept_only':
                                 self.assertFalse(transport.frames)
+
+    async def test_a_card_without_an_offered_answer_cancels_the_run(self):
+        for choice in ('auto_approve', 'auto_deny'):
+            for answer in ({}, {'policy_decision': None}, {'policy_decision': 'cancel'}):
+                with self.subTest(choice=choice, answer=answer):
+                    session = self.session('claude', choice, True)
+                    transport = session._transport
+                    async with asyncio.timeout(_BUDGET):
+                        await session._on_control(control('claude', 1, 'approval_request', **card('tool', **answer)), 100)
+                        await asyncio.gather(*session._policy_tasks)
+                    self.assertTrue(transport.session_cancelled)
+                    self.assertFalse(transport.frames)
 
     async def test_missing_policy_bit_never_writes_request_or_launches_provider(self):
         import os
@@ -257,7 +271,8 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                                 transport.session_writable = writable
                             async with asyncio.timeout(_BUDGET):
                                 for i in range(count):
-                                    data = card('tool' if provider == 'claude' else 'command', request_id=f'pending-{i}')
+                                    data = answered(choice, card('tool' if provider == 'claude' else 'command',
+                                                                 request_id=f'pending-{i}'))
                                     await session._on_control(control(provider, i + 1, 'approval_request', **data), 100)
                                 if shutdown == 'blocked_write':
                                     await blocked.wait()
@@ -270,7 +285,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                                     # Exhaust protected control storage while consumption stays paused.
                                     with self.assertRaises(WireError) as caught:
                                         for i in range(tables.SESSION_QUEUE_FRAMES + 1):
-                                            data = card(request_id=f'overflow-{i}')
+                                            data = answered(choice, card(request_id=f'overflow-{i}'))
                                             await session._on_control(control(provider, count + i + 1, 'approval_request', **data), 100)
                                     self.assertEqual(caught.exception.code, 'consumer_stalled')
                                     tasks = tuple(session._policy_tasks)

@@ -35,6 +35,11 @@ def card(kind="command", **overrides):
     return data
 
 
+def answered(policy_name, data):
+    """The card of a current core under a policy: it names the answer."""
+    return {**data, "policy_decision": data["decisions"][0 if policy_name == "auto_approve" else -1]}
+
+
 HOST = _run_rules.host_os()
 
 
@@ -55,21 +60,26 @@ class PolicyTest(unittest.TestCase):
                     self.assertEqual((status.code, status.message), ("unsupported_setting", expected))
 
     def test_core_choices_are_the_only_action_authority(self):
+        # Which answer a card gets is the core's rule and is tested there. The
+        # SDK takes that answer, whatever the card says otherwise.
         for kind, positive in (("command", "accept"), ("file_change", "accept"), ("tool", "allow")):
             data = card(kind)
-            self.assertEqual(policy.decision("auto_approve", data), positive)
-            self.assertEqual(policy.decision("auto_deny", data), data["decisions"][-1])
+            for name, expected in (("auto_approve", positive), ("auto_deny", data["decisions"][-1])):
+                self.assertEqual(policy.offered_decision(answered(name, data)), expected)
             # Python does not reinterpret an action the core already qualified.
-            changed = {**data, "action": {"opaque": True}}
-            self.assertEqual(policy.decision("auto_approve", changed), positive)
-            changed = {**data, "decisions": [data["decisions"][-1]]}
-            self.assertEqual(policy.decision("auto_approve", changed), data["decisions"][-1])
-            self.assertIsNone(policy.eligible({**data, "decisions": [positive]}))
+            changed = {**answered("auto_approve", data), "action": {"opaque": True}}
+            self.assertEqual(policy.offered_decision(changed), positive)
+            refusal = data["decisions"][-1]
+            changed = {**data, "decisions": [refusal], "policy_decision": refusal}
+            self.assertEqual(policy.offered_decision(changed), refusal)
         for choices in (["allow_for_session", "deny"], ["accept_for_session", "decline"],
                         ["answer", "deny"], ["grant", "deny"], ["allow", "accept", "deny"]):
-            self.assertIsNone(policy.eligible(card(decisions=choices)))
-        self.assertEqual(policy.decision("auto_deny", card(decisions=["cancel"])), "cancel")
-        self.assertIsNone(policy.decision("auto_deny", card(decisions=["accept"])))
+            # Without an offered answer from the core there is none: not for null,
+            # a missing member or a decision the card does not offer.
+            data = card(decisions=choices)
+            for unanswered in (data, {**data, "policy_decision": None}, {**data, "policy_decision": "cancel"}):
+                self.assertIsNone(policy.offered_decision(unanswered))
+        self.assertEqual(policy.offered_decision(card(decisions=["cancel"], policy_decision="cancel")), "cancel")
 
     def test_disabled_cells_and_invalid_policy_before_transport(self):
         systems = ("darwin", "linux", "win32")
@@ -226,7 +236,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                                 for sequence in range(tables.SESSION_QUEUE_FRAMES + 1):
                                     await session._on_frame(dict(type="session_event", session_ref="s", provider=provider,
                                         sequence=sequence + 1, turn_id="t1", kind="answer_delta", data={"text": "x"}), 100)
-                                data = card("tool" if provider == "claude" else "command")
+                                data = answered(choice, card("tool" if provider == "claude" else "command"))
                                 await session._on_frame(dict(type="session_event", session_ref="s", provider=provider,
                                     sequence=300, turn_id="t1", kind="approval_request", data=data), 100)
                                 await transport.ready.wait()
@@ -234,7 +244,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                                     await transport.receipt(transport.frames[0])
                                 await asyncio.gather(*session._policy_tasks)
                                 self.assertEqual(len(transport.frames), 1)
-                                self.assertEqual(transport.frames[0]["decision"], policy.decision(choice, data))
+                                self.assertEqual(transport.frames[0]["decision"], data["policy_decision"])
                                 self.assertFalse(session._receipts)
                                 self.assertFalse(transport.session_cancelled)
                                 with self.assertRaises(SessionError):
@@ -253,13 +263,32 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
             transport.reject = True
             async with asyncio.timeout(_BUDGET):
                 await session._on_frame(dict(type="session_event", session_ref="s", provider="codex",
-                    sequence=1, turn_id="t1", kind="approval_request", data=card()), 100)
+                    sequence=1, turn_id="t1", kind="approval_request", data=answered(choice, card())), 100)
                 await transport.ready.wait()
                 await asyncio.gather(*session._policy_tasks)
                 self.assertEqual([x["type"] for x in transport.frames], ["approval_reply", "interrupt"])
                 self.assertTrue(transport.session_cancelled)
                 self.assertFalse(session._receipts)
             session._fail_pending(_CLOSING)
+
+    async def test_a_card_without_an_offered_answer_interrupts_the_turn(self):
+        for choice in ("auto_approve", "auto_deny"):
+            for answer in ({}, {"policy_decision": None}, {"policy_decision": "cancel"}):
+                with self.subTest(choice=choice, answer=answer):
+                    row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
+                    with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
+                        "agent_subprocess._session_api.CoreTransport", ScriptedTransport
+                    ):
+                        session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
+                                                   approval_policy=choice), None)
+                    transport = session._transport
+                    async with asyncio.timeout(_BUDGET):
+                        await session._on_frame(dict(type="session_event", session_ref="s", provider="codex",
+                            sequence=1, turn_id="t1", kind="approval_request", data=card(**answer)), 100)
+                        await asyncio.gather(*session._policy_tasks)
+                    self.assertEqual([x["type"] for x in transport.frames], ["interrupt"])
+                    self.assertFalse(transport.session_cancelled)
+                    session._fail_pending(_CLOSING)
 
     async def test_public_entry_refuses_policy_before_core_allocation(self):
         from agent_subprocess import Client
@@ -287,7 +316,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                     for number in range(4):
                         await session._on_frame(dict(type="session_event", session_ref="s", provider="codex",
                             sequence=number + 1, turn_id="t1", kind="approval_request",
-                            data=card(request_id=f"a{number}")), 100)
+                            data=answered(choice, card(request_id=f"a{number}"))), 100)
                     await transport.ready.wait()
                     tasks = tuple(session._policy_tasks)
                     self.assertEqual(len(transport.frames), 4)
