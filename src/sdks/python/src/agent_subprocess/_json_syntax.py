@@ -17,6 +17,9 @@ from typing import Any
 _MAX_NUMBER_BYTES = 64
 _MIN_INTEGER = -(2**63)
 _MAX_INTEGER = 2**63 - 1
+# A strict nested value: its open containers and its values, names not counted.
+_MAX_EXACT_CONTAINERS = 32
+_MAX_EXACT_VALUES = 65_536
 
 
 class _Syntax(Exception):
@@ -74,8 +77,23 @@ class _JsonBuilder:
         del self.containers[-count:]
 
 
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
+# Checks syntax at C speed and keeps no number, so no range can fail a skipped member.
+_SYNTAX_DECODER = json.JSONDecoder(parse_constant=_reject_constant, parse_int=len, parse_float=len)
+# The C decoder builds what it reads, so a longer text is scanned token by token.
+_MAX_FAST_SKIP = 1024 * 1024
+
+
 def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int:
     """Scan a JSON value, optionally retaining each of its parsed tokens."""
+    if builder is None and len(text) <= _MAX_FAST_SKIP:
+        try:
+            return _SYNTAX_DECODER.raw_decode(text, pos)[1]
+        except RecursionError:
+            pass  # the scan below takes any depth
     stack = bytearray()  # the open containers, one byte each: "[" or "{"
     state = "value"
     while True:
@@ -165,10 +183,6 @@ def _parse_int(token: str) -> int | Decimal:
     return int(token) if len(token) <= 18 else _parse_decimal(token)
 
 
-def _reject_constant(name: str) -> None:
-    raise ValueError(f"{name} is not JSON")
-
-
 # Decimals keep every number exact, so no check runs after a lossy float.
 _DECODER = json.JSONDecoder(
     parse_constant=_reject_constant, parse_int=_parse_int, parse_float=_parse_decimal
@@ -210,3 +224,44 @@ def _read_exact_number(token: str) -> int | Decimal:
     if adjusted >= significant - 1:
         return int(value)
     return value
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict:
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise _Syntax
+    return members
+
+
+def _plain_int(token: str) -> int | Decimal:
+    # 18 characters always fit the wire bounds; only a longer token needs the checks.
+    return int(token) if len(token) <= 18 else _read_exact_number(token)
+
+
+def _reject_fraction(token: str) -> None:
+    raise _Syntax
+
+
+_PLAIN_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_members, parse_constant=_reject_constant,
+    parse_int=_plain_int, parse_float=_reject_fraction,
+)
+
+
+def _read_plain(text: str, pos: int, byte_limit: int) -> tuple[Any, int]:
+    """Decode a strict value of text, booleans, null and whole numbers at C speed,
+    with the refusals and limits of an exact payload."""
+    value, end = _PLAIN_DECODER.raw_decode(text, pos)
+    level, depth, values = [value], 0, 0
+    while level:
+        values += len(level)
+        containers = [item for item in level if type(item) in (dict, list)]
+        depth += bool(containers)
+        if depth > _MAX_EXACT_CONTAINERS or values > _MAX_EXACT_VALUES:
+            raise _Syntax
+        level = [item for one in containers for item in (one.values() if type(one) is dict else one)]
+    # Encoding refuses lone surrogates in any name or text.
+    compact = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if len(compact.encode("utf-8")) > byte_limit:
+        raise _Syntax
+    return value, end

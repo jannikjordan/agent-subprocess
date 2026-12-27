@@ -29,12 +29,15 @@ from . import _protocol_tables
 from ._json_syntax import (
     _DECODER,
     _JsonBuilder,
+    _MAX_EXACT_CONTAINERS,
+    _MAX_EXACT_VALUES,
     _MAX_INTEGER,
     _MAX_NUMBER_BYTES,
     _MIN_INTEGER,
     _Syntax,
     _check_text,
     _read_exact_number,
+    _read_plain,
     _scalar_value,
     _skip_space,
     _skip_value,
@@ -75,8 +78,6 @@ MAX_REPORT_SPEC_BYTES = 64 * 1024
 # normalized numbers can grow, so the frame check allows some headroom.
 MAX_REPORT_BYTES = 16 * 1024
 MAX_REPORT_STRING_BYTES = 1024
-_MAX_EXACT_CONTAINERS = 32
-_MAX_EXACT_VALUES = 65_536
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
 if TYPE_CHECKING:
@@ -689,6 +690,15 @@ class ExactPayload:
     byte_limit: int
 
 
+@dataclass(frozen=True, slots=True)
+class PlainPayload(ExactPayload):
+    """A strict field that holds text, booleans, null and whole numbers only.
+
+    It decodes to plain values. Large ones are much faster to read this way,
+    since no compact copy of exact numbers is built token by token.
+    """
+
+
 # A field can hold a shaped object, an array of shaped objects or scalars,
 # strict JSON, or arbitrary JSON (True).
 Inner = (
@@ -771,6 +781,8 @@ def _value(
         return _members(text, pos, inner, budget)
     if isinstance(inner, tuple) and text.startswith("[", pos):
         return _items(text, pos, inner[0], budget)
+    if isinstance(inner, PlainPayload):
+        return _read_plain(text, pos, inner.byte_limit)
     if isinstance(inner, ExactPayload):
         exact = _ExactJsonBuilder(inner.byte_limit)
         end = _skip_value(text, pos, exact)
@@ -1140,7 +1152,7 @@ _PROVIDER_INFO = {
     "features": _FEATURE_LIST,
     "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
     "operation_facts_v1": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
-    "status_answers": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
+    "status_answers": Field(_is_object, required=False, inner=PlainPayload(MAX_INBOUND_FRAME_BYTES)),
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
@@ -1402,12 +1414,11 @@ def _status_row(raw: object) -> FeatureStatus:
     return FeatureStatus(**{name: tuple(value) if type(value) is list else value for name, value in raw.items()})
 
 
-def _status_answers(raw: object) -> dict:
+def _status_answers(value: Any) -> dict:
     """The default answers of one entry by their question:
     (operation, permissions, session, resume, approval_mode)."""
-    if raw is None:
+    if value is None:
         return {}
-    value = raw.value() if isinstance(raw, _ExactPayload) else raw
     try:
         if value.keys() != {"queries", "answers"}:
             raise ValueError
