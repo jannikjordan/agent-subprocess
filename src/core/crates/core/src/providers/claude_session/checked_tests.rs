@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use tokio::io::DuplexStream;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as Lines};
 
-const ID: &str = "00000000-0000-4000-8000-000000000c1a";
+pub(super) const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 
-fn chat() -> Settings {
+pub(super) fn chat() -> Settings {
     Settings {
         configured: None,
         child_requests: ChildRequests::AsBefore,
@@ -29,7 +29,7 @@ fn chat() -> Settings {
 }
 
 /// A connection with an open user turn whose message is not named yet.
-fn open<'a>(
+pub(super) fn open<'a>(
     settings: &'a Settings,
     events: &'a Arc<ProviderEvents>,
     store: &'a Store,
@@ -54,7 +54,7 @@ fn open<'a>(
     (connection, peer)
 }
 
-fn spawn(call: &str, extra: Value) -> Value {
+pub(super) fn spawn(call: &str, extra: Value) -> Value {
     let mut frame = json!({"type":"assistant", "session_id":ID, "uuid":call,
         "message":{"model":"claude-haiku-5-5",
             "content":[{"type":"tool_use", "id":call, "name":"Agent", "input":{}}]}});
@@ -62,12 +62,12 @@ fn spawn(call: &str, extra: Value) -> Value {
     frame
 }
 
-fn question(id: &str) -> Value {
+pub(super) fn question(id: &str) -> Value {
     json!({"type":"control_request", "request_id":id, "request":{"subtype":"can_use_tool",
         "tool_name":"Bash", "input":{"command":"true"}, "tool_use_id":id}})
 }
 
-fn background(subtype: &str) -> Value {
+pub(super) fn background(subtype: &str) -> Value {
     json!({"type":"system", "subtype":subtype, "session_id":ID, "task_id":"task", "run_id":"run",
         "status":"completed"})
 }
@@ -155,7 +155,7 @@ async fn a_policy_grant_made_while_unclear_is_withdrawn_when_the_part_becomes_a_
 }
 
 /// The ticket of the request that was published.
-fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
+pub(super) fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
     std::iter::from_fn(|| received.try_recv().ok())
         .find_map(|event| match event {
             ProviderEvent::Approval(request) => request.key.ticket,
@@ -277,12 +277,12 @@ async fn a_childs_marks_must_name_the_turn_of_its_parent() {
     assert_eq!(known, [false, false, true, true]);
 }
 
-fn init() -> Value {
+pub(super) fn init() -> Value {
     json!({"type":"system", "subtype":"init", "session_id":ID, "cwd":"",
         "model":"claude-haiku-5-5", "permissionMode":"default"})
 }
 
-fn cards(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> usize {
+pub(super) fn cards(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> usize {
     std::iter::from_fn(|| received.try_recv().ok())
         .filter(|event| matches!(event, ProviderEvent::Approval(_)))
         .count()
@@ -363,6 +363,29 @@ async fn a_marked_frame_before_init_ends_the_open_request_of_its_id() {
         assert!(connection.attest_by.is_none(), "nothing waits: {frame}");
         assert_eq!(cards(&mut received), 0, "{frame}");
         assert_eq!(answers(connection, peer).await.len(), denied, "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn a_frame_of_a_left_session_never_becomes_a_checked_frame() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    let reset = json!({"type":"conversation_reset", "trigger":"clear", "session_id":ID,
+        "user_message_uuid":"prompt-1"});
+    let mut replayed = reset.clone();
+    replayed["isReplay"] = json!(true);
+    assert!(connection.admit(replayed, false).await.unwrap().is_none());
+    assert_eq!(connection.native_id.as_deref(), Some(ID));
+    connection.cleared = clear::left(ID);
+    connection.native_id = Some("new".into());
+    for stale in [
+        json!({"type":"system", "subtype":"init", "session_id":ID}),
+        spawn("stale", json!({})),
+        reset,
+    ] {
+        assert!(connection.admit(stale, false).await.unwrap().is_none());
     }
 }
 

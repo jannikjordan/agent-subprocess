@@ -8,6 +8,9 @@ mod attribution;
 mod checked;
 #[cfg(all(test, unix))]
 mod checked_tests;
+mod clear;
+#[cfg(all(test, unix))]
+mod clear_tests;
 pub(crate) mod codec;
 mod command;
 pub(crate) mod configured;
@@ -247,6 +250,7 @@ struct Connection<'a> {
     effort: Option<String>,
     turn: Option<Turn>,
     turns: attribution::Attribution,
+    cleared: clear::Cleared,
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,
     output: events::Events,

@@ -1,5 +1,6 @@
 //! Interprets Claude's records and holds them to the requested profile.
 
+use super::shape::{CLAUDE_EVENT, parse_object};
 use super::{Decoded, Decoder, EventKind, TextMember, invalid_record, token, tool_label};
 use crate::base::failure::Failure;
 use crate::providers::launch::{CLAUDE_READ_TOOLS, CLAUDE_WEB_SEARCH};
@@ -27,6 +28,12 @@ pub(in crate::providers) fn refused_command(
         && record.str_at("session_id") == session
         && run_usage::claude_invocation(record);
     refused.then(Failure::command_refused)
+}
+
+/// A record as the run decoder reads the marks of a refusal: a repeated mark
+/// is no mark.
+pub(in crate::providers) fn refusal_marks(record: &[u8]) -> Option<Map<String, Value>> {
+    parse_object(std::str::from_utf8(record).ok()?, &CLAUDE_EVENT)
 }
 
 impl Decoder {

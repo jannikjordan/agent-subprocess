@@ -15,7 +15,7 @@ mod claude;
 mod claude_result;
 mod codex;
 pub(super) mod codex_items;
-pub(super) use claude::refused_command;
+pub(super) use claude::{refusal_marks, refused_command};
 pub(crate) use codex::{foreign_tool, turn_failed};
 pub(super) mod diagnostics;
 pub(super) mod reports;
@@ -299,10 +299,11 @@ impl Decoder {
         };
         let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
             // Always read, so that a replayed or nested record is never the run's own.
-            (false, Provider::Claude) => &[
+            // A route that declares these members keeps its stricter reading of them.
+            (false, Provider::Claude) if shape.member("isReplay").is_none() => &[
                 ("agent_id", Shape::Tolerant(&Shape::Leaf)), ("isReplay", Shape::Tolerant(&Shape::Leaf)),
             ],
-            (false, Provider::Codex) => &[],
+            (false, _) => &[],
             (true, Provider::Codex) if self.codex_authority.is_none() =>
                 &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],
             (true, Provider::Codex) => &[],

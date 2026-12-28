@@ -16,10 +16,15 @@ pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
+    /// The session after a reset is attested; this report is never merged.
+    Cleared(Value, Option<u64>, gate::Replaced),
+    /// The CLI left the session: its ID is no longer the chat's.
+    Resetting,
     Event(u64, String, Value),
+    /// An update of a turn that may have ended.
+    Late(u64, &'static str, Value),
     RunUsage(crate::run::run_usage::UsageObservation),
     TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
-    LateUsage(u64, Value),
     RunToolInventory(crate::rules::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     /// A sub-agent changed in the ledger; the driver reads it again.
@@ -110,6 +115,20 @@ impl ProviderEvents {
             .await
     }
 
+    pub(crate) async fn claim_left_session(&self, id: &str, deadline: Instant) -> Result<()> {
+        self.claim.claim_left(id, &self.stop, deadline).await
+    }
+
+    pub(crate) async fn switch_writer_claim(&self, id: &str, deadline: Instant) -> Result<()> {
+        self.claim.switch(id, &self.stop, deadline).await
+    }
+
+    /// Report the session after a reset, with the claims it replaces.
+    pub(crate) async fn send_cleared(&self, report: Value, reopen: Option<u64>) -> Result<()> {
+        let replaced = gate::Replaced(Arc::clone(&self.claim));
+        self.send(ProviderEvent::Cleared(report, reopen, replaced)).await
+    }
+
     pub(crate) async fn confirm_run_close(&self) -> Result<()> {
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         permit.send(ProviderEvent::RunCloseConfirmed(Instant::now()));
@@ -142,7 +161,10 @@ impl ProviderEvents {
         }
         // A report carrying a native ID is acknowledged only after the driver
         // owns that ID. A provider may otherwise write before the report is consumed.
-        if let ProviderEvent::Ready(report, _) | ProviderEvent::Attested(report, _) = &event {
+        if let ProviderEvent::Ready(report, _)
+        | ProviderEvent::Attested(report, _)
+        | ProviderEvent::Cleared(report, ..) = &event
+        {
             self.claim
                 .confirm(report["native_session_id"].as_str(), &self.stop, None)
                 .await?;

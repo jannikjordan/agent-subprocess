@@ -9,7 +9,8 @@ from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, SESSION_QUEUE_F
 from ._codec.errors import WireError, _bad_frame
 
 _Event = dict[str, Any]
-_PROTECTED = {"command_result", "turn_finished"}
+# "session" carries the chat's native identity, which a reset changes.
+_PROTECTED = {"command_result", "turn_finished", "session"}
 
 
 def _droppable(event: _Event) -> bool:
@@ -101,7 +102,11 @@ class SessionQueue:
             return True
         if self._offer_overflow(event, wire_bytes):
             return True
-        if self._close_ack or (closing and kind not in _PROTECTED):
+        if closing and kind == "session" and self._make_room(wire_bytes):
+            self._append(event, wire_bytes)
+            return True
+        # An identity report is never discarded: it arrives, or the delivery fails.
+        if kind != "session" and (self._close_ack or (closing and kind not in _PROTECTED)):
             self._sdk_discarded += 1
             if kind == "turn_finished":
                 self._truncated.discard(turn_id)
@@ -114,6 +119,30 @@ class SessionQueue:
         self, reserve: deque[tuple[_Event, int]], used_bytes: int, wire_bytes: int,
     ) -> bool:
         return len(reserve) < self._frames and used_bytes + wire_bytes <= self._reserve_limit
+
+    def _make_room(self, wire_bytes: int) -> bool:
+        """While draining, discard the newest events that may be lost."""
+        def full() -> bool:
+            return (len(self._ready) >= self._frames
+                    and not self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes))
+
+        while full():
+            for index in range(len(self._reserve) - 1, -1, -1):
+                queued, size = self._reserve[index]
+                if queued["kind"] not in _PROTECTED:
+                    del self._reserve[index]
+                    self._reserve_bytes -= size
+                    break
+            else:
+                for index in range(len(self._ready) - 1, -1, -1):
+                    if self._ready[index]["kind"] not in _PROTECTED:
+                        del self._ready[index]
+                        self._reserve_bytes -= self._refill(self._ready, self._reserve)
+                        break
+                else:
+                    return False
+            self._sdk_discarded += 1
+        return True
 
     def _append(self, event: _Event, wire_bytes: int) -> None:
         if len(self._ready) < self._frames:
@@ -258,12 +287,12 @@ class CreditedSessionQueue(SessionQueue):
                         self._used -= size
                         self._sdk_discarded += 1
                         continue
-                if self._close_ack or (self._closing and kind not in _PROTECTED):
+                if kind != "session" and (self._close_ack or (self._closing and kind not in _PROTECTED)):
                     self._sdk_discarded += 1
                     if kind == "turn_finished":
                         self._truncated.discard(turn_id)
                     return True
-                if not self._terminal_drain:
+                if not self._terminal_drain and not self._closing:
                     raise _bad_frame("The core exceeded its negotiated event window.")
                 raise WireError("consumer_stalled", "The session consumer did not drain events.")
             self._truncate(victim["turn_id"])

@@ -3,6 +3,19 @@
 use super::*;
 
 impl Ledger {
+    /// The CLI went on in a new session. Its agents, spawn proofs and requests
+    /// start afresh; turns, tickets and public agent numbers only grow.
+    pub fn new_generation(&mut self) {
+        self.process_ended();
+        self.agents.clear();
+        self.calls.clear();
+        self.call_order.clear();
+        self.ended.clear();
+        self.names = 0;
+        self.lost = false;
+        self.main_turn = None;
+    }
+
     /// The number of the next turn.
     pub fn next_turn(&mut self) -> u64 {
         self.turns += 1;

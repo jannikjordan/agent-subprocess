@@ -1029,3 +1029,24 @@ fn outbound_frame_cap_counts_the_newline_before_writing() {
     assert!(write_line(&mut sink, &text).is_err());
     assert!(sink.is_empty());
 }
+
+#[test]
+fn identity_reports_of_two_resets_are_never_merged() {
+    let writer = Writer::new();
+    for (id, capacity) in [
+        ("first", SessionCapacity::Identity),
+        ("second", SessionCapacity::Identity),
+        ("status", SessionCapacity::Report),
+        ("latest", SessionCapacity::Report),
+    ] {
+        writer.session_event(json!({"kind":"session", "data":{"native_session_id":id}}), capacity);
+    }
+    let mut queue = writer.shared.0.lock().unwrap();
+    let ids: Vec<_> = std::iter::from_fn(|| queue.next())
+        .filter_map(|pending| match pending {
+            Pending::Session(frame, _) => Some(frame["data"]["native_session_id"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [json!("first"), json!("second"), json!("latest")]);
+}

@@ -50,7 +50,6 @@ impl Checked {
         seen: &HashSet<String>,
         relayed: bool,
     ) -> Option<Self> {
-        // A frame of a retired session generation is to be refused here.
         let session = frame["session_id"].as_str();
         let own = native.is_some() && session == native;
         let record = frame.as_object();
@@ -106,19 +105,27 @@ impl Checked {
 }
 
 impl Connection<'_> {
-    /// The checked form of a received frame. A request replaces the earlier one
-    /// of its ID here, before anything decides whose it is.
-    pub(super) async fn admit(&mut self, frame: Value) -> Result<Option<Checked>> {
+    /// The checked form of a received frame. A replay, a frame of a retired
+    /// session generation, or one that waits for the next one never becomes one.
+    /// A request replaces the earlier one of its ID here, before anything decides
+    /// whose it is.
+    pub(super) async fn admit(&mut self, mut frame: Value, closing: bool) -> Result<Option<Checked>> {
+        // Before anything holds or counts it: a replay may change nothing.
+        if frame["isReplay"] == true {
+            return Ok(None);
+        }
         let relayed = self.app.is_some();
+        // The app relay follows no reset: its guard checks the session itself.
+        if !relayed && self.observe_clear(&mut frame, closing).await? {
+            return Ok(None);
+        }
         let native = self.native_id.as_deref();
         let Some(mut checked) = Checked::of(frame, native, &self.result_ids, relayed) else {
             return Ok(None);
         };
         if checked["type"] == "control_request" {
             let id = codec::id(&checked["request_id"])?.to_owned();
-            checked.delivered = self.retire_request(&id).await? == Replacement::Delivered;
-            self.drop_held(Some(&id));
-            self.sweep().await?;
+            checked.delivered = self.replace(&id).await?;
             // Its mark cannot be checked yet, and no later turn may get it.
             if self.native_id.is_none() && !checked["session_id"].is_null() {
                 self.refuse(&checked)?;
@@ -126,6 +133,15 @@ impl Connection<'_> {
             }
         }
         Ok(Some(checked))
+    }
+
+    /// End every earlier request of this ID. True when an answer of one was
+    /// written already.
+    pub(super) async fn replace(&mut self, id: &str) -> Result<bool> {
+        let delivered = self.retire_request(id).await? == Replacement::Delivered;
+        self.drop_held(Some(id))?;
+        self.sweep().await?;
+        Ok(delivered)
     }
 
     /// Record a result so that it counts once.

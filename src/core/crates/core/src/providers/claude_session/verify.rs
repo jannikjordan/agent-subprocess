@@ -109,6 +109,11 @@ impl<'a> Connection<'a> {
             let id = id.to_owned();
             let claim_id = id.clone();
             let pinned = self.pinned;
+            // A reset keeps the old claim until the new identity is published.
+            let cleared = self.cleared.awaits_init();
+            if cleared {
+                self.cleared.attesting();
+            }
             self.verification = Some(Box::pin(async move {
                 let bind = store.clone();
                 process::bounded_fs(
@@ -118,7 +123,11 @@ impl<'a> Connection<'a> {
                     move || bind.bind(false, false),
                 )
                 .await?;
-                events.confirm_writer_claim(&claim_id, deadline).await?;
+                if cleared {
+                    events.switch_writer_claim(&claim_id, deadline).await?;
+                } else {
+                    events.confirm_writer_claim(&claim_id, deadline).await?;
+                }
                 process::bounded_fs(
                     hook_label!("claude-store-confirmed"),
                     deadline,
@@ -159,16 +168,22 @@ impl<'a> Connection<'a> {
             };
         }
         let first = !self.attested;
+        let cleared = self.cleared.settled();
         if let Some((id, builtin)) = self.pending_commands.take() {
             self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
         }
         self.attested = true;
+        // The new identity is published before anything of its session.
+        if cleared {
+            self.events.send_cleared(self.report("attested"), self.can_reopen()).await?;
+        }
+        // Frames of the new session are read only now, as any other frame.
         for frame in std::mem::take(&mut self.deferred) {
             Box::pin(self.receive(frame, false)).await?;
         }
         if !self.ready {
             self.report_ready().await?;
-        } else if first {
+        } else if first && !cleared {
             self.events
                 .send(ProviderEvent::Attested(
                     self.report("attested"),

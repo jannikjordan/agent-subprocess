@@ -177,9 +177,9 @@ impl Connection<'_> {
     }
 
     /// Drop held requests that the CLI withdrew or replaced, or refuse all.
-    pub(super) fn drop_held(&mut self, withdrawn: Option<&str>) {
+    pub(super) fn drop_held(&mut self, withdrawn: Option<&str>) -> Result<()> {
         let Lane::Held(held) = &mut self.turns.lane else {
-            return;
+            return Ok(());
         };
         let mut refused = Vec::new();
         held.frames.retain(|frame| {
@@ -188,9 +188,10 @@ impl Connection<'_> {
             refused.extend(id.filter(|_| drop && withdrawn.is_none()).map(str::to_owned));
             !drop
         });
+        let mut sent = Ok(());
         for id in refused {
-            // A closed pipe leaves nothing to answer.
-            let _ = self.send(codec::deny(&id, None, false));
+            sent = sent.and(self.send(codec::deny(&id, None, false)));
         }
+        sent
     }
 }

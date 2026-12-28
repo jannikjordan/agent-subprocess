@@ -64,6 +64,7 @@ impl<'a> Connection<'a> {
             },
             turn: None,
             turns: Default::default(),
+            cleared: Default::default(),
             output: events::Events::default(),
             asked: BTreeMap::new(),
             pending: HashMap::new(),
@@ -138,7 +139,7 @@ impl<'a> Connection<'a> {
         loop {
             // Startup records pass the same check as every later one.
             let frame = self.read().await?;
-            let Some(frame) = self.admit(frame).await? else {
+            let Some(frame) = self.admit(frame, false).await? else {
                 continue;
             };
             match frame["type"].as_str() {

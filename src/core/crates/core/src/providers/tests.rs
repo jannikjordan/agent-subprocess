@@ -474,6 +474,16 @@ fn refusal() -> Value {
         "local_command_outcome":{"kind":"unavailable_headless"}})
 }
 
+/// The next turn of the run answers: nothing before it stuck.
+fn assert_answers(claude: &mut Decoder, route: &str) {
+    let mut result = zero_turn_result();
+    result["num_turns"] = json!(1);
+    result["result"] = json!("Synthetic answer.");
+    result["structured_output"] = json!({});
+    feed(claude, &result).unwrap_or_else(|failure| panic!("{route}: {failure:?}"));
+    assert!(claude.terminal && claude.error.is_none(), "{route}: {:?}", claude.error);
+}
+
 fn zero_turn_result() -> Value {
     json!({"type":"result","subtype":"success","is_error":false,"session_id":REFUSAL_ID,
         "num_turns":0,"result":"/compact isn't available in this environment."})
@@ -667,10 +677,43 @@ fn odd_or_repeated_refusal_members_fail_no_record() {
             claude.decode(refusal_with(members).as_bytes()).unwrap();
             assert!(claude.error.is_none(), "{route}: {members}");
         }
+        assert_answers(&mut claude, route);
     }
     for members in [r#""isReplay":1e999"#, r#""agent_id":1e999"#] {
         let mut claude = opened(plain());
         claude.decode(refusal_with(members).as_bytes()).unwrap();
         assert!(claude.error.is_none(), "{members}");
+    }
+}
+
+#[test]
+fn a_repeated_model_never_counts_as_a_refusal() {
+    let record = refusal().to_string().replace(
+        r#""model":"<synthetic>""#,
+        r#""model":"claude-haiku","model":"<synthetic>""#,
+    );
+    for (route, mut claude) in routes() {
+        // Strict routes end the run here; the others keep the member as ambiguous.
+        let read = claude.decode(record.as_bytes());
+        assert!(claude.error.is_none(), "{route}: {:?}", claude.error);
+        match read {
+            Ok(_) => assert_answers(&mut claude, route),
+            Err(failure) => assert_eq!(failure.code, "protocol_error", "{route}"),
+        }
+    }
+}
+
+#[test]
+fn a_record_the_identified_routes_cannot_read_is_still_rejected_without_usage() {
+    for members in [r#""isReplay":1e999"#, r#""agent_id":1e999"#, r#""isReplay":false,"isReplay":false"#] {
+        for (route, mut claude) in routes() {
+            let read = claude.decode(refusal_with(members).as_bytes());
+            let strict = ["max_turns", "schema", "reports"].contains(&route);
+            assert_eq!(read.is_err(), strict, "{route}: {members}");
+            assert!(claude.error.is_none(), "{route}: {members}");
+            if !strict {
+                assert_answers(&mut claude, route);
+            }
+        }
     }
 }

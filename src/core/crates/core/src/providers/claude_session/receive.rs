@@ -18,7 +18,7 @@ impl<'a> Connection<'a> {
         {
             return self.hold(frame);
         }
-        let Some(frame) = self.admit(frame).await? else {
+        let Some(frame) = self.admit(frame, closing).await? else {
             return self.finish_turn().await;
         };
         if self.settings.configured.is_some() {
@@ -65,7 +65,7 @@ impl<'a> Connection<'a> {
                 self.events.ledger(|ledger| ledger.cancelled(id, None));
                 // Also a card the ledger already took back.
                 self.withdraw(id).await?;
-                self.drop_held(Some(id));
+                self.drop_held(Some(id))?;
             }
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
                 let deadline = self
@@ -107,7 +107,7 @@ impl<'a> Connection<'a> {
 
     /// Keep a frame until the startup is verified. It is read after the
     /// turn's init then, so a refusal that came before it loses its mark here.
-    fn hold(&mut self, mut frame: Value) -> Result<()> {
+    pub(super) fn hold(&mut self, mut frame: Value) -> Result<()> {
         if self.deferred.len() >= CONTROL_QUEUE {
             return Err(codec::invalid().into());
         }

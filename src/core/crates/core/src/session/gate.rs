@@ -127,17 +127,19 @@ impl ProviderState {
     }
 }
 
-/// The driver owns the claim until the adapter and its process tree have stopped.
+/// The driver owns the claims until the adapter and its process tree have
+/// stopped. The last one is the current session's; earlier ones are only left
+/// while a new session is being published.
 pub(super) struct WriterClaim {
     pub(super) store: Store,
-    pub(super) held: Mutex<Option<Claim>>,
+    pub(super) held: Arc<Mutex<Vec<Claim>>>,
 }
 
 impl WriterClaim {
     pub(super) fn new(store: Store, held: Option<Claim>) -> Self {
         Self {
             store,
-            held: Mutex::new(held),
+            held: Arc::new(Mutex::new(held.into_iter().collect())),
         }
     }
 
@@ -147,35 +149,137 @@ impl WriterClaim {
         stop: &Stop,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        if let Some(held) = self.held.lock().unwrap().as_ref() {
-            return held.verify_id(id);
+        if let Some(current) = self.held.lock().unwrap().last() {
+            return current.verify_id(id);
         }
-        if let Some(id) = id {
-            let budget = crate::base::hooks::session_control_timeout(hook_label!("session-writer-claim"))
-                .unwrap_or(CONTROL_TIMEOUT);
-            let claim_by = Instant::now() + budget;
-            let claim = self
-                .store
-                .claim(
-                    id,
-                    false,
-                    stop,
-                    deadline.map_or(claim_by, |due| due.min(claim_by)),
-                )
-                .await
-                .map_err(crate::base::failure::Error::into_failure)?;
-            let mut held = self.held.lock().unwrap();
-            if let Some(current) = held.as_ref() {
-                current.verify_id(Some(id))?;
-            } else {
-                *held = Some(claim);
-            }
+        match id {
+            Some(id) => self.take(id, stop, deadline).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Claim the session a reset left, if none is held yet.
+    pub(super) async fn claim_left(&self, id: &str, stop: &Stop, deadline: Instant) -> Result<()> {
+        if self.held.lock().unwrap().is_empty() {
+            self.take(id, stop, Some(deadline)).await?;
+        }
+        Ok(())
+    }
+
+    /// Claim the session the CLI went on in, and keep the earlier claim.
+    pub(super) async fn switch(&self, id: &str, stop: &Stop, deadline: Instant) -> Result<()> {
+        let same = self.held.lock().unwrap().last().is_some_and(|held| held.verify_id(Some(id)).is_ok());
+        if same {
+            return Ok(());
+        }
+        self.take(id, stop, Some(deadline)).await
+    }
+
+    async fn take(&self, id: &str, stop: &Stop, deadline: Option<Instant>) -> Result<()> {
+        let budget = crate::base::hooks::session_control_timeout(hook_label!("session-writer-claim"))
+            .unwrap_or(CONTROL_TIMEOUT);
+        let claim_by = Instant::now() + budget;
+        let held = Arc::clone(&self.held);
+        self.store
+            .claim_into(
+                id,
+                stop,
+                deadline.map_or(claim_by, |due| due.min(claim_by)),
+                move |claim| held.lock().unwrap().push(claim),
+            )
+            .await
+            .map_err(crate::base::failure::Error::into_failure)?;
+        Ok(())
+    }
+
+    /// Release the claims taken before the one of `id`.
+    pub(super) fn release_before(&self, id: Option<&str>) -> Result<()> {
+        let mut held = self.held.lock().unwrap();
+        let earlier = held.iter().position(|claim| claim.verify_id(id).is_ok()).unwrap_or(0);
+        for claim in held.drain(..earlier) {
+            Claim::release(Some(claim))?;
         }
         Ok(())
     }
 
     pub(super) fn release(&self) -> Result<()> {
-        let claim = self.held.lock().unwrap().take();
-        Claim::release(claim)
+        let held = std::mem::take(&mut *self.held.lock().unwrap());
+        for claim in held {
+            Claim::release(Some(claim))?;
+        }
+        Ok(())
+    }
+}
+
+/// The claims a new identity replaces. Who publishes the identity releases them.
+pub(crate) struct Replaced(pub(super) Arc<WriterClaim>);
+
+impl Replaced {
+    pub(super) fn release(&self, current: Option<&str>) -> Result<()> {
+        self.0.release_before(current)
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use crate::system::platform::TemporaryDirectory;
+    use crate::system::process::{StopReason, stop_channel};
+
+    const ID: [&str; 3] = [
+        "00000000-0000-4000-8000-00000000000a",
+        "00000000-0000-4000-8000-00000000000b",
+        "00000000-0000-4000-8000-00000000000c",
+    ];
+
+    fn writer(root: &TemporaryDirectory) -> WriterClaim {
+        let path = crate::system::platform::resolve(root.path()).unwrap();
+        let store = Store::new(Provider::Claude, Some(path.clone())).with_fixture_namespace(path);
+        WriterClaim::new(store, None)
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + CONTROL_TIMEOUT
+    }
+
+    /// Whether another writer can claim `id` now.
+    async fn free(root: &TemporaryDirectory, id: &str) -> bool {
+        let (_signal, stop) = stop_channel();
+        let other = writer(root);
+        let free = other.confirm(Some(id), &stop, Some(soon())).await.is_ok();
+        other.release().unwrap();
+        free
+    }
+
+    #[tokio::test]
+    async fn a_claim_cancelled_while_it_is_taken_stays_until_the_cleanup() {
+        let root = TemporaryDirectory::for_test();
+        let claims = writer(&root);
+        let (cancel, stop) = stop_channel();
+        let held = Arc::clone(&claims.held);
+        let taken = claims.store.claim_into(ID[0], &stop, soon(), move |claim| {
+            held.lock().unwrap().push(claim);
+            cancel.request(StopReason::Cancel);
+        });
+        assert!(taken.await.is_err());
+        assert!(!free(&root, ID[0]).await);
+        claims.release().unwrap();
+        assert!(free(&root, ID[0]).await);
+    }
+
+    #[tokio::test]
+    async fn a_published_identity_releases_only_the_claims_before_its_own() {
+        let root = TemporaryDirectory::for_test();
+        let claims = writer(&root);
+        let (_signal, stop) = stop_channel();
+        // A first message `/clear`: the session that is left was never claimed.
+        claims.claim_left(ID[0], &stop, soon()).await.unwrap();
+        claims.switch(ID[1], &stop, soon()).await.unwrap();
+        claims.switch(ID[2], &stop, soon()).await.unwrap();
+        claims.release_before(Some(ID[1])).unwrap();
+        assert!(free(&root, ID[0]).await);
+        assert!(!free(&root, ID[1]).await && !free(&root, ID[2]).await);
+        claims.release().unwrap();
+        assert!(free(&root, ID[2]).await);
     }
 }

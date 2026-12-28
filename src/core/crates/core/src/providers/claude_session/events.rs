@@ -5,7 +5,7 @@ use crate::base::failure::Result;
 use crate::providers::session_events::{
     DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
 };
-use crate::session::ProviderEvents;
+use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -17,20 +17,36 @@ const TASKS: usize = 128;
 #[derive(Default)]
 pub(super) struct Events {
     calls: HashMap<String, Call>,
+    /// Calls of earlier turns that never got an end.
+    earlier: HashMap<String, Call>,
     seen_calls: ReplayWindow<String, TURN_CALL_IDS>,
     tool_frames: ReplayWindow<(String, String), TOOL_FRAME_IDS>,
     tasks: BTreeMap<String, (String, &'static str)>,
+    /// A call is open that nothing tracks, so its end is never reported.
+    cut: bool,
     task_snapshot_complete: bool,
     /// The relay of an app-only session reports calls itself.
     tool_calls_omitted: bool,
 }
 
 struct Call {
+    /// The turn that published the start.
+    turn: u64,
+    /// The message of that turn; empty for a turn of the CLI's own.
+    prompt: String,
     name: String,
     parent: Option<String>,
 }
 
 impl Call {
+    /// An update of the call's own turn, which may have ended before `current`.
+    fn update(&self, current: u64, kind: &'static str, data: Value) -> ProviderEvent {
+        if self.turn == current {
+            return ProviderEvent::Event(current, kind.to_owned(), data);
+        }
+        ProviderEvent::Late(self.turn, kind, data)
+    }
+
     fn event(&self, id: &str, status: &str) -> Value {
         let category = match self.name.as_str() {
             "Read" => "read",
@@ -59,8 +75,25 @@ impl Events {
     }
 
     pub(super) fn start_turn(&mut self) {
-        self.calls.clear();
+        let room = CALLS - self.earlier.len();
+        self.cut |= self.calls.len() > room;
+        self.earlier.extend(self.calls.drain().take(room));
         self.seen_calls.clear();
+    }
+
+    /// End every published call that has no end, in its own turn, as an
+    /// interrupted call ends. The ends are marked truncated when calls beyond
+    /// the tracking limit get none.
+    pub(super) async fn end_calls(&mut self, events: &ProviderEvents) -> Result<()> {
+        let open = std::mem::take(&mut self.calls).into_iter();
+        for (id, call) in open.chain(std::mem::take(&mut self.earlier)) {
+            let mut data = call.event(&id, "failed");
+            if self.cut {
+                data["truncated"] = json!(true);
+            }
+            events.send(ProviderEvent::Late(call.turn, "tool_call", data)).await?;
+        }
+        Ok(())
     }
 
     /// Show what a record says. True when text of an answer was among it.
@@ -73,7 +106,9 @@ impl Events {
         answers: bool,
     ) -> Result<bool> {
         let matches_prompt = codec::prompt_match(frame, prompt_id);
-        if matches_prompt == Some(false) {
+        // Of another message, only a result of an earlier turn's own call counts.
+        let other = matches_prompt == Some(false);
+        if other && frame["type"] != "user" {
             return Ok(false);
         }
         let mut answered = false;
@@ -119,7 +154,7 @@ impl Events {
                     if let Ok(id) = codec::id(&block["id"])
                         && self.new_tool_frame(frame_id, id, matches_prompt)
                     {
-                        self.start_call(events, turn, parent, id, block).await?;
+                        self.start_call(events, (turn, prompt_id), parent, id, block).await?;
                     }
                 }
             }
@@ -134,7 +169,10 @@ impl Events {
                 };
                 for block in results {
                     if let Ok(id) = codec::id(&block["tool_use_id"])
-                        && self.new_tool_frame(frame_id, id, matches_prompt)
+                        && (!other || self.earlier.get(id).is_some_and(|call| {
+                            codec::prompt_match(frame, &call.prompt) == Some(true)
+                        }))
+                        && self.new_tool_frame(frame_id, id, matches_prompt.map(|_| true))
                     {
                         self.complete_call(events, turn, parent, id, block, structured)
                             .await?;
@@ -163,7 +201,7 @@ impl Events {
     async fn start_call(
         &mut self,
         events: &ProviderEvents,
-        turn: u64,
+        (turn, prompt): (u64, &str),
         parent: Option<&str>,
         id: &str,
         block: &Value,
@@ -178,6 +216,8 @@ impl Events {
             return Ok(());
         }
         let call = Call {
+            turn,
+            prompt: prompt.to_owned(),
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
         };
@@ -185,6 +225,7 @@ impl Events {
         if self.calls.len() < CALLS {
             self.calls.insert(id.to_owned(), call);
         } else {
+            self.cut = true;
             data["truncated"] = json!(true);
         }
         let input = &block["input"];
@@ -215,14 +256,11 @@ impl Events {
         block: &Value,
         structured: &Value,
     ) -> Result<()> {
-        if !self
-            .calls
-            .get(id)
-            .is_some_and(|call| call.parent.as_deref() == parent)
-        {
+        let calls = if self.calls.contains_key(id) { &mut self.calls } else { &mut self.earlier };
+        if !calls.get(id).is_some_and(|call| call.parent.as_deref() == parent) {
             return Ok(());
         }
-        let call = self.calls.remove(id).expect("matched call");
+        let call = calls.remove(id).expect("matched call");
         let failed =
             block["is_error"] == true || (call.name == "Bash" && structured["interrupted"] == true);
         let mut data = call.event(id, if failed { "failed" } else { "completed" });
@@ -265,7 +303,7 @@ impl Events {
         {
             data["truncated"] = json!(true);
         }
-        emit(events, turn, "tool_call", data).await?;
+        events.send(call.update(turn, "tool_call", data)).await?;
         if !failed && parent.is_none() {
             if call.name == "TodoWrite"
                 && let Some(todos) = structured["newTodos"].as_array()
@@ -279,7 +317,7 @@ impl Events {
                 {
                     data["truncated"] = json!(true);
                 }
-                emit(events, turn, "plan", data).await?;
+                events.send(call.update(turn, "plan", data)).await?;
             } else if self.task_result(&call.name, structured) {
                 let mut data = plan(
                     self.tasks
@@ -289,7 +327,7 @@ impl Events {
                 if !self.task_snapshot_complete {
                     data["truncated"] = json!(true);
                 }
-                emit(events, turn, "plan", data).await?;
+                events.send(call.update(turn, "plan", data)).await?;
             }
         }
         Ok(())
@@ -490,3 +528,6 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
     }
     Some(output)
 }
+
+#[cfg(test)]
+mod tests;

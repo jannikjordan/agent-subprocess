@@ -1325,3 +1325,19 @@ async fn app_tools_session_fails_a_refused_command_and_takes_the_next_turn() {
     let answers: Vec<_> = answers.map(|event| &event["data"]["text"]).collect();
     assert_eq!(answers, ["Ready."], "only the next turn answers: {events:?}");
 }
+
+/// The app relay follows no reset: its next `init` is another session.
+#[tokio::test]
+async fn a_reset_in_an_app_tools_session_ends_it_as_any_session_change() {
+    let fake = playing(|fake| {
+        let reset = json!({"send":{"type":"conversation_reset", "trigger":"clear",
+            "session_id":ID, "user_message_uuid":{"$var":"prompt"}}});
+        let mut other = init(fake, &[]);
+        other["send"]["session_id"] = json!("00000000-0000-4000-8000-00000000c2b0");
+        let mut first = prompt("/clear");
+        first["capture"] = json!({"prompt":"/uuid"});
+        vec![first, reset, other, session_result()]
+    });
+    let (result, events) = chat(&fake, &[("session", send("/clear"))]).await;
+    assert_eq!(result["session"]["status"], "failed", "{events:?}");
+}
