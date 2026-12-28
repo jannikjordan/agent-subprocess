@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from scripts.checks import sdk_rules
@@ -38,6 +39,15 @@ if set(REQUIRED_FEATURES) <= set(features): pass
         self.assertEqual(sdk_rules.python_lines('if permissions == "user_cli": pass', words), {1})
         self.assertEqual(sdk_rules.brace_lines('if (permissions === "user_cli") {}', words), {1})
         self.assertTrue(any("user_cli" in group for group in sdk_rules.groups()))
+
+    def test_generated_constants(self):
+        data = {"CUTOFF_PROVIDER": {"claude"}, "AUTH_GUI_ROUTE": {"claude", "gui"},
+                "PUBLIC_AUTH_REASONS": {"unavailable"}, "PROVIDERS": {"claude", "codex"}}
+        with patch.object(sdk_rules, "constants", return_value=data):
+            words = sdk_rules.vocabulary()
+            text = 'if provider == tables.CUTOFF_PROVIDER: pass\nif (provider, method) == tables.AUTH_GUI_ROUTE: pass\nif name in tables.PUBLIC_AUTH_REASONS: pass\nif value not in tables.PROVIDERS: pass\nsend(tables.CUTOFF_PROVIDER)'
+            self.assertEqual(sdk_rules.python_lines(text, words), {1, 2})
+            self.assertEqual(sdk_rules.brace_lines('if (provider === tables.CUTOFF_PROVIDER) {}', words), {1})
 
     def test_brace_languages(self):
         words = sdk_rules.vocabulary()

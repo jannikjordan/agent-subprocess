@@ -42,6 +42,51 @@ def groups() -> list[set[str]]:
             set(tables["RUN_MODE"]["labels"]["retention"])]
 
 
+def strings(value):
+    """Collect strings from nested generated values."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        return set().union(*(strings(item) for pair in value.items() for item in pair))
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return set().union(*(strings(item) for item in value))
+    return set()
+
+
+@lru_cache(maxsize=1)
+def constants() -> dict[str, set[str]]:
+    """Read literal generated tables without executing the SDK."""
+    path = ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py"
+    result = {}
+    for node in ast.parse(path.read_text()).body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        value = node.value
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "frozenset" and len(value.args) == 1:
+            value = value.args[0]
+        try:
+            result[node.targets[0].id] = strings(ast.literal_eval(value))
+        except (ValueError, TypeError):
+            continue
+    return result
+
+
+def constant_decision(node: ast.AST, words: frozenset) -> bool:
+    """Recognize generated constants except complete-set membership validation."""
+    if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name) or node.value.id not in {"tables", "_protocol_tables"}:
+        return False
+    values = constants().get(node.attr, set())
+    return bool(values & words)
+
+
+def validation(node: ast.AST) -> bool:
+    """Allow membership tests against a complete public value group."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        return False
+    target = node.comparators[0]
+    return isinstance(target, ast.Attribute) and constants().get(target.attr, set()) in groups()
+
+
 def _conditions(tree: ast.AST):
     """Every expression the module branches or compares on."""
     for node in ast.walk(tree):
@@ -70,12 +115,15 @@ def python_lines(text: str, words: frozenset) -> set[int]:
     """The numbers of the lines that decide by one of `words` or by a feature."""
     lines = set()
     for condition in _conditions(ast.parse(text)):
+        if validation(condition) or (isinstance(condition, ast.Compare) and validation(condition)):
+            continue
         names = {node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}
         attrs = {node.attr for node in ast.walk(condition) if isinstance(node, ast.Attribute)}
         if names & {"hello", "negotiated", "REQUIRED_FEATURES"} or "REQUIRED_FEATURES" in attrs:
             continue
         for node in ast.walk(condition):
-            if _decides(node, words):
+            if _decides(node, words) or (constant_decision(node, words) and not any(
+                validation(parent) and node in ast.walk(parent) for parent in ast.walk(condition))):
                 lines.add(node.lineno)
     return lines
 
@@ -83,8 +131,9 @@ def python_lines(text: str, words: frozenset) -> set[int]:
 def brace_lines(text: str, words: frozenset) -> set[int]:
     """The same for C# and TypeScript, read line by line."""
     literal = "|".join(sorted(map(re.escape, words)))
+    table_names = "|".join(map(re.escape, (name for name, value in constants().items() if value & words)))
     subject = re.compile(
-        rf"""["'](?:{literal})["']|\b(?:Provider|Permissions?|ApprovalMode|AuthMethod|SignInMethod)\.[A-Z]\w*"""
+        rf"""["'](?:{literal})["']|\b(?:tables|ProtocolTables)\.(?:{table_names})\b|\b(?:Provider|Permissions?|ApprovalMode|AuthMethod|SignInMethod)\.[A-Z]\w*"""
         r"|\b(?i:isgui|needscallerterminal)\b|\b[Ff]eatures\.(?:Contains|includes|has)\b")
     branch = re.compile(r'''==|!=|=>|\?\s|\b(?:if|switch|case|is|when|in)\b|\.(?:Contains|includes|has)\(|["\x27][^"\x27]+["\x27]\s*:|\[[^]]+\]\s*=''')
     return {number for number, line in enumerate(text.splitlines(), 1)
