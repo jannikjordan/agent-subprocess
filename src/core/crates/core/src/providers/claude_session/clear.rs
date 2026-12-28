@@ -43,6 +43,8 @@ pub(super) struct Cleared {
     calls: HashSet<String>,
     /// The tasks of earlier generations. None of them counts again.
     retired: HashSet<String>,
+    /// This generation had more tasks or calls than are kept by name.
+    overflowed: bool,
 }
 
 impl Cleared {
@@ -93,8 +95,12 @@ impl Cleared {
         }
         let mut keep = |calls: bool, id: &Value| {
             let set = if calls { &mut self.calls } else { &mut self.started };
-            if let Some(id) = id.as_str().filter(|_| set.len() < AGENTS) {
-                set.insert(id.to_owned());
+            match id.as_str() {
+                Some(id) if set.len() < AGENTS => {
+                    set.insert(id.to_owned());
+                }
+                Some(id) => self.overflowed |= !set.contains(id),
+                None => {}
             }
         };
         if frame["subtype"] == "task_started" {
@@ -146,16 +152,16 @@ impl Cleared {
     }
 
     /// Open the next generation. Fails when the retired agents could not all
-    /// be remembered.
+    /// be remembered; `old` is no current session then either.
     fn accept(&mut self, old: &str) -> Result<()> {
-        if self.retired.len() + self.started.len() > AGENTS {
+        self.sessions.insert(old.to_owned());
+        if self.overflowed || self.retired.len() + self.started.len() > AGENTS {
             return Err(Failure::unsupported(
                 "The chat started too many sub-agents to be cleared.",
             )
             .into());
         }
         self.phase = Phase::AwaitingInit;
-        self.sessions.insert(old.to_owned());
         self.retired.extend(self.started.drain());
         self.calls.clear();
         Ok(())
@@ -251,22 +257,20 @@ impl Connection<'_> {
     /// Accept the reset: withdraw the old identity, hold its claim and end
     /// everything of it: its requests and cards, its agents, its tool calls,
     /// its held frames and a turn the CLI started itself. The turn of the
-    /// command stays open.
+    /// command stays open. Authority goes before the first wait, so that no
+    /// answer to an old card wins meanwhile.
     pub(super) async fn revoke_old_session(&mut self, old: &str) -> Result<()> {
-        self.cleared.accept(old)?;
+        let accepted = self.cleared.accept(old);
         self.native_id = None;
         self.title = None;
         let deadline = control_deadline(hook_label!("claude-attestation"));
         self.attest_by = Some(deadline);
-        self.events.send(ProviderEvent::Resetting).await?;
-        // A reset before any `init` leaves a session nobody claimed yet.
-        self.events.claim_left_session(old, deadline).await?;
         self.events.ledger(|ledger| {
             ledger.verifying();
             ledger.new_generation();
         });
         // Held and unshown requests are refused before anything can place them.
-        self.refuse_asked()?;
+        let refused = self.refuse_asked();
         let cli = self.turns.cli_turn();
         self.turns = attribution::Attribution::default();
         // The command's turn goes on: its message stays known.
@@ -276,6 +280,12 @@ impl Connection<'_> {
         if let Some(turn) = cli {
             self.events.stop_grants(turn);
         }
+        // Also when the reset cannot be followed: the app forgets the old ID.
+        self.events.send(ProviderEvent::Resetting).await?;
+        accepted?;
+        refused?;
+        // A reset before any `init` leaves a session nobody claimed yet.
+        self.events.claim_left_session(old, deadline).await?;
         self.output.end_calls(self.events).await?;
         self.output = events::Events::default();
         self.sweep().await?;
