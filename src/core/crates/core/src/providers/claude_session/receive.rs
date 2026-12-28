@@ -128,7 +128,7 @@ impl<'a> Connection<'a> {
 
     /// A record of the open turn: what it shows, and whether Claude took the
     /// text as a command it does not run.
-    async fn turn_record(&mut self, frame: &Value) -> Result<()> {
+    async fn turn_record(&mut self, frame: &Checked) -> Result<()> {
         let turn = self.turn.as_mut().expect("open turn");
         if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
             && let Some(failure) = frame.as_object().and_then(|record| {

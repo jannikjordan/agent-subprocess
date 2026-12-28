@@ -87,6 +87,11 @@ impl Checked {
         self.kind
     }
 
+    /// A record of a sub-agent: it never answers for the main agent.
+    pub(super) fn child(&self) -> bool {
+        self.kind == Kind::Child
+    }
+
     pub(super) fn own(&self) -> bool {
         self.own
     }

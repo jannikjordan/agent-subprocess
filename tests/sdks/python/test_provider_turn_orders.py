@@ -307,6 +307,17 @@ class CheckedFrameTest(turns.ProviderTurnCase):
             await self.close(session, events)
 
     @needs_debug_core
+    async def test_text_of_a_child_named_only_by_its_agent_is_not_the_answer(self):
+        script = self.script(
+            user("Second"), INIT, said("child", agent_id="task-9"), ended("mine", 2, user_message_uuid=MINE),
+        )
+        async with self.opened(script) as session:
+            events = await self.second(session)
+            [(_, texts, finished)] = await self.turns(events)
+            self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
     async def test_a_named_answer_only_in_the_result_is_shown_after_a_cli_turn(self):
         script = self.script(
             user("Second"), *notified(), INIT, said("heard"), ended("heard", 2, **origin()),
