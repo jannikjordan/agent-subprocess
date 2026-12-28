@@ -44,7 +44,9 @@ def origin(run=RUN):
     return {"origin": {"kind": "task-notification", "producer": "session-task", "runId": run}}
 
 
-class ProviderTurnTest(sessions.NativeSessionCase):
+class ProviderTurnCase(sessions.NativeSessionCase):
+    """A chat whose first turn starts a background agent, and how to read its turns."""
+
     def script(self, *steps):
         return claude_scenario(
             self.workspace, "manual", user("First", "default"), native("claude.system_init"), *started(run_id=RUN),
@@ -89,6 +91,16 @@ class ProviderTurnTest(sessions.NativeSessionCase):
         await self.accepted(session.close())
         await self.terminal(events, "closed", error=None)
 
+    async def first_turn(self, session, events):
+        await self.accepted(session.send("First"))
+        [(first, texts, _)] = await self.turns(events)
+        self.assertEqual(texts, ["waits"])
+        return first
+
+    def whose(self, finished):
+        return [(start.command_id is None, texts, end.outcome) for start, texts, end in finished]
+
+class ProviderTurnTest(ProviderTurnCase):
     @needs_debug_core
     async def test_an_extra_turn_never_closes_the_users_turn(self):
         async with self.opened(self.c5()) as session:
@@ -103,15 +115,6 @@ class ProviderTurnTest(sessions.NativeSessionCase):
             self.assertIsNotNone(mine[0].command_id)
             self.assertEqual((mine[1], mine[2].outcome, mine[2].follows_turn_id), (["second"], "completed", None))
             await self.close(session, events)
-
-    async def first_turn(self, session, events):
-        await self.accepted(session.send("First"))
-        [(first, texts, _)] = await self.turns(events)
-        self.assertEqual(texts, ["waits"])
-        return first
-
-    def whose(self, finished):
-        return [(start.command_id is None, texts, end.outcome) for start, texts, end in finished]
 
     @needs_debug_core
     async def test_frames_before_the_message_is_named_are_an_answer_of_their_own(self):
@@ -148,7 +151,7 @@ class ProviderTurnTest(sessions.NativeSessionCase):
             user("Second"), native("claude.system_init"), said("whose"), ended("whose", 2),
             claude_control("interrupt", "unassigned-2"),
             native("claude.control_success", response={"request_id": "unassigned-2"}),
-            user("Third"), native("claude.system_init"), said("third", user_message_uuid=MINE),
+            ended("", 9, user_message_uuid=MINE), user("Third"), native("claude.system_init"), said("third", user_message_uuid=MINE),
             ended("third", 3, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
@@ -264,7 +267,7 @@ class ProviderTurnTest(sessions.NativeSessionCase):
         refusal = "/compact isn't available in this environment."
         script = self.script(
             user("/compact"), native("claude.system_init"), native("claude.command_refused"),
-            ended(refusal, 2, num_turns=0),
+            ended(refusal, 2, num_turns=0, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
             events = session.events()

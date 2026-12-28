@@ -15,7 +15,7 @@ from agent_subprocess import Prompt, RunRequest, RunUsage, _protocol_tables
 from agent_subprocess._operations.requests import SessionOperation
 from agent_subprocess._session_events import SessionResult, public_event
 from agent_subprocess._models import SessionRequest
-from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session
+from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session, _of_provider_turn
 from agent_subprocess._codec.errors import WireError
 
 _HELLO = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT},
@@ -72,6 +72,15 @@ class SessionWireTest(unittest.TestCase):
                 else:
                     decoder.accept(frame)
 
+    def test_provider_turn_members_need_the_negotiated_feature(self):
+        carries = (("turn_started", {"command_id": None}), ("turn_finished", {"follows_turn_id": None}),
+                   ("turn_finished", {"error": {"reason": "answer_unassigned"}}))
+        for kind, data in carries:
+            with self.subTest(kind=kind, data=data):
+                self.assertTrue(_of_provider_turn(kind, data))
+        for kind, data in (("turn_started", {"command_id": "c1"}), ("turn_finished", {"error": None})):
+            self.assertFalse(_of_provider_turn(kind, data))
+
     def finish(self, **members):
         decoder = SessionFrames("s1", "claude")
         hello = json.loads(_HELLO)
@@ -95,6 +104,15 @@ class SessionWireTest(unittest.TestCase):
         older = object.__new__(SessionResult)
         older.__setstate__([getattr(result, name.name) for name in fields(result)][:-1])
         self.assertEqual(older, replace(result, auth_source=None))
+
+    def test_turn_events_restore_an_older_pickle(self):
+        event = public_event({"kind": "turn_finished", "session_ref": "s1", "provider": "claude", "sequence": 1,
+                              "turn_id": "t1", "data": {"outcome": "completed", "error": None,
+                                                        "follows_turn_id": "t0"}})
+        self.assertEqual(pickle.loads(pickle.dumps(event)), event)
+        older = object.__new__(type(event))
+        older.__setstate__(event.__getstate__()[:-1])
+        self.assertEqual(older, replace(event, follows_turn_id=None))
 
     def test_run_output_error_is_invalid_in_a_session(self):
         decoder = SessionFrames("s1", "claude")
