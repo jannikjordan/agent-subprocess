@@ -138,9 +138,14 @@ impl<'a> Connection<'a> {
         Ok(replacement)
     }
 
-    /// Hand a new request to the ledger, under the ticket it returns; the next
-    /// sweep shows or refuses it.
-    pub(super) async fn approval(&mut self, frame: Checked, closing: bool) -> Result<Option<u64>> {
+    /// Hand a new request to the ledger; the next sweep shows or refuses it.
+    /// `unclear` says that nobody knows yet whose turn it was asked in.
+    pub(super) async fn approval(
+        &mut self,
+        frame: Checked,
+        closing: bool,
+        unclear: bool,
+    ) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
         // A committed reply on the same ID makes the replacement ambiguous.
         let answered = frame.delivered();
@@ -155,7 +160,7 @@ impl<'a> Connection<'a> {
             !tool.is_empty() && (*tool != "ExitPlanMode" || self.settings.mode == "plan")
         });
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
-            return self.refuse_unsupported(&id, &method).await.map(|()| None);
+            return self.refuse_unsupported(&id, &method).await;
         };
         let tracked = data["agent_id"]
             .as_str()
@@ -166,7 +171,7 @@ impl<'a> Connection<'a> {
             && self.settings.child_requests != ChildRequests::AsBefore
             && tool == "ExitPlanMode"
         {
-            return self.refuse_unsupported(&id, "can_use_tool").await.map(|()| None);
+            return self.refuse_unsupported(&id, "can_use_tool").await;
         }
         // Only a sub-agent the app can tell apart outlives the running turn.
         let apart = tracked.is_some() && self.settings.child_requests != ChildRequests::AsBefore;
@@ -176,7 +181,7 @@ impl<'a> Connection<'a> {
             .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none())
             || self.turns.cli_turn().is_some();
         if self.failed || closing || !(apart || running) {
-            return self.send(codec::deny(&id, None, false)).map(|()| None);
+            return self.send(codec::deny(&id, None, false));
         }
         let asker = tracked.as_deref().map(|agent| Asker {
             agent,
@@ -185,10 +190,14 @@ impl<'a> Connection<'a> {
         let ticket = self
             .events
             .ledger(|ledger| ledger.asked(&id, asker, answered, Instant::now()));
-        let ticket = match ticket {
+        let placed = match ticket {
             Ok(ticket) => {
                 self.asked.insert(ticket, frame);
-                Ok(ticket)
+                // Before the sweep, which can end the unclear part.
+                if unclear {
+                    self.turns.bound.push(ticket);
+                }
+                Ok(())
             }
             Err(failure) => {
                 self.send(codec::deny(&id, None, false))?;
@@ -197,6 +206,6 @@ impl<'a> Connection<'a> {
         };
         // Also after an error: an earlier request of this ID still gets its end.
         self.sweep().await?;
-        Ok(Some(ticket?))
+        Ok(placed?)
     }
 }

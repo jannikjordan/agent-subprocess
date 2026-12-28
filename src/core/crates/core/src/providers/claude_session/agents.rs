@@ -37,14 +37,22 @@ impl Connection<'_> {
     }
 
     /// A sub-agent's record names its parent, from which the ledger takes the
-    /// owner. The main agent's belongs to the turn it works in: the CLI's own,
+    /// owner; a message it names has to be that turn's. The main agent's belongs to the turn it works in: the CLI's own,
     /// which no message names, else the open user turn.
     fn spawns_have_an_owner(&self, frame: &Checked) -> bool {
         if !frame.own() {
             return false;
         }
         if frame.kind() == Kind::Child {
-            return frame["parent_tool_use_id"].is_string() || frame["agent_id"].is_string();
+            let by_call = frame["parent_tool_use_id"].as_str();
+            let by_agent = frame["agent_id"].as_str();
+            if codec::prompt_match(frame, "").is_none() {
+                return by_call.is_some() || by_agent.is_some();
+            }
+            let owner = self.events.ledger(|ledger| ledger.owner_of(by_call, by_agent));
+            return owner
+                .and_then(|turn| self.turns.prompt(turn))
+                .is_some_and(|prompt| codec::prompt_match(frame, prompt) == Some(true));
         }
         let prompt = match self.turns.cli_turn() {
             Some(_) => "",

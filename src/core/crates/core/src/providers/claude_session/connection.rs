@@ -36,6 +36,7 @@ impl<'a> Connection<'a> {
         Self {
             app: None,
             deferred: Vec::new(),
+            unidentified: Vec::new(),
             configured_turn: configured::Turn::default(),
             settings,
             events,
@@ -168,7 +169,7 @@ impl<'a> Connection<'a> {
                     return Ok(());
                 }
                 Some("control_request") => {
-                    self.approval(frame, false).await?;
+                    self.approval(frame, false, false).await?;
                 }
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)
@@ -176,6 +177,7 @@ impl<'a> Connection<'a> {
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?;
                     self.publish_inventory(&frame).await?;
+                    self.admit_identified(false).await?;
                 }
                 Some("system") if frame["subtype"] == "status" => {
                     self.observe_status(&frame)?;

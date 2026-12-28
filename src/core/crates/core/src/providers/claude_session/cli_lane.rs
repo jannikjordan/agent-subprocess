@@ -55,7 +55,7 @@ impl Connection<'_> {
             if !shown {
                 return self.refuse(&frame);
             }
-            return Box::pin(self.approval(frame, closing)).await.map(drop);
+            return Box::pin(self.approval(frame, closing, false)).await;
         }
         self.observe_spawns(&frame);
         if !shown || closing {

@@ -1,6 +1,7 @@
 //! What a frame may change, driven through `receive` with a chat's connection.
 
 use super::*;
+use super::checked::Checked;
 use crate::session::ProviderEvent;
 use crate::session::authority::ChildRequests;
 use crate::system::process::ChildInput;
@@ -225,4 +226,107 @@ async fn an_answer_of_the_cli_opens_its_turn_before_the_finished_turn_is_out() {
     let started = std::iter::from_fn(|| received.try_recv().ok())
         .any(|event| matches!(event, ProviderEvent::CliStarted(..)));
     assert!(started);
+}
+
+/// The hold runs out in the very sweep that registers the request.
+#[tokio::test(start_paused = true)]
+async fn a_hold_that_expires_while_a_policy_decides_withdraws_that_grant_too() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    events.set_test_policy("auto_approve");
+    events.ledger(|ledger| ledger.verified());
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    connection.receive(background("task_started"), false).await.unwrap();
+    connection.receive(background("task_notification"), false).await.unwrap();
+    let said = json!({"type":"assistant", "session_id":ID, "uuid":"said",
+        "message":{"model":"claude-haiku-5-5", "content":[{"type":"text", "text":"heard"}]}});
+    connection.receive(said, false).await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    // Not through `receive`, whose own sweep would run the hold out first.
+    let asked = Checked::of(question("ask"), Some(ID), &Default::default(), false).unwrap();
+    connection.act(asked, false).await.unwrap();
+    assert!(connection.turns.cli_turn().is_some());
+    let granted = std::iter::from_fn(|| received.try_recv().ok())
+        .any(|event| matches!(event, ProviderEvent::Approval(_)));
+    assert!(!granted);
+}
+
+#[tokio::test]
+async fn a_childs_marks_must_name_the_turn_of_its_parent() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    connection.turns.sent(1, "prompt-1");
+    connection.receive(spawn("parent", json!({})), false).await.unwrap();
+    // The next message: the agent of the first turn runs on.
+    connection.turns.sent(2, "prompt-2");
+    connection.turn.as_mut().unwrap().id = 2;
+    connection.turn.as_mut().unwrap().prompt_id = "prompt-2".into();
+    events.ledger(|ledger| ledger.turn_opened(2));
+    for (call, mark) in [("current", "prompt-2"), ("unknown", "prompt-0"), ("own", "prompt-1")] {
+        let child = json!({"parent_tool_use_id":"parent", "user_message_uuid":mark});
+        connection.receive(spawn(call, child), false).await.unwrap();
+    }
+    let unmarked = json!({"parent_tool_use_id":"parent"});
+    connection.receive(spawn("unmarked", unmarked), false).await.unwrap();
+    let known = ["current", "unknown", "own", "unmarked"]
+        .map(|call| events.ledger(|ledger| ledger.has_call(call)));
+    assert_eq!(known, [false, false, true, true]);
+}
+
+fn init() -> Value {
+    json!({"type":"system", "subtype":"init", "session_id":ID, "cwd":"",
+        "model":"claude-haiku-5-5", "permissionMode":"default"})
+}
+
+fn cards(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> usize {
+    std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|event| matches!(event, ProviderEvent::Approval(_)))
+        .count()
+}
+
+/// A marked request counts only once the session is known to be the marked one.
+#[tokio::test]
+async fn a_marked_request_before_the_session_is_known_waits_for_it() {
+    for (mark, shown) in [(ID, 1), ("another", 0)] {
+        let settings = chat();
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        events.ledger(|ledger| ledger.verified());
+        let (mut connection, _peer) = open(&settings, &events, &store);
+        connection.native_id = None;
+        let mut marked = question("ask");
+        marked["session_id"] = json!(mark);
+        connection.receive(marked, false).await.unwrap();
+        assert_eq!(cards(&mut received), 0, "{mark}");
+        // A CLI that waits for this answer before `init` is ended in time.
+        assert!(connection.attest_by.is_some());
+        connection.receive(init(), false).await.unwrap();
+        connection.verification = None;
+        events.ledger(|ledger| ledger.verified());
+        connection.sweep().await.unwrap();
+        assert_eq!(cards(&mut received), shown, "{mark}");
+    }
+}
+
+#[tokio::test]
+async fn an_unmarked_request_before_init_is_shown_and_outlives_an_older_marked_one() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    events.ledger(|ledger| ledger.verified());
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    connection.native_id = None;
+    let mut marked = question("ask");
+    marked["session_id"] = json!(ID);
+    connection.receive(marked, false).await.unwrap();
+    connection.receive(question("ask"), false).await.unwrap();
+    let ticket = ticket(&mut received);
+    connection.receive(init(), false).await.unwrap();
+    assert_eq!(cards(&mut received), 0, "the older request is not replayed");
+    connection.verification = None;
+    events.ledger(|ledger| ledger.verified());
+    assert!(events.ledger(|ledger| ledger.verdict(ticket, Instant::now())));
 }

@@ -63,6 +63,8 @@ pub(super) struct Attribution {
     pub(super) fresh: bool,
     /// The user turn behind each background record.
     causes: BTreeMap<String, Option<u64>>,
+    /// The ID of each user turn's message.
+    prompts: BTreeMap<u64, String>,
     /// Requests decided at once while their part was unclear: if it becomes a
     /// turn of the CLI's own, their grants are withdrawn.
     pub(super) bound: Vec<u64>,
@@ -95,6 +97,18 @@ impl Attribution {
             Lane::Cli(cli) => Some(cli.turn),
             _ => None,
         }
+    }
+
+    /// The message of a user turn was written.
+    pub(super) fn sent(&mut self, turn: u64, prompt: &str) {
+        if self.prompts.len() >= CAUSES {
+            self.prompts.pop_first();
+        }
+        self.prompts.insert(turn, prompt.to_owned());
+    }
+
+    pub(super) fn prompt(&self, turn: u64) -> Option<&str> {
+        self.prompts.get(&turn).map(String::as_str)
     }
 
     pub(super) fn init(&mut self) {

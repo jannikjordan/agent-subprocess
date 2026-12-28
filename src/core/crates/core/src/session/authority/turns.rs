@@ -48,6 +48,16 @@ impl Ledger {
         self.main_turn.take_if(|main| *main == turn);
     }
 
+    /// The one turn that the parent of a sub-agent's record is proven to be of.
+    pub fn owner_of(&self, by_call: Option<&str>, by_agent: Option<&str>) -> Option<u64> {
+        let call = by_call.and_then(|id| self.calls.get(id)?.proof);
+        let run = by_agent.and_then(|agent| {
+            let agent = self.agents.get(agent)?;
+            agent.runs.get(agent.open.as_ref()?)?.proof
+        });
+        one(join(call, run))
+    }
+
     /// A Claude call that starts or resumes a sub-agent. A call without any
     /// sender is the main agent's.
     pub fn call(&mut self, id: &str, by_call: Option<&str>, by_agent: Option<&str>) {

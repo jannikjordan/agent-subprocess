@@ -138,8 +138,7 @@ impl Connection<'_> {
     /// Decide a question now, bound to the unclear part it came in.
     async fn decide_bound(&mut self, frame: Checked, closing: bool) -> Result<Option<Checked>> {
         // Boxed: a replayed frame can come back here.
-        let ticket = Box::pin(self.approval(frame, closing)).await?;
-        self.turns.bound.extend(ticket);
+        Box::pin(self.approval(frame, closing, true)).await?;
         Ok(None)
     }
 
