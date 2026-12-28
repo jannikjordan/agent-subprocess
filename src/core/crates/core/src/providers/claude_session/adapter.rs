@@ -20,6 +20,7 @@ impl Adapter for Claude {
         let settings = Settings {
             configured: self.policy.clone(),
             child_requests: request.child_requests,
+            provider_turns: request.provider_turns,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
             environment: request.environment.clone(),

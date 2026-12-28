@@ -171,7 +171,7 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - A reused ID is a frame error.
   - The next new ID after the limit is rejected with `command_limit` and the session
     ends `failed` with the same code.
-- Turns run one at a time.
+- Turns of the app run one at a time. A turn the CLI starts by itself can run beside one ([below](#turns-the-cli-starts-by-itself)).
   - An accepted `send` yields `turn_started` with the core's `turn_id` and the command's
     ID; every event of the turn carries the `turn_id`, and `turn_finished` closes it
     exactly once with `completed`, `interrupted`, `failed` (with an error) or
@@ -210,3 +210,27 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 - Values such as `approval_mode`, `decision` and `next_mode` are open
   identifiers in commands: the SDK forwards them unchanged and the core
   decides. In core frames every enumeration is closed.
+
+## Turns the CLI starts by itself
+
+After a background agent or shell task ended, Claude can answer on its own, also while a message waits for its answer. A Codex child's result does not wake its parent.
+
+- A core that shows such turns lists `provider_turns` in `hello.features`. An SDK then sends `provider_turns: true` in `open_session`. The app sets nothing.
+- `turn_started` of such a turn has `command_id: null`. Its `turn_finished` names in `follows_turn_id` the user turn whose background work caused it, or null when unknown.
+- At most one turn of the app is open. A turn of the CLI stays open beside it until its requests are settled, so more than one can be. `interrupt` and `turn_deadline_seconds` apply to all of them.
+- The core shows at most 16 turns of the CLI whose `turn_finished` is not written yet. Further ones run unseen and their requests are refused.
+- A request inside a turn of the CLI is bound to that turn. An automatic policy grants it only while a turn of the app is open too.
+- A result with the CLI's `task-notification` origin and no message ID never ends a turn of the app.
+- A missing message ID proves nothing. While background work ran or ended since the last result, or the user turn waits for its own `init`, the owner of the main agent's frames is unclear.
+- The core then holds those frames until the CLI names the message or the result names its cause, at most 5 s, 64 frames or 1 MiB. A reply taken before the background work keeps the rest in the user turn.
+- A sub-agent's request is held too when the SDK knows no sub-agent requests. Only approvals under an automatic policy are not held. They are decided at once.
+- If the part of such a decision becomes a turn of the CLI, the grant is withdrawn. A request that reuses an ID withdraws the earlier card at once.
+- At a bound the frames are shown as a turn of their own: an answer that cannot be placed. It ends when the message is named; the user turn then continues.
+- A replay, a sub-agent's result and a record or request of another session change nothing.
+- A result without any sign, when nothing is held, counts once and proves nothing. A result that names the message and whose answer no frame showed brings the answer with it.
+- A result without any sign, after a reply that could not be placed, ends that turn. Without a new `init` within 10 s the core interrupts the CLI.
+- Once the CLI accepted the interrupt and ended the turn of that message, the user turn ends as `failed` with `provider_error` and reason `answer_unassigned`.
+- `send` is refused until then. A refused or unfinished interrupt ends the session.
+- Without `provider_turns` none of this is shown, requests inside such a turn are refused, and the failure carries no reason. The user turn still never ends with another answer.
+- One-turn runs end with their own result. A later turn of the CLI does not fail them.
+- Events of a turn of the CLI can come before the `turn_finished` of the turn before it. Match them by `turn_id`.

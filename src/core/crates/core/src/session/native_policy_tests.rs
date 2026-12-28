@@ -93,6 +93,7 @@ async fn stalled(provider: Provider) {
     }
     let request = OpenSession {
         child_requests: crate::session::authority::ChildRequests::AsBefore,
+        provider_turns: false,
         app_tools: None,
         cwd: cwd.to_str().unwrap().into(),
         executable: Some(vec![

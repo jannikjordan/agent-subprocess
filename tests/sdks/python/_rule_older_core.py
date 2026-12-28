@@ -25,7 +25,7 @@ from agent_subprocess._update import CliUpdateCheck, CliUpdateResult
 
 TEXT = "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH."
 # Cases of one system's recording that the rule covers, on every system the same.
-CASES_PER_SYSTEM = 2394
+CASES_PER_SYSTEM = 2425
 # Run cases of the fake core's handshake section that are refusals, for each
 # system. The fake core must not answer their check, so the real core does.
 _OFF_MACOS = ("run max turns", "run native tools", "run reports")

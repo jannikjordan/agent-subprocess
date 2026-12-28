@@ -624,3 +624,51 @@ fn calls_of_a_run_over_the_edge_limit_are_a_conflict() {
         assert_eq!(shown(&actions, "q"), granted, "{calls} calls");
     }
 }
+
+#[test]
+fn a_turn_of_the_cli_grants_only_what_the_app_answers() {
+    let now = Instant::now();
+    let decided = |mut ledger: Ledger| {
+        ledger.turn_closed(1);
+        let turn = ledger.cli_turn_opened();
+        ledger.asked("main", None, false, now).expect("accepted");
+        (turn, ledger.sweep(now, true))
+    };
+    let (turn, actions) = decided(person());
+    assert!(matches!(actions[..], [Action::Show { turn: shown, .. }] if shown == turn));
+    let (_, actions) = decided(policy());
+    assert_eq!(refusals(&actions), [("main", false)]);
+}
+
+#[test]
+fn a_cli_turn_takes_no_eligibility_from_the_open_user_turn() {
+    let now = Instant::now();
+    let mut ledger = policy();
+    let turn = ledger.cli_turn_opened();
+    ledger.turn_closed(turn);
+    ledger.asked("main", None, false, now).expect("accepted");
+    assert!(shown(&ledger.sweep(now, true), "main"));
+}
+
+#[test]
+fn a_cli_request_ends_with_its_turn_and_needs_the_user_turn_under_a_policy() {
+    let now = Instant::now();
+    for closed in [1, 2] {
+        let mut ledger = policy();
+        assert_eq!(ledger.cli_turn_opened(), 2);
+        let ticket = ledger.asked("main", None, false, now).expect("accepted");
+        assert!(matches!(ledger.sweep(now, true)[..], [Action::Show { turn: 2, .. }]));
+        assert!(ledger.verdict(ticket, now));
+        ledger.turn_closed(closed);
+        assert!(!ledger.verdict(ticket, now), "turn {closed}");
+    }
+}
+
+#[test]
+fn a_spawn_of_a_cli_turn_never_takes_the_user_turns_proof() {
+    let now = Instant::now();
+    let mut ledger = policy();
+    ledger.cli_turn_opened();
+    start(&mut ledger, "agent", "run", "call", now);
+    assert!(!shown(&ask(&mut ledger, "child", "agent", now), "child"));
+}

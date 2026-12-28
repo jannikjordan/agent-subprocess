@@ -1,6 +1,6 @@
 {
   "files": {
-    "src/core/crates/core/src/session/authority.rs": [1127]
+    "src/core/crates/core/src/session/authority.rs": [1090]
   },
   "functions": {
     "actions": [216],
@@ -8,11 +8,10 @@
     "budget": [104],
     "command": [128],
     "dispatch_when_written": [134],
-    "drive": [176, 131],
+    "drive": [175, 131],
     "exchange": [115],
     "handle": [116],
-    "provider_event": [192],
-    "receive": [101],
+    "provider_event": [190],
     "run": [122],
     "run_auth_command": [145],
     "run_open": [144],

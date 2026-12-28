@@ -1,5 +1,6 @@
 //! What a frame of the CLI does to the turn.
 
+use super::checked::{Checked, Kind};
 use super::*;
 
 impl<'a> Connection<'a> {
@@ -17,9 +18,12 @@ impl<'a> Connection<'a> {
         {
             return self.hold(frame);
         }
+        let Some(frame) = self.admit(frame).await? else {
+            return self.finish_turn().await;
+        };
         if self.settings.configured.is_some() {
             if let Some(usage) = configured::UsageAuthority::new(
-                self.attested, self.native_id.as_deref(), self.events, &self.result_ids,
+                self.attested, self.native_id.as_deref(), self.events,
             ) {
                 usage.observe(&mut self.configured_turn, &frame).await?;
             }
@@ -29,7 +33,16 @@ impl<'a> Connection<'a> {
                 return Ok(());
             }
         }
-        if self.tracks_agents() && frame["type"] == "assistant" {
+        self.act(frame, closing).await
+    }
+
+    /// Find whose turn a checked frame is, then apply it there.
+    pub(super) async fn act(&mut self, frame: Checked, closing: bool) -> Result<()> {
+        let Some(frame) = self.attribute(frame, closing).await? else {
+            return self.finish_turn().await;
+        };
+        // After the attribution, which says whose turn a spawning call is.
+        if self.tracks_agents() {
             self.observe_spawns(&frame);
         }
         match frame["type"].as_str() {
@@ -43,33 +56,29 @@ impl<'a> Connection<'a> {
             {
                 self.observe_title(&frame);
             }
-            Some("system")
-                if matches!(
-                    frame["subtype"].as_str(),
-                    Some("task_started" | "task_updated" | "task_notification")
-                ) && self.tracks_agents()
-                    && self.native_id.is_some()
-                    && frame["session_id"].as_str() == self.native_id.as_deref() =>
-            {
-                self.observe_task(&frame).await?;
+            Some("system") if self.is_task_record(&frame) => self.task_record(&frame).await?,
+            Some("control_request") => {
+                self.approval(frame, closing, false).await?;
             }
-            Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
                 self.events.ledger(|ledger| ledger.cancelled(id, None));
                 // Also a card the ledger already took back.
                 self.withdraw(id).await?;
+                self.drop_held(Some(id));
             }
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
                 let deadline = self
                     .attest_by
                     .unwrap_or_else(|| control_deadline(hook_label!("claude-attestation")));
+                self.turns.init();
                 self.observe_init(&frame, deadline)?;
                 self.publish_inventory(&frame).await?;
             }
             Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
                 self.observe_status(&frame)?;
             }
+            Some("control_response") if self.unassigned_settled(&frame).await? => {}
             Some("control_response") => {
                 if let Some(turn) = &mut self.turn
                     && turn.interrupt.is_some()
@@ -85,18 +94,9 @@ impl<'a> Connection<'a> {
                     turn.interrupt_ack = true;
                 }
             }
-            Some("result")
-                if self.app.is_none()
-                    && (frame["session_id"].as_str() == self.native_id.as_deref()
-                        && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id))
-                        || self.settings.configured.is_none()
-                            && frame.as_object().is_some_and(|result| !crate::run::run_usage::claude_invocation(result))) => {}
+            Some("result") if frame.kind() == Kind::Repeat => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
-            Some("result")
-                if self.turn.as_ref().is_some_and(|turn| {
-                    turn.outcome.is_none()
-                        && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
-                }) => self.end_turn(&frame, closing).await?,
+            Some("result") if self.settles_turn(&frame) => self.end_turn(&frame, closing).await?,
             _ if !closing && !self.failed && self.is_turn_record(&frame) => {
                 self.turn_record(&frame).await?;
             }
@@ -128,7 +128,7 @@ impl<'a> Connection<'a> {
 
     /// A record of the open turn: what it shows, and whether Claude took the
     /// text as a command it does not run.
-    async fn turn_record(&mut self, frame: &Value) -> Result<()> {
+    async fn turn_record(&mut self, frame: &Checked) -> Result<()> {
         let turn = self.turn.as_mut().expect("open turn");
         if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
             && let Some(failure) = frame.as_object().and_then(|record| {
@@ -141,11 +141,13 @@ impl<'a> Connection<'a> {
             self.events.send(ProviderEvent::TurnFailure(turn.id, failure)).await?;
         }
         let answers = !turn.refused;
-        self.output.receive(self.events, turn.id, &turn.prompt_id, frame, answers).await
+        turn.answered |=
+            self.output.receive(self.events, turn.id, &turn.prompt_id, frame, answers).await?;
+        Ok(())
     }
 
     /// The result of the open turn decides its outcome and usage.
-    async fn end_turn(&mut self, frame: &Value, closing: bool) -> Result<()> {
+    async fn end_turn(&mut self, frame: &Checked, closing: bool) -> Result<()> {
         self.attest_by = None;
         if self
             .native_id
@@ -154,9 +156,7 @@ impl<'a> Connection<'a> {
         {
             return Err(codec::invalid().into());
         }
-        if self.app.is_none() && let Ok(id) = codec::id(&frame["uuid"]) {
-            self.result_ids.insert(id.to_owned());
-        }
+        self.consume(frame);
         if self.settings.configured.is_some() && frame["is_error"] == true
             && let Some(failure) = result_failure(frame)
         {

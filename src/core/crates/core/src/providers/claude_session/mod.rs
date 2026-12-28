@@ -4,6 +4,10 @@ mod adapter;
 mod agents;
 pub(crate) mod app_tools;
 mod approvals;
+mod attribution;
+mod checked;
+#[cfg(all(test, unix))]
+mod checked_tests;
 pub(crate) mod codec;
 mod command;
 pub(crate) mod configured;
@@ -18,6 +22,9 @@ pub(crate) mod guarded;
 mod handoff;
 pub(crate) mod images;
 mod prompt;
+mod provider_turns;
+mod cli_lane;
+mod turn_results;
 mod receive;
 mod replay;
 mod title;
@@ -165,6 +172,8 @@ const WRITE_QUEUE: usize = 2 * CONTROL_QUEUE;
 struct Settings {
     configured: Option<configured::Policy>,
     child_requests: ChildRequests,
+    /// The SDK accepts turns the CLI starts by itself.
+    provider_turns: bool,
     cwd: String,
     selection: ModelSelection,
     environment: Vec<(OsString, OsString)>,
@@ -206,6 +215,8 @@ struct Turn {
     initialized: bool,
     /// Claude refused the text as a command, so no answer is shown.
     refused: bool,
+    /// Text of an answer reached the app.
+    answered: bool,
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -235,6 +246,7 @@ struct Connection<'a> {
     rename_notice_ids: HashSet<String>,
     effort: Option<String>,
     turn: Option<Turn>,
+    turns: attribution::Attribution,
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,
     output: events::Events,
@@ -255,6 +267,7 @@ async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
     let settings = Settings {
         configured: None,
         child_requests: ChildRequests::Detached,
+        provider_turns: false,
         cwd: String::new(),
         selection: ModelSelection {
             model: None,
@@ -309,6 +322,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
     let settings = Settings {
         configured: None,
         child_requests: ChildRequests::AsBefore,
+        provider_turns: false,
         cwd: String::new(),
         selection: ModelSelection {
             model: None,

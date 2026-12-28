@@ -1,10 +1,12 @@
 //! The session driver: its state and its loops.
 
 use super::*;
+use std::collections::VecDeque;
 
 pub(super) struct Turn {
     pub(super) id: u64,
-    pub(super) terminal: OwnedSemaphorePermit,
+    /// The place for its end. None is a turn the app does not see.
+    pub(super) terminal: Option<OwnedSemaphorePermit>,
     pub(super) deadline: Option<Instant>,
     pub(super) end: Option<(&'static str, Option<Failure>)>,
     pub(super) provider_failure: Option<Failure>,
@@ -12,6 +14,24 @@ pub(super) struct Turn {
     pub(super) turn_failure: Option<Failure>,
     pub(super) usage_summary: Option<crate::run::run_usage::RunUsage>,
     pub(super) next_mode: Option<&'static str>,
+    /// On a turn of the CLI's own: the user turn that caused it.
+    pub(super) follows: Option<u64>,
+}
+
+impl Turn {
+    pub(super) fn new(id: u64, terminal: Option<OwnedSemaphorePermit>, deadline: Option<Instant>) -> Self {
+        Self {
+            id,
+            terminal,
+            deadline,
+            end: None,
+            provider_failure: None,
+            turn_failure: None,
+            usage_summary: None,
+            next_mode: None,
+            follows: None,
+        }
+    }
 }
 
 pub(super) struct Interrupt {
@@ -49,6 +69,8 @@ pub(super) struct Session<'a> {
     pub(super) permission_modes: &'static [&'static str],
     pub(super) mode_changes_after: Option<u64>,
     pub(super) turn: Option<Turn>,
+    /// Turns of the CLI's own whose end is not out yet, the oldest first.
+    pub(super) cli: VecDeque<Turn>,
     pub(super) turn_count: u64,
     pub(super) interrupt: Option<Interrupt>,
     /// Whether a sub-agent ran at the last read under the gate.
@@ -108,6 +130,7 @@ impl<'a> Session<'a> {
             permission_modes: transport.permission_modes,
             mode_changes_after: None,
             turn: None,
+            cli: VecDeque::new(),
             turn_count: 0,
             interrupt: None,
             agents_running: false,
@@ -169,7 +192,7 @@ impl<'a> Session<'a> {
             if self.staged_provider_event.is_some() {
                 continue;
             }
-            let turn = self.turn.as_ref().and_then(|turn| turn.deadline);
+            let turn = self.turn_deadline();
             let interrupt = self.interrupt.as_ref().map(|pending| pending.deadline);
             let startup_reply = self.startup_controls.values().copied().min();
             let approval = self
@@ -297,7 +320,7 @@ impl<'a> Session<'a> {
             if interrupt_close_on_stop && stop.is_set() {
                 return outcome.and(Err(cancelled()));
             }
-            let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
+            let eof = !self.any_turn() || self.interrupt_ack || Instant::now() >= close_input_by;
             let polled = self.pump(events, close, eof);
             // The first drain pump settles acknowledgements already published under the gate.
             if let Some((command, _)) = self.pending_title.take() {
@@ -311,7 +334,7 @@ impl<'a> Session<'a> {
             if events.is_closed() && events.is_empty() {
                 break;
             }
-            if self.turn.as_ref().is_some_and(|turn| turn.end.is_none()) && self.interrupt.is_none()
+            if self.turns().any(|turn| turn.end.is_none()) && self.interrupt.is_none()
             {
                 self.interrupt(None)?;
                 continue;
@@ -357,7 +380,7 @@ impl<'a> Session<'a> {
         !self.closing
             && self.startup.is_none()
             && if self.pending_mode.is_some() {
-                self.approvals.is_empty() && !self.agents_running && self.interrupt.is_none()
+                self.approvals.is_empty() && !self.agents_running && self.cli.is_empty() && self.interrupt.is_none()
             } else {
                 (self.pending_send.is_some()
                     // A new turn waits until a stop has reached every sub-agent.
@@ -429,7 +452,7 @@ impl<'a> Session<'a> {
         }
         // A mode change restarts the CLI, so running sub-agents stop first.
         if self.pending_mode.is_some()
-            && self.agents_running
+            && (self.agents_running || !self.cli.is_empty())
             && self.interrupt.is_none()
             && !self.closing
         {
@@ -437,7 +460,7 @@ impl<'a> Session<'a> {
         }
         if self.interrupt.is_some() {
             state.revoke_agents();
-            if self.turn.is_none() && !self.agents_running {
+            if !self.any_turn() && !self.agents_running {
                 self.resolve_interrupt(None);
                 self.reset_idle();
             }
@@ -464,14 +487,15 @@ impl<'a> Session<'a> {
             if let Some(interrupt) = self.interrupt.as_mut().filter(|interrupt| !interrupt.sent) {
                 let turn = self.turn.as_ref().map(|turn| turn.id);
                 permit.send(Control::Interrupt(turn.unwrap_or(self.turn_count)));
-                if let Some(turn) = turn.filter(|_| self.request.app_tools.is_none()) {
+                let cli = self.cli.iter().map(|turn| turn.id);
+                for turn in turn.filter(|_| self.request.app_tools.is_none()).into_iter().chain(cli) {
                     state.stop_grants(turn);
                 }
                 interrupt.sent = true;
             } else if self.closing
                 // Configured Codex needs the drain's verdict deadline before Close.
                 && (!self.mode.configured_codex() || state.draining)
-                && (eof || self.turn.is_none() || self.interrupt_ack)
+                && (eof || !self.any_turn() || self.interrupt_ack)
                 && !self.input_closing
             {
                 permit.send(Control::Close);

@@ -208,6 +208,13 @@ class ProtocolTablesTest(unittest.TestCase):
             with self.subTest(node=node), self.assertRaises(ValueError):
                 rules.check_schemas(lambda name: node if name == "hello" else common, ["hello"])
 
+    def test_a_constraint_beside_a_reference_is_checked_with_the_referred_node(self):
+        rules = generator.frames_writer.schema_rules
+        common = deepcopy(generator.load("common"))
+        common["$defs"]["run_usage"]["properties"]["turns"]["exclusiveMinimum"] = 0
+        with self.assertRaisesRegex(ValueError, "exclusiveMinimum"):
+            rules.check_schemas(lambda _: common, ["common"])
+
     def test_a_new_operation_needs_a_schema_change_only(self):
         finished = deepcopy(generator.load("finished"))
         for branch in finished["oneOf"]:

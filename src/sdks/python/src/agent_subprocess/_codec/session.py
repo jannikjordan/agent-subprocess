@@ -26,6 +26,7 @@ _ID = _matches(_RUN_ID)
 _IDENTIFIER = _matches(re.compile(tables.IDENTIFIER_PATTERN))
 # Sent with every session the core lists it for; the app sets nothing.
 AGENT_APPROVALS_FEATURE = "agent_approvals"
+PROVIDER_TURNS_FEATURE = "provider_turns"
 
 
 @dataclass(frozen=True)
@@ -229,6 +230,14 @@ def _validate_event(frame: dict[str, Any]) -> None:
         data["exit_code"] = int(data["exit_code"])
 
 
+def _of_provider_turn(kind: str, data: dict[str, Any]) -> bool:
+    """Whether an event carries what only a session with provider turns may get."""
+    if kind == "turn_started":
+        return data["command_id"] is None
+    error = data.get("error") if kind == "turn_finished" else None
+    return "follows_turn_id" in data or error is not None and error.get("reason") == "answer_unassigned"
+
+
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
@@ -240,6 +249,7 @@ class SessionFrames:
         self._greeted = False
         self._finished = False
         self._agent_approvals = False
+        self._provider_turns = False
         self._sequence = 0
         self.credited = False
         self.barrier: dict[str, Any] | None = None
@@ -278,10 +288,13 @@ class SessionFrames:
         if kind == "hello":
             hello = _decode_hello(frame)
             self._agent_approvals = AGENT_APPROVALS_FEATURE in hello.features
+            self._provider_turns = PROVIDER_TURNS_FEATURE in hello.features
             self._greeted = True
             return hello
         if kind == "session_event" and "agent_id" in frame["data"] and not self._agent_approvals:
             raise _bad_frame("The core sent an unsolicited agent ID.")
+        if kind == "session_event" and not self._provider_turns and _of_provider_turn(frame["kind"], frame["data"]):
+            raise _bad_frame("The core sent an unsolicited provider turn.")
         if (kind == "session_event" and frame["kind"] == "tool_call" and "server" in frame["data"]
                 and not self._app_tools_multi_server):
             raise _bad_frame("The core sent an unsolicited app server name.")

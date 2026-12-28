@@ -5,7 +5,7 @@ Send turns, read events and answer approval requests.
 ## Turns and approvals
 
 - Use one `events()` iterator for the entire session.
-- Wait for `TurnFinished` before sending the next message.
+- Wait for your turn's `TurnFinished` before sending the next message.
 - Use `TurnStarted.command_id` and `turn_id` to associate updates with an accepted send.
 - The answer can include deltas followed by a snapshot of the completed message.
 - Tool, plan and usage updates depend on what the provider reports.
@@ -44,6 +44,15 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - Only the main agent can leave plan mode. A sub-agent's request to do so is refused with a notice.
 - A Claude agent without a start record, such as a workflow agent, asks like the main agent, without `agent_id`.
 - When a request ends, what an automatic policy may grant and what a stop covers: [sub-agent requests](../protocol/approvals.md#sub-agent-requests).
+
+### Turns Claude starts by itself
+
+After a background agent or shell command ended, Claude can write a new answer without a message from you.
+
+- `TurnStarted.command_id` is `None` for such a turn. Match `TurnFinished` by `turn_id`, not by order.
+- `TurnFinished.follows_turn_id` names the turn whose background work caused it, so the answer can sit under its question. It can be `None`.
+- Your own turn may run at the same time, and its events come in between.
+- When the CLI does not say whose answer it is, you see it as a turn of its own. If it never says, your turn fails with reason `answer_unassigned`: the text is on the screen but not marked as the answer.
 
 ### Command receipts
 

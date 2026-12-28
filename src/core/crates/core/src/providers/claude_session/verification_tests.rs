@@ -15,6 +15,7 @@ fn settings() -> Settings {
     let environment = crate::system::platform::Environment::default();
     Settings {
         child_requests: ChildRequests::AsBefore,
+        provider_turns: false,
         configured: Some(configured::Policy::new(
             None,
             Arc::new(Screen::new(
@@ -375,6 +376,7 @@ async fn writer_verification_orders_tool_use_and_results_and_discards_on_failure
                 pending_usage: None,
                 initialized: false,
                 refused: false,
+                answered: false,
             });
             if existing_call {
                 connection.receive(tool_use(), false).await.unwrap();
@@ -620,6 +622,7 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
                 pending_usage: None,
                 initialized: false,
                 refused: false,
+                answered: false,
             });
             connection.configured_turn.prompt = Some("prompt-1".into());
             let release = pending_verification(&mut connection);
@@ -756,6 +759,7 @@ async fn session_turn_usage_preserves_legacy_usage_before_writer_verification() 
             pending_usage: None,
             initialized: false,
             refused: false,
+            answered: false,
         });
         let release = pending_verification(&mut connection);
         let usage = json!({"input_tokens":11, "cache_read_input_tokens":9, "output_tokens":2});
@@ -811,6 +815,7 @@ async fn refused_after(
         pending_usage: None,
         initialized: false,
         refused: false,
+        answered: false,
     });
     events.ledger(|ledger| ledger.verifying());
     let _release = pending_verification(&mut connection);
@@ -905,6 +910,7 @@ async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
         pending_usage: None,
         initialized: false,
         refused: false,
+        answered: false,
     });
     events.ledger(|ledger| ledger.verifying());
     let _release = pending_verification(&mut connection);

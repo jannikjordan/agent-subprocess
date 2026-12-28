@@ -1,5 +1,6 @@
 //! The control requests that become approvals, or are refused without asking.
 
+use super::checked::Checked;
 use super::*;
 
 impl<'a> Connection<'a> {
@@ -27,6 +28,7 @@ impl<'a> Connection<'a> {
 
     /// Answer every request that got neither a card nor an answer yet.
     pub(super) fn refuse_asked(&mut self) {
+        self.drop_held(None);
         for frame in std::mem::take(&mut self.asked).into_values() {
             if let Some(id) = frame["request_id"].as_str() {
                 // A closed pipe leaves nothing to answer.
@@ -36,7 +38,9 @@ impl<'a> Connection<'a> {
     }
 
     async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
-        if approval.request.preview["kind"] == "plan_exit" && self.can_reopen().is_none() {
+        // A turn of the CLI's own cannot be followed by another mode.
+        let own = self.turns.cli_turn() == Some(approval.request.key.turn);
+        if approval.request.preview["kind"] == "plan_exit" && (own || self.can_reopen().is_none()) {
             approval.request.preview["decisions"] = json!(["deny"]);
         }
         if self.attested
@@ -123,17 +127,29 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    /// Check a new request and hand it to the ledger; the next sweep shows or
-    /// refuses it.
-    pub(super) async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
-        let id = codec::id(&frame["request_id"])?.to_owned();
+    /// The CLI uses this ID anew: no earlier request of it may be answered.
+    pub(super) async fn retire_request(&mut self, id: &str) -> Result<Replacement> {
         let replacement = self
             .events
-            .replace_request(self.settings.generation, &id)
+            .replace_request(self.settings.generation, id)
             .await?;
-        self.pending.remove(&id);
-        // Before any refusal below: no earlier request of this ID is left.
-        self.events.ledger(|ledger| ledger.dropped(&id));
+        self.pending.remove(id);
+        self.events.ledger(|ledger| ledger.dropped(id));
+        Ok(replacement)
+    }
+
+    /// Hand a new request to the ledger; the next sweep shows or refuses it.
+    /// `unclear` says that nobody knows yet whose turn it was asked in.
+    pub(super) async fn approval(
+        &mut self,
+        frame: Checked,
+        closing: bool,
+        unclear: bool,
+    ) -> Result<()> {
+        let id = codec::id(&frame["request_id"])?.to_owned();
+        // A committed reply on the same ID makes the replacement ambiguous.
+        let answered = frame.delivered();
+        let mut frame = frame.into_frame();
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
@@ -162,7 +178,8 @@ impl<'a> Connection<'a> {
         let running = self
             .turn
             .as_ref()
-            .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none());
+            .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none())
+            || self.turns.cli_turn().is_some();
         if self.failed || closing || !(apart || running) {
             return self.send(codec::deny(&id, None, false));
         }
@@ -170,14 +187,16 @@ impl<'a> Connection<'a> {
             agent,
             execution: None,
         });
-        // A committed reply on the same ID makes the replacement ambiguous.
-        let answered = replacement == Replacement::Delivered;
         let ticket = self
             .events
             .ledger(|ledger| ledger.asked(&id, asker, answered, Instant::now()));
-        let ticket = match ticket {
+        let placed = match ticket {
             Ok(ticket) => {
                 self.asked.insert(ticket, frame);
+                // Before the sweep, which can end the unclear part.
+                if unclear {
+                    self.turns.bound.push(ticket);
+                }
                 Ok(())
             }
             Err(failure) => {
@@ -187,6 +206,6 @@ impl<'a> Connection<'a> {
         };
         // Also after an error: an earlier request of this ID still gets its end.
         self.sweep().await?;
-        Ok(ticket?)
+        Ok(placed?)
     }
 }

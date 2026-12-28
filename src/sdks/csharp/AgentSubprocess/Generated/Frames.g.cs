@@ -363,11 +363,11 @@ internal static class Frames
                 ["message"] = new(new("is_nonempty_str")),
                 ["tool"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
-                ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid"), Required: false),
+                ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid", "answer_unassigned"), Required: false),
             }, Rules:
             [
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("all")),
-                new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
+                new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "event_backlog_full"))), new Rule("member", "code", new Rule("in", "cancelled")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "unrestricted_ack_required"))), new Rule("member", "code", new Rule("in", "permission_denied")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
@@ -385,11 +385,11 @@ internal static class Frames
             ["message"] = new(new("is_nonempty_str")),
             ["tool"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
-            ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid"), Required: false),
+            ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid", "answer_unassigned"), Required: false),
         }, Rules:
         [
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("all")),
-            new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
+            new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "event_backlog_full"))), new Rule("member", "code", new Rule("in", "cancelled")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "unrestricted_ack_required"))), new Rule("member", "code", new Rule("in", "permission_denied")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
@@ -682,7 +682,7 @@ internal static class Frames
         }),
         ["turn_started"] = new Table(new Dictionary<string, Field>
         {
-            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
+            ["command_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}"))),
         }),
         ["answer_delta"] = new Table(new Dictionary<string, Field>
         {
@@ -851,11 +851,11 @@ internal static class Frames
                 ["message"] = new(new("is_nonempty_str")),
                 ["tool"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
-                ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid"), Required: false),
+                ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid", "answer_unassigned"), Required: false),
             }, Rules:
             [
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("all")),
-                new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
+                new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "event_backlog_full"))), new Rule("member", "code", new Rule("in", "cancelled")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "unrestricted_ack_required"))), new Rule("member", "code", new Rule("in", "permission_denied")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
@@ -871,11 +871,11 @@ internal static class Frames
             ["message"] = new(new("is_nonempty_str")),
             ["tool"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
-            ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid"), Required: false),
+            ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid", "answer_unassigned"), Required: false),
         }, Rules:
         [
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("all")),
-            new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
+            new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "event_backlog_full"))), new Rule("member", "code", new Rule("in", "cancelled")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "unrestricted_ack_required"))), new Rule("member", "code", new Rule("in", "permission_denied")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
@@ -903,11 +903,11 @@ internal static class Frames
                 ["message"] = new(new("is_nonempty_str")),
                 ["tool"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
-                ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid"), Required: false),
+                ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid", "answer_unassigned"), Required: false),
             }, Rules:
             [
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("all")),
-                new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
+                new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "event_backlog_full"))), new Rule("member", "code", new Rule("in", "cancelled")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "unrestricted_ack_required"))), new Rule("member", "code", new Rule("in", "permission_denied")), new Rule("all")),
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
@@ -915,6 +915,7 @@ internal static class Frames
                 new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
                 new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
             ])),
+            ["follows_turn_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
             ["next_mode"] = new(new("one_of", "ask", "accept_edits"), Required: false),
         }, Rules:
         [
@@ -924,11 +925,11 @@ internal static class Frames
             ["message"] = new(new("is_nonempty_str")),
             ["tool"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
-            ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid"), Required: false),
+            ["reason"] = new(new("one_of", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "request_not_pending", "wrong_kind", "decision_not_offered", "field_not_allowed", "event_backlog_full", "app_server_startup", "app_server_lost", "app_mcp_timeout", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "unrestricted_ack_required", "configured", "invalid", "answer_unassigned"), Required: false),
         }, Rules:
         [
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"))), new Rule("member", "code", new Rule("in", "unsupported_setting")), new Rule("all")),
-            new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
+            new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"))), new Rule("member", "code", new Rule("in", "provider_error")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "event_backlog_full"))), new Rule("member", "code", new Rule("in", "cancelled")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "unrestricted_ack_required"))), new Rule("member", "code", new Rule("in", "permission_denied")), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),

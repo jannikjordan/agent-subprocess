@@ -85,19 +85,22 @@ SPECIAL = {
 
 def check_schemas(load, stems: list[str]) -> None:
     """Check the annotations of every schema, and the constraints of the frame schemas."""
+    from .schema_fields import Walker  # it imports this module
+
     limits = load("common")["x-limits"]
+    resolve = Walker(load).resolve
     for stem in stems:
         tables: list = []
-        _walk(load(stem), stem, limits if stem in FRAME_SCHEMAS else None, tables)
+        _walk(load(stem), stem, limits if stem in FRAME_SCHEMAS else None, tables, resolve)
         if len(tables) != len(set(tables)):
             raise ValueError(f"{stem} names a table twice: {tables}")
 
 
-def _walk(node: object, where: str, limits: dict | None, tables: list) -> None:
+def _walk(node: object, where: str, limits: dict | None, tables: list, resolve) -> None:
     """One node and all below it; `limits` is None where constraints do not count."""
     if isinstance(node, list):
         for index, item in enumerate(node):
-            _walk(item, f"{where}/{index}", limits, tables)
+            _walk(item, f"{where}/{index}", limits, tables, resolve)
     if not isinstance(node, dict):
         return
     for name, value in node.items():
@@ -107,10 +110,13 @@ def _walk(node: object, where: str, limits: dict | None, tables: list) -> None:
     if node.get("x-table") is not None:
         tables.append(node["x-table"])
     if limits is not None:
-        _constraints(node, where, limits)
+        # What stands beside a reference narrows the referred node, so both are checked as one.
+        narrowed = resolve(where.split("/")[0], node)[1] if CONSTRAINTS & node.keys() else node
+        _constraints(narrowed, where, limits)
     for name, value in node.items():
         # An annotation's value is data, except the shape the frame takes instead.
-        _walk(value, f"{where}/{name}", limits if not name.startswith("x-") or name == "x-frame" else None, tables)
+        _walk(value, f"{where}/{name}", limits if not name.startswith("x-") or name == "x-frame" else None,
+              tables, resolve)
 
 
 def _constraints(node: dict, where: str, limits: dict) -> None:

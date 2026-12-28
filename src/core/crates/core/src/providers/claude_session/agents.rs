@@ -2,6 +2,7 @@
 //! ledger asks for in return. Only a `local_agent` start creates an agent;
 //! other tasks, like shell commands, stay tool calls.
 
+use super::checked::{Checked, Kind};
 use super::*;
 use crate::session::authority::{Action, Origin};
 
@@ -13,8 +14,11 @@ impl Connection<'_> {
         self.settings.configured.is_none() && self.app.is_none()
     }
 
-    /// Record the spawning calls of a frame.
-    pub(super) fn observe_spawns(&mut self, frame: &Value) {
+    /// Record the spawning calls of an assistant record.
+    pub(super) fn observe_spawns(&mut self, frame: &Checked) {
+        if frame["type"] != "assistant" || !self.spawns_have_an_owner(frame) {
+            return;
+        }
         let Some(blocks) = frame["message"]["content"].as_array() else {
             return;
         };
@@ -32,7 +36,35 @@ impl Connection<'_> {
         }
     }
 
-    pub(super) async fn observe_task(&mut self, frame: &Value) -> Result<()> {
+    /// A sub-agent's record names its parent, from which the ledger takes the
+    /// owner; a message it names has to be that turn's. The main agent's belongs to the turn it works in: the CLI's own,
+    /// which no message names, else the open user turn.
+    fn spawns_have_an_owner(&self, frame: &Checked) -> bool {
+        if !frame.own() {
+            return false;
+        }
+        if frame.kind() == Kind::Child {
+            let by_call = frame["parent_tool_use_id"].as_str();
+            let by_agent = frame["agent_id"].as_str();
+            if codec::prompt_match(frame, "").is_none() {
+                return by_call.is_some() || by_agent.is_some();
+            }
+            let owner = self.events.ledger(|ledger| ledger.owner_of(by_call, by_agent));
+            return owner
+                .and_then(|turn| self.turns.prompt(turn))
+                .is_some_and(|prompt| codec::prompt_match(frame, prompt) == Some(true));
+        }
+        let prompt = match self.turns.cli_turn() {
+            Some(_) => "",
+            None => match self.open_turn() {
+                Some(turn) => &turn.prompt_id,
+                None => return false,
+            },
+        };
+        codec::prompt_match(frame, prompt) != Some(false)
+    }
+
+    pub(super) async fn observe_task(&mut self, frame: &Checked) -> Result<()> {
         let (Ok(task), Ok(run)) = (codec::id(&frame["task_id"]), codec::id(&frame["run_id"]))
         else {
             return Ok(());
@@ -64,7 +96,9 @@ impl Connection<'_> {
     /// Do what is due: show, refuse or withdraw requests and interrupt stopped
     /// sub-agents. Every record, control and timer is followed by this.
     pub(super) async fn sweep(&mut self) -> Result<()> {
-        let turn_running = self.turn.as_ref().is_some_and(|turn| turn.outcome.is_none());
+        self.expire_attribution().await?;
+        let turn_running = self.turn.as_ref().is_some_and(|turn| turn.outcome.is_none())
+            || self.turns.cli_turn().is_some();
         let now = Instant::now();
         let actions = self
             .events

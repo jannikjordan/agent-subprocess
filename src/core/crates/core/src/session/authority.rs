@@ -131,8 +131,11 @@ struct Request {
     /// None is the main agent.
     agent: Option<String>,
     run: Option<String>,
-    /// The user turn open at arrival, 0 is none.
+    /// The turn that asked, whose end takes the request back. 0 is none.
     seen: u64,
+    /// The turn that must be open for a grant too. Under a policy a turn of
+    /// the CLI's own makes nothing eligible, so this stays the user turn.
+    eligible: u64,
     /// The deadline for placing the request.
     until: Instant,
     shown: bool,
@@ -218,6 +221,10 @@ pub(crate) struct Ledger {
     policy: bool,
     scope: u64,
     latest: u64,
+    /// The last turn number given out, to the app's turns and the CLI's own.
+    turns: u64,
+    /// The turn of the CLI's own that the main agent works in.
+    main_turn: Option<u64>,
     open: BTreeSet<u64>,
     stopped_through: u64,
     closed: bool,
@@ -248,6 +255,8 @@ impl Ledger {
             policy,
             scope: RandomState::new().hash_one(0),
             latest: 0,
+            turns: 0,
+            main_turn: None,
             open: BTreeSet::new(),
             stopped_through: 0,
             closed: false,
@@ -280,27 +289,6 @@ impl Ledger {
     /// Whether the user turn grants nothing. `u64::MAX` asks about the session.
     pub fn is_turn_closed(&self, turn: u64) -> bool {
         self.closed || turn != u64::MAX && !self.open.contains(&turn)
-    }
-
-    /// A user turn was sent to the CLI.
-    pub fn turn_opened(&mut self, turn: u64) {
-        self.latest = turn;
-        self.open.insert(turn);
-    }
-
-    /// The turn is about to end: what waits for a record of this turn is
-    /// decided by the next sweep, while the turn is still open.
-    pub fn turn_ending(&mut self, turn: u64, now: Instant) {
-        for request in &mut self.requests {
-            if request.seen == turn && request.run.is_none() {
-                request.until = now;
-            }
-        }
-    }
-
-    /// The user turn grants nothing any more.
-    pub fn turn_closed(&mut self, turn: u64) {
-        self.open.remove(&turn);
     }
 
     /// A new verification of the session holds back every new grant.
@@ -444,35 +432,6 @@ impl Ledger {
     /// that every stop covers.
     fn overflow(&self) -> Proof {
         Some((0, self.latest.max(1)))
-    }
-
-    /// A Claude call that starts or resumes a sub-agent. A call without any
-    /// sender is the main agent's.
-    pub fn call(&mut self, id: &str, by_call: Option<&str>, by_agent: Option<&str>) {
-        let turn = self.latest;
-        let by_run = by_agent.and_then(|agent| {
-            let run = self.agents.get(agent)?.open.clone()?;
-            Some((agent.to_owned(), run))
-        });
-        let overflow = self.overflow();
-        if !self.calls.contains_key(id) {
-            self.call_order.push_back(id.to_owned());
-        }
-        let call = self.calls.entry(id.to_owned()).or_default();
-        let before = call.proof;
-        if by_call.is_none() && by_agent.is_none() && turn > 0 {
-            call.proof = join(call.proof, Some((turn, turn)));
-        }
-        let new_parents = usize::from(by_call.is_some_and(|by| !call.by.contains(by)))
-            + usize::from(by_run.as_ref().is_some_and(|run| !call.runs.contains(run)));
-        if call.by.len() + call.runs.len() + new_parents > EDGES {
-            call.proof = join(call.proof, overflow);
-        } else {
-            call.by.extend(by_call.map(str::to_owned));
-            call.runs.extend(by_run);
-        }
-        self.retain("");
-        self.prove(vec![(Node::Call(id.to_owned()), before)]);
     }
 
     /// A Codex spawn or follow-up record names a thread. `item_started` is its
@@ -626,7 +585,9 @@ impl Ledger {
         // Without the opt-in a Claude app cannot tell a sub-agent apart, so
         // without a policy its request lives like the main agent's.
         let as_main = !self.codex && self.children == ChildRequests::AsBefore && !self.policy;
-        let seen = self.open.get(&self.latest).copied().unwrap_or(0);
+        let user = self.open.get(&self.latest).copied().unwrap_or(0);
+        let seen = self.main_turn.filter(|_| asker.is_none() || as_main).unwrap_or(user);
+        let eligible = if self.policy { user } else { seen };
         let (agent, run, until) = match asker.filter(|_| !as_main) {
             None => (None, None, now),
             Some(Asker { agent, execution }) => {
@@ -645,6 +606,7 @@ impl Ledger {
             agent,
             run,
             seen,
+            eligible,
             until,
             shown: false,
             unrecorded: false,
@@ -1017,7 +979,7 @@ impl Ledger {
         }
         let seen_open = self.open.contains(&request.seen);
         let Some(native) = &request.agent else {
-            return if seen_open {
+            return if seen_open && self.open.contains(&request.eligible) {
                 Verdict::Grant(request.seen)
             } else {
                 REFUSE
@@ -1129,3 +1091,4 @@ impl Ledger {
 mod order_tests;
 #[cfg(test)]
 mod tests;
+mod turns;

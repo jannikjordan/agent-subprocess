@@ -58,12 +58,18 @@ impl<'a> Connection<'a> {
         // The driver closed or stopped what this turn covers.
         self.attest_by = None;
         self.sweep().await?;
+        // Nothing held may be asked after the stop.
+        self.drop_held(None);
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             if turn.interrupt.is_some() {
                 return Ok(());
             }
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
+            // Nothing else would end a turn that waits for its own `init`.
+            if self.turns.init_by.take().is_some() {
+                turn.outcome = Some("interrupted");
+            }
             // The interrupt covers the sub-agents too.
             let withdrawn = self.app_interrupted(&request);
             self.send(codec::control(&request, "interrupt"))?;
@@ -74,6 +80,9 @@ impl<'a> Connection<'a> {
             if awaited {
                 self.events.send(ProviderEvent::AgentsChanged).await?;
             }
+        } else if self.turns.cli_turn().is_some() {
+            // The turn of the CLI's own ends with its result.
+            self.send(codec::control(&format!("interrupt-{id}"), "interrupt"))?;
         } else {
             self.events.send(ProviderEvent::Interrupted(id)).await?;
         }

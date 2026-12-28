@@ -188,9 +188,9 @@ impl<'a> Session<'a> {
             self.reset_idle();
             return;
         };
-        let id = self.turn_count + 1;
+        let id = state.ledger.next_turn();
         state.ledger.turn_opened(id);
-        let deadline = self.request.turn.map(|seconds| deadline_after(seconds, Instant::now()));
+        let deadline = self.turn_end_by();
         if self.request.app_tools.is_some() {
             state.app_turn_deadline = deadline.map(|by| (id, by));
         }
@@ -204,21 +204,12 @@ impl<'a> Session<'a> {
             SessionCapacity::TurnStart,
         );
         self.turn_count = id;
-        self.turn = Some(Turn {
-            id,
-            terminal,
-            deadline,
-            end: None,
-            provider_failure: None,
-            turn_failure: None,
-            usage_summary: None,
-            next_mode: None,
-        });
+        self.turn = Some(Turn::new(id, Some(terminal), deadline));
     }
 
     pub(super) fn reset_idle(&mut self) {
         self.idle = (self.startup.is_none()
-            && self.turn.is_none()
+            && !self.any_turn()
             && !self.agents_running
             && self.pending_mode.is_none()
             && self.pending_title.is_none()
@@ -239,6 +230,9 @@ impl<'a> Session<'a> {
 
     /// Stop the whole tree: the running turn and every running sub-agent.
     pub(super) fn interrupt(&mut self, command: Option<Command>) -> Result<()> {
+        for turn in &mut self.cli {
+            turn.deadline = None;
+        }
         if let Some(turn) = self.turn.as_mut() {
             turn.deadline = None;
         } else {
@@ -246,7 +240,7 @@ impl<'a> Session<'a> {
                 "cancelled",
                 "The send was interrupted before dispatch.",
             ));
-            if !self.agents_running {
+            if !self.agents_running && self.cli.is_empty() {
                 if let Some(command) = command {
                     self.result(command, None);
                 }

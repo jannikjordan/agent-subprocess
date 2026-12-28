@@ -175,11 +175,9 @@ impl<'a> Session<'a> {
                     self.resolve_approval(index, outcome);
                 }
             }
-            ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
-            ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
-            ProviderEvent::FinishedAfterInterrupt(turn, outcome) => {
-                self.provider_finished(turn, outcome, true)
-            }
+            event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
+            | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_)) => self.turn_event(event),
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -219,8 +217,27 @@ impl<'a> Session<'a> {
     }
 
     /// Why the provider says the open turn fails; its end still follows.
+    /// What the adapter reports about the start and end of a turn.
+    fn turn_event(&mut self, event: ProviderEvent) {
+        match event {
+            ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
+            ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
+            ProviderEvent::FinishedAfterInterrupt(turn, outcome) => {
+                self.provider_finished(turn, outcome, true)
+            }
+            ProviderEvent::CliStarted(turn, place) => self.open_cli_turn(turn, place),
+            ProviderEvent::CliFinished(turn, outcome, follows) => {
+                self.turn_result(turn, outcome, follows);
+            }
+            ProviderEvent::Unassigned(turn) => {
+                self.answer_unassigned(turn);
+            }
+            _ => unreachable!("only turn events come here"),
+        }
+    }
+
     fn note_turn_failure(&mut self, id: u64, failure: Failure) {
-        if self.is_active_turn(id) {
+        if self.is_current(id) && self.is_active_turn(id) {
             self.turn.as_mut().unwrap().turn_failure = Some(failure);
         }
     }
@@ -228,7 +245,7 @@ impl<'a> Session<'a> {
     /// The provider ended the turn. A failure of this turn alone replaces a
     /// native success or failure; a backlog or an interrupt outranks it.
     fn provider_finished(&mut self, id: u64, outcome: &'static str, after_interrupt: bool) {
-        if !self.is_active_turn(id) {
+        if !self.is_current(id) || !self.is_active_turn(id) {
             return;
         }
         let interrupted = after_interrupt || self.interrupt.is_some();
@@ -236,7 +253,9 @@ impl<'a> Session<'a> {
             self.interrupt_ack = true;
             self.resolve_interrupt(None);
         }
-        self.deny("turn_ended", |pending| !pending.request.key.detached());
+        self.deny("turn_ended", |pending| {
+            !pending.request.key.detached() && pending.request.key.turn == id
+        });
         let refusal = self.turn.as_mut().unwrap().turn_failure.take()
             .filter(|_| !interrupted && outcome != "interrupted");
         let (outcome, error) = if self.backlog {
@@ -259,20 +278,15 @@ impl<'a> Session<'a> {
         self.turn.as_ref().is_some_and(|turn| turn.id == id)
     }
 
-    pub(super) fn is_active_turn(&self, id: u64) -> bool {
-        self.turn
-            .as_ref()
-            .is_some_and(|turn| turn.id == id && turn.end.is_none())
-    }
-
     pub(super) fn fail_turn_for_backlog(&mut self) -> Result<()> {
-        self.backlog = self.turn.is_some();
+        self.backlog = self.any_turn();
         self.interrupt(None)
     }
 
     pub(super) fn finish_turn(&mut self) -> Result<()> {
+        self.finish_cli_turns();
         // A turn waits for its own requests, not for those of running sub-agents.
-        if self.approvals.iter().all(|pending| pending.request.key.detached())
+        if !self.turn.as_ref().is_some_and(|turn| self.has_own_approval(turn.id))
             && let Some(turn) = &mut self.turn
             && let Some(end) = turn.end.take()
         {
@@ -297,7 +311,7 @@ impl<'a> Session<'a> {
 
     pub(super) fn resolve_interrupt(&mut self, error: Option<&Failure>) {
         // The stop stays pending, with its limit, until every sub-agent ended.
-        if self.agents_running && !self.closing {
+        if (self.agents_running || !self.cli.is_empty()) && !self.closing {
             return;
         }
         if let Some(interrupt) = self.interrupt.take() {
@@ -305,6 +319,12 @@ impl<'a> Session<'a> {
                 self.result(command, error);
             }
         }
+    }
+
+    /// The session ends: close whatever turn is still open.
+    pub(super) fn end_turns(&mut self, outcome: &str, error: &Failure) {
+        self.end_cli_turns(outcome, error);
+        self.end_turn(outcome, Some(error), None);
     }
 
     pub(super) fn end_turn(&mut self, outcome: &str, error: Option<&Failure>, next_mode: Option<&str>) {
@@ -326,12 +346,14 @@ impl<'a> Session<'a> {
             if let Some(usage) = turn.usage_summary {
                 data["usage_summary"] = json!(usage);
             }
-            self.emit(
-                "turn_finished",
-                Some(turn.id),
-                data,
-                SessionCapacity::TurnEnd(turn.terminal),
-            );
+            if let Some(terminal) = turn.terminal {
+                self.emit(
+                    "turn_finished",
+                    Some(turn.id),
+                    data,
+                    SessionCapacity::TurnEnd(terminal),
+                );
+            }
             #[cfg(debug_assertions)]
             self.observations
                 .send_modify(|state| state.finished = turn.id);

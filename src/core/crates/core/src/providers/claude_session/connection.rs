@@ -63,6 +63,7 @@ impl<'a> Connection<'a> {
                 settings.selection.effort.clone()
             },
             turn: None,
+            turns: Default::default(),
             output: events::Events::default(),
             asked: BTreeMap::new(),
             pending: HashMap::new(),
@@ -135,7 +136,11 @@ impl<'a> Connection<'a> {
     async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
         loop {
+            // Startup records pass the same check as every later one.
             let frame = self.read().await?;
+            let Some(frame) = self.admit(frame).await? else {
+                continue;
+            };
             match frame["type"].as_str() {
                 Some("control_response") => {
                     let response = &frame["response"];
@@ -162,7 +167,9 @@ impl<'a> Connection<'a> {
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
                     return Ok(());
                 }
-                Some("control_request") => self.approval(frame, false).await?,
+                Some("control_request") => {
+                    self.approval(frame, false, false).await?;
+                }
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)
                 }
