@@ -107,6 +107,7 @@ These rules apply to the core, every SDK and `scripts/`.
   whether a setting is allowed and shows its answer. No SDK keeps a copy of a rule.
   Its own checks are limited to language types and generated frame constraints, its
   own texts to those and to a missing, outdated or failed core.
+- The SDK rules check reports decisions that belong in the core.
 - Write small functions with one job and small modules in named folders. Aim for 60 lines
   per function and 400 per file. The size check enforces 100 and 600; its exception list
   may only shrink.

@@ -30,7 +30,8 @@ def vocabulary() -> frozenset[str]:
     tables = generator.tables()
     permissions = tables["RUN_MODE"]["labels"]["permissions"]
     return frozenset({*tables["PROVIDERS"], *tables["APPROVAL_MODES"], *tables["AUTH_METHODS"],
-                      *permissions, "app_tools"})
+                      *permissions, *tables["AUTH_SOURCES"], *tables["AUTH_FEATURES"],
+                      *tables["REQUIRED_FEATURES"], *tables["NATIVE_TOOL_NAMES"]})
 
 
 def _conditions(tree: ast.AST):
@@ -44,6 +45,8 @@ def _conditions(tree: ast.AST):
             yield node.pattern
         elif isinstance(node, ast.Compare):
             yield node
+        elif isinstance(node, ast.Dict):
+            yield from (key for key in node.keys if key is not None)
 
 
 def _decides(node: ast.AST, words: frozenset) -> bool:
@@ -65,7 +68,7 @@ def brace_lines(text: str, words: frozenset) -> set[int]:
     subject = re.compile(
         rf"""["'](?:{literal})["']|\b(?:Provider|Permissions?|ApprovalMode|AuthMethod|SignInMethod)\.[A-Z]\w*"""
         r"|\b(?i:isgui|needscallerterminal)\b|\b[Ff]eatures\.(?:Contains|includes|has)\b")
-    branch = re.compile(r"==|!=|=>|\?\s|\b(?:if|switch|case|is|when)\b|\.(?:Contains|includes|has)\(")
+    branch = re.compile(r'''==|!=|=>|\?\s|\b(?:if|switch|case|is|when|in)\b|\.(?:Contains|includes|has)\(|["\x27][^"\x27]+["\x27]\s*:|\[[^]]+\]\s*=''')
     return {number for number, line in enumerate(text.splitlines(), 1)
             if not line.lstrip().startswith(("//", "*", "/*")) and subject.search(line) and branch.search(line)}
 
@@ -93,7 +96,7 @@ def check(root: Path, listed: dict[str, int]) -> list[str]:
         lines, allowed = measured.get(name, []), listed.get(name, 0)
         where = ", ".join(map(str, lines))
         if len(lines) > allowed:
-            problems.append(f"{name}: {len(lines)} deciding lines ({where}), {allowed} allowed. {RULE}")
+            problems.extend(f"{name}:{line}: {RULE}" for line in lines)
         elif len(lines) < allowed:
             problems.append(f"{name}: {len(lines)} deciding lines, {allowed} listed, lower the entry")
     return problems

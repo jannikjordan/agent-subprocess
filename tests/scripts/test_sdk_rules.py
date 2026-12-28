@@ -1,0 +1,46 @@
+"""Exercise SDK decision detection and shrinking exceptions."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.checks import sdk_rules
+
+
+class SdkRulesTest(unittest.TestCase):
+    def test_python_decisions_and_non_decisions(self):
+        text = '''from typing import Literal
+Provider = Literal["codex", "claude"]
+PUBLIC = "codex"
+def run(provider: Literal["codex"]):
+    """Use codex."""
+    send("codex")
+    if provider == "codex": pass
+    if provider in ("codex", "claude"): pass
+    match provider:
+        case "codex": pass
+    return {"codex": 1}
+'''
+        self.assertEqual(sdk_rules.python_lines(text, sdk_rules.vocabulary()), {7, 8, 10, 11})
+
+    def test_brace_languages(self):
+        words = sdk_rules.vocabulary()
+        for text in (
+            'if (provider == "codex") {}\nif (features.Contains("image_input")) {}\ncase "claude": break;\nvar m = { ["codex"] = 1 };',
+            'if (provider === "codex") {}\nif (features.includes("image_input")) {}\ncase "claude": break;\nconst m = { "codex": 1 };',
+        ):
+            self.assertEqual(sdk_rules.brace_lines(text, words), {1, 2, 3, 4})
+        self.assertEqual(sdk_rules.brace_lines('type Provider = "codex" | "claude";\nconst P = "codex";\nsend("codex");', words), set())
+
+    def test_generated_and_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'src/sdks/python/a.py'
+            path.parent.mkdir(parents=True)
+            path.write_text('"""Do not edit."""\nif p == "codex": pass\n')
+            self.assertEqual(sdk_rules.found(root, sdk_rules.vocabulary()), {})
+            self.assertIn('lower the entry', sdk_rules.check(root, {'src/sdks/python/a.py': 1})[0])
+
+
+if __name__ == '__main__':
+    unittest.main()
