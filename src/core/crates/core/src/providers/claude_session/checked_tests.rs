@@ -115,6 +115,34 @@ async fn a_policy_grant_made_while_unclear_ends_with_the_turn_of_the_cli() {
     assert!(!granted(), "the CLI's turn ended");
 }
 
+/// The ticket of the request that was published.
+fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
+    std::iter::from_fn(|| received.try_recv().ok())
+        .find_map(|event| match event {
+            ProviderEvent::Approval(request) => request.key.ticket,
+            _ => None,
+        })
+        .expect("the request is published at once")
+}
+
+#[tokio::test]
+async fn a_replayed_or_foreign_control_request_replaces_nothing() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, mut received) = ProviderEvents::for_test();
+    events.ledger(|ledger| ledger.verified());
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    connection.receive(question("ask"), false).await.unwrap();
+    let ticket = ticket(&mut received);
+    for mark in [json!({"isReplay":true}), json!({"session_id":"another"})] {
+        for mut frame in [question("ask"), json!({"type":"control_cancel_request", "request_id":"ask"})] {
+            frame.as_object_mut().unwrap().extend(mark.as_object().unwrap().clone());
+            connection.receive(frame, false).await.unwrap();
+            assert!(events.ledger(|ledger| ledger.verdict(ticket, Instant::now())), "{mark}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_cli_turn_without_a_place_for_its_end_shows_and_grants_nothing() {
     let settings = chat();

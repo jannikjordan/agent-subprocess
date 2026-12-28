@@ -39,9 +39,10 @@ impl Deref for Checked {
 }
 
 impl Checked {
-    /// None for a frame that may change nothing: a replay, a sub-agent's
-    /// result, or a record of another session. A foreign result is kept
-    /// without `own`, for it fails the turn or run it would end. A `relayed`
+    /// None for a frame that may change nothing: a replay of any kind, a
+    /// sub-agent's result, or a record or request of another session. A foreign
+    /// result is kept without `own`, for it fails the turn or run it would end,
+    /// as does a foreign `init`. A `relayed`
     /// session checks the invocation of a result itself.
     pub(super) fn of(
         frame: Value,
@@ -54,7 +55,13 @@ impl Checked {
         let own = native.is_some() && session == native;
         let record = frame.as_object();
         let top_level = record.is_none_or(claude_top_level);
+        // A request without a session mark counts, as the CLI sends it.
+        let foreign = native.is_some() && !frame["session_id"].is_null() && !own;
+        if frame["isReplay"] == true {
+            return None;
+        }
         let kind = match frame["type"].as_str() {
+            Some("control_request" | "control_cancel_request") if foreign => return None,
             Some("control_request") if frame["request"]["subtype"] == "can_use_tool" => {
                 Kind::Question { child: !frame["request"]["agent_id"].is_null() }
             }
@@ -66,7 +73,7 @@ impl Checked {
                 if repeat && !relayed { Kind::Repeat } else { Kind::Result }
             }
             Some("assistant" | "stream_event" | "user") => {
-                if frame["isReplay"] == true || native.is_some() && !own {
+                if native.is_some() && !own {
                     return None;
                 }
                 if top_level { Kind::Reply } else { Kind::Child }

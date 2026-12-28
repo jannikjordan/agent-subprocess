@@ -72,7 +72,7 @@ impl Events {
         answers: bool,
     ) -> Result<bool> {
         let matches_prompt = codec::prompt_match(frame, prompt_id);
-        if matches_prompt == Some(false) || frame["isReplay"] == true {
+        if matches_prompt == Some(false) {
             return Ok(false);
         }
         let mut answered = false;
