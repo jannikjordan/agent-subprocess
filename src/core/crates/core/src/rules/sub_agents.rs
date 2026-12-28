@@ -12,6 +12,29 @@ pub(crate) const APP_ONLY: &str =
 pub(crate) const STARTED_ANYWAY: &str =
     "The CLI started a sub-agent although sub_agents is False.";
 
+/// The error code and notice reason of a broken limit.
+pub(crate) const LIMIT_CODE: &str = "agent_limit";
+/// The session keeps a place for the end of this many executions and trees.
+pub(crate) const EXECUTION_PLACES: usize = 32;
+pub(crate) const TREE_PLACES: usize = 8;
+pub(crate) const NO_PLACE: &str =
+    "The sub-agents were stopped: the session has no room for more than 32 tasks or 8 turns with agents at once.";
+
+/// What an execution breaks, as `running` tasks at once, `starts` of one turn
+/// and its `depth` below the main agent.
+pub(crate) fn broken_limit(limits: Limits, running: u64, starts: u64, depth: u64) -> Option<String> {
+    let (what, name, limit) = if running > limits.max_active {
+        ("more tasks ran at once", "max_active", limits.max_active)
+    } else if starts > limits.max_starts {
+        ("one turn started more tasks", "max_starts", limits.max_starts)
+    } else if depth > limits.max_depth {
+        ("an agent started a sub-agent deeper", "max_depth", limits.max_depth)
+    } else {
+        return None;
+    };
+    Some(format!("The sub-agents were stopped: {what} than {name}={limit} allows."))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SubAgents {
     /// The CLI decides, as without the option.
@@ -64,6 +87,13 @@ impl SubAgents {
 
     pub(crate) fn shown(self) -> bool {
         matches!(self, Self::On(_))
+    }
+
+    pub(crate) fn limits(self) -> Option<Limits> {
+        match self {
+            Self::On(limits) => Some(limits),
+            _ => None,
+        }
     }
 }
 

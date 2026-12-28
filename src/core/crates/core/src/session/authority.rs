@@ -220,7 +220,7 @@ pub(crate) enum Action {
     /// A Codex start stayed without proof.
     StartNotice,
     /// What the app learns about an execution, on the turn it belongs to.
-    Update { turn: u64, data: serde_json::Value },
+    Update { turn: u64, data: serde_json::Value, follows: bool },
     /// An agent started although sub-agents are switched off.
     Unwanted { turn: u64 },
 }

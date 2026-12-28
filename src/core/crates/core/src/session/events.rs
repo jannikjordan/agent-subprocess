@@ -29,6 +29,9 @@ pub(crate) enum ProviderEvent {
     DroppedRequiredEvent(u64, &'static str, bool),
     /// An agent started in a turn although sub-agents are switched off.
     UnwantedAgent(u64),
+    /// What the ledger reports about an execution, on its turn. True when the
+    /// CLI will answer for its end in a turn of its own.
+    Agent(u64, Value, bool),
     /// A sub-agent changed in the ledger; the driver reads it again.
     AgentsChanged,
     SessionEvent(&'static str, Value),
@@ -41,8 +44,9 @@ pub(crate) enum ProviderEvent {
     /// The CLI started a turn of its own, under this number. Without a place
     /// for its end the app does not see it.
     CliStarted(u64, Option<tokio::sync::OwnedSemaphorePermit>),
-    /// Its result, and the user turn whose background work caused it.
-    CliFinished(u64, &'static str, Option<u64>),
+    /// Its result, the user turn whose background work caused it and the
+    /// execution it answers for, by agent and number.
+    CliFinished(u64, &'static str, Option<u64>, Option<(String, u64)>),
     /// The answer of a user turn could not be told apart.
     Unassigned(u64),
     Finished(u64, &'static str),

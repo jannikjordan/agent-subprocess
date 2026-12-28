@@ -76,6 +76,7 @@ impl<'a> Session<'a> {
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
             }
+            ProviderEvent::Agent(turn, data, follows) => self.agent_event(turn, data, follows)?,
             ProviderEvent::Late(id, kind, data) if self.mode.one_turn().is_none() => {
                 self.late_event(id, kind, data)?
             }
@@ -231,6 +232,9 @@ impl<'a> Session<'a> {
         let (report, mode_changes_after, replaced) = match event {
             ProviderEvent::Resetting => {
                 self.native_id = Value::Null;
+                // No turn of the CLI's own follows from the session it left.
+                self.trees.give_up();
+                self.finished_trees(false);
                 return Ok(());
             }
             ProviderEvent::Attested(report, after) => (report, after, None),
@@ -267,8 +271,11 @@ impl<'a> Session<'a> {
                 self.provider_finished(turn, outcome, true)
             }
             ProviderEvent::CliStarted(turn, place) => self.open_cli_turn(turn, place),
-            ProviderEvent::CliFinished(turn, outcome, follows) => {
+            ProviderEvent::CliFinished(turn, outcome, follows, ran) => {
                 self.turn_result(turn, outcome, follows);
+                if let Some(open) = self.cli.iter_mut().find(|open| open.id == turn) {
+                    open.ran = ran;
+                }
             }
             ProviderEvent::Unassigned(turn) => {
                 self.answer_unassigned(turn);
@@ -406,6 +413,8 @@ impl<'a> Session<'a> {
                     SessionCapacity::TurnEnd(terminal),
                 );
             }
+            self.trees.turn_ended(turn.id, true);
+            self.finished_trees(false);
             #[cfg(debug_assertions)]
             self.observations
                 .send_modify(|state| state.finished = turn.id);

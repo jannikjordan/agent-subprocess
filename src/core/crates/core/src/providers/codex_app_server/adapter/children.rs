@@ -364,7 +364,9 @@ impl Connection<'_> {
                     self.agents_changed().await?;
                 }
                 Action::StartNotice => self.unsupported("turn/started", None).await?,
-                Action::Update { turn, data } => agent_update(self.events, turn, data).await?,
+                Action::Update { turn, data, follows } => {
+                    agent_update(self.events, turn, data, follows).await?
+                }
                 Action::Unwanted { turn } => {
                     self.events.send(ProviderEvent::UnwantedAgent(turn)).await?
                 }

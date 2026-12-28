@@ -1,5 +1,6 @@
 //! The bounded stdout writer: what callers queue on it.
 
+use crate::rules::sub_agents;
 use super::events::{Finished, RunEvent, RunResult};
 use super::frames::RunIdentity;
 use super::output::write_frames;
@@ -47,6 +48,8 @@ pub struct Writer {
     pub(super) turn_slots: Arc<Semaphore>,
     cli_slots: Arc<Semaphore>,
     approval_slots: Arc<Semaphore>,
+    agent_slots: Arc<Semaphore>,
+    tree_slots: Arc<Semaphore>,
     close_slot: Arc<Semaphore>,
     pub(super) title_slots: Arc<Semaphore>,
 }
@@ -59,6 +62,8 @@ impl Writer {
             turn_slots: Arc::new(Semaphore::new(1)),
             cli_slots: Arc::new(Semaphore::new(CLI_TURN_PLACES)),
             approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            agent_slots: Arc::new(Semaphore::new(sub_agents::EXECUTION_PLACES)),
+            tree_slots: Arc::new(Semaphore::new(sub_agents::TREE_PLACES)),
             close_slot: Arc::new(Semaphore::new(1)),
             title_slots: Arc::new(Semaphore::new(TITLE_PERMITS)),
         }
@@ -299,6 +304,16 @@ impl Writer {
     /// The places for the ends of turns the CLI started by itself.
     pub(crate) fn cli_places(&self) -> Arc<Semaphore> {
         Arc::clone(&self.cli_slots)
+    }
+
+    /// The place for the end of one execution of a sub-agent.
+    pub(crate) fn agent_place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.agent_slots).try_acquire_owned().ok()
+    }
+
+    /// The place for the end of one tree of sub-agents.
+    pub(crate) fn tree_place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.tree_slots).try_acquire_owned().ok()
     }
 
     pub(crate) fn approval_slot(&self) -> Option<OwnedSemaphorePermit> {

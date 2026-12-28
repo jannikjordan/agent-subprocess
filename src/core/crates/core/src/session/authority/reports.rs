@@ -20,6 +20,8 @@ pub(crate) struct Card {
     pub(crate) call_id: Option<String>,
     /// The native ID of the agent that started it.
     pub(crate) parent: Option<String>,
+    /// It runs beside the main agent, which the CLI may answer for by itself.
+    pub(crate) background: bool,
     /// The last complete message of the execution.
     pub(crate) result: Option<(String, bool)>,
 }
@@ -68,6 +70,7 @@ impl Ledger {
             return;
         }
         let card = &mut self.touch(native).card;
+        card.background = facts.background;
         set(&mut card.name, facts.name);
         set(&mut card.task, facts.task);
         set(&mut card.model, facts.model);
@@ -157,6 +160,8 @@ impl Ledger {
         };
         let (number, turn) = (run.number, one(run.proof).unwrap_or(run.lowest));
         let card = &agent.card;
+        // Only an end that is not a stop is answered by a turn of the CLI's own.
+        let follows = card.background && matches!(state, "completed" | "failed");
         let result = card.result.as_ref().filter(|_| state != "running");
         let data = json!({
             "agent_id": self.public_id(native),
@@ -174,15 +179,23 @@ impl Ledger {
             let agent = self.agents.get_mut(native).expect("found above");
             agent.card.result = None;
         }
-        self.due.push(Action::Update { turn, data });
+        self.due.push(Action::Update { turn, data, follows });
+    }
+
+    /// The execution of a run, by the names the app knows.
+    pub(crate) fn execution_by_run(&self, run: &str) -> Option<(String, u64)> {
+        self.agents.iter().find_map(|(native, agent)| {
+            let number = agent.runs.get(run)?.number;
+            (number > 0).then(|| (self.public_id(native).expect("a known agent"), number.into()))
+        })
     }
 
     /// The reports that are due, taken ahead of a sweep.
-    pub(crate) fn take_reports(&mut self) -> Vec<(u64, Value)> {
+    pub(crate) fn take_reports(&mut self) -> Vec<(u64, Value, bool)> {
         let mut reports = Vec::new();
         self.due.retain(|action| match action {
-            Action::Update { turn, data } => {
-                reports.push((*turn, data.clone()));
+            Action::Update { turn, data, follows } => {
+                reports.push((*turn, data.clone(), *follows));
                 false
             }
             _ => true,

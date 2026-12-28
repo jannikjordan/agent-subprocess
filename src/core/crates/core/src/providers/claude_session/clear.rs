@@ -287,8 +287,8 @@ impl Connection<'_> {
         }
         // Also when the reset cannot be followed: the app forgets the old ID.
         self.events.send(ProviderEvent::Resetting).await?;
-        for (turn, data) in ended {
-            agent_update(self.events, turn, data).await?;
+        for (turn, data, follows) in ended {
+            agent_update(self.events, turn, data, follows).await?;
         }
         accepted?;
         refused?;
@@ -298,7 +298,7 @@ impl Connection<'_> {
         self.output = events::Events::default();
         self.sweep().await?;
         if let Some(turn) = cli {
-            self.events.send(ProviderEvent::CliFinished(turn, "interrupted", None)).await?;
+            self.events.send(ProviderEvent::CliFinished(turn, "interrupted", None, None)).await?;
         }
         Ok(self.events.send(ProviderEvent::AgentsChanged).await?)
     }

@@ -24,6 +24,7 @@ fn card(frame: &Checked) -> Card {
         task: text("prompt"),
         call_id: text("tool_use_id").filter(|id| crate::wire::protocol::is_wire_id(id)),
         parent: text("parent_task_id"),
+        background: frame["is_backgrounded"] != false,
         ..Card::default()
     }
 }
@@ -218,7 +219,9 @@ impl Connection<'_> {
                 }
                 // Claude has no start that waits for its proof.
                 Action::StartNotice => {}
-                Action::Update { turn, data } => agent_update(self.events, turn, data).await?,
+                Action::Update { turn, data, follows } => {
+                    agent_update(self.events, turn, data, follows).await?
+                }
                 Action::Unwanted { turn } => {
                     self.events.send(ProviderEvent::UnwantedAgent(turn)).await?
                 }

@@ -33,6 +33,7 @@ impl<'a> Session<'a> {
     pub(super) fn open_cli_turn(&mut self, id: u64, place: Option<OwnedSemaphorePermit>) {
         let place = place.filter(|_| !self.closing);
         self.idle = None;
+        self.trees.pause(Instant::now());
         if place.is_some() {
             self.emit(
                 "turn_started",
@@ -102,7 +103,11 @@ impl<'a> Session<'a> {
                 continue;
             };
             let mut turn = self.cli.remove(index).expect("found above");
-            if let Some((outcome, error)) = turn.end.take() {
+            if let Some(end) = turn.end.take() {
+                let (outcome, error) = turn
+                    .provider_failure
+                    .take()
+                    .map_or(end, |failure| ("failed", Some(failure)));
                 self.end_cli_turn(turn, outcome, error.as_ref());
             }
         }
@@ -123,6 +128,7 @@ impl<'a> Session<'a> {
     }
 
     fn end_cli_turn(&mut self, turn: Turn, outcome: &str, error: Option<&Failure>) {
+        let shown = turn.terminal.is_some();
         if let Some(terminal) = turn.terminal {
             let data = json!({
                 "outcome": outcome,
@@ -136,6 +142,9 @@ impl<'a> Session<'a> {
                 SessionCapacity::TurnEnd(terminal),
             );
         }
+        self.trees.turn_ended(turn.id, shown);
+        self.trees.followed(turn.id, turn.follows, turn.ran);
+        self.finished_trees(false);
         if !self.any_turn() {
             self.backlog = false;
             self.resolve_interrupt(error);

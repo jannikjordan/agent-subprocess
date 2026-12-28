@@ -141,8 +141,9 @@ pub(super) fn agent_update<'a>(
     events: &'a ProviderEvents,
     turn: u64,
     data: Value,
+    follows: bool,
 ) -> Pin<Box<impl Future<Output = Sent> + 'a>> {
-    Box::pin(events.send(ProviderEvent::Late(turn, "agent_update", data)))
+    Box::pin(events.send(ProviderEvent::Agent(turn, data, follows)))
 }
 
 /// Whose turn an event is, and of which sub-agent execution.

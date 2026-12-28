@@ -15,6 +15,8 @@ mod request;
 #[cfg(debug_assertions)]
 mod scripted;
 pub(crate) mod transport;
+mod tree_events;
+mod trees;
 mod turns;
 
 use commands::write_command_result;
@@ -343,6 +345,7 @@ async fn run_open(
                 "interrupted"
             };
             session.end_turns(turn_outcome, &pending_error);
+            session.end_agents();
             let outcome = if let Some(cleanup) = transport.cleanup {
                 let cleaned = cleanup.await;
                 #[cfg(debug_assertions)]
