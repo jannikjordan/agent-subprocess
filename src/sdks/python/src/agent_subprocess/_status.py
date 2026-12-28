@@ -21,9 +21,10 @@ _STALE = "The core or the system differs from the one of this inventory. Call li
 _PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
 # The app profile has one row, named after it: apps unpack it. B2 should generate this name.
 _APP_TOOLS = "app_tools"
-# The most tool names a question carries, and the longest one; more is refused all the same.
+# The most tool names a question carries; more is refused all the same.
 _MOST_TOOLS = 1024
-_MOST_NAME = 64
+# Stands for a selector that is no text: no domain holds it.
+_NO_TEXT = object()
 # The types whose truth runs none of the application's code.
 _PLAIN = (type(None), bool, int, float, str, bytes, dict, set, frozenset)
 
@@ -32,7 +33,8 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
                    selected: tuple[str, ...], operation: str | None, approval_mode: str,
                    native_tools: object) -> tuple[FeatureStatus, ...]:
     """The status of one question about `info`; see `ProviderInfo.feature_status`."""
-    named = not (type(native_tools) in (tuple, list) and not native_tools)
+    named = not (_is_names(native_tools) and not native_tools)
+    operation = _selector(operation)
     if operation == "auth":
         query: dict[str, Any] = {"operation": "auth"}
         key = ("auth", None, None, None, None)
@@ -44,6 +46,7 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
                  "selected": list(selected)}
         key = (None, permissions, session, resume, None) if not selected else None
     else:
+        permissions, session, approval_mode = map(_selector, (permissions, session, approval_mode))
         _check_operation(operation, permissions, session, resume, selected, approval_mode)
         query = {"operation": operation, "permissions": permissions, "session": session, "resume": resume,
                  "selected": list(selected), "approval_mode": approval_mode,
@@ -53,6 +56,20 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
     if inventory is not None and key in inventory.answers:
         return inventory.answers[key]
     return _fresh(info, query)
+
+
+def _selector(value: object) -> object:
+    """A selector of a run or chat question as it is compared: text as an exact
+    str, None as it is. Runs no code of the value or of its class."""
+    if value is None:
+        return None
+    return str.__str__(value) if issubclass(type(value), str) else _NO_TEXT
+
+
+def _is_names(value: object) -> bool:
+    """Whether `value` lists names. By identity, so no metaclass is asked."""
+    kind = type(value)
+    return kind is tuple or kind is list
 
 
 def _check_legacy(permissions: object, session: object, resume: object, selected: object) -> None:
@@ -93,13 +110,14 @@ def _check_operation(operation: object, permissions: object, session: object, re
 
 def _written(native_tools: object) -> object:
     """Native tools as the question carries them. The core refuses every value
-    that is no list of registered names, so only a short name keeps its text,
+    that is no list of registered names, so only such a name keeps its text,
     and another value only says whether it names anything."""
-    if type(native_tools) not in (tuple, list):
-        if type(native_tools) not in _PLAIN:
+    if not _is_names(native_tools):
+        if not any(type(native_tools) is kind for kind in _PLAIN):
             return True
         return None if native_tools is None else bool(native_tools)
-    return [name if type(name) is str and len(name) <= _MOST_NAME else None for name in native_tools[:_MOST_TOOLS]]
+    return [name if type(name) is str and name in tables.NATIVE_TOOL_NAMES else None
+            for name in native_tools[:_MOST_TOOLS]]
 
 
 def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:

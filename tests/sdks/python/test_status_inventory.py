@@ -162,6 +162,51 @@ class InventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "native_tools requires"):
             self.info.feature_status(native_tools=Hostile())
 
+    def test_no_code_of_a_value_or_its_class_runs(self):
+        def refuse(*_):
+            raise AssertionError("ran code of the value")
+
+        class Meta(type):
+            __eq__ = __ne__ = __hash__ = refuse
+
+        class Hostile(metaclass=Meta):
+            __eq__ = __ne__ = __hash__ = __bool__ = __len__ = __str__ = refuse
+
+        class Text(str):
+            __eq__ = __ne__ = __hash__ = __len__ = __str__ = refuse
+
+        for name, value in (("an instance of a hostile class", Hostile()), ("a str subclass", (Text("web_search"),)),
+                            ("a lone surrogate", ("\ud800",)), ("a very long name", ["x" * 9_000_000])):
+            with self.subTest(native_tools=name):
+                with self.assertRaises(RunSettingError) as caught:
+                    self.info.feature_status(operation="run", native_tools=value)
+                self.assertEqual((caught.exception.reason, caught.exception.tool), ("invalid", "native_tools"))
+        for query, message in (
+                (dict(operation=Hostile()), "operation must be run or interactive."),
+                (dict(operation="run", session=Hostile()), "Invalid session or resume selector."),
+                (dict(operation="run", resume=Hostile()), "Invalid session or resume selector."),
+                (dict(operation="run", permissions=Hostile()), "Invalid permissions selector."),
+                (dict(operation="run", approval_mode=Hostile()), "Invalid approval_mode selector."),
+                (dict(operation="run", selected=Hostile()), "selected must be a tuple of registered feature names."),
+                (dict(operation="run", selected=(Text("reports"),)),
+                 "selected must be a tuple of registered feature names."),
+                (dict(permissions=Hostile()), "Invalid permissions. Expected"),
+                (dict(permissions=Text("prompt_only")), "Invalid permissions. Expected"),
+                (dict(session=Hostile()), "Invalid session. Expected"),
+                (dict(native_tools=Hostile()), "native_tools requires")):
+            with self.subTest(query=list(query), message=message):
+                with self.assertRaises(ValueError) as caught:
+                    self.info.feature_status(**query)
+                self.assertIn(message, str(caught.exception))
+        # A str subclass names what its text names, as it did before the core answered.
+        plain = dict(operation="interactive", permissions="user_cli", session="persistent", approval_mode="ask")
+        for extra in ({}, {"selected": ("reports",)}):
+            with self.subTest(str_subclass=extra):
+                subclassed = {key: Text(value) for key, value in plain.items()}
+                self.assertEqual(self.info.feature_status(**subclassed, **extra),
+                                 self.info.feature_status(**plain, **extra))
+        self.assertEqual(self.info.feature_status(operation=Text("auth")), self.info.feature_status(operation="auth"))
+
     def test_a_copy_and_a_pickle_answer_alike(self):
         expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
         for name, info in (("copy", copy.copy(self.info)), ("deep copy", copy.deepcopy(self.info)),
