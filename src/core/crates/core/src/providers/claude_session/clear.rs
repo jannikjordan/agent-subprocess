@@ -163,7 +163,7 @@ impl Cleared {
 }
 
 /// The state after a settled reset that left `session`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn left(session: &str) -> Cleared {
     let mut cleared = Cleared::default();
     cleared.accept(session).expect("no retired agents");
