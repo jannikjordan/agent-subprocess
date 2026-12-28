@@ -11,17 +11,10 @@ from unittest.mock import patch
 from _repository import CURRENT
 from _binaries import fake_cli, fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, checked_steps
-from agent_subprocess import (
-    Client,
-    RunRequest,
-    RunEvent,
-    Prompt,
-    _client,
-    _core,
-    _protocol_tables,
-)
+from agent_subprocess import Client, RunRequest, RunEvent, Prompt, _client, _protocol_tables
+from agent_subprocess._transport import locate as _locate
 from agent_subprocess._session_queue import CreditedSessionQueue
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 from test_configured_run import RUN, control
 
 
@@ -171,7 +164,7 @@ class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                     run._credited_queue._frames = 1
 
             with (
-                patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
+                patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
                 patch.object(
                     _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
                 ),

@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 from _scenarios import wait_until
 from agent_subprocess import AppToolsServers, Client, RunSettingError, SessionRequest
-from agent_subprocess._core_operations import SessionOperation
+from agent_subprocess._operations.requests import SessionOperation
 from test_chat_check import ChatFixture, answer
 from test_core_check import _EOF, _LINE, refusal
 from test_run_frame_shapes import CLI, SERVER, UUID, WORK, P, S, app, assert_same_settings, Moving, changing, raising

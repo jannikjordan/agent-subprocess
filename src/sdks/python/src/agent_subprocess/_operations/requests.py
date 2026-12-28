@@ -1,38 +1,25 @@
-"""What one core process is asked to do: the operations and their request frame."""
+"""The operations and their request frame."""
 
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum, auto
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
-from ._auth import AuthEvent, AuthOperation
-from ._install import InstallOperation
-from ._models import (
-    ProviderInfo,
-    RunError,
-    RunEvent,
-    RunRequest,
-    RunResult,
-    SessionRequest,
-    _Inventory,
-)
-from ._session_events import SessionFailure, SessionResult
-from ._settings import Settings, read_chat, read_run
-from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
-from ._trust import TrustOperation
-from ._update import UpdateOperation
-from ._wire import (
-    Finished,
-    InboundFrames,
-    WireError,
-    _PROVIDERS,
-    _STATUS_OF_CODE,
-    _deadline,
-    encode_list_providers,
-    prepare_run,
-)
+from .._auth import AuthEvent, AuthOperation
+from .._codec.inbound import InboundFrames
+from .._codec.outbound import _PROVIDERS
+from .._codec.providers import encode_list_providers
+from .._codec.results import Finished
+from .._codec.run_request import prepare_run
+from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
+from .._install import InstallOperation
+from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory, _as_error, _status_of
+from .._session_events import SessionFailure, SessionResult
+from .._settings import Settings, read_chat, read_run
+from .._trust import TrustOperation
+from .._update import UpdateOperation
+
 
 # The request is encoded once, before the core starts, with this stand-in for
 # the deadline. Its JSON text is as wide as the longest positive float, and the
@@ -105,7 +92,7 @@ class RunOperation:
         )
 
     def failure(self, error: RunError) -> Finished:
-        status = _STATUS_OF_CODE.get(error.code, "failed")
+        status = _status_of(error.code)
         return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
 
 
@@ -255,10 +242,10 @@ class SessionOperation:
         return SessionFrames(self.session_ref, self.request.provider)
 
     def failure(self, error: RunError) -> Finished:
-        status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
+        status = _status_of(error.code)
         return Finished(SessionResult(
             self.session_ref, self.request.provider, status,
-            SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy), None,
+            _as_error(SessionFailure, error), None,
         ))
 
     @staticmethod
@@ -324,52 +311,9 @@ def first_request(
     return request, operation.inbound()
 
 
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:
-    """Validate the budget and encode the request once, deadline left open.
-
-    Raises `WireError` (`invalid_request`) for anything that cannot be sent.
-    """
-    budget = _deadline(operation.budget)
-    return budget, _request_frame(operation)
-
-
 def _request_frame(
     operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
     return RequestFrame(operation.frame(_DEADLINE_TOKEN))
-
-
-def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
-    """A copy of `frame` stamped with `seconds`."""
-    return bytes(frame.stamp(seconds))
-
-
-class _StartupState(Enum):
-    PREPARING = auto()
-    SPAWNING = auto()
-    OFFERED = auto()
-    ATTACHING = auto()
-    ATTACHED = auto()
-    STOPPING = auto()
-    DONE = auto()
-
-
-class _StartupEnded(Exception):
-    """The owner expired the claim before the loop finished attaching pipes."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Prepared:
-    core: Path
-    request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
-
-
-@dataclass(frozen=True, slots=True)
-class _StartupFailure:
-    error: RunError
-    at: float
-    rejected: bool = False
-    internal: bool = False

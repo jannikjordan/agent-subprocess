@@ -10,7 +10,9 @@ from _repository import CURRENT, OLDER_CORE
 from agent_subprocess import Client, Prompt, ProviderInfo, RunRequest
 from _binaries import real_core
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, observations
-from agent_subprocess._wire import InboundFrames, MissingCoreFeature, prepare_run
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import MissingCoreFeature
+from agent_subprocess._codec.run_request import prepare_run
 
 
 def line(value):

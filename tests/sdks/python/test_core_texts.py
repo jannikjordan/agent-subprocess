@@ -15,7 +15,7 @@ from _repository import REPOSITORY, SCHEMA_DIR
 
 from agent_subprocess import RunError, _auth, _install, _trust
 from agent_subprocess import _protocol_tables as tables
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 def _schema(name):
     return json.loads((SCHEMA_DIR / f"{name}.schema.json").read_text("utf-8"))
@@ -109,9 +109,9 @@ class CoreTextTests(TestCase):
         self.assertEqual(named(definitions["availability"]["properties"]["source"]), sources)
         self.assertEqual(named(definitions["setup_url"]),
                          {setup for _, setup in tables.INSTALL_SOURCES.values()})
-        self.assertEqual(set(_install._REASONS), set(definitions["reason"]["enum"]))
+        self.assertEqual(set(tables.INSTALL_REASONS), set(definitions["reason"]["enum"]))
         error = definitions["result"]["properties"]["error"]["properties"]
-        self.assertEqual(set(_install._CODES), set(error["code"]["enum"]))
+        self.assertEqual(set(tables.INSTALL_CODES), set(error["code"]["enum"]))
 
     def test_trust_requests_are_sent_and_the_core_words_the_refusal(self):
         # Each case also breaks a later rule, so the order shows too. The type

@@ -25,6 +25,7 @@
     "sequence": {
       "description": "Position among the event frames this core wrote, starting at 1 with no gaps.",
       "type": "integer",
+      "x-integer": "whole",
       "minimum": 1,
       "maximum": 18446744073709551615
     },
@@ -36,6 +37,7 @@
     },
     "activity": {
       "description": "Names the work status. Never stream_truncated, which only the SDK emits.",
+      "x-check": "is_str",
       "oneOf": [
         {
           "type": "null"
@@ -55,6 +57,7 @@
     "report": {
       "description": "Opt-in feature reports. A provisional milestone of a declared type, with exactly its declared fields. Strings hold at most 1024 UTF-8 bytes; numbers keep their exact decimal value.",
       "type": "object",
+      "x-payload": "exact", "x-max-bytes": "report_bytes",
       "additionalProperties": false,
       "required": ["name", "fields"],
       "properties": {

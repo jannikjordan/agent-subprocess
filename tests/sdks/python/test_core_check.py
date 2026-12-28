@@ -17,7 +17,17 @@ from unittest.mock import patch
 from _repository import CURRENT
 from _binaries import fake_core
 from _scenarios import install_sidecar, read_observations, wait_until
-from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, _client, _core
+from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, _client
+from agent_subprocess._codec import errors as _errors
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    decision as _decision,
+    handshake as _handshake,
+    locate as _locate,
+    core_process as _process,
+    spawn as _spawn,
+)
 
 BOUND = 10
 # A deadline that a core start beats also where starting one is slow, below BOUND.
@@ -57,10 +67,10 @@ def core_is_gone(case: unittest.TestCase, transport) -> None:
     case.assertIsNotNone(process.returncode)
     process._thread.join(BOUND)
     case.assertFalse(process._thread.is_alive())
-    case.assertTrue(all(pipe is None or _core._pipe_closed(pipe) for pipe in process._pipes))
+    case.assertTrue(all(pipe is None or _spawn._pipe_closed(pipe) for pipe in process._pipes))
 
 
-class Checking(_core.RunOperation):
+class Checking(_requests.RunOperation):
     """A run whose core is asked first, with an optional payload hook."""
 
     hook = None
@@ -96,7 +106,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                         _OBSERVED)
         for name in (_OBSERVED, "asked"):
             self.core.with_name(name).unlink(missing_ok=True)
-        return _core.CoreTransport(self.core, run or operation(), lambda _: None, **options)
+        return _core_transport.CoreTransport(self.core, run or operation(), lambda _: None, **options)
 
     async def settle(self, transport):
         result = (await asyncio.wait_for(transport.result(), BOUND)).result
@@ -168,7 +178,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 self.addCleanup(release.set)
                 run = operation(lambda: release.wait(BOUND))
                 extra = {"emit": more} if more else {"stdout_hex": b'{"type"'.hex()}
-                received = _core._CorePipe.data_received
+                received = _process._CorePipe.data_received
                 (self.root / "go").unlink(missing_ok=True)
                 transport = self.transport(_LINE, checked(), {"wait_for_file": "go", "timeout_ms": 30_000}, extra,
                                            _EOF, run=run)
@@ -177,8 +187,8 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 def then_ready(pipe, data):
                     received(pipe, data)
                     if pipe._fd == 1:
-                        transport._payload_encoded(_core.RunOperation.payload(run, None))
-                with patch.object(_core._CorePipe, "data_received", then_ready):
+                        transport._payload_encoded(_requests.RunOperation.payload(run, None))
+                with patch.object(_process._CorePipe, "data_received", then_ready):
                     (self.root / "go").touch()
                     self.assert_error(await self.settle(transport), "core_error",
                                       "The core sent an unexpected or out-of-order frame.")
@@ -206,7 +216,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
         opted = base + len(',"run_usage":true') + len(',"tool_inventory":true')
         for name, limit, lane in (("an opt-in", base, False), ("the event window", opted, True)):
             credit = {"features": [*CURRENT, "interactive_event_credit"]}
-            with self.subTest(name), patch.object(_core, "MAX_OUTBOUND_FRAME_BYTES", limit), \
+            with self.subTest(name), patch.object(_handshake, "MAX_OUTBOUND_FRAME_BYTES", limit), \
                     patch.dict(_HELLO, credit):
                 transport = self.transport(_LINE, checked(control_lane=lane), {"sleep_ms": 60000},
                                            run=controlled(), watchdog_seconds=0.5)
@@ -218,7 +228,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_write_that_raises_counts_as_a_sent_request(self):
         """It may have reached the core, whose CLI then needs the core's cleanup."""
-        write, raised = _core.CoreTransport._write, []
+        write, raised = _core_transport.CoreTransport._write, []
 
         def failing(transport, data):
             if b'"type":"run"' not in bytes(data):
@@ -226,7 +236,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
             raised.append(transport._unsent)
             raise OSError("synthetic")
 
-        with patch.object(_core.CoreTransport, "_write", failing):
+        with patch.object(_core_transport.CoreTransport, "_write", failing):
             transport = self.transport(_LINE, checked(), _EOF)
             self.assertTrue(await wait_until(lambda: raised, BOUND))
         self.assertEqual((raised, transport._unsent), ([False], False))
@@ -239,13 +249,13 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
         transports = []
 
         def short(*args, **kwargs):
-            transports.append(_core.CoreTransport(*args, watchdog_seconds=0.5, **kwargs))
+            transports.append(_core_transport.CoreTransport(*args, watchdog_seconds=0.5, **kwargs))
             return transports[0]
 
-        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)}), \
+        with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)}), \
                 patch.object(_client, "CoreTransport", short), \
                 patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)), \
-                patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
+                patch.object(_process._CoreProcess, "kill", side_effect=PermissionError):
             with self.assertRaises(RunSettingError):
                 async with asyncio.timeout(5):
                     async with Client().start(RunRequest("codex", str(self.root), Prompt.text("Synthetic."))):
@@ -306,12 +316,12 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_payload_that_cannot_be_encoded_fails_the_run(self):
         def fail():
-            raise _core.WireError("invalid_request", "Synthetic payload.")
+            raise _errors.WireError("invalid_request", "Synthetic payload.")
 
         def crash():
             raise RuntimeError("synthetic")
 
-        rows = ((fail, "invalid_request", "Synthetic payload."), (crash, "core_error", _core._INTERNAL))
+        rows = ((fail, "invalid_request", "Synthetic payload."), (crash, "core_error", _decision._INTERNAL))
         for hook, code, message in rows:
             with self.subTest(code), self.assertLogs("agent_subprocess", "ERROR") if hook is crash else _nothing():
                 transport = self.transport(_LINE, checked(), _EOF, run=operation(hook))
@@ -320,7 +330,7 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_core_that_never_answers_is_let_go_at_the_watchdog(self):
         transport = self.transport(_LINE, {"sleep_ms": 20000}, run=operation(deadline=STARTED), watchdog_seconds=0.5)
-        self.assert_error((await asyncio.wait_for(transport.result(), BOUND)).result, "core_error", _core._EXPIRED)
+        self.assert_error((await asyncio.wait_for(transport.result(), BOUND)).result, "core_error", _decision._EXPIRED)
         await asyncio.wait_for(transport.closed(), 30)
 
     async def wait_for(self, name: str) -> None:
@@ -342,7 +352,7 @@ class LoopShutdownTest(unittest.TestCase):
                 {"emit": _HELLO}, _LINE, {"touch": "asked"}, _EOF]}, _OBSERVED)
 
             async def abandon():
-                transport = _core.CoreTransport(core, operation(), lambda _: None)
+                transport = _core_transport.CoreTransport(core, operation(), lambda _: None)
                 await wait_until((Path(folder) / "asked").exists, BOUND)
                 return transport
 
@@ -359,7 +369,7 @@ class LoopShutdownTest(unittest.TestCase):
             loop = asyncio.new_event_loop()
 
             async def abandon():
-                transport = _core.CoreTransport(core, operation(), lambda _: None, watchdog_seconds=0.5)
+                transport = _core_transport.CoreTransport(core, operation(), lambda _: None, watchdog_seconds=0.5)
                 await wait_until((Path(folder) / "asked").exists, BOUND)
                 return transport
 

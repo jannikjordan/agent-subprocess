@@ -17,7 +17,13 @@ from unittest.mock import patch
 
 from _binaries import fake_core
 from _scenarios import install_sidecar, wait_until
-from agent_subprocess import Client, RunSettingError, SessionRequest, _core, _session_api
+from agent_subprocess import Client, RunSettingError, SessionRequest, _session_api
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    launch as _launch,
+    locate as _locate,
+    core_process as _process,
+)
 from test_core_check import _EOF, _HELLO, _LINE, checked, core_is_gone, frames_read, frames_sent, refusal
 
 _BOUND = 15
@@ -46,10 +52,10 @@ class ChatFixture(unittest.TestCase):
             self.transports.append(create(*args, **kwargs))
             return self.transports[-1]
 
-        self.watchdog = _core.WATCHDOG_SECONDS
+        self.watchdog = _core_transport.WATCHDOG_SECONDS
         for patched in (patch.object(_session_api, "CoreTransport", keep),
                         patch.object(_session_api, "uuid4", return_value=SimpleNamespace(hex=_REF)),
-                        patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)})):
+                        patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)})):
             self.enterContext(patched)
 
     def script(self, *steps):
@@ -138,7 +144,7 @@ class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_a_late_answer_changes_nothing(self):
         self.script(_LINE, _EOF, answer())
-        with patch.object(_core, "_SESSION_HANDSHAKE_SECONDS", 5.0):
+        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", 5.0):
             result = await self.ended()
         self.assertEqual((result.status, result.error.code), ("timed_out", "timeout"))
         self.assertEqual(self.frames(), ["check"])
@@ -147,7 +153,7 @@ class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
     async def test_a_core_that_never_answers_is_let_go_at_the_watchdog(self):
         self.script(_LINE, {"sleep_ms": 30000})
         self.watchdog = 0.5
-        with patch.object(_core, "_SESSION_HANDSHAKE_SECONDS", 5.0):
+        with patch.object(_launch, "_SESSION_HANDSHAKE_SECONDS", 5.0):
             result = await self.ended()
         self.assertEqual(result.error.code, "core_error")
         await self.nothing_stays()
@@ -196,7 +202,7 @@ class ChatCheckTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
     async def test_a_refusal_does_not_wait_for_a_core_the_system_will_not_kill(self):
         self.script(_LINE, answer(refusal=refusal("setting")), {"sleep_ms": 8000})
         self.watchdog = 0.5
-        with patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
+        with patch.object(_process._CoreProcess, "kill", side_effect=PermissionError):
             with self.assertRaises(RunSettingError):
                 async with asyncio.timeout(5):
                     await self.opening()

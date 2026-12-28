@@ -18,8 +18,8 @@ from agent_subprocess import _protocol_tables as tables
 from agent_subprocess._session_api import AssistantSession
 from agent_subprocess._session_events import SessionError
 from agent_subprocess._session_api import _CLOSING
-from agent_subprocess._session_wire import SessionFrames, encode_open_session, offered_decision
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.session import SessionFrames, encode_open_session, offered_decision
+from agent_subprocess._codec.errors import WireError
 from _policy_cells import CODEX_REASON, codex_closed
 from _repository import CURRENT, host_os
 from test_session_conformance import _BUDGET
@@ -167,7 +167,8 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(WireError) as caught:
             SessionFrames("s", "codex").accept(hello)
         self.assertEqual(caught.exception.code, "core_error")
-        from agent_subprocess._wire import InboundFrames, prepare_run
+        from agent_subprocess._codec.inbound import InboundFrames
+        from agent_subprocess._codec.run_request import prepare_run
         frame, options = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
         self.assertEqual(json.loads(frame)["approval_policy"], "auto_deny")
         self.assertEqual(options, frozenset({"approval_policy"}))
@@ -347,7 +348,7 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_core_policy_with_paused_reader_and_exhausted_reserve(self):
         import os
         from functools import partial
-        from agent_subprocess._core import CoreTransport
+        from agent_subprocess._transport.core_transport import CoreTransport
         from test_session_conformance import CloseWithoutConsumerTest
         from _binaries import debug_core
         from _session_cases import ADAPTER_HOOK, adapter_handoff

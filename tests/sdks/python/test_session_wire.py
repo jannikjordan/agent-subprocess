@@ -10,17 +10,18 @@ from decimal import Decimal
 from pathlib import Path
 
 from _repository import CURRENT
-from _asking import chat_refusal
+from _asking import chat_refusal, encode_run
 from agent_subprocess import Prompt, RunRequest, RunUsage, _protocol_tables
-from agent_subprocess._core import SessionOperation
+from agent_subprocess._operations.requests import SessionOperation
 from agent_subprocess._session_events import SessionResult, public_event
 from agent_subprocess._models import SessionRequest
-from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
-from agent_subprocess._wire import WireError, encode_run
+from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session
+from agent_subprocess._codec.errors import WireError
 
 _HELLO = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT},
                     separators=(",", ":")).encode()
 _MODULES = Path(_protocol_tables.__file__).parent
+_TRANSPORT_MODULES = sorted(f"_transport/{path.name}" for path in _MODULES.glob("_transport/*.py"))
 
 
 def provider_literals(source: str) -> list[tuple[int, str]]:
@@ -131,21 +132,21 @@ class SessionWireTest(unittest.TestCase):
 
     def test_session_modules_have_no_provider_literals(self):
         names = "|".join(sorted(_protocol_tables.PROVIDERS))
-        modules = sorted(_MODULES.glob("_session*.py"))
+        modules = sorted([*_MODULES.glob("_session*.py"), _MODULES / "_codec/session.py"])
         self.assertGreaterEqual(len(modules), 2)
         for module in modules:
             with self.subTest(module=module.name):
                 self.assertNotRegex(module.read_text("utf-8"), re.compile(rf"\b({names})\b", re.I))
 
     def test_shared_client_and_transport_have_no_provider_literals(self):
-        for name in ("_client.py", "_core.py"):
+        for name in ("_client.py", *_TRANSPORT_MODULES):
             with self.subTest(module=name):
                 self.assertEqual(provider_literals((_MODULES / name).read_text("utf-8")), [])
 
     def test_shared_guard_detects_branches_in_each_session_path(self):
         for name, anchor, provider in (
             ("_client.py", "        await session._open()", "claude"),
-            ("_core.py", "        self._send_request(budget)", "codex"),
+            ("_transport/handshake.py", "        self._send_request(budget)", "codex"),
         ):
             with self.subTest(module=name):
                 source = (_MODULES / name).read_text("utf-8")
@@ -271,6 +272,6 @@ class SessionWireTest(unittest.TestCase):
         )
 
     def test_every_event_kind_has_a_data_table(self):
-        from agent_subprocess._session_wire import _DATA
+        from agent_subprocess._codec.session import _DATA
 
         self.assertEqual(set(_DATA), _protocol_tables.SESSION_EVENT_KINDS)

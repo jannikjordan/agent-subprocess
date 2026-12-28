@@ -17,8 +17,11 @@ from _policy_cells import CODEX_OPEN
 from _asking import configured_facts, tell, evidence_off, own_rows, preflight
 from _binaries import needs_debug_core
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
-from agent_subprocess import _client, _core, _protocol_tables
-from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from agent_subprocess import _client, _protocol_tables
+from agent_subprocess._transport import locate as _locate
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.run_request import prepare_run
 from test_operation_discovery import entry, statuses
 
 RUN = 'configured'
@@ -147,7 +150,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                 {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='failed', text=None,
                     error=dict(code=code, message=message)))},
             ]}, 'observed.jsonl')
-            with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex=RUN)):
+            with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex=RUN)):
                 async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
                     result = await run.wait()
                 self.assertEqual(result.error.code, code)
@@ -191,7 +194,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                                   status='succeeded', text=text, error=None, **summaries))})
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
                     ids = iter([RUN, 'reply'])
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
                         request = RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli',
                                              workspace_trusted=True, tags={'job': 'approval-tag'})
                         async with Client().start(request) as run:
@@ -309,7 +312,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['interactive'])},
                         {'read_stdin': {}},
                     ]}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}):
                         async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
                             result = await run.wait()
                             await run._transport.closed()

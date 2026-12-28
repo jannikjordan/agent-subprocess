@@ -18,9 +18,11 @@ import zlib
 from _repository import CURRENT, OLDER_CORE, host_os
 from agent_subprocess import Client, ImageInput, Prompt, RunRequest, RunSettingError, Session
 from agent_subprocess import _protocol_tables as _tables
-from agent_subprocess._core import RunOperation, _request_frame
+from agent_subprocess._operations.requests import RunOperation, _request_frame
 from agent_subprocess._settings import read_run
-from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import MissingCoreFeature, WireError
+from agent_subprocess._codec.run_request import prepare_run
 from _binaries import real_core
 from _scenarios import install_fake, launches, observations
 

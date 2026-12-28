@@ -20,7 +20,7 @@ from _binaries import fake_cli, needs_debug_core, real_core
 from _process_fixture import eventually
 from _scenarios import install_fake, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, _client
-from agent_subprocess._core import CORE_PATH_VARIABLE
+from agent_subprocess._transport.locate import CORE_PATH_VARIABLE
 from test_conformance import (
     CONFINE_HOOK, FIXTURE_ACCOUNTS, FIXTURE_SESSION_ID, HOOK_PREFIX,
     report_scenario, report_spec,

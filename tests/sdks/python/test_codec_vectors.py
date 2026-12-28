@@ -8,8 +8,9 @@ from _repository import REPOSITORY, CURRENT
 
 from agent_subprocess._models import SessionRequest
 from agent_subprocess._session_events import SessionEvent, public_event
-from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
-from agent_subprocess._wire import InboundFrames, WireError
+from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
 
 _VECTORS = REPOSITORY / "tests/conformance/codec"
 

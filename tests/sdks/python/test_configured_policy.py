@@ -13,7 +13,9 @@ from _scenarios import ScopedCoreTestMixin
 from agent_subprocess import Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _protocol_tables as tables
 from agent_subprocess._session_events import SessionError
-from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.run_request import prepare_run
 from _policy_cells import CODEX_OPEN, close_codex, load_generator
 from _asking import configured_facts, tell, evidence_off, preflight
 from _binaries import needs_debug_core
@@ -236,7 +238,8 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
         import os
         from _binaries import fake_core
         from _scenarios import workspace_directory, install_sidecar, read_observations
-        from agent_subprocess import Client, _core
+        from agent_subprocess import Client
+        from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 async with self.case_directory() as directory:
@@ -247,11 +250,11 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                         {'read_stdin': {'lines': 1}},
                     ]}, 'observed.jsonl')
                     writes = []
-                    original = _core.CoreTransport._write
+                    original = _core_transport.CoreTransport._write
                     def observe(owner, frame):
                         writes.append(frame)
                         return original(owner, frame)
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_core.CoreTransport, '_write', observe):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_core_transport.CoreTransport, '_write', observe):
                         result = await Client().run(RunRequest(provider, root, Prompt.text('Synthetic'),
                             permissions='user_cli', workspace_trusted=True, approval_policy=choice))
                     self.assertEqual(result.error.code, 'core_error')
@@ -261,7 +264,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
 
     async def test_multiple_pending_eof_capacity_and_blocked_writes_settle(self):
         from agent_subprocess import RunResult, RunError
-        from agent_subprocess._wire import Finished
+        from agent_subprocess._codec.results import Finished
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 for credited in (False, True):

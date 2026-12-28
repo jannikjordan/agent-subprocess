@@ -1,55 +1,29 @@
 """Private protocol codec for an interactive session."""
 
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from . import _protocol_tables as tables
-from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
-from ._wire import (
-    app_server_name,
-    app_tools_fields,
+from .. import _protocol_frames as frames, _protocol_tables as tables
+from .._models import Provider, SessionRequest
+from .errors import _bad_frame, _bad_request
+from .fields import ByMember, Field, _is_bool, _is_object, _matches
+from .frame_reader import _validate, parse_frame
+from .outbound import (
     CANCEL_FRAME as _CANCEL_FRAME,
-    ByMember,
-    Field,
-    Hello,
-    WireError,
-    _AUTH_SOURCE,
-    _argv,
-    _bad_frame,
-    _bad_request,
-    _deadline,
-    _decode_hello,
-    _encode,
-    _EveryMember,
-    _FORBIDDEN,
-    _HELLO,
-    _is_bool,
-    _is_list,
-    _is_nonempty_str,
-    _is_object,
-    _is_optional_object,
-    _is_optional_str,
-    _is_str,
-    _matches,
-    _model_fields,
-    _next_sequence,
-    _one_of,
-    _provider,
     _RUN_ID,
-    _USAGE_SUMMARY,
-    _validate,
-    _whole,
+    _argv,
+    _deadline,
+    _encode,
+    _model_fields,
+    _provider,
     _working_directory,
-    parse_frame,
 )
+from .results import Hello, _decode_hello, _next_sequence
+from .run_request import app_tools_fields
 
 _ID = _matches(_RUN_ID)
-_IDENTIFIER = _matches(re.compile(r"-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}"))
-_REVIEW_ID_PREFIX = "review:"
-_REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"))
-_REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
+_IDENTIFIER = _matches(re.compile(tables.IDENTIFIER_PATTERN))
 # Sent with every session the core lists it for; the app sets nothing.
 AGENT_APPROVALS_FEATURE = "agent_approvals"
 
@@ -124,41 +98,6 @@ def encode_open_session(
     return _encode(frame)
 
 
-def _send_text(value: object) -> bool:
-    if not isinstance(value, str) or not 0 < len(value) <= MAX_PROMPT_BYTES or "\x00" in value:
-        return False
-    try:
-        return len(value.encode("utf-8")) <= MAX_PROMPT_BYTES
-    except UnicodeEncodeError:
-        return False
-
-
-_COMMANDS = {
-    "send": {"text": Field(_send_text)},
-    "approval_reply": {
-        "request_id": _REQUEST_ID,
-        "review_id": _FORBIDDEN,
-        "decision": Field(_IDENTIFIER),
-        "message": Field(_is_str, required=False),
-        "answers": Field(
-            lambda value: isinstance(value, dict) and all(
-                _is_str(key) and _is_str(answer) for key, answer in value.items()
-            ),
-            required=False,
-        ),
-        "usage_summary": _USAGE_SUMMARY,
-        "next_mode": Field(_IDENTIFIER, required=False),
-    },
-    "interrupt": {},
-    "set_mode": {
-        "approval_mode": Field(_IDENTIFIER),
-        "acknowledge_unrestricted": Field(_is_bool, required=False),
-    },
-    "set_title": {"title": Field(_is_nonempty_str)},
-    "close": {},
-}
-
-
 def offered_decision(data: dict) -> str | None:
     """The core's answer to a card under the policy, if the card offers it."""
     choice = data.get("policy_decision")
@@ -173,10 +112,10 @@ def encode_command(kind: str, command_id: str | None = None, /, **data: Any) -> 
         return _CANCEL_FRAME
     if not _ID(command_id):
         raise _bad_request("The command ID must be 1 to 128 safe characters.")
-    if not isinstance(kind, str) or kind not in _COMMANDS:
+    if not isinstance(kind, str) or kind not in frames.SESSION_COMMANDS:
         raise _bad_request("Unknown session command.")
     frame = {"type": kind, "command_id": command_id}
-    for name, field in _COMMANDS[kind].items():
+    for name, field in frames.SESSION_COMMANDS[kind].items():
         if name in data and field.check(data[name]):
             frame[name] = data[name]
         elif name in data or field.required:
@@ -184,157 +123,9 @@ def encode_command(kind: str, command_id: str | None = None, /, **data: Any) -> 
     return _encode(frame)
 
 
-def _array(check, *, nonempty=False, unique=False, required=True) -> Field:
-    return Field(
-        lambda value: isinstance(value, list) and (bool(value) or not nonempty)
-        and all(map(check, value)) and (not unique or len(set(value)) == len(value)),
-        required=required,
-        inner=(None,),
-    )
+_DATA = frames.SESSION_DATA
 
 
-def _content_text(value: object, *, limit: int = 256 * 1024) -> bool:
-    return isinstance(value, str) and len(value) <= limit and len(value.encode("utf-8")) <= limit
-
-
-_ERROR = Field(_is_optional_object, inner={
-    "code": Field(_one_of(*tables.ERROR_CODES, *tables.SESSION_ERROR_CODES)),
-    "message": Field(_is_nonempty_str),
-    "reason": Field(_one_of(*tables.ERROR_REASONS), required=False),
-    "tool": Field(_is_nonempty_str, required=False),
-    "remedy": Field(_is_nonempty_str, required=False),
-})
-_NATIVE = Field(_is_optional_str)
-_TITLE = {"title": Field(_is_optional_str), "title_source": Field(_one_of(*tables.TITLE_SOURCES))}
-_TRUNCATED = Field(_is_bool, required=False)
-_OPTIONAL_ID = Field(lambda value: value is None or _ID(value), required=False)
-# The schema leaves it out instead of sending null.
-_AGENT_ID = Field(_ID, required=False)
-_TEXT = {"text": Field(_content_text)}
-_JSON = Field(lambda value: True, required=False, inner=True)
-_CONTENT = Field(_content_text)
-_OPTIONAL_CONTENT = Field(_content_text, required=False)
-_NULLABLE_CONTENT = Field(
-    lambda value: value is None or _content_text(value), required=False,
-)
-_USAGE = Field(_is_optional_object, inner=_EveryMember(Field(_whole(0))))
-_I64 = _whole(-(1 << 63), (1 << 63) - 1)
-_DECISION = _one_of(*tables.DECISIONS)
-_REVIEW = {"review_id": Field(_REVIEW_ID), "call_id": _OPTIONAL_ID}
-
-_QUESTION = {
-    "id": Field(_is_str),
-    "header": Field(_is_str, required=False),
-    "question": _CONTENT,
-    "multi_select": Field(_is_bool),
-    "options": Field(_is_list, inner=({
-        "label": _CONTENT,
-        "description": _OPTIONAL_CONTENT,
-    },)),
-}
-_CHANGE = {
-    "path": Field(_is_str),
-    "kind": Field(_one_of(*tables.FILE_CHANGE_KINDS)),
-    "diff": _OPTIONAL_CONTENT,
-    "move_path": Field(_is_str, required=False),
-}
-_ACTION = {
-    "tool": Field(_is_str, required=False),
-    "input": _JSON,
-    "paths": _array(_is_str, required=False),
-    "rule": Field(_is_object, required=False, inner={
-        "text": _CONTENT, "scope": Field(_one_of("session")),
-    }),
-    "questions": Field(lambda value: isinstance(value, list) and bool(value), required=False, inner=(_QUESTION,)),
-    "plan": _OPTIONAL_CONTENT,
-    "next_modes": _array(_one_of(*tables.PLAN_EXIT_MODES), nonempty=True, unique=True, required=False),
-    "command": _OPTIONAL_CONTENT,
-    "cwd": Field(_is_str, required=False),
-    "reason": Field(_is_optional_str, required=False),
-    "command_actions": Field(_is_list, required=False, inner=True),
-    "network": Field(_is_optional_object, required=False, inner={
-        "host": Field(lambda value: _is_nonempty_str(value)
-                      and not re.search(r"[\s\x00-\x20\x7f-\x9f]", value)),
-        "protocol": Field(_one_of(*tables.NETWORK_APPROVAL_PROTOCOLS)),
-    }),
-    "changes": Field(lambda value: isinstance(value, list) and bool(value), required=False, inner=(_CHANGE,)),
-    "grant_root": Field(_is_optional_str, required=False),
-    "permissions": Field(_is_object, required=False, inner=True),
-}
-
-_DATA = {
-    "session": {
-        "native_session_id": _NATIVE,
-        "state": Field(_one_of(*tables.SESSION_STATES)),
-        "approval_mode": Field(_one_of(*tables.APPROVAL_MODES)),
-        "model": Field(_is_optional_str),
-        "cwd": Field(_is_str),
-        **_TITLE,
-    },
-    "turn_started": {"command_id": Field(_ID)},
-    "answer_delta": _TEXT,
-    "answer_snapshot": {**_TEXT, "truncated": _TRUNCATED},
-    "tool_call": {
-        "call_id": Field(_ID),
-        "tool": Field(_is_str),
-        "server": Field(app_server_name, required=False),
-        "category": Field(_one_of(*tables.TOOL_CATEGORIES)),
-        "status": Field(_one_of(*tables.TOOL_STATUSES)),
-        "input": _JSON,
-        "paths": _array(_is_str, required=False),
-        "command": _NULLABLE_CONTENT,
-        "cwd": Field(_is_optional_str, required=False),
-        "output": _NULLABLE_CONTENT,
-        "exit_code": Field(lambda value: value is None or _I64(value), required=False),
-        "diff": _NULLABLE_CONTENT,
-        "parent_call_id": _OPTIONAL_ID,
-        "truncated": _TRUNCATED,
-    },
-    "approval_request": {
-        "request_id": _REQUEST_ID,
-        "kind": Field(_one_of(*tables.APPROVAL_KINDS)),
-        "call_id": _OPTIONAL_ID,
-        "decisions": _array(_DECISION, nonempty=True, unique=True),
-        "preview_complete": Field(_is_bool),
-        "action": Field(_is_object, inner=_ACTION),
-        "truncated": _TRUNCATED,
-        "agent_id": _AGENT_ID,
-        # A decision this SDK does not know is one the card does not offer.
-        "policy_decision": Field(_is_optional_str, required=False, unique=True),
-    },
-    "approval_resolved": {
-        "request_id": _REQUEST_ID,
-        "reason": Field(_one_of(*tables.RESOLUTION_REASONS)),
-        "decision": Field(lambda value: value is None or _DECISION(value)),
-        "agent_id": _AGENT_ID,
-    },
-    "approval_review_started": _REVIEW,
-    "approval_review_completed": {
-        **_REVIEW, "status": Field(_one_of(*tables.APPROVAL_REVIEW_STATUSES)),
-    },
-    "plan": {
-        "entries": Field(_is_list, inner=({
-            "text": Field(_content_text), "status": Field(_one_of(*tables.PLAN_STATUSES)),
-        },)),
-        "truncated": _TRUNCATED,
-    },
-    "usage": {"usage": _USAGE, "usage_summary": _USAGE_SUMMARY},
-    "title": _TITLE,
-    "notice": {
-        "reason": Field(_one_of(*tables.NOTICE_REASONS)),
-        "count": Field(_whole(1), required=False),
-        "method": Field(_is_str, required=False),
-        "message": Field(lambda value: _content_text(value, limit=4096), required=False),
-    },
-    "command_result": {
-        "command_id": Field(_ID), "outcome": Field(_one_of(*tables.COMMAND_OUTCOMES)), "error": _ERROR,
-    },
-    "turn_finished": {
-        "outcome": Field(_one_of(*tables.TURN_OUTCOMES)), "error": _ERROR,
-        "usage_summary": _USAGE_SUMMARY,
-        "next_mode": Field(_one_of(*tables.PLAN_EXIT_MODES), required=False),
-    },
-}
 def _count_content(fields: dict[str, Field], path: str) -> dict[str, Field]:
     name, separator, nested = path.partition(".")
     field = fields[name]
@@ -354,44 +145,15 @@ def _event_data(kind: str, fields: dict[str, Field]) -> Field:
     return Field(_is_object, inner=fields, content_limit=tables.TOOL_DATA_BYTES if paths else None)
 
 
-_IDENTITY = {"session_ref": Field(_ID), "provider": Field(_one_of(*tables.PROVIDERS))}
 _EVENT = {
-    **_IDENTITY,
-    "sequence": Field(_whole(1)),
-    "kind": Field(_one_of(*tables.SESSION_EVENT_KINDS)),
-    "turn_id": Field(lambda value: value is None or _ID(value)),
+    **frames.SESSION_EVENT,
     "data": Field(_is_object, inner=ByMember(
         "kind", {kind: _event_data(kind, fields) for kind, fields in _DATA.items()},
     )),
 }
-_FINISHED = {
-    "session": Field(_is_object, inner={
-        **_IDENTITY, "status": Field(_one_of(*tables.SESSION_STATUSES)),
-        "error": _ERROR, "native_session_id": _NATIVE, "auth_source": _AUTH_SOURCE,
-    }),
-    "result": _FORBIDDEN,
-    "providers": _FORBIDDEN,
-    "auth": _FORBIDDEN,
-    "workspace_trust": _FORBIDDEN,
-    "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
-}
-def _uint(minimum: int, maximum: int):
-    return lambda value: type(value) is int and minimum <= value <= maximum
+_DONE, _RUN_DONE = frames.COMMANDS_DONE, frames.RUN_COMMANDS_DONE
+_TABLES = {"hello": frames.HELLO, "session_event": _EVENT, "finished": frames.SESSION_FINISHED, "commands_done": _DONE}
 
-
-_DONE = {
-    **_IDENTITY,
-    "last_sequence": Field(_uint(0, (1 << 64) - 1), unsigned=True),
-    "ordinary_count": Field(_uint(0, tables.RECEIPT_FRAMES), unsigned=True),
-    "close_id": Field(lambda value: value is None or _ID(value)),
-    "status": Field(_one_of(*tables.SESSION_STATUSES)),
-    "error_code": Field(lambda value: value is None or _one_of(*tables.ERROR_CODES, *tables.SESSION_ERROR_CODES)(value)),
-}
-_DONE = {name: replace(field, unique=True) for name, field in _DONE.items()}
-_RUN_DONE = {**_DONE, "error_code": replace(
-    _DONE["error_code"], check=lambda value: value is None or _one_of(*tables.ERROR_CODES, *tables.CONFIGURED_RUN_ONLY_ERROR_CODES)(value),
-)}
-_TABLES = {"hello": _HELLO, "session_event": _EVENT, "finished": _FINISHED, "commands_done": _DONE}
 
 def _validate_approval(data: dict[str, Any]) -> None:
     kind, action, complete = data["kind"], data["action"], data["preview_complete"]
@@ -504,7 +266,10 @@ class SessionFrames:
 
     def accept(self, line: bytes | bytearray) -> Hello | dict[str, Any]:
         """Accept a complete line without its newline and validate it."""
-        frame = parse_frame(line, tables=self._tables)
+        return self.accept_frame(parse_frame(line, tables=self._tables), len(line))
+
+    def accept_frame(self, frame: dict[str, Any], size: int) -> Hello | dict[str, Any]:
+        """Validate one decoded frame whose line had `size` bytes."""
         kind = frame["type"]
         expected = ("session_event", "finished", "commands_done") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
@@ -546,7 +311,7 @@ class SessionFrames:
             _validate_event(frame)
             if self.credited and frame["kind"] == "command_result":
                 command_id = frame["data"]["command_id"]
-                if (len(line) + 1 > tables.RECEIPT_BYTES or self.barrier is not None or command_id in self._receipts
+                if (size + 1 > tables.RECEIPT_BYTES or self.barrier is not None or command_id in self._receipts
                     or (command_id not in self._ordinary and command_id != self._close_id)):
                     raise _bad_frame("The core sent an invalid command receipt.")
                 self._receipts.add(command_id)

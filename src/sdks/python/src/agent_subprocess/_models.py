@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from ._image_input import ImageInput, snapshot_images
+from ._protocol_tables import STATUS_OF_CODE
 
 MAX_PROMPT_BYTES = 1_048_576
 
@@ -22,6 +23,11 @@ EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
+
+
+def _status_of(code: str) -> RunStatus:
+    """The status of a result that failed with `code`."""
+    return STATUS_OF_CODE.get(code, "failed")
 
 
 def _restore_slots(instance: object, state: list[object]) -> None:
@@ -314,6 +320,11 @@ class RunError:
     resets_at: datetime | None = None
 
     __setstate__ = _restore_slots
+
+
+def _as_error(kind, error):
+    """Another error type with the five fields that every one of them shares."""
+    return kind(error.code, error.message, error.reason, error.tool, error.remedy)
 
 
 class RunSettingError(ValueError):

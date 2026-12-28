@@ -19,8 +19,10 @@ from unittest.mock import patch
 from _binaries import copy_binary, fake_core, real_core
 from _repository import CURRENT
 from _scenarios import install_fake, install_sidecar
-from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, RunSettingError,
-                              Session, _client, _core, _run_check)
+from agent_subprocess import (
+    AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, RunSettingError, Session, _client, _run_check,
+)
+from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
 from agent_subprocess._settings import read_run
 
 BOUND = 20
@@ -79,7 +81,7 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        core = patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(real_core())})
+        core = patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(real_core())})
         core.start()
         self.addCleanup(core.stop)
         self.cli = install_fake(self.root, "codex", {"run": {"steps": []}})
@@ -91,13 +93,13 @@ class CheckParityTest(unittest.IsolatedAsyncioTestCase):
     @contextmanager
     def written(self):
         """The frames the run's transport wrote."""
-        frames, write = [], _core.CoreTransport.write_frame
+        frames, write = [], _core_transport.CoreTransport.write_frame
 
         def record(transport, frame):
             frames.append(json.loads(bytes(frame)))
             return write(transport, frame)
 
-        with patch.object(_core.CoreTransport, "write_frame", record):
+        with patch.object(_core_transport.CoreTransport, "write_frame", record):
             yield frames
 
     async def both(self, selection: RunRequest, executable=None, entry: str = "session"):

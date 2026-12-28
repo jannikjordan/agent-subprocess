@@ -14,9 +14,11 @@ from unittest.mock import patch
 
 from _binaries import fake_core
 from _scenarios import install_sidecar, wait_until
-from agent_subprocess import (AppToolsConfig, AppToolsServers, Client, Prompt, ReportSpec, ReportType, RunRequest,
-                              RunSettingError, SessionRequest, _client, _core)
-from agent_subprocess._core_operations import RunOperation
+from agent_subprocess import (
+    AppToolsConfig, AppToolsServers, Client, Prompt, ReportSpec, ReportType, RunRequest, RunSettingError, SessionRequest, _client,
+)
+from agent_subprocess._transport import locate as _locate
+from agent_subprocess._operations.requests import RunOperation
 from agent_subprocess._settings import snapshot
 from test_core_check import _DONE, _EOF, _HELLO, _LINE, BOUND, RUN_ID, checked, frames_sent, refusal
 
@@ -172,7 +174,7 @@ class RunSnapshotTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.core = self.root / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
-        self.enterContext(patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)}))
+        self.enterContext(patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)}))
         self.enterContext(patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)))
 
     async def frames_of(self, request, client=None, change=lambda: None):

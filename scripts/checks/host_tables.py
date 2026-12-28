@@ -75,6 +75,34 @@ def _installer_codes(load) -> dict:
     }
 
 
+def _frozen(members: list) -> str:
+    """A frozenset literal that is written the same way every time."""
+    return f"frozenset({{{', '.join(map(repr, sorted(members)))}}})"
+
+
+def _member_lines(load) -> list[str]:
+    """The members each authentication frame and installer answer hold, no more and no fewer."""
+    event, result = load("auth-event"), load("auth")["$defs"]["result"]
+    data = {frame["properties"]["kind"]["const"]: tuple(sorted(frame["properties"]["data"].get("required", ())))
+            for frame in event["oneOf"]}
+    finished = next(branch for branch in load("finished")["oneOf"] if "auth" in branch["required"])
+    error = result["properties"]["error"]["anyOf"][0]
+    definitions = load("install-cli")["$defs"]
+    remedies = definitions["result"]["properties"]["remedy"]["enum"]
+    return [
+        f"AUTH_EVENT_MEMBERS = {_frozen(event['required'])}",
+        f"AUTH_DATA_MEMBERS = {data!r}",
+        f"AUTH_SIGN_IN_KINDS = {event['x-sign-in-kinds']!r}",
+        f"AUTH_FINISHED_MEMBERS = {_frozen(finished['required'])}",
+        f"AUTH_RESULT_MEMBERS = {_frozen(result['required'])}",
+        f"AUTH_ERROR_MEMBERS = {_frozen(error['required'])}",
+        f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
+        f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
+        f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",
+        f"INSTALL_REMEDIES = {_frozen(remedies)}",
+    ]
+
+
 def python_lines(load, pointer) -> list[str]:
     """What an SDK needs before a core runs, or after it died, and to check an installer answer."""
     terminal = load("auth")["x-auth-caller-terminal"]
@@ -95,6 +123,7 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
         f"INSTALL_SOURCES = {sources!r}",
+        *_member_lines(load),
     ]
 
 

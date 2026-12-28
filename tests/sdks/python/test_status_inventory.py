@@ -17,7 +17,15 @@ from _repository import CURRENT, OLDER_CORE
 from _rule_values import CASES
 from _rule_facts import FakeCore, ask_real_core, changed_entries, complete, listing_steps
 from _scenarios import READ_PROMPT, install_fake, read_observations
-from agent_subprocess import Client, ProviderInfo, RunSettingError, _core, _core_check, _run_check, _status, _wire
+from agent_subprocess import Client, ProviderInfo, RunSettingError, _run_check, _status
+from agent_subprocess._codec import (
+    check as _check,
+    errors as _errors,
+    frame_reader as _frame_reader,
+    json_syntax as _json_syntax,
+    providers as _providers,
+)
+from agent_subprocess._transport import core_transport as _core_transport, decision as _decision, locate as _locate
 from agent_subprocess import _protocol_tables as tables
 
 _STALE = _status._STALE
@@ -118,7 +126,7 @@ class InventoryTest(unittest.TestCase):
                 answered = self.names(**query)
                 with Starts() as started:
                     rows = info.feature_status(**query)
-                self.assert_closed(rows, _core._cannot_run(gone))
+                self.assert_closed(rows, _locate._cannot_run(gone))
                 unlisted = [name for name in query["selected"] if name not in answered]
                 self.assertEqual([row.name for row in rows], answered + unlisted)
                 self.assertEqual(started, [])
@@ -127,7 +135,7 @@ class InventoryTest(unittest.TestCase):
         client = Client()
         client._core = Path(self.folder.name) / "absent-core"
         info = asyncio.run(client.list_providers())[0]
-        with patch.object(_core, "configured_core", return_value=real_core()), Starts() as started:
+        with patch.object(_locate, "configured_core", return_value=real_core()), Starts() as started:
             for query in ({}, _QUERY, {"operation": "auth"}):
                 with self.subTest(query=query):
                     rows = pickle.loads(pickle.dumps(info)).feature_status(**query)
@@ -215,7 +223,7 @@ class InventoryTest(unittest.TestCase):
             changed = dataclasses.replace(info)
             for operation in ("run", "interactive", "auth"):
                 with self.subTest(entry=name, operation=operation), \
-                        patch.object(_core, "configured_core", return_value=real_core()):
+                        patch.object(_locate, "configured_core", return_value=real_core()):
                     rows = changed.feature_status(operation=operation)
                     self.assertTrue(rows)
                     self.assertEqual([row.name for row in rows if row.available], [])
@@ -266,7 +274,7 @@ class HandBuiltTest(unittest.TestCase):
         for query in queries:
             with self.subTest(query=query):
                 answered = [row.name for row in ProviderInfo("claude").feature_status(**query)]
-                with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
+                with patch.object(_locate, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
                     closed = ProviderInfo("claude").feature_status(**query)
                 self.assertEqual({row.code for row in closed}, {"core_error"})
                 names = [row.name for row in closed]
@@ -287,7 +295,7 @@ class ScriptedCoreTest(unittest.TestCase):
 
     def ask(self, hello=_HELLO, *steps):
         self.core.script(hello, *steps)
-        with patch.object(_core, "configured_core", return_value=self.core.path), Starts() as started:
+        with patch.object(_locate, "configured_core", return_value=self.core.path), Starts() as started:
             rows = ProviderInfo("codex").feature_status(operation="run", selected=("reports",))
         self.assertEqual(len(started), 1)
         self.assertIsNotNone(started[0].wait(timeout=30))
@@ -304,9 +312,9 @@ class ScriptedCoreTest(unittest.TestCase):
         self.assertEqual(self.ask(hello), {(False, "core_error", OLDER_CORE)})
 
     def test_a_silent_core_is_killed_at_the_watchdog(self):
-        with patch.object(_core, "WATCHDOG_SECONDS", 1):
+        with patch.object(_core_transport, "WATCHDOG_SECONDS", 1):
             answer = self.ask(_HELLO, {"read_stdin": {}})
-        self.assertEqual(answer, {(False, "core_error", _core._EXPIRED)})
+        self.assertEqual(answer, {(False, "core_error", _decision._EXPIRED)})
 
     def test_an_interrupted_question_leaves_no_core_behind(self):
         class Interrupted(threading.Event):
@@ -319,7 +327,7 @@ class ScriptedCoreTest(unittest.TestCase):
                 self.answered = Interrupted()
 
         self.core.script(_HELLO, {"read_stdin": {}})
-        with patch.object(_core, "configured_core", return_value=self.core.path), \
+        with patch.object(_locate, "configured_core", return_value=self.core.path), \
                 patch.object(_run_check, "_Dialogue", Dialogue), Starts() as started:
             with self.assertRaises(KeyboardInterrupt):
                 ProviderInfo("codex").feature_status(operation="run", selected=("reports",))
@@ -385,22 +393,22 @@ class InventoryFactsTest(unittest.TestCase):
 
     def test_whole_numbers_stay_whole_at_any_size(self):
         line = '{"version": [%d, %d], "used": 0.5}' % (10 ** 19, -(2 ** 64))
-        parsed = _wire._DECODER.decode(line)
-        facts = _wire._inventory_facts({"version": parsed["version"], "limits": parsed["used"]})
+        parsed = _json_syntax._DECODER.decode(line)
+        facts = _providers._inventory_facts({"version": parsed["version"], "limits": parsed["used"]})
         self.assertEqual(json.dumps(facts), '{"version": [10000000000000000000, -18446744073709551616], "limits": 0.5}')
 
     def test_a_whole_number_written_as_a_decimal_stays_whole(self):
         line = '{"version": 9007199254740993.0, "plan": 1E+3, "limits": [-9007199254740993.00, 0.5, 100.0]}'
-        facts = _wire._inventory_facts(_wire._DECODER.decode(line))
+        facts = _providers._inventory_facts(_json_syntax._DECODER.decode(line))
         self.assertEqual(json.dumps(facts),
                          '{"version": 9007199254740993, "plan": 1000, "limits": [-9007199254740993, 0.5, 100]}')
 
     def test_a_huge_exponent_builds_no_giant_number(self):
-        parsed = _wire._DECODER.decode('{"window_minutes": 1E+999999999}')
+        parsed = _json_syntax._DECODER.decode('{"window_minutes": 1E+999999999}')
         # No field allows it, and as a fact it would not be written out digit by digit.
-        with self.assertRaisesRegex(_wire.WireError, "window_minutes"):
-            _wire._validate(dict(parsed, kind="session", used_percent=1, resets_at=None), "limits", _wire._WINDOW)
-        self.assertEqual(_wire._inventory_facts({"limits": parsed["window_minutes"]}), {"limits": float("inf")})
+        with self.assertRaisesRegex(_errors.WireError, "window_minutes"):
+            _frame_reader._validate(dict(parsed, kind="session", used_percent=1, resets_at=None), "limits", _frame_reader._WINDOW)
+        self.assertEqual(_providers._inventory_facts({"limits": parsed["window_minutes"]}), {"limits": float("inf")})
 
 
 class DeliveredAnswersTest(unittest.TestCase):
@@ -412,7 +420,7 @@ class DeliveredAnswersTest(unittest.TestCase):
                "eligible_native_tools": []}
         key = ["run", "prompt_only", None, False, "ask"]
         good = {"queries": [[key, [0]]], "answers": [row]}
-        self.assertEqual(len(_wire._status_answers(good)), 1)
+        self.assertEqual(len(_providers._status_answers(good)), 1)
         for name, value in (
                 ("no queries", {"answers": [row]}),
                 ("a row beyond the list", dict(good, queries=[[key, [1]]])),
@@ -440,8 +448,8 @@ class DeliveredAnswersTest(unittest.TestCase):
                 ("numbers that are no list", dict(good, queries=[[key, {}]])),
                 ("numbers as text", dict(good, queries=[[key, ""]])),
                 ("no object", [])):
-            with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
-                _wire._status_answers(json.loads(json.dumps(value)))
+            with self.subTest(wrong=name), self.assertRaises(_errors.WireError):
+                _providers._status_answers(json.loads(json.dumps(value)))
 
     def test_a_wrong_fresh_answer_is_refused(self):
         row = {"name": "text", "available": True, "code": None, "message": None, "minimum_version": None,
@@ -452,7 +460,7 @@ class DeliveredAnswersTest(unittest.TestCase):
 
         def answer(**members):
             frame = {"type": "status", "id": "q", "refusal": None, "features": [row], **members}
-            return _core_check.StatusFrames("q").accept(json.dumps(frame).encode())
+            return _check.StatusFrames("q").accept(json.dumps(frame).encode())
 
         self.assertEqual(len(answer().features), 1)
         self.assertEqual(answer(refusal=refusal, features=[]).refusal, refusal)
@@ -466,7 +474,7 @@ class DeliveredAnswersTest(unittest.TestCase):
                 ("a refusal that is no object", {"refusal": [], "features": []}),
                 ("row checks that are no list", {"features": [dict(row, deferred_checks={})]}),
                 ("row tools as text", {"features": [dict(row, eligible_native_tools="")]})):
-            with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
+            with self.subTest(wrong=name), self.assertRaises(_errors.WireError):
                 answer(**members)
 
 

@@ -9,13 +9,16 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from . import _protocol_tables as tables
-from ._install import _text
-from ._models import Provider, RunError
+from ._codec.fields import _text
+from ._models import Provider, RunError, _status_of
 from ._outcome import outcome_holds
-from ._wire import Finished, InboundFrames, _bad_frame, _encode
+from ._codec.errors import _bad_frame
+from ._codec.inbound import InboundFrames
+from ._codec.outbound import _encode
+from ._codec.results import Finished
 
 if TYPE_CHECKING:
-    from ._core import CoreLocation
+    from ._transport.locate import CoreLocation
 
 AuthMethod = Literal["browser", "device", "gui", "terminal"]
 AuthAction = Literal["status", "sign_in", "sign_out"]
@@ -24,6 +27,7 @@ AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
 AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgment"]
 
 _PROBLEM = "The core sent an invalid authentication frame."
+_is_message = _text(*tables.AUTH_MESSAGE_LENGTH)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +201,7 @@ class AuthOperation:
             hint = tables.AUTH_TIMEOUT_HINTS.get((self.provider, self.method))
             if hint:
                 error = RunError(error.code, f"{error.message} {hint}")
-        outcome = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
+        outcome = _status_of(error.code)
         return Finished(AuthResult(**self.identity(), outcome=outcome, status="unknown", error=error))
 
 
@@ -230,7 +234,7 @@ class AuthFrames(InboundFrames):
         return all(frame.get(key) == value for key, value in self.operation.identity().items())
 
     def _event(self, frame):
-        if (set(frame) != {"type", "auth_id", "provider", "action", "sequence", "kind", "data"}
+        if (set(frame) != tables.AUTH_EVENT_MEMBERS
                 or frame["type"] != "auth_event" or not self._matches(frame)
                 or type(frame["sequence"]) is not int or frame["sequence"] != self.sequence + 1):
             return None
@@ -240,11 +244,11 @@ class AuthFrames(InboundFrames):
         event = None
         if sequence == 1 and kind == "started" and not data:
             event = AuthStarted(sequence)
-        if sequence == 2 and self.operation.action == "sign_in" and kind == _SIGN_IN_EVENT_KIND.get(self.operation.method):
+        if sequence == 2 and self.operation.action == "sign_in" and kind == tables.AUTH_SIGN_IN_KINDS.get(self.operation.method):
             url = data.get("url")
-            if kind == "browser_challenge" and set(data) == {"url"} and type(url) is str and _browser_url(url):
+            if kind == "browser_challenge" and set(data) == set(tables.AUTH_DATA_MEMBERS[kind]) and type(url) is str and _browser_url(url):
                 event = AuthBrowserChallenge(sequence, url)
-            if kind == "device_challenge" and set(data) == {"url", "code"} and url == tables.AUTH_DEVICE_ADDRESS["url"]:
+            if kind == "device_challenge" and set(data) == set(tables.AUTH_DATA_MEMBERS[kind]) and url == tables.AUTH_DEVICE_ADDRESS["url"]:
                 code = data["code"]
                 if type(code) is str and _device_code(code):
                     event = AuthDeviceChallenge(sequence, url, code)
@@ -257,10 +261,10 @@ class AuthFrames(InboundFrames):
         return event
 
     def _result(self, frame):
-        if set(frame) != {"type", "auth"} or type(frame["auth"]) is not dict:
+        if set(frame) != tables.AUTH_FINISHED_MEMBERS or type(frame["auth"]) is not dict:
             return None
         result = frame["auth"]
-        if (set(result) != {"auth_id", "provider", "action", "outcome", "status", "plan", "error", "cancellation"}
+        if (set(result) != tables.AUTH_RESULT_MEMBERS
                 or not self._matches(result)):
             return None
         outcome, status, plan, error, cancellation = (
@@ -272,7 +276,7 @@ class AuthFrames(InboundFrames):
                 or (cancellation is not None and (type(cancellation) is not str or cancellation not in tables.AUTH_CANCELLATIONS))):
             return None
         if error is not None:
-            if (type(error) is not dict or set(error) != {"code", "message"} or not _text(error["message"])
+            if (type(error) is not dict or set(error) != tables.AUTH_ERROR_MEMBERS or not _is_message(error["message"])
                     or type(error["code"]) is not str or error["code"] not in tables.AUTH_ERROR_CODES):
                 return None
             error = RunError(error["code"], error["message"])
@@ -287,15 +291,12 @@ class AuthFrames(InboundFrames):
                                    plan=plan, error=error, cancellation=cancellation))
 
 
-_SIGN_IN_EVENT_KIND = {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"}
-
-
 class AuthSession:
     """Manage a pending sign-in and consume its single progress stream."""
 
     def __init__(self, core: "CoreLocation", provider: Provider, action: AuthAction,
                  method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None):
-        from ._core import CoreTransport
+        from ._transport.core_transport import CoreTransport
 
         self._deadline = asyncio.get_running_loop().time() + seconds
         self._events: asyncio.Queue[AuthEvent] = asyncio.Queue(maxsize=3)

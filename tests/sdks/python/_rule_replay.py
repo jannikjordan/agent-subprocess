@@ -11,8 +11,9 @@ import subprocess
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from agent_subprocess import RunError, _core, _status
-from agent_subprocess._wire import Hello
+from agent_subprocess import RunError, _status
+from agent_subprocess._transport import decision as _decision
+from agent_subprocess._codec.results import Hello
 
 # Concurrent questions; each one is a core process of its own.
 WORKERS = 4
@@ -45,7 +46,7 @@ def replaying():
         if (answer := answers.get(key)) is None:
             answer = ask(core, question, seconds)
             # A core that took too long may answer the next time.
-            if not (isinstance(answer, RunError) and answer.message == _core._EXPIRED):
+            if not (isinstance(answer, RunError) and answer.message == _decision._EXPIRED):
                 answers[key] = answer
         return answer
 

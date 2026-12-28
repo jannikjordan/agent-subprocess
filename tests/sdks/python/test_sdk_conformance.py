@@ -1,4 +1,4 @@
-"""Run the cases of tests/conformance/sdk: `transport` through `_core`, `public` through `Client`.
+"""Run the cases of tests/conformance/sdk: `transport` through `_transport`, `public` through `Client`.
 
 Each case starts fake-core (src/core/crates/fake-cli) as the core. A `transport`
 case drives one `CoreTransport`; a `public` case runs through `Client` with
@@ -47,8 +47,25 @@ from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES, CORE_FEATURES, CURRENT
 from _scenarios import allowing, install_fake, install_sidecar, launches, read_observations, wait_for_path, wait_until, with_run_id
 from _transport_clock import TransportClock
-from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, _core, _session_api, _wire
-from agent_subprocess._wire import CANCEL_FRAME, Finished
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, _session_api
+from agent_subprocess._codec import (
+    errors as _errors,
+    fields as _fields,
+    frame_reader as _frame_reader,
+    run_request as _run_request,
+)
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    deciding as _deciding,
+    decision as _decision,
+    locate as _locate,
+    core_process as _process,
+    spawn as _spawn,
+    startup as _startup,
+)
+from agent_subprocess._codec.outbound import CANCEL_FRAME
+from agent_subprocess._codec.results import Finished
 from _session_cases import SessionScript, session_request, subset
 from test_conformance import PROVIDERS, _CaseMixin, exact_schema_fields, exact_vectors, opt_in_fields
 
@@ -434,7 +451,7 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     def start(self, core: Path, operation, sink=None, *, releases=(), **options):
         """Start a transport whose cleanup releases and ends everything."""
-        transport = _core.CoreTransport(core, operation, sink or (lambda value: None), **options)
+        transport = _core_transport.CoreTransport(core, operation, sink or (lambda value: None), **options)
         self.addAsyncCleanup(self.stop, transport, releases)
         return transport
 
@@ -501,22 +518,22 @@ class _CoreCase(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     def run_operation(self, run_id: str, deadline: float = RUN_DEADLINE, executable=None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline)
-        return _core.RunOperation(run_id, request, executable or str(self.root / "missing-codex"), tags_fit=None)
+        return _requests.RunOperation(run_id, request, executable or str(self.root / "missing-codex"), tags_fit=None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class OptInRunOperation(_core.RunOperation):
+class OptInRunOperation(_requests.RunOperation):
     """A run that carries the case's opt-in fields, synthetic features included."""
 
     fields: frozenset[str] = frozenset()
 
     def prepare(self, seconds, host_cwd=None):
-        frame, _ = _core.RunOperation.prepare(self, seconds, host_cwd)
+        frame, _ = _requests.RunOperation.prepare(self, seconds, host_cwd)
         return frame, self.fields
 
 
 class _TransportCase(_CoreCase):
-    """Every transport case through `_core.CoreTransport` and fake-core."""
+    """Every transport case through `_core_transport.CoreTransport` and fake-core."""
 
     async def check(self, case: dict) -> None:
         control = case.get("control", {})
@@ -528,7 +545,7 @@ class _TransportCase(_CoreCase):
             for provider, scenario in case.get("fake", {}).items()
         }
         trace = RunnerTrace(self.root, control)
-        watchdog = control.get("watchdog_seconds", _core.WATCHDOG_SECONDS)
+        watchdog = control.get("watchdog_seconds", _core_transport.WATCHDOG_SECONDS)
         operation = self.operation(case, run_id, executables)
         releases = [name for name in (control.get("touch_after_result"),) if name]
         budget = operation.budget
@@ -604,7 +621,7 @@ class _TransportCase(_CoreCase):
             return path
         return self.install_scenario(with_run_id(spec["scenario"], run_id))
 
-    def operation(self, case: dict, run_id: str, executables: dict) -> _core.Operation:
+    def operation(self, case: dict, run_id: str, executables: dict) -> _requests.Operation:
         """The case's operation; a provider without a scenario gets a missing path."""
         overrides = {
             provider: executables.get(provider, str(self.root / f"missing-{provider}"))
@@ -612,7 +629,7 @@ class _TransportCase(_CoreCase):
         }
         request = case["request"]
         if case["operation"] == "list_providers":
-            return _core.InventoryOperation(
+            return _requests.InventoryOperation(
                 request.get("include_usage", False),
                 request.get("deadline_seconds", INVENTORY_DEADLINE),
                 overrides,
@@ -634,7 +651,7 @@ class _TransportCase(_CoreCase):
         )
         if "opt_in" in request:
             return OptInRunOperation(run_id, run, overrides[provider], frozenset(request["opt_in"]), tags_fit=None)
-        return _core.RunOperation(run_id, run, overrides[provider], tags_fit=None)
+        return _requests.RunOperation(run_id, run, overrides[provider], tags_fit=None)
 
     async def cancel_when(self, transport, trace: RunnerTrace, cancel: dict | None) -> None:
         if cancel is None:
@@ -751,9 +768,9 @@ class _TransportCase(_CoreCase):
     def assert_schema_frame(self, line: bytes, expect: dict) -> None:
         """Check the schema from the untouched frame instead of the JSON view."""
         expected = exact_schema_fields(expect)["output_schema"]
-        field = _wire.Field(lambda value: isinstance(value, dict), inner=_wire.ExactPayload(_wire.MAX_SCHEMA_BYTES))
+        field = _fields.Field(lambda value: isinstance(value, dict), inner=_fields.ExactPayload(_run_request.MAX_SCHEMA_BYTES))
         tables = {"run": {"output_schema": field}}
-        frame = _wire.parse_frame(line, tables=tables)
+        frame = _frame_reader.parse_frame(line, tables=tables)
         self.assertIn("output_schema", frame)
         self.assert_json(frame["output_schema"].value(), expected, "output_schema")
 
@@ -787,7 +804,7 @@ class ExactSdkFixtureTest(_TransportCase):
                 with self.assertRaises(AssertionError):
                     self.assert_schema_frame(line, {"output_schema_json": vector["unequal"]})
         line = br'{"type":"run","output_schema":{},"\u006futput_schema":{"n":1}}'
-        with self.assertRaises(_wire.WireError):
+        with self.assertRaises(_errors.WireError):
             self.assert_schema_frame(line, {"output_schema_json": '{"n":1}'})
 
 
@@ -1038,7 +1055,7 @@ class _PublicCase(_CoreCase):
         def start(core, operation, sink, **options):
             return self.start(core, operation, sink, trace=trace, **options)
 
-        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
+        with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(
             _session_api, "CoreTransport", start,
         ):
             client = Client(executables=executables)
@@ -1126,7 +1143,7 @@ class _PublicRunCase(_PublicCase):
             deadline_seconds=spec.get("deadline_seconds", RUN_DEADLINE),
             **opt_in_fields(spec),
         )
-        bound = request.deadline_seconds + _core.WATCHDOG_SECONDS + SLACK
+        bound = request.deadline_seconds + _core_transport.WATCHDOG_SECONDS + SLACK
         session, events, result = await self.run_public(
             request, case["core"]["scenario"], control, bound, **worker_options,
         )
@@ -1835,14 +1852,14 @@ class CoreTransportTest(_CoreCase):
         await self.assert_hello_times_out({"emit": {"type": "hello", "protocol": 2, "core_version": "0.4.0"}})
 
     async def test_hello_deadline_fixture_reaches_validation_after_a_slow_start(self):
-        start = _core.CoreTransport.__init__
+        start = _core_transport.CoreTransport.__init__
 
         def after_startup_delay(transport, *args, **kwargs):
             start(transport, *args, **kwargs)
             # Model time spent getting a fake core to its first line.
             transport._started -= 3.1
 
-        with patch.object(_core.CoreTransport, "__init__", after_startup_delay):
+        with patch.object(_core_transport.CoreTransport, "__init__", after_startup_delay):
             await self.assert_hello_times_out(HELLO)
 
     async def test_a_failing_sink_settles_once_and_closes(self):
@@ -1863,7 +1880,7 @@ class CoreTransportTest(_CoreCase):
             finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
             await asyncio.wait_for(transport.closed(), CLOSE_BOUND)
         self.assertEqual(
-            (finished.result.error.code, finished.result.error.message), ("core_error", _core._INTERNAL)
+            (finished.result.error.code, finished.result.error.message), ("core_error", _decision._INTERNAL)
         )
 
     async def test_a_cancelled_lifecycle_cancels_the_run_and_stays_the_owner(self):
@@ -1904,7 +1921,7 @@ class CoreTransportTest(_CoreCase):
         ])
         trace = RunnerTrace(self.root, {"touch_on_sdk_abort": "aborted"})
         request = RunRequest("codex", self.root, Prompt.text("x" * 1_000_000), deadline_seconds=RUN_DEADLINE)
-        operation = _core.RunOperation(run_id, request, str(self.root / "missing-codex"), tags_fit=None)
+        operation = _requests.RunOperation(run_id, request, str(self.root / "missing-codex"), tags_fit=None)
         transport = self.start(core, operation, releases=["aborted"], trace=trace)
         self.assertTrue(await wait_for_path(self.root / "request-pending", REAP_BOUND))
         self.assertTrue(transport._request_pending)
@@ -1952,7 +1969,7 @@ class CoreTransportTest(_CoreCase):
         self.assertEqual(trace.first("settle")[2]["at"], "expiry")
         self.assertEqual(finished.result.error.code, "core_error")
         self.assertTrue(await wait_until(transport._task.done, CLOSE_BOUND), "the lifecycle kept waiting")
-        self.assertNotIn(transport._task, _core._LIVE)
+        self.assertNotIn(transport._task, _process._LIVE)
         for fd in (0, 1, 2):
             self.assertTrue(transport._pipes[fd].is_closing(), fd)
         self.assertIsNone(transport._process.returncode, "the SDK ended the core")
@@ -1969,7 +1986,7 @@ class CoreTransportTest(_CoreCase):
         """Fail a handshake while the OS refuses every kill; return the result and trace."""
         run_id, core = self.scenario([*steps, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        with patch.object(_core._CoreProcess, "kill", side_effect=PermissionError):
+        with patch.object(_process._CoreProcess, "kill", side_effect=PermissionError):
             transport = self.start(
                 core,
                 self.run_operation(run_id),
@@ -2078,7 +2095,7 @@ class CoreTransportTest(_CoreCase):
                 core, self.run_operation(run_id), sink, releases=["release"], watchdog_seconds=1, trace=trace
             )
             finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
-        self.assertEqual(finished.result.error.message, _core._INTERNAL)
+        self.assertEqual(finished.result.error.message, _decision._INTERNAL)
         self.assertTrue(await wait_until(lambda: trace.first("expired") is not None, CLOSE_BOUND), "never expired")
         await self.assert_given_up_after_settling(trace, 1)
         (self.root / "release").touch()
@@ -2089,7 +2106,7 @@ class CoreTransportTest(_CoreCase):
         trace = RunnerTrace(self.root, {})
         loop = asyncio.get_running_loop()
         connect, connected, stdout_closed = loop.connect_read_pipe, [], asyncio.Event()
-        on_pipe_closed = _core.CoreTransport._on_pipe_closed
+        on_pipe_closed = _core_transport.CoreTransport._on_pipe_closed
 
         def observed(transport, fd):
             on_pipe_closed(transport, fd)
@@ -2104,7 +2121,7 @@ class CoreTransportTest(_CoreCase):
 
         with (
             patch.object(loop, "connect_read_pipe", late_stderr),
-            patch.object(_core.CoreTransport, "_on_pipe_closed", observed),
+            patch.object(_core_transport.CoreTransport, "_on_pipe_closed", observed),
         ):
             transport = self.start(core, self.run_operation(run_id), trace=trace)
             finished = await asyncio.wait_for(transport.result(), CLOSE_BOUND)
@@ -2116,7 +2133,7 @@ class CoreTransportTest(_CoreCase):
         # The core never says hello and ignores stdin EOF; only a kill ends it.
         run_id, core = self.scenario([{"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        launch = _core.CoreTransport._open
+        launch = _core_transport.CoreTransport._open
 
         launches = []
 
@@ -2126,7 +2143,7 @@ class CoreTransportTest(_CoreCase):
             self.arm_deadline(transport)
             await asyncio.Event().wait()  # connected, but the launch never returns
 
-        with patch.object(_core.CoreTransport, "_open", stalled):
+        with patch.object(_core_transport.CoreTransport, "_open", stalled):
             transport = self.start(
                 core,
                 self.run_operation(run_id),
@@ -2407,14 +2424,14 @@ class CoreTransportTest(_CoreCase):
         # the last clock check, so a deadline it crosses is seen there.
         run_id, core = self.scenario([HELLO, {"read_stdin": {}}])
         trace = RunnerTrace(self.root, {})
-        prepare = _core.RequestFrame.__init__
+        prepare = _requests.RequestFrame.__init__
         transport = None
 
         def slow_preparation(frame, data, opt_ins=frozenset()):
             prepare(frame, data, opt_ins)
             time.sleep(max(0.0, transport._started + 1.1 - transport._loop.time()))
 
-        with patch.object(_core.RequestFrame, "__init__", slow_preparation):
+        with patch.object(_requests.RequestFrame, "__init__", slow_preparation):
             transport = self.start(core, self.run_operation(run_id, deadline=1), trace=trace)
             finished = await asyncio.wait_for(transport.result(), RUN_DEADLINE)
         self.assertEqual(finished.result.error.code, "timeout")
@@ -2424,7 +2441,7 @@ class CoreTransportTest(_CoreCase):
     async def test_a_refused_handshake_kill_leaves_the_expiry_kill(self):
         run_id, core = self.scenario([{"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 20000}])
         trace = RunnerTrace(self.root, {})
-        kill = _core._CoreProcess.kill
+        kill = _process._CoreProcess.kill
         refused = []
 
         def refuse_once(process):
@@ -2434,8 +2451,8 @@ class CoreTransportTest(_CoreCase):
             kill(process)
 
         with (
-            patch.object(_core, "_KILL_AT_EXPIRY", True),
-            patch.object(_core._CoreProcess, "kill", refuse_once),
+            patch.object(_deciding, "_KILL_AT_EXPIRY", True),
+            patch.object(_process._CoreProcess, "kill", refuse_once),
         ):
             transport = self.start(
                 core, self.run_operation(run_id), releases=["release"], watchdog_seconds=1, trace=trace
@@ -2458,7 +2475,7 @@ class CoreTransportTest(_CoreCase):
         trace = RunnerTrace(self.root, {})
         loop = asyncio.get_running_loop()
         entered, release = asyncio.Event(), threading.Event()
-        spawn = _core._spawn_core
+        spawn = _spawn._spawn_core
 
         def held_spawn(path):
             loop.call_soon_threadsafe(entered.set)
@@ -2466,7 +2483,7 @@ class CoreTransportTest(_CoreCase):
                 raise AssertionError("the test did not release spawn")
             return spawn(path)
 
-        with patch.object(_core, "_spawn_core", held_spawn):
+        with patch.object(_process, "_spawn_core", held_spawn):
             transport = self.start(core, self.run_operation(run_id), releases=["release"], trace=trace)
             try:
                 await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
@@ -2506,7 +2523,7 @@ class CoreTransportTest(_CoreCase):
                 raise AssertionError("the test did not release the executable check")
             return True
 
-        with patch.object(_core, "_runnable", held_check), patch.object(_core, "_spawn_core") as spawn:
+        with patch.object(_process, "_runnable", held_check), patch.object(_process, "_spawn_core") as spawn:
             transport = self.start(core, self.run_operation(run_id))
             try:
                 await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
@@ -2527,7 +2544,7 @@ class CoreTransportTest(_CoreCase):
             entered.set()
             await asyncio.Future()
 
-        with patch.object(_core.CoreTransport, "_open", held_attach):
+        with patch.object(_core_transport.CoreTransport, "_open", held_attach):
             transport = self.start(core, self.run_operation(run_id), watchdog_seconds=1, trace=trace)
             await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
             launch = transport._launching
@@ -2535,7 +2552,7 @@ class CoreTransportTest(_CoreCase):
             # preparation thread. Cancel only once it has offered a child;
             # otherwise startup can finish early and no expiry is needed.
             await asyncio.wait_for(asyncio.shield(transport._startup_ready), CLOSE_BOUND)
-            self.assertIs(transport._startup._state, _core._StartupState.OFFERED)
+            self.assertIs(transport._startup._state, _startup._StartupState.OFFERED)
             transport.cancel()
             finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
             await asyncio.wait_for(transport.closed(), CLOSE_BOUND)

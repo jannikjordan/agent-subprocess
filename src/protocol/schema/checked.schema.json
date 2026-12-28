@@ -4,14 +4,15 @@
   "title": "checked",
   "description": "Core to SDK, the answer to a check frame. refusal is null for an allowed run or chat. raise_as tells how the SDK reports a refusal: setting as a setting error before a run or chat exists, session as a session error, result as the failed result.",
   "type": "object",
+  "x-unique": true,
   "required": ["type", "id", "refusal", "control_lane"],
   "additionalProperties": false,
   "properties": {
-    "type": {"const": "checked"},
-    "id": {"$ref": "common.schema.json#/$defs/run_id"},
-    "control_lane": {"type": "boolean", "description": "Whether the run uses the control lane for approvals and session commands. False for a chat."},
+    "type": {"const": "checked", "x-check": "is_str"},
+    "id": {"x-check": "is_str", "$ref": "common.schema.json#/$defs/run_id"},
     "refusal": {
       "type": ["object", "null"],
+      "x-unique": true,
       "required": ["raise_as", "code", "message", "reason", "tool", "remedy"],
       "additionalProperties": false,
       "properties": {
@@ -22,6 +23,7 @@
         "tool": {"type": ["string", "null"]},
         "remedy": {"type": ["string", "null"]}
       }
-    }
+    },
+    "control_lane": {"type": "boolean", "description": "Whether the run uses the control lane for approvals and session commands. False for a chat."}
   }
 }

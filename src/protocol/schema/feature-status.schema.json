@@ -62,6 +62,7 @@
     },
     "run_query": {
       "type": "object",
+      "x-app-profile": "app_tools",
       "required": ["operation", "permissions", "session", "resume", "selected", "approval_mode", "native_tools"],
       "additionalProperties": false,
       "properties": {

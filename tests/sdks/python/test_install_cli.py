@@ -172,7 +172,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     def test_shared_invalid_installer_results(self):
         from _repository import REPOSITORY
         from agent_subprocess._install import InstallOperation
-        from agent_subprocess._wire import WireError
+        from agent_subprocess._codec.errors import WireError
 
         fixtures = REPOSITORY / "tests/conformance/install-invalid-frames.json"
         # Only the last row is a success that lacks a value. The core's own tests

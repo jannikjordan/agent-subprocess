@@ -10,7 +10,8 @@ from _binaries import fake_cli, real_core
 from _repository import RUNNER
 from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, wait_for_path, workspace_directory
 from _transport_clock import TransportClock
-from agent_subprocess import Client, Prompt, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess._transport import core_transport as _core_transport
 
 BOUND = RUNNER["reap_bound_seconds"]
 DELAY = 0.5
@@ -36,7 +37,7 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=DEADLINE)
         budgets = []
         watched = {}
-        create = _core.CoreTransport.__init__
+        create = _core_transport.CoreTransport.__init__
 
         def clocked(transport, *args, **kwargs):
             """Take the transport over before it reads the hello, which `start` now waits for."""
@@ -62,7 +63,7 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
             transport._loop, transport._chunk, transport._write = clock, delay_hello, observe_write
             watched.update(transport=transport, clock=clock)
 
-        with patch.object(_core.CoreTransport, "__init__", clocked):
+        with patch.object(_core_transport.CoreTransport, "__init__", clocked):
             async with asyncio.timeout(BOUND), client.start(request) as session:
                 transport, clock = watched["transport"], watched["clock"]
                 try:

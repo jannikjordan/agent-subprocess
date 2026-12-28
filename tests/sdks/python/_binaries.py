@@ -103,9 +103,9 @@ def real_core() -> Path:
     fake CLI or fake core therefore never stands in for the core's setup.
     """
     if EXPECT_CORE:
-        from agent_subprocess import _core
+        from agent_subprocess._transport import locate as _locate
 
-        path = _core.core_path()
+        path = _locate.core_path()
         if path is None:
             raise RuntimeError("The release smoke's installed package bundles no core.")
         return path

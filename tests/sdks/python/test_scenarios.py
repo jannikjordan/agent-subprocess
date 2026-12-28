@@ -93,7 +93,7 @@ class ScopedCleanupTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         roots.append(root)
                         self.scoped_transport()
 
-                with patch('agent_subprocess._core.CoreTransport', return_value=SimpleNamespace(closed=close)):
+                with patch('agent_subprocess._transport.core_transport.CoreTransport', return_value=SimpleNamespace(closed=close)):
                     worker = asyncio.create_task(run())
                     try:
                         await asyncio.wait_for(started.wait(), 5)

@@ -15,8 +15,10 @@ from _repository import host_os
 from _run_fixture_rules import HOOK_PREFIX
 from _scenarios import ScopedCoreTestMixin, checked_steps, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _core
-from agent_subprocess._wire import InboundFrames, WireError
+from agent_subprocess import _client
+from agent_subprocess._transport import locate as _locate
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
 from test_operation_discovery import entry, statuses
 
 
@@ -142,7 +144,7 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
             steps.extend([{"read_stdin": {"lines": 1}}, {"emit": {"type": "finished", "result": result}}])
         install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
         request = RunRequest("claude", root, Prompt.text("Synthetic."), permissions="workspace_read", max_turns=requested)
-        with (patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
+        with (patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
               patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID))):
             async with Client().start(request) as run:
                 events = [event async for event in run.events()]

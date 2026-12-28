@@ -45,7 +45,8 @@ from unittest.mock import patch
 
 from _binaries import copy_binary
 from _scenarios import allowing, wait_for_path, with_run_id, write_scenario
-from agent_subprocess import Client, Session, _core, _client
+from agent_subprocess import Client, Session, _client
+from agent_subprocess._transport import launch as _launch, locate as _locate, core_process as _process, spawn as _spawn
 
 CORE_OBSERVATIONS = "core.observations.jsonl"
 # How long a cancel case waits for the file the core creates first.
@@ -74,7 +75,7 @@ async def _serve(commands, reports, spec: dict) -> None:
     # Held while a core is spawned and while cores are killed, so a core is
     # always either not yet started or in `launched` with its `Popen`.
     guard = threading.Lock()
-    launched: list[_core._CoreProcess] = []
+    launched: list[_process._CoreProcess] = []
 
     def kill_launched(exit_code: int | None = None) -> None:
         with guard:
@@ -94,7 +95,7 @@ async def _serve(commands, reports, spec: dict) -> None:
             else:
                 loop.call_soon_threadsafe(stop.set)
 
-    spawn = _core._spawn_core
+    spawn = _spawn._spawn_core
 
     def held_spawn(core):
         # The owner publishes the core only after this returns, so nothing
@@ -118,7 +119,7 @@ async def _serve(commands, reports, spec: dict) -> None:
         _reap(process)
         raise RuntimeError(f"the test did not hold core {popen.pid}")
 
-    class Launched(_core._CoreProcess):
+    class Launched(_process._CoreProcess):
         def start(self):
             self.spawned = None
             with guard:
@@ -133,8 +134,8 @@ async def _serve(commands, reports, spec: dict) -> None:
                 if not loop.is_closed():
                     loop.call_soon_threadsafe(launch_released.set)
 
-    _core._spawn_core = held_spawn
-    _core._CoreProcess = Launched
+    _process._spawn_core = held_spawn
+    _launch._CoreProcess = Launched
     if spec["fault"] == "never_publish":
         Session._publish = lambda session, finished: None
     elif spec["fault"] == "slow_reap":
@@ -166,7 +167,7 @@ async def _serve(commands, reports, spec: dict) -> None:
 # process handle `Popen` keeps, which no reap invalidates.
 
 
-def _kill(process: "_core._CoreProcess") -> None:
+def _kill(process: "_process._CoreProcess") -> None:
     """Kill a launched core unless it was reaped, without reaping it."""
     popen = process.spawned
     if popen is None:
@@ -183,7 +184,7 @@ def _kill(process: "_core._CoreProcess") -> None:
             pass  # the test confirms the core's exit by identity
 
 
-def _reap(process: "_core._CoreProcess") -> None:
+def _reap(process: "_process._CoreProcess") -> None:
     """Reap a core that was never published, under its owner's lock and without blocking in it."""
     while True:
         with process._lock:
@@ -236,7 +237,7 @@ async def _case(spec: dict):
     binary = Path(spec["core"])
     # Staging the executable is fixture setup, outside the operation budget.
     copy_binary(spec["fake_core"], binary)
-    os.environ[_core.CORE_PATH_VARIABLE] = spec["core"]
+    os.environ[_locate.CORE_PATH_VARIABLE] = spec["core"]
     request = spec["request"]
     executable = str(Path(spec["root"]) / f"missing-{request.provider}")
     client = Client(executables={request.provider: executable})

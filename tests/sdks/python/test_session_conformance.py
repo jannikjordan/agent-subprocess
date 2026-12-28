@@ -19,8 +19,8 @@ from test_conformance import confined_environment
 from agent_subprocess import Client, SessionRequest, _session_api
 from agent_subprocess._session_queue import SessionQueue, CreditedSessionQueue
 from agent_subprocess import _protocol_tables
-from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session
+from agent_subprocess._codec.errors import WireError
 
 
 _SESSION = "s1"

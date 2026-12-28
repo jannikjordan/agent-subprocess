@@ -21,7 +21,7 @@ from _windows_console import run_consoleless_worker
 
 from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
 from agent_subprocess._auth import AuthOperation
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 LOGIN_ID = "00000000-0000-4000-8000-00000000aabb"
 DEVICE_TIMEOUT_HINT = (
@@ -557,12 +557,12 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual((auth["error"]["code"], auth["status"]), (expected, "signed_out"))
 
     async def test_claude_gui_malformed_input_and_unverified_cleanup(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport
 
         self.gui_desktop()
-        transport = _core.CoreTransport
+        transport = _core_transport.CoreTransport
         self.enterContext(patch.object(
-            _core, "CoreTransport", side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=1.5, **kw),
+            _core_transport, "CoreTransport", side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=1.5, **kw),
         ))
         for phase, expected in (
             ("preflight", "invalid_request"),
@@ -885,13 +885,13 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(next(entry for entry in entries if entry.provider == "claude").auth_status, "unknown")
 
     async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport, deciding as _deciding
 
         cli = self.install_claude(logout={
             "before": [{"touch": "claude-logout"}, {"sleep_ms": 15000}],
         })
         client = Client(executables={"claude": cli})
-        transport = _core.CoreTransport
+        transport = _core_transport.CoreTransport
         transports = []
 
         def short_watchdog(*args, **kwargs):
@@ -899,7 +899,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             transports.append(instance)
             return instance
 
-        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+        with patch.object(_core_transport, "CoreTransport", short_watchdog), patch.object(_deciding, "_KILL_AT_EXPIRY", True):
             operation = asyncio.create_task(client.sign_out("claude", deadline_seconds=2))
             try:
                 self.assertTrue(await wait_for_path(self.root / "claude-logout", 2))
@@ -976,9 +976,10 @@ class HostAuthTest(IsolatedAsyncioTestCase):
 import asyncio
 import json
 import sys
-from agent_subprocess import Client, _core
+from agent_subprocess import Client
+from agent_subprocess._transport import spawn as _spawn
 
-assert not _core._windows_has_console(), "caller is not detached"
+assert not _spawn._windows_has_console(), "caller is not detached"
 
 async def main():
     client = Client(executables={"claude": sys.argv[1], "codex": sys.argv[2]})
@@ -1392,7 +1393,7 @@ asyncio.run(main())
         self.assertEqual(result.error.message, f"The authentication operation exceeded its deadline. {DEVICE_TIMEOUT_HINT}")
 
     async def test_watchdog_leaves_active_auth_lock_with_core(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport, deciding as _deciding
 
         client = self.install([
             start(),
@@ -1402,12 +1403,12 @@ asyncio.run(main())
             {"sleep_ms": 15000},
         ])
         competing = self.install(read_account(2, OUT), name="watchdog-competing")
-        transport_type = _core.CoreTransport
+        transport_type = _core_transport.CoreTransport
 
         def short_watchdog(*args, **kwargs):
             return transport_type(*args, watchdog_seconds=0.1, **kwargs)
 
-        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+        with patch.object(_core_transport, "CoreTransport", short_watchdog), patch.object(_deciding, "_KILL_AT_EXPIRY", True):
             async with client.start_sign_in("codex", method="device") as session:
                 events = session.events()
                 await anext(events)
@@ -2020,9 +2021,9 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
             self.assertFalse(any(row["event"] == "read" for row in records))
 
     async def test_gui_watchdog(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport
 
-        transport = _core.CoreTransport
+        transport = _core_transport.CoreTransport
         for mode, expected, fallback in (
             ("prelaunch_timeout", "timeout", False),
             ("launched_timeout", "timeout", True),
@@ -2051,7 +2052,7 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 with (
                     patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}),
                     patch("agent_subprocess._auth.uuid4", return_value=auth_id),
-                    patch.object(_core, "CoreTransport",
+                    patch.object(_core_transport, "CoreTransport",
                                  side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=0.15, **kw)),
                 ):
                     async with Client().start_sign_in(

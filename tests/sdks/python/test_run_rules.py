@@ -224,7 +224,8 @@ class GeneratorTest(unittest.TestCase):
         self.assertIn(key, self.generate(edit_routes=replace_row)["evidence"])
 
     def test_validation_templates_are_generated_and_consumed(self):
-        from agent_subprocess import _status, _wire
+        from agent_subprocess import _status
+        from agent_subprocess._codec import errors as _errors, outbound as _outbound
         messages = {
             "deadline": "A positive finite deadline is required.",
             "selector": "{parameter} has domain {domain}.",
@@ -245,8 +246,8 @@ class GeneratorTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, f"^{re.escape(message)}$"):
                     _status._check_legacy(*arguments, ())
-            with self.assertRaises(_wire.WireError) as caught:
-                _wire._deadline(False)
+            with self.assertRaises(_errors.WireError) as caught:
+                _outbound._deadline(False)
             self.assertEqual((caught.exception.code, caught.exception.message),
                              ("invalid_request", "A positive finite deadline is required."))
 

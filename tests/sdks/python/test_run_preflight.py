@@ -14,6 +14,7 @@ from _binaries import real_core
 from _refused import assert_hides_run_id, refused_run
 from _repository import host_os
 from _scenarios import install_fake, observations
+from _asking import encode_run
 from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
 from agent_subprocess import _client
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH, expected_alternative
@@ -135,13 +136,13 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
                                             "unsupported_setting", message)
 
     def test_python_encodes_recognized_run_fields_once(self):
-        from agent_subprocess import _wire, ReportSpec, ReportType
+        from agent_subprocess import ReportSpec, ReportType
         schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
                   "required": ["ok"], "additionalProperties": False}
         reports = ReportSpec((ReportType("done", {"ok": "boolean"}),))
         for features in ({"output_schema": schema}, {"reports": reports}):
             selection = request(session="persistent", resume_session_id=ID, **features)
-            pairs = json.loads(_wire.encode_run("preflight", selection), object_pairs_hook=list)
+            pairs = json.loads(encode_run("preflight", selection), object_pairs_hook=list)
             keys = [name for name, value in pairs]
             self.assertEqual(len(keys), len(set(keys)))
             for name in ("permissions", "deadline_seconds", "session", "resume_session_id", *features):
@@ -195,7 +196,7 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_valid_selection_reaches_transport_and_runtime_errors_stay_results(self):
         from agent_subprocess import RunError, RunResult
-        from agent_subprocess._wire import Finished
+        from agent_subprocess._codec.results import Finished
 
         def fail_runtime(core, operation, on_frame, *, on_settled, **_sinks):
             result = RunResult(operation.run_id, "claude", "failed", error=RunError("unsupported_setting", "Runtime capability unavailable."))

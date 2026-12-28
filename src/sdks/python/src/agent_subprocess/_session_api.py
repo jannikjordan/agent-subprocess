@@ -8,7 +8,9 @@ from functools import partial
 from typing import Any
 from uuid import uuid4
 
-from ._core import CoreLocation, CoreTransport, SessionOperation
+from ._operations.requests import SessionOperation
+from ._transport.core_transport import CoreTransport
+from ._transport.locate import CoreLocation
 from ._run_check import await_check
 from ._models import SessionRequest
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
@@ -22,8 +24,9 @@ from ._session_events import (
     public_event,
 )
 from ._session_queue import SessionQueue, CreditedSessionQueue
-from ._session_wire import encode_command, offered_decision
-from ._wire import Finished, WireError, _bad_frame
+from ._codec.session import encode_command, offered_decision
+from ._codec.errors import WireError, _bad_frame
+from ._codec.results import Finished
 
 _CLOSING = SessionFailure("session_closing", "The session is closing or has closed.")
 _Outcome = CommandResult | SessionFailure

@@ -3,6 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/auth-event.schema.json",
   "title": "auth-event",
   "type": "object",
+  "x-sign-in-kinds": {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"},
   "additionalProperties": false,
   "required": [
     "type",

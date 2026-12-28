@@ -15,15 +15,19 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-from . import _core
-from ._core_check import Checked, CheckFrames, Reported, StatusFrames
-from ._core_decide import _EXPIRED, _INTERNAL, _interrupted
+from ._codec.check import Checked, CheckFrames, Reported, StatusFrames
+from ._transport import core_process, core_transport, handshake, locate, spawn
+from ._transport.decision import _EXPIRED, _INTERNAL, _interrupted
 from ._models import RunError, RunSettingError
 from ._session_events import SessionError, SessionFailure
-from ._wire import Hello, InboundFrames, LineReader, MissingCoreFeature, WireError, _deadline
+from ._codec.errors import MissingCoreFeature, WireError
+from ._codec.inbound import InboundFrames
+from ._codec.line_reader import LineReader
+from ._codec.outbound import _deadline
+from ._codec.results import Hello
 
 if TYPE_CHECKING:
-    from ._core_operations import RunOperation
+    from ._operations.requests import RunOperation
 
 _LOG = logging.getLogger("agent_subprocess")
 
@@ -45,7 +49,7 @@ def raise_refusal(answer: Checked | None) -> None:
     raise RunSettingError(**fields)
 
 
-async def await_check(transport: "_core.CoreTransport", answered: Callable[[], Awaitable[object]],
+async def await_check(transport: "core_transport.CoreTransport", answered: Callable[[], Awaitable[object]],
                       accept: Callable[[], object] = lambda: None) -> Checked | None:
     """Wait with `answered` for the core's answer and raise what a refusal says
     to raise, then what `accept` raises where the refusal raised nothing. Such a
@@ -61,7 +65,7 @@ async def await_check(transport: "_core.CoreTransport", answered: Callable[[], A
     return transport.answer
 
 
-async def _outlast_core(transport: "_core.CoreTransport") -> None:
+async def _outlast_core(transport: "core_transport.CoreTransport") -> None:
     """Wait until the operation settled and its core is let go, however often
     the caller is cancelled meanwhile; the cancellation is raised afterwards."""
     async def gone() -> None:
@@ -100,21 +104,21 @@ def check_frame_of(operation: "RunOperation") -> bytes | RunError:
         return RunError("core_error", _INTERNAL)
 
 
-def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: object,
+def check_now(core: locate.CoreLocation, run_id: str, frame: bytes, budget: object,
               since: float | None = None) -> Checked | RunError:
     """Check a request with a core of its own, within its deadline, counted from `since`."""
     try:
         seconds, by_deadline = _deadline(budget), True
     except WireError:
-        seconds, by_deadline = _core.WATCHDOG_SECONDS, False  # the core decides whether this raises
+        seconds, by_deadline = core_transport.WATCHDOG_SECONDS, False  # the core decides whether this raises
     if by_deadline and since is not None:
         seconds -= time.monotonic() - since
-    if seconds > _core.WATCHDOG_SECONDS:
-        seconds, by_deadline = _core.WATCHDOG_SECONDS, False
+    if seconds > core_transport.WATCHDOG_SECONDS:
+        seconds, by_deadline = core_transport.WATCHDOG_SECONDS, False
     return ask_core(core, lambda hello: (frame, CheckFrames(run_id)), seconds, by_deadline)
 
 
-def ask_core(core: _core.CoreLocation, question: Question, seconds: float,
+def ask_core(core: locate.CoreLocation, question: Question, seconds: float,
              by_deadline: bool = False) -> "Checked | Reported | RunError":
     """Ask a core of its own one question, and end it. A core that is missing,
     silent or wrong is an answer too: no other core starts.
@@ -123,9 +127,9 @@ def ask_core(core: _core.CoreLocation, question: Question, seconds: float,
     the dialogue runs on a thread of its own.
     """
     ends = time.monotonic() + max(seconds, 0)
-    path = _core._bundled_core() if core is _core._BundledCore.DEFAULT else core
-    if not _core._runnable(path):
-        return RunError("core_error", _core._cannot_run(path))
+    path = locate._bundled_core() if core is locate._BundledCore.DEFAULT else core
+    if not locate._runnable(path):
+        return RunError("core_error", locate._cannot_run(path))
     dialogue = _Dialogue()
     thread = threading.Thread(target=dialogue.run, args=(path, question), name="agent-subprocess-check",
                               daemon=True)
@@ -160,7 +164,7 @@ class _Dialogue:
         try:
             process = _start(path)
         except Exception:  # the caller waits for an answer, whatever happened
-            self.answer = RunError("core_error", _core._cannot_run(path))
+            self.answer = RunError("core_error", locate._cannot_run(path))
             self.answered.set()
             return
         with self._lock:
@@ -175,7 +179,7 @@ class _Dialogue:
             self.answer = _ask(process, question, lambda: self._exit_code(process))
         except BaseException as error:  # the caller waits for an answer, whatever happened
             cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
-            message = getattr(error, "message", _core._HANDSHAKE_FAILED)
+            message = getattr(error, "message", handshake._HANDSHAKE_FAILED)
             self.answer = cause or RunError("core_error", message)
         self.answered.set()
         self._end(process)
@@ -197,7 +201,7 @@ class _Dialogue:
                     return None
                 if (code := process.poll()) is not None:
                     return code
-            time.sleep(_core._CoreProcess.POLL[0])
+            time.sleep(core_process._CoreProcess.POLL[0])
 
     def abandon(self) -> None:
         """Kill and reap the core apart from the dialogue, which may stay blocked
@@ -213,8 +217,8 @@ class _Dialogue:
 def _start(path: os.PathLike) -> subprocess.Popen:
     options = {"start_new_session": True}
     if os.name == "nt":
-        options = {"creationflags": _core._windows_creation_flags(
-            _core._windows_has_console(), subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.DETACHED_PROCESS)}
+        options = {"creationflags": spawn._windows_creation_flags(
+            spawn._windows_has_console(), subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.DETACHED_PROCESS)}
     return subprocess.Popen([str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             bufsize=0, **options)
 
@@ -232,7 +236,7 @@ def _ask(process: subprocess.Popen, question: Question,
     lines = _lines(process)
     hello = next(lines, None)
     if hello is None:
-        return RunError("core_error", _core._HANDSHAKE_FAILED)
+        return RunError("core_error", handshake._HANDSHAKE_FAILED)
     asked = question(InboundFrames().accept(hello))
     if isinstance(asked, RunError):
         return asked

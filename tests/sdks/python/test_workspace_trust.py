@@ -16,9 +16,10 @@ from _binaries import fake_core, needs_debug_core, real_core, require_schema_fix
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
 from _repository import REPOSITORY, CURRENT
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
-from agent_subprocess import Client, WorkspaceTrustError, _core
+from agent_subprocess import Client, WorkspaceTrustError
+from agent_subprocess._transport import core_transport as _core_transport
 from agent_subprocess._trust import TrustOperation
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 TOKEN = "v1:" + "a" * 64
 HELLO = {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": CURRENT}
@@ -157,7 +158,7 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_hello_bit_rejects_before_request(self):
         client = self.fixture({"emit": {**HELLO, "features": []}}, {"sleep_ms": 200})
-        with patch.object(_core.CoreTransport, "_write", side_effect=AssertionError("unexpected write")):
+        with patch.object(_core_transport.CoreTransport, "_write", side_effect=AssertionError("unexpected write")):
             with self.assertRaises(WorkspaceTrustError) as failed:
                 await client.inspect_workspace_trust("codex", self.root, maintenance_window=True)
         self.assertEqual(failed.exception.result.code, "core_error")
@@ -171,13 +172,13 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     if not partial:
                         steps.append({"spawn": {"hold_ms": 10000, "ready": "live", "release": "release", "done": "done"}})
                     client = self.fixture(*steps)
-                    write = _core.CoreTransport._write
+                    write = _core_transport.CoreTransport._write
 
                     def prefix(transport, data):
                         return write(transport, data[:1] if partial else data)
 
                     try:
-                        with (patch.object(_core.CoreTransport, "_write", prefix),
+                        with (patch.object(_core_transport.CoreTransport, "_write", prefix),
                               patch("agent_subprocess._client.CoreTransport",
                                     side_effect=lambda *args: self.scoped_transport(*args, watchdog_seconds=1))):
                             with self.assertRaises(WorkspaceTrustError) as failed:
@@ -280,8 +281,8 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     steps += [{"touch": "written"}, {"read_stdin": {"lines": 1}}]
                 async with self.core_scope():
                     client = self.fixture(*steps, {"emit": terminal})
-                    with patch.object(_core.CoreTransport, "_write", autospec=True,
-                                      side_effect=_core.CoreTransport._write) as writes:
+                    with patch.object(_core_transport.CoreTransport, "_write", autospec=True,
+                                      side_effect=_core_transport.CoreTransport._write) as writes:
                         task = asyncio.create_task(client.grant_workspace_trust(
                             "codex", folder, consent=True, preview_token=TOKEN, **options))
                         if frame is not None:

@@ -19,7 +19,9 @@ from _rule_public import reduce
 from _rule_replay import real_hello
 from _rule_values import CASES
 from _scenarios import install_sidecar, read_observations, write_scenario
-from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core
+from agent_subprocess import Client, Prompt, RunRequest, SessionRequest
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import locate as _locate
 
 _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.12.0"}
 # The request may come in several lines, and ends with the SDK's end of input.
@@ -51,7 +53,7 @@ def check_steps(lane: bool) -> list:
     """What the fake core does before a run's or chat's request: answer the check
     with no refusal. Nothing where the SDK does not ask (`lane` is the run's
     control lane, False for a chat)."""
-    if "settings" not in _core.RunOperation.__dataclass_fields__:
+    if "settings" not in _requests.RunOperation.__dataclass_fields__:
         return []
     return [_READ, {"emit": {"type": "checked", "id": _RUN_ID, "refusal": None, "control_lane": lane}}]
 
@@ -86,7 +88,7 @@ class FakeCore:
     def client(self) -> Client:
         """A client of this core. It reads which core to start when it is made. This
         changes the environment, so no process may be starting at the same time."""
-        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.path)}):
+        with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.path)}):
             return Client()
 
     @asynccontextmanager

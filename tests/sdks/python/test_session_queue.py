@@ -6,7 +6,7 @@ import unittest
 from _repository import REPOSITORY
 
 from agent_subprocess._session_queue import SessionQueue
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 
 def _event(kind, turn_id="t1", **data):

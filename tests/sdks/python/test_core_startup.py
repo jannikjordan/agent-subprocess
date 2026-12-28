@@ -17,7 +17,16 @@ from unittest.mock import patch
 
 from _windows_console import run_consoleless_worker
 
-from agent_subprocess import Client, Prompt, RunRequest, Session, _core, _wire
+from agent_subprocess import Client, Prompt, RunRequest, Session
+from agent_subprocess._codec import outbound as _outbound
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    decision as _decision,
+    locate as _locate,
+    core_process as _process,
+    spawn as _spawn,
+)
 
 BOUND = 10
 BUDGET = 180
@@ -55,8 +64,8 @@ class WindowsCoreConsoleTest(unittest.TestCase):
     def test_creation_flags_inherit_an_existing_console_or_detach(self):
         new_group = 0x00000200
         detached = 0x00000008
-        self.assertEqual(_core._windows_creation_flags(True, new_group, detached), new_group)
-        self.assertEqual(_core._windows_creation_flags(False, new_group, detached), new_group | detached)
+        self.assertEqual(_spawn._windows_creation_flags(True, new_group, detached), new_group)
+        self.assertEqual(_spawn._windows_creation_flags(False, new_group, detached), new_group | detached)
 
     @unittest.skipUnless(os.name == "nt", "Windows console creation flags require Windows")
     def test_core_spawn_from_consoleless_caller_has_no_console(self):
@@ -67,18 +76,18 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from agent_subprocess import _core
+from agent_subprocess._transport import spawn as _spawn
 
-assert not _core._windows_has_console(), "caller unexpectedly has a console"
-spawn = _core._spawn_overlapped
+assert not _spawn._windows_has_console(), "caller unexpectedly has a console"
+spawn = _spawn._spawn_overlapped
 probe = (
     "import ctypes, sys; "
     "pid = ctypes.c_uint32(); "
     "sys.exit(1 if ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) else 0)"
 )
-with patch.object(_core, "_spawn_overlapped",
+with patch.object(_spawn, "_spawn_overlapped",
                   side_effect=lambda argv, **options: spawn([*argv, "-c", probe], **options)):
-    core, pipes = _core._spawn_core(Path(sys._base_executable))
+    core, pipes = _spawn._spawn_core(Path(sys._base_executable))
 try:
     assert core.wait(10) == 0, "core started attached to a console"
 finally:
@@ -97,7 +106,7 @@ def request(cwd=CORE.parent, prompt="Synthetic.", **fields):
 
 
 def start(run=None, trace=None):
-    return _core.CoreTransport(CORE, run or _core.RunOperation("run-startup", request(), tags_fit=None), lambda _: None, trace=trace)
+    return _core_transport.CoreTransport(CORE, run or _requests.RunOperation("run-startup", request(), tags_fit=None), lambda _: None, trace=trace)
 
 
 async def result(transport):
@@ -144,7 +153,7 @@ class Child:
 
     @contextmanager
     def gated(self, script="import time; time.sleep(120)"):
-        spawn, popen = _core._spawn_core, subprocess.Popen
+        spawn, popen = _spawn._spawn_core, subprocess.Popen
 
         def held(core):
             self.spawn_thread = threading.current_thread()
@@ -163,7 +172,7 @@ class Child:
             # A venv launcher can leave a grandchild holding the pipes after kill.
             return popen([sys._base_executable, "-c", script], **kwargs)
 
-        with patch.object(_core, "_spawn_core", held), patch.object(_core.subprocess, "Popen", fake_popen):
+        with patch.object(_process, "_spawn_core", held), patch.object(_spawn.subprocess, "Popen", fake_popen):
             try:
                 yield self
             finally:
@@ -180,7 +189,7 @@ class Child:
         self.owner._thread.join(BOUND)
         test.assertFalse(self.owner._thread.is_alive(), "the owner did not exit")
         test.assertEqual(self.owner.returncode, code)
-        test.assertEqual([_core._pipe_closed(pipe) for pipe in self.pipes], [stdin_closed, True, True])
+        test.assertEqual([_spawn._pipe_closed(pipe) for pipe in self.pipes], [stdin_closed, True, True])
         test.assertIsNone(self.owner._popen)
         if os.name != "nt":
             with test.assertRaises(ChildProcessError):
@@ -220,9 +229,9 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         return clock
 
-    async def begin(self, child, *, watchdog=_core.WATCHDOG_SECONDS):
-        transport = _core.CoreTransport(
-            CORE, _core.RunOperation("run-startup", request(), tags_fit=None), lambda _: None,
+    async def begin(self, child, *, watchdog=_core_transport.WATCHDOG_SECONDS):
+        transport = _core_transport.CoreTransport(
+            CORE, _requests.RunOperation("run-startup", request(), tags_fit=None), lambda _: None,
             watchdog_seconds=watchdog, trace=child,
         )
         await asyncio.wait_for(child.entered.wait(), BOUND)
@@ -257,8 +266,8 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(asyncio.wait((launch,)), BOUND)
                 self.assertFalse(transport._settled.done() or transport._cleaned.done())
                 if expire:
-                    clock.advance_to(child.arm + _core.WATCHDOG_SECONDS)
-                    self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+                    clock.advance_to(child.arm + _core_transport.WATCHDOG_SECONDS)
+                    self.assertEqual((await result(transport)).error.message, _decision._EXPIRED)
                     await asyncio.wait_for(transport.closed(), BOUND)
                     self.assertIsNone(child.child)
                 child.release.set()
@@ -267,7 +276,7 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(child.owner.returncode, KILLED)
                     await asyncio.wait_for(transport.closed(), BOUND)
                 child.assert_reaped(self)
-                self.assertNotIn(transport._task, _core._LIVE)
+                self.assertNotIn(transport._task, _process._LIVE)
 
     async def test_abandonment_attempts_every_handle_and_reaps_after_close_errors(self):
         clock = self.clock()
@@ -276,8 +285,8 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
                 transport = await self.begin(child)
                 transport.cancel()
                 await asyncio.wait_for(child.stopping.wait(), BOUND)
-                clock.advance_to(child.arm + _core.WATCHDOG_SECONDS)
-                self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+                clock.advance_to(child.arm + _core_transport.WATCHDOG_SECONDS)
+                self.assertEqual((await result(transport)).error.message, _decision._EXPIRED)
                 if failure == "permanent":
                     with self.assertLogs("agent_subprocess", "WARNING") as logged:
                         child.release.set()
@@ -292,7 +301,7 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
     async def test_attachment_failure_precedes_a_deadline_during_reap(self):
         loop = asyncio.get_running_loop()
         clock = self.clock()
-        original_reap = _core._CoreProcess._await_exit
+        original_reap = _process._CoreProcess._await_exit
         for fd in (0, 1, 2):
             reaping, release_reap = asyncio.Event(), threading.Event()
             connect_read, connect_write = loop.connect_read_pipe, loop.connect_write_pipe
@@ -315,7 +324,7 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
                 self.subTest(fd=fd),
                 patch.object(loop, "connect_write_pipe", fail_attachment),
                 patch.object(loop, "connect_read_pipe", fail_attachment),
-                patch.object(_core._CoreProcess, "_await_exit", held_reap),
+                patch.object(_process._CoreProcess, "_await_exit", held_reap),
                 Child(loop).gated() as child,
             ):
                 transport = await self.begin(child, watchdog=2 * BUDGET)
@@ -329,14 +338,14 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     release_reap.set()
                 observed = await result(transport)
-                self.assertEqual((observed.error.code, observed.error.message), ("core_error", _core._cannot_run(CORE)))
+                self.assertEqual((observed.error.code, observed.error.message), ("core_error", _locate._cannot_run(CORE)))
                 await asyncio.wait_for(transport.closed(), BOUND)
                 child.assert_reaped(self)
 
     async def test_expiry_during_pipe_registration_leaves_the_claim_until_connect_unwinds(self):
         loop = asyncio.get_running_loop()
         make_transport = loop._make_write_pipe_transport
-        wait_for_pipes = _core._CoreProcess._wait_for_pipes
+        wait_for_pipes = _process._CoreProcess._wait_for_pipes
         reaped = threading.Event()
         registered_open = []
 
@@ -346,21 +355,21 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
 
         def expire_after_registration(*args, **kwargs):
             pipe = make_transport(*args, **kwargs)
-            transport._facts.deadline = loop.time() - _core.WATCHDOG_SECONDS - 1
+            transport._facts.deadline = loop.time() - _core_transport.WATCHDOG_SECONDS - 1
             transport._evaluate()
             if not reaped.wait(BOUND):
                 raise AssertionError("the owner did not reap while registration was paused")
-            registered_open.append(not _core._pipe_closed(child.pipes[0]))
+            registered_open.append(not _spawn._pipe_closed(child.pipes[0]))
             return pipe
 
         with (
             patch.object(loop, "_make_write_pipe_transport", expire_after_registration),
-            patch.object(_core._CoreProcess, "_wait_for_pipes", after_reap),
+            patch.object(_process._CoreProcess, "_wait_for_pipes", after_reap),
             Child(loop).gated() as child,
         ):
             transport = await self.begin(child)
             child.release.set()
-            self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+            self.assertEqual((await result(transport)).error.message, _decision._EXPIRED)
             await asyncio.wait_for(transport.closed(), BOUND)
             child.assert_reaped(self)
             self.assertEqual(registered_open, [True])
@@ -373,12 +382,12 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(loop, "connect_write_pipe", fail_attachment),
-            patch.object(_core._CoreProcess, "kill", side_effect=PermissionError) as kill,
+            patch.object(_process._CoreProcess, "kill", side_effect=PermissionError) as kill,
             Child(loop, "before").gated("import sys; sys.stdin.read(); sys.exit(3)") as child,
         ):
             transport = await self.begin(child)
             child.release.set()
-            self.assertEqual((await result(transport)).error.message, _core._cannot_run(CORE))
+            self.assertEqual((await result(transport)).error.message, _locate._cannot_run(CORE))
             await asyncio.wait_for(transport.closed(), BOUND)
             child.assert_reaped(self, code=3)
             kill.assert_called_once()
@@ -386,7 +395,7 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_refused_startup_kill_retries_stdin_released_after_registration_fails(self):
         loop = asyncio.get_running_loop()
-        await_exit = _core._CoreProcess._await_exit
+        await_exit = _process._CoreProcess._await_exit
         waiting_for_exit = threading.Event()
         reserved_open = []
 
@@ -395,22 +404,22 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
             await_exit(owner, **options)
 
         def fail_registration(*args, **kwargs):
-            transport._facts.deadline = loop.time() - _core.WATCHDOG_SECONDS - 1
+            transport._facts.deadline = loop.time() - _core_transport.WATCHDOG_SECONDS - 1
             transport._evaluate()
             if not waiting_for_exit.wait(BOUND):
                 raise AssertionError("the owner did not reach the exit wait")
-            reserved_open.append(not _core._pipe_closed(child.pipes[0]))
+            reserved_open.append(not _spawn._pipe_closed(child.pipes[0]))
             raise OSError("injected stdin registration failure")
 
         with (
             patch.object(loop, "_make_write_pipe_transport", fail_registration),
-            patch.object(_core._CoreProcess, "_await_exit", watch_exit),
-            patch.object(_core._CoreProcess, "kill", side_effect=PermissionError) as kill,
+            patch.object(_process._CoreProcess, "_await_exit", watch_exit),
+            patch.object(_process._CoreProcess, "kill", side_effect=PermissionError) as kill,
             Child(loop, "before").gated("import sys; sys.stdin.read(); sys.exit(3)") as child,
         ):
             transport = await self.begin(child)
             child.release.set()
-            self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+            self.assertEqual((await result(transport)).error.message, _decision._EXPIRED)
             await asyncio.wait_for(transport.closed(), BOUND)
             self.assertEqual(reserved_open, [True])
             kill.assert_called_once()
@@ -420,12 +429,12 @@ class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
 
 class PreparationTest(unittest.IsolatedAsyncioTestCase):
     async def test_watchdog_before_the_first_step_skips_the_owner_and_closes(self):
-        run = _core.RunOperation("run-startup", request(prompt=None), tags_fit=None)
-        with patch.object(_core._CoreProcess, "start") as start_owner:
+        run = _requests.RunOperation("run-startup", request(prompt=None), tags_fit=None)
+        with patch.object(_process._CoreProcess, "start") as start_owner:
             transport = start(run)
-            transport._started -= BUDGET + _core.WATCHDOG_SECONDS + 1
+            transport._started -= BUDGET + _core_transport.WATCHDOG_SECONDS + 1
             try:
-                self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+                self.assertEqual((await result(transport)).error.message, _decision._EXPIRED)
                 start_owner.assert_not_called()
                 await asyncio.wait_for(transport.closed(), BOUND)
             finally:
@@ -454,22 +463,22 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(loop, "time", loop_clock.time),
                 patch.object(loop, "slow_callback_duration", float("inf")),
                 patch.object(loop, "call_soon_threadsafe", hold_completion),
-                patch.object(_core._CoreProcess, "_clock", staticmethod(owner_clock.time)),
-                patch.object(_core, "_runnable", return_value=False) as runnable,
-                patch.object(_core, "_spawn_core") as spawn,
+                patch.object(_process._CoreProcess, "_clock", staticmethod(owner_clock.time)),
+                patch.object(_process, "_runnable", return_value=False) as runnable,
+                patch.object(_process, "_spawn_core") as spawn,
             ):
                 prompt = None if rejected else "Synthetic."
-                transport = start(_core.RunOperation("run-startup", request(prompt=prompt), tags_fit=None))
+                transport = start(_requests.RunOperation("run-startup", request(prompt=prompt), tags_fit=None))
                 try:
                     await asyncio.wait_for(captured.wait(), BOUND)
                     self.assertFalse(transport._settled.done())
-                    after_deadline = _core.WATCHDOG_SECONDS + 1 if expire else 1
+                    after_deadline = _core_transport.WATCHDOG_SECONDS + 1 if expire else 1
                     loop_clock.advance_to(transport._facts.deadline + after_deadline)
                     transport._evaluate()
                     self.assertTrue(transport._settled.done(), "the queued notification hid a completed failure")
                     expected = (
                         ("invalid_request", "Supply a Prompt with text for the provider.") if rejected
-                        else ("core_error", _core._cannot_run(CORE))
+                        else ("core_error", _locate._cannot_run(CORE))
                     )
                     error = (await result(transport)).error
                     self.assertEqual((error.code, error.message), expected)
@@ -486,14 +495,14 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
             def __fspath__(self):
                 raise SystemExit("synthetic private path text")
 
-        with self.assertLogs("agent_subprocess", "ERROR") as logged, patch.object(_core, "_spawn_core") as spawn:
-            transport = start(_core.RunOperation("run-startup", request(ExitingPath()), tags_fit=None))
+        with self.assertLogs("agent_subprocess", "ERROR") as logged, patch.object(_process, "_spawn_core") as spawn:
+            transport = start(_requests.RunOperation("run-startup", request(ExitingPath()), tags_fit=None))
             error = (await result(transport)).error
-            self.assertEqual((error.code, error.message), ("core_error", _core._INTERNAL))
+            self.assertEqual((error.code, error.message), ("core_error", _decision._INTERNAL))
             await asyncio.wait_for(transport.closed(), BOUND)
         await asyncio.to_thread(transport._startup._thread.join, BOUND)
         self.assertFalse(transport._startup._thread.is_alive())
-        self.assertNotIn(transport._task, _core._LIVE)
+        self.assertNotIn(transport._task, _process._LIVE)
         self.assertEqual(logged.output, ["ERROR:agent_subprocess:Core startup failed: SystemExit."])
         spawn.assert_not_called()
 
@@ -501,7 +510,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
     async def test_eager_lifecycle_is_pinned_before_the_owner_can_complete(self):
         loop = asyncio.get_running_loop()
         factory = loop.get_task_factory()
-        start_owner = _core._CoreProcess.start
+        start_owner = _process._CoreProcess.start
 
         def finish_before_returning(owner):
             start_owner(owner)
@@ -510,9 +519,9 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
 
         try:
             loop.set_task_factory(asyncio.eager_task_factory)
-            with patch.object(_core._CoreProcess, "start", finish_before_returning):
-                transport = start(_core.RunOperation("run-startup", request(prompt=None), tags_fit=None))
-                self.assertNotIn(transport._task, _core._LIVE)
+            with patch.object(_process._CoreProcess, "start", finish_before_returning):
+                transport = start(_requests.RunOperation("run-startup", request(prompt=None), tags_fit=None))
+                self.assertNotIn(transport._task, _process._LIVE)
                 self.assertEqual((await result(transport)).error.code, "invalid_request")
                 await asyncio.wait_for(transport.closed(), BOUND)
         finally:
@@ -521,7 +530,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_before_the_owner_prepares_still_validates(self):
         loop = asyncio.get_running_loop()
         entered, release = asyncio.Event(), threading.Event()
-        original_prepare = _core._CoreProcess._prepare_and_spawn
+        original_prepare = _process._CoreProcess._prepare_and_spawn
 
         def held_prepare(owner):
             loop.call_soon_threadsafe(entered.set)
@@ -529,8 +538,8 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError("the test did not release preparation")
             return original_prepare(owner)
 
-        with patch.object(_core._CoreProcess, "_prepare_and_spawn", held_prepare):
-            transport = start(_core.RunOperation("run-startup", request(prompt=None), tags_fit=None))
+        with patch.object(_process._CoreProcess, "_prepare_and_spawn", held_prepare):
+            transport = start(_requests.RunOperation("run-startup", request(prompt=None), tags_fit=None))
             try:
                 await asyncio.wait_for(entered.wait(), BOUND)
                 launch = transport._launching
@@ -574,7 +583,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 if path.name == "startup-provider":
                     observe("relative")
                     self.assertEqual(path.parent, CORE.parent)
-                elif path == Path(_core.__file__):
+                elif path == Path(_locate.__file__):
                     observe("bundled")
                 return original_resolve(path, *args, **kwargs)
 
@@ -589,11 +598,11 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(loop, "time", clock.time),
                 patch.object(loop, "slow_callback_duration", float("inf")),
                 patch.object(Path, "resolve", resolve),
-                patch.object(_core, "_runnable", check),
+                patch.object(_process, "_runnable", check),
                 patch.object(os, "getcwd", return_value=str(CORE.parent)),
-                patch.object(_core, "_spawn_core", side_effect=AssertionError("unexpected spawn")) as spawn,
+                patch.object(_process, "_spawn_core", side_effect=AssertionError("unexpected spawn")) as spawn,
             ):
-                os.environ.pop(_core.CORE_PATH_VARIABLE, None)
+                os.environ.pop(_locate.CORE_PATH_VARIABLE, None)
                 Client()
                 self.assertEqual(calls, [], "the Client constructor resolved the bundled path")
                 args = PathValue("program", "startup-provider"), PathValue("argument", "--fixed")
@@ -605,7 +614,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(entered.wait(), BOUND)
                     self.assertNotIn((blocked, loop_thread), calls)
                     # A second operation can complete while the first is blocked.
-                    invalid = start(_core.RunOperation("run-invalid", request(prompt=None), tags_fit=None))
+                    invalid = start(_requests.RunOperation("run-invalid", request(prompt=None), tags_fit=None))
                     self.assertEqual((await result(invalid)).error.code, "invalid_request")
                     await asyncio.wait_for(invalid.closed(), BOUND)
                     clock.advance_to(transport._facts.deadline)
@@ -640,9 +649,9 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                 self.subTest(expire=expire),
                 patch.object(loop, "time", clock.time),
                 patch.object(loop, "slow_callback_duration", float("inf")),
-                patch.object(_core, "_spawn_core") as spawn,
+                patch.object(_process, "_spawn_core") as spawn,
             ):
-                transport = start(_core.RunOperation("run-startup", request(Unusable()), tags_fit=None))
+                transport = start(_requests.RunOperation("run-startup", request(Unusable()), tags_fit=None))
                 try:
                     await asyncio.wait_for(entered.wait(), BOUND)
                     self.assertIsNot(conversion_thread, loop_thread)
@@ -650,15 +659,15 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
                     transport._evaluate()
                     self.assertFalse(transport._settled.done())
                     if expire:
-                        clock.advance_to(transport._facts.deadline + _core.WATCHDOG_SECONDS)
-                        self.assertEqual((await result(transport)).error.message, _core._EXPIRED)
+                        clock.advance_to(transport._facts.deadline + _core_transport.WATCHDOG_SECONDS)
+                        self.assertEqual((await result(transport)).error.message, _decision._EXPIRED)
                         await asyncio.wait_for(transport.closed(), BOUND)
                 finally:
                     release.set()
                 observed = await result(transport)
                 await asyncio.wait_for(transport.closed(), BOUND)
                 if expire:
-                    self.assertEqual(observed.error.message, _core._EXPIRED)
+                    self.assertEqual(observed.error.message, _decision._EXPIRED)
                 else:
                     self.assertEqual(observed.error.message, "The working directory must be a path.")
                 await asyncio.to_thread(transport._startup._thread.join, BOUND)
@@ -672,7 +681,7 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
         expected = (
             (request(prompt=None), "provider", "invalid_request", "Supply a Prompt with text for the provider."),
             (request(permissions=None), "provider", "unsupported_setting", "Unknown permission profile."),
-            (request(prompt="x" * _wire.MAX_OUTBOUND_FRAME_BYTES), "bin/\udcff", "invalid_request",
+            (request(prompt="x" * _outbound.MAX_OUTBOUND_FRAME_BYTES), "bin/\udcff", "invalid_request",
              "The request cannot be encoded as UTF-8 JSON."),
         )
         for run, program, code, message in expected:
@@ -686,9 +695,9 @@ class PreparationTest(unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(code=code, program=ascii(program)),
                 patch.object(Path, "resolve", observed_resolution),
-                patch.object(_core, "_spawn_core") as spawn,
+                patch.object(_process, "_spawn_core") as spawn,
             ):
-                transport = start(_core.RunOperation("run-startup", run, program, tags_fit=None))
+                transport = start(_requests.RunOperation("run-startup", run, program, tags_fit=None))
                 transport._started -= BUDGET + 1
                 observed = await result(transport)
                 await asyncio.wait_for(transport.closed(), BOUND)
@@ -710,14 +719,14 @@ class StoppedLoopTest(unittest.TestCase):
                 raise SystemExit("synthetic private path text")
 
         async def launch():
-            transport = start(_core.RunOperation("run-startup", request(ExitingPath()), tags_fit=None))
+            transport = start(_requests.RunOperation("run-startup", request(ExitingPath()), tags_fit=None))
             await asyncio.wait_for(entered.wait(), BOUND)
             return transport
 
         with self.assertLogs("agent_subprocess", "ERROR"):
             try:
                 transport = loop.run_until_complete(launch())
-                self.assertIn(transport._task, _core._LIVE)
+                self.assertIn(transport._task, _process._LIVE)
                 transport._task._log_destroy_pending = False
                 transport._launching._log_destroy_pending = False
             finally:
@@ -725,7 +734,7 @@ class StoppedLoopTest(unittest.TestCase):
                 release.set()
             transport._startup._thread.join(BOUND)
             self.assertFalse(transport._startup._thread.is_alive())
-            self.assertNotIn(transport._task, _core._LIVE)
+            self.assertNotIn(transport._task, _process._LIVE)
 
     @contextmanager
     def held_loop(self):
@@ -785,7 +794,7 @@ class StoppedLoopTest(unittest.TestCase):
                 if close_loop:
                     loop.close()
                 child.assert_reaped(self)
-                self.assertNotIn(transport._task, _core._LIVE)
+                self.assertNotIn(transport._task, _process._LIVE)
                 self.assertFalse(transport._settled.done())
                 if not close_loop:
                     observed = loop.run_until_complete(result(transport))
@@ -795,7 +804,7 @@ class StoppedLoopTest(unittest.TestCase):
     def test_a_stopped_loop_cannot_keep_an_unclaimed_offer_alive(self):
         owner_clock = Clock(SimpleNamespace(time=time.monotonic))
         with (
-            patch.object(_core._CoreProcess, "_clock", staticmethod(owner_clock.time), create=True),
+            patch.object(_process._CoreProcess, "_clock", staticmethod(owner_clock.time), create=True),
             self.held_loop() as (loop, child, transport, offer, completion),
         ):
             child.release.set()
@@ -804,20 +813,20 @@ class StoppedLoopTest(unittest.TestCase):
             child.owner._changed.set()
             self.assertTrue(completion.wait(BOUND), "the owner did not abandon its unclaimed offer")
             child.assert_reaped(self)
-            self.assertNotIn(transport._task, _core._LIVE)
+            self.assertNotIn(transport._task, _process._LIVE)
             self.assertIsNone(transport._process)
             loop_clock = Clock(loop)
-            loop_clock.advance_to(transport._facts.deadline + _core.WATCHDOG_SECONDS)
+            loop_clock.advance_to(transport._facts.deadline + _core_transport.WATCHDOG_SECONDS)
             with patch.object(loop, "time", loop_clock.time):
                 observed = loop.run_until_complete(result(transport))
-                self.assertEqual(observed.error.message, _core._EXPIRED)
+                self.assertEqual(observed.error.message, _decision._EXPIRED)
                 loop.run_until_complete(asyncio.wait_for(transport.closed(), BOUND))
             self.assertIsNone(transport._process, "a queued offer attached after abandonment")
 
     def test_a_stopped_loop_cannot_keep_a_claimed_child_alive_before_registration(self):
         owner_clock = Clock(SimpleNamespace(time=time.monotonic))
         with (
-            patch.object(_core._CoreProcess, "_clock", staticmethod(owner_clock.time)),
+            patch.object(_process._CoreProcess, "_clock", staticmethod(owner_clock.time)),
             self.held_loop() as (loop, child, transport, _, completion),
         ):
             entered = asyncio.Event()
@@ -834,12 +843,12 @@ class StoppedLoopTest(unittest.TestCase):
                 child.owner._changed.set()
                 self.assertTrue(completion.wait(BOUND), "the owner left a claimed child running")
                 child.assert_reaped(self)
-                self.assertNotIn(transport._task, _core._LIVE)
+                self.assertNotIn(transport._task, _process._LIVE)
 
             loop_clock = Clock(loop)
-            loop_clock.advance_to(transport._facts.deadline + _core.WATCHDOG_SECONDS)
+            loop_clock.advance_to(transport._facts.deadline + _core_transport.WATCHDOG_SECONDS)
             with patch.object(loop, "time", loop_clock.time):
-                self.assertEqual(loop.run_until_complete(result(transport)).error.message, _core._EXPIRED)
+                self.assertEqual(loop.run_until_complete(result(transport)).error.message, _decision._EXPIRED)
                 loop.run_until_complete(asyncio.wait_for(transport.closed(), BOUND))
 
     def test_loop_closed_under_spawn_or_partial_attachment_releases_all_handles(self):
@@ -859,10 +868,10 @@ class StoppedLoopTest(unittest.TestCase):
                 loop.close()
                 child.release.set()
                 child.assert_reaped(self)
-                self.assertNotIn(transport._task, _core._LIVE)
+                self.assertNotIn(transport._task, _process._LIVE)
 
     def test_loop_closed_while_an_abandoned_child_is_being_reaped(self):
-        await_exit = _core._CoreProcess._await_exit
+        await_exit = _process._CoreProcess._await_exit
         entered, release = threading.Event(), threading.Event()
 
         def held_exit(owner, **options):
@@ -871,7 +880,7 @@ class StoppedLoopTest(unittest.TestCase):
                 raise AssertionError("the test did not release reap")
             await_exit(owner, **options)
 
-        with patch.object(_core._CoreProcess, "_await_exit", held_exit):
+        with patch.object(_process._CoreProcess, "_await_exit", held_exit):
             with self.held_loop() as (loop, child, transport, _, completion):
                 async def abandon():
                     transport._launching.cancel()
@@ -881,13 +890,13 @@ class StoppedLoopTest(unittest.TestCase):
                 try:
                     child.release.set()
                     self.assertTrue(entered.wait(BOUND))
-                    self.assertIn(transport._task, _core._LIVE)
+                    self.assertIn(transport._task, _process._LIVE)
                     loop.close()
                 finally:
                     release.set()
                 child.assert_reaped(self)
                 self.assertFalse(completion.is_set())
-                self.assertNotIn(transport._task, _core._LIVE)
+                self.assertNotIn(transport._task, _process._LIVE)
 
 
 class OverlappedCleanupTest(unittest.TestCase):
@@ -920,17 +929,17 @@ class OverlappedCleanupTest(unittest.TestCase):
                 winapi = SimpleNamespace(CloseHandle=close_handle)
                 with (
                     patch.dict(sys.modules, {"msvcrt": descriptors, "_winapi": winapi}),
-                    patch.object(_core, "windows_utils", windows, create=True),
+                    patch.object(_spawn, "windows_utils", windows, create=True),
                     patch.object(os, "close", close_fd),
-                    patch.object(_core.subprocess, "Popen", return_value=child) as popen,
+                    patch.object(_spawn.subprocess, "Popen", return_value=child) as popen,
                 ):
                     if fail_launch:
                         popen.side_effect = OSError("injected launch failure")
                         with self.assertRaisesRegex(OSError, "^injected launch failure$"):
-                            _core._spawn_overlapped(["synthetic.exe"])
+                            _spawn._spawn_overlapped(["synthetic.exe"])
                         self.assertEqual(closed_handles, [2, 3, 5])
                     else:
-                        process, pipes = _core._spawn_overlapped(["synthetic.exe"])
+                        process, pipes = _spawn._spawn_overlapped(["synthetic.exe"])
                         self.assertIs(process, child)
                         self.assertEqual([pipe.handle for pipe in pipes], [2, 3, 5])
                         self.assertEqual(closed_handles, [])

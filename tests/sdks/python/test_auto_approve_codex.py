@@ -6,7 +6,7 @@ from unittest.mock import patch
 from _refused import assert_hides_run_id, refused_run
 
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, Session
-from agent_subprocess import _client, _core
+from agent_subprocess import _client
 from _policy_cells import CODEX_OPEN
 from _asking import evidence_off, own_rows, preflight
 

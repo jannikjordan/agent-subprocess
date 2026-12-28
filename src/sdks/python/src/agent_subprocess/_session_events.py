@@ -295,7 +295,7 @@ def public_event(frame: dict[str, Any]) -> SessionEvent:
     if data.get("error") is not None:
         data["error"] = SessionFailure(**data["error"])
     if "usage_summary" in data:
-        from ._wire import _run_usage
+        from ._codec.results import _run_usage
 
         data["usage_summary"] = _run_usage(data["usage_summary"])
     for key in ("paths", "decisions", "entries"):

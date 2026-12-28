@@ -5,7 +5,7 @@ from ._auth import (
     AuthFinished, AuthMethod, AuthOutcome, AuthResult, AuthSession, AuthStarted,
     AuthGuiStarted, AuthState, AuthTerminalStarted,
 )
-from . import _core
+from ._transport import locate
 from ._client import Client, Session
 from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
@@ -136,4 +136,4 @@ __all__ = [
     "UsageUpdate",
 ]
 
-_core_path = _core.core_path
+_core_path = locate.core_path

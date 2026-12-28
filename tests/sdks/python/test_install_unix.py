@@ -20,8 +20,9 @@ from _scenarios import (
     Handler, ScopedCoreTestMixin, install_sidecar, serve, wait_for_path, wait_until, workspace_directory,
     write_scenario,
 )
-from agent_subprocess import Client, _core
-from agent_subprocess._core import CoreTransport
+from agent_subprocess import Client
+from agent_subprocess._transport import core_process as _process
+from agent_subprocess._transport.core_transport import CoreTransport
 from agent_subprocess._install import InstallOperation
 from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, completed, read_account, start
 
@@ -196,7 +197,7 @@ class UnixInstallTest(InstallerFixture):
         self.offer("codex", "codex-cli 0.179.0")
         status, script, headers = self.reply
         self.reply = (status, f"{shlex.quote(str(recorder))} --version\n".encode() + script, headers)
-        with patch.object(_core, "_spawn_core", core_terminal.plain_child):
+        with patch.object(_process, "_spawn_core", core_terminal.plain_child):
             self.assertEqual((await self.install()).outcome, "installed")
         (record,) = core_terminal.terminal_records(recorder)
         self.assertEqual((record["terminal"], record["terminal_after_pty"]), (False, False))

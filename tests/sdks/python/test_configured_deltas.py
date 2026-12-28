@@ -17,7 +17,13 @@ from _repository import CURRENT, host_os
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, checked_steps
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _core
+from agent_subprocess import _client
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    locate as _locate,
+    core_process as _process,
+    spawn as _spawn,
+)
 from test_operation_discovery import entry, statuses
 
 PROVIDERS = ('claude', 'codex')
@@ -75,14 +81,15 @@ class SelectionTest(unittest.TestCase):
                 self.assertIn('omit approval_policy, omit approval_timeout_seconds', caught.exception.message)
 
     def test_unsolicited_configured_delta_is_rejected(self):
-        from agent_subprocess._wire import InboundFrames, WireError
+        from agent_subprocess._codec.inbound import InboundFrames
+        from agent_subprocess._codec.errors import WireError
         decoder = InboundFrames('r', 'claude', opt_ins=frozenset({'workspace_trusted'}))
         decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)).encode())
         with self.assertRaises(WireError):
             decoder.accept(json.dumps(dict(type='event', run_id='r', provider='claude', sequence=1, kind='answer_delta', text='Unsolicited')).encode())
 
     def test_configured_discard_notice_preserves_cancelled_terminal(self):
-        from agent_subprocess._wire import InboundFrames
+        from agent_subprocess._codec.inbound import InboundFrames
         decoder = InboundFrames('r', 'codex', opt_ins=frozenset({'workspace_trusted', 'answer_deltas'}))
         def accept(frame):
             return decoder.accept(json.dumps(frame).encode())
@@ -122,7 +129,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                         {'read_stdin': {'lines': 1}},
                         {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
                     ]}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
                         result = await Client().run(request(provider))
                     records = read_observations(root / 'observed.jsonl')
                     sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
@@ -161,7 +168,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                             error=dict(code='cancelled', message='Cancelled.') if cancel else None))},
                     ]
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
                         async with Client().start(request(provider)) as run:
                             seen = []
                             async with asyncio.timeout(15):
@@ -291,7 +298,7 @@ while data := os.read(read, 65536):
     sys.stdout.buffer.flush()
 """
         relay_processes, relay_stderr = [], bytearray()
-        receive_data = _core._CorePipe.data_received
+        receive_data = _process._CorePipe.data_received
 
         def capture_stderr(pipe, data):
             if pipe._fd == 2:
@@ -301,9 +308,9 @@ while data := os.read(read, 65536):
         def connect(core):
             import subprocess
             argv = [sys.executable, '-c', relay, *(str(h) for h in handles)]
-            options = dict(close_fds=False, bufsize=0, **_core._NEW_GROUP)
+            options = dict(close_fds=False, bufsize=0, **_spawn._NEW_GROUP)
             if os.name == 'nt':
-                child, pipes = _core._spawn_overlapped(argv, **options)
+                child, pipes = _spawn._spawn_overlapped(argv, **options)
             else:
                 child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE, **options)
@@ -311,15 +318,15 @@ while data := os.read(read, 65536):
             relay_processes.append(child)
             return child, pipes
         delivered, snapshots, events = [], [], []
-        watchdog = descriptor['deadline_seconds'] + _core.WATCHDOG_SECONDS
+        watchdog = descriptor['deadline_seconds'] + _core_transport.WATCHDOG_SECONDS
         selected = RunRequest(provider, descriptor['cwd'], Prompt.text('Synthetic\n"escaped"'),
                               permissions='user_cli', workspace_trusted=True, answer_deltas=True,
                               model=descriptor['model'], effort=descriptor['effort'],
                               deadline_seconds=descriptor['deadline_seconds'])
         with patch.object(
-            _core, '_spawn_core', connect
-        ), patch.object(_core._CorePipe, 'data_received', capture_stderr), patch.dict(
-            os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}
+            _process, '_spawn_core', connect
+        ), patch.object(_process._CorePipe, 'data_received', capture_stderr), patch.dict(
+            os.environ, {_locate.CORE_PATH_VARIABLE: sys.executable}
         ):
             async with Client(executables={provider: tuple(executable)}).start(selected) as run:
                 async with asyncio.timeout(watchdog):

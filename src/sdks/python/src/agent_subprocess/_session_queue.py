@@ -6,7 +6,7 @@ from typing import Any
 from ._models import Provider
 from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, SESSION_QUEUE_FRAMES,
                                EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES, RECEIPT_FRAMES, RECEIPT_BYTES)
-from ._wire import WireError, _bad_frame
+from ._codec.errors import WireError, _bad_frame
 
 _Event = dict[str, Any]
 _PROTECTED = {"command_result", "turn_finished"}

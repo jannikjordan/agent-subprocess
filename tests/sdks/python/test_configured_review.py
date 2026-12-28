@@ -20,7 +20,8 @@ from agent_subprocess import (
     RunSettingError,
     ProviderInfo,
 )
-from agent_subprocess import _client, _core, _protocol_tables
+from agent_subprocess import _client, _protocol_tables
+from agent_subprocess._transport import locate as _locate
 from _repository import host_os
 from test_configured_run import RUN, control
 from test_run_preflight import Poison
@@ -203,7 +204,7 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         "core.jsonl",
                     )
                     with (
-                        patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
+                        patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
                         patch.object(
                             _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
                         ),

@@ -22,9 +22,9 @@ from _scenarios import (
     ANSWER, READ_PROMPT, ScopedCoreTestMixin, codex_scenario, install_sidecar, launches, workspace_directory,
 )
 from agent_subprocess import (
-    AuthFinished, AuthStarted, AuthTerminalStarted, Client, Prompt, RunRequest, SessionFinished, SessionRequest,
-    SessionState, _core,
+    AuthFinished, AuthStarted, AuthTerminalStarted, Client, Prompt, RunRequest, SessionFinished, SessionRequest, SessionState,
 )
+from agent_subprocess._transport import core_process as _process
 
 INHERIT_TERMINAL = "AGENT_SUBPROCESS_CORE_INHERIT_TERMINAL"
 NO_TERMINAL = "A foreground terminal with supported process containment is unavailable."
@@ -111,7 +111,7 @@ class CoreTerminalTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         return {"version": "2.1.352 (Claude Code)", "account": {"report_config_dir": True, "result": account}, **scenario}
 
     def plain_core(self):
-        self.enterContext(patch.object(_core, "_spawn_core", plain_child))
+        self.enterContext(patch.object(_process, "_spawn_core", plain_child))
 
     def assert_records(self, provider, kinds, *, session, terminal):
         """Every launch leads its own group in `session` and reaches `terminal` or none.
@@ -203,7 +203,7 @@ class CoreTerminalTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         self.plain_core()
         self.assertTrue(await self.inventory_finds_a_terminal())
         self.assert_records("claude", {"account"}, session=os.getsid(0), terminal=True)
-        with patch.object(_core, "_spawn_core", lambda core, **_: plain_child(core)):
+        with patch.object(_process, "_spawn_core", lambda core, **_: plain_child(core)):
             self.assertFalse(await self.inventory_finds_a_terminal())
         self.assert_records("claude", {"account"}, session=None, terminal=False)
 

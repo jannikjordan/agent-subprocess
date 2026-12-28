@@ -17,7 +17,7 @@ from _update_fixture import FakeInstall, official_directory
 from test_install_unix import InstallerFixture, installer_host
 from test_install_windows import _OLD, WindowsInstallerFixture
 
-from agent_subprocess import Client, _install
+from agent_subprocess import Client
 from agent_subprocess import _protocol_tables as tables
 
 _PROVIDERS = ("claude", "codex")
@@ -30,8 +30,8 @@ class Pairing:
         """`reply` failed with `code`, and offers what the SDK's tables say for it."""
         self.assertIsNotNone(reply.error, reply)
         self.assertEqual((reply.error.code, reply.error.reason), (code, reason), reply)
-        self.assertIn(code, (*_install._CODES, "cli_missing", "update_check_failed"))
-        self.assertTrue(reason is None or reason in _install._REASONS)
+        self.assertIn(code, (*tables.INSTALL_CODES, "cli_missing", "update_check_failed"))
+        self.assertTrue(reason is None or reason in tables.INSTALL_REASONS)
         setup = remedy = None
         if code == "installer_unavailable":
             setup = tables.INSTALL_SOURCES[provider][1]

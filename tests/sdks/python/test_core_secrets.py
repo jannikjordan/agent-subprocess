@@ -23,7 +23,7 @@ from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, comple
 
 from agent_subprocess import Client
 from agent_subprocess._auth import AuthBrowserChallenge, AuthDeviceChallenge
-from agent_subprocess._core import _CorePipe
+from agent_subprocess._transport.core_process import _CorePipe
 
 _PROVIDERS = ("claude", "codex")
 # Long enough to start the fake CLI, short enough to run a case past it.

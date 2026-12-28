@@ -10,19 +10,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import _core
 from . import _protocol_tables as tables
-from ._core_check import StatusFrames
+from ._codec.check import StatusFrames
 from ._models import FeatureStatus, ProviderInfo, RunError
 from ._run_check import ask_core, raise_refusal
-from ._wire import Hello, _encode
+from ._codec.outbound import _encode
+from ._codec.results import Hello
+from ._transport import core_transport, locate
 
 _STALE = "The core or the system differs from the one of this inventory. Call list_providers() again."
-_PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
-# The app profile has one row, named after it: apps unpack it. B2 should generate this name.
-_APP_TOOLS = "app_tools"
-# The most tool names a question carries; more is refused all the same.
-_MOST_TOOLS = 1024
 # Stands for a selector that is no text: no domain holds it.
 _NO_TEXT = object()
 # The types whose truth runs none of the application's code.
@@ -78,7 +74,7 @@ def _check_legacy(permissions: object, session: object, resume: object, selected
         raise ValueError("resume must be a boolean.")
     session = "ephemeral" if session is None else session
     for parameter, value, domain in (("permissions", permissions, tables.RUN_LABELS["permissions"]),
-                                     ("session", session, ("ephemeral", "persistent"))):
+                                     ("session", session, tables.QUERY_SESSIONS)):
         if type(value) is not str or value not in domain:
             raise ValueError(tables.RUN_VALIDATION_MESSAGES["selector"].format(
                 parameter=parameter, domain=tables.RUN_SELECTOR_DOMAINS[parameter]))
@@ -92,14 +88,14 @@ def _check_legacy(permissions: object, session: object, resume: object, selected
 def _check_operation(operation: object, permissions: object, session: object, resume: object,
                      selected: object, approval_mode: object) -> None:
     """Refuse an argument no question about a run or a chat can carry."""
-    if operation not in ("run", "interactive"):
+    if operation not in tables.QUERY_OPERATIONS:
         raise ValueError("operation must be run or interactive.")
     # A chat's session is persistent unless it says otherwise.
     persistent = session == "persistent" or session is None and operation == "interactive"
-    if (type(resume) is not bool or session not in (None, "ephemeral", "persistent")
+    if (type(resume) is not bool or session not in (None, *tables.QUERY_SESSIONS)
             or resume and not persistent):
         raise ValueError("Invalid session or resume selector.")
-    if permissions not in _PERMISSIONS:
+    if permissions not in tables.PERMISSIONS:
         raise ValueError("Invalid permissions selector.")
     if approval_mode not in tables.APPROVAL_MODES:
         raise ValueError("Invalid approval_mode selector.")
@@ -117,7 +113,7 @@ def _written(native_tools: object) -> object:
             return True
         return None if native_tools is None else bool(native_tools)
     return [name if type(name) is str and name in tables.NATIVE_TOOL_NAMES else None
-            for name in native_tools[:_MOST_TOOLS]]
+            for name in native_tools[:tables.MAX_QUESTION_TOOLS]]
 
 
 def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
@@ -130,7 +126,7 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
     if origin is not None and origin.system != sys.platform:
         return _closed(query, RunError("core_error", _STALE))
     try:
-        core = _core.configured_core() if origin is None else Path(origin.path)
+        core = locate.configured_core() if origin is None else Path(origin.path)
     except ValueError as error:
         return _closed(query, RunError("core_error", str(error)))
     request_id = uuid.uuid4().hex
@@ -148,7 +144,7 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
         }
         return _encode(frame), StatusFrames(request_id)
 
-    answer = ask_core(core, question, _core.WATCHDOG_SECONDS)
+    answer = ask_core(core, question, core_transport.WATCHDOG_SECONDS)
     if isinstance(answer, RunError):
         return _closed(query, answer)
     raise_refusal(answer)
@@ -163,11 +159,11 @@ def _names(query: dict) -> tuple[str, ...]:
     if operation is None:
         return tuple(feature["name"] for feature in tables.RUN_FEATURES)
     chat, selected, scopes = operation == "interactive", query["selected"], tables.DISCOVERY_SCOPES
-    if query["permissions"] == _APP_TOOLS:
+    if query["permissions"] == tables.APP_TOOLS_PERMISSION:
         # The profile's row, then what the question selects: the parts first.
         order = sorted((name for name in tables.DISCOVERY_FEATURES if name in selected),
                        key=lambda name: (scopes.get(name) != "selected", scopes.get(name) != "chat"))
-        return (_APP_TOOLS, *order)
+        return (tables.APP_TOOLS_PERMISSION, *order)
     everywhere = (None, "chat" if chat else "run")
     names = tuple(name for name in tables.DISCOVERY_FEATURES if scopes.get(name) in everywhere or name in selected)
     # The core lists the native tools for every run, and for a chat that names one.

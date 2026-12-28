@@ -26,7 +26,7 @@ from agent_subprocess import (
     SessionRequest,
 )
 from agent_subprocess import _image_input
-from agent_subprocess._core import CoreTransport
+from agent_subprocess._transport.core_transport import CoreTransport
 
 SYSTEM = "linux" if sys.platform.startswith("linux") else sys.platform
 # How the fake reports a frame its dialogue does not script.
