@@ -565,6 +565,10 @@ internal static class Limits
     public const long MaxContentBytes = 262144;
     public const long MaxNoticeMessageBytes = 4096;
     public const long MaxQuestionTools = 1024;
+    public const long MaxRunTags = 16;
+    public const long MaxRunTagKeyBytes = 64;
+    public const long MaxRunTagValueBytes = 256;
+    public const long MaxRunTagsBytes = 2048;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;
