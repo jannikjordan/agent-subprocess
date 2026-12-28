@@ -63,6 +63,13 @@ def started(call="toolu-1", **fields):
     return [agent_call(call), task("task_started", task_type="local_agent", tool_use_id=call, **fields)]
 
 
+def named_input(text):
+    """A later message and the reply frame by which the CLI says it works on it."""
+    prompt = {**claude_input(text, CLAUDE_ID), "capture": {"prompt": "/uuid"}}
+    return [prompt, native("claude.assistant", user_message_uuid={"$var": "prompt"},
+                           uuid="00000000-0000-4000-8000-00000000000a")]
+
+
 ALLOW = {"behavior": "allow", "updatedInput": BASH}
 NOTICE = {"reason": "unsupported_request", "method": "can_use_tool"}
 SECOND_RESULT = "00000000-0000-4000-8000-000000000009"
@@ -1153,14 +1160,14 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_nested_start_keeps_the_turn_of_its_call(self):
         nested_call = agent_call("toolu-2", agent_id="task-1", parent_tool_use_id="toolu-1")
         script = self.claude_turns(
-            *started(), nested_call, native("claude.result"), claude_input("Second", CLAUDE_ID),
+            *started(), nested_call, native("claude.result"), *named_input("Second"),
             task("task_notification", status="completed"),
             # The parent works for the second turn before the child's start arrives.
             *started("toolu-3", run_id="run-3"),
             task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
                  tool_use_id="toolu-2", parent_task_id="task-1"),
             *claude_child_approval("child", "task-2", **ALLOW),
-            native("claude.result", uuid=SECOND_RESULT),
+            native("claude.result", uuid=SECOND_RESULT, user_message_uuid={"$var": "prompt"}),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
@@ -1453,12 +1460,15 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     @needs_debug_core
     async def test_claude_policy_never_decides_for_a_nested_agent_of_two_turns(self):
-        script = self.claude_turns(*started(), *self.second_turn(
+        script = self.claude_turns(
+            *started(), native("claude.result"), *named_input("Second"),
             task("task_notification", status="completed"), *started("toolu-3", run_id="run-3"),
             agent_call("toolu-2", agent_id="task-1", parent_tool_use_id="toolu-1"),
             task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
                  tool_use_id="toolu-2", parent_task_id="task-1"),
-            *claude_child_approval("child", "task-2", **DENIAL)))
+            *claude_child_approval("child", "task-2", **DENIAL),
+            native("claude.result", uuid=SECOND_RESULT, user_message_uuid={"$var": "prompt"}),
+        )
         await self.refused_by_policy(script)
 
     @needs_debug_core

@@ -45,11 +45,7 @@ impl Held {
     /// Whether a model answered or asked here, so these frames may be an
     /// answer of the CLI's own. What the CLI says about the input is not.
     pub(super) fn answers(&self) -> bool {
-        self.frames.iter().any(|frame| match frame["type"].as_str() {
-            Some("assistant") => frame["message"]["model"] != "<synthetic>",
-            Some("stream_event" | "control_request") => true,
-            _ => false,
-        })
+        self.frames.iter().any(super::provider_turns::is_reply)
     }
 }
 
@@ -70,7 +66,7 @@ pub(super) struct Attribution {
     background: BTreeSet<String>,
     /// One of them ended since the last result.
     ended: bool,
-    /// The user turn's message was named since the last `init`.
+    /// The frames since the last `init` are known to be the user turn's.
     pub(super) named: bool,
     /// An `init` came after the last result.
     pub(super) fresh: bool,

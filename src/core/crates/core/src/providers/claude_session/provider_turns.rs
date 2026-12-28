@@ -16,6 +16,15 @@ fn aborted(frame: &Value) -> bool {
     )
 }
 
+/// A model's own words or its question, not what the CLI says about the input.
+pub(super) fn is_reply(frame: &Value) -> bool {
+    match frame["type"].as_str() {
+        Some("assistant") => frame["message"]["model"] != "<synthetic>",
+        Some("stream_event" | "control_request") => true,
+        _ => false,
+    }
+}
+
 /// The outcome a result reports.
 fn outcome(frame: &Value) -> &'static str {
     match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
@@ -105,6 +114,9 @@ impl Connection<'_> {
                 // A policy decides an approval as before, without a wait.
                 let decided = asks && self.events.has_policy();
                 if self.turns.named || !self.turns.unclear() || decided {
+                    // A reply taken without doubt makes the rest, up to the
+                    // result, the same turn's: another one starts with `init`.
+                    self.turns.named |= !self.turns.unclear() && is_reply(frame);
                     return Ok(false);
                 }
             } else {
@@ -271,7 +283,19 @@ impl Connection<'_> {
         if other || self.turns.failing.is_some() {
             return Ok(other);
         }
-        let waits = self.open_turn().is_some() && !self.turns.named && unclear;
+        // Without a held reply or a turn of the CLI's own there is no other
+        // answer this result could be about.
+        let waits = self.open_turn().is_some()
+            && !self.turns.named
+            && match &self.turns.lane {
+                Lane::Held(held) => held.answers(),
+                Lane::Cli(_) => true,
+                Lane::Direct => false,
+            };
+        if !waits && matches!(self.turns.lane, Lane::Held(_)) {
+            self.claim().await?;
+            return Ok(false);
+        }
         if waits && self.open_turn().is_some_and(|turn| turn.interrupt.is_some()) && aborted(frame) {
             // The app's own stop covers every turn.
             self.claim().await?;
