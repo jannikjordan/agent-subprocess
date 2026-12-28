@@ -28,6 +28,8 @@ SUITES = ("tests/sdks/python", "tests/scripts", "tests/live")
 # Modules that must not share the machine with others, and why.
 ALONE = {
     "tests/scripts/test_binaries.py": "builds and replaces the fixture binaries the other modules start",
+    "tests/sdks/python/test_core_check.py": "test_a_second_answer_is_a_bad_frame failed beside other modules",
+    "tests/sdks/python/test_host_auth.py": "its short deadlines (candidates, GUI watchdog) ran out beside other modules",
 }
 # A hung module must fail here, with its output, before the job's time limit ends the run.
 MODULE_TIMEOUT = 20 * 60
