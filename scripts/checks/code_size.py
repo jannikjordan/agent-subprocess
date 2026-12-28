@@ -1,12 +1,12 @@
 """Keep functions and files small: today's exceptions are listed and may only shrink.
 
-A function may have 100 lines and a file 600 product lines. code_size_python.json
-and code_size_rust.json, beside this script, list what is over a limit today with
-its lengths, by file path or by function name, so a move keeps a function's entry.
-Test code and generated files are not counted. Rust is measured by indentation,
-not parsed (Clippy does not run in CI): unusual cfg expressions, macros and
-multi-line string literals are read as they are laid out. The check guides
-reviewers and people who cooperate.
+A function may have 100 lines and a file 600 product lines. code_size_<language>.json,
+beside this script, lists what is over a limit today with its lengths, by file path
+or by function name, so a move keeps a function's entry; a language without a list
+has no exception. Test code and generated files are not counted. Rust, C# and
+TypeScript are measured by indentation, not parsed (Clippy does not run in CI):
+unusual cfg expressions, macros and multi-line string literals are read as they are
+laid out. The check guides reviewers and people who cooperate.
 """
 
 import ast
@@ -28,6 +28,30 @@ RUST_SOURCES = "src/core/crates/*/src/**/*.rs"
 RUST_TEST_FILE = re.compile(r"/(tests?|test_\w+|\w+_tests?)(/|\.rs$)")
 RUST_TEST_ITEM = re.compile(r"( *)#\[(?:cfg\((?:test\)|all\(test\b)|(?:tokio::)?test\b)")
 RUST_FN = re.compile(r'( *)(?:pub(?:\([^)]*\))? )?(?:(?:default|const|async|unsafe|extern "[^"]*") )*fn (?:r#)?(\w+)')
+
+
+# The other languages of an SDK, with the folders of code that is not the product.
+CSHARP_SOURCES = "src/sdks/csharp/**/*.cs"
+TYPESCRIPT_SOURCES = "src/sdks/**/*.ts"
+BUILT_OR_TEST = re.compile(r"/(bin|obj|dist|node_modules|tests?|__tests__)/|\.(test|spec)\.ts$|\.d\.ts$")
+# A declaration: modifiers or a return type, then the name and its parameter list.
+CSHARP_FN = re.compile(
+    r"( *)(?!(?:return|await|new|throw|else|yield|using)\b)"
+    r"(?:(?:public|private|protected|internal|static|async|override|virtual|sealed|abstract|partial|unsafe|extern|new) )*"
+    r"(?!(?:record|class|struct|interface|delegate) )(?:\([^()]*\)\??|[\w.]+(?:<.*>)?[\[\]?]*) "
+    r"(?!(?:if|for|foreach|while|switch|catch|lock|using)\b)(\w+)(?:<[^<>()]*>)?\(|"
+    r"( *)(?:public|private|protected|internal) (?:static )?(\w+)\(")
+# The rest of a parameter list that this line does not close.
+_OPEN_LIST = r"(?:[^()]|\([^()]*\))*"
+TYPESCRIPT_FN = re.compile(
+    r"( *)(?:export )?(?:default )?(?:async )?function\*? *(\w+)|"
+    # An arrow, not a value in parentheses: `=>` follows the list, or the line leaves it open.
+    r"( *)(?:export )?(?:const|let) (\w+)(?: *:[^=]+)? = (?:async )?(?:function\b|\w+ =>|(?:<[^>]*>)?\("
+    rf"(?={_OPEN_LIST}\)(?: *:[^=]+)? =>|{_OPEN_LIST}(?<=[(,{{])$))|"
+    r"( +)(?:(?:public|private|protected|static|async|override|get|set) )*[*#]?"
+    r"(?!(?:if|for|while|switch|catch|function)\b)(\w+)(?:<[^<>()]*>)?\("
+    # A method: its body opens here, or a typed parameter list goes on below.
+    r"(?=.*\)(?: *:[^=;]+)? *\{$|$|(?:(?:public|private|protected|readonly) )*(?:\.\.\.)?\w+\??: .*,$)")
 
 
 def generated(text: str) -> bool:
@@ -126,7 +150,44 @@ def rust_sizes(root: Path):
             yield relative, *measure_rust(text, relative)
 
 
-MEASURES = {"python": python_sizes, "rust": rust_sizes}
+def measure_braces(text: str, path: str, declaration: re.Pattern) -> list:
+    """(name, lines) of each function that `declaration` finds; it captures (indent, name)."""
+    lines = text.splitlines()
+    functions = []
+    for index, line in enumerate(lines):
+        found = declaration.match(line)
+        if not found:
+            continue
+        indent, name = [group for group in found.groups() if group is not None]
+        end = block_end(lines, index, indent)
+        if end is None:
+            raise ValueError(f"{path}:{index + 1}: no end found for this item")
+        functions.append((name, end - index + 1))
+    return functions
+
+
+def brace_sizes(root: Path, sources: str, declaration: re.Pattern):
+    """Yield (path, lines, [(name, lines)]) for each counted file of one brace language."""
+    for path in sorted(root.glob(sources)):
+        relative = path.relative_to(root).as_posix()
+        if BUILT_OR_TEST.search(relative) or not path.is_file():
+            continue
+        text = path.read_text("utf-8-sig")
+        if not generated(text):
+            yield relative, len(text.splitlines()), measure_braces(text, relative, declaration)
+
+
+def csharp_sizes(root: Path):
+    return brace_sizes(root, CSHARP_SOURCES, CSHARP_FN)
+
+
+def typescript_sizes(root: Path):
+    return brace_sizes(root, TYPESCRIPT_SOURCES, TYPESCRIPT_FN)
+
+
+MEASURES = {"python": python_sizes, "rust": rust_sizes, "csharp": csharp_sizes, "typescript": typescript_sizes}
+# Languages of this repository today: finding no file of one means the pattern broke.
+REQUIRED = {"python", "rust"}
 
 
 def over_limit(sizes) -> dict[str, dict[str, list[int]]]:
@@ -161,9 +222,10 @@ def check(root: Path, lists: Path) -> list[str]:
     """Compare the sources below `root` with the exception lists in `lists`."""
     problems = []
     for language, measure in MEASURES.items():
-        listed = json.loads((lists / f"code_size_{language}.json").read_text("utf-8"))
+        path = lists / f"code_size_{language}.json"
+        listed = json.loads(path.read_text("utf-8")) if path.is_file() else {kind: {} for kind in LIMITS}
         sizes = list(measure(root))
-        if not sizes:
+        if not sizes and language in REQUIRED:
             problems.append(f"no {language} sources found below {root}")
         measured = over_limit(sizes)
         for kind in LIMITS:

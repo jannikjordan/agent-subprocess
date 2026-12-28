@@ -175,7 +175,7 @@
       "title": "CLI update finished",
       "x-table": "UPDATE",
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": false, "x-closed": false,
       "required": ["type", "cli_update"],
       "properties": {
         "type": {"const": "finished"},

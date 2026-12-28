@@ -52,7 +52,8 @@ OTHER_ANNOTATIONS = frozenset("""
 FRAME_SCHEMAS = ("checked", "cli-update", "commands-done", "common", "event", "finished", "hello",
                  "install-cli", "session-command", "session-event", "status", "workspace-trust")
 # The schema keywords that narrow a value, and those the tables translate for each type. The rules across
-# the members of an object (`not`, `dependent*`, and untyped branches) stay code.
+# the members of an object (`not`, `dependent*`, and untyped branches) are `rules.py`'s, which refuses
+# a keyword it has no rule for.
 CONSTRAINTS = frozenset("""pattern minLength maxLength minimum maximum exclusiveMinimum exclusiveMaximum
     multipleOf minItems maxItems uniqueItems contains prefixItems additionalItems minProperties maxProperties
     patternProperties propertyNames dependentRequired dependentSchemas format not const enum""".split())

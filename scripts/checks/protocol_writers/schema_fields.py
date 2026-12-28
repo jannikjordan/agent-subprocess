@@ -1,4 +1,4 @@
-"""Turns a schema node into the source of one `Field` of the Python SDK.
+"""Turns a schema node into the neutral `Field` of `model`.
 
 A schema says most of it. What it does not say is an annotation beside the node:
 `x-integer` (whole, token or unsigned), `x-check` (a named check of the SDK),
@@ -9,52 +9,47 @@ refuses what none of them translates.
 
 import re
 
+from . import rules
+from .model import FORBIDDEN, Check, EveryMember, Field, Items, Payload, Table
 from .schema_rules import FRAME_SCHEMAS
 
 NULL = {"type": "null"}
-class Tree:
-    """A literal that breaks into one entry per line where it does not fit."""
-
-    def __init__(self, opening: str, entries: list, closing: str):
-        self.opening, self.entries, self.closing = opening, entries, closing
-
-    def holds_mapping(self) -> bool:
-        return self.opening.endswith("{") or any(
-            isinstance(value, Tree) and value.holds_mapping() for _, value in self.entries)
-
-    def flat(self) -> str:
-        """The literal on one line."""
-        line = ", ".join(head + (value if isinstance(value, str) else value.flat()) for head, value in self.entries)
-        single = "," if self.opening == "(" and len(self.entries) == 1 else ""
-        return f"{self.opening}{line}{single}{self.closing}"
-
-    def render(self, indent: str = "", prefix: str = "", width: int = 118) -> str:
-        line = self.flat()
-        # A table keeps one line per member; only a short one of plain members stays on one.
-        dictionary = self.opening.endswith("{")
-        plain = all(isinstance(value, str) for _, value in self.entries)
-        if (plain or not dictionary) and not any(
-                isinstance(value, Tree) and value.holds_mapping() for _, value in self.entries) \
-                and len(indent) + len(prefix) + len(line) < width:
-            return line
-        inner = indent + "    "
-        lines = [self.opening]
-        for head, value in self.entries:
-            text = value if isinstance(value, str) else value.render(inner, head, width)
-            lines.append(f"{inner}{head}{text},")
-        return "\n".join(lines + [indent + self.closing])
+# Prose about a node; the one beside a reference wins.
+_PROSE = {"title", "description", "$comment"}
 
 
-def call(name: str, *arguments, **keywords):
-    """The source of a call; a default keyword value of None is left out."""
-    entries = [("", value) for value in arguments]
-    entries += [(f"{key}=", value) for key, value in keywords.items() if value is not None]
-    return Tree(f"{name}(", entries, ")")
+def merged_node(referred: object, own: object) -> object:
+    """Two nodes that both apply to one value: every constraint of both, or a refusal."""
+    if referred == own:
+        return own
+    if not isinstance(referred, dict) or not isinstance(own, dict):
+        raise ValueError(f"the tables do not join {referred} and {own}")
+    merged = {**referred, **own}
+    for key in referred.keys() & own.keys() - _PROSE:
+        first, then = referred[key], own[key]
+        if key == "allOf":
+            merged[key] = [*first, *then]
+        elif key == "required":
+            merged[key] = list(dict.fromkeys([*then, *first]))
+        elif key == "properties":
+            merged[key] = {**first, **then, **{name: merged_node(first[name], then[name]) for name in first.keys() & then.keys()}}
+        elif key in ("dependentRequired", "dependentSchemas") and not first.keys() & then.keys():
+            merged[key] = {**first, **then}
+        elif key == "type":
+            merged[key] = _narrower(first, then)
+        elif first != then:
+            raise ValueError(f"the tables do not join {key} of a reference and its own: {then}")
+    return merged
 
 
-def mapping(entries: dict, wrapper: str = "") -> Tree:
-    opening, closing = (f"{wrapper}({{", "})") if wrapper else ("{", "}")
-    return Tree(opening, [(f"{name!r}: ", value) for name, value in entries.items()], closing)
+def _narrower(first: object, then: object) -> object:
+    """The one of two `type`s that admits no more than the other."""
+    one, other = ({kind} if isinstance(kind, str) else set(kind) for kind in (first, then))
+    if other <= one:
+        return then
+    if one <= other:
+        return first
+    raise ValueError(f"the tables do not join the types {first} and {then}")
 
 
 class Walker:
@@ -64,32 +59,49 @@ class Walker:
         self.load = load
 
     def node(self, stem: str, path: str) -> tuple[str, dict]:
+        return self.resolve(stem, self.stated(stem, path))
+
+    def stated(self, stem: str, path: str) -> dict:
+        """The node at `path` as its schema writes it, with no reference followed."""
         if stem not in FRAME_SCHEMAS:
             raise ValueError(f"add {stem} to FRAME_SCHEMAS, whose constraints are checked")
         found = self.load(stem)
         for part in path.strip("/").split("/") if path else ():
             found = found[int(part)] if isinstance(found, list) else found[part]
-        return self.resolve(stem, found)
+        return found
 
     def resolve(self, stem: str, node: dict) -> tuple[str, dict]:
         """`node` with what it refers to merged in: its own members come first, and its own word wins."""
-        ref = next((entry["$ref"] for entry in (node, *node.get("allOf", ())) if "$ref" in entry), None)
-        if ref is None:
+        refs = [entry["$ref"] for entry in (node, *node.get("allOf", ())) if "$ref" in entry]
+        if not refs:
             return stem, node
+        if len(refs) > 1 or any("$ref" in entry and len(entry) > 1 for entry in node.get("allOf", ())):
+            raise ValueError(f"the tables merge one plain reference only: {node}")
+        ref = refs[0]
         target, _, path = ref.partition("#")
         target_stem, referred = self.node(target.removesuffix(".schema.json") or stem, path)
         own = {key: value for key, value in node.items() if key not in ("$ref", "allOf")}
-        merged = {**referred, **own}
+        merged = merged_node(referred, own)
+        conditions = [*referred.get("allOf", ()), *(entry for entry in node.get("allOf", ()) if "$ref" not in entry)]
+        if conditions:
+            merged["allOf"] = conditions
         if "properties" in referred and "properties" in own:
             # A member beside `$ref` follows the referred ones; beside `allOf` it precedes them.
             first, then = (referred, own) if "$ref" in node else (own, referred)
-            merged["properties"] = {**first["properties"], **then["properties"], **own["properties"]}
-            merged["required"] = list(dict.fromkeys([*own.get("required", ()), *referred.get("required", ())]))
+            order = {**first["properties"], **then["properties"]}
+            merged["properties"] = {name: merged["properties"][name] for name in order}
         # The home of the references inside what is left.
         return (stem if "properties" in own else target_stem), merged
 
+    def head(self, node: dict) -> dict:
+        """The member `type` by whose constant a reader picks the table."""
+        stated = node.get("properties", {}).get("type", {})
+        if "const" not in stated or "x-check" in stated:
+            return {}
+        return {"type": Field(Check("one_of", (stated["const"],)))}
+
     def members(self, stem: str, node: dict, unique: bool = False) -> dict:
-        """The member name and `Field` source of every property of an object node."""
+        """The member name and `Field` of every property of an object node."""
         required = set(node.get("required", ()))
         unique = unique or node.get("x-unique", False)
         return {
@@ -97,28 +109,34 @@ class Walker:
             for name, child in node.get("properties", {}).items() if name != "type" or "x-check" in child
         }
 
-    def table(self, stem: str, path: str, wrapper: str = "") -> Tree:
-        stem, node = self.node(stem, path)
-        return mapping(self.members(stem, node), wrapper)
+    def closed(self, node: dict) -> bool:
+        """Whether an object refuses a further member of these properties."""
+        return node.get("x-closed", node.get("additionalProperties") is False)
 
-    def field(self, stem: str, node: dict, required: bool = True, unique: bool = False):
-        """The source of one member."""
+    def record(self, stem: str, node: dict, entries: dict | None = None, closed: bool | None = None) -> Table:
+        """The `Table` of an object node, with `entries` where a caller built them."""
+        return Table(self.members(stem, node) if entries is None else entries,
+                     self.closed(node) if closed is None else closed, rules.across(self, stem, node), self.head(node))
+
+    def table(self, stem: str, path: str, closed: bool = False) -> Table:
+        stem, node = self.node(stem, path)
+        return self.record(stem, node, closed=closed)
+
+    def field(self, stem: str, node: dict, required: bool = True, unique: bool = False) -> Field:
+        """One member."""
         if node.get("x-forbidden"):
-            return "_FORBIDDEN"
+            return FORBIDDEN
         stem, node = self.resolve(stem, node)
         check, inner, extra = self.shape(stem, node)
-        keywords = dict(required=None if required else "False", inner=inner, **extra)
-        if unique or node.get("x-unique"):
-            keywords["unique"] = "True"
-        return call("Field", check, **keywords)
+        return Field(check, required, inner, unique=bool(unique or node.get("x-unique")), **extra)
 
     def shape(self, stem: str, node: dict) -> tuple:
-        """(check, inner, further `Field` keywords) of one node."""
+        """(check, inner, further `Field` values) of one node."""
         nullable, stem, node = self.unnull(stem, node)
         check, inner, extra = self.value(stem, node)
         if nullable:
-            plain = {"_is_str": "_is_optional_str", "_is_object": "_is_optional_object"}.get(check)
-            check = plain or call("_optional", check)
+            plain = {"is_str": "is_optional_str", "is_object": "is_optional_object"}.get(check.kind)
+            check = Check(plain) if plain and not check.args else Check("optional", (check,))
         return check, inner, extra
 
     def unnull(self, stem: str, node: dict) -> tuple[bool, str, dict]:
@@ -132,7 +150,7 @@ class Walker:
                 own = {name: value for name, value in node.items() if name != key}
                 if len(others) == 1:
                     stem, other = self.resolve(stem, others[0])
-                    return True, stem, {**other, **own}
+                    return True, stem, merged_node(other, own)
                 return True, stem, {**own, key: others}
         if None in node.get("enum", ()):
             return True, stem, {**node, "enum": [value for value in node["enum"] if value is not None]}
@@ -143,11 +161,11 @@ class Walker:
         if "x-frame" in node:  # the frame takes another shape than the schema says
             stem, node = self.resolve(stem, node["x-frame"])
         if "x-payload" in node:
-            return self.payload(node)
+            return self.payload(stem, node)
         if "x-check" in node:
             return self.named(stem, node)
         if "x-max-bytes" in node:
-            return call("_content", str(self.limit(node["x-max-bytes"]))), None, {}
+            return Check("content", (self.limit(node["x-max-bytes"]),)), None, {}
         if "const" in node or "enum" in node:
             return self.choice(node)
         if "anyOf" in node and "type" not in node:
@@ -161,23 +179,27 @@ class Walker:
         if kind == "string":
             return self.string(node), None, {}
         if kind == "number" and {"minimum", "maximum"} <= node.keys():
-            return call("_number", str(node["minimum"]), str(node["maximum"])), None, {}
+            return Check("number", (node["minimum"], node["maximum"])), None, {}
+        if kind == ["string", "number", "boolean"]:
+            return Check("is_scalar"), None, {}
         if kind == "boolean":
-            return "_is_bool", None, {}
+            return Check("is_bool"), None, {}
         if kind == "integer":
             return self.integer(node)
         raise ValueError(f"a schema node needs an x-check annotation: {node}")
 
     def named(self, stem: str, node: dict) -> tuple:
-        """A check the SDK implements by hand, under its name in `x-check`."""
+        """A check an SDK implements by hand, under its name in `x-check`."""
         name = node["x-check"]
-        check, inner = f"_{name}", None
+        check, inner = Check(name), None
         if node.get("type") == "array":  # the check reads the whole list
             items = node.get("items", {})
-            inner = Tree("(", [("", mapping(self.members(*self.resolve(stem, items))))], ")") if items else "(None,)"
-            return check, inner, {}
+            if not items:
+                return check, Items(), {}
+            stem, items = self.resolve(stem, items)
+            return check, Items(self.record(stem, items, closed=False)), {}
         if name == "executable_path":
-            check = call("_both", call("_text", str(node["minLength"]), str(node["maxLength"])), check)
+            check = Check("both", (Check("text", (node["minLength"], node["maxLength"], None)), check))
         return check, inner, {}
 
     def limit(self, name: str | None) -> int:
@@ -186,72 +208,71 @@ class Walker:
             raise ValueError(f"unknown limit: {name}")
         return limits[name]
 
-    def payload(self, node: dict) -> tuple:
+    def payload(self, stem: str, node: dict) -> tuple:
         if node["x-payload"] == "json":
-            return {"object": "_is_object", "array": "_is_list", None: "_anything"}[node.get("type")], "True", {}
-        name = {"exact": "ExactPayload", "plain": "PlainPayload"}[node["x-payload"]]
-        return "_is_object", call(name, str(self.limit(node.get("x-max-bytes")))), {}
+            name = {"object": "is_object", "array": "is_list", None: "anything"}[node.get("type")]
+            return Check(name), True, {}
+        plain = {"exact": False, "plain": True}[node["x-payload"]]
+        # A closed one is described; the open ones are larger documents with readers of their own.
+        shape = self.record(stem, node) if not plain and "properties" in node and self.closed(node) else None
+        return Check("is_object"), Payload(plain, self.limit(node.get("x-max-bytes")), shape), {}
 
     def choice(self, node: dict) -> tuple:
         if "const" not in node:
-            return call("_one_of", *map(repr, node["enum"])), None, {}
+            return Check("one_of", tuple(node["enum"])), None, {}
         constant = node["const"]
         if constant is True:
-            return "_is_true", None, {}
+            return Check("is_true"), None, {}
         if isinstance(constant, list):
-            return call("_equals", repr(constant)), "(None,)", {}
-        return call("_one_of", repr(constant)), None, {}
-
-    @staticmethod
-    def wrapper(node: dict) -> str:
-        """What refuses a further member of an object with these properties."""
-        return "_ClosedMembers" if node.get("x-closed", node.get("additionalProperties") is False) else ""
+            return Check("equals", (constant,)), Items(), {}
+        return Check("one_of", (constant,)), None, {}
 
     def object(self, stem: str, node: dict) -> tuple:
         if "properties" in node:
-            return "_is_object", mapping(self.members(stem, node), self.wrapper(node)), {}
+            return Check("is_object"), self.record(stem, node), {}
+        if any(key in node for key in rules.ACROSS):
+            raise ValueError(f"the tables do not translate rules on an object without members: {node}")
         if isinstance(node.get("additionalProperties"), dict):
             every = self.field(stem, node["additionalProperties"])
-            return "_is_object", call("_EveryMember", every), {}
-        return "_is_object", None, {}
+            return Check("is_object"), EveryMember(every), {}
+        return Check("is_object"), None, {}
 
     def array(self, stem: str, node: dict) -> tuple:
         least, most = node.get("minItems", 0), node.get("maxItems")
-        bounds = dict(least=str(least) if least else None, most=None if most is None else str(most))
         items = node.get("items", {})
         item_stem, item = self.resolve(stem, items.get("x-frame", items))
-        unique = "True" if node.get("x-distinct", node.get("uniqueItems")) else None
+        unique = bool(node.get("x-distinct", node.get("uniqueItems")))
         if "properties" in item:
             if unique:
                 raise ValueError(f"the tables do not compare the objects of an array: {node}")
             entries = self.members(item_stem, item, node.get("x-unique-items", False))
-            inner = Tree("(", [("", mapping(entries, self.wrapper(item)))], ")")
-            check = call("_array", **bounds) if least or most is not None else "_is_list"
-            return check, inner, {}
+            bounded = least or most is not None
+            check = Check("array", (None, least, most, False)) if bounded else Check("is_list")
+            return check, Items(self.record(item_stem, item, entries)), {}
         each = self.shape(item_stem, item)[0]
-        return call("_array", each, unique=unique, **bounds), "(None,)", {}
+        return Check("array", (each, least, most, unique)), Items(), {}
 
-    def string(self, node: dict):
+    def string(self, node: dict) -> Check:
         least, most, pattern = node.get("minLength", 0), node.get("maxLength"), node.get("pattern")
         if pattern is not None:
             pattern = pattern.removeprefix("^").removesuffix("$")
         if most is not None:
-            check = call("_text", str(least), str(most), pattern=None if pattern is None else repr(pattern))
+            check = Check("text", (least, most, pattern))
         elif pattern is not None:
             if least > 1 or least and re.fullmatch(pattern, ""):
                 raise ValueError(f"the tables do not translate minLength beside this pattern: {node}")
-            check = call("_matches", call("re.compile", repr(pattern)))
+            check = Check("matches", (pattern,))
         elif least > 1:
             raise ValueError(f"the tables do not translate minLength without maxLength: {node}")
         else:
-            check = "_is_nonempty_str" if least else "_is_str"
+            check = Check("is_nonempty_str" if least else "is_str")
         excluded = node.get("not")
         if excluded is None:
             return check
         if excluded.keys() == {"enum"}:
-            return call("_excluding", check, repr(tuple(excluded["enum"])))
+            return Check("excluding", (check, tuple(excluded["enum"])))
         if excluded.keys() == {"pattern"}:
-            return call("_lacking", check, call("re.compile", repr(excluded["pattern"])))
+            return Check("lacking", (check, excluded["pattern"]))
         raise ValueError(f"the tables do not translate this `not`: {node}")
 
     def integer(self, node: dict) -> tuple:
@@ -259,10 +280,9 @@ class Walker:
         if form is None:
             raise ValueError(f"an integer needs x-integer (whole, token or unsigned): {node}")
         if form == "token":
-            return "_is_protocol_token", None, {}
+            return Check("is_protocol_token"), None, {}
         largest = self.load("common")["$defs"]["usage_count"]["maximum"]  # `_whole` assumes it
         least, most = node["minimum"], node.get("maximum", largest)
-        bounds = [str(least)] if most == largest else [str(least), str(most)]
         if form == "unsigned":
-            return call("_uint", str(least), str(most)), None, {"unsigned": "True"}
-        return call("_whole", *bounds), None, {}
+            return Check("uint", (least, most)), None, {"unsigned": True}
+        return Check("whole", (least, None if most == largest else most)), None, {}
