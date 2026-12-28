@@ -74,9 +74,12 @@ _NAMED_AGENT_EARLIER = ("approval_request", "approval_resolved")
 
 def _event_slots(event):
     # Added fields go last, so that an older pickle still fills the others.
+    # An event that is being loaded has no `kind` yet, its class has.
+    kind = type(event).__dataclass_fields__["kind"].default
+
     def rank(definition):
         name = definition.name
-        added = name in _ADDED_FIELDS and not (name == "agent_id" and event.kind in _NAMED_AGENT_EARLIER)
+        added = name in _ADDED_FIELDS and not (name == "agent_id" and kind in _NAMED_AGENT_EARLIER)
         return _ADDED_FIELDS.index(name) + 1 if added else 0
 
     return sorted(fields(event), key=rank)
