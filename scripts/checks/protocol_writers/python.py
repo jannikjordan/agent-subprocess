@@ -12,24 +12,6 @@ from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload
 from .rules import TYPES
 
 
-def _result_lines(common: dict) -> list[str]:
-    """Result facts and the facts the SDK only passes on."""
-    return [
-        "# Sign-in reasons of an inventory entry that are public error codes.",
-        f"PUBLIC_AUTH_REASONS = {tuple(common['x-public-auth-reasons'])!r}",
-        f"IMAGE_CLEANUP_MESSAGE = {common['x-image-cleanup-message']!r}",
-        "# Facts of the frames that the SDK only passes on (x-sdk-facts).",
-        *(f"{name} = {_literal(value)!r}" for name, value in common["x-sdk-facts"].items()),
-    ]
-
-
-def _literal(value: object) -> object:
-    """A JSON value with its lists as tuples."""
-    if isinstance(value, list):
-        return tuple(map(_literal, value))
-    return {key: _literal(item) for key, item in value.items()} if isinstance(value, dict) else value
-
-
 def wrap(line: str, width: int = 100) -> list[str]:
     """Break a long assignment after commas, continuation lines indented."""
     return textwrap.wrap(line, width, subsequent_indent="    ", break_long_words=False, break_on_hyphens=False)
@@ -90,7 +72,10 @@ def render(data: dict, model) -> str:
     lines.append(f"NATIVE_TOOL_RULES = {feature_tables.native_tool_rules(model.load)!r}")
     lines.append(f"APP_SERVER_RESERVED_NAMES = {model.app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(model.load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
-    lines += _result_lines(model.load("common"))
+    common = model.load("common")
+    lines.append("# Sign-in reasons of an inventory entry that are public error codes.")
+    lines.append(f"PUBLIC_AUTH_REASONS = {tuple(common['x-public-auth-reasons'])!r}")
+    lines.append(f"IMAGE_CLEANUP_MESSAGE = {common['x-image-cleanup-message']!r}")
     lines.append(f"ADMISSION_ROUTES = {model.admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(model.load, model.RUN_EVIDENCE)!r}")

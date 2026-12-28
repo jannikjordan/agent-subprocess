@@ -112,9 +112,8 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
     features = frozenset(opt_ins) - {"policy_decision"}  # required of every core
-    for field, member, feature in _protocol_tables.NESTED_OPT_IN_FEATURES:
-        if member in opt_ins.get(field, {}):
-            features |= {feature}
+    if "servers" in opt_ins.get("app_tools", {}):
+        features |= {APP_TOOLS_MULTI_SERVER}
     return line, features
 
 

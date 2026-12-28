@@ -177,7 +177,7 @@ class AuthOperation:
 
     @property
     def is_gui(self) -> bool:
-        return (self.provider, self.method) == tables.AUTH_GUI_ROUTE
+        return self.provider == "claude" and self.method == "gui"
 
     @property
     def needs_caller_terminal(self) -> bool:
@@ -200,7 +200,7 @@ class AuthOperation:
 
     def failure(self, error: RunError, *, gui_started: bool = False) -> Finished:
         """The result of a failure the SDK found itself, with the hint a core would have added."""
-        if error.code == "timeout" and (gui_started or (self.provider, self.method) != tables.AUTH_GUI_ROUTE):
+        if error.code == "timeout" and (gui_started or not self.is_gui):
             hint = tables.AUTH_TIMEOUT_HINTS.get((self.provider, self.method))
             if hint:
                 error = RunError(error.code, f"{error.message} {hint}")

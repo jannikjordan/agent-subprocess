@@ -31,7 +31,7 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
     """The status of one question about `info`; see `ProviderInfo.feature_status`."""
     named = not (_is_names(native_tools) and not native_tools)
     operation = _selector(operation)
-    if operation == tables.AUTH_OPERATION:
+    if operation == "auth":
         query: dict[str, Any] = {"operation": "auth"}
         key = ("auth", None, None, None, None)
     elif operation is None:
@@ -91,7 +91,7 @@ def _check_operation(operation: object, permissions: object, session: object, re
     if operation not in tables.QUERY_OPERATIONS:
         raise ValueError("operation must be run or interactive.")
     # A chat's session is persistent unless it says otherwise.
-    persistent = (tables.SESSION_DEFAULTS.get(operation) if session is None else session) == "persistent"
+    persistent = session == "persistent" or session is None and operation == "interactive"
     if (type(resume) is not bool or session not in (None, *tables.QUERY_SESSIONS)
             or resume and not persistent):
         raise ValueError("Invalid session or resume selector.")
@@ -154,11 +154,11 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
 def _names(query: dict) -> tuple[str, ...]:
     """The row names of a successful answer to the question, and every selected one."""
     operation = query["operation"]
-    if operation == tables.AUTH_OPERATION:
+    if operation == "auth":
         return (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
     if operation is None:
         return tuple(feature["name"] for feature in tables.RUN_FEATURES)
-    chat, selected, scopes = operation == tables.CHAT_OPERATION, query["selected"], tables.DISCOVERY_SCOPES
+    chat, selected, scopes = operation == "interactive", query["selected"], tables.DISCOVERY_SCOPES
     if query["permissions"] == tables.APP_TOOLS_PERMISSION:
         # The profile's row, then what the question selects: the parts first.
         order = sorted((name for name in tables.DISCOVERY_FEATURES if name in selected),
@@ -167,8 +167,7 @@ def _names(query: dict) -> tuple[str, ...]:
     everywhere = (None, "chat" if chat else "run")
     names = tuple(name for name in tables.DISCOVERY_FEATURES if scopes.get(name) in everywhere or name in selected)
     # The core lists the native tools for every run, and for a chat that names one.
-    named = query["native_tools"]
-    if not chat or named:
+    if not chat or query["native_tools"]:
         names += tuple(tables.NATIVE_TOOL_RULES["tools"])
     return names
 

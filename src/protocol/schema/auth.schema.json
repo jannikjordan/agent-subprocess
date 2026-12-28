@@ -85,7 +85,6 @@
     "routes": [["claude", "terminal"]],
     "no_windows_console": "Terminal sign-in needs an existing Windows console."
   },
-  "x-auth-gui-route": ["claude", "gui"],
   "x-auth-device-timeout-hint": "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
   "x-auth-timeout-hints": [
     ["codex", "device", "x-auth-device-timeout-hint"],

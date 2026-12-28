@@ -116,7 +116,6 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_DEVICE_ADDRESS = {device!r}",
         "# (provider, sign-in method) of each route that runs in the caller's terminal.",
         f"AUTH_TERMINAL_ROUTES = frozenset(({routes},))",
-        f"AUTH_GUI_ROUTE = {tuple(load('auth')['x-auth-gui-route'])!r}",
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
