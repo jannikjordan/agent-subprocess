@@ -24,7 +24,7 @@ from agent_subprocess import (
     RunRequest,
     RunResult,
 )
-from agent_subprocess import _core, _json_syntax
+from agent_subprocess import _core, _fields, _json_syntax
 from agent_subprocess import _wire as wire
 from agent_subprocess._wire import (
     CANCEL_FRAME,
@@ -499,12 +499,12 @@ class ExactPayloadTest(unittest.TestCase):
         )
 
     def test_deferred_exact_duplicates_are_rejected_across_type(self):
-        strict = wire.Field(wire._is_object, inner=wire.ExactPayload(16))
-        ordinary = wire.Field(wire._is_object, inner={"a": wire.Field(wire._is_str)})
-        shaped = wire.Field(wire._is_object, inner={"a": strict})
+        strict = wire.Field(_fields._is_object, inner=wire.ExactPayload(16))
+        ordinary = wire.Field(_fields._is_object, inner={"a": wire.Field(wire._is_str)})
+        shaped = wire.Field(_fields._is_object, inner={"a": strict})
         tables = {"fixture": {
             "shape": wire.Field(wire._is_str),
-            "data": wire.Field(wire._is_object, inner=wire.ByMember(
+            "data": wire.Field(_fields._is_object, inner=wire.ByMember(
                 "shape", {"exact": strict, "ordinary": ordinary, "shaped": shaped},
             )),
         }}
@@ -518,10 +518,10 @@ class ExactPayloadTest(unittest.TestCase):
         self.assertEqual(frame["data"], {"a": "ok"})
 
     def test_dynamic_deferred_shape_rejects_escaped_exact_duplicates(self):
-        strict = wire.Field(wire._is_object, inner=wire.ExactPayload(16))
+        strict = wire.Field(_fields._is_object, inner=wire.ExactPayload(16))
         tables = {"fixture": {
             "shape": wire.Field(wire._is_str),
-            "data": wire.Field(wire._is_object, inner=wire.ByMember(
+            "data": wire.Field(_fields._is_object, inner=wire.ByMember(
                 "shape", wire._EveryMember(strict),
             )),
         }}
@@ -531,13 +531,13 @@ class ExactPayloadTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "core_error")
 
     def test_repeated_ordinary_deferred_members_use_bounded_memory(self):
-        strict = wire.Field(wire._is_object, inner={"a": wire.Field(
-            wire._is_object, inner=wire.ExactPayload(16),
+        strict = wire.Field(_fields._is_object, inner={"a": wire.Field(
+            _fields._is_object, inner=wire.ExactPayload(16),
         )})
-        ordinary = wire.Field(wire._is_object, inner={"a": wire.Field(wire._is_str)})
+        ordinary = wire.Field(_fields._is_object, inner={"a": wire.Field(wire._is_str)})
         tables = {"fixture": {
             "shape": wire.Field(wire._is_str),
-            "data": wire.Field(wire._is_object, inner=wire.ByMember(
+            "data": wire.Field(_fields._is_object, inner=wire.ByMember(
                 "shape", {"ordinary": ordinary, "strict": strict},
             )),
         }}
@@ -557,13 +557,13 @@ class ExactPayloadTest(unittest.TestCase):
                 self.assertLess(peak, len(line) + 64 * 1024)
 
     def test_overwritten_capped_projections_validate_strict_descendants(self):
-        strict = wire.Field(wire._is_object, inner=wire.ExactPayload(16))
-        leaf = wire.Field(wire._is_object, inner={"payload": strict})
-        parent = wire.Field(wire._is_object, inner={
+        strict = wire.Field(_fields._is_object, inner=wire.ExactPayload(16))
+        leaf = wire.Field(_fields._is_object, inner={"payload": strict})
+        parent = wire.Field(_fields._is_object, inner={
             "plain": wire.Field(wire._is_str, counts_as_content=True), "child": leaf,
-            "array": wire.Field(wire._is_list, inner=({"child": leaf},)),
+            "array": wire.Field(_fields._is_list, inner=({"child": leaf},)),
         })
-        capped = wire.Field(wire._is_object, inner={"parent": parent}, content_limit=4)
+        capped = wire.Field(_fields._is_object, inner={"parent": parent}, content_limit=4)
         tables = {"fixture": {"data": capped}}
         for invalid in (
             br'{"child":{"payload":{"a":0,"\u0061":1}}}',
@@ -608,7 +608,7 @@ class ExactPayloadTest(unittest.TestCase):
     def test_exact_field_keeps_the_frame_cap(self):
         prefix = b'{"payload":{"n":1.0},"type":"fixture","answer":"'
         at_cap = prefix + b'a' * (CAP - 1 - len(prefix) - 2) + b'"}'
-        tables = {"fixture": {"payload": wire.Field(wire._is_object, inner=wire.ExactPayload(16))}}
+        tables = {"fixture": {"payload": wire.Field(_fields._is_object, inner=wire.ExactPayload(16))}}
         frame = parse_frame(at_cap, tables=tables)
         self.assertIs(type(frame["payload"].value()["n"]), int)
         wire._validate(frame, "fixture", tables["fixture"])
@@ -1466,9 +1466,10 @@ class AuthSourceTest(unittest.TestCase):
     def test_old_decoder_skips_the_additive_members(self):
         response = dump({"type": "finished", "result": {**RESULT, "auth_source": "subscription"}})
         providers = dump(inventory(info("codex", auth_source="api_key"), info("claude")))
-        old_result = {key: field for key, field in wire._RESULT.items() if key != "auth_source"}
+        result_table = wire.frames.RUN_FINISHED["result"].inner
+        old_result = {key: field for key, field in result_table.items() if key != "auth_source"}
         old_provider = {key: field for key, field in wire._PROVIDER_INFO.items() if key != "auth_source"}
-        with mock.patch.dict(wire._RESULT, old_result, clear=True), mock.patch.dict(
+        with mock.patch.dict(result_table, old_result, clear=True), mock.patch.dict(
             wire._PROVIDER_INFO, old_provider, clear=True,
         ):
             self.assertEqual(parse_frame(response)["result"], RESULT)

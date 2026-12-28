@@ -16,7 +16,6 @@ from ._models import MAX_PROMPT_BYTES
 
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
-_FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
 Check = Callable[[object], bool]
@@ -124,11 +123,6 @@ def _whole(minimum: int, maximum: int = MAX_COUNT) -> Check:
         return False
 
     return check
-
-
-def _is_feature_list(value: object) -> bool:
-    matches = _matches(_FEATURE)
-    return isinstance(value, list) and all(map(matches, value)) and len(set(value)) == len(value)
 
 
 def _excluding(check: Check, names: tuple[str, ...]) -> Check:

@@ -23,12 +23,12 @@ from ._settings import Settings, read_chat, read_run
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
 from ._update import UpdateOperation
+from ._protocol_tables import STATUS_OF_CODE
 from ._wire import (
     Finished,
     InboundFrames,
     WireError,
     _PROVIDERS,
-    _STATUS_OF_CODE,
     _deadline,
     encode_list_providers,
     prepare_run,
@@ -105,7 +105,7 @@ class RunOperation:
         )
 
     def failure(self, error: RunError) -> Finished:
-        status = _STATUS_OF_CODE.get(error.code, "failed")
+        status = STATUS_OF_CODE.get(error.code, "failed")
         return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
 
 

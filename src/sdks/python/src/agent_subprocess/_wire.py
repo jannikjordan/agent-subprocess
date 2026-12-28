@@ -23,9 +23,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
-from . import _protocol_tables
+from . import _protocol_frames as frames, _protocol_tables
 from ._json_syntax import (
     _DECODER,
     _JsonBuilder,
@@ -48,21 +48,8 @@ from ._fields import (
     ExactPayload,
     Field,
     PlainPayload,
-    _ClosedMembers,
     _EveryMember,
-    _FORBIDDEN,
-    _is_bool,
-    _is_feature_list,
-    _is_list,
-    _is_nonempty_str,
-    _is_object,
-    _is_optional_object,
-    _is_optional_str,
-    _is_percent,
-    _is_protocol_token,
     _is_str,
-    _matches,
-    _one_of,
     _whole,
 )
 from ._models import (
@@ -90,30 +77,28 @@ from ._models import (
 )
 from ._session_events import SessionResult
 
-PROTOCOL_VERSION = 1
-MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
-MAX_INBOUND_FRAME_BYTES = 32 * 1024 * 1024
-MAX_SCHEMA_BYTES = 16 * 1024
-MAX_STRUCTURED_OUTPUT_BYTES = 1024 * 1024
-# A report spec of 16 types with 16 fields each stays far below this.
-MAX_REPORT_SPEC_BYTES = 64 * 1024
-# The core rebuilds a report from a marker line of at most 4 KiB; its
-# normalized numbers can grow, so the frame check allows some headroom.
-MAX_REPORT_BYTES = 16 * 1024
-MAX_REPORT_STRING_BYTES = 1024
+from ._protocol_tables import (
+    MAX_INBOUND_FRAME_BYTES,
+    MAX_OUTBOUND_FRAME_BYTES,
+    MAX_REPORT_BYTES,
+    MAX_REPORT_SPEC_BYTES,
+    MAX_REPORT_STRING_BYTES,
+    MAX_SCHEMA_BYTES,
+    MAX_STRUCTURED_OUTPUT_BYTES,
+    PROTOCOL_VERSION,
+)
+
 if TYPE_CHECKING:
     from ._auth import AuthResult
 
 CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
-_RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-_CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
+_RUN_ID = re.compile(_protocol_tables.WIRE_ID_PATTERN)
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
-_EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # The exact values each declared report field type accepts (S1a numbers:
 # integral values decode to int, fractions to Decimal; bool is distinct).
 _REPORT_CHECKS: dict[str, Callable[[object], bool]] = {
@@ -128,44 +113,6 @@ _REPORT_CHECKS: dict[str, Callable[[object], bool]] = {
 def _reject(_value: object) -> bool:
     """A declared kind the SDK cannot check accepts nothing."""
     return False
-
-
-# Values a core sends only for a request that carried the opt-in field named
-# here (docs/protocol/versioning.md). Unsolicited, each is a frame error.
-_OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
-_OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
-_OPT_IN_ERROR_CODES = {
-    "model_catalog_unavailable": "model_selector",
-    "unknown_model_family": "model_selector",
-    "model_family_unverifiable": "model_selector",
-    "model_effort_unsupported": "model_selector",
-    "model_selection_mismatch": "model_selector",
-    "output_invalid": "output_schema",
-    "session_not_found": "resume_session_id", "session_busy": "resume_session_id",  # busy: also the control route
-    "limit_turns": "max_turns",
-    "usage_headroom": "max_used_percent",
-    "usage_unavailable": "max_used_percent",
-    "usage_probe_failed": "max_used_percent",
-    "unsupported_input": "images",
-    "image_validation_failed": "images",
-    "image_cleanup_failed": "images",
-    "image_generation_failed": "artifact_dir",
-}
-_OPT_IN_RESULT_FIELDS = {
-    "structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage",
-    "limits_hit": "max_turns", "partial_text": "max_turns",
-    "tool_inventory": "tool_inventory",
-    "usage_readings": "max_used_percent",
-    "image_cleanup_error": "images",
-}
-_RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
-# How the core derives a status from the error code (docs/protocol/errors.md).
-_STATUS_OF_CODE = {"timeout": "timed_out", "cancelled": "cancelled"}
-_AUTH_STATUSES = ("signed_in", "signed_out", "subscription_required", "unknown")
-_USAGE_STATUSES = ("not_requested", "available", "unavailable")
-_LIMIT_KINDS = ("session", "weekly")
-# Reserved for the SDK: the core reports its own overflow in `finished`.
-_SDK_ACTIVITY = "stream_truncated"
 
 
 if TYPE_CHECKING:
@@ -251,13 +198,6 @@ def _optional_text(value: object, what: str) -> str | None:
 
 
 APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
-
-
-def app_server_name(name: object) -> bool:
-    """Match the server names used by the app tools wire contract."""
-    return (type(name) is str and 1 <= len(name) <= 32
-            and name not in _protocol_tables.APP_SERVER_RESERVED_NAMES
-            and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
 
 
 def app_tools_fields(config: Any) -> dict[str, Any]:
@@ -925,162 +865,13 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
 
 
 _SCALAR = Field(lambda value: True)  # an array item, checked by its array
-_FEATURE_LIST = Field(_is_feature_list, required=False, inner=(None,))
-
-_ERROR = {
-    "code": Field(_one_of(*(_protocol_tables.ERROR_CODES | _protocol_tables.RUN_ONLY_ERROR_CODES))),
-    "message": Field(_is_nonempty_str),
-    "reason": Field(_is_nonempty_str, required=False),
-    "tool": Field(_matches(re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")), required=False),
-    "remedy": Field(_is_nonempty_str, required=False),
-    "resets_at": Field(_is_nonempty_str, required=False),
-}
-_OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
-_INVENTORY_ERROR = Field(
-    _is_optional_object,
-    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy", "resets_at")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - (_OPT_IN_ERROR_CODES.keys() | {"limit_unsupported"}))))},
-)
-_USAGE_COUNTS = tuple(RunUsage.__dataclass_fields__)
-_USAGE_COUNT = _whole(0)
-_USAGE_SUMMARY = Field(_is_object, required=False, inner=_ClosedMembers({
-    name: Field(lambda value: value is None or _USAGE_COUNT(value), required=False)
-    for name in _USAGE_COUNTS
-}))
-_INVENTORY_LABEL = Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256
-                         and all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in value))
-_INVENTORY_NAMES = Field(
-    lambda value: value is None or isinstance(value, list) and len(value) <= 1024
-    and all(_INVENTORY_LABEL.check(item) for item in value),
-    inner=(None,),
-)
-_TOOL_INVENTORY = Field(_is_object, required=False, inner=_ClosedMembers({
-    "native_tools": _INVENTORY_NAMES,
-    "mcp_servers": Field(lambda value: isinstance(value, list) and len(value) <= 128, inner=(_ClosedMembers({
-        "name": _INVENTORY_LABEL,
-        "status": _INVENTORY_LABEL,
-        "source": Field(lambda value: value is None or _INVENTORY_LABEL.check(value)),
-        "tools": _INVENTORY_NAMES,
-    }),)),
-}))
-_APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
-    "server": Field(app_server_name, required=False),
-    "name": Field(_matches(re.compile(r"[a-z][a-z0-9_]{0,63}"))),
-    "call_id": _INVENTORY_LABEL,
-    "phase": Field(_one_of("call", "result", "denied")),
-    "is_error": Field(_is_bool, required=False),
-}))
-_AUTH_SOURCE = Field(_one_of(*_protocol_tables.AUTH_SOURCES), required=False, unique=True)
-_RESULT = {
-    "auth_source": _AUTH_SOURCE,
-    "tool_inventory": _TOOL_INVENTORY,
-    "usage_summary": _USAGE_SUMMARY,
-    "image_cleanup_error": Field(_is_object, required=False, unique=True, inner=_ClosedMembers({
-        "code": Field(_one_of("image_cleanup_failed"), unique=True),
-        "reason": Field(_one_of("process_unsettled", "private_residue"), unique=True),
-    })),
-    "limits_hit": Field(lambda value: value == ["max_turns"], required=False, inner=(None,), unique=True),
-    "partial_text": Field(
-        lambda value: isinstance(value, str) and len(value) <= 4 * 1024 * 1024,
-        required=False, unique=True,
-    ),
-    "run_id": Field(_matches(_RUN_ID)),
-    "provider": Field(_one_of(*_PROVIDERS)),
-    "status": Field(_one_of(*_RUN_STATUSES)),
-    "text": Field(_is_optional_str),
-    "error": _OPTIONAL_ERROR,
-    "native_session_id": Field(_is_optional_str, required=False),
-    "actual_model": Field(_is_optional_str, required=False),
-    "resolved_model": Field(_is_str, required=False),
-    "usage": Field(
-        _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
-    ),
-    "artifacts": Field(lambda value: _is_list(value) and bool(value), required=False, inner=({
-        "path": Field(_is_nonempty_str),
-        "media_type": Field(_matches(re.compile(r"image/[a-zA-Z0-9.+-]+"))),
-        "byte_count": Field(_whole(1)),
-    },)),
-    "structured_output": Field(
-        _is_object, required=False, inner=ExactPayload(MAX_STRUCTURED_OUTPUT_BYTES)
-    ),
-}
-_WINDOW = {
-    "kind": Field(_one_of(*_LIMIT_KINDS)),
-    "used_percent": Field(_is_percent),
-    "resets_at": Field(_is_optional_str),
-    "window_minutes": Field(_whole(1)),
-}
-_RESULT["usage_readings"] = Field(
-    lambda value: _is_list(value) and 1 <= len(value) <= 2,
-    required=False, unique=True, inner=(_ClosedMembers({
-        name: Field(field.check, unique=True) for name, field in _WINDOW.items()
-    }),),
-)
-_PROVIDER_INFO = {
-    "auth_source": _AUTH_SOURCE,
-    "models": Field(lambda value: _is_list(value) and len(value) <= 512, required=False, inner=(_ClosedMembers({
-        "id": Field(_is_nonempty_str),
-        "model": Field(_is_nonempty_str),
-        "display_name": Field(_is_nonempty_str),
-        "effort_levels": Field(lambda value: _is_list(value) and all(map(_is_nonempty_str, value)), inner=(None,)),
-        "context_window": Field(lambda value: value is None or _whole(1)(value)),
-        "aliases": Field(lambda value: _is_list(value) and all(map(_is_nonempty_str, value)), inner=(None,)),
-    }),)),
-    "model_catalog_error": Field(_is_object, required=False, inner=_ERROR),
-    "provider": Field(_one_of(*_PROVIDERS)),
-    "executable": Field(_is_optional_str),
-    "version": Field(_is_optional_str),
-    "compatible": Field(_is_bool),
-    "auth_status": Field(_one_of(*_AUTH_STATUSES)),
-    "plan": Field(_is_optional_str),
-    "limits": Field(_is_list, inner=(_WINDOW,)),
-    "usage_status": Field(_one_of(*_USAGE_STATUSES)),
-    "error": _INVENTORY_ERROR,
-    "features": _FEATURE_LIST,
-    "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
-    "operation_facts_v1": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
-    "status_answers": Field(_is_object, required=False, inner=PlainPayload(MAX_INBOUND_FRAME_BYTES)),
-}
-_HELLO = {
-    "protocol": Field(_is_protocol_token),
-    "core_version": Field(_matches(_CORE_VERSION)),
-    "features": _FEATURE_LIST,
-}
-_EVENT = {
-    "tool_inventory": _TOOL_INVENTORY,
-    "app_tool": _APP_TOOL,
-    "run_id": Field(_matches(_RUN_ID)),
-    "provider": Field(_one_of(*_PROVIDERS)),
-    "sequence": Field(_whole(1)),
-    "kind": Field(_one_of(*_EVENT_KINDS, *_OPT_IN_EVENT_KINDS)),
-    "usage_summary": _USAGE_SUMMARY,
-    "text": Field(_is_optional_str, required=False),
-    "activity": Field(_is_optional_str, required=False),
-    "report": Field(_is_object, required=False, inner=ExactPayload(MAX_REPORT_BYTES)),
-}
-# `finished` differs by operation. The other operation's member is forbidden
-# and `truncated` belongs to runs only, so an inventory skips it like any
-# unknown member.
-_FINISHED = {
-    "run": {
-        "result": Field(_is_object, inner=_RESULT),
-        "truncated": Field(_is_bool, required=False),
-        "providers": _FORBIDDEN,
-        "session": _FORBIDDEN,
-        "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
-    },
-    "inventory": {
-        "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
-        "result": _FORBIDDEN,
-        "session": _FORBIDDEN,
-        "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN, "cli_update": _FORBIDDEN,
-    },
-}
-# The tables of each operation, by frame type.
+_HELLO, _EVENT, _WINDOW = frames.HELLO, frames.EVENT, frames.WINDOW
+_PROVIDER_INFO, _STATUS_ROW, _KEY_VALUES = frames.PROVIDER_INFO, frames.STATUS_ROW, frames.STATUS_KEY_VALUES
+# The tables of each operation, by frame type. `finished` differs by operation;
+# `truncated` belongs to runs only, so an inventory skips it like any unknown member.
 _TABLES = {
     operation: {"hello": _HELLO, "event": _EVENT, "finished": finished}
-    for operation, finished in _FINISHED.items()
+    for operation, finished in (("run", frames.RUN_FINISHED), ("inventory", frames.INVENTORY_FINISHED))
 }
 _TYPE = Field(_is_str)
 
@@ -1222,7 +1013,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
     # status, and the status follows the error code.
     error = raw["error"]
     expected = (
-        "succeeded" if error is None else _STATUS_OF_CODE.get(error["code"], "failed")
+        "succeeded" if error is None else _protocol_tables.STATUS_OF_CODE.get(error["code"], "failed")
     )
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
@@ -1280,25 +1071,6 @@ def _rate_limit(raw: dict[str, Any]) -> RateLimitWindow:
         resets_at=_timestamp(raw["resets_at"]),
         window_minutes=int(raw["window_minutes"]),
     )
-
-
-# Every name a status row may have.
-_ROW_NAMES = (
-    *_protocol_tables.AUTH_FEATURES, "gui_sign_in", "app_tools", *_protocol_tables.DISCOVERY_FEATURES,
-    *(feature["name"] for feature in _protocol_tables.RUN_FEATURES),
-    *_protocol_tables.NATIVE_TOOL_RULES["tools"],
-)
-# The values of each member of an answer's key, beside null: (operation, permissions, session, resume, approval_mode).
-_KEY_VALUES = (("run", "interactive", "auth"), (*_protocol_tables.RUN_LABELS["permissions"], "app_tools"),
-               ("ephemeral", "persistent"), (False, True), tuple(_protocol_tables.APPROVAL_MODES))
-_STATUS_ROW = {
-    "name": Field(_one_of(*_ROW_NAMES)),
-    "available": Field(_is_bool),
-    **{name: Field(_is_optional_str) for name in ("code", "message", "minimum_version", "reason", "remedy")},
-    "live_verified": Field(lambda value: value is None or type(value) is bool),
-    "deferred_checks": Field(lambda value: _is_list(value) and all(map(_is_str, value)), inner=(None,)),
-    "eligible_native_tools": Field(lambda value: _is_list(value) and all(map(_is_str, value)), inner=(None,)),
-}
 
 
 def _status_row(raw: object) -> FeatureStatus:
@@ -1512,7 +1284,7 @@ class InboundFrames:
     def _solicited_error(self, error: dict[str, str] | None) -> None:
         if error is not None:
             busy = error["code"] == "session_busy" and self._controls is not None  # which claims the CLI's ID
-            self._solicited(None if busy else _OPT_IN_ERROR_CODES.get(error["code"]))
+            self._solicited(None if busy else _protocol_tables.OPT_IN_ERROR_CODES.get(error["code"]))
             # Tool details of a quota failure exist only for the image limit.
             if error["code"] == "quota_exceeded" and error.keys() & {"reason", "tool", "remedy", "resets_at"}:
                 self._solicited("artifact_dir")
@@ -1552,17 +1324,17 @@ class InboundFrames:
         run_id, provider = self._run
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
-        self._solicited(_OPT_IN_EVENT_KINDS.get(frame["kind"]))
+        self._solicited(_protocol_tables.OPT_IN_EVENT_KINDS.get(frame["kind"]))
         if frame["kind"] == "answer_delta" and "workspace_trusted" in self._opt_ins and "answer_deltas" not in self._opt_ins:
             raise _bad_frame("The core sent configured deltas the request did not opt into.")
-        for name in frame.keys() & _OPT_IN_EVENT_MEMBERS.keys():
-            self._solicited(_OPT_IN_EVENT_MEMBERS[name])
+        for name in frame.keys() & _protocol_tables.OPT_IN_EVENT_MEMBERS.keys():
+            self._solicited(_protocol_tables.OPT_IN_EVENT_MEMBERS[name])
         sequence = _next_sequence(frame["sequence"], self._last_sequence)
         text, activity = frame.get("text"), frame.get("activity")
         if frame["kind"] in ("answer_delta", "answer_snapshot") and text is None:
             raise _bad_frame("The core sent an answer event without text.")
         # Only the SDK may name truncation, so the core must not.
-        if activity in (_SDK_ACTIVITY, "") or (
+        if activity in (_protocol_tables.SDK_ACTIVITY, "") or (
             frame["kind"] == "activity" and activity is None
         ):
             raise _bad_frame("The core sent an invalid activity event.")
@@ -1639,8 +1411,8 @@ class InboundFrames:
                 code = result["error"]["code"] if result["error"] else None
                 if barrier is None or barrier["status"] != status or barrier["error_code"] != code:
                     raise _bad_frame("The terminal outcome does not match the command barrier.")
-            for name in result.keys() & _OPT_IN_RESULT_FIELDS.keys():
-                self._solicited(_OPT_IN_RESULT_FIELDS[name])
+            for name in result.keys() & _protocol_tables.OPT_IN_RESULT_FIELDS.keys():
+                self._solicited(_protocol_tables.OPT_IN_RESULT_FIELDS[name])
             self._solicited_error(result["error"])
             expects_output = "output_schema" in self._opt_ins and result["status"] == "succeeded"
             if expects_output != ("structured_output" in result):

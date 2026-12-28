@@ -40,7 +40,7 @@ def finished(walker: Walker) -> dict[str, Tree]:
             update_error(walker, result)
             entries[name] = call("Field", "_is_object", inner=mapping(result), unique="True")
         if name == "providers":
-            entries[name] = call("Field", "_is_list", inner=Tree("(", [("", provider_info(walker))], ")"))
+            entries[name] = call("Field", "_is_list", inner=Tree("(", [("", "PROVIDER_INFO")], ")"))
         entries.update({other: "_FORBIDDEN" for other in branches if other != name})
         tables[f"{branch['x-table']}_FINISHED"] = mapping(entries)
     return tables
@@ -147,9 +147,9 @@ def tables(load) -> dict[str, Tree]:
     return {
         "HELLO": walker.table("hello", ""),
         "EVENT": walker.table("event", ""),
+        "PROVIDER_INFO": provider_info(walker),  # before the frame that lists it
         **finished(walker),
         "WINDOW": walker.table("common", "/$defs/rate_limit_window"),
-        "PROVIDER_INFO": provider_info(walker),
         "STATUS_ROW": status_row(walker),
         "STATUS_KEY_VALUES": key_values(walker),
         "STATUS": status(walker),
