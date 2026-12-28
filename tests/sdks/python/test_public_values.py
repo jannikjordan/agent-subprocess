@@ -22,6 +22,11 @@ import agent_subprocess
 RECORDED = Path(__file__).with_name("public_values.json")
 
 
+# Classes whose fields changed since 0.17.0: the recorded repr is what that
+# release's pickle loads as now, which is not what a current value shows.
+CHANGED = {"ModelInfo"}
+
+
 def public_classes() -> dict[str, type]:
     return {
         name: value for name in agent_subprocess.__all__
@@ -87,7 +92,8 @@ class PublicValueTest(unittest.TestCase):
                 with self.subTest(name=name, payload=number):
                     restored = pickle.loads(payload)
                     self.assertIs(type(restored), cls)
-                    self.assertEqual(state(restored), expected)
+                    current = number and name in CHANGED
+                    self.assertEqual(state(restored), state(sample(cls)) if current else expected)
 
 
 def add_missing() -> None:

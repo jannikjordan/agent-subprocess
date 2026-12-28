@@ -1141,22 +1141,15 @@
     },
     "ModelInfo": {
       "kind": "class",
-      "doc": "A CLI catalog entry with its model ID and native launch selector.",
+      "doc": "A model of a CLI's catalog. Launch with `id`, or with `family` for the latest one.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(id: str, model: str, display_name: str, effort_levels: tuple[str, ...] = (), context_window: int | None = None, aliases: tuple[str, ...] = ()) -> None",
+        "signature": "(id: str, display_name: str, effort_levels: tuple[str, ...] = (), context_window: int | None = None, family: str | None = None, is_latest: bool = False, is_default: bool = False) -> None",
         "fields": [
           {
             "name": "id",
-            "type": "str",
-            "default": null,
-            "default_factory": false,
-            "repr": true
-          },
-          {
-            "name": "model",
             "type": "str",
             "default": null,
             "default_factory": false,
@@ -1184,9 +1177,23 @@
             "repr": true
           },
           {
-            "name": "aliases",
-            "type": "tuple[str, ...]",
-            "default": "()",
+            "name": "family",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "is_latest",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "is_default",
+            "type": "bool",
+            "default": "False",
             "default_factory": false,
             "repr": true
           }
