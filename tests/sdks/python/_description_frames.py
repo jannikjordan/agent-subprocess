@@ -66,7 +66,7 @@ _RESULTS = [
     {**_DONE, "usage_readings": _WINDOWS[:1] * 2},
     {**_DONE, "artifacts": [{"path": "/work/a.png", "media_type": "image/png", "byte_count": 1}],
      "tool_inventory": {"native_tools": ["a"], "mcp_servers": [
-         {"name": "a", "status": "ready", "source": None, "tools": []}]}},
+         {"name": "a", "status": "ready", "source": None, "tools": ["b"]}]}},
     {**_RUN, "error": _ERRORS[1], "usage_summary": dict.fromkeys((
         "input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_tokens",
         "turns", "tool_calls"))},
