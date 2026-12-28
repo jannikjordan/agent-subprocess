@@ -10,7 +10,8 @@ from ._codec.errors import WireError, _bad_frame
 
 _Event = dict[str, Any]
 # "session" carries the chat's native identity, which a reset changes. The ends
-# of sub-agents have places in the core and are never discarded.
+# of sub-agents have places in the core; once a close is acknowledged they can be
+# discarded and counted, as the end of a turn can.
 _PROTECTED = {"command_result", "turn_finished", "session", "agent_update", "agents_finished"}
 # A stream that can be truncated by itself: a turn, or one execution of a sub-agent in it.
 _Stream = tuple[str | None, str | None, int | None]
