@@ -1,6 +1,6 @@
 """The error of a frame that cannot be sent or must not be believed."""
 
-from .._models import RunError
+from .._models import RunError, _as_error
 
 
 class WireError(Exception):
@@ -19,7 +19,7 @@ class WireError(Exception):
 
     def run_error(self) -> RunError:
         """Map a local wire failure to the public run error."""
-        return RunError(self.code, self.message, self.reason, self.tool, self.remedy)
+        return _as_error(RunError, self)
 
 
 class MissingCoreFeature(WireError):

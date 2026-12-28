@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .. import _protocol_tables
-from .._models import Prompt, ReportSpec, ReportType, RunRequest, RunSettingError
+from .._models import Prompt, ReportSpec, ReportType, RunRequest, RunSettingError, _as_error
 from .._protocol_tables import MAX_REPORT_SPEC_BYTES, MAX_SCHEMA_BYTES
 from .errors import WireError, _bad_request
 from .exact_payload import _snapshot_exact_object
@@ -59,7 +59,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
             return fields
         tools = native_tool_selection(request.native_tools)
     except RunSettingError as error:
-        raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
+        raise _as_error(WireError, error) from None
     if request.max_turns is not None:
         fields["max_turns"] = request.max_turns
     if tools:

@@ -316,6 +316,11 @@ class RunError:
     __setstate__ = _restore_slots
 
 
+def _as_error(kind, error):
+    """Another error type with the five fields that every one of them shares."""
+    return kind(error.code, error.message, error.reason, error.tool, error.remedy)
+
+
 class RunSettingError(ValueError):
     """A requested run setting is unavailable."""
 

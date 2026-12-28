@@ -15,7 +15,7 @@ from .._codec.results import Finished
 from .._codec.run_request import prepare_run
 from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
 from .._install import InstallOperation
-from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory
+from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory, _as_error
 from .._protocol_tables import STATUS_OF_CODE
 from .._session_events import SessionFailure, SessionResult
 from .._settings import Settings, read_chat, read_run
@@ -247,7 +247,7 @@ class SessionOperation:
         status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
         return Finished(SessionResult(
             self.session_ref, self.request.provider, status,
-            SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy), None,
+            _as_error(SessionFailure, error), None,
         ))
 
     @staticmethod
