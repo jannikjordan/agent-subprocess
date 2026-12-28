@@ -586,7 +586,7 @@ impl Ledger {
         // without a policy its request lives like the main agent's.
         let as_main = !self.codex && self.children == ChildRequests::AsBefore && !self.policy;
         let user = self.open.get(&self.latest).copied().unwrap_or(0);
-        let seen = self.main_turn.filter(|_| asker.is_none()).unwrap_or(user);
+        let seen = self.main_turn.filter(|_| asker.is_none() || as_main).unwrap_or(user);
         let eligible = if self.policy { user } else { seen };
         let (agent, run, until) = match asker.filter(|_| !as_main) {
             None => (None, None, now),

@@ -2,6 +2,7 @@
 //! told from one of the CLI's own.
 
 use super::attribution::{Failing, Lane};
+use super::checked::Checked;
 use super::provider_turns::of_background_work;
 use super::*;
 
@@ -23,7 +24,7 @@ fn outcome(frame: &Value) -> &'static str {
 
 impl Connection<'_> {
     /// True when the result is not the open user turn's to end.
-    pub(super) async fn settle_result(&mut self, frame: &Value, closing: bool) -> Result<bool> {
+    pub(super) async fn settle_result(&mut self, frame: &Checked, closing: bool) -> Result<bool> {
         if self.rename.is_some() && !of_background_work(frame) {
             // The segment the rename's `init` opened is over.
             self.turns.fresh = false;
@@ -32,41 +33,59 @@ impl Connection<'_> {
         if self.turns.failing.is_some() {
             return self.failing_result(frame, closing).await;
         }
-        let unclear = self.turns.unclear() || !matches!(self.turns.lane, Lane::Direct);
-        self.turns.result();
+        let apart = !matches!(self.turns.lane, Lane::Direct);
+        let unclear = self.turns.unclear() || apart;
+        // What an `init` opened ends here, whoever's it was.
+        self.turns.fresh = false;
         if self.names_open_turn(frame) {
-            let split = self.claim(true, closing).await?;
-            if let Some(turn) = self.open_turn().map(|turn| turn.id)
-                && split
+            self.turns.result();
+            self.claim(true, closing).await?;
+            let silent = self.open_turn().filter(|turn| !turn.answered && !turn.refused);
+            if let Some(turn) = silent.map(|turn| turn.id)
                 && outcome(frame) == "completed"
             {
-                // Nothing of the reply reached this turn.
+                // Nothing of the answer reached this turn.
                 self.result_answer(turn, frame).await?;
             }
             return Ok(false);
         }
         if of_background_work(frame) {
+            self.turns.result();
             self.finish_cli(frame, closing).await?;
             return Ok(true);
         }
         let open = self.open_turn();
         if open.is_some_and(|turn| codec::prompt_match(frame, &turn.prompt_id) == Some(false)) {
+            self.turns.result();
+            self.consume(frame);
             return Ok(true);
         }
         // An unnamed result while it is unclear is nobody's proven answer.
         if open.is_some() && !self.turns.named && unclear {
             if open.is_some_and(|turn| turn.interrupt.is_some()) && aborted(frame) {
                 // The app's own stop covers every turn.
+                self.turns.result();
                 self.claim(true, closing).await?;
                 return Ok(false);
             }
-            self.unplaced(closing).await?;
-            self.end_cli(outcome(frame), None, Some(frame)).await?;
+            if apart {
+                self.turns.result();
+                self.unplaced(closing).await?;
+                self.end_cli(outcome(frame), None, Some(frame)).await?;
+            } else {
+                // Nobody's: it counts once, what ended stays unexplained and
+                // what was granted for its part grants nothing.
+                self.consume(frame);
+                for ticket in std::mem::take(&mut self.turns.bound) {
+                    self.events.ledger(|ledger| ledger.bind(ticket, 0));
+                }
+            }
             if !closing {
                 self.turns.await_init();
             }
             return Ok(true);
         }
+        self.turns.result();
         if matches!(self.turns.lane, Lane::Cli(_)) {
             self.end_cli(outcome(frame), None, Some(frame)).await?;
             return Ok(true);
@@ -75,7 +94,7 @@ impl Connection<'_> {
     }
 
     /// A result that background work caused ends a turn of the CLI's own.
-    async fn finish_cli(&mut self, frame: &Value, closing: bool) -> Result<()> {
+    async fn finish_cli(&mut self, frame: &Checked, closing: bool) -> Result<()> {
         match &self.turns.lane {
             Lane::Held(_) => self.unplaced(closing).await?,
             Lane::Direct => self.open_cli(closing).await?,
@@ -86,11 +105,9 @@ impl Connection<'_> {
     }
 
     /// No result ends the interrupted turn except as the proof that it ended.
-    async fn failing_result(&mut self, frame: &Value, closing: bool) -> Result<bool> {
+    async fn failing_result(&mut self, frame: &Checked, closing: bool) -> Result<bool> {
         if self.names_open_turn(frame) {
-            if let Ok(id) = codec::id(&frame["uuid"]) {
-                self.result_ids.insert(id.to_owned());
-            }
+            self.consume(frame);
             if let Some(failing) = &mut self.turns.failing {
                 failing.ended = true;
             }

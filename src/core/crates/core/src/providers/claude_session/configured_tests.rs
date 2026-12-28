@@ -1,6 +1,12 @@
 use super::configured::{init_metadata, model_matches};
 use serde_json::json;
 
+/// Observe a frame as the connection does, behind its check.
+fn observe(turn: &mut super::configured::Turn, frame: &serde_json::Value) -> crate::base::failure::Result<bool> {
+    let checked = super::checked::Checked::of(frame.clone(), Some("s"), &Default::default(), false);
+    checked.map_or(Ok(true), |frame| turn.observe(&frame, Some("s"), Some("haiku")))
+}
+
 #[test]
 fn configured_model_aliases_match_only_their_canonical_family() {
     for (requested, reported, expected) in [
@@ -158,7 +164,7 @@ fn a_turn_the_cli_starts_itself_neither_ends_nor_fails_a_configured_run() {
     };
     let mut turn = super::configured::Turn::default();
     turn.prompt = Some("prompt".into());
-    let mut observe = |frame: &serde_json::Value| turn.observe(frame, Some("s"), Some("haiku"));
+    let mut observe = |frame: &serde_json::Value| self::observe(&mut turn, frame);
     let origin = json!({"origin":{"kind":"task-notification"}});
     // Before the run's result, it is not the run's.
     assert!(observe(&result("early", origin.clone())).unwrap());
@@ -173,4 +179,14 @@ fn a_turn_the_cli_starts_itself_neither_ends_nor_fails_a_configured_run() {
     assert!(observe(&result("later", other)).unwrap());
     let late = result("changed", json!({"user_message_uuid":"prompt"}));
     assert!(observe(&late).is_err(), "a second result of the prompt contradicts the first");
+}
+
+#[test]
+fn a_replayed_result_is_not_the_configured_runs_terminal() {
+    let mut turn = super::configured::Turn::default();
+    turn.prompt = Some("prompt".into());
+    let replayed = json!({"type":"result", "session_id":"s", "subtype":"success", "is_error":false,
+        "result":"old", "user_message_uuid":"prompt", "isReplay":true});
+    observe(&mut turn, &replayed).unwrap();
+    assert!(turn.terminal.is_none());
 }

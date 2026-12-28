@@ -2,6 +2,7 @@
 //! It exists also for an SDK that does not show it.
 
 use super::attribution::{Cli, Lane};
+use super::checked::Checked;
 use super::provider_turns::is_reply;
 use super::*;
 
@@ -11,6 +12,10 @@ impl Connection<'_> {
         let place = (self.settings.provider_turns && !closing)
             .then(|| self.events.cli_place())
             .flatten();
+        // What was granted while this part was unclear ends with this turn.
+        for ticket in std::mem::take(&mut self.turns.bound) {
+            self.events.ledger(|ledger| ledger.bind(ticket, turn));
+        }
         self.turns.lane = Lane::Cli(Cli {
             turn,
             shown: place.is_some(),
@@ -30,73 +35,71 @@ impl Connection<'_> {
         };
         self.open_cli(closing).await?;
         for frame in held.frames {
-            self.show_cli(&frame, closing).await?;
+            self.show_cli(frame, closing).await?;
         }
         Ok(())
     }
 
     /// Hand a frame to the turn of the CLI's own.
-    pub(super) async fn show_cli(&mut self, frame: &Value, closing: bool) -> Result<()> {
-        let Lane::Cli(cli) = &mut self.turns.lane else {
+    pub(super) async fn show_cli(&mut self, frame: Checked, closing: bool) -> Result<()> {
+        let Lane::Cli(cli) = &self.turns.lane else {
             return Ok(());
         };
         let (turn, shown) = (cli.turn, cli.shown);
         if frame["type"] == "control_request" {
-            return if shown {
-                Box::pin(self.approval(frame.clone(), closing)).await
-            } else {
-                self.refuse(frame)
-            };
+            if !shown {
+                return self.refuse(&frame);
+            }
+            return Box::pin(self.approval(frame, closing)).await.map(drop);
         }
-        let assistant = frame["type"] == "assistant";
-        cli.answered |= assistant && frame["parent_tool_use_id"].is_null();
-        if assistant {
-            self.observe_spawns(frame);
-        }
+        self.observe_spawns(&frame);
         if !shown || closing {
             return Ok(());
         }
-        self.output.receive(self.events, turn, "", frame, true).await
+        let answered = self.output.receive(self.events, turn, "", &frame, true).await?;
+        if let Lane::Cli(cli) = &mut self.turns.lane {
+            cli.answered |= answered;
+        }
+        Ok(())
     }
 
     /// The user turn's message is named, by a frame or by the result: what
     /// came before is not its answer. Frames without a reply that the result
-    /// itself covers belong to it. True when something was put apart.
-    pub(super) async fn claim(&mut self, by_result: bool, closing: bool) -> Result<bool> {
+    /// itself covers belong to it.
+    pub(super) async fn claim(&mut self, by_result: bool, closing: bool) -> Result<()> {
         self.turns.named = true;
         self.turns.init_by = None;
-        let mut put_apart = false;
         match std::mem::take(&mut self.turns.lane) {
             Lane::Direct => {}
             Lane::Held(held) => {
                 let apart = held.frames.iter().any(|frame| {
                     is_reply(frame) || !by_result && frame["type"] == "assistant"
                 });
-                put_apart = apart;
                 if apart {
                     self.turns.lane = Lane::Held(held);
                     self.unplaced(closing).await?;
                     self.end_cli("completed", None, None).await?;
                 } else {
                     for frame in held.frames {
-                        Box::pin(self.receive(frame, closing)).await?;
+                        Box::pin(self.act(frame, closing)).await?;
                     }
                 }
             }
             cli @ Lane::Cli(_) => {
-                put_apart = true;
                 self.turns.lane = cli;
                 self.end_cli("completed", None, None).await?;
             }
         }
-        Ok(put_apart)
+        // Nothing else of this part can become a turn of the CLI's own.
+        self.turns.bound.clear();
+        Ok(())
     }
 
     pub(super) async fn end_cli(
         &mut self,
         outcome: &'static str,
         cause: Option<u64>,
-        result: Option<&Value>,
+        result: Option<&Checked>,
     ) -> Result<()> {
         if !matches!(self.turns.lane, Lane::Cli(_)) {
             return Ok(());
@@ -110,9 +113,7 @@ impl Connection<'_> {
         Box::pin(self.sweep()).await?;
         self.events.stop_grants(cli.turn);
         if let Some(result) = result {
-            if let Ok(id) = codec::id(&result["uuid"]) {
-                self.result_ids.insert(id.to_owned());
-            }
+            self.consume(result);
             if cli.shown {
                 if !cli.answered && outcome == "completed" {
                     self.result_answer(cli.turn, result).await?;
@@ -131,7 +132,7 @@ impl Connection<'_> {
     }
 
     /// The text of a result, for a turn that showed no reply of its own.
-    pub(super) async fn result_answer(&mut self, turn: u64, result: &Value) -> Result<()> {
+    pub(super) async fn result_answer(&mut self, turn: u64, result: &Checked) -> Result<()> {
         let Some(text) = result["result"].as_str().filter(|text| !text.is_empty()) else {
             return Ok(());
         };

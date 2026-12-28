@@ -5,6 +5,9 @@ mod agents;
 pub(crate) mod app_tools;
 mod approvals;
 mod attribution;
+mod checked;
+#[cfg(all(test, unix))]
+mod checked_tests;
 pub(crate) mod codec;
 mod command;
 pub(crate) mod configured;
@@ -212,6 +215,8 @@ struct Turn {
     initialized: bool,
     /// Claude refused the text as a command, so no answer is shown.
     refused: bool,
+    /// Text of an answer reached the app.
+    answered: bool,
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;

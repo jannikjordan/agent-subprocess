@@ -30173,6 +30173,39 @@ null,
 "run/claude/unforwarded":6490,
 "run/codex/unforwarded":6615
 },
+"darwin replay handshake auth_status":{
+"provider_turns":7627
+},
+"darwin replay handshake check_cli_update":{
+"provider_turns":7632
+},
+"darwin replay handshake gui":{
+"provider_turns":7628
+},
+"darwin replay handshake inspect_workspace_trust":{
+"provider_turns":7633
+},
+"darwin replay handshake install_cli":{
+"provider_turns":7631
+},
+"darwin replay handshake list_providers":{
+"provider_turns":7625
+},
+"darwin replay handshake open_session app multi server":{
+"provider_turns":7614
+},
+"darwin replay handshake open_session ephemeral full access":{
+"provider_turns":7617
+},
+"darwin replay handshake run answer deltas":{
+"provider_turns":7601
+},
+"darwin replay handshake run artifact dir":{
+"provider_turns":7603
+},
+"darwin replay handshake run native tools":{
+"provider_turns":6550
+},
 "darwin usage claude/40/none":{
 "answer":7703
 },
@@ -59525,6 +59558,12 @@ null,
 "inspect_workspace_trust/codex_model_aliases":7633,
 "inspect_workspace_trust/all":7181
 },
+"linux replay handshake run max turns":{
+"provider_turns":6917
+},
+"linux replay handshake run reports":{
+"provider_turns":6918
+},
 "linux usage inventory/40/None":{
 "codex":7713,
 "claude":6419
@@ -82219,6 +82258,9 @@ null,
 "inspect_workspace_trust/codex_model_aliases":7633,
 "inspect_workspace_trust/all":7181
 },
+"win32 replay handshake run reports":{
+"provider_turns":6977
+},
 "win32 usage inventory/40/None":{
 "codex":107,
 "claude":111
@@ -94494,7 +94536,38 @@ null,
 "update":"darwin replay update",
 "trust":"darwin replay trust",
 "handshake":"darwin replay handshake",
-"approvals":"darwin replay approvals"
+"approvals":"darwin replay approvals",
+"handshake auth_status":"darwin replay handshake auth_status",
+"handshake check_cli_update":"darwin replay handshake check_cli_update",
+"handshake gui":"darwin replay handshake gui",
+"handshake inspect_workspace_trust":"darwin replay handshake inspect_workspace_trust",
+"handshake install_cli":"darwin replay handshake install_cli",
+"handshake list_providers":"darwin replay handshake list_providers",
+"handshake open_session app multi server":"darwin replay handshake open_session app multi server",
+"handshake open_session app system prompt":"darwin replay handshake open_session app multi server",
+"handshake open_session app tools":"darwin replay handshake open_session app multi server",
+"handshake open_session approval policy":"darwin replay handshake open_session app multi server",
+"handshake open_session auto review":"darwin replay handshake open_session app multi server",
+"handshake open_session chat":"darwin replay handshake open_session app multi server",
+"handshake open_session ephemeral auto review":"darwin replay handshake open_session app multi server",
+"handshake open_session ephemeral full access":"darwin replay handshake open_session ephemeral full access",
+"handshake open_session ephemeral":"darwin replay handshake open_session app multi server",
+"handshake open_session full access":"darwin replay handshake open_session ephemeral full access",
+"handshake run answer deltas":"darwin replay handshake run answer deltas",
+"handshake run approval policy":"darwin replay handshake run answer deltas",
+"handshake run artifact dir":"darwin replay handshake run artifact dir",
+"handshake run guard and images":"darwin replay handshake run answer deltas",
+"handshake run images":"darwin replay handshake run artifact dir",
+"handshake run max turns":"darwin replay handshake run answer deltas",
+"handshake run model alias":"darwin replay handshake run artifact dir",
+"handshake run multi server":"darwin replay handshake run answer deltas",
+"handshake run native tools":"darwin replay handshake run native tools",
+"handshake run output schema":"darwin replay handshake run answer deltas",
+"handshake run persistent":"darwin replay handshake run answer deltas",
+"handshake run plain":"darwin replay handshake run answer deltas",
+"handshake run reports":"darwin replay handshake run answer deltas",
+"handshake run system prompt":"darwin replay handshake run answer deltas",
+"handshake run usage guard":"darwin replay handshake run answer deltas"
 },
 "usage":{
 "claude/40/none":"darwin usage claude/40/none",
@@ -99361,7 +99434,38 @@ null,
 "update":"darwin replay update",
 "trust":"darwin replay trust",
 "handshake":"linux replay handshake",
-"approvals":"darwin replay approvals"
+"approvals":"darwin replay approvals",
+"handshake auth_status":"darwin replay handshake auth_status",
+"handshake check_cli_update":"darwin replay handshake check_cli_update",
+"handshake gui":"darwin replay handshake gui",
+"handshake inspect_workspace_trust":"darwin replay handshake inspect_workspace_trust",
+"handshake install_cli":"darwin replay handshake install_cli",
+"handshake list_providers":"darwin replay handshake list_providers",
+"handshake open_session app multi server":"darwin replay handshake open_session app multi server",
+"handshake open_session app system prompt":"darwin replay handshake open_session app multi server",
+"handshake open_session app tools":"darwin replay handshake open_session app multi server",
+"handshake open_session approval policy":"darwin replay handshake open_session app multi server",
+"handshake open_session auto review":"darwin replay handshake open_session app multi server",
+"handshake open_session chat":"darwin replay handshake open_session app multi server",
+"handshake open_session ephemeral auto review":"darwin replay handshake open_session app multi server",
+"handshake open_session ephemeral full access":"darwin replay handshake open_session ephemeral full access",
+"handshake open_session ephemeral":"darwin replay handshake open_session app multi server",
+"handshake open_session full access":"darwin replay handshake open_session ephemeral full access",
+"handshake run answer deltas":"darwin replay handshake run answer deltas",
+"handshake run approval policy":"darwin replay handshake run answer deltas",
+"handshake run artifact dir":"darwin replay handshake run artifact dir",
+"handshake run guard and images":"darwin replay handshake run answer deltas",
+"handshake run images":"darwin replay handshake run artifact dir",
+"handshake run max turns":"linux replay handshake run max turns",
+"handshake run model alias":"darwin replay handshake run artifact dir",
+"handshake run multi server":"darwin replay handshake run answer deltas",
+"handshake run native tools":"darwin replay handshake run native tools",
+"handshake run output schema":"darwin replay handshake run answer deltas",
+"handshake run persistent":"darwin replay handshake run answer deltas",
+"handshake run plain":"darwin replay handshake run answer deltas",
+"handshake run reports":"linux replay handshake run reports",
+"handshake run system prompt":"darwin replay handshake run answer deltas",
+"handshake run usage guard":"darwin replay handshake run answer deltas"
 },
 "usage":{
 "claude/40/none":"darwin usage claude/40/none",
@@ -104228,7 +104332,38 @@ null,
 "update":"win32 replay update",
 "trust":"darwin replay trust",
 "handshake":"win32 replay handshake",
-"approvals":"darwin replay approvals"
+"approvals":"darwin replay approvals",
+"handshake auth_status":"darwin replay handshake auth_status",
+"handshake check_cli_update":"darwin replay handshake check_cli_update",
+"handshake gui":"darwin replay handshake gui",
+"handshake inspect_workspace_trust":"darwin replay handshake inspect_workspace_trust",
+"handshake install_cli":"darwin replay handshake install_cli",
+"handshake list_providers":"darwin replay handshake list_providers",
+"handshake open_session app multi server":"darwin replay handshake open_session app multi server",
+"handshake open_session app system prompt":"darwin replay handshake open_session app multi server",
+"handshake open_session app tools":"darwin replay handshake open_session app multi server",
+"handshake open_session approval policy":"darwin replay handshake open_session app multi server",
+"handshake open_session auto review":"darwin replay handshake open_session app multi server",
+"handshake open_session chat":"darwin replay handshake open_session app multi server",
+"handshake open_session ephemeral auto review":"darwin replay handshake open_session app multi server",
+"handshake open_session ephemeral full access":"darwin replay handshake open_session ephemeral full access",
+"handshake open_session ephemeral":"darwin replay handshake open_session app multi server",
+"handshake open_session full access":"darwin replay handshake open_session ephemeral full access",
+"handshake run answer deltas":"darwin replay handshake run answer deltas",
+"handshake run approval policy":"darwin replay handshake run answer deltas",
+"handshake run artifact dir":"darwin replay handshake run artifact dir",
+"handshake run guard and images":"darwin replay handshake run answer deltas",
+"handshake run images":"darwin replay handshake run artifact dir",
+"handshake run max turns":"linux replay handshake run max turns",
+"handshake run model alias":"darwin replay handshake run artifact dir",
+"handshake run multi server":"darwin replay handshake run answer deltas",
+"handshake run native tools":"darwin replay handshake run native tools",
+"handshake run output schema":"darwin replay handshake run answer deltas",
+"handshake run persistent":"darwin replay handshake run answer deltas",
+"handshake run plain":"darwin replay handshake run answer deltas",
+"handshake run reports":"win32 replay handshake run reports",
+"handshake run system prompt":"darwin replay handshake run answer deltas",
+"handshake run usage guard":"darwin replay handshake run answer deltas"
 },
 "usage":{
 "claude/40/none":"darwin usage claude/40/none",

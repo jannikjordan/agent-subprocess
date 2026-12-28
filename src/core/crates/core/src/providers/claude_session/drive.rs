@@ -39,9 +39,8 @@ impl<'a> Connection<'a> {
                         &mut self.configured_turn,
                         self.native_id.as_deref(),
                         self.model.as_deref(),
-                        configured::UsageAuthority::new(
-                            self.attested, self.native_id.as_deref(), self.events, &self.result_ids,
-                        ),
+                        configured::UsageAuthority::new(self.attested, self.native_id.as_deref(), self.events),
+                        &self.result_ids,
                         self.events
                             .graceful_close_deadline()
                             .unwrap_or_else(|| Instant::now() + CONTROL_TIMEOUT),

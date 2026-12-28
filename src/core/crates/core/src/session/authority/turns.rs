@@ -35,6 +35,13 @@ impl Ledger {
         }
     }
 
+    /// The request's grant lasts only while `turn` is open, too.
+    pub fn bind(&mut self, ticket: u64, turn: u64) {
+        if let Some(request) = self.requests.iter_mut().find(|request| request.ticket == ticket) {
+            request.eligible = turn;
+        }
+    }
+
     /// The user turn grants nothing any more.
     pub fn turn_closed(&mut self, turn: u64) {
         self.open.remove(&turn);
@@ -69,5 +76,10 @@ impl Ledger {
         }
         self.retain("");
         self.prove(vec![(Node::Call(id.to_owned()), before)]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_call(&self, id: &str) -> bool {
+        self.calls.contains_key(id)
     }
 }

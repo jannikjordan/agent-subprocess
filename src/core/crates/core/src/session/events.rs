@@ -86,6 +86,14 @@ impl ProviderEvents {
         (Arc::new(provider), rx)
     }
 
+    /// Decide every approval by `policy`.
+    #[cfg(test)]
+    pub(crate) fn set_test_policy(&self, policy: &str) {
+        let mut state = self.gate.lock().unwrap();
+        state.policy = Some(policy.into());
+        state.ledger = authority::Ledger::new(Provider::Claude, authority::ChildRequests::AsBefore, true);
+    }
+
     /// A place for the end of a turn the CLI started; None shows it to nobody.
     pub(crate) fn cli_place(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.cli_places).try_acquire_owned().ok()

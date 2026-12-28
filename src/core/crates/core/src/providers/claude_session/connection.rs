@@ -163,7 +163,11 @@ impl<'a> Connection<'a> {
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
                     return Ok(());
                 }
-                Some("control_request") => self.approval(frame, false).await?,
+                Some("control_request") => {
+                    if let Some(request) = self.admit(frame).await? {
+                        self.approval(request, false).await?;
+                    }
+                }
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)
                 }

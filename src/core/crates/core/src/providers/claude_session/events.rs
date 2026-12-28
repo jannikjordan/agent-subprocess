@@ -62,6 +62,7 @@ impl Events {
         self.seen_calls.clear();
     }
 
+    /// Show what a record says. True when text of an answer was among it.
     pub(super) async fn receive(
         &mut self,
         events: &ProviderEvents,
@@ -69,11 +70,12 @@ impl Events {
         prompt_id: &str,
         frame: &Value,
         answers: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let matches_prompt = codec::prompt_match(frame, prompt_id);
         if matches_prompt == Some(false) || frame["isReplay"] == true {
-            return Ok(());
+            return Ok(false);
         }
+        let mut answered = false;
         let frame_id = codec::id(&frame["uuid"]).ok();
         let parent = &frame["parent_tool_use_id"];
         let parent = if parent.is_null() {
@@ -81,7 +83,7 @@ impl Events {
         } else if let Ok(id) = codec::id(parent) {
             Some(id)
         } else {
-            return Ok(());
+            return Ok(false);
         };
         let content = frame["message"]["content"].as_array();
         match (frame["type"].as_str(), content) {
@@ -91,6 +93,7 @@ impl Events {
                     && event["delta"]["type"] == "text_delta"
                     && let Some(text) = event["delta"]["text"].as_str()
                 {
+                    answered |= !text.is_empty();
                     deltas(events, turn, text).await?;
                 }
             }
@@ -100,6 +103,7 @@ impl Events {
                     && frame["message"]["model"] != "<synthetic>"
                     && let Some(text) = assistant_text(frame)
                 {
+                    answered = true;
                     emit(
                         events,
                         turn,
@@ -138,7 +142,7 @@ impl Events {
             }
             _ => {}
         }
-        Ok(())
+        Ok(answered)
     }
 
     fn new_tool_frame(
