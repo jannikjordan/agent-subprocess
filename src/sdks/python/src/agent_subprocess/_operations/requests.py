@@ -89,7 +89,6 @@ class RunOperation:
     def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
         return InboundFrames(
             self.run_id, self.request.provider, opt_ins, self.request.reports,
-            thresholds=self.request.max_used_percent, on_unavailable=self.request.on_unavailable,
         )
 
     def failure(self, error: RunError) -> Finished:

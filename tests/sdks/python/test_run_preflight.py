@@ -200,7 +200,7 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
 
         def fail_runtime(core, operation, on_frame, *, on_settled, **_sinks):
             result = RunResult(operation.run_id, "claude", "failed", error=RunError("unsupported_setting", "Runtime capability unavailable."))
-            on_settled(Finished(result, opt_ins=frozenset({"output_schema"})))
+            on_settled(Finished(result))
             return unittest.mock.Mock()
 
         allowed = unittest.mock.AsyncMock()

@@ -28,6 +28,8 @@ mod claude_session;
 #[path = "conformance/codex_session.rs"]
 mod codex_session;
 mod common;
+#[path = "conformance/consistency.rs"]
+mod consistency;
 #[path = "conformance/fixture_allocation.rs"]
 mod fixture_allocation;
 #[path = "conformance/policy_assertions.rs"]
@@ -88,7 +90,8 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 15] = [
+const OPT_IN_FIELDS: [&str; 16] = [
+    "model_selector",
     "output_schema",
     "session",
     "resume_session_id",
@@ -111,12 +114,19 @@ const OPT_IN_FIELDS: [&str; 15] = [
 const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
     ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
 ];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 7] = [
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 8] = [
+    ("artifacts", "artifact_dir"),
     ("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory"),
     ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
     ("usage_readings", "max_used_percent"), ("image_cleanup_error", "images"),
 ];
-const OPT_IN_ERROR_CODES: [(&str, &str); 10] = [
+const OPT_IN_ERROR_CODES: [(&str, &str); 16] = [
+    ("image_generation_failed", "artifact_dir"),
+    ("model_catalog_unavailable", "model_selector"),
+    ("unknown_model_family", "model_selector"),
+    ("model_family_unverifiable", "model_selector"),
+    ("model_effort_unsupported", "model_selector"),
+    ("model_selection_mismatch", "model_selector"),
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
     ("session_busy", "resume_session_id"),
@@ -897,7 +907,7 @@ impl Case<'_> {
             self.check_redacted(&frame, "")?;
             match frame["type"].as_str() {
                 Some("event") => {
-                    check_solicited(&frame, &opted)?;
+                    consistency::check_run_frame(&frame, request, &opted, provider)?;
                     core_sequence += 1;
                     ensure!(
                         frame["sequence"] == core_sequence,
@@ -933,7 +943,7 @@ impl Case<'_> {
                         if let Some(barrier) = barrier.as_deref() {
                             barrier.check(received, &frame["result"])?;
                         }
-                        check_solicited(&frame, &opted)?;
+                        consistency::check_run_frame(&frame, request, &opted, provider)?;
                         if let Some(expected) = exact_output {
                             check_exact_output(
                                 finished_bytes
@@ -1544,6 +1554,7 @@ impl Case<'_> {
             other => return Err(format!("expected finished, got {other:?}")),
         };
         check_solicited(&finished, &[])?;
+        consistency::check_inventory(&finished, &frame)?;
         self.finish_core(&mut core)?;
         self.observed(&self.root.path)?;
         let fake = fake_cli().to_string_lossy().into_owned();

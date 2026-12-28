@@ -13,24 +13,8 @@ from .rules import TYPES
 
 
 def _result_lines(common: dict) -> list[str]:
-    """What a run or inventory result may say, by reason, provider and usage window."""
-    origins = {name: (origin["opt_in"], origin["provider"]) for name, origin in common["x-error-reason-origins"].items()}
-    branches = common["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
-    app_tools = ("app_tools", common["x-app-tools-error-provider"])
-    reasons = {
-        reason: (*origins.get(reason, app_tools), branch["properties"]["code"]["const"],
-                 "configured-run" if reason in origins else app_tools[0])
-        for branch in branches for reason in branch["properties"]["reason"]["enum"]
-    }
-    window = common["$defs"]["guard_reading"]
-    minutes = {window["if"]["properties"]["kind"]["const"]: window["then"]["properties"]["window_minutes"]["const"],
-               "weekly": window["else"]["properties"]["window_minutes"]["const"]}
-    cutoff = common["x-turn-cutoff"]
+    """Result facts and the facts the SDK only passes on."""
     return [
-        "# (opt-in field, provider, code, label) of each run error that carries a reason alone.",
-        f"ERROR_REASON_ORIGINS = {reasons!r}",
-        f"TURN_CUTOFF = {(cutoff['code'], cutoff['provider'])!r}",
-        f"USAGE_WINDOW_MINUTES = {minutes!r}",
         "# Sign-in reasons of an inventory entry that are public error codes.",
         f"PUBLIC_AUTH_REASONS = {tuple(common['x-public-auth-reasons'])!r}",
         f"IMAGE_CLEANUP_MESSAGE = {common['x-image-cleanup-message']!r}",
@@ -55,7 +39,6 @@ def sdk_lines(load) -> list[str]:
     """Tables only the SDK's codec reads."""
     common = load("common")
     lines = [f"MAX_{name.upper()} = {value}" for name, value in common["x-limits"].items()]
-    lines += [f"OPT_IN_{name.upper()} = {value!r}" for name, value in common["x-opt-in"].items()]
     lines.append(f"PROTOCOL_VERSION = {load('hello')['properties']['protocol']['const']}")
     definitions = common["$defs"]
     for name, path in (("WIRE_ID_PATTERN", "wire_id"), ("IDENTIFIER_PATTERN", "open_identifier")):

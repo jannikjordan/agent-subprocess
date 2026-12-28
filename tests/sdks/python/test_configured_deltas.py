@@ -80,14 +80,6 @@ class SelectionTest(unittest.TestCase):
                 self.assertIn('permissions="user_cli", workspace_trusted=True', caught.exception.message)
                 self.assertIn('omit approval_policy, omit approval_timeout_seconds', caught.exception.message)
 
-    def test_unsolicited_configured_delta_is_rejected(self):
-        from agent_subprocess._codec.inbound import InboundFrames
-        from agent_subprocess._codec.errors import WireError
-        decoder = InboundFrames('r', 'claude', opt_ins=frozenset({'workspace_trusted'}))
-        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT)).encode())
-        with self.assertRaises(WireError):
-            decoder.accept(json.dumps(dict(type='event', run_id='r', provider='claude', sequence=1, kind='answer_delta', text='Unsolicited')).encode())
-
     def test_configured_discard_notice_preserves_cancelled_terminal(self):
         from agent_subprocess._codec.inbound import InboundFrames
         decoder = InboundFrames('r', 'codex', opt_ins=frozenset({'workspace_trusted', 'answer_deltas'}))

@@ -107,11 +107,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             },
         }).encode()
 
-        legacy = InboundFrames("run", "codex")
-        legacy.accept(hello)
-        with self.assertRaises(WireError):
-            legacy.accept(finished)
-
         frames = InboundFrames("run", "codex", opt_ins)
         frames.accept(hello)
         result = frames.accept(finished).result
@@ -148,25 +143,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             resets_at="2030-03-17T17:46:40+00:00",
         )).result.error
         self.assertEqual(error.resets_at, datetime(2030, 3, 17, 17, 46, 40, tzinfo=timezone.utc))
-
-    def test_image_failures_nobody_asked_for_are_refused(self):
-        image = {"native_tools": ["image_generation"], "artifact_dir": Path.cwd()}
-        unsolicited = (
-            ({}, {"code": "image_generation_failed"}),
-            ({}, {"code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40+00:00"}),
-            (image, {"code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40+00:00"}),
-        )
-        for request, error in unsolicited:
-            with self.subTest(error=error, request=sorted(request)):
-                frames = self._image_frames(CURRENT, **request)
-                with self.assertRaises(WireError):
-                    frames.accept(self._failed(**error))
-
-    def test_quota_tool_details_need_an_image_destination(self):
-        frames = self._image_frames(CURRENT, native_tools=["web_search"])
-        with self.assertRaises(WireError):
-            frames.accept(self._failed(code="quota_exceeded", tool="image_generation",
-                                       reason="image_limit", remedy="Wait."))
 
     def test_image_discovery_needs_the_route_minimum_and_names_what_is_deferred(self):
         from test_operation_discovery import BITS, entry

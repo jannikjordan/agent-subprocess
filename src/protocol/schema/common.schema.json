@@ -5,9 +5,6 @@
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
   "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents"],
   "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "codex_model_aliases": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected", "sub_agents": "selected"},
-  "x-error-reason-origins": {"workspace_untrusted": {"opt_in": "workspace_trusted", "provider": "codex"}},
-  "x-app-tools-error-provider": "claude",
-  "x-turn-cutoff": {"code": "limit_turns", "provider": "claude"},
   "x-public-auth-reasons": ["cli_too_old"],
   "x-image-cleanup-message": "Image processing could not be fully cleaned up.",
   "x-sdk-facts": {
@@ -16,10 +13,6 @@
     "CHAT_OPERATION": "interactive",
     "SESSION_DEFAULTS": {"interactive": "persistent"},
     "NESTED_OPT_IN_FEATURES": [["app_tools", "servers", "app_tools_multi_server"]],
-    "QUOTA_TOOL_ERROR": ["artifact_dir", "quota_exceeded", "image_generation"],
-    "LIMIT_REFUSAL": ["limit_unsupported", ["max_turns", "max_used_percent"], ["remedy"]],
-    "CONFIGURED_EVENT_KINDS": {"answer_delta": "answer_deltas"},
-    "USAGE_GUARD": {"over": "usage_headroom", "missing": "usage_unavailable", "never": ["usage_probe_failed", "limit_unsupported", "unsupported_input"], "refuse": "refuse"},
     "SETTING_SHAPES": {"env_passthrough": "names", "sub_agents": "limits"}
   },
   "x-persistent-session-commands": ["set_mode", "set_title"],

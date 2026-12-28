@@ -14,7 +14,6 @@ from .frame_reader import _TABLES, _validate, parse_frame
 from .providers import _inventory
 from .results import (Finished, Hello, _decode_hello, _next_sequence, _rate_limit, _run_result,
                       _run_usage, _tool_inventory)
-from .run_request import APP_TOOLS_MULTI_SERVER
 from .session import SessionFrames
 
 
@@ -38,15 +37,13 @@ class InboundFrames:
     """Checks the frames of one operation, in order, and converts them.
 
     Pass the run's ID and provider for a run, nothing for an inventory, and
-    the opt-in request fields the request carries (a name that is no such
-    field stands for a feature of that name, for tests). `accept` takes each
-    line from `LineReader` and returns `Hello`, then a `RunEvent` per event
-    (still numbered by the wire), then `Finished`. After `Finished` it
-    rejects every frame; the caller ignores them.
+    the opt-in request fields the request carries. `accept` takes each line
+    from `LineReader` and returns `Hello`, then a `RunEvent` per event (still
+    numbered by the wire), then `Finished`. After `Finished` it rejects every
+    frame; the caller ignores them.
 
-    `hello` must list the feature of every opt-in field, so a request never
-    reaches a core that would skip one, and the core may send an opt-in value
-    only for a request that carried its field.
+    The frames are checked for their shape, their run and their order. That
+    their values fit the request is the core's guarantee.
     """
 
     def __init__(
@@ -55,15 +52,8 @@ class InboundFrames:
         provider: Provider | None = None,
         opt_ins: frozenset[str] = frozenset(),
         reports: ReportSpec | None = None,
-        *,
-        thresholds=None,
-        on_unavailable="refuse",
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
-        self._opt_ins = opt_ins
-        self._thresholds = thresholds or {}
-        self._on_unavailable = on_unavailable
-        self._operation_facts = False
         # The request's frozen types, so every report is checked against them.
         self._reports = {} if reports is None else {
             kind.name: dict(kind.fields) for kind in reports.reports
@@ -81,17 +71,15 @@ class InboundFrames:
             self._tables = {**self._tables, **{kind: self._controls._tables[kind]
                                                for kind in ("session_event", "commands_done")}}
 
+    # The transport names what it negotiated; no check here depends on it.
     def select_operation_facts(self) -> None:
-        """Require the extension on every entry after the request opts in."""
-        self._operation_facts = True
+        pass
 
     def select_tool_inventory(self) -> None:
-        """Permit typed inventory updates after feature negotiation."""
-        self._opt_ins |= {"tool_inventory"}
+        pass
 
     def select_run_usage(self) -> None:
-        """Register the optional extension before sending the run request."""
-        self._opt_ins |= {"run_usage"}
+        pass
 
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""
@@ -107,9 +95,8 @@ class InboundFrames:
         frame = parse_frame(line, tables=self._tables)
         kind = frame["type"]
         if kind in ("session_event", "commands_done"):
-            if not self._greeted or self._finished or "workspace_trusted" not in self._opt_ins:
+            if not self._greeted or self._finished or self._controls is None:
                 raise _bad_frame("The core sent an unsolicited run control frame.")
-            assert self._controls is not None
             self._controls._sequence = self._last_sequence
             control = self._controls.accept_frame(frame, len(line))
             if kind == "commands_done":
@@ -130,57 +117,12 @@ class InboundFrames:
         self._greeted = True
         return hello
 
-    def _solicited(self, field: str | None) -> None:
-        """Reject an opt-in value whose request field the request did not carry."""
-        if field is not None and field not in self._opt_ins:
-            raise _bad_frame("The core sent a value the request did not opt into.")
-
-    def _solicited_error(self, error: dict[str, str] | None) -> None:
-        if error is not None:
-            busy = error["code"] == "session_busy" and self._controls is not None  # which claims the CLI's ID
-            self._solicited(None if busy else _protocol_tables.OPT_IN_ERROR_CODES.get(error["code"]))
-            # Tool details of a quota failure exist only for the image limit.
-            opt_in, quota, tool = _protocol_tables.QUOTA_TOOL_ERROR
-            if error["code"] == quota and error.keys() & {"reason", "tool", "remedy", "resets_at"}:
-                self._solicited(opt_in)
-            if "resets_at" in error and (
-                opt_in not in self._opt_ins or error["code"] != quota or error.get("tool") != tool
-            ):
-                raise _bad_frame("The core sent an unsolicited reset time.")
-            details = error.keys() & {"reason", "tool", "remedy"}
-            limit_code, limits, remedy_only = _protocol_tables.LIMIT_REFUSAL
-            if error["code"] == limit_code:
-                if not self._opt_ins & set(limits):
-                    raise _bad_frame("The core sent an unsolicited limit refusal.")
-                if details != set(remedy_only):
-                    raise _bad_frame("The core sent an invalid turn-limit remedy.")
-                return
-            if details == {"reason"}:
-                origin = _protocol_tables.ERROR_REASON_ORIGINS.get(error["reason"])
-                if origin is None:
-                    raise _bad_frame("The core sent an invalid configured-run error reason.")
-                opt_in, provider, code, label = origin
-                self._solicited(opt_in)
-                if self._run is None or self._run[1] != provider or error["code"] != code:
-                    raise _bad_frame(f"The core sent an invalid {label} error reason.")
-            elif details:
-                if "artifact_dir" not in self._opt_ins:
-                    self._solicited("native_tools")
-                if len(details) != 3 or error["code"] not in _protocol_tables.NATIVE_TOOL_ERROR_CODES:
-                    raise _bad_frame("The core sent inconsistent native tool error details.")
-
     def _event(self, frame: dict[str, Any]) -> RunEvent:
         if self._run is None:
             raise _bad_frame("The core sent an event for an inventory.")
         run_id, provider = self._run
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
-        self._solicited(_protocol_tables.OPT_IN_EVENT_KINDS.get(frame["kind"]))
-        needed = _protocol_tables.CONFIGURED_EVENT_KINDS.get(frame["kind"])
-        if needed and "workspace_trusted" in self._opt_ins and needed not in self._opt_ins:
-            raise _bad_frame("The core sent configured deltas the request did not opt into.")
-        for name in frame.keys() & _protocol_tables.OPT_IN_EVENT_MEMBERS.keys():
-            self._solicited(_protocol_tables.OPT_IN_EVENT_MEMBERS[name])
         sequence = _next_sequence(frame["sequence"], self._last_sequence)
         text, activity = frame.get("text"), frame.get("activity")
         if frame["kind"] in ("answer_delta", "answer_snapshot") and text is None:
@@ -209,8 +151,6 @@ class InboundFrames:
         call = None
         if "app_tool" in frame:
             item = frame["app_tool"]
-            if "server" in item:
-                self._solicited(APP_TOOLS_MULTI_SERVER)
             if (item["phase"] == "result") != ("is_error" in item):
                 raise _bad_frame("The core sent an invalid app tool phase.")
             call = AppToolEvent(**item)
@@ -234,27 +174,6 @@ class InboundFrames:
             raise _bad_frame("The core sent a report the request did not declare.")
         return TaskReport(payload["name"], fields)
 
-    def _usage_readings(self, result: dict) -> tuple[RateLimitWindow, ...]:
-        readings = tuple(_rate_limit(item) for item in result.get("usage_readings", ()))
-        kinds = tuple(item.kind for item in readings)
-        durations = _protocol_tables.USAGE_WINDOW_MINUTES
-        if kinds != tuple(kind for kind in durations if kind in kinds) or any(
-            item.kind not in self._thresholds or item.window_minutes != durations[item.kind]
-            or item.resets_at is None for item in readings
-        ):
-            raise _bad_frame("The core sent invalid subscription usage readings.")
-        code = (result["error"] or {}).get("code")
-        over = any(item.used_percent > self._thresholds[item.kind] for item in readings)
-        missing = len(readings) != len(self._thresholds)
-        guard = _protocol_tables.USAGE_GUARD
-        if over != (code == guard["over"]) or (
-            code == guard["missing"] and not missing
-        ) or (code is None and missing and self._on_unavailable == guard["refuse"]) or (
-            readings and code in guard["never"]
-        ):
-            raise _bad_frame("The core sent a result that contradicts the usage guard.")
-        return readings
-
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
             result = frame["result"]
@@ -264,26 +183,9 @@ class InboundFrames:
                 code = result["error"]["code"] if result["error"] else None
                 if barrier is None or barrier["status"] != status or barrier["error_code"] != code:
                     raise _bad_frame("The terminal outcome does not match the command barrier.")
-            for name in result.keys() & _protocol_tables.OPT_IN_RESULT_FIELDS.keys():
-                self._solicited(_protocol_tables.OPT_IN_RESULT_FIELDS[name])
-            self._solicited_error(result["error"])
-            fields = _protocol_tables.OPT_IN_RESULT_FIELDS
-            succeeded = result["status"] == "succeeded"
-            if (succeeded and fields["structured_output"] in self._opt_ins) != ("structured_output" in result):
-                raise _bad_frame("The core sent a result with an invalid structured output presence.")
-            if (succeeded and fields["artifacts"] in self._opt_ins) != ("artifacts" in result):
-                raise _bad_frame("The core sent a result with an invalid artifact presence.")
-            finished = Finished(
-                _run_result(result, *self._run, self._usage_readings(result)), frame.get("truncated") is True, self._opt_ins
-            )
+            readings = tuple(map(_rate_limit, result.get("usage_readings", ())))
+            finished = Finished(_run_result(result, *self._run, readings), frame.get("truncated") is True)
         else:
-            providers = frame["providers"]
-            if any(("operation_facts_v1" in entry) != self._operation_facts for entry in providers):
-                raise _bad_frame("The core sent an invalid operation facts presence.")
-            for entry in providers:
-                reported = entry.keys() & {"models", "model_catalog_error"}
-                if len(reported) != int("model_catalog" in self._opt_ins):
-                    raise _bad_frame("The core sent inconsistent model catalog facts.")
-            finished = Finished(_inventory(providers))
+            finished = Finished(_inventory(frame["providers"]))
         self._finished = True
         return finished

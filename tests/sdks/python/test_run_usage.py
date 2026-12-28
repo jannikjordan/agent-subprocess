@@ -52,9 +52,6 @@ class UsageWireTest(unittest.TestCase):
         return inbound.accept(json.dumps(frame).encode())
 
     def test_usage_requires_solicitation_and_its_own_payload(self):
-        for frame in (usage(1, turns=1), finished(usage_summary={"turns": 1})):
-            with self.assertRaises(WireError):
-                self.decode(frame, negotiated=False)
         for value in (None, [], {"x": 1}, {"turns": True}, {"turns": -1},
                       {"turns": 2**64}, {"turns": 1.5}):
             for frame in ({**usage(1), "usage_summary": value}, finished(usage_summary=value)):

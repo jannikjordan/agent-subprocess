@@ -214,16 +214,6 @@ internal static class TrustHelpers
     public static readonly IReadOnlyList<string> All = [Stopped, Unconfirmed];
 }
 
-internal static class NativeToolErrorCodes
-{
-    public const string InvalidRequest = "invalid_request";
-    public const string UnsupportedSetting = "unsupported_setting";
-    public const string PermissionDenied = "permission_denied";
-    public const string ImageGenerationFailed = "image_generation_failed";
-    public const string QuotaExceeded = "quota_exceeded";
-    public static readonly IReadOnlyList<string> All = [InvalidRequest, UnsupportedSetting, PermissionDenied, ImageGenerationFailed, QuotaExceeded];
-}
-
 internal static class NativeToolNames
 {
     public const string WebSearch = "web_search";
