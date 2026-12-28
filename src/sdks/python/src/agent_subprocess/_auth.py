@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from . import _protocol_frames as frames
 from . import _protocol_tables as tables
-from ._codec.fields import _text
 from ._models import Provider, RunError, _status_of
 from ._outcome import outcome_holds
-from ._codec.errors import _bad_frame
+from ._codec.errors import WireError, _bad_frame
+from ._codec.frame_reader import _validate
 from ._codec.inbound import InboundFrames
 from ._codec.outbound import _encode
 from ._codec.results import Finished
@@ -27,7 +28,6 @@ AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
 AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgment"]
 
 _PROBLEM = "The core sent an invalid authentication frame."
-_is_message = _text(*tables.AUTH_MESSAGE_LENGTH)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,10 +153,13 @@ def _browser_url(url: str) -> bool:
     return len(params) == len(pairs) and redirect in rule["redirect_uris"]
 
 
-def _device_code(code: str) -> bool:
-    rule = tables.AUTH_DEVICE_ADDRESS
-    allowed = f"[a-zA-Z0-9{re.escape(rule['code_punctuation'])}]+"
-    return rule["code_min"] <= len(code) <= rule["code_max"] and re.fullmatch(allowed, code) is not None
+def _admitted(value: object, table) -> bool:
+    """Whether a frame's object has the members of its generated table, each as the table says."""
+    try:
+        _validate(value, "authentication frame", table)
+    except WireError:
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,61 +237,44 @@ class AuthFrames(InboundFrames):
         return all(frame.get(key) == value for key, value in self.operation.identity().items())
 
     def _event(self, frame):
-        if (set(frame) != tables.AUTH_EVENT_MEMBERS
-                or frame["type"] != "auth_event" or not self._matches(frame)
-                or type(frame["sequence"]) is not int or frame["sequence"] != self.sequence + 1):
+        members = {name: value for name, value in frame.items() if name != "type"}
+        if (frame.get("type") != "auth_event" or not _admitted(members, frames.AUTH_EVENT)
+                or not frames.AUTH_EVENT_RULE(members) or not self._matches(members)):
             return None
-        kind, data, sequence = frame["kind"], frame["data"], frame["sequence"]
-        if type(data) is not dict:
+        kind, data, sequence = members["kind"], members["data"], members["sequence"]
+        # The order over time and the challenge the requested method answers with.
+        if (sequence != self.sequence + 1
+                or kind not in ("started", tables.AUTH_SIGN_IN_KINDS.get(self.operation.method))
+                or not _admitted(data, frames.AUTH_DATA[kind])):
             return None
-        event = None
-        if sequence == 1 and kind == "started" and not data:
-            event = AuthStarted(sequence)
-        if sequence == 2 and self.operation.action == "sign_in" and kind == tables.AUTH_SIGN_IN_KINDS.get(self.operation.method):
-            url = data.get("url")
-            if kind == "browser_challenge" and set(data) == set(tables.AUTH_DATA_MEMBERS[kind]) and type(url) is str and _browser_url(url):
-                event = AuthBrowserChallenge(sequence, url)
-            if kind == "device_challenge" and set(data) == set(tables.AUTH_DATA_MEMBERS[kind]) and url == tables.AUTH_DEVICE_ADDRESS["url"]:
-                code = data["code"]
-                if type(code) is str and _device_code(code):
-                    event = AuthDeviceChallenge(sequence, url, code)
-            if kind == "terminal_started" and not data:
-                event = AuthTerminalStarted(sequence)
-            if kind == "gui_started" and self.operation.provider == "claude" and not data:
-                event = AuthGuiStarted(sequence)
-        if event is not None:
-            self.sequence = sequence
+        if kind == "browser_challenge":
+            if not _browser_url(data["url"]):
+                return None
+            event = AuthBrowserChallenge(sequence, data["url"])
+        elif kind == "device_challenge":
+            event = AuthDeviceChallenge(sequence, data["url"], data["code"])
+        else:
+            plain = {"started": AuthStarted, "terminal_started": AuthTerminalStarted, "gui_started": AuthGuiStarted}
+            event = plain[kind](sequence)
+        self.sequence = sequence
         return event
 
     def _result(self, frame):
-        if set(frame) != tables.AUTH_FINISHED_MEMBERS or type(frame["auth"]) is not dict:
+        members = {name: value for name, value in frame.items() if name != "type"}
+        if (not _admitted(members, frames.AUTH_FINISHED) or not frames.AUTH_RESULT_RULE(members["auth"])
+                or not self._matches(members["auth"])):
             return None
-        result = frame["auth"]
-        if (set(result) != tables.AUTH_RESULT_MEMBERS
-                or not self._matches(result)):
-            return None
-        outcome, status, plan, error, cancellation = (
-            result[key] for key in ("outcome", "status", "plan", "error", "cancellation")
-        )
-        if (type(outcome) is not str or outcome not in tables.AUTH_OUTCOMES
-                or type(status) is not str or status not in tables.AUTH_STATES
-                or (plan is not None and (type(plan) is not str or plan not in tables.AUTH_PLANS))
-                or (cancellation is not None and (type(cancellation) is not str or cancellation not in tables.AUTH_CANCELLATIONS))):
+        result = members["auth"]
+        success, error = result["outcome"] == "succeeded", result["error"]
+        # A sign-in has shown its challenge or its terminal before it can succeed.
+        reached = self.sequence >= (2 if self.operation.action == "sign_in" else 1)
+        if not outcome_holds(success, error, reached):
             return None
         if error is not None:
-            if (type(error) is not dict or set(error) != tables.AUTH_ERROR_MEMBERS or not _is_message(error["message"])
-                    or type(error["code"]) is not str or error["code"] not in tables.AUTH_ERROR_CODES):
-                return None
             error = RunError(error["code"], error["message"])
-        action = self.operation.action
-        expected = {"sign_in": "signed_in_eligible", "sign_out": "signed_out"}
-        # A sign-in has shown its challenge or its terminal before it can succeed.
-        promised = self.sequence >= (2 if action == "sign_in" else 1) and status == expected.get(action, status)
-        if not outcome_holds(outcome == "succeeded", error, promised):
-            return None
         self._finished = True
-        return Finished(AuthResult(**self.operation.identity(), outcome=outcome, status=status,
-                                   plan=plan, error=error, cancellation=cancellation))
+        return Finished(AuthResult(**self.operation.identity(), outcome=result["outcome"], status=result["status"],
+                                   plan=result["plan"], error=error, cancellation=result["cancellation"]))
 
 
 class AuthSession:

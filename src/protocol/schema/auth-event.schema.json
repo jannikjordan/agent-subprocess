@@ -3,6 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/auth-event.schema.json",
   "title": "auth-event",
   "type": "object",
+  "x-unique": true,
   "x-sign-in-kinds": {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"},
   "additionalProperties": false,
   "required": [
@@ -29,6 +30,7 @@
     },
     "sequence": {
       "type": "integer",
+      "x-integer": "unsigned",
       "minimum": 1,
       "maximum": 2
     },
@@ -70,6 +72,7 @@
         "data": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true,
           "required": [
             "url"
           ],
@@ -103,6 +106,7 @@
         "data": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true,
           "required": [
             "url",
             "code"
@@ -142,7 +146,7 @@
         "provider": {"const": "claude"},
         "action": {"const": "sign_in"},
         "kind": {"const": "gui_started"},
-        "data": {"type": "object", "maxProperties": 0}
+        "data": {"type": "object", "additionalProperties": false, "properties": {}}
       }
     }
   ]

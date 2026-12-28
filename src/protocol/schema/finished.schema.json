@@ -6,7 +6,7 @@
   "oneOf": [
     {
       "title": "Auth finished",
-      "x-table": null,
+      "x-table": "AUTH",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "auth"],

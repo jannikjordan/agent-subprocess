@@ -19,15 +19,22 @@ AUTH_ENUMS = (
     ("AUTH_ERROR_CODES", "auth", "/$defs/error_code"),
     ("AUTH_FEATURES", "auth", "/$defs/feature"),
 )
+# Read by the core and the C# tables only.
+NOT_IN_PYTHON = ("AUTH_STATES", "AUTH_OUTCOMES", "AUTH_CANCELLATIONS", "AUTH_PLANS", "AUTH_ERROR_CODES")
 
 
-def _timeout_hints(load, pointer) -> tuple:
+def timeout_hints(load, pointer) -> tuple:
     """(provider, method, hint) of each sign-in route whose timeout says what to try."""
     auth = load("auth")
     return tuple((provider, method, pointer(auth, path)) for provider, method, path in auth["x-auth-timeout-hints"])
 
 
-def _addresses(load) -> tuple[dict, dict]:
+def sign_in_kinds(load) -> dict:
+    """The event kind of the challenge that each sign-in method answers with."""
+    return load("auth-event")["x-sign-in-kinds"]
+
+
+def addresses(load) -> tuple[dict, dict]:
     """The constraints of the browser and the device sign-in address, from the event frame."""
     frames = {
         frame["properties"]["kind"]["const"]: frame["properties"]["data"].get("properties", {})
@@ -81,21 +88,11 @@ def _frozen(members: list) -> str:
 
 
 def _member_lines(load) -> list[str]:
-    """The members each authentication frame and installer answer hold, no more and no fewer."""
-    event, result = load("auth-event"), load("auth")["$defs"]["result"]
-    data = {frame["properties"]["kind"]["const"]: tuple(sorted(frame["properties"]["data"].get("required", ())))
-            for frame in event["oneOf"]}
-    finished = next(branch for branch in load("finished")["oneOf"] if "auth" in branch["required"])
-    error = result["properties"]["error"]["anyOf"][0]
+    """The sign-in challenge of each method, and the members an installer answer may name."""
     definitions = load("install-cli")["$defs"]
     remedies = definitions["result"]["properties"]["remedy"]["enum"]
     return [
-        f"AUTH_EVENT_MEMBERS = {_frozen(event['required'])}",
-        f"AUTH_DATA_MEMBERS = {data!r}",
-        f"AUTH_SIGN_IN_KINDS = {event['x-sign-in-kinds']!r}",
-        f"AUTH_FINISHED_MEMBERS = {_frozen(finished['required'])}",
-        f"AUTH_RESULT_MEMBERS = {_frozen(result['required'])}",
-        f"AUTH_ERROR_MEMBERS = {_frozen(error['required'])}",
+        f"AUTH_SIGN_IN_KINDS = {sign_in_kinds(load)!r}",
         f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
         f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
         f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",
@@ -106,13 +103,13 @@ def _member_lines(load) -> list[str]:
 def python_lines(load, pointer) -> list[str]:
     """What an SDK needs before a core runs, or after it died, and to check an installer answer."""
     terminal = load("auth")["x-auth-caller-terminal"]
-    hints = {(provider, method): hint for provider, method, hint in _timeout_hints(load, pointer)}
+    hints = {(provider, method): hint for provider, method, hint in timeout_hints(load, pointer)}
     sources = {
         name: ((entry["unix"], entry["windows"]), entry["setup"])
         for name, entry in _install_sources(load, pointer).items()
     }
     routes = ", ".join(repr(tuple(route)) for route in terminal["routes"])
-    browser, device = _addresses(load)
+    browser, device = addresses(load)
     return [
         "# What a sign-in address must look like before an app may show or open it.",
         f"AUTH_BROWSER_ADDRESS = {browser!r}",
@@ -129,13 +126,13 @@ def python_lines(load, pointer) -> list[str]:
 
 def rust_lines(load, pointer, rust_str) -> list[str]:
     """The core's constants of the same tables."""
-    rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in _timeout_hints(load, pointer))
+    rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in timeout_hints(load, pointer))
     lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];"]
     codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
     lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
     for name, values in _installer_codes(load).items():
         lines += ["#[cfg(test)]", f"pub(crate) const {name}: &[&str] = &[{', '.join(map(rust_str, values))}];"]
-    browser, device = _addresses(load)
+    browser, device = addresses(load)
     redirects = ", ".join(map(rust_str, browser["redirect_uris"]))
     lines += [f"pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &[{redirects}];"]
     lines += [

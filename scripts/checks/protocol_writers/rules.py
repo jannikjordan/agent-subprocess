@@ -9,13 +9,13 @@ from .model import Rule
 ACROSS = ("allOf", "anyOf", "oneOf", "not", "if", "dependentRequired", "dependentSchemas")
 # Read elsewhere, or no constraint.
 _IGNORED = {"then", "else", "title", "description", "$comment"}
-_TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
+TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
 
 
 def across(walker, stem: str, node: dict) -> tuple:
     """The rules of an object node beside its members."""
     stated = {key: node[key] for key in (*ACROSS, "then", "else") if key in node}
-    if "allOf" in stated:  # which variant tables say
+    if "allOf" in stated and stem == "session-event":  # its variant tables say these
         stated["allOf"] = [entry for entry in stated["allOf"] if not variant(entry)]
         if not stated["allOf"]:
             del stated["allOf"]
@@ -130,7 +130,7 @@ def _keyword(walker, stem: str, node: dict, key: str, value) -> Rule | None:
     if key == "dependentSchemas":
         return _all([Rule("if", (Rule("requires", (name,)), rule(child), Rule("all")))
                      for name, child in value.items()])
-    if key == "type" and value in _TYPES:  # kept beside a member list: the others pass any value
+    if key == "type" and value in TYPES:  # kept beside a member list: the others pass any value
         return Rule("is", (value,))
     if key == "required":
         return Rule("requires", tuple(value))
