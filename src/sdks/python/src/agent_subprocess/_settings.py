@@ -22,7 +22,9 @@ from functools import partial
 from typing import TypeVar
 
 from . import _protocol_tables as _tables
-from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest
+from ._models import (
+    MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest, SubAgents,
+)
 from ._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
 # Text beyond this goes as its length; the frame schema's `$long` minimum.
@@ -110,8 +112,22 @@ def read_chat(request: SessionRequest) -> Settings:
         value = getattr(request, name)
         if name == "env_passthrough":
             value = _as_tuple(value)
-        selection[name], kept[name] = encode(value)
+        if name == "sub_agents":
+            # Left out while unset, so that an older core still answers.
+            if value is not None:
+                selection[name], kept[name] = _sub_agents(value)
+        else:
+            selection[name], kept[name] = encode(value)
     return Settings(selection, SessionRequest(**kept))
+
+
+def _sub_agents(value: object) -> tuple[object, object]:
+    """SubAgents goes as the limits it sets. A mapping is not one of them."""
+    if not isinstance(value, SubAgents):
+        return (_INVALID, value) if isinstance(value, Mapping) else encode(value)
+    limits = {member.name: _read(partial(getattr, value, member.name)) for member in fields(SubAgents)}
+    written, kept = encode({name: limit for name, limit in limits.items() if limit is not None})
+    return written, SubAgents(**kept) if isinstance(kept, dict) else value
 
 
 def _as_tuple(value: object) -> object:

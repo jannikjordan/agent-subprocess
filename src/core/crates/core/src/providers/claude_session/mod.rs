@@ -68,7 +68,7 @@ use super::{
     recognized_error, session_events, usage,
 };
 use codec::Approval;
-use command::{OPT_IN_MODES, check_mode, configured_overlay, launch};
+use command::{OPT_IN_MODES, check_mode, configured_overlay, launch, sub_agent_launch};
 use connection::{connection_closed, read_failure, result_failure};
 #[cfg(test)]
 use drive::checked;
@@ -177,6 +177,7 @@ struct Settings {
     child_requests: ChildRequests,
     /// The SDK accepts turns the CLI starts by itself.
     provider_turns: bool,
+    sub_agents: crate::rules::sub_agents::SubAgents,
     cwd: String,
     selection: ModelSelection,
     environment: Vec<(OsString, OsString)>,
@@ -272,6 +273,7 @@ async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
         configured: None,
         child_requests: ChildRequests::Detached,
         provider_turns: false,
+        sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {
             model: None,
@@ -327,6 +329,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         configured: None,
         child_requests: ChildRequests::AsBefore,
         provider_turns: false,
+        sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {
             model: None,

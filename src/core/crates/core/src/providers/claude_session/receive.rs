@@ -21,6 +21,8 @@ impl<'a> Connection<'a> {
         let Some(frame) = self.admit(frame, closing).await? else {
             return self.finish_turn().await;
         };
+        // In the order of arrival: a held frame is acted on later.
+        Box::pin(self.observe_answers(&frame)).await?;
         if self.settings.configured.is_some() {
             if let Some(usage) = configured::UsageAuthority::new(
                 self.attested, self.native_id.as_deref(), self.events,
@@ -38,6 +40,13 @@ impl<'a> Connection<'a> {
 
     /// Find whose turn a checked frame is, then apply it there.
     pub(super) async fn act(&mut self, frame: Checked, closing: bool) -> Result<()> {
+        // A shown child speaks for itself, in whatever turn the main agent is.
+        if frame.child() && self.events.ledger(|ledger| ledger.shows_agents()) {
+            if !closing && !self.failed {
+                self.child_record(&frame).await?;
+            }
+            return self.finish_turn().await;
+        }
         let Some(frame) = self.attribute(frame, closing).await? else {
             return self.finish_turn().await;
         };

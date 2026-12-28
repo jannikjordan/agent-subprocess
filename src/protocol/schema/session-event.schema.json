@@ -47,11 +47,13 @@
         "title",
         "notice",
         "command_result",
-        "turn_finished"
+        "turn_finished",
+        "agent_update",
+        "agents_finished"
       ]
     },
     "turn_id": {
-      "description": "Core-assigned. Required on turn_started, turn_finished, answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved, approval_review_started and approval_review_completed. Null on session and command_result. Plan, usage, title and notice carry the turn they belong to or null.",
+      "description": "Core-assigned. Required on turn_started, turn_finished, answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved, approval_review_started and approval_review_completed, agent_update and agents_finished. Null on session and command_result. Plan, usage, title and notice carry the turn they belong to or null.",
       "oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]
     },
     "data": {"type": "object"}
@@ -72,11 +74,13 @@
     {"if": {"properties": {"kind": {"const": "notice"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/notice"}}}},
     {"if": {"properties": {"kind": {"const": "command_result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/command_result"}}}},
     {"if": {"properties": {"kind": {"const": "turn_finished"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/turn_finished"}}}},
+    {"if": {"properties": {"kind": {"const": "agent_update"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/agent_update"}}}},
+    {"if": {"properties": {"kind": {"const": "agents_finished"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/agents_finished"}}}},
     {
       "if": {
         "properties": {
           "kind": {
-            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed"]
+            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update", "agents_finished"]
           }
         }
       },
@@ -115,6 +119,8 @@
       "type": "object",
       "required": ["text"],
       "properties": {
+        "agent_id": {"$ref": "#/$defs/agent_id"},
+        "execution": {"$ref": "#/$defs/execution"},
         "text": {
           "x-max-bytes": "content_bytes", "description": "Never truncated: the core splits text longer than the 256 KiB cap into consecutive deltas, and the answer_snapshot that follows carries the marker.",
           "type": "string"
@@ -125,6 +131,8 @@
       "type": "object",
       "required": ["text"],
       "properties": {
+        "agent_id": {"$ref": "#/$defs/agent_id"},
+        "execution": {"$ref": "#/$defs/execution"},
         "text": {"x-max-bytes": "content_bytes", "description": "The complete text of one finished assistant message.", "type": "string"},
         "truncated": {"$ref": "#/$defs/truncated"}
       }
@@ -133,6 +141,8 @@
       "type": "object",
       "required": ["call_id", "tool", "category", "status"],
       "properties": {
+        "agent_id": {"$ref": "#/$defs/agent_id"},
+        "execution": {"$ref": "#/$defs/execution"},
         "call_id": {"$ref": "common.schema.json#/$defs/wire_id"},
         "tool": {"type": "string", "description": "Unqualified app tool name on an app_tools session."},
         "server": {"$ref": "common.schema.json#/$defs/app_server_name"},
@@ -184,6 +194,7 @@
           "$ref": "#/$defs/approval_request_id"
         },
         "agent_id": {"$ref": "#/$defs/agent_id"},
+        "execution": {"$ref": "#/$defs/execution"},
         "policy_decision": {
           "description": "Only when the request set policy_decision. The offered decision the approval policy gives, or null without a policy.",
           "x-check": "is_str", "x-unique": true,
@@ -193,8 +204,38 @@
       "allOf": [{"$ref": "#/$defs/approval"}]
     },
     "agent_id": {
-      "description": "Core-assigned. The sub-agent that asks; absent for the main agent. Only for a session opened with agent_approvals.",
+      "description": "Core-assigned. The sub-agent of the event; absent for the main agent. On approval events only for a session opened with agent_approvals, on other events only with sub_agents.",
       "$ref": "common.schema.json#/$defs/wire_id"
+    },
+    "execution": {
+      "description": "Which task of that sub-agent, from 1; absent for the main agent. Only for a session opened with sub_agents.",
+      "type": "integer",
+      "x-integer": "whole",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "agents_finished": {
+      "description": "Only for a session opened with sub_agents, once after turn_finished for a turn that had sub-agents: every one of them has ended. complete is false when a turn of the CLI that was expected for them never came.",
+      "type": "object",
+      "required": ["complete"],
+      "properties": {"complete": {"type": "boolean"}}
+    },
+    "agent_update": {
+      "description": "Only for a session opened with sub_agents: one running and one end state per execution.",
+      "type": "object",
+      "required": ["agent_id", "execution", "state"],
+      "properties": {
+        "agent_id": {"$ref": "#/$defs/agent_id"},
+        "parent_agent_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]},
+        "call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]},
+        "name": {"$ref": "common.schema.json#/$defs/optional_string"},
+        "task": {"x-max-bytes": "content_bytes", "$ref": "common.schema.json#/$defs/optional_string"},
+        "model": {"$ref": "common.schema.json#/$defs/optional_string"},
+        "execution": {"$ref": "#/$defs/execution"},
+        "state": {"enum": ["running", "completed", "failed", "stopped"]},
+        "result": {"x-max-bytes": "content_bytes", "$ref": "common.schema.json#/$defs/optional_string"},
+        "truncated": {"$ref": "#/$defs/truncated"}
+      }
     },
     "approval_request_id": {
       "$ref": "common.schema.json#/$defs/wire_id",
@@ -335,7 +376,8 @@
           "description": "The decision sent to the provider, or null when none was sent.",
           "oneOf": [{"type": "null"}, {"$ref": "#/$defs/decision"}]
         },
-        "agent_id": {"$ref": "#/$defs/agent_id"}
+        "agent_id": {"$ref": "#/$defs/agent_id"},
+        "execution": {"$ref": "#/$defs/execution"}
       }
     },
     "plan": {
@@ -367,8 +409,8 @@
       "required": ["reason"],
       "properties": {
         "reason": {
-          "description": "events_discarded: the core discarded count non-droppable events it could not deliver (on close within close_grace_seconds, or for a full event lane). updates_dropped: the core dropped count droppable frames while the event lane was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. guardian_warning: Codex reported an auto-review warning. stream_truncated is reserved for the SDK.",
-          "enum": ["events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable", "guardian_warning"]
+          "description": "events_discarded: the core discarded count non-droppable events it could not deliver (on close within close_grace_seconds, or for a full event lane). updates_dropped: the core dropped count droppable frames while the event lane was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. guardian_warning: Codex reported an auto-review warning. agent_limit: only with sub_agents, the sub-agents of a chat were stopped at a limit while no turn ran (message names it). stream_truncated is reserved for the SDK.",
+          "enum": ["events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable", "guardian_warning", "agent_limit"]
         },
         "count": {"type": "integer", "x-integer": "whole", "minimum": 1, "maximum": 18446744073709551615},
         "method": {"type": "string"},
@@ -377,7 +419,7 @@
       "allOf": [
         {"if": {"properties": {"reason": {"enum": ["events_discarded", "updates_dropped"]}}}, "then": {"required": ["count"]}},
         {"if": {"properties": {"reason": {"const": "unsupported_request"}}}, "then": {"required": ["method"]}},
-        {"if": {"properties": {"reason": {"const": "guardian_warning"}}}, "then": {"required": ["message"]}}
+        {"if": {"properties": {"reason": {"enum": ["guardian_warning", "agent_limit"]}}}, "then": {"required": ["message"]}}
       ]
     },
     "command_result": {
@@ -485,7 +527,7 @@
       }
     },
     "truncated": {
-      "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Defined on answer_snapshot, tool_call, approval_request and plan, the kinds that carry capped provider content; answer_delta is split instead, and identifiers, paths, titles and messages are bounded by the frame cap alone. Absent means false.",
+      "description": "True when a text field or the tool data of this frame hit its cap (256 KiB per text field, 1 MiB of tool data per frame). Defined on answer_snapshot, tool_call, approval_request, plan and agent_update, the kinds that carry capped provider content; answer_delta is split instead, and identifiers, paths, titles and messages are bounded by the frame cap alone. Absent means false.",
       "type": "boolean"
     },
     "decision": {"enum": ["allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"]}

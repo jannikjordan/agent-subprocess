@@ -37,6 +37,7 @@ Print mode takes text input, `--model` and `--effort`. Available effort levels d
   execution. Both map to `interrupted`.
   [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
 - Chats follow sub-agents from `local_agent` task records. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
+- With `sub_agents`, Claude runs with `--forward-subagent-text` and without `Workflow`; `False` also removes `Agent`. See [watching sub-agents](chat-events.md#watching-sub-agents).
 
 ### Text that starts with "/"
 

@@ -204,6 +204,7 @@ impl<'a> Session<'a> {
             SessionCapacity::TurnStart,
         );
         self.turn_count = id;
+        self.trees.pause(Instant::now());
         self.turn = Some(Turn::new(id, Some(terminal), deadline));
     }
 
@@ -233,6 +234,7 @@ impl<'a> Session<'a> {
         for turn in &mut self.cli {
             turn.deadline = None;
         }
+        self.trees.clear_deadlines();
         if let Some(turn) = self.turn.as_mut() {
             turn.deadline = None;
         } else {

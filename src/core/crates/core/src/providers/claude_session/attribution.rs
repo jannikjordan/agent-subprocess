@@ -1,7 +1,7 @@
 //! What is known about whose turn a frame of the main agent is, once the CLI
 //! may answer by itself after background work ended. No I/O.
 
-use super::checked::Checked;
+use super::checked::{Checked, Kind};
 use super::codec;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,11 @@ pub(super) struct Attribution {
     pub(super) init_by: Option<Instant>,
     /// The interrupt before an unassigned user turn fails.
     pub(super) failing: Option<Failing>,
+    /// The runs of background work that ended in the running turn, and whether
+    /// a result of a main tool came since.
+    inside: Vec<(String, bool)>,
+    /// The ID of the main agent's last model request.
+    requested: Option<String>,
 }
 
 pub(super) struct Failing {
@@ -119,8 +124,44 @@ impl Attribution {
 
     /// A result whose turn is known.
     pub(super) fn result(&mut self) {
+        self.inside.clear();
         self.ended = false;
         self.fresh = false;
+    }
+
+    /// Background work ended while a turn runs.
+    pub(super) fn ended_inside(&mut self, run: &str) {
+        if self.inside.len() < CAUSES {
+            self.inside.push((run.to_owned(), false));
+        }
+    }
+
+    /// The runs whose end the turn took in: a later model request than the
+    /// main tool result that followed the end shows it.
+    pub(super) fn answered_by(&mut self, frame: &Checked) -> Vec<String> {
+        if frame.kind() != Kind::Reply {
+            return Vec::new();
+        }
+        let message = &frame["message"];
+        let blocks = message["content"].as_array();
+        if frame["type"] == "user" {
+            let mut blocks = blocks.into_iter().flatten();
+            if blocks.any(|block| block["type"] == "tool_result") {
+                self.inside.iter_mut().for_each(|(_, result)| *result = true);
+            }
+            return Vec::new();
+        }
+        let id = message["id"].as_str().filter(|_| frame["type"] == "assistant");
+        let synthetic = message["model"] == "<synthetic>";
+        let Some(id) = id.filter(|id| !synthetic && self.requested.as_deref() != Some(*id)) else {
+            return Vec::new();
+        };
+        self.requested = Some(id.to_owned());
+        let (answered, open) = std::mem::take(&mut self.inside)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, result)| *result);
+        self.inside = open;
+        answered.into_iter().map(|(run, _)| run).collect()
     }
 
     /// Note a task record; `turn` is the open user turn.

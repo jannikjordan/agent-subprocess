@@ -3,17 +3,45 @@
 use super::*;
 
 impl Ledger {
-    /// The CLI went on in a new session. Its agents, spawn proofs and requests
-    /// start afresh; turns, tickets and public agent numbers only grow.
-    pub fn new_generation(&mut self) {
-        self.process_ended();
-        self.agents.clear();
+    /// The CLI went on in a new session. Its spawn proofs and requests start
+    /// afresh; turns, tickets and public agent numbers only grow. Claude lets
+    /// a background agent go on, so each open run stays, as stopped and
+    /// awaited: the agents to stop.
+    pub fn new_generation(&mut self, now: Instant) -> Vec<String> {
+        self.end_requests(|_| Some(End::Refuse { notice: false }));
+        let open: Vec<String> = self.open_runs().map(|(native, ..)| native.clone()).collect();
+        let kept = self.with_parents(open.iter());
+        self.agents.retain(|native, _| kept.contains(native));
+        for agent in self.agents.values_mut() {
+            agent.names.clear();
+            (agent.awaiting, agent.until) = (None, None);
+        }
+        for (.., run) in self.open_runs_mut() {
+            (run.due, run.revoked) = (true, true);
+            run.sent.get_or_insert(now);
+        }
         self.calls.clear();
         self.call_order.clear();
         self.ended.clear();
         self.names = 0;
         self.lost = false;
         self.main_turn = None;
+        open
+    }
+
+    /// Claude confirmed that it stopped this agent.
+    pub fn stop_confirmed(&mut self, native: &str) {
+        let open = self.agents.get(native).and_then(|agent| agent.open.clone());
+        if let Some(run) = open {
+            self.ended(native, &run);
+        }
+    }
+
+    /// Claude's interrupt stops the whole tree, so no new turn may start while
+    /// a stopped run is left.
+    pub fn holds_new_turn(&self) -> bool {
+        // A reset revokes the runs it left: their stops are awaited too.
+        !self.codex && (self.stopping() || self.open_runs().any(|(.., run)| run.revoked))
     }
 
     /// The number of the next turn.

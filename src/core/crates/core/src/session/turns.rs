@@ -173,7 +173,7 @@ impl<'a> Session<'a> {
             }
             event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
             | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
-            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_)) => self.turn_event(event),
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent | ProviderEvent::Agent(..) | ProviderEvent::AgentAnswered(..)) => self.turn_event(event)?,
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -215,6 +215,13 @@ impl<'a> Session<'a> {
     /// An update of a turn that may have ended. Usage is optional at the end of
     /// a session; the end of a tool call is not.
     fn late_event(&mut self, id: u64, kind: &str, data: Value) -> Result<()> {
+        // An execution without a place is not shown, and a shown one may have
+        // moved to a later turn.
+        let child = data["agent_id"].is_string();
+        if child && self.trees.is_hidden(&data) {
+            return Ok(());
+        }
+        let id = child.then(|| self.trees.turn_of(&data)).flatten().unwrap_or(id);
         let optional = kind == "usage";
         if !(optional && self.closing)
             && !self.emit(kind, Some(id), data, SessionCapacity::Event)
@@ -231,6 +238,7 @@ impl<'a> Session<'a> {
         let (report, mode_changes_after, replaced) = match event {
             ProviderEvent::Resetting => {
                 self.native_id = Value::Null;
+                self.leave_agents();
                 return Ok(());
             }
             ProviderEvent::Attested(report, after) => (report, after, None),
@@ -258,22 +266,26 @@ impl<'a> Session<'a> {
 
     /// Why the provider says the open turn fails; its end still follows.
     /// What the adapter reports about the start and end of a turn.
-    fn turn_event(&mut self, event: ProviderEvent) {
+    fn turn_event(&mut self, event: ProviderEvent) -> Result<()> {
         match event {
+            ProviderEvent::UnwantedAgent => return self.unwanted_agent(),
+            ProviderEvent::AgentAnswered(agent, execution) => self.trees.answered(&(agent, execution)),
+            ProviderEvent::Agent(turn, data, follows) => return self.agent_event(turn, data, follows),
             ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
             ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
             ProviderEvent::FinishedAfterInterrupt(turn, outcome) => {
                 self.provider_finished(turn, outcome, true)
             }
             ProviderEvent::CliStarted(turn, place) => self.open_cli_turn(turn, place),
-            ProviderEvent::CliFinished(turn, outcome, follows) => {
-                self.turn_result(turn, outcome, follows);
+            ProviderEvent::CliFinished(turn, outcome, follows, ran) => {
+                self.turn_result(turn, outcome, follows, ran);
             }
             ProviderEvent::Unassigned(turn) => {
                 self.answer_unassigned(turn);
             }
             _ => unreachable!("only turn events come here"),
         }
+        Ok(())
     }
 
     fn note_turn_failure(&mut self, id: u64, failure: Failure) {
@@ -365,6 +377,7 @@ impl<'a> Session<'a> {
     pub(super) fn end_turns(&mut self, outcome: &str, error: &Failure) {
         self.end_cli_turns(outcome, error);
         self.end_turn(outcome, Some(error), None);
+        self.end_agents();
     }
 
     pub(super) fn end_turn(&mut self, outcome: &str, error: Option<&Failure>, next_mode: Option<&str>) {
@@ -394,6 +407,8 @@ impl<'a> Session<'a> {
                     SessionCapacity::TurnEnd(terminal),
                 );
             }
+            self.trees.turn_ended(turn.id, true);
+            self.finished_trees(false);
             #[cfg(debug_assertions)]
             self.observations
                 .send_modify(|state| state.finished = turn.id);

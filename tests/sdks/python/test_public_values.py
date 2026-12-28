@@ -5,7 +5,8 @@ which a pickle stores. public_values.json holds one pickle per public value
 class as release 0.17.0 wrote it; exceptions are in test_public_pickle.py.
 
 A new public class needs an entry: run this file with --add. It never replaces
-a recorded one.
+a recorded one. A class that gained fields keeps its recorded pickle: its entry
+lists them under "added" and takes the new "repr" and "hidden".
 """
 
 import base64
@@ -57,6 +58,15 @@ def state(value) -> dict:
     return {"repr": repr(value), "hidden": hidden}
 
 
+def older(cls: type, added: list[str]):
+    """The sample as a release without the `added` fields loads here: with their defaults."""
+    value = sample(cls)
+    for field in dataclasses.fields(cls):
+        if field.name in added:
+            object.__setattr__(value, field.name, field.default)
+    return value
+
+
 def describe(cls: type) -> dict:
     entry = placement(cls)
     if is_value(cls):
@@ -87,7 +97,9 @@ class PublicValueTest(unittest.TestCase):
                 with self.subTest(name=name, payload=number):
                     restored = pickle.loads(payload)
                     self.assertIs(type(restored), cls)
-                    self.assertEqual(state(restored), expected)
+                    added = self.recorded[name].get("added")
+                    stored = number == 0 and added
+                    self.assertEqual(state(restored), state(older(cls, added)) if stored else expected)
 
 
 def add_missing() -> None:

@@ -2,6 +2,9 @@
 //! asks.
 
 use super::*;
+use crate::rules::sub_agents::Limits;
+
+const DEFAULT_LIMITS: Limits = Limits { max_active: 3, max_starts: 12, max_depth: 1 };
 
 fn claude(children: ChildRequests, policy: bool) -> Ledger {
     let mut ledger = Ledger::new(Provider::Claude, children, policy);
@@ -678,13 +681,69 @@ fn nothing_of_an_earlier_session_proves_a_later_record() {
     let mut ledger = Ledger::new(Provider::Claude, ChildRequests::Detached, false);
     ledger.call("spawn", None, None);
     ledger.started("agent", "first", Origin::Call(Some("spawn")), Instant::now());
+    ledger.ended("agent", "first");
     let asker = Asker { agent: "agent", execution: None };
     ledger.asked("held", Some(asker), false, Instant::now()).unwrap();
     let (turns, tickets, agents) = (ledger.turns, ledger.tickets, ledger.agent_count);
-    ledger.new_generation();
+    ledger.new_generation(Instant::now());
     assert!(ledger.requests.is_empty() && ledger.agents.is_empty() && ledger.calls.is_empty());
     ledger.started("agent", "second", Origin::Call(Some("spawn")), Instant::now());
     assert!(ledger.agents["agent"].runs["second"].proof.is_none());
     assert_eq!((ledger.turns, ledger.tickets), (turns, tickets));
     assert!(ledger.agents["agent"].number > agents);
+}
+
+#[test]
+fn a_run_left_open_by_a_reset_is_stopped_and_awaited_until_confirmed() {
+    let now = Instant::now();
+    let mut ledger = person();
+    start(&mut ledger, "agent", "run", "call", now);
+    assert_eq!(ledger.new_generation(now), ["agent"]);
+    assert_eq!(ledger.interrupted_since(), Some(now));
+    assert!(ledger.holds_new_turn(), "a new turn waits for the stop");
+    assert!(refusals(&ask(&mut ledger, "late", "agent", now)) == [("late", false)]);
+    ledger.stop_confirmed("agent");
+    assert!(!ledger.holds_new_turn());
+    assert!(!ledger.running(now));
+}
+
+#[test]
+fn a_start_that_arrives_in_a_later_turn_belongs_to_the_turn_of_its_call() {
+    let now = Instant::now();
+    let mut ledger = person();
+    ledger.sub_agents = crate::rules::sub_agents::SubAgents::On(DEFAULT_LIMITS);
+    ledger.call("call-1", None, None);
+    ledger.turn_closed(1);
+    ledger.turn_opened(2);
+    ledger.started("a", "r1", Origin::Call(Some("call-1")), now);
+    assert_eq!(ledger.speaker("a", None).map(|speaker| speaker.turn), Some(1));
+}
+
+#[test]
+fn eviction_keeps_a_reported_open_execution_and_its_parents() {
+    let now = Instant::now();
+    let mut ledger = person();
+    ledger.sub_agents = crate::rules::sub_agents::SubAgents::On(DEFAULT_LIMITS);
+    start(&mut ledger, "parent", "r-parent", "call-parent", now);
+    ledger.describe("child", reports::Card { parent: Some("parent".into()), ..Default::default() });
+    start(&mut ledger, "child", "r-child", "call-child", now);
+    ledger.ended("parent", "r-parent");
+    for number in 0..=IDLE_AGENTS {
+        let agent = format!("done-{number}");
+        start(&mut ledger, &agent, "r", &format!("call-{number}"), now);
+        ledger.ended(&agent, "r");
+    }
+    assert!(ledger.speaker("child", None).is_some());
+    assert!(ledger.speaker("parent", None).is_some(), "the parent of a running execution");
+}
+
+#[test]
+fn an_unnamed_codex_thread_with_a_reported_execution_stays() {
+    let now = Instant::now();
+    let mut ledger = codex(ChildRequests::Detached);
+    ledger.sub_agents = crate::rules::sub_agents::SubAgents::On(DEFAULT_LIMITS);
+    for number in 0..=UNNAMED {
+        ledger.started(&format!("thread-{number}"), "r", Origin::Root(Some(1)), now);
+    }
+    assert!(ledger.speaker("thread-0", None).is_some());
 }

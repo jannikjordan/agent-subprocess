@@ -9,8 +9,23 @@ from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, SESSION_QUEUE_F
 from ._codec.errors import WireError, _bad_frame
 
 _Event = dict[str, Any]
-# "session" carries the chat's native identity, which a reset changes.
-_PROTECTED = {"command_result", "turn_finished", "session"}
+# "session" carries the chat's native identity, which a reset changes. The ends
+# of sub-agents have places in the core; once a close is acknowledged they can be
+# discarded and counted, as the end of a turn can.
+_PROTECTED = {"command_result", "turn_finished", "session", "agent_update", "agents_finished"}
+# A stream that can be truncated by itself: a turn, or one execution of a sub-agent in it.
+_Stream = tuple[str | None, str | None, int | None]
+
+
+def _stream(event: _Event) -> _Stream:
+    data = event["data"]
+    return (event["turn_id"], data.get("agent_id"), data.get("execution"))
+
+
+def _ends(event: _Event) -> bool:
+    """Whether nothing of the event's stream follows it."""
+    return event["kind"] == "turn_finished" or (
+        event["kind"] == "agent_update" and event["data"]["state"] != "running")
 
 
 def _droppable(event: _Event) -> bool:
@@ -48,7 +63,7 @@ class SessionQueue:
         self._ready: deque[_Event] = deque()
         self._reserve: deque[tuple[_Event, int]] = deque()
         self._reserve_bytes = 0
-        self._truncated: set[str] = set()
+        self._truncated: set[_Stream] = set()
         self._turn_notice: _Event | None = None
         self._closing = False
         self._close_id: str | None = None
@@ -91,7 +106,7 @@ class SessionQueue:
             if kind == "notice" and data["reason"] == "events_discarded":
                 self._core_discarded += data["count"]
                 return True
-        if _droppable(event) and turn_id in self._truncated:
+        if _droppable(event) and _stream(event) in self._truncated:
             return True
 
         control = closing or awaiting_result or settled_result
@@ -108,8 +123,8 @@ class SessionQueue:
         # An identity report is never discarded: it arrives, or the delivery fails.
         if kind != "session" and (self._close_ack or (closing and kind not in _PROTECTED)):
             self._sdk_discarded += 1
-            if kind == "turn_finished":
-                self._truncated.discard(turn_id)
+            if _ends(event):
+                self._truncated.discard(_stream(event))
             return True
         if control:
             raise WireError("consumer_stalled", "The session consumer did not drain events.")
@@ -164,12 +179,12 @@ class SessionQueue:
         evict = not _droppable(event)
         if first is None and evict:
             return False
-        turn_id = (first if evict else event)["turn_id"]
+        stream = _stream(first if evict else event)
         if evict:
             # The first droppable frame is the gap. Suppress later updates
             # for its turn in both lanes before promoting any reserved frame.
             def keep(queued: _Event) -> bool:
-                return queued["turn_id"] != turn_id or not _droppable(queued)
+                return _stream(queued) != stream or not _droppable(queued)
 
             ready = deque(filter(keep, self._ready))
             reserve = deque(entry for entry in self._reserve if keep(entry[0]))
@@ -178,9 +193,9 @@ class SessionQueue:
                 return False
         # Older truncated turns each have a queued terminal. Only one turn
         # can still be open, even if the core keeps sending droppable frames.
-        if turn_id not in self._truncated and len(self._truncated) >= 2 * self._frames + 1:
+        if stream not in self._truncated and len(self._truncated) >= 2 * self._frames + 1:
             raise _bad_frame("The core sent overlapping truncated turns.")
-        self._truncated.add(turn_id)
+        self._truncated.add(stream)
         if evict:
             self._ready, self._reserve, self._reserve_bytes = ready, reserve, used_bytes
             self._append(event, wire_bytes)
@@ -198,9 +213,7 @@ class SessionQueue:
         if self._ready:
             event = self._ready.popleft()
             self._reserve_bytes -= self._refill(self._ready, self._reserve)
-            if event["kind"] == "turn_finished" and event["turn_id"] in self._truncated:
-                self._truncated.remove(event["turn_id"])
-                self._turn_notice = self._notice("stream_truncated", event["turn_id"])
+            self._note_truncation(event)
             return event
         if self._finished and (self._core_discarded or self._sdk_discarded):
             core, sdk = self._core_discarded, self._sdk_discarded
@@ -208,7 +221,17 @@ class SessionQueue:
             return self._notice("events_discarded", None, count=core + sdk, core_count=core, sdk_count=sdk)
         return None
 
-    def _notice(self, reason: str, turn_id: str | None, **data: int) -> _Event:
+    def _note_truncation(self, event: _Event) -> None:
+        """Queue the notice of a truncated stream behind its end."""
+        stream = _stream(event)
+        if not _ends(event) or stream not in self._truncated:
+            return
+        self._truncated.remove(stream)
+        turn_id, agent_id, execution = stream
+        agent = {} if agent_id is None else {"agent_id": agent_id, "execution": execution}
+        self._turn_notice = self._notice("stream_truncated", turn_id, **agent)
+
+    def _notice(self, reason: str, turn_id: str | None, **data: Any) -> _Event:
         return {
             "type": "session_event",
             "session_ref": self._session_ref,
@@ -247,12 +270,12 @@ class CreditedSessionQueue(SessionQueue):
     def _fits(self, size: int) -> bool:
         return len(self._fifo) < self._frames and self._used + size <= self._window_bytes
 
-    def _truncate(self, turn_id: str) -> None:
-        if turn_id not in self._truncated and len(self._truncated) >= self._frames + 1:
+    def _truncate(self, stream: _Stream) -> None:
+        if stream not in self._truncated and len(self._truncated) >= self._frames + 1:
             raise _bad_frame("The core sent overlapping truncated turns.")
-        self._truncated.add(turn_id)
+        self._truncated.add(stream)
         self._fifo = deque((event, size) for event, size in self._fifo
-                           if not (_droppable(event) and event["turn_id"] == turn_id))
+                           if not (_droppable(event) and _stream(event) == stream))
         self._used = sum(size for _, size in self._fifo)
 
     def offer(self, event: _Event, wire_bytes: int, *, awaiting_result: bool = False,
@@ -270,10 +293,10 @@ class CreditedSessionQueue(SessionQueue):
         if self._closing and kind == "notice" and data["reason"] == "events_discarded":
             self._core_discarded += data["count"]
             return True
-        if _droppable(event) and turn_id in self._truncated:
+        if _droppable(event) and _stream(event) in self._truncated:
             return True
         if not self._fits(wire_bytes) and _droppable(event):
-            self._truncate(turn_id)
+            self._truncate(_stream(event))
             return True
         while not self._fits(wire_bytes):
             victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
@@ -289,13 +312,13 @@ class CreditedSessionQueue(SessionQueue):
                         continue
                 if kind != "session" and (self._close_ack or (self._closing and kind not in _PROTECTED)):
                     self._sdk_discarded += 1
-                    if kind == "turn_finished":
-                        self._truncated.discard(turn_id)
+                    if _ends(event):
+                        self._truncated.discard(_stream(event))
                     return True
                 if not self._terminal_drain and not self._closing:
                     raise _bad_frame("The core exceeded its negotiated event window.")
                 raise WireError("consumer_stalled", "The session consumer did not drain events.")
-            self._truncate(victim["turn_id"])
+            self._truncate(_stream(victim))
         self._fifo.append((event, wire_bytes))
         self._used += wire_bytes
         return True
@@ -325,8 +348,6 @@ class CreditedSessionQueue(SessionQueue):
             self._used -= size
             if not self._terminal_drain and not _droppable(event):
                 self.consumed = event["sequence"]
-            if event["kind"] == "turn_finished" and event["turn_id"] in self._truncated:
-                self._truncated.remove(event["turn_id"])
-                self._turn_notice = self._notice("stream_truncated", event["turn_id"])
+            self._note_truncation(event)
             return event
         return super().pop()

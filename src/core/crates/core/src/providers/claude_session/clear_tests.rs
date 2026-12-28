@@ -39,6 +39,10 @@ async fn refused(peer: &mut DuplexStream, last: &str) -> Vec<String> {
             .unwrap()
             .expect("a reply");
         let reply: Value = serde_json::from_str(&line).unwrap();
+        // The stops of the agents a reset left behind are no replies.
+        if reply["request"]["subtype"] == "stop_task" {
+            continue;
+        }
         assert_eq!(reply["response"]["response"]["behavior"], "deny", "{reply}");
         ids.push(reply["response"]["request_id"].as_str().unwrap().to_owned());
     }

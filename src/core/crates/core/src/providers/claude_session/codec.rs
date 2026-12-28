@@ -50,6 +50,13 @@ pub(super) fn control(id: &str, subtype: &str) -> Value {
     json!({"type":"control_request", "request_id":id, "request":{"subtype":subtype}})
 }
 
+/// Stop one sub-agent.
+pub(super) fn stop_task(id: &str, task: &str) -> Value {
+    let mut request = control(id, "stop_task");
+    request["request"]["task_id"] = json!(task);
+    request
+}
+
 pub(super) fn user(text: String, session: Option<&str>, uuid: &str) -> Value {
     json!({
         "type":"user", "message":{"role":"user", "content":text},

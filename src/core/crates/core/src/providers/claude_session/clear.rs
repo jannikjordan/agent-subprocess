@@ -43,8 +43,18 @@ pub(super) struct Cleared {
     calls: HashSet<String>,
     /// The tasks of earlier generations. None of them counts again.
     retired: HashSet<String>,
+    /// The runs of the tasks of this generation, and of earlier ones.
+    runs: HashSet<String>,
+    retired_runs: HashSet<String>,
     /// This generation had more tasks or calls than are kept by name.
     overflowed: bool,
+    /// The agents of earlier generations that Claude was told to stop.
+    stopping: HashSet<String>,
+}
+
+/// The ID of the request that stops an agent left behind.
+fn stop_id(task: &str) -> String {
+    format!("clear-{task}")
 }
 
 impl Cleared {
@@ -63,13 +73,33 @@ impl Cleared {
         std::mem::take(&mut self.phase) == Phase::Attesting
     }
 
+    /// The agent that this frame confirms as stopped: Claude accepted the
+    /// request, or reports the agent's end.
+    fn confirmed(&mut self, frame: &Value) -> Option<String> {
+        let response = &frame["response"];
+        let task = if frame["type"] == "control_response" && response["subtype"] == "success" {
+            let id = response["request_id"].as_str()?;
+            self.stopping.iter().find(|task| stop_id(task) == id)?.clone()
+        } else {
+            let ended = frame["subtype"] == "task_notification"
+                || frame["subtype"] == "task_updated"
+                    && matches!(
+                        frame["patch"]["status"].as_str(),
+                        Some("completed" | "failed" | "killed")
+                    );
+            frame["task_id"].as_str().filter(|_| frame["type"] == "system" && ended)?.to_owned()
+        };
+        self.stopping.remove(&task).then_some(task)
+    }
+
     fn is_retired_session(&self, id: Option<&str>) -> bool {
         id.is_some_and(|id| self.sessions.contains(id))
     }
 
     /// Whether the frame is agent activity that no start of this generation
     /// proves. Before the first reset everything is of this generation.
-    fn is_unproven(&self, frame: &Value) -> bool {
+    /// `ends_turn` marks the result of a turn of the CLI's own that is open.
+    fn is_unproven(&self, frame: &Value, ends_turn: bool) -> bool {
         if self.sessions.is_empty() {
             return false;
         }
@@ -79,7 +109,11 @@ impl Cleared {
             .filter(|_| request["subtype"] == "can_use_tool");
         let task = frame["task_id"].as_str().filter(|_| frame["type"] == "system");
         let parent = frame["parent_tool_use_id"].as_str();
-        asker.is_some_and(|agent| !self.started.contains(agent))
+        let of_old_agent = frame["agent_id"].as_str().is_some_and(|agent| self.retired.contains(agent));
+        let run = frame["origin"]["runId"].as_str().filter(|_| !ends_turn);
+        of_old_agent
+            || run.is_some_and(|run| self.retired_runs.contains(run))
+            || asker.is_some_and(|agent| !self.started.contains(agent))
             || task.is_some_and(|task| {
                 self.retired.contains(task)
                     || frame["subtype"] != "task_started" && !self.started.contains(task)
@@ -106,6 +140,9 @@ impl Cleared {
         if frame["subtype"] == "task_started" {
             keep(false, &frame["task_id"]);
             keep(true, &frame["tool_use_id"]);
+            if let Some(run) = frame["run_id"].as_str().filter(|_| self.runs.len() < AGENTS) {
+                self.runs.insert(run.to_owned());
+            }
         }
         let assistant = frame["type"] == "assistant";
         let blocks = frame["message"]["content"].as_array().filter(|_| assistant);
@@ -120,7 +157,7 @@ impl Cleared {
 
     /// What `frame` may do; `native` is the ID of the current session. Entries
     /// of a task list that nothing proves are taken out.
-    fn admit(&mut self, frame: &mut Value, native: Option<&str>, closing: bool) -> Admission {
+    fn admit(&mut self, frame: &mut Value, native: Option<&str>, closing: bool, ends_turn: bool) -> Admission {
         let kind = frame["type"].as_str();
         let request = kind == Some("control_request");
         let refused = if request { Admission::Deny } else { Admission::Drop };
@@ -135,7 +172,7 @@ impl Cleared {
                 _ => Admission::Hold,
             };
         }
-        if self.is_unproven(frame) {
+        if self.is_unproven(frame, ends_turn) {
             return refused;
         }
         self.record(frame, native);
@@ -163,6 +200,7 @@ impl Cleared {
         }
         self.phase = Phase::AwaitingInit;
         self.retired.extend(self.started.drain());
+        self.retired_runs.extend(self.runs.drain());
         self.calls.clear();
         Ok(())
     }
@@ -182,6 +220,11 @@ impl Connection<'_> {
     /// Take a frame that its generation decides about. True when nothing else
     /// may see it now.
     pub(super) async fn observe_clear(&mut self, frame: &mut Value, closing: bool) -> Result<bool> {
+        if let Some(task) = self.cleared.confirmed(frame) {
+            self.events.ledger(|ledger| ledger.stop_confirmed(&task));
+            self.events.send(ProviderEvent::AgentsChanged).await?;
+            return Ok(true);
+        }
         let kind = frame["type"].as_str();
         if kind == Some("conversation_reset") && !closing && !self.failed {
             // Which session follows two resets is not known.
@@ -210,7 +253,8 @@ impl Connection<'_> {
                 return Err(codec::invalid().into());
             }
         }
-        match self.cleared.admit(frame, self.native_id.as_deref(), closing) {
+        let ends_turn = kind == Some("result") && self.turns.cli_turn().is_some();
+        match self.cleared.admit(frame, self.native_id.as_deref(), closing, ends_turn) {
             Admission::Pass => return Ok(false),
             Admission::Hold => {
                 if self.deferred.len() >= CONTROL_QUEUE {
@@ -265,12 +309,19 @@ impl Connection<'_> {
         self.title = None;
         let deadline = control_deadline(hook_label!("claude-attestation"));
         self.attest_by = Some(deadline);
-        self.events.ledger(|ledger| {
+        // Nothing of the old agents follows the new session, but Claude lets
+        // them go on: each is stopped, and ends once Claude confirms it.
+        let agents = self.events.ledger(|ledger| {
             ledger.verifying();
-            ledger.new_generation();
+            ledger.new_generation(Instant::now())
         });
         // Held and unshown requests are refused before anything can place them.
         let refused = self.refuse_asked();
+        let mut stopped = Ok(());
+        for task in agents {
+            stopped = stopped.and(self.send(codec::stop_task(&stop_id(&task), &task)));
+            self.cleared.stopping.insert(task);
+        }
         let cli = self.turns.cli_turn();
         self.turns = attribution::Attribution::default();
         // The command's turn goes on: its message stays known.
@@ -284,13 +335,14 @@ impl Connection<'_> {
         self.events.send(ProviderEvent::Resetting).await?;
         accepted?;
         refused?;
+        stopped?;
         // A reset before any `init` leaves a session nobody claimed yet.
         self.events.claim_left_session(old, deadline).await?;
         self.output.end_calls(self.events).await?;
         self.output = events::Events::default();
         self.sweep().await?;
         if let Some(turn) = cli {
-            self.events.send(ProviderEvent::CliFinished(turn, "interrupted", None)).await?;
+            self.events.send(ProviderEvent::CliFinished(turn, "interrupted", None, None)).await?;
         }
         Ok(self.events.send(ProviderEvent::AgentsChanged).await?)
     }
@@ -311,12 +363,12 @@ mod tests {
     }
 
     fn admit(cleared: &mut Cleared, frame: Value) -> Admission {
-        cleared.admit(&mut frame.clone(), Some("new"), false)
+        cleared.admit(&mut frame.clone(), Some("new"), false, false)
     }
 
     fn cleared_once() -> Cleared {
         let mut cleared = Cleared::default();
-        cleared.admit(&mut started("before", "old"), Some("old"), false);
+        cleared.admit(&mut started("before", "old"), Some("old"), false, false);
         cleared.accept("old").unwrap();
         cleared.attesting();
         cleared.settled();
@@ -349,7 +401,7 @@ mod tests {
         assert_eq!(admit(&mut cleared, child("call-live")), Admission::Pass);
         let mut listed = json!({"type":"system", "subtype":"background_tasks_changed",
             "session_id":"new", "tasks":[{"task_id":"ghost"}, {"task_id":"live"}]});
-        assert_eq!(cleared.admit(&mut listed, Some("new"), false), Admission::Pass);
+        assert_eq!(cleared.admit(&mut listed, Some("new"), false, false), Admission::Pass);
         assert_eq!(listed["tasks"], json!([{"task_id":"live"}]));
     }
 
@@ -365,7 +417,7 @@ mod tests {
             assert_eq!(admit(&mut cleared, frame.clone()), Admission::Hold);
         }
         assert_eq!(admit(&mut cleared, stale), Admission::Drop);
-        assert_eq!(cleared.admit(&mut text.clone(), None, true), Admission::Drop);
+        assert_eq!(cleared.admit(&mut text.clone(), None, true, false), Admission::Drop);
         assert_eq!(admit(&mut cleared, asked("any")), Admission::Deny);
         assert_eq!(admit(&mut cleared, answered), Admission::Pass);
     }

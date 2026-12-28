@@ -98,7 +98,8 @@ class PublicEventTest(unittest.TestCase):
                     specified.remove("policy_decision")  # the SDK's own, never public
                     specified.add("approval_kind")
                 if kind == "notice":
-                    specified.update(("core_count", "sdk_count"))
+                    # What the SDK's own stream_truncated notice adds.
+                    specified.update(("core_count", "sdk_count", "agent_id", "execution"))
                 self.assertEqual(
                     set(model) - {"session_ref", "provider", "sequence", "kind", "turn_id", "tags"},
                     specified,

@@ -63,9 +63,10 @@ class ConfiguredStreamTest(unittest.TestCase):
                 frame = {key: data.pop(key) for key in (
                     "session_ref", "provider", "sequence", "turn_id", "kind",
                 )}
-                # The protocol leaves out the main agent's ID instead of sending null.
-                if data.get("agent_id") is None:
-                    data.pop("agent_id", None)
+                # The protocol leaves out what only a sub-agent has instead of sending null.
+                for name in ("agent_id", "execution"):
+                    if data.get(name) is None:
+                        data.pop(name, None)
                 if "approval_kind" in data:
                     data["kind"] = data.pop("approval_kind")
                 frame.update(type="session_event", data=data)

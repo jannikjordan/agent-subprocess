@@ -1,12 +1,17 @@
 //! Bounded wire fields shared by the interactive provider adapters.
 
 use crate::base::failure::Result;
+use crate::session::authority::reports::Speaker;
 use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
+use std::pin::Pin;
 
-pub(super) const TEXT: usize = 256 * 1024;
+/// What the channel to the driver answers.
+type Sent = std::result::Result<(), crate::base::failure::Failure>;
+
+pub(crate) const TEXT: usize = 256 * 1024;
 pub(super) const DATA: usize = 1024 * 1024;
 
 /// Native UUIDs for the inputs that a provider can echo.
@@ -39,13 +44,13 @@ impl PromptIds {
 }
 
 #[derive(Default)]
-pub(super) struct TextPrefix {
-    pub(super) text: String,
-    pub(super) truncated: bool,
+pub(crate) struct TextPrefix {
+    pub(crate) text: String,
+    pub(crate) truncated: bool,
 }
 
 impl TextPrefix {
-    pub(super) fn append(&mut self, text: &str) {
+    pub(crate) fn append(&mut self, text: &str) {
         if !self.truncated {
             let chunk = prefix(text, TEXT - self.text.len());
             self.text.push_str(chunk);
@@ -131,22 +136,66 @@ pub(super) fn tool_value(data: &mut Value, field: &str, value: &Value, budget: &
     }
 }
 
-pub(super) async fn emit(
-    events: &ProviderEvents,
+/// What the ledger reports about an execution. It may come after its turn.
+pub(super) fn agent_update<'a>(
+    events: &'a ProviderEvents,
     turn: u64,
-    kind: &str,
     data: Value,
-) -> Result<()> {
-    events
-        .send(ProviderEvent::Event(turn, kind.to_owned(), data))
-        .await?;
-    Ok(())
+    follows: bool,
+) -> Pin<Box<impl Future<Output = Sent> + 'a>> {
+    Box::pin(events.send(ProviderEvent::Agent(turn, data, follows)))
 }
 
-pub(super) async fn deltas(events: &ProviderEvents, turn: u64, mut text: &str) -> Result<()> {
+/// Whose turn an event is, and of which sub-agent execution.
+#[derive(Clone, Copy)]
+pub(super) struct Voice<'a> {
+    pub(super) turn: u64,
+    pub(super) agent: Option<&'a Speaker>,
+}
+
+impl From<u64> for Voice<'_> {
+    fn from(turn: u64) -> Self {
+        Self { turn, agent: None }
+    }
+}
+
+/// The state of an ended execution, from the status the CLI gives it.
+pub(super) fn agent_outcome(status: &Value) -> &'static str {
+    match status.as_str() {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        _ => "stopped",
+    }
+}
+
+/// Send an event of the main agent's turn, or of a child execution, which may
+/// come after that turn. Boxed: the channel's future is large, and every
+/// emitting frame would hold it on its stack.
+pub(super) fn emit<'a, 'v>(
+    events: &'a ProviderEvents,
+    voice: impl Into<Voice<'v>>,
+    kind: &'static str,
+    mut data: Value,
+) -> Pin<Box<impl Future<Output = Sent> + 'a>> {
+    let Voice { turn, agent } = voice.into();
+    Box::pin(events.send(match agent {
+        None => ProviderEvent::Event(turn, kind.to_owned(), data),
+        Some(speaker) => {
+            speaker.name(&mut data);
+            ProviderEvent::Late(turn, kind, data)
+        }
+    }))
+}
+
+pub(super) async fn deltas<'a>(
+    events: &ProviderEvents,
+    voice: impl Into<Voice<'a>>,
+    mut text: &str,
+) -> Result<()> {
+    let voice = voice.into();
     while !text.is_empty() {
         let chunk = prefix(text, TEXT);
-        emit(events, turn, "answer_delta", json!({"text":chunk})).await?;
+        emit(events, voice, "answer_delta", json!({"text":chunk})).await?;
         text = &text[chunk.len()..];
     }
     Ok(())

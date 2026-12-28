@@ -30,6 +30,16 @@ def init(session, **fields):
     return native("claude.system_init", session_id=session, **fields)
 
 
+def stop_task(agent):
+    """The stop a reset sends for an agent that still runs."""
+    return expected({"type": "control_request", "request_id": f"clear-{agent}",
+                     "request": {"subtype": "stop_task", "task_id": agent}})
+
+
+def confirmed(agent):
+    return native("claude.control_success", response={"request_id": f"clear-{agent}"})
+
+
 def cleared_result(session, number=1):
     return ended("", number, user_message_uuid=MINE, session_id=session, num_turns=0)
 
@@ -79,9 +89,14 @@ class ClearCase(sessions.NativeSessionCase):
         await self.accepted(session.close())
         await self.terminal(events, "closed", error=None, native_session_id=native_session_id)
 
-    def old_agent(self, script_tail, *, background_card=False):
-        """A first turn that leaves a background agent, then `/clear`."""
+    def old_agent(self, script_tail, *, background_card=False, running=True):
+        """A first turn that leaves a background agent, then `/clear`. An agent still
+        `running` at the reset is stopped by it."""
         card = [claude_child_approval("held", **DENIED)[0]] if background_card else []
+        script_tail = list(script_tail)
+        if running and init(NEW_ID) in script_tail:
+            at = script_tail.index(reset()) + 1
+            script_tail[at:at] = [stop_task("task-1"), confirmed("task-1")]
         script = claude_scenario(
             self.workspace, "manual", user("First", "default"), init(CLAUDE_ID), *started(),
             said("first", user_message_uuid=MINE), ended("first", 90, user_message_uuid=MINE), *card,
@@ -362,7 +377,7 @@ class ClearTest(ClearCase):
     async def test_a_cli_turn_open_at_the_reset_ends_as_interrupted(self):
         script = [*notified(), init(CLAUDE_ID), said("busy"), user("/clear"), reset(), init(NEW_ID),
                   cleared_result(NEW_ID), *message("Next", NEW_ID, 3)]
-        async with self.old_agent(script) as (_, session):
+        async with self.old_agent(script, running=False) as (_, session):
             events = session.events()
             first = await self.turn(session, events, "First")
             # The CLI's own turn may start before the end of the first turn is out.

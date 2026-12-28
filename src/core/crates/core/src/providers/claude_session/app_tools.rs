@@ -271,7 +271,7 @@ async fn beside_servers<T, Fut: Future<Output = Result<T>>>(
         }
     });
     let claude = async {
-        let outcome = claude(links).await;
+        let outcome = Box::pin(claude(links)).await;
         halt.request(process::StopReason::Cancel);
         outcome
     };
