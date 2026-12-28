@@ -1,0 +1,90 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An answer of the model that reads like the refusal is an answer.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Quote what you say for /compact."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.358 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Quote what you say for /compact."
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "00000000-0000-4000-8000-000000000399",
+              "model": "claude-haiku-5-5",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "assistant",
+              "session_id": "00000000-0000-4000-8000-000000000399",
+              "parent_tool_use_id": null,
+              "uuid": "00000000-0000-4000-8000-000000000001",
+              "message": {
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "/compact isn't available in this environment."
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "session_id": "00000000-0000-4000-8000-000000000399",
+              "num_turns": 1,
+              "result": "/compact isn't available in this environment.",
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_snapshot",
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "/compact isn't available in this environment."
+    }
+  }
+}

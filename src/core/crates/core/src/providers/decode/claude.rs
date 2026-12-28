@@ -1,5 +1,6 @@
 //! Interprets Claude's records and holds them to the requested profile.
 
+use super::shape::{REFUSAL_RECORD, parse_object};
 use super::{Decoded, Decoder, EventKind, TextMember, invalid_record, token, tool_label};
 use crate::base::failure::Failure;
 use crate::providers::launch::{CLAUDE_READ_TOOLS, CLAUDE_WEB_SEARCH};
@@ -7,7 +8,38 @@ use crate::providers::{Permission, Provider, is_model_token, is_session_id};
 use crate::run::run_usage;
 use serde_json::{Map, Value};
 
+/// The failure of a turn whose text Claude took as a command it does not run
+/// here. Only the structural mark of a top-level synthetic message of `session`
+/// counts, never a replayed one and never the sentence.
+pub(in crate::providers) fn refused_command(
+    record: &Map<String, Value>,
+    session: Option<&str>,
+) -> Option<Failure> {
+    let refused = record.str_at("type") == Some("assistant")
+        && record.get("local_command_outcome").and_then(|outcome| outcome.str_at("kind"))
+            == Some("unavailable_headless")
+        && record.get("message").and_then(|message| message.str_at("model")) == Some("<synthetic>")
+        && session.is_some()
+        && record.str_at("session_id") == session
+        && run_usage::claude_invocation(record);
+    refused.then(Failure::command_refused)
+}
+
 impl Decoder {
+    /// Take a refused command as the run's failure. No later record of the run
+    /// publishes an answer.
+    pub(super) fn note_refused_command(&mut self, text: &str) {
+        let session = self.native_session_id.as_deref().filter(|id| {
+            self.claude_initialized && self.resume.as_deref().is_none_or(|resume| resume == *id)
+        });
+        let failure = parse_object(text, &REFUSAL_RECORD)
+            .and_then(|record| refused_command(&record, session));
+        if let Some(failure) = failure {
+            self.refused = true;
+            self.error = Some(failure);
+        }
+    }
+
     pub(super) fn restricted_tool_failure(
         &self,
         message: &'static str,

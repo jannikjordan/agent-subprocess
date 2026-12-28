@@ -1256,6 +1256,22 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_refused_command_is_no_answer() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps[4] = json!({"send":{"$template":"claude.command_refused","session_id":ID}});
+            steps[5]["send"]["num_turns"] = json!(0);
+            steps[5]["send"]["result"] = json!("/compact isn't available in this environment.");
+        });
+        let (result, frames) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "failed", "{result}");
+        assert_eq!(result["result"]["error"]["code"], "invalid_request", "{result}");
+        assert!(result["result"]["text"].is_null(), "{result}");
+        assert!(frames.iter().all(|frame| frame["kind"] != "answer_snapshot"), "{frames:?}");
+    }
+
+    #[tokio::test]
     async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
         for result_text in [None, Some("")] {
             let (case, request, fixture) = setup(None, None);

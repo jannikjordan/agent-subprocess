@@ -101,19 +101,32 @@ impl<'a> Connection<'a> {
                     turn.outcome.is_none()
                         && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
                 }) => self.end_turn(&frame, closing).await?,
-            _ if !closing
-                && !self.failed
-                && let Some(turn) = self.turn.as_ref().filter(|turn| turn.outcome.is_none())
-                && self.native_id.is_some()
-                && frame["session_id"].as_str() == self.native_id.as_deref() =>
-            {
-                self.output
-                    .receive(self.events, turn.id, &turn.prompt_id, &frame)
-                    .await?;
+            _ if !closing && !self.failed && self.is_turn_record(&frame) => {
+                self.turn_record(&frame).await?;
             }
             _ => {}
         }
         self.finish_turn().await
+    }
+
+    fn is_turn_record(&self, frame: &Value) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.outcome.is_none())
+            && self.native_id.is_some()
+            && frame["session_id"].as_str() == self.native_id.as_deref()
+    }
+
+    /// A record of the open turn: what it shows, and whether Claude took the
+    /// text as a command it does not run.
+    async fn turn_record(&mut self, frame: &Value) -> Result<()> {
+        let turn = self.turn.as_mut().expect("open turn");
+        if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
+            && let Some(failure) = frame.as_object().and_then(|record| {
+                crate::providers::refused_command(record, self.native_id.as_deref())
+            })
+        {
+            turn.refused = Some(failure);
+        }
+        self.output.receive(self.events, turn.id, &turn.prompt_id, frame).await
     }
 
     /// The result of the open turn decides its outcome and usage.
@@ -192,7 +205,13 @@ impl<'a> Connection<'a> {
                 && (turn.interrupt.is_none() || turn.interrupt_ack)
                 && (turn.outcome != Some("completed") || self.verification.is_none())
         }) {
-            let outcome = turn.outcome.unwrap();
+            let mut outcome = turn.outcome.unwrap();
+            if outcome == "completed"
+                && let Some(failure) = turn.refused.take()
+            {
+                outcome = "failed";
+                self.events.send(ProviderEvent::TurnFailure(turn.id, failure)).await?;
+            }
             if outcome == "completed"
                 && let Some(text) = self.configured_turn.answer_update.take()
             {

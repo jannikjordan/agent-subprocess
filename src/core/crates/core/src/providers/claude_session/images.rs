@@ -7,7 +7,9 @@ use crate::base::failure::Failure;
 use crate::run::image_input::{Image, refused, unsupported, validator::Media};
 use crate::system::process::{MAX_RECORD, Reply, Stop, check_deadline};
 use crate::providers::session_events::PromptIds;
-use crate::providers::{Launch, Permission, Session, claude_launch, recognized_error};
+use crate::providers::{
+    Launch, Permission, Session, claude_launch, recognized_error, refused_command,
+};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -66,6 +68,8 @@ pub(crate) struct HeldTurn {
     /// The turn after the release has reported its `init`.
     initialized: bool,
     trigger_replayed: bool,
+    /// A refused command runs no model, so its result counts no turn.
+    command_refused: bool,
     record_limit: usize,
     delivered: Arc<AtomicBool>,
 }
@@ -155,6 +159,7 @@ impl HeldTurn {
             stage: Stage::Initialize,
             initialized: false,
             trigger_replayed: false,
+            command_refused: false,
             record_limit: largest + ENVELOPE_BYTES,
             delivered: Arc::new(AtomicBool::new(false)),
         }
@@ -373,13 +378,19 @@ impl HeldTurn {
             }
             self.initialized = true;
         }
+        let session = self.session.as_str();
+        if value.as_object().is_some_and(|record| refused_command(record, session).is_some()) {
+            self.command_refused = true;
+        }
         if value["type"] != "result" {
             return provider_record(record);
         }
         let ran = self.initialized
             && self.trigger_replayed
             && value["num_turns"].as_u64().is_some_and(|turns| turns > 0);
-        if names_other(&value, &self.trigger_id) || value["is_error"] == false && !ran {
+        if names_other(&value, &self.trigger_id)
+            || value["is_error"] == false && !ran && !self.command_refused
+        {
             return Err(unordered());
         }
         provider_record(record)?;
@@ -555,6 +566,21 @@ mod tests {
 
     fn refused(code: &str, released: bool) -> (Result<(), String>, bool, Vec<String>) {
         (Err(code.to_owned()), released, Vec::new())
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_reaches_the_run_decoder_with_its_zero_turn_result() {
+        let mut script = turn([
+            lifecycle(json!(HELD_ID), "completed"),
+            init(),
+            replay(json!(TRIGGER_ID), prompt()),
+            json!({"$template":"claude.command_refused", "session_id":SESSION}),
+            result(json!(TRIGGER_ID), 0, "Synthetic refusal."),
+        ]);
+        script.push(json!({"expect_eof":true}));
+        let (outcome, released, decoded) = witness(script, None).await;
+        assert_eq!((outcome, released), (Ok(()), true));
+        assert_eq!(decoded, ["command_lifecycle", "system", "assistant", "result"]);
     }
 
     #[tokio::test]

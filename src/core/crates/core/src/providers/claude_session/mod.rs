@@ -202,6 +202,8 @@ struct Turn {
     interrupt_ack: bool,
     outcome: Option<&'static str>,
     pending_usage: Option<crate::run::run_usage::RunUsage>,
+    /// Claude refused the text as a command, so a completed turn fails.
+    refused: Option<Failure>,
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;

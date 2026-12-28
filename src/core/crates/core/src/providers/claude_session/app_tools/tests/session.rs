@@ -1285,3 +1285,33 @@ async fn session_turn_usage_claude_app_guard_checks_excluded_results() {
         assert!(!events.iter().any(|event| event["data"].get("usage_summary").is_some()));
     }
 }
+
+#[tokio::test]
+async fn app_tools_session_fails_a_refused_command_and_takes_the_next_turn() {
+    let fake = playing(|fake| {
+        let mut refused = session_result();
+        refused["send"]["num_turns"] = json!(0);
+        vec![
+            prompt("/compact"),
+            init(fake, &[]),
+            json!({"send":{"$template":"claude.command_refused", "session_id":ID}}),
+            refused,
+            prompt("hello"),
+            init(fake, &[]),
+            session_result(),
+        ]
+    });
+    let (finished, events) = chat(
+        &fake,
+        &[
+            ("awaiting_attestation", send("/compact")),
+            ("turn_finished", send("hello")),
+            ("turn_finished", json!({"type":"close"})),
+        ],
+    )
+    .await;
+    assert_eq!(finished["session"]["status"], "closed", "{finished} {events:?}");
+    assert_eq!(outcomes(&events), ["failed", "completed"], "{events:?}");
+    let ended: Vec<_> = events.iter().filter(|event| event["kind"] == "turn_finished").collect();
+    assert_eq!(ended[0]["data"]["error"]["code"], "invalid_request", "{events:?}");
+}

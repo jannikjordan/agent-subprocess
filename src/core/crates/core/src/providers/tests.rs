@@ -461,3 +461,27 @@ fn recognized_errors_are_classified() {
     );
     assert!(recognized_error("something else").is_none());
 }
+
+#[test]
+fn only_an_own_live_top_level_record_refuses_a_command() {
+    const ID: &str = "00000000-0000-4000-8000-000000000399";
+    let own = serde_json::json!({"type":"assistant","session_id":ID,"message":{"model":"<synthetic>"},
+        "local_command_outcome":{"kind":"unavailable_headless"}});
+    let init = serde_json::json!({"type":"system","subtype":"init","session_id":ID,"tools":[],"mcp_servers":[]});
+    for (member, value, refused) in [
+        ("uuid", serde_json::json!("any"), true),
+        ("session_id", serde_json::json!("other"), false),
+        ("isReplay", serde_json::json!(true), false),
+        ("parent_tool_use_id", serde_json::json!("parent"), false),
+        ("agent_id", serde_json::json!("agent"), false),
+        ("message", serde_json::json!({"model":"claude-haiku-5-5"}), false),
+        ("local_command_outcome", serde_json::json!({"kind":"other"}), false),
+    ] {
+        let mut record = own.clone();
+        record[member] = value;
+        let mut claude = Decoder::new(Provider::Claude, Permission::PromptOnly);
+        claude.decode(init.to_string().as_bytes()).unwrap();
+        claude.decode(record.to_string().as_bytes()).unwrap();
+        assert_eq!(claude.error.is_some(), refused, "{member}");
+    }
+}

@@ -37,6 +37,10 @@ impl Decoder {
             self.native_session_id = result_id.or(self.native_session_id.take());
         }
         self.usage = usage(event.get("usage"));
+        // The result of a refused command repeats the CLI's sentence and counts no turn.
+        if self.refused {
+            return Ok(None);
+        }
         if let Some(failure) = schema_failure {
             self.error = Some(failure);
             return Ok(None);
