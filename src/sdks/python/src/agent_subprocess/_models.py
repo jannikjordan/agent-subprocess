@@ -274,6 +274,17 @@ class RunRequest(_ModelSelection, _RunInput):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class SubAgents:
+    """Show a chat's sub-agents, within these limits. None takes the core's default."""
+
+    max_active: int | None = None
+    max_starts: int | None = None
+    max_depth: int | None = None
+
+    __setstate__ = _restore_slots
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SessionRequest(_ModelSelection, _ProviderTarget):
     """Settings for opening or resuming an interactive session.
 
@@ -300,6 +311,8 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     native_tools: tuple[str, ...] | list[str] = ()
     app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False)
     system_prompt: str | None = field(default=None, repr=False)
+    sub_agents: SubAgents | Literal[False] | None = None
+    """None leaves sub-agents to the CLI, False switches them off, SubAgents shows them."""
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)

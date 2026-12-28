@@ -67,13 +67,19 @@ class SessionResult:
 
 
 # Fields added after a release, oldest first: the pickle state is positional.
-_ADDED_FIELDS = ("tags", "follows_turn_id")
+_ADDED_FIELDS = ("tags", "follows_turn_id", "agent_id", "execution")
+# The events that named their agent before the others did.
+_NAMED_AGENT_EARLIER = ("approval_request", "approval_resolved")
 
 
 def _event_slots(event):
     # Added fields go last, so that an older pickle still fills the others.
-    return sorted(fields(event), key=lambda definition:
-                  _ADDED_FIELDS.index(definition.name) + 1 if definition.name in _ADDED_FIELDS else 0)
+    def rank(definition):
+        name = definition.name
+        added = name in _ADDED_FIELDS and not (name == "agent_id" and event.kind in _NAMED_AGENT_EARLIER)
+        return _ADDED_FIELDS.index(name) + 1 if added else 0
+
+    return sorted(fields(event), key=rank)
 
 
 def _event_state(event):
@@ -103,6 +109,10 @@ class SessionEvent:
     turn_id: str | None = field(repr=False)
     kind: str
     tags: Mapping[str, str] | None = field(default=None, repr=False)
+    # The events a sub-agent can cause have these as fields of their own. On
+    # every other event they are None: the main agent.
+    agent_id = None
+    execution = None
 
 
 @_session_event
@@ -133,6 +143,10 @@ class AnswerDelta(SessionEvent):
 
     kind: Literal["answer_delta"] = field(default="answer_delta", init=False)
     text: str = field(repr=False)
+    agent_id: str | None = field(default=None, repr=False)
+    """The sub-agent of the event. None for the main agent."""
+    execution: int | None = None
+    """Which task of that sub-agent, from 1. None for the main agent."""
 
 
 @_session_event
@@ -142,6 +156,10 @@ class AnswerSnapshot(SessionEvent):
     kind: Literal["answer_snapshot"] = field(default="answer_snapshot", init=False)
     text: str = field(repr=False)
     truncated: bool = False
+    agent_id: str | None = field(default=None, repr=False)
+    """The sub-agent of the event. None for the main agent."""
+    execution: int | None = None
+    """Which task of that sub-agent, from 1. None for the main agent."""
 
 
 @_session_event
@@ -167,6 +185,10 @@ class ToolCall(SessionEvent):
     parent_call_id: str | None = field(default=None, repr=False)
     truncated: bool = False
     server: str | None = None
+    agent_id: str | None = field(default=None, repr=False)
+    """The sub-agent of the event. None for the main agent."""
+    execution: int | None = None
+    """Which task of that sub-agent, from 1. None for the main agent."""
 
 
 @_session_event
@@ -183,6 +205,8 @@ class ApprovalRequest(SessionEvent):
     truncated: bool = False
     agent_id: str | None = field(default=None, repr=False)
     """The sub-agent that asks. None for the main agent."""
+    execution: int | None = None
+    """Which task of that sub-agent, with sub_agents. None otherwise."""
 
 
 @_session_event
@@ -194,6 +218,7 @@ class ApprovalResolved(SessionEvent):
     reason: str
     decision: str | None
     agent_id: str | None = field(default=None, repr=False)
+    execution: int | None = None
 
 
 @_session_event
@@ -279,6 +304,26 @@ class TurnFinished(SessionEvent):
 
 
 @_session_event
+class AgentUpdate(SessionEvent):
+    """A sub-agent started a task, or ended it. Only with sub_agents."""
+
+    kind: Literal["agent_update"] = field(default="agent_update", init=False)
+    agent_id: str = field(repr=False)
+    execution: int
+    state: str
+    parent_agent_id: str | None = field(default=None, repr=False)
+    """The sub-agent that started it. None when the main agent did."""
+    call_id: str | None = field(default=None, repr=False)
+    """The tool call that started it, when the CLI reports it."""
+    name: str | None = field(default=None, repr=False)
+    task: str | None = field(default=None, repr=False)
+    model: str | None = field(default=None, repr=False)
+    result: str | None = field(default=None, repr=False)
+    """The final text of the task, on the end state."""
+    truncated: bool = False
+
+
+@_session_event
 class SessionFinished(SessionEvent):
     """The final event carrying the settled session outcome."""
 
@@ -290,7 +335,7 @@ _EVENT_TYPES: dict[str, type[SessionEvent]] = {
     cls.__dataclass_fields__["kind"].default: cls for cls in (
         SessionState, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest,
         ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, PlanUpdate,
-        UsageUpdate, TitleChanged, SessionNotice, CommandResult, TurnFinished,
+        UsageUpdate, TitleChanged, SessionNotice, CommandResult, TurnFinished, AgentUpdate,
     )
 }
 

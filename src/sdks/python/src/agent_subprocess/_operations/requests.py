@@ -14,7 +14,7 @@ from .._codec.results import Finished
 from .._codec.run_request import prepare_run
 from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
 from .._install import InstallOperation
-from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory, _as_error, _status_of
+from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, SubAgents, _Inventory, _as_error, _status_of
 from .._session_events import SessionFailure, SessionResult
 from .._settings import Settings, read_chat, read_run
 from .._trust import TrustOperation
@@ -239,7 +239,8 @@ class SessionOperation:
         return self.launcher
 
     def inbound(self) -> SessionFrames:
-        return SessionFrames(self.session_ref, self.request.provider)
+        shown = isinstance(self.request.sub_agents, SubAgents)
+        return SessionFrames(self.session_ref, self.request.provider, sub_agents=shown)
 
     def failure(self, error: RunError) -> Finished:
         status = _status_of(error.code)

@@ -69,11 +69,13 @@
     "SessionFinished",
     "SessionNotice",
     "SessionRequest",
+    "SubAgents",
     "SessionResult",
     "SessionState",
     "TitleChanged",
     "ToolCall",
     "TurnFinished",
+    "AgentUpdate",
     "TurnStarted",
     "UsageUpdate"
   ],
@@ -2170,7 +2172,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2220,6 +2222,20 @@
             "default": null,
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -2231,7 +2247,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, truncated: bool = False, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2288,6 +2304,20 @@
             "default": "False",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -2299,7 +2329,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False, agent_id: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2398,6 +2428,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -2409,7 +2446,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, reason: str, decision: str | None, agent_id: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, reason: str, decision: str | None, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2480,6 +2517,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3107,7 +3151,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None, sub_agents: agent_subprocess.SubAgents | Literal[False] | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -3255,6 +3299,46 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "sub_agents",
+            "type": "agent_subprocess.SubAgents | Literal[False] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SubAgents": {
+      "kind": "class",
+      "doc": "Show a chat's sub-agents, within these limits. None takes the core's default.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, max_active: int | None = None, max_starts: int | None = None, max_depth: int | None = None) -> None",
+        "fields": [
+          {
+            "name": "max_active",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "max_starts",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "max_depth",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3491,7 +3575,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False, server: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False, server: str | None = None, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3632,6 +3716,20 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3719,6 +3817,130 @@
             "name": "follows_turn_id",
             "type": "str | None",
             "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AgentUpdate": {
+      "kind": "class",
+      "doc": "A sub-agent started a task, or ended it. Only with sub_agents.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, agent_id: str, execution: int = None, state: str, parent_agent_id: str | None = None, call_id: str | None = None, name: str | None = None, task: str | None = None, model: str | None = None, result: str | None = None, truncated: bool = False) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['agent_update']",
+            "default": "'agent_update'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "agent_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "state",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "parent_agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "call_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "name",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "task",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "model",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "result",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "truncated",
+            "type": "bool",
+            "default": "False",
             "default_factory": false,
             "repr": true
           }
