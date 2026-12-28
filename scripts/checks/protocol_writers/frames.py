@@ -4,8 +4,8 @@ the core may send, and for every member of a session command."""
 from dataclasses import replace
 
 from . import rules, schema_rules
-from .model import FORBIDDEN, Check, Choices, Field, Items, Table, Variants
-from .schema_fields import Walker
+from .model import FORBIDDEN, Check, Choices, Field, Items, Rule, Table, Variants
+from .schema_fields import Walker, declared
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
 BARRIERS = {"interactive": "COMMANDS_DONE", "configured_run": "RUN_COMMANDS_DONE"}
@@ -43,10 +43,9 @@ def finished(walker: Walker) -> dict[str, Table]:
     check_forbidden(branches)
     tables = {}
     for name, branch in branches.items():
+        declared(branch, read=("type",))  # the dispatch picks the branch by it
         if "x-table" not in branch:
             raise ValueError(f"finished has an operation without x-table: {name}")
-        if branch["x-table"] is None:  # decoded by its own reader
-            continue
         # The inventory's entries have their own table, so the walker passes them over.
         shared = {**branch, "properties": {key: node for key, node in branch["properties"].items() if key != "providers"}}
         entries = walker.members("finished", shared, branch.get("x-unique", False))
@@ -58,7 +57,9 @@ def finished(walker: Walker) -> dict[str, Table]:
         if name == "providers":
             entries[name] = Field(Check("is_list"), inner=Items("PROVIDER_INFO"))
         entries.update({other: FORBIDDEN for other in branches if other != name})
-        stated = {key: value for key, value in shared.items() if key != "not"}  # the members forbid it
+        # An open branch's `not` is checked above and its members forbid it; a closed one's is a rule.
+        stated = shared if branch.get("additionalProperties") is False else {
+            key: value for key, value in shared.items() if key != "not"}
         listed = {name: node for name, node in branch["properties"].items() if name == "providers"}
         across = (*rules.across(walker, "finished", stated), *rules.beyond(walker, "finished", listed))
         tables[f"{branch['x-table']}_FINISHED"] = Table(entries, walker.closed(branch), across, walker.head(branch))
@@ -174,12 +175,28 @@ def session_data(walker: Walker) -> Variants:
     return Variants("kind", tables)
 
 
+def auth_events(walker: Walker) -> dict:
+    """A sign-in event and, by its kind, what its `data` holds."""
+    node = walker.node("auth-event", "")[1]
+    rows, data = [], {}
+    for branch in node["oneOf"]:
+        stated = dict(branch["properties"])
+        data[stated["kind"]["const"]] = walker.record("auth-event", stated.pop("data"))
+        # The whole branch, so that no keyword beside its members goes unread.
+        rows.append(rules.condition(walker, "auth-event", {**branch, "properties": stated}))
+    shared = {key: value for key, value in node.items() if key != "oneOf"}
+    members = walker.members("auth-event", declared(shared), node.get("x-unique", False))
+    across = (Rule("one", tuple(rows)), *rules.across(walker, "auth-event", shared))
+    event = Table(members, walker.closed(node), across, walker.head(node))
+    return {"AUTH_EVENT": event, "AUTH_DATA": Variants("kind", data)}
+
+
 def dispatch(load) -> dict:
     """The table of each frame type the core sends: by its member for `finished`, by the reader
     for `commands_done`. `session_event` also reads `data` with `SESSION_DATA`."""
     finished_tables = {next(name for name in branch["required"] if name != "type"): f"{branch['x-table']}_FINISHED"
-                       for branch in load("finished")["oneOf"] if branch.get("x-table")}
-    return {"hello": "HELLO", "event": "EVENT", "finished": finished_tables, "status": "STATUS",
+                       for branch in load("finished")["oneOf"]}
+    return {"hello": "HELLO", "event": "EVENT", "finished": finished_tables, "auth_event": "AUTH_EVENT", "status": "STATUS",
             "checked": "CHECKED", "session_event": "SESSION_EVENT", "commands_done": dict(BARRIERS)}
 
 
@@ -201,4 +218,5 @@ def describe(load, stems: list[str]) -> dict:
         "SESSION_DATA": session_data(walker),
         **commands_done(walker),
         "SESSION_COMMANDS": commands(walker),
+        **auth_events(walker),
     }

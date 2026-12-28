@@ -103,6 +103,12 @@ def _answer(key: str, queries) -> object:
     return reduce(_PLAIN, _result(name, provider))
 
 
+def failed_auth(provider: str, action: str, error: RunError, stream: bool) -> object:
+    """A sign-in operation that ends without an answer; a `stream` holds its events too."""
+    result = AuthResult(_ID, provider, action, "failed", "unknown", error=error)
+    return [[AuthFinished(result)], result] if stream else result
+
+
 def _result(name: str, provider: str) -> object:
     """What the public call of `name` gives when the core is too old."""
     if name == "run":
@@ -111,9 +117,7 @@ def _result(name: str, provider: str) -> object:
         failure = SessionFailure(_ERROR.code, TEXT, None, None, None)
         return [SessionResult(_ID, provider, "failed", failure, None)]
     if name in _AUTH:
-        provider, action = _AUTH[name]
-        result = AuthResult(_ID, provider, action, "failed", "unknown", error=_ERROR)
-        return [[AuthFinished(result)], result] if name == "gui" else result
+        return failed_auth(*_AUTH[name], _ERROR, stream=name == "gui")
     if name == "install_cli":
         return InstallResult(provider, "error", error=_ERROR)
     if name == "check_cli_update":

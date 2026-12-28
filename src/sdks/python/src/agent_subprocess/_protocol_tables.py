@@ -6,18 +6,6 @@ Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
 CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
 AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
-AUTH_STATES = frozenset({"signed_in_eligible", "signed_in_ineligible", "signed_out", "unknown"})
-AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})
-AUTH_CANCELLATIONS = frozenset({"accepted", "missing_acknowledgment", "missing_attempt"})
-AUTH_PLANS = frozenset({"business", "edu", "edu_plus", "edu_pro", "ent26", "enterprise",
-    "enterprise_cbp_automation", "enterprise_cbp_usage_based", "finserv", "free", "go",
-    "hc_consumption", "law", "max", "plus", "pro", "prolite", "promax", "sci", "sci_plus",
-    "self_serve_business_prolite", "self_serve_business_usage_based", "team", "ultra", "unknown"})
-AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_check_failed", "auth_cleanup_unsafe",
-    "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded",
-    "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error",
-    "invalid_request", "permission_denied", "protocol_error", "provider_error",
-    "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"})
 AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
     "terminal_sign_in"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})
@@ -166,7 +154,6 @@ STATUS_OF_CODE = {'timeout': 'timed_out', 'cancelled': 'cancelled'}
 PERMISSIONS = ('prompt_only', 'workspace_read', 'user_cli', 'app_tools')
 QUERY_OPERATIONS = ('run', 'interactive')
 QUERY_SESSIONS = ('ephemeral', 'persistent')
-AUTH_MESSAGE_LENGTH = (1, 256)
 MAX_COUNT = 18446744073709551615
 APP_TOOLS_PERMISSION = 'app_tools'
 # What a sign-in address must look like before an app may show or open it.
@@ -178,12 +165,7 @@ AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
-AUTH_EVENT_MEMBERS = frozenset({'action', 'auth_id', 'data', 'kind', 'provider', 'sequence', 'type'})
-AUTH_DATA_MEMBERS = {'started': (), 'browser_challenge': ('url',), 'device_challenge': ('code', 'url'), 'terminal_started': (), 'gui_started': ()}
 AUTH_SIGN_IN_KINDS = {'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
-AUTH_FINISHED_MEMBERS = frozenset({'auth', 'type'})
-AUTH_RESULT_MEMBERS = frozenset({'action', 'auth_id', 'cancellation', 'error', 'outcome', 'plan', 'provider', 'status'})
-AUTH_ERROR_MEMBERS = frozenset({'code', 'message'})
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})

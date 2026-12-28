@@ -12,6 +12,7 @@ from ._codec.fields import (
     _ClosedMembers,
     _EveryMember,
     _FORBIDDEN,
+    _all,
     _anything,
     _array,
     _both,
@@ -20,6 +21,9 @@ from ._codec.fields import (
     _equals,
     _excluding,
     _executable_path,
+    _if,
+    _in,
+    _is,
     _is_bool,
     _is_list,
     _is_nonempty_str,
@@ -31,7 +35,10 @@ from ._codec.fields import (
     _is_true,
     _lacking,
     _matches,
+    _member,
+    _not,
     _number,
+    _one,
     _one_of,
     _optional,
     _prompt_text,
@@ -231,6 +238,96 @@ PROVIDER_INFO = {
     'operation_facts_v1': Field(_is_object, required=False, inner=ExactPayload(33554432)),
     'status_answers': Field(_is_object, required=False, inner=PlainPayload(33554432)),
 }
+AUTH_FINISHED = _ClosedMembers({
+    'auth': Field(
+        _is_object,
+        inner=_ClosedMembers({
+            'auth_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), unique=True),
+            'provider': Field(_one_of('codex', 'claude'), unique=True),
+            'action': Field(_one_of('status', 'sign_in', 'sign_out'), unique=True),
+            'outcome': Field(_one_of('succeeded', 'failed', 'cancelled', 'timed_out'), unique=True),
+            'status': Field(
+                _one_of('signed_out', 'signed_in_eligible', 'signed_in_ineligible', 'unknown'),
+                unique=True,
+            ),
+            'plan': Field(
+                _optional(
+                    _one_of(
+                        'free',
+                        'go',
+                        'plus',
+                        'pro',
+                        'max',
+                        'ultra',
+                        'prolite',
+                        'promax',
+                        'team',
+                        'self_serve_business_prolite',
+                        'self_serve_business_usage_based',
+                        'business',
+                        'ent26',
+                        'hc_consumption',
+                        'law',
+                        'finserv',
+                        'enterprise_cbp_automation',
+                        'enterprise_cbp_usage_based',
+                        'enterprise',
+                        'edu',
+                        'edu_plus',
+                        'edu_pro',
+                        'sci',
+                        'sci_plus',
+                        'unknown',
+                    ),
+                ),
+                unique=True,
+            ),
+            'cancellation': Field(
+                _optional(_one_of('accepted', 'missing_attempt', 'missing_acknowledgment')),
+                unique=True,
+            ),
+            'error': Field(
+                _is_optional_object,
+                inner=_ClosedMembers({
+                    'code': Field(
+                        _one_of(
+                            'auth_busy',
+                            'auth_check_failed',
+                            'auth_cleanup_unsafe',
+                            'auth_device_disabled',
+                            'auth_flow_failed',
+                            'auth_port_conflict',
+                            'auth_superseded',
+                            'auth_terminal_required',
+                            'cancelled',
+                            'cli_missing',
+                            'cli_too_old',
+                            'core_error',
+                            'invalid_request',
+                            'permission_denied',
+                            'protocol_error',
+                            'provider_error',
+                            'subscription_required',
+                            'timeout',
+                            'unqualified_platform',
+                            'unsupported_setting',
+                        ),
+                        unique=True,
+                    ),
+                    'message': Field(_text(1, 256), unique=True),
+                }),
+                unique=True,
+            ),
+        }),
+        unique=True,
+    ),
+    'result': _FORBIDDEN,
+    'providers': _FORBIDDEN,
+    'session': _FORBIDDEN,
+    'workspace_trust': _FORBIDDEN,
+    'install_cli': _FORBIDDEN,
+    'cli_update': _FORBIDDEN,
+})
 RUN_FINISHED = {
     'result': Field(
         _is_object,
@@ -1480,3 +1577,78 @@ SESSION_COMMANDS = {
     },
     'close': {},
 }
+AUTH_EVENT = _ClosedMembers({
+    'auth_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), unique=True),
+    'provider': Field(_one_of('codex', 'claude'), unique=True),
+    'action': Field(_one_of('status', 'sign_in', 'sign_out'), unique=True),
+    'sequence': Field(_uint(1, 2), unsigned=True, unique=True),
+    'kind': Field(
+        _one_of('started', 'browser_challenge', 'device_challenge', 'terminal_started', 'gui_started'),
+        unique=True,
+    ),
+    'data': Field(_is_object, unique=True),
+})
+AUTH_DATA = {
+    'started': _ClosedMembers({}),
+    'browser_challenge': _ClosedMembers({
+        'url': Field(_text(0, 4096), unique=True),
+    }),
+    'device_challenge': _ClosedMembers({
+        'url': Field(_one_of('https://auth.openai.com/codex/device'), unique=True),
+        'code': Field(_text(4, 32, pattern='[A-Za-z0-9-]*(?![\\s\\S])'), unique=True),
+    }),
+    'terminal_started': _ClosedMembers({}),
+    'gui_started': _ClosedMembers({}),
+}
+AUTH_EVENT_RULE = _all(
+    _one(
+        _all(_member('sequence', _in(1)), _member('kind', _in('started'))),
+        _all(
+            _member('sequence', _in(2)),
+            _member('action', _in('sign_in')),
+            _member('kind', _in('browser_challenge')),
+        ),
+        _all(
+            _member('sequence', _in(2)),
+            _member('action', _in('sign_in')),
+            _member('kind', _in('device_challenge')),
+        ),
+        _all(
+            _member('sequence', _in(2)),
+            _member('action', _in('sign_in')),
+            _member('kind', _in('terminal_started')),
+        ),
+        _all(
+            _member('sequence', _in(2)),
+            _member('provider', _in('claude')),
+            _member('action', _in('sign_in')),
+            _member('kind', _in('gui_started')),
+        ),
+    ),
+)
+AUTH_RESULT_RULE = _all(
+    _if(
+        _member('outcome', _in('succeeded')),
+        _all(_member('error', _is('null')), _member('cancellation', _is('null'))),
+        _member('error', _is('object')),
+    ),
+    _if(
+        _all(_member('outcome', _in('succeeded')), _member('action', _in('sign_in'))),
+        _member('status', _in('signed_in_eligible')),
+        _all(),
+    ),
+    _if(
+        _all(_member('outcome', _in('succeeded')), _member('action', _in('sign_out'))),
+        _member('status', _in('signed_out')),
+        _all(),
+    ),
+    _if(_member('action', _not(_in('sign_in'))), _member('cancellation', _is('null')), _all()),
+    _if(_member('status', _in('unknown', 'signed_out')), _member('plan', _is('null')), _all()),
+    _if(_member('outcome', _in('timed_out')), _member('error', _member('code', _in('timeout'))), _all()),
+    _if(_member('outcome', _in('cancelled')), _member('error', _member('code', _in('cancelled'))), _all()),
+    _if(
+        _member('outcome', _in('failed')),
+        _member('error', _member('code', _not(_in('timeout', 'cancelled')))),
+        _all(),
+    ),
+)
