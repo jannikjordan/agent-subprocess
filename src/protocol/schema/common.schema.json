@@ -133,7 +133,7 @@
         "tool": {"$ref": "#/$defs/native_tool"},
         "reason": {"type": "string", "minLength": 1},
         "remedy": {"type": "string", "minLength": 1},
-        "resets_at": {"x-check": "is_nonempty_str", 
+        "resets_at": {"x-check": "is_nonempty_str",
           "description": "UTC reset time of the image limit, in RFC 3339 form. Absent when not reported.",
           "type": "string",
           "format": "date-time"

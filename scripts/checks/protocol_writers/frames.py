@@ -180,4 +180,3 @@ def render(model) -> str:
         *bodies,
     ]
     return "\n".join(lines) + "\n"
-
