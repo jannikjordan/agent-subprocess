@@ -1,8 +1,8 @@
 """Judges a frame by the neutral frame description alone, as any SDK reader must.
 
 Test code and the reference for the rules in `protocol_writers/model.py`: plain
-Python, no SDK check. A duplicate member is a matter of parsing, so `unique`
-has no part here.
+Python, no SDK check. It reads raw JSON, so it sees each number as it was written
+and every member written twice.
 """
 
 import json
@@ -20,11 +20,34 @@ from protocol_writers.model import (FORBIDDEN, Check, EveryMember, Items, Payloa
 
 _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 MAX_PROMPT_BYTES = 1_048_576
-_NUMBERS = (int, float, Decimal)
+
+
+class Token(Decimal):
+    """A number written with a fraction or exponent, with its token."""
+
+    def __new__(cls, text: str):
+        number = super().__new__(cls, text)
+        number.token = text
+        return number
+
+
+class Frame:
+    """One parsed frame and, by the object that wrote them, the members written twice."""
+
+    def __init__(self, text: str):
+        self.twice: dict[int, set] = {}
+        self.value = json.loads(text, parse_float=Token, object_pairs_hook=self._object)
+
+    def _object(self, pairs: list) -> dict:
+        found = dict(pairs)
+        if len(found) != len(pairs):
+            names = [name for name, _ in pairs]
+            self.twice[id(found)] = {name for name in found if names.count(name) > 1}
+        return found
 
 
 def is_number(value: object) -> bool:
-    return type(value) in _NUMBERS
+    return type(value) in (int, float, Token)
 
 
 def is_integer(value: object) -> bool:
@@ -84,6 +107,7 @@ CHECKS = {
     "is_optional_object": lambda value: value is None or isinstance(value, dict),
     "is_list": lambda value: isinstance(value, list),
     "is_protocol_token": lambda value: type(value) is int,
+    "is_scalar": lambda value: isinstance(value, (str, bool)) or is_number(value),
     "forbidden": lambda value: False,
     "one_of": lambda value, *choices: isinstance(value, str) and value in choices,
     "equals": lambda value, constant: equal(value, list(constant)),
@@ -115,6 +139,7 @@ class Description:
 
     def __init__(self, tables: dict):
         self.tables = tables
+        self.twice: dict[int, set] = {}  # of the frame being read
 
     def resolve(self, shape: object) -> object:
         return self.tables[shape] if isinstance(shape, str) else shape
@@ -125,6 +150,10 @@ class Description:
         if not isinstance(value, dict):
             return False
         known = {**table.head, **table.members}
+        twice = self.twice.get(id(value), ())
+        if "type" in twice or any(name in twice and (field.unique or isinstance(field.inner, Payload))
+                                  for name, field in known.items()):
+            return False
         if table.closed and value.keys() - known.keys():
             return False
         for name, field in known.items():
@@ -150,10 +179,15 @@ class Description:
             case EveryMember(field=field):
                 return all(self.field(field, item) for item in value.values())
             case Payload() as payload:
-                text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-                return (len(text.encode("utf-8", "surrogatepass")) <= payload.limit
-                        and (not payload.plain or _whole_numbers(value)))
+                return (len(compact(value).encode("utf-8", "surrogatepass")) <= payload.limit
+                        and self.once(value) and (not payload.plain or _whole_numbers(value))
+                        and (payload.shape is None or self.table(payload.shape, value)))
         return True
+
+    def once(self, value: object) -> bool:
+        """Whether no object in `value` writes a member twice."""
+        items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+        return id(value) not in self.twice and all(map(self.once, items))
 
     def known(self, shape: object, value: object) -> object:
         """`value` without the members an open table does not know, which rules never see."""
@@ -200,6 +234,8 @@ class Description:
                 return not isinstance(value, list) or all(map(self.holds, args, value))
             case "min_items":
                 return not isinstance(value, list) or len(value) >= args[0]
+            case "distinct":
+                return not isinstance(value, list) or _distinct(value)
             case "max_items":
                 return not isinstance(value, list) or len(value) <= args[0]
             case "min_length":
@@ -219,6 +255,17 @@ def _is_type(value: object, kind: str) -> bool:
     if kind == "number":
         return is_number(value)
     return type(value) is {"array": list, "boolean": bool, "null": type(None), "object": dict, "string": str}[kind]
+
+
+def compact(value: object) -> str:
+    """The JSON a payload's bytes are counted on."""
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{compact(name)}:{compact(item)}" for name, item in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(compact, value)) + "]"
+    if type(value) is Token:
+        return "0" if value == 0 else value.token
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _whole_numbers(value: object) -> bool:

@@ -49,7 +49,7 @@ def beyond(walker, stem: str, properties: dict) -> tuple:
             continue  # the head says it
         home, merged = walker.resolve(stem, node)
         rule = _loose(walker, stem, node) if merged.get("x-check") in _LOOSE_CHECKS else None
-        if merged.get("type") == "array" and "x-check" not in merged:
+        if merged.get("type") in ("array", ["array", "null"]) and "x-check" not in merged:
             rule = _array(walker, home, merged)
         if rule is not None:
             parts.append(Rule("member", (name, rule)))
@@ -63,7 +63,7 @@ def _loose(walker, stem: str, node: dict) -> Rule | None:
 
 
 def _array(walker, stem: str, node: dict) -> Rule | None:
-    """What an array states beside its length, its item table and distinct scalars."""
+    """What an array states beside its length, its item table and the distinct scalars its check compares."""
     stated = {key: node[key] for key in _ARRAY_RULES if key in node}
     prefix = stated.get("prefixItems", [])
     if prefix:  # the item table reads each entry, so only what a position adds is left
@@ -74,6 +74,8 @@ def _array(walker, stem: str, node: dict) -> Rule | None:
     items = node.get("items", {})
     if "x-frame" in items:
         parts.append(_replaced_items(walker, stem, items))
+    if node.get("uniqueItems") and node.get("x-distinct") is False:  # the check of the list leaves it out
+        parts.append(Rule("distinct"))
     return _all(parts) if parts else None
 
 

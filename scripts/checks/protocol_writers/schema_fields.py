@@ -14,18 +14,40 @@ from .model import FORBIDDEN, Check, EveryMember, Field, Items, Payload, Table
 from .schema_rules import FRAME_SCHEMAS
 
 NULL = {"type": "null"}
-def _joined(referred: dict, own: dict) -> dict:
-    """The constraints both a referred node and the node beside it state: both hold."""
-    joined = {}
-    for key in (referred.keys() & own.keys()) - {"title", "description", "$comment", "properties", "type"}:
+# Prose about a node; the one beside a reference wins.
+_PROSE = {"title", "description", "$comment"}
+
+
+def merged_node(referred: object, own: object) -> object:
+    """Two nodes that both apply to one value: every constraint of both, or a refusal."""
+    if referred == own:
+        return own
+    if not isinstance(referred, dict) or not isinstance(own, dict):
+        raise ValueError(f"the tables do not join {referred} and {own}")
+    merged = {**referred, **own}
+    for key in referred.keys() & own.keys() - _PROSE - {"allOf"}:  # `allOf` entries are joined by the caller
         first, then = referred[key], own[key]
         if key == "required":
-            joined[key] = list(dict.fromkeys([*then, *first]))
+            merged[key] = list(dict.fromkeys([*then, *first]))
+        elif key == "properties":
+            merged[key] = {**first, **then, **{name: merged_node(first[name], then[name]) for name in first.keys() & then.keys()}}
         elif key in ("dependentRequired", "dependentSchemas") and not first.keys() & then.keys():
-            joined[key] = {**first, **then}
-        elif key != "allOf" and first != then:  # `allOf` entries are joined by the caller
+            merged[key] = {**first, **then}
+        elif key == "type":
+            merged[key] = _narrower(first, then)
+        elif first != then:
             raise ValueError(f"the tables do not join {key} of a reference and its own: {then}")
-    return joined
+    return merged
+
+
+def _narrower(first: object, then: object) -> object:
+    """The one of two `type`s that admits no more than the other."""
+    one, other = ({kind} if isinstance(kind, str) else set(kind) for kind in (first, then))
+    if other <= one:
+        return then
+    if one <= other:
+        return first
+    raise ValueError(f"the tables do not join the types {first} and {then}")
 
 
 class Walker:
@@ -57,14 +79,15 @@ class Walker:
         target, _, path = ref.partition("#")
         target_stem, referred = self.node(target.removesuffix(".schema.json") or stem, path)
         own = {key: value for key, value in node.items() if key not in ("$ref", "allOf")}
-        merged = {**referred, **own, **_joined(referred, own)}
+        merged = merged_node(referred, own)
         conditions = [*referred.get("allOf", ()), *(entry for entry in node.get("allOf", ()) if "$ref" not in entry)]
         if conditions:
             merged["allOf"] = conditions
         if "properties" in referred and "properties" in own:
             # A member beside `$ref` follows the referred ones; beside `allOf` it precedes them.
             first, then = (referred, own) if "$ref" in node else (own, referred)
-            merged["properties"] = {**first["properties"], **then["properties"], **own["properties"]}
+            order = {**first["properties"], **then["properties"]}
+            merged["properties"] = {name: merged["properties"][name] for name in order}
         # The home of the references inside what is left.
         return (stem if "properties" in own else target_stem), merged
 
@@ -125,7 +148,7 @@ class Walker:
                 own = {name: value for name, value in node.items() if name != key}
                 if len(others) == 1:
                     stem, other = self.resolve(stem, others[0])
-                    return True, stem, {**other, **own}
+                    return True, stem, merged_node(other, own)
                 return True, stem, {**own, key: others}
         if None in node.get("enum", ()):
             return True, stem, {**node, "enum": [value for value in node["enum"] if value is not None]}
@@ -136,7 +159,7 @@ class Walker:
         if "x-frame" in node:  # the frame takes another shape than the schema says
             stem, node = self.resolve(stem, node["x-frame"])
         if "x-payload" in node:
-            return self.payload(node)
+            return self.payload(stem, node)
         if "x-check" in node:
             return self.named(stem, node)
         if "x-max-bytes" in node:
@@ -155,6 +178,8 @@ class Walker:
             return self.string(node), None, {}
         if kind == "number" and {"minimum", "maximum"} <= node.keys():
             return Check("number", (node["minimum"], node["maximum"])), None, {}
+        if kind == ["string", "number", "boolean"]:
+            return Check("is_scalar"), None, {}
         if kind == "boolean":
             return Check("is_bool"), None, {}
         if kind == "integer":
@@ -181,12 +206,14 @@ class Walker:
             raise ValueError(f"unknown limit: {name}")
         return limits[name]
 
-    def payload(self, node: dict) -> tuple:
+    def payload(self, stem: str, node: dict) -> tuple:
         if node["x-payload"] == "json":
             name = {"object": "is_object", "array": "is_list", None: "anything"}[node.get("type")]
             return Check(name), True, {}
         plain = {"exact": False, "plain": True}[node["x-payload"]]
-        return Check("is_object"), Payload(plain, self.limit(node.get("x-max-bytes"))), {}
+        # A closed one is described; the open ones are larger documents with readers of their own.
+        shape = self.record(stem, node) if not plain and "properties" in node and self.closed(node) else None
+        return Check("is_object"), Payload(plain, self.limit(node.get("x-max-bytes")), shape), {}
 
     def choice(self, node: dict) -> tuple:
         if "const" not in node:

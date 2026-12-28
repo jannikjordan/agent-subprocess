@@ -40,6 +40,89 @@ EXTRA_FRAMES = [
 ]
 
 
+# One frame for each conditional branch that the shared files leave out.
+_ERRORS = [{"code": code, "message": "m", **details} for code, details in (
+    ("quota_exceeded", {"tool": "image_generation", "reason": "r", "remedy": "r", "resets_at": "2026-01-01T00:00:00Z"}),
+    ("unsupported_setting", {"reason": "workspace_untrusted"}), ("provider_error", {"reason": "app_server_lost"}),
+    ("limit_unsupported", {"remedy": "r"}), ("quota_exceeded", {"resets_at": "2026-01-01T00:00:00Z"}),
+    ("image_generation_failed", {"tool": "image_generation", "reason": "r", "remedy": "r"}))]
+_RUN = {"run_id": "run1", "provider": "codex", "status": "failed", "text": None}
+_SESSION = {"session_ref": "s1", "provider": "codex", "status": "failed", "native_session_id": None}
+_ENTRY = {"provider": "codex", "executable": None, "version": None, "compatible": False, "auth_status": "unknown",
+          "plan": None, "limits": [], "usage_status": "not_requested", "error": None}
+_EVENT = {"type": "event", "run_id": "run1", "provider": "codex", "sequence": 1}
+_DONE = {**_RUN, "status": "succeeded", "text": "a", "error": None}
+_WINDOWS = [{"kind": kind, "used_percent": 1, "resets_at": "2026-01-01T00:00:00Z", "window_minutes": minutes}
+            for kind, minutes in (("session", 300), ("weekly", 10080))]
+# Results that one rule alone refuses, or that reach a rule the others do not.
+_RESULTS = [
+    {**_DONE, "usage_readings": _WINDOWS},
+    {**_DONE, "error": _ERRORS[1]},
+    {**_DONE, "image_cleanup_error": {"code": "image_cleanup_failed", "reason": "private_residue"}},
+    {**_RUN, "provider": "claude", "error": {"code": "limit_turns", "message": "m"}, "limits_hit": ["max_turns"],
+     "partial_text": "a"},
+    {**_RUN, "provider": "claude", "error": {**_ERRORS[1], "tool": "web_search", "remedy": "r"}},
+    {**_DONE, "usage_readings": _WINDOWS[1:]},
+    {**_DONE, "usage_readings": _WINDOWS[:1] * 2},
+    {**_DONE, "artifacts": [{"path": "/work/a.png", "media_type": "image/png", "byte_count": 1}],
+     "tool_inventory": {"native_tools": ["a"], "mcp_servers": [
+         {"name": "a", "status": "ready", "source": None, "tools": []}]}},
+    {**_RUN, "error": _ERRORS[1], "usage_summary": dict.fromkeys((
+        "input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_tokens",
+        "turns", "tool_calls"))},
+]
+EXTRA_FRAMES += [
+    *({"type": "finished", "result": result} for result in _RESULTS),
+    *({"type": "finished", "result": {**_RUN, "error": error}} for error in _ERRORS),
+    {"type": "finished", "result": {**_RUN, "error": _ERRORS[1], "usage_summary": {"input_tokens": 1, "turns": 1}}},
+    *({"type": "finished", "providers": [{**_ENTRY, "model_catalog_error": error},
+                                         {**_ENTRY, "provider": "claude"}]} for error in _ERRORS),
+    *({"type": "finished", "session": {**_SESSION, "error": {"code": code, "message": "m", "reason": reason, **more}}}
+      for code, reason, more in (
+          ("unsupported_setting", "configured", {"tool": "web_search", "remedy": "r"}),
+          ("provider_error", "app_server_lost", {}), ("cancelled", "event_backlog_full", {}),
+          ("permission_denied", "unrestricted_ack_required", {}), ("invalid_request", "invalid", {}))),
+    {**_EVENT, "kind": "app_tool", "app_tool": {"name": "a", "call_id": "c", "phase": "result", "is_error": True}},
+    {**_EVENT, "kind": "app_tool", "app_tool": {"name": "a", "server": "s", "call_id": "c", "phase": "call"}},
+    {**_EVENT, "kind": "tool_inventory", "tool_inventory": {"native_tools": None, "mcp_servers": []}},
+    {**_EVENT, "kind": "usage", "usage_summary": {"turns": 1}},
+    {**_EVENT, "kind": "started", "activity": "working"},
+]
+_SETUP = "https://developers.openai.com/codex/cli/"
+_UNAVAILABLE = {"code": "installer_unavailable", "message": "m", "reason": "custom_executable"}
+# The installer and update outcomes the shared files leave out.
+_OPERATIONS = [
+    *(("cli_update", {"action": "check", "outcome": "error", "remedy": "update_override", "setup_url": _SETUP,
+                      "error": _UNAVAILABLE, "provider": provider}) for provider in ("codex", "claude")),
+    ("cli_update", {"outcome": "error", "error": {"code": "invalid_request", "message": "m"}}),
+    ("install_cli", {"outcome": "error", "remedy": "update_override", "setup_url": _SETUP, "error": _UNAVAILABLE}),
+    ("install_cli", {"outcome": "error", "remedy": "use_verified_executable", "destination": _ARTIFACT,
+                     "error": {"code": "installer_selection_mismatch", "message": "m"}}),
+    ("install_cli", {"outcome": "error", "error": {"code": "cancelled", "message": "m"}}),
+]
+EXTRA_FRAMES += [{"type": "finished", name: {**_INSTALL, **result}} for name, result in _OPERATIONS]
+_MODEL = {"id": "a", "model": "a", "display_name": "A", "effort_levels": ["low"], "context_window": 1,
+          "aliases": ["b"]}
+EXTRA_FRAMES.append({"type": "finished", "providers": [{**_ENTRY, "models": [_MODEL]},
+                                                       {**_ENTRY, "provider": "claude"}]})
+_TURN = {"type": "session_event", "session_ref": "s1", "provider": "codex", "sequence": 1}
+_BACKLOG = {"code": "cancelled", "message": "m", "reason": "event_backlog_full"}
+_CONFIGURED = {"code": "unsupported_setting", "message": "m", "reason": "configured", "tool": "web_search",
+               "remedy": "r"}
+for _error in (_BACKLOG, _CONFIGURED):
+    EXTRA_FRAMES += [
+        {**_TURN, "kind": "turn_finished", "turn_id": "t1", "data": {"outcome": "failed", "error": _error}},
+        {**_TURN, "kind": "command_result", "turn_id": None,
+         "data": {"command_id": "c1", "outcome": "rejected", "error": _error}},
+    ]
+_STATE = {"stored": "absent", "effective": "undecided"}
+EXTRA_FRAMES.append({"type": "finished", "workspace_trust": {
+    "operation_id": "o1", "provider": "codex", "outcome": "success", "mutation_state": "verified_unchanged",
+    "helper_state": "stopped", "error": {"code": "timeout", "reason": "workspace_trust_timeout", "message": "m"},
+    "report": {"workspace": "/work", "profile": "/work", "disposition": "inspected", "prior": _STATE,
+               "current": _STATE}}})
+
+
 def _strings(value: object):
     """Every string of a parsed file, which may hold a frame as JSON text."""
     if isinstance(value, str):
@@ -122,7 +205,8 @@ def seeds(frames: list[dict]) -> list[dict]:
 
 
 def shared_frames() -> list[dict]:
-    """Every distinct frame of the shared files, in file order."""
+    """The extra frames, then every distinct frame of the shared files in file order.
+    The extra ones come first, so that they seed the changes of their shape."""
     paths = sorted((REPOSITORY / "tests" / "conformance").rglob("*.json"))
     paths += sorted((REPOSITORY / "docs" / "protocol").glob("*.md"))
     frames = {}
@@ -136,7 +220,7 @@ def shared_frames() -> list[dict]:
                 for frame in (found, *_wrapped(found)):
                     if isinstance(frame.get("type"), str) and frame["type"] in SCHEMA_OF_TYPE:
                         frames.setdefault(json.dumps(frame, sort_keys=True), frame)
-    return [frame for frame in frames.values() if _sendable(frame)] + EXTRA_FRAMES
+    return EXTRA_FRAMES + [frame for frame in frames.values() if _sendable(frame)]
 
 
 @lru_cache(maxsize=None)
@@ -176,6 +260,36 @@ def _below(nodes: list, key) -> list:
         for child in children:
             found += _expand(stem, child)
     return found
+
+
+def root(frame: dict) -> list:
+    """The schemas of one frame; of `finished`, the branches of the members it has."""
+    stem = SCHEMA_OF_TYPE[frame["type"]]
+    node = _schema(stem)
+    if stem == "finished":
+        node = {"anyOf": [branch for branch in node["oneOf"] if set(branch["required"]) - {"type"} & frame.keys()]}
+    return list(_expand(stem, node))
+
+
+def stated_names(nodes: list) -> set:
+    """The member names the schemas know for one object, those a branch forbids included."""
+    names = set()
+    for _, node in nodes:
+        names |= node.get("properties", {}).keys()
+        forbidding = node.get("not", {})
+        for rule in (forbidding, *forbidding.get("anyOf", ())):
+            names |= set(rule.get("required", ()))
+    return names
+
+
+def pruned(value: object, nodes: list) -> object:
+    """`value` without the members that no schema knows, which a reader may ignore."""
+    if isinstance(value, dict):
+        names = stated_names(nodes)
+        return {name: pruned(item, _below(nodes, name)) for name, item in value.items() if not names or name in names}
+    if isinstance(value, list):
+        return [pruned(item, _below(nodes, index)) for index, item in enumerate(value)]
+    return value
 
 
 def _facts(nodes: list) -> tuple[list, list, list]:
@@ -236,7 +350,8 @@ class Changes:
 
     def __iter__(self):
         for frame in self.frames:
-            nodes = list(_expand(SCHEMA_OF_TYPE[frame["type"]], _schema(SCHEMA_OF_TYPE[frame["type"]])))
+            stem = SCHEMA_OF_TYPE[frame["type"]]
+            nodes = list(_expand(stem, _schema(stem)))  # every branch, so another frame's members are tried too
             yield from ((change, path, changed) for change, path, changed in self._walk(frame, nodes, ()))
 
     def _walk(self, value: object, nodes: list, path: tuple):

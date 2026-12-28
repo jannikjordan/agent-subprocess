@@ -27,7 +27,7 @@ internal sealed record Items(Table? Each) : Shape;
 
 internal sealed record EveryMember(Field Each) : Shape;
 
-internal sealed record Payload(bool Plain, long Limit) : Shape;
+internal sealed record Payload(bool Plain, long Limit, Table? Content = null) : Shape;
 
 internal sealed record AnyJson : Shape;
 
@@ -66,8 +66,14 @@ internal static class Frames
                 ["status"] = new(new("text", 1m, 256m, "[^\\u0000-\\u001f\\u007f-\\u009f]+")),
                 ["source"] = new(new("optional", new Check("text", 1m, 256m, "[^\\u0000-\\u001f\\u007f-\\u009f]+"))),
                 ["tools"] = new(new("optional", new Check("array", new Check("text", 1m, 256m, "[^\\u0000-\\u001f\\u007f-\\u009f]+"), 0m, 1024m, false)), Inner: new Items(null)),
-            }, Closed: true))),
-        }, Closed: true)),
+            }, Closed: true, Rules:
+            [
+                new Rule("member", "tools", new Rule("distinct")),
+            ]))),
+        }, Closed: true, Rules:
+        [
+            new Rule("member", "native_tools", new Rule("distinct")),
+        ])),
         ["app_tool"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
         {
             ["name"] = new(new("matches", "[a-z][a-z0-9_]{0,63}")),
@@ -89,7 +95,11 @@ internal static class Frames
             ["turns"] = new(new("optional", new Check("whole", 0m, null)), Required: false),
             ["tool_calls"] = new(new("optional", new Check("whole", 0m, null)), Required: false),
         }, Closed: true)),
-        ["report"] = new(new("is_object"), Required: false, Inner: new Payload(false, 16384)),
+        ["report"] = new(new("is_object"), Required: false, Inner: new Payload(false, 16384, new Table(new Dictionary<string, Field>
+        {
+            ["name"] = new(new("is_str")),
+            ["fields"] = new(new("is_object"), Inner: new EveryMember(new(new("is_scalar")))),
+        }, Closed: true))),
     }, Head:
     new Dictionary<string, Field>
     {
@@ -193,8 +203,14 @@ internal static class Frames
                     ["status"] = new(new("text", 1m, 256m, "[^\\u0000-\\u001f\\u007f-\\u009f]+")),
                     ["source"] = new(new("optional", new Check("text", 1m, 256m, "[^\\u0000-\\u001f\\u007f-\\u009f]+"))),
                     ["tools"] = new(new("optional", new Check("array", new Check("text", 1m, 256m, "[^\\u0000-\\u001f\\u007f-\\u009f]+"), 0m, 1024m, false)), Inner: new Items(null)),
-                }, Closed: true))),
-            }, Closed: true)),
+                }, Closed: true, Rules:
+                [
+                    new Rule("member", "tools", new Rule("distinct")),
+                ]))),
+            }, Closed: true, Rules:
+            [
+                new Rule("member", "native_tools", new Rule("distinct")),
+            ])),
             ["run_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
             ["provider"] = new(new("one_of", "codex", "claude")),
             ["status"] = new(new("one_of", "succeeded", "failed", "timed_out", "cancelled")),
@@ -532,7 +548,7 @@ internal static class Frames
         ["live_verified"] = new(new("optional", new Check("is_bool"))),
         ["deferred_checks"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null)),
         ["eligible_native_tools"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null)),
-    });
+    }, Closed: true);
 
     public static readonly object[][] StatusKeyValues = {
         ["run", "interactive", "auth"],

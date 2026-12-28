@@ -268,6 +268,16 @@ class ProtocolTablesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "do not join pattern"):
             walker.resolve("session-event", {"$ref": "common.schema.json#/$defs/wire_id", "pattern": "^a$"})
 
+    def test_overlapping_constraints_are_kept_or_refused(self):
+        generator.describe_frames()  # puts the writers on the import path
+        from protocol_writers.schema_fields import merged_node
+
+        referred = {"type": ["string", "null"], "format": "date-time"}
+        self.assertEqual(merged_node(referred, {"type": "string"}), {"type": "string", "format": "date-time"})
+        for own in ({"type": "integer"}, {"format": "uri"}):
+            with self.assertRaisesRegex(ValueError, "do not join"):
+                merged_node(referred, own)
+
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

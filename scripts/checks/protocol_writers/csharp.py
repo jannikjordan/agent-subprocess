@@ -39,7 +39,7 @@ internal sealed record Items(Table? Each) : Shape;
 
 internal sealed record EveryMember(Field Each) : Shape;
 
-internal sealed record Payload(bool Plain, long Limit) : Shape;
+internal sealed record Payload(bool Plain, long Limit, Table? Content = null) : Shape;
 
 internal sealed record AnyJson : Shape;
 
@@ -148,7 +148,8 @@ def shape(value: object) -> str:
         case EveryMember():
             return f"new EveryMember({field(value.field)})"
         case Payload():
-            return f"new Payload({literal(value.plain)}, {value.limit})"
+            inner = "" if value.shape is None else f", {table(value.shape)}"
+            return f"new Payload({literal(value.plain)}, {value.limit}{inner})"
     raise ValueError(f"the C# tables do not spell this: {value}")
 
 

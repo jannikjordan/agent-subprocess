@@ -3,6 +3,7 @@
 import json
 import re
 import textwrap
+from dataclasses import replace
 
 import feature_tables
 import host_tables
@@ -213,6 +214,8 @@ def table_source(table: object) -> Tree:
 
 def render_frames(tables: dict) -> str:
     """The module of the frame tables."""
+    # The SDK compares the members of a cached status row itself (`_codec/providers.py`).
+    tables = {**tables, "STATUS_ROW": replace(tables["STATUS_ROW"], closed=False)}
     bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()]
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))

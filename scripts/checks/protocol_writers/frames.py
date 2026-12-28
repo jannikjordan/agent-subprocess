@@ -109,9 +109,13 @@ def status(walker: Walker) -> Table:
     stem, node = walker.node("status", "")
     entries = walker.members(stem, node)
     unique = bool(node["properties"]["features"].get("x-unique-items"))
-    rows = walker.record(*walker.node("status", "/$defs/row"), row_members(walker, unique), closed=True)
-    entries["features"] = Field(Check("is_list"), inner=Items(rows), unique=True)
+    entries["features"] = Field(Check("is_list"), inner=Items(status_row(walker, unique)), unique=True)
     return walker.record(stem, node, entries, closed=True)
+
+
+def status_row(walker: Walker, unique: bool = False) -> Table:
+    """A status row, of exactly these members, in an answer or kept in an inventory entry."""
+    return walker.record(*walker.node("status", "/$defs/row"), row_members(walker, unique), closed=True)
 
 
 def row_members(walker: Walker, unique: bool = False) -> dict:
@@ -189,7 +193,7 @@ def describe(load, stems: list[str]) -> dict:
         "PROVIDER_INFO": provider_info(walker),  # before the frame that lists it
         **finished(walker),
         "WINDOW": walker.table("common", "/$defs/rate_limit_window"),
-        "STATUS_ROW": Table(row_members(walker)),
+        "STATUS_ROW": status_row(walker),
         "STATUS_KEY_VALUES": key_values(walker),
         "STATUS": status(walker),
         "CHECKED": walker.table("checked", "", closed=True),

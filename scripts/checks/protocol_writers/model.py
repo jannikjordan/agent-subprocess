@@ -16,10 +16,21 @@ and is compared with the protocol schemas.
 - A table admits an object only. Each member of `head` and `members` is checked;
   a required one must be there. A closed table refuses every other member, an open
   one ignores it, and no rule of it sees an ignored member, at any depth.
-- A member written twice is refused where its field is `unique`, and inside a
-  `Payload`; elsewhere the last one counts.
+- So numbers are read from the raw JSON: a double loses both the token form and digits.
+- A member written twice is refused where its field is `unique` or holds a `Payload`,
+  anywhere inside a `Payload`, and for `type`; elsewhere the last one counts.
 - A member passes its check and then what it holds `inner`; null holds nothing.
 - Every rule must hold.
+
+What the description leaves to later steps or says more strictly than the schema:
+
+- A time (`resets_at`) is any string here; the SDK parses it where it uses it.
+- A nested value without a shape (`operation_facts_v1`, `status_answers`) has its own
+  reader, and so has the sign-in result `finished.auth`.
+- `tool`, `remedy` and `reason` of a session error come together as the schema says. The
+  Python SDK checks only that the reason fits the code; CS1 confirms what the core sends
+  before it refuses a lone member.
+- Negotiating `model_literal` is still open; no table says it.
 """
 
 from dataclasses import dataclass, field
@@ -35,7 +46,8 @@ class Check:
     bytes; `optional` also admits null. `display_path` is an absolute path without a
     control or bidirectional character, `executable_path` an absolute path without a
     control character, `prompt_text` nonempty text without NUL of at most 1,048,576
-    characters and UTF-8 bytes, `text_map` an object of strings.
+    characters and UTF-8 bytes, `text_map` an object of strings, `is_scalar` a string,
+    number or boolean.
 
     Arguments: `one_of` the values; `matches` and `lacking` a pattern (whole match and
     search; `lacking` after its check); `whole` and `number` (least, most); `uint` (least,
@@ -92,10 +104,14 @@ class EveryMember:
 
 @dataclass(frozen=True)
 class Payload:
-    """Nested JSON within `limit` bytes; `plain` holds no number but whole ones."""
+    """Nested JSON of at most `limit` bytes, written compactly: no spaces, text unescaped
+    beyond what JSON needs, each number as its token and a zero as `0`. A `plain` one holds
+    number tokens without fraction or exponent only. `shape` says what it holds; without
+    one its own reader does."""
 
     plain: bool
     limit: int
+    shape: object = None  # a Table
 
 
 @dataclass(frozen=True)
@@ -112,7 +128,7 @@ class Rule:
       `max_members` counts them.
     - `items` is a rule every item passes, `contains` one that some item passes (none
       does in an empty array); `prefix` one rule per position, as far as both go;
-      `min_items` and `max_items` count them.
+      `min_items` and `max_items` count them; `distinct` refuses two equal ones.
     - `min_length` counts text; `is` a JSON type (`integer` and `number` as above);
       `in` the values, by JSON equality; `never` refuses every value.
     - `matches` is (Field,): the value passes its check and what it holds inside.
