@@ -226,6 +226,20 @@ class ProtocolTablesTest(unittest.TestCase):
         self.assertFalse(table["result"].check({}))
         self.assertFalse(namespace["RUN_FINISHED"]["sample"].check({}))
 
+    def test_constraints_across_members_reach_the_description_and_the_csharp_tables(self):
+        described = generator.describe_frames()
+        approval = described["SESSION_DATA"].tables["approval_request"]
+        self.assertTrue(approval.rules)
+        source = generator.RENDERERS["csharp_frames"]({})
+        for decision in ("allow_for_session", "accept_for_session", "grant_root", "preview_complete"):
+            self.assertIn(json.dumps(decision), source)
+        # A keyword that no rule stands for must not be dropped.
+        changed = deepcopy(generator.load("session-event"))
+        changed["$defs"]["notice"]["allOf"][0]["then"]["minItems"] = 1
+        with patch.object(generator, "load", lambda name, load=generator.load: (
+                changed if name == "session-event" else load(name))), self.assertRaisesRegex(ValueError, "minItems"):
+            generator.describe_frames()
+
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
