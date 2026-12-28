@@ -36,7 +36,6 @@ impl<'a> Connection<'a> {
         Self {
             app: None,
             deferred: Vec::new(),
-            unidentified: Vec::new(),
             configured_turn: configured::Turn::default(),
             settings,
             events,
@@ -178,7 +177,6 @@ impl<'a> Connection<'a> {
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?;
                     self.publish_inventory(&frame).await?;
-                    self.admit_identified(false).await?;
                 }
                 Some("system") if frame["subtype"] == "status" => {
                     self.observe_status(&frame)?;

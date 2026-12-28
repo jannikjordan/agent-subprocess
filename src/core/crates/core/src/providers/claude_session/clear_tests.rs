@@ -76,11 +76,10 @@ async fn no_request_is_held_across_a_reset() {
     connection.native_id = None;
     connection.receive(marked(question("aside"), ID), false).await.unwrap();
     connection.receive(reset(), false).await.unwrap();
-    assert!(connection.unidentified.is_empty());
     // Without a mark, and marked for the session to come: refused at once.
     connection.receive(question("unmarked"), false).await.unwrap();
     connection.receive(marked(question("early"), NEW), false).await.unwrap();
-    assert!(connection.unidentified.is_empty() && connection.deferred.is_empty());
+    assert!(connection.deferred.is_empty());
     assert_eq!(refused(&mut peer, "early").await, ["aside", "unmarked", "early"]);
     assert_eq!(cards(&mut received), 0);
 }

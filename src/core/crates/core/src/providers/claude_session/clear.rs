@@ -265,14 +265,8 @@ impl Connection<'_> {
             ledger.verifying();
             ledger.new_generation();
         });
-        // Held, set aside and unshown requests are refused before anything can
-        // place them.
+        // Held and unshown requests are refused before anything can place them.
         self.refuse_asked()?;
-        for frame in std::mem::take(&mut self.unidentified) {
-            if frame["type"] == "control_request" {
-                self.send(codec::deny(codec::id(&frame["request_id"])?, None, false))?;
-            }
-        }
         let cli = self.turns.cli_turn();
         self.turns = attribution::Attribution::default();
         // The command's turn goes on: its message stays known.

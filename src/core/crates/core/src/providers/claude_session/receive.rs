@@ -74,7 +74,6 @@ impl<'a> Connection<'a> {
                 self.turns.init();
                 self.observe_init(&frame, deadline)?;
                 self.publish_inventory(&frame).await?;
-                self.admit_identified(closing).await?;
             }
             Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
                 self.observe_status(&frame)?;
