@@ -64,7 +64,9 @@ impl Connection<'_> {
     /// Do what is due: show, refuse or withdraw requests and interrupt stopped
     /// sub-agents. Every record, control and timer is followed by this.
     pub(super) async fn sweep(&mut self) -> Result<()> {
-        let turn_running = self.turn.as_ref().is_some_and(|turn| turn.outcome.is_none());
+        self.expire_attribution().await?;
+        let turn_running = self.turn.as_ref().is_some_and(|turn| turn.outcome.is_none())
+            || self.turns.cli_turn().is_some();
         let now = Instant::now();
         let actions = self
             .events

@@ -104,7 +104,12 @@
     "turn_started": {
       "type": "object",
       "required": ["command_id"],
-      "properties": {"command_id": {"$ref": "common.schema.json#/$defs/wire_id"}}
+      "properties": {
+        "command_id": {
+          "description": "Null on a turn the CLI started by itself, only for a session opened with provider_turns.",
+          "oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]
+        }
+      }
     },
     "answer_delta": {
       "type": "object",
@@ -395,6 +400,10 @@
         "outcome": {"enum": ["completed", "interrupted", "failed", "plan_accepted"]},
         "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
         "error": {"description": "Set exactly when the outcome is failed.", "$ref": "common.schema.json#/$defs/optional_session_error"},
+        "follows_turn_id": {
+          "description": "On a turn the CLI started by itself: the user turn whose background work caused it, or null when unknown.",
+          "oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]
+        },
         "next_mode": {
           "description": "With plan_accepted: the mode the provider reopens in, never plan.",
           "$ref": "common.schema.json#/$defs/plan_exit_mode"

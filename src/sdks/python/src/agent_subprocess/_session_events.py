@@ -116,10 +116,10 @@ class SessionState(SessionEvent):
 
 @_session_event
 class TurnStarted(SessionEvent):
-    """A turn dispatched for the identified send command."""
+    """A turn dispatched for a send command, or started by the CLI itself."""
 
     kind: Literal["turn_started"] = field(default="turn_started", init=False)
-    command_id: str = field(repr=False)
+    command_id: str | None = field(repr=False)
 
 
 @_session_event
@@ -268,6 +268,8 @@ class TurnFinished(SessionEvent):
     outcome: str
     error: SessionFailure | None
     next_mode: str | None = None
+    # On a turn the CLI started by itself: the user turn whose background work caused it.
+    follows_turn_id: str | None = None
     usage_summary: RunUsage | None = None
 
 

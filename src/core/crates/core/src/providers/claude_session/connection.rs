@@ -63,6 +63,7 @@ impl<'a> Connection<'a> {
                 settings.selection.effort.clone()
             },
             turn: None,
+            turns: Default::default(),
             output: events::Events::default(),
             asked: BTreeMap::new(),
             pending: HashMap::new(),

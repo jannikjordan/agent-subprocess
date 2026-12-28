@@ -3,6 +3,7 @@
 pub(crate) mod approval;
 mod approval_cards;
 pub(crate) mod authority;
+mod cli_turns;
 mod commands;
 mod dispatch;
 mod driver;
@@ -345,7 +346,7 @@ async fn run_open(
             } else {
                 "interrupted"
             };
-            session.end_turn(turn_outcome, Some(&pending_error), None);
+            session.end_turns(turn_outcome, &pending_error);
             let outcome = if let Some(cleanup) = transport.cleanup {
                 let cleaned = cleanup.await;
                 #[cfg(debug_assertions)]

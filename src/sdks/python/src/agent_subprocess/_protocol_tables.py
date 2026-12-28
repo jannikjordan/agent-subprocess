@@ -57,9 +57,10 @@ CONFIGURED_RUN_ONLY_ERROR_CODES = frozenset({"limit_unsupported", "model_catalog
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
-ERROR_REASONS = frozenset({"app_mcp_timeout", "app_server_lost", "app_server_startup", "configured",
-    "decision_not_offered", "effort_mismatch", "event_backlog_full", "field_not_allowed", "invalid",
-    "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "request_not_pending",
+ERROR_REASONS = frozenset({"answer_unassigned", "app_mcp_timeout", "app_server_lost",
+    "app_server_startup", "configured", "decision_not_offered", "effort_mismatch",
+    "event_backlog_full", "field_not_allowed", "invalid", "managed_mcp_conflict",
+    "mcp_server_filtered", "mcp_sideload_disabled", "request_not_pending",
     "session_retention_mismatch", "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
@@ -117,7 +118,7 @@ ERROR_REASONS_BY_CODE = {
     "cancelled": frozenset({"event_backlog_full"}),
     "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "invalid", "request_not_pending", "wrong_kind"}),
     "permission_denied": frozenset({"unrestricted_ack_required"}),
-    "provider_error": frozenset({"app_mcp_timeout", "app_server_lost", "app_server_startup"}),
+    "provider_error": frozenset({"answer_unassigned", "app_mcp_timeout", "app_server_lost", "app_server_startup"}),
     "unsupported_setting": frozenset({"configured", "effort_mismatch", "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "session_retention_mismatch", "workspace_untrusted"}),
 }
 INVENTORY_PROVIDERS = ("codex", "claude",)
@@ -130,7 +131,7 @@ RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
 CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
 CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt",)
-REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
+REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
 CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})

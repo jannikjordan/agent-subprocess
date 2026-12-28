@@ -27,6 +27,7 @@ impl<'a> Connection<'a> {
 
     /// Answer every request that got neither a card nor an answer yet.
     pub(super) fn refuse_asked(&mut self) {
+        self.drop_held(None);
         for frame in std::mem::take(&mut self.asked).into_values() {
             if let Some(id) = frame["request_id"].as_str() {
                 // A closed pipe leaves nothing to answer.
@@ -36,7 +37,9 @@ impl<'a> Connection<'a> {
     }
 
     async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
-        if approval.request.preview["kind"] == "plan_exit" && self.can_reopen().is_none() {
+        // A turn of the CLI's own cannot be followed by another mode.
+        let own = self.turns.cli_turn() == Some(approval.request.key.turn);
+        if approval.request.preview["kind"] == "plan_exit" && (own || self.can_reopen().is_none()) {
             approval.request.preview["decisions"] = json!(["deny"]);
         }
         if self.attested
@@ -162,7 +165,8 @@ impl<'a> Connection<'a> {
         let running = self
             .turn
             .as_ref()
-            .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none());
+            .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none())
+            || self.turns.cli_turn().is_some();
         if self.failed || closing || !(apart || running) {
             return self.send(codec::deny(&id, None, false));
         }

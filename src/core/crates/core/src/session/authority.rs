@@ -218,6 +218,10 @@ pub(crate) struct Ledger {
     policy: bool,
     scope: u64,
     latest: u64,
+    /// The last turn number given out, to the app's turns and the CLI's own.
+    turns: u64,
+    /// The turn of the CLI's own that the main agent works in.
+    main_turn: Option<u64>,
     open: BTreeSet<u64>,
     stopped_through: u64,
     closed: bool,
@@ -248,6 +252,8 @@ impl Ledger {
             policy,
             scope: RandomState::new().hash_one(0),
             latest: 0,
+            turns: 0,
+            main_turn: None,
             open: BTreeSet::new(),
             stopped_through: 0,
             closed: false,
@@ -282,10 +288,26 @@ impl Ledger {
         self.closed || turn != u64::MAX && !self.open.contains(&turn)
     }
 
+    /// The number of the next turn.
+    pub fn next_turn(&mut self) -> u64 {
+        self.turns += 1;
+        self.turns
+    }
+
     /// A user turn was sent to the CLI.
     pub fn turn_opened(&mut self, turn: u64) {
+        self.turns = self.turns.max(turn);
         self.latest = turn;
         self.open.insert(turn);
+    }
+
+    /// The CLI works in a turn of its own. It grants only what the app
+    /// answers: a policy keeps judging by the user turn.
+    pub fn cli_turn_opened(&mut self) -> u64 {
+        let turn = self.next_turn();
+        self.open.insert(turn);
+        self.main_turn = Some(turn);
+        turn
     }
 
     /// The turn is about to end: what waits for a record of this turn is
@@ -301,6 +323,7 @@ impl Ledger {
     /// The user turn grants nothing any more.
     pub fn turn_closed(&mut self, turn: u64) {
         self.open.remove(&turn);
+        self.main_turn.take_if(|main| *main == turn);
     }
 
     /// A new verification of the session holds back every new grant.
@@ -626,7 +649,8 @@ impl Ledger {
         // Without the opt-in a Claude app cannot tell a sub-agent apart, so
         // without a policy its request lives like the main agent's.
         let as_main = !self.codex && self.children == ChildRequests::AsBefore && !self.policy;
-        let seen = self.open.get(&self.latest).copied().unwrap_or(0);
+        let cli = self.main_turn.filter(|_| asker.is_none() && !self.policy);
+        let seen = cli.or_else(|| self.open.get(&self.latest).copied()).unwrap_or(0);
         let (agent, run, until) = match asker.filter(|_| !as_main) {
             None => (None, None, now),
             Some(Asker { agent, execution }) => {

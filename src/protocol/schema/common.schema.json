@@ -226,7 +226,7 @@
         },
         {
           "if": {
-            "properties": {"reason": {"enum": ["app_server_startup", "app_server_lost", "app_mcp_timeout"]}},
+            "properties": {"reason": {"enum": ["app_server_startup", "app_server_lost", "app_mcp_timeout", "answer_unassigned"]}},
             "required": ["reason"]
           },
           "then": {"properties": {"code": {"const": "provider_error"}}}
@@ -732,7 +732,7 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. App server startup, loss and MCP timeout refine provider_error. Managed MCP restrictions refine unsupported_setting. Approval reply reasons refine invalid_request.",
+      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. App server startup, loss and MCP timeout refine provider_error, as does answer_unassigned (the answer of a turn could not be told from a turn the CLI started). Managed MCP restrictions refine unsupported_setting. Approval reply reasons refine invalid_request.",
       "enum": [
         "workspace_untrusted",
         "session_retention_mismatch",
@@ -750,7 +750,8 @@
         "mcp_server_filtered",
         "unrestricted_ack_required",
         "configured",
-        "invalid"
+        "invalid",
+        "answer_unassigned"
       ]
     },
     "sdk_error_code": {

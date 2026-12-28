@@ -132,7 +132,12 @@ impl<'a> Connection<'a> {
             }
         }
         self.app_prompted(id, &prompt_id)?;
-        self.output.start_turn();
+        // A turn of the CLI's own keeps its open calls.
+        if self.turns.cli_turn().is_none() {
+            self.output.start_turn();
+        }
+        self.turns.named = false;
+        self.turns.init_by = None;
         self.turn = Some(Turn {
             id,
             prompt_id,

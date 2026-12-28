@@ -31,6 +31,12 @@ pub(crate) enum ProviderEvent {
     /// The ledger takes back the card of this ticket.
     Refused(u64),
     ApprovalDispatched(u64, approval::Outcome),
+    /// The CLI started a turn of its own, under this number.
+    CliStarted(u64),
+    /// Its result, and the user turn whose background work caused it.
+    CliFinished(u64, &'static str, Option<u64>),
+    /// The answer of a user turn could not be told apart.
+    Unassigned(u64),
     Finished(u64, &'static str),
     FinishedAfterInterrupt(u64, &'static str),
     Interrupted(u64),
@@ -72,6 +78,11 @@ impl ProviderEvents {
             close: watch::channel(None).1,
         };
         (Arc::new(provider), rx)
+    }
+
+    /// Whether an automatic policy decides the approvals.
+    pub(crate) fn has_policy(&self) -> bool {
+        self.gate.lock().unwrap().policy.is_some()
     }
 
     pub(crate) async fn confirm_writer_claim(&self, id: &str, deadline: Instant) -> Result<()> {

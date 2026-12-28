@@ -30,6 +30,7 @@ pub(in crate::wire) const OPEN_SESSION: &[Field] = &[
     consent("approval_policy"),
     consent(POLICY_DECISION),
     consent("agent_approvals"),
+    consent("provider_turns"),
     payload("native_tools"),
     raw_payload("app_tools"),
     consent("system_prompt"),

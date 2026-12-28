@@ -480,6 +480,7 @@ SESSION_FINISHED = {
                             'unrestricted_ack_required',
                             'configured',
                             'invalid',
+                            'answer_unassigned',
                         ),
                         required=False,
                     ),
@@ -1088,9 +1089,11 @@ SESSION_DATA = {
     },
     'turn_started': {
         'command_id': Field(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
+            _optional(
+                _matches(
+                    re.compile(
+                        '[A-Za-z0-9._:-]{1,128}',
+                    ),
                 ),
             ),
         ),
@@ -1438,6 +1441,7 @@ SESSION_DATA = {
                         'unrestricted_ack_required',
                         'configured',
                         'invalid',
+                        'answer_unassigned',
                     ),
                     required=False,
                 ),
@@ -1507,10 +1511,21 @@ SESSION_DATA = {
                         'unrestricted_ack_required',
                         'configured',
                         'invalid',
+                        'answer_unassigned',
                     ),
                     required=False,
                 ),
             },
+        ),
+        'follows_turn_id': Field(
+            _optional(
+                _matches(
+                    re.compile(
+                        '[A-Za-z0-9._:-]{1,128}',
+                    ),
+                ),
+            ),
+            required=False,
         ),
         'next_mode': Field(_one_of('ask', 'accept_edits'), required=False),
     },

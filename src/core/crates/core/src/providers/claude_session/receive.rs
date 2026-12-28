@@ -36,6 +36,9 @@ impl<'a> Connection<'a> {
         if self.tracks_agents() && frame["type"] == "assistant" {
             self.observe_spawns(&frame);
         }
+        if !closing && !self.failed && self.attribute(&frame).await? {
+            return self.finish_turn().await;
+        }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
                 self.observe_commands(&frame)
@@ -50,11 +53,13 @@ impl<'a> Connection<'a> {
             Some("system")
                 if matches!(
                     frame["subtype"].as_str(),
-                    Some("task_started" | "task_updated" | "task_notification")
+                    Some("task_started" | "task_updated" | "task_notification" | "background_tasks_changed")
                 ) && self.tracks_agents()
                     && self.native_id.is_some()
                     && frame["session_id"].as_str() == self.native_id.as_deref() =>
             {
+                let turn = self.turn.as_ref().map(|turn| turn.id);
+                self.turns.task(&frame, turn);
                 self.observe_task(&frame).await?;
             }
             Some("control_request") => self.approval(frame, closing).await?,
@@ -63,17 +68,20 @@ impl<'a> Connection<'a> {
                 self.events.ledger(|ledger| ledger.cancelled(id, None));
                 // Also a card the ledger already took back.
                 self.withdraw(id).await?;
+                self.drop_held(Some(id));
             }
             Some("system") if frame["subtype"] == "init" && !self.failed && !closing => {
                 let deadline = self
                     .attest_by
                     .unwrap_or_else(|| control_deadline(hook_label!("claude-attestation")));
+                self.turns.init();
                 self.observe_init(&frame, deadline)?;
                 self.publish_inventory(&frame).await?;
             }
             Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
                 self.observe_status(&frame)?;
             }
+            Some("control_response") if self.unassigned_settled(&frame).await? => {}
             Some("control_response") => {
                 if let Some(turn) = &mut self.turn
                     && turn.interrupt.is_some()
@@ -98,8 +106,11 @@ impl<'a> Connection<'a> {
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result")
                 if self.turn.as_ref().is_some_and(|turn| {
+                    let named = codec::prompt_match(&frame, &turn.prompt_id);
+                    // Background work's result never ends a turn of the app by itself.
                     turn.outcome.is_none()
-                        && codec::prompt_match(&frame, &turn.prompt_id) != Some(false)
+                        && named != Some(false)
+                        && (named.is_some() || !provider_turns::of_background_work(&frame))
                 }) => self.end_turn(&frame, closing).await?,
             _ if !closing
                 && !self.failed

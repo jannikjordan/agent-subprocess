@@ -56,6 +56,10 @@
       "description": "The SDK accepts approval requests of sub-agents. Requires agent_approvals in hello.features.",
       "type": "boolean"
     },
+    "provider_turns": {
+      "description": "The SDK accepts turns the CLI starts by itself. Requires provider_turns in hello.features.",
+      "type": "boolean"
+    },
     "policy_decision": {
       "description": "Every approval_request names the decision the approval policy gives. Requires policy_decision in hello.features.",
       "type": "boolean"

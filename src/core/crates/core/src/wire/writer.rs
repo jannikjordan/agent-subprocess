@@ -35,6 +35,9 @@ pub(crate) fn validate_event_window(window: &Value) -> Result<(usize, usize), ()
 /// It holds at most [`WRITER_QUEUE`] live frames. When full it drops further
 /// `activity`, `report` and `answer_delta` frames, keeps the newest `answer_snapshot`
 /// and always has room for `finished`, which then carries `truncated: true`.
+/// Ends of turns the CLI started that may wait to be written.
+const CLI_TURN_PLACES: usize = 16;
+
 /// Sequence numbers are assigned when a frame is written, so they stay
 /// contiguous among the frames the SDK receives.
 #[derive(Clone)]
@@ -42,6 +45,7 @@ pub struct Writer {
     pub(super) shared: Arc<(Mutex<Queue>, Condvar)>,
     pub(super) command_slots: Arc<Semaphore>,
     pub(super) turn_slots: Arc<Semaphore>,
+    cli_slots: Arc<Semaphore>,
     approval_slots: Arc<Semaphore>,
     close_slot: Arc<Semaphore>,
     pub(super) title_slots: Arc<Semaphore>,
@@ -53,6 +57,7 @@ impl Writer {
             shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
             command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             turn_slots: Arc::new(Semaphore::new(1)),
+            cli_slots: Arc::new(Semaphore::new(CLI_TURN_PLACES)),
             approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             close_slot: Arc::new(Semaphore::new(1)),
             title_slots: Arc::new(Semaphore::new(TITLE_PERMITS)),
@@ -289,6 +294,11 @@ impl Writer {
 
     pub(crate) fn turn_slot(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.turn_slots).try_acquire_owned().ok()
+    }
+
+    /// The place for the end of a turn the CLI started by itself.
+    pub(crate) fn cli_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.cli_slots).try_acquire_owned().ok()
     }
 
     pub(crate) fn approval_slot(&self) -> Option<OwnedSemaphorePermit> {

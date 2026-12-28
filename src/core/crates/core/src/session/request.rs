@@ -63,6 +63,8 @@ pub(crate) struct OpenSession {
     /// Approval events name the decision the policy gives.
     pub(super) policy_decision: bool,
     pub(crate) child_requests: authority::ChildRequests,
+    /// The SDK accepts turns the CLI starts by itself.
+    pub(crate) provider_turns: bool,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
@@ -181,6 +183,10 @@ impl OpenSession {
                 Some(value) => value.as_bool().ok_or_else(invalid)?,
             },
             app_tools: app_tools.map(Arc::new),
+            provider_turns: match frame.get("provider_turns") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(invalid)?,
+            },
         })
     }
 }

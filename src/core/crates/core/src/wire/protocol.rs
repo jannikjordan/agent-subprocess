@@ -51,6 +51,7 @@ pub const FEATURES: &[&str] = &[
     "interactive_ephemeral",
     "interactive_app_tools",
     "agent_approvals",
+    "provider_turns",
     crate::providers::claude_session::app_tools::MULTI_SERVER,
     crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
     crate::rules::evidence::OUTPUT_SCHEMA,

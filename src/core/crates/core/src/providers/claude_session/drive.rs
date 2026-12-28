@@ -50,7 +50,7 @@ impl<'a> Connection<'a> {
                 }
                 return Ok(Next::Close);
             }
-            let place_by = self.events.ledger(|ledger| ledger.deadline());
+            let place_by = self.due_by();
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
             let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
@@ -192,6 +192,12 @@ impl<'a> Connection<'a> {
                 },
             }
         }
+    }
+
+    /// The next time at which the ledger or a wait for a sign needs a sweep.
+    fn due_by(&mut self) -> Option<Instant> {
+        let placed = self.events.ledger(|ledger| ledger.deadline());
+        placed.into_iter().chain(self.turns.deadline()).min()
     }
 
     async fn stdout_closed(mut self) -> Result<Next> {
