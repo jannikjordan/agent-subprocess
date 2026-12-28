@@ -85,6 +85,7 @@ def render(data: dict, model) -> str:
     lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(model.load, model.RUN_EVIDENCE)!r}")
     lines += sdk_lines(model.load)
     lines += host_tables.python_lines(model.load, model.pointer)
+    lines.append(f"APPROVAL_POLICY = {model.load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {model.policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in model.policy_tables()[1])!r}")
     run = data["RUN_MODE"]
