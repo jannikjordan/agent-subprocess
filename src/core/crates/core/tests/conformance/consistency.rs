@@ -1,0 +1,292 @@
+//! What a frame of the core may say for the request it answers. The SDKs do
+//! not check this: they pass on what the core sends, so the guarantee is here.
+
+use super::{Outcome, check_solicited, opt_ins};
+use serde_json::{Value, json};
+
+/// The reasons an error carries alone: (reason, opt-in field, provider, code).
+const REASONS: [(&str, &str, &str, &str); 7] = [
+    ("workspace_untrusted", "workspace_trusted", "codex", "unsupported_setting"),
+    ("managed_mcp_conflict", "app_tools", "claude", "unsupported_setting"),
+    ("mcp_sideload_disabled", "app_tools", "claude", "unsupported_setting"),
+    ("mcp_server_filtered", "app_tools", "claude", "unsupported_setting"),
+    ("app_server_startup", "app_tools", "claude", "provider_error"),
+    ("app_server_lost", "app_tools", "claude", "provider_error"),
+    ("app_mcp_timeout", "app_tools", "claude", "provider_error"),
+];
+/// The codes an error with a tool, a reason and a remedy may have.
+const NATIVE_TOOL_CODES: [&str; 5] = [
+    "image_generation_failed",
+    "invalid_request",
+    "permission_denied",
+    "quota_exceeded",
+    "unsupported_setting",
+];
+/// The usage windows in the order a result lists them, with their minutes.
+const WINDOWS: [(&str, u64); 2] = [("session", 300), ("weekly", 10080)];
+
+macro_rules! ensure {
+    ($condition:expr, $($message:tt)+) => {
+        if !$condition {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+/// Fail when a run's event or result does not fit `request`.
+pub(super) fn check_run_frame(
+    frame: &Value,
+    request: &Value,
+    opted: &[&str],
+    provider: &str,
+) -> Outcome {
+    check_solicited(frame, opted)?;
+    // Trust is a setting of every configured run, not an opt-in field of its own.
+    let has = |field: &str| {
+        opted.contains(&field) || field == "workspace_trusted" && request[field] == true
+    };
+    if frame["type"] == "event" {
+        ensure!(
+            frame["app_tool"].get("server").is_none()
+                || request["app_tools"].get("servers").is_some(),
+            "a server name for one unnamed server: {frame}"
+        );
+        ensure!(
+            frame["kind"] != "answer_delta" || !has("workspace_trusted") || has("answer_deltas"),
+            "an unsolicited configured delta: {frame}"
+        );
+        return Ok(());
+    }
+    if frame["type"] != "finished" || frame.get("result").is_none() {
+        return Ok(());
+    }
+    let result = &frame["result"];
+    let succeeded = result["status"] == "succeeded";
+    for (field, opt_in) in [("structured_output", "output_schema"), ("artifacts", "artifact_dir")] {
+        ensure!(
+            result.get(field).is_some() == (succeeded && has(opt_in)),
+            "{field} does not fit the outcome: {frame}"
+        );
+    }
+    let error = &result["error"];
+    check_error_details(error, &has, provider)?;
+    let cutoff = error["code"] == "limit_turns";
+    ensure!(
+        result.get("limits_hit").is_some() == cutoff
+            && result.get("partial_text").is_some() == cutoff
+            && (!cutoff
+                || provider == "claude"
+                    && result["limits_hit"] == json!(["max_turns"])
+                    && result["partial_text"].is_string()
+                    && result["status"] == "failed"
+                    && error.get("remedy").is_none()),
+        "an inconsistent turn cutoff: {frame}"
+    );
+    check_usage(result, request)
+}
+
+fn check_error_details(error: &Value, has: &impl Fn(&str) -> bool, provider: &str) -> Outcome {
+    let details = ["reason", "tool", "remedy"].map(|name| error.get(name).is_some());
+    let code = error["code"].as_str().unwrap_or_default();
+    ensure!(
+        error.get("resets_at").is_none()
+            || has("artifact_dir") && code == "quota_exceeded" && error["tool"] == "image_generation",
+        "an unsolicited reset time: {error}"
+    );
+    ensure!(
+        code != "quota_exceeded" || details == [false; 3] || has("artifact_dir"),
+        "unsolicited quota details: {error}"
+    );
+    if code == "limit_unsupported" {
+        return Ok(()); // check_solicited judges its remedy
+    }
+    if details == [true, false, false] {
+        let fits = REASONS.iter().any(|&(reason, opt_in, of, expected)| {
+            error["reason"] == reason && has(opt_in) && provider == of && code == expected
+        });
+        ensure!(fits, "a reason that does not fit its error: {error}");
+    } else if details != [false; 3] {
+        ensure!(
+            details == [true; 3]
+                && (has("native_tools") || has("artifact_dir"))
+                && NATIVE_TOOL_CODES.contains(&code),
+            "inconsistent native tool details: {error}"
+        );
+    }
+    Ok(())
+}
+
+fn check_usage(result: &Value, request: &Value) -> Outcome {
+    let thresholds = &request["max_used_percent"];
+    let readings = result["usage_readings"].as_array().cloned().unwrap_or_default();
+    let mut windows = WINDOWS.iter();
+    let mut over = false;
+    for reading in &readings {
+        let window = windows.find(|(kind, _)| reading["kind"] == *kind);
+        ensure!(
+            window.is_some_and(|&(kind, minutes)| {
+                thresholds.get(kind).is_some() && reading["window_minutes"] == minutes
+            }) && reading["resets_at"].is_string(),
+            "an invalid usage reading: {reading}"
+        );
+        let limit = thresholds[reading["kind"].as_str().unwrap_or_default()].as_f64();
+        over |= reading["used_percent"].as_f64() > limit;
+    }
+    let code = result["error"]["code"].as_str();
+    let missing = readings.len() != thresholds.as_object().map_or(0, |all| all.len());
+    let refuses = request.get("on_unavailable").is_none_or(|policy| policy == "refuse");
+    ensure!(
+        over == (code == Some("usage_headroom"))
+            && (code != Some("usage_unavailable") || missing)
+            && !(code.is_none() && missing && refuses)
+            && (readings.is_empty()
+                || !matches!(
+                    code,
+                    Some("usage_probe_failed" | "limit_unsupported" | "unsupported_input")
+                )),
+        "a result that contradicts the usage guard: {result}"
+    );
+    Ok(())
+}
+
+/// Fail when an inventory entry carries facts the request did not ask for, or
+/// lacks one it asked for.
+pub(super) fn check_inventory(frame: &Value, request: &Value) -> Outcome {
+    for entry in frame["providers"].as_array().into_iter().flatten() {
+        ensure!(
+            entry.get("operation_facts_v1").is_some() == (request["operation"] == "auth"),
+            "operation facts do not fit the request: {entry}"
+        );
+        let reported = ["models", "model_catalog_error"]
+            .iter()
+            .filter(|name| entry.get(**name).is_some())
+            .count();
+        ensure!(
+            reported == usize::from(request["include_models"] == true),
+            "model catalog facts do not fit the request: {entry}"
+        );
+    }
+    Ok(())
+}
+
+/// A failed Claude result with this error.
+fn failed(error: Value) -> Value {
+    json!({ "type": "finished", "result": { "status": "failed", "text": null, "error": error } })
+}
+
+#[track_caller]
+fn refused(frame: Value, request: Value) {
+    assert!(
+        check_run_frame(&frame, &request, &opt_ins(&request), "claude").is_err(),
+        "accepted {frame} for {request}"
+    );
+}
+
+#[test]
+fn a_result_that_does_not_fit_its_request_fails() {
+    let succeeded = |extra: Value| {
+        let mut result = json!({ "status": "succeeded", "text": "", "error": null });
+        for (name, value) in extra.as_object().unwrap() {
+            result[name] = value.clone();
+        }
+        json!({ "type": "finished", "result": result })
+    };
+    let schema = json!({ "output_schema": {} });
+    let image = json!({ "native_tools": ["image_generation"], "artifact_dir": "/d" });
+    refused(succeeded(json!({})), schema.clone());
+    refused(succeeded(json!({ "structured_output": {} })), json!({}));
+    refused(succeeded(json!({ "artifacts": [] })), json!({}));
+    refused(succeeded(json!({ "tool_inventory": {} })), json!({}));
+    refused(succeeded(json!({ "usage_summary": { "turns": 1 } })), json!({}));
+    for code in ["output_invalid", "session_not_found", "image_generation_failed"] {
+        refused(failed(json!({ "code": code })), json!({}));
+    }
+    for code in ["session_not_found", "session_busy"] {
+        refused(failed(json!({ "code": code })), json!({ "session": "persistent" }));
+    }
+    let resets = json!({ "code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40Z" });
+    refused(failed(resets.clone()), json!({}));
+    refused(failed(resets), image);
+    let details = |code: &str| {
+        failed(json!({ "code": code, "tool": "image_generation", "reason": "image_limit", "remedy": "Wait." }))
+    };
+    refused(details("quota_exceeded"), json!({ "native_tools": ["web_search"] }));
+    refused(details("timeout"), json!({ "native_tools": ["web_search"] }));
+    let reason = |code: &str, reason: &str| failed(json!({ "code": code, "reason": reason }));
+    let app = json!({ "app_tools": {} });
+    refused(reason("provider_error", "managed_mcp_conflict"), app.clone());
+    refused(reason("unsupported_setting", "app_server_lost"), app);
+    refused(reason("unsupported_setting", "workspace_untrusted"), json!({}));
+    refused(reason("unsupported_setting", "effort_mismatch"), json!({ "workspace_trusted": true }));
+    refused(reason("unsupported_setting", "workspace_untrusted"), json!({ "workspace_trusted": true }));
+}
+
+#[test]
+fn a_turn_cutoff_that_does_not_fit_fails() {
+    let turns = json!({ "max_turns": 2 });
+    let complete = json!({ "type": "finished", "result": {
+        "status": "failed", "text": null, "error": { "code": "limit_turns" },
+        "limits_hit": ["max_turns"], "partial_text": "",
+    } });
+    assert!(check_run_frame(&complete, &turns, &opt_ins(&turns), "claude").is_ok());
+    refused(complete.clone(), json!({}));
+    for (name, value) in [
+        ("limits_hit", json!([])),
+        ("partial_text", Value::Null),
+        ("status", json!("cancelled")),
+        ("error", json!({ "code": "provider_error" })),
+        ("error", json!({ "code": "limit_turns", "remedy": "Omit it." })),
+    ] {
+        let mut frame = complete.clone();
+        frame["result"][name] = value;
+        refused(frame, turns.clone());
+    }
+    for name in ["limits_hit", "partial_text"] {
+        let mut frame = complete.clone();
+        frame["result"].as_object_mut().unwrap().remove(name);
+        refused(frame, turns.clone());
+    }
+    refused(failed(json!({ "code": "limit_unsupported" })), turns);
+}
+
+#[test]
+fn a_usage_reading_that_does_not_fit_fails() {
+    let request = json!({ "max_used_percent": { "session": 80, "weekly": 90 } });
+    let reading = json!({ "kind": "session", "used_percent": 85, "window_minutes": 300, "resets_at": "2030-01-01T00:00:00Z" });
+    let result = |code: Option<&str>, readings: Value| {
+        let mut frame = match code {
+            Some(code) => failed(json!({ "code": code })),
+            None => json!({ "type": "finished", "result": { "status": "succeeded", "error": null } }),
+        };
+        frame["result"]["usage_readings"] = readings;
+        frame
+    };
+    assert!(check_run_frame(&result(Some("usage_headroom"), json!([reading])), &request, &opt_ins(&request), "claude").is_ok());
+    let with = |name: &str, value: Value| {
+        let mut other = reading.clone();
+        other[name] = value;
+        json!([other])
+    };
+    refused(result(Some("usage_headroom"), json!([])), request.clone());
+    refused(result(Some("usage_unavailable"), json!([reading, reading])), request.clone());
+    refused(result(Some("usage_headroom"), json!([reading, reading])), request.clone());
+    refused(result(Some("usage_headroom"), with("window_minutes", json!(301))), request.clone());
+    refused(result(Some("usage_headroom"), with("resets_at", Value::Null)), request.clone());
+    refused(result(None, json!([reading])), request);
+    refused(result(Some("usage_headroom"), json!([reading])), json!({}));
+}
+
+#[test]
+fn an_event_or_an_entry_that_does_not_fit_fails() {
+    let delta = json!({ "type": "event", "kind": "answer_delta" });
+    refused(delta, json!({ "workspace_trusted": true }));
+    refused(json!({ "type": "event", "kind": "usage", "usage_summary": {} }), json!({}));
+    let named = json!({ "type": "event", "kind": "app_tool", "app_tool": { "server": "one" } });
+    refused(named, json!({ "app_tools": {} }));
+    let cleanup = failed(json!({ "code": "image_cleanup_failed" }));
+    refused(cleanup, json!({}));
+    for entry in [json!({ "operation_facts_v1": {} }), json!({ "models": [] })] {
+        let frame = json!({ "providers": [entry] });
+        assert!(check_inventory(&frame, &json!({})).is_err(), "accepted {frame}");
+    }
+}

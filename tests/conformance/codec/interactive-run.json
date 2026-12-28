@@ -10,12 +10,6 @@
       "expect": {"accept": true, "fields": {"result.error.code": "provider_error"}}
     },
     {
-      "name": "unsolicited session_busy in a fresh run",
-      "direction": "inbound",
-      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"session_busy\",\"message\":\"x\"}}}",
-      "expect": {"accept": false, "code": "core_error"}
-    },
-    {
       "name": "run error code turn_active",
       "direction": "inbound",
       "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"turn_active\",\"message\":\"x\"}}}",
@@ -31,12 +25,6 @@
       "name": "run error code unsupported_operation",
       "direction": "inbound",
       "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_operation\",\"message\":\"x\"}}}",
-      "expect": {"accept": false, "code": "core_error"}
-    },
-    {
-      "name": "workspace_untrusted without configured-run opt-in",
-      "direction": "inbound",
-      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"x\"}}}",
       "expect": {"accept": false, "code": "core_error"}
     },
     {

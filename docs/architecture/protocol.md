@@ -37,7 +37,7 @@ Within a major version, changes only add optional fields. Readers ignore unknown
 1. The core always sends `hello.features` to advertise opt-in request features.
 2. The SDK sends an opt-in field only if the core advertised that feature.
 3. The core sends an opt-in value (event kind, result field or error code) only for requests that opted in.
-4. The SDK rejects an unsolicited opt-in value as `core_error`.
+4. The core holds that guarantee; an SDK does not check it again.
 
 Inventory `features` needs no request opt-in. The core omits it when the provider lacks interactive support.
 
