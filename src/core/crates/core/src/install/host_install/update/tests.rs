@@ -181,8 +181,6 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
         "timeout",
         "core_error",
         "cli_missing",
-        "permission_denied",
-        "provider_error",
         "installer_verification_failed",
         "installer_unavailable",
     ];
@@ -190,6 +188,9 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
     // fail to execute or mismatch. An update reads no release host, so only a
     // check ends with `update_check_failed`. For a check,
     // `package_managed_installation` is the reason of a success, not a refusal.
+    // No action ends with `permission_denied` or `provider_error`: the version
+    // probe absorbs a CLI that it cannot run.
+    let unreached = ["permission_denied", "provider_error"];
     let actions: [(&str, &[&str], &[&str]); 2] = [
         ("check", &["update_check_failed"], &["custom_executable"]),
         (
@@ -204,7 +205,9 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
     ];
     for &code in table::UPDATE_ERROR_CODES {
         assert!(
-            shared.contains(&code) || actions.iter().any(|(_, own, _)| own.contains(&code)),
+            shared.contains(&code)
+                || unreached.contains(&code)
+                || actions.iter().any(|(_, own, _)| own.contains(&code)),
             "{code} has no action"
         );
     }
@@ -218,26 +221,37 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
                 // Every member the stages of an action set before they can fail.
                 // The claim is taken before any of them, and an update finds no
                 // usable CLI only before it reads the version it starts from.
-                let members: &[&str] = match (action, code) {
-                    (_, "installer_busy")
-                    | ("update", "cli_missing" | "permission_denied" | "provider_error") => &[],
+                let mut stages: Vec<&[&str]> = vec![match (action, code) {
+                    (_, "installer_busy") | ("update", "cli_missing") => &[],
                     ("check", _) => &["installed", "available_version", "update_available"],
                     _ => &["before", "after", "selected", "remedy"],
-                };
-                let mut result =
-                    json!({"operation_id": "r1", "provider": "codex", "action": action});
-                for &member in members {
-                    result[member] = match member {
-                        "available_version" => json!("1.2.4"),
-                        "update_available" => json!(true),
-                        "remedy" => json!("use_verified_executable"),
-                        _ => artifact.clone(),
-                    };
+                }];
+                // A package-managed check succeeds, so only the caller's stop can
+                // still end it after it names its reason and the manual route.
+                if action == "check" && matches!(code, "cancelled" | "invalid_request") {
+                    stages.push(&["installed", "reason"]);
                 }
-                report_error(&mut result, Provider::Codex, &error);
-                trim_failed(&mut result, error.code);
-                let frame = json!({"type": "finished", "cli_update": result});
-                assert!(validator.is_valid(&frame), "{frame}");
+                for members in stages {
+                    let mut result =
+                        json!({"operation_id": "r1", "provider": "codex", "action": action});
+                    for &member in members {
+                        match member {
+                            "available_version" => result[member] = json!("1.2.4"),
+                            "update_available" => result[member] = json!(true),
+                            "remedy" => result[member] = json!("use_verified_executable"),
+                            "reason" => {
+                                let reason = "package_managed_installation";
+                                result[member] = json!(reason);
+                                offer_manual_route(&mut result, Provider::Codex, reason);
+                            }
+                            _ => result[member] = artifact.clone(),
+                        }
+                    }
+                    report_error(&mut result, Provider::Codex, &error);
+                    trim_failed(&mut result, error.code);
+                    let frame = json!({"type": "finished", "cli_update": result});
+                    assert!(validator.is_valid(&frame), "{frame}");
+                }
             }
         }
     }
