@@ -16,9 +16,11 @@ const FOLLOW_WAIT: Duration = Duration::from_secs(30);
 const HARD_WAIT: Duration = Duration::from_secs(300);
 /// Turns whose `agents_finished` is out and remembered.
 const REPORTED: usize = 1024;
+/// Executions without a place whose records are kept from the app.
+const HIDDEN: usize = 1024;
 
 /// An execution is told apart by its agent and number.
-type Key = (String, u64);
+pub(super) type Key = (String, u64);
 
 struct Execution {
     /// The turn on its events.
@@ -41,9 +43,13 @@ struct Tree {
     waited: Duration,
     idle_since: Option<Instant>,
     last_end: Option<Instant>,
+    /// A turn of the CLI's own runs.
+    answering: bool,
     /// The turn deadline, which holds until the tree is final.
     deadline: Option<Instant>,
     place: Option<OwnedSemaphorePermit>,
+    /// Its turn's tree was final before, so it is not reported again.
+    told: bool,
 }
 
 impl Tree {
@@ -64,7 +70,8 @@ impl Tree {
         let idle = self
             .idle_since
             .map(|since| since + wait.saturating_sub(self.waited));
-        let hard = self.last_end.map(|end| end + HARD_WAIT);
+        // A turn of the CLI's own that runs may be the expected one.
+        let hard = self.last_end.map(|end| end + HARD_WAIT).filter(|_| !self.answering);
         idle.into_iter().chain(hard).min()
     }
 }
@@ -97,6 +104,11 @@ pub(super) struct Trees {
     follow_wait: Duration,
     trees: BTreeMap<u64, Tree>,
     reported: BTreeSet<u64>,
+    /// Turns up to this one may have been reported and forgotten.
+    floor: u64,
+    hidden: BTreeSet<Key>,
+    /// The limit a joined tree breaks, until the driver takes it.
+    broken: Option<String>,
 }
 
 impl Trees {
@@ -107,6 +119,9 @@ impl Trees {
                 .unwrap_or(FOLLOW_WAIT),
             trees: BTreeMap::new(),
             reported: BTreeSet::new(),
+            floor: 0,
+            hidden: BTreeSet::new(),
+            broken: None,
         }
     }
 
@@ -119,6 +134,36 @@ impl Trees {
         self.trees.contains_key(&turn)
     }
 
+    /// Whether the turn had a tree that is final.
+    pub(super) fn is_final(&self, turn: u64) -> bool {
+        !self.has_tree(turn) && (turn <= self.floor || self.reported.contains(&turn))
+    }
+
+    /// Whether the ends of this execution and of its tree have their places.
+    pub(super) fn has_room(&self, turn: u64, room: &Room) -> bool {
+        let tree = self.trees.get(&turn).is_some_and(|tree| tree.place.is_some());
+        room.execution.is_some() && (tree || room.tree.is_some())
+    }
+
+    /// An execution that is not published: nothing about it is shown.
+    pub(super) fn hide(&mut self, data: &Value) {
+        if self.hidden.len() == HIDDEN {
+            self.hidden.pop_first();
+        }
+        self.hidden.insert(key(data));
+    }
+
+    pub(super) fn is_hidden(&self, data: &Value) -> bool {
+        self.hidden.contains(&key(data))
+    }
+
+    /// The turn of a running execution.
+    pub(super) fn turn_of(&self, data: &Value) -> Option<u64> {
+        let key = key(data);
+        let mut trees = self.trees.values();
+        trees.find_map(|tree| Some(tree.running.get(&key)?.turn))
+    }
+
     /// An execution was reported as running. The text of the limit it breaks.
     pub(super) fn started(&mut self, turn: u64, data: Value, room: Room) -> Option<String> {
         let limits = self.limits?;
@@ -129,18 +174,18 @@ impl Trees {
             let known = self.trees.values().find_map(|tree| tree.depths.get(parent));
             known.copied().unwrap_or(1) + 1
         });
+        let told = self.is_final(turn);
         let tree = self.trees.entry(turn).or_insert_with(|| Tree {
             open: room.open,
             shown: true,
             deadline: room.deadline,
             place: room.tree,
+            told,
             ..Tree::default()
         });
         tree.starts += 1;
         tree.depths.insert(key.0.clone(), depth);
-        let no_place = room.execution.is_none() || tree.place.is_none();
-        let broken = sub_agents::broken_limit(limits, running as u64 + 1, tree.starts, depth)
-            .or_else(|| no_place.then(|| sub_agents::NO_PLACE.to_owned()));
+        let broken = sub_agents::broken_limit(limits, running as u64 + 1, tree.starts, depth);
         let execution = Execution { turn, data, place: room.execution };
         tree.running.insert(key, execution);
         broken
@@ -187,9 +232,7 @@ impl Trees {
     /// `ran`, and its agents join the tree of the user turn it follows.
     pub(super) fn followed(&mut self, cli: u64, follows: Option<u64>, ran: Option<Key>) {
         if let Some(ran) = ran {
-            for tree in self.trees.values_mut() {
-                tree.expected.remove(&ran);
-            }
+            self.answered(&ran);
         }
         let Some(follows) = follows.filter(|turn| self.trees.contains_key(turn)) else {
             return;
@@ -204,7 +247,23 @@ impl Trees {
             tree.expected.extend(joined.expected);
             tree.incomplete |= joined.incomplete;
             tree.last_end = tree.last_end.max(joined.last_end);
+            let starts = tree.starts;
+            let limits = self.limits;
+            self.broken = limits.and_then(|limits| sub_agents::broken_limit(limits, 0, starts, 0));
         }
+    }
+
+    /// The end of this execution has its answer: no turn of the CLI's own is
+    /// expected for it.
+    pub(super) fn answered(&mut self, execution: &Key) {
+        for tree in self.trees.values_mut() {
+            tree.expected.remove(execution);
+        }
+    }
+
+    /// The limit that joining two trees broke, once.
+    pub(super) fn take_broken(&mut self) -> Option<String> {
+        self.broken.take()
     }
 
     /// No expected turn comes any more: the CLI's session was left.
@@ -230,12 +289,14 @@ impl Trees {
         }
     }
 
-    /// Run the waits. `idle` is true while no turn runs. True when a turn
-    /// deadline passed with agents still running.
-    pub(super) fn advance(&mut self, now: Instant, idle: bool) -> bool {
+    /// Run the waits. `idle` is true while no turn runs, `answering` while one
+    /// of the CLI's own does. True when a turn deadline passed with agents
+    /// still running.
+    pub(super) fn advance(&mut self, now: Instant, idle: bool, answering: bool) -> bool {
         let mut stop = false;
         self.pause(now);
         for tree in self.trees.values_mut() {
+            tree.answering = answering;
             tree.idle_since = (idle && tree.waits()).then_some(now);
             if tree.follow_by(self.follow_wait).is_some_and(|by| by <= now) {
                 tree.give_up();
@@ -265,6 +326,9 @@ impl Trees {
     pub(super) fn take_final(&mut self, closing: bool) -> Vec<Final> {
         if closing {
             self.give_up();
+        } else if self.broken.is_some() {
+            // The broken limit is said before the end of its tree.
+            return Vec::new();
         }
         let done: Vec<u64> = self
             .trees
@@ -278,11 +342,13 @@ impl Trees {
                 continue;
             };
             // An agent that comes back for a reported turn reports no second time.
-            if !tree.shown || !self.reported.insert(turn) {
+            if !tree.shown || tree.told || !self.reported.insert(turn) {
                 continue;
             }
-            if self.reported.len() > REPORTED {
-                self.reported.pop_first();
+            if self.reported.len() > REPORTED
+                && let Some(forgotten) = self.reported.pop_first()
+            {
+                self.floor = self.floor.max(forgotten);
             }
             finals.push(Final { turn, complete: !tree.incomplete, place: tree.place });
         }

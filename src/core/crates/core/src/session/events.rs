@@ -27,8 +27,11 @@ pub(crate) enum ProviderEvent {
     TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
     RunToolInventory(crate::rules::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
-    /// An agent started in a turn although sub-agents are switched off.
-    UnwantedAgent(u64),
+    /// An agent started although sub-agents are switched off.
+    UnwantedAgent,
+    /// The turn that runs took the end of this execution, by agent and number,
+    /// into a model request: no turn of the CLI's own follows for it.
+    AgentAnswered(String, u64),
     /// What the ledger reports about an execution, on its turn. True when the
     /// CLI will answer for its end in a turn of its own.
     Agent(u64, Value, bool),

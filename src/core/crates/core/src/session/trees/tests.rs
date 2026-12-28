@@ -52,7 +52,7 @@ fn an_expected_turn_of_the_cli_is_waited_for_30_idle_seconds() {
     end(&mut trees, "a", true, now);
     let pass = |trees: &mut Trees, now: &mut Instant, seconds, idle| {
         *now += Duration::from_secs(seconds);
-        trees.advance(*now, idle);
+        trees.advance(*now, idle, false);
     };
     pass(&mut trees, &mut now, 0, true);
     assert!(finals(&mut trees).is_empty());
@@ -74,9 +74,9 @@ fn a_busy_chat_ends_the_wait_after_five_minutes() {
     let (mut trees, now) = (Trees::new(Some(LIMITS)), Instant::now());
     start(&mut trees, 1, "a", false);
     end(&mut trees, "a", true, now);
-    trees.advance(now + Duration::from_secs(299), false);
+    trees.advance(now + Duration::from_secs(299), false, false);
     assert!(finals(&mut trees).is_empty());
-    trees.advance(now + Duration::from_secs(300), false);
+    trees.advance(now + Duration::from_secs(300), false, false);
     assert_eq!(finals(&mut trees), [(1, false)]);
 }
 
@@ -98,9 +98,9 @@ fn the_turn_deadline_holds_until_the_tree_is_final() {
     let room = Room { deadline: Some(now + Duration::from_secs(5)), ..places() };
     trees.started(1, data("a", 1, "running", None), room);
     assert_eq!(trees.deadline(), Some(now + Duration::from_secs(5)));
-    assert!(!trees.advance(now, false));
-    assert!(trees.advance(now + Duration::from_secs(5), false));
-    assert!(!trees.advance(now + Duration::from_secs(6), false), "once");
+    assert!(!trees.advance(now, false, false));
+    assert!(trees.advance(now + Duration::from_secs(5), false, false));
+    assert!(!trees.advance(now + Duration::from_secs(6), false, false), "once");
 }
 
 #[test]
@@ -122,8 +122,9 @@ fn each_limit_names_itself() {
     start(&mut deep, 1, "a", true);
     let over = deep.started(1, data("b", 1, "running", Some("a")), places()).unwrap();
     assert!(over.contains("max_depth=1"), "{over}");
-    let full = deep.started(2, data("z", 1, "running", None), Room { execution: None, ..places() });
-    assert!(full.is_some());
+    assert!(!deep.has_room(2, &Room { execution: None, ..places() }));
+    assert!(!deep.has_room(2, &Room { tree: None, ..places() }));
+    assert!(deep.has_room(1, &Room { tree: None, ..places() }), "its tree has a place");
 }
 
 #[test]
@@ -137,4 +138,28 @@ fn a_session_end_stops_what_runs_and_reports_the_tree_as_incomplete_only_if_wait
     assert_eq!(ends[0].data["state"], "stopped");
     let finals: Vec<_> = trees.take_final(true).iter().map(|tree| (tree.turn, tree.complete)).collect();
     assert_eq!(finals, [(1, false), (2, true)]);
+}
+
+#[test]
+fn a_tree_stays_final_after_its_report_is_forgotten() {
+    let (mut trees, now) = (Trees::new(Some(LIMITS)), Instant::now());
+    let mut reported = 0;
+    for turn in (1..=REPORTED as u64 + 1).chain([1]) {
+        start(&mut trees, turn, "a", false);
+        end(&mut trees, "a", false, now);
+        reported += finals(&mut trees).len();
+    }
+    assert_eq!(reported, REPORTED + 1);
+}
+
+#[test]
+fn a_running_turn_of_the_cli_holds_the_five_minute_bound_back() {
+    let (mut trees, now) = (Trees::new(Some(LIMITS)), Instant::now());
+    start(&mut trees, 1, "a", false);
+    end(&mut trees, "a", true, now);
+    trees.advance(now + Duration::from_secs(400), false, true);
+    assert!(finals(&mut trees).is_empty());
+    assert_eq!(trees.deadline(), None, "no wait that already passed");
+    trees.advance(now + Duration::from_secs(401), false, false);
+    assert_eq!(finals(&mut trees), [(1, false)]);
 }

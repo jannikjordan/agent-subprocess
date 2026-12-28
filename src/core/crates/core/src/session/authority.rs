@@ -114,6 +114,14 @@ struct Agent {
     last: Option<String>,
 }
 
+impl Agent {
+    /// Its open execution was reported as running.
+    fn reported_open(&self) -> bool {
+        let open = self.open.as_ref().and_then(|open| self.runs.get(open));
+        open.is_some_and(|run| run.number > 0)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Call {
     proof: Proof,
@@ -222,7 +230,7 @@ pub(crate) enum Action {
     /// What the app learns about an execution, on the turn it belongs to.
     Update { turn: u64, data: serde_json::Value, follows: bool },
     /// An agent started although sub-agents are switched off.
-    Unwanted { turn: u64 },
+    Unwanted,
 }
 
 #[derive(Clone)]
@@ -357,76 +365,6 @@ impl Ledger {
         self.agents.get_mut(native)?.runs.get_mut(run)
     }
 
-    /// Every bound of what is kept. `keep` is the agent of the current record.
-    fn retain(&mut self, keep: &str) {
-        while self.ended.len() > ENDED_RUNS {
-            if let Some((native, run)) = self.ended.pop_front() {
-                if let Some(agent) = self.agents.get_mut(&native) {
-                    agent.runs.remove(&run);
-                }
-                self.lost = true;
-            }
-        }
-        while self.calls.len() > CALLS {
-            if let Some(oldest) = self.call_order.pop_front() {
-                self.calls.remove(&oldest);
-                self.lost = true;
-            }
-        }
-        if self.codex {
-            self.trim_unnamed();
-        }
-        self.trim_idle(keep);
-    }
-
-    /// The oldest open run of an unnamed Codex thread leaves. Ended runs stay.
-    fn trim_unnamed(&mut self) {
-        let unnamed = |agent: &Agent| agent.names.is_empty() && agent.open.is_some();
-        while self.agents.values().filter(|agent| unnamed(agent)).count() > UNNAMED {
-            let Some(oldest) = self
-                .agents
-                .iter()
-                .filter(|(_, agent)| unnamed(agent))
-                .min_by_key(|(_, agent)| agent.number)
-                .map(|(native, _)| native.clone())
-            else {
-                return;
-            };
-            let Some(agent) = self.agents.get_mut(&oldest) else {
-                return;
-            };
-            let run = agent.open.take().and_then(|open| agent.runs.remove(&open));
-            if run.is_some_and(|run| !run.noticed) {
-                self.due.push(Action::StartNotice);
-            }
-            if agent.runs.is_empty() {
-                self.agents.remove(&oldest);
-            }
-        }
-    }
-
-    /// Drop the longest unused agents without an open run.
-    fn trim_idle(&mut self, keep: &str) {
-        while self.agents.len() > IDLE_AGENTS {
-            let idle = || self.agents.iter().filter(|(_, agent)| agent.open.is_none());
-            if idle().count() <= IDLE_AGENTS {
-                return;
-            }
-            let Some(oldest) = idle()
-                .filter(|(native, _)| *native != keep)
-                .min_by_key(|(_, agent)| agent.used)
-                .map(|(native, _)| native.clone())
-            else {
-                return;
-            };
-            if let Some(agent) = self.agents.remove(&oldest) {
-                self.names -= agent.names.len();
-                self.ended.retain(|(native, _)| *native != oldest);
-            }
-            self.lost = true;
-        }
-    }
-
     fn new_run(&self, state: State, started: Option<Instant>) -> Run {
         Run {
             state,
@@ -489,6 +427,12 @@ impl Ledger {
                 if let Some(old) = agent.runs.get_mut(&replaced) {
                     old.state = State::Replaced;
                 }
+                // Before the end is reported: no card of an ended execution stays.
+                self.end_requests(|request| {
+                    let of = request.agent.as_deref() == Some(native);
+                    let of = of && request.run.as_ref() == Some(&replaced);
+                    of.then_some(End::Refuse { notice: false })
+                });
                 self.report_end(native, &replaced, "stopped");
                 self.ended.push_back((native.to_owned(), replaced));
             }
@@ -551,8 +495,8 @@ impl Ledger {
             .entry(run.to_owned())
             .and_modify(|run| run.state = State::Ended)
             .or_insert(tombstone);
-        self.report_end(native, run, outcome);
         self.ended.push_back((native.to_owned(), run.to_owned()));
+        // Before the end is reported: no card of an ended execution stays.
         self.end_requests(|request| {
             if request.agent.as_deref() != Some(native) {
                 return None;
@@ -564,6 +508,7 @@ impl Ledger {
                 _ => None,
             }
         });
+        self.report_end(native, run, outcome);
         self.retain(native);
     }
 
@@ -1008,6 +953,7 @@ impl Ledger {
 mod order_tests;
 #[cfg(test)]
 mod tests;
+mod bounds;
 mod proof;
 pub(crate) mod reports;
 mod turns;

@@ -3,7 +3,7 @@
 
 use super::*;
 use super::trees::{End, Room};
-use crate::rules::sub_agents::LIMIT_CODE;
+use crate::rules::sub_agents::{LIMIT_CODE, NO_PLACE, STARTED_ANYWAY};
 
 impl<'a> Session<'a> {
     /// A report of the ledger about an execution.
@@ -17,7 +17,10 @@ impl<'a> Session<'a> {
             }
             return self.settle_trees();
         }
-        self.emit("agent_update", Some(turn), data.clone(), SessionCapacity::TurnStart);
+        // A turn whose tree is final gets no second one: the execution belongs
+        // to the turn that runs.
+        let now_running = self.turns().find(|open| open.end.is_none()).map(|open| open.id);
+        let turn = now_running.filter(|_| self.trees.is_final(turn)).unwrap_or(turn);
         let open = self.turns().find(|open| open.id == turn);
         let room = Room {
             open: open.is_some(),
@@ -25,6 +28,12 @@ impl<'a> Session<'a> {
             execution: self.writer.agent_place(),
             tree: (!self.trees.has_tree(turn)).then(|| self.writer.tree_place()).flatten(),
         };
+        // The place comes first: without one, neither start nor end is shown.
+        if !self.trees.has_room(turn, &room) {
+            self.trees.hide(&data);
+            return self.agent_limit(NO_PLACE.to_owned());
+        }
+        self.emit("agent_update", Some(turn), data.clone(), SessionCapacity::TurnStart);
         match self.trees.started(turn, data, room) {
             Some(broken) => self.agent_limit(broken),
             None => Ok(()),
@@ -38,22 +47,30 @@ impl<'a> Session<'a> {
         self.emit("agent_update", Some(end.turn), end.data, capacity);
     }
 
-    /// Stop every turn and agent, and say why: the turns that run fail, and
-    /// with none running a notice does. One stop says it once.
     fn agent_limit(&mut self, broken: String) -> Result<()> {
+        self.stop_agents(Failure::new(LIMIT_CODE, broken))
+    }
+
+    /// The CLI started an agent it was told not to.
+    pub(super) fn unwanted_agent(&mut self) -> Result<()> {
+        self.stop_agents(Failure::unsupported(STARTED_ANYWAY))
+    }
+
+    /// Stop every turn and agent, and say why: the turns that run fail. With
+    /// none the app sees, a broken limit gets a notice. One stop says it once.
+    fn stop_agents(&mut self, failure: Failure) -> Result<()> {
         if self.closing || self.interrupt.is_some() {
             return Ok(());
         }
-        let failure = Failure::new(LIMIT_CODE, broken.clone());
-        let mut failed = false;
+        let mut told = false;
         for turn in self.turn.iter_mut().chain(&mut self.cli).filter(|turn| turn.end.is_none()) {
-            turn.provider_failure = Some(failure.clone());
-            failed = true;
+            turn.provider_failure.get_or_insert_with(|| failure.clone());
+            told |= turn.terminal.is_some();
         }
-        if !failed {
+        if !told && failure.code == LIMIT_CODE {
             // No failed turn says it, so the end of each tree does too.
             self.trees.mark_incomplete();
-            let data = json!({"reason": LIMIT_CODE, "message": broken});
+            let data = json!({"reason": LIMIT_CODE, "message": failure.message});
             self.emit("notice", None, data, SessionCapacity::TurnStart);
         }
         self.interrupt(None)
@@ -61,8 +78,11 @@ impl<'a> Session<'a> {
 
     /// Run the waits of the trees and report those that are final.
     pub(super) fn settle_trees(&mut self) -> Result<()> {
+        if let Some(broken) = self.trees.take_broken() {
+            self.agent_limit(broken)?;
+        }
         let idle = !self.any_turn() && !self.closing;
-        if self.trees.advance(Instant::now(), idle) && !self.closing {
+        if self.trees.advance(Instant::now(), idle, !self.cli.is_empty()) && !self.closing {
             self.interrupt(None)?;
         }
         self.finished_trees(false);

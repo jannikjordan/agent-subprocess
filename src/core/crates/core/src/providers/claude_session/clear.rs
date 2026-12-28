@@ -7,7 +7,6 @@
 //! generation.
 
 use super::*;
-use crate::providers::session_events::agent_update;
 
 /// Sub-agents and their spawning calls kept by name in one generation, and the
 /// retired ones of the whole chat.
@@ -46,6 +45,13 @@ pub(super) struct Cleared {
     retired: HashSet<String>,
     /// This generation had more tasks or calls than are kept by name.
     overflowed: bool,
+    /// The agents of earlier generations that Claude was told to stop.
+    stopping: HashSet<String>,
+}
+
+/// The ID of the request that stops an agent left behind.
+fn stop_id(task: &str) -> String {
+    format!("clear-{task}")
 }
 
 impl Cleared {
@@ -62,6 +68,25 @@ impl Cleared {
     /// The attestation is complete. True when it followed a reset.
     pub(super) fn settled(&mut self) -> bool {
         std::mem::take(&mut self.phase) == Phase::Attesting
+    }
+
+    /// The agent that this frame confirms as stopped: Claude accepted the
+    /// request, or reports the agent's end.
+    fn confirmed(&mut self, frame: &Value) -> Option<String> {
+        let response = &frame["response"];
+        let task = if frame["type"] == "control_response" && response["subtype"] == "success" {
+            let id = response["request_id"].as_str()?;
+            self.stopping.iter().find(|task| stop_id(task) == id)?.clone()
+        } else {
+            let ended = frame["subtype"] == "task_notification"
+                || frame["subtype"] == "task_updated"
+                    && matches!(
+                        frame["patch"]["status"].as_str(),
+                        Some("completed" | "failed" | "killed")
+                    );
+            frame["task_id"].as_str().filter(|_| frame["type"] == "system" && ended)?.to_owned()
+        };
+        self.stopping.remove(&task).then_some(task)
     }
 
     fn is_retired_session(&self, id: Option<&str>) -> bool {
@@ -183,6 +208,11 @@ impl Connection<'_> {
     /// Take a frame that its generation decides about. True when nothing else
     /// may see it now.
     pub(super) async fn observe_clear(&mut self, frame: &mut Value, closing: bool) -> Result<bool> {
+        if let Some(task) = self.cleared.confirmed(frame) {
+            self.events.ledger(|ledger| ledger.stop_confirmed(&task));
+            self.events.send(ProviderEvent::AgentsChanged).await?;
+            return Ok(true);
+        }
         let kind = frame["type"].as_str();
         if kind == Some("conversation_reset") && !closing && !self.failed {
             // Which session follows two resets is not known.
@@ -266,16 +296,19 @@ impl Connection<'_> {
         self.title = None;
         let deadline = control_deadline(hook_label!("claude-attestation"));
         self.attest_by = Some(deadline);
-        // The old agents end here: nothing about them follows the new session.
-        let ended = self.events.ledger(|ledger| {
+        // Nothing of the old agents follows the new session, but Claude lets
+        // them go on: each is stopped, and ends once Claude confirms it.
+        let agents = self.events.ledger(|ledger| {
             ledger.verifying();
-            ledger.process_ended();
-            let ended = ledger.take_reports();
-            ledger.new_generation();
-            ended
+            ledger.new_generation(Instant::now())
         });
         // Held and unshown requests are refused before anything can place them.
         let refused = self.refuse_asked();
+        let mut stopped = Ok(());
+        for task in agents {
+            stopped = stopped.and(self.send(codec::stop_task(&stop_id(&task), &task)));
+            self.cleared.stopping.insert(task);
+        }
         let cli = self.turns.cli_turn();
         self.turns = attribution::Attribution::default();
         // The command's turn goes on: its message stays known.
@@ -287,11 +320,9 @@ impl Connection<'_> {
         }
         // Also when the reset cannot be followed: the app forgets the old ID.
         self.events.send(ProviderEvent::Resetting).await?;
-        for (turn, data, follows) in ended {
-            agent_update(self.events, turn, data, follows).await?;
-        }
         accepted?;
         refused?;
+        stopped?;
         // A reset before any `init` leaves a session nobody claimed yet.
         self.events.claim_left_session(old, deadline).await?;
         self.output.end_calls(self.events).await?;

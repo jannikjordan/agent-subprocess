@@ -19,7 +19,7 @@ from test_native_sessions import (
 from test_session_agents import (
     CHILD, CHILD_TURN, LATE, LATE_TURN, child_spawned, child_turn, claude_input, started, task,
 )
-from test_session_clear import NEW_ID, clear
+from test_session_clear import NEW_ID, clear, confirmed, stop_task
 
 SHOWN = SubAgents()
 # The test's stand-in for the 30 seconds a finished tree waits for a turn of the CLI.
@@ -31,6 +31,11 @@ def read(number, thread=CHILD, **fields):
     info = {"id": thread, "parentThreadId": CODEX_ID, "modelProvider": "openai", **fields}
     return [expected({"method": "thread/read", "id": number, "params": {"threadId": thread, "includeTurns": False}},
                      exact=True), {"send": {"id": number, "result": {"thread": info}}}]
+
+
+# The core may emit what it reads after a result before that turn's end: the fake
+# goes on once `watched` has seen the end.
+TURN_ENDED = {"wait_for_file": "turn-ended", "timeout_ms": 30_000}
 
 
 def stopped(agent="task-1", run="run-1"):
@@ -167,7 +172,8 @@ class SubAgentViewTest(sessions.NativeSessionCase):
     async def test_claude_clear_ends_the_old_agents_before_the_new_session(self):
         script = self.claude(
             *started(), *second(), native("claude.result"),
-            *clear(before=[said("old", "task-1"), said("older", "task-2", "toolu-2")]),
+            *clear(before=[stop_task("task-1"), stop_task("task-2"), confirmed("task-1"), confirmed("task-2"),
+                           said("old", "task-1"), said("older", "task-2", "toolu-2")]),
         )
         async with self.client("claude", script) as client:
             async with await self.open(client, "claude", sub_agents=SHOWN) as session:
@@ -318,6 +324,8 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                 await self.accepted(session.send("First"))
                 async for event in events:
                     seen.append(event)
+                    if isinstance(event, TurnFinished):
+                        (self.root / "turn-ended").touch()  # beside the scenario, where the fake looks
                     if isinstance(event, (until, SessionFinished)):
                         break
                 await self.accepted(session.close())
@@ -343,7 +351,7 @@ class SubAgentViewTest(sessions.NativeSessionCase):
 
     @needs_debug_core
     async def test_an_expected_turn_of_the_cli_that_never_comes_leaves_the_tree_incomplete(self):
-        script = self.claude(*started(), native("claude.result"), done())
+        script = self.claude(*started(), native("claude.result"), TURN_ENDED, done())
         events = await self.watched(script, until=AgentsFinished, hooks=SHORT_WAIT)
         self.assertEqual(self.ends(events), ["TurnFinished", "completed", "finished False", "SessionFinished"])
 
@@ -368,7 +376,7 @@ class SubAgentViewTest(sessions.NativeSessionCase):
     @needs_debug_core
     async def test_a_limit_without_an_open_turn_stops_the_tree_with_one_notice(self):
         script = self.claude(
-            *started(), native("claude.result"), *second(), *stop_request("stop-task-1"),
+            *started(), native("claude.result"), TURN_ENDED, *second(), *stop_request("stop-task-1"),
             stopped(), stopped("task-2", "run-2"),
         )
         events = await self.watched(script, until=AgentsFinished, sub_agents=SubAgents(max_starts=1))
@@ -427,6 +435,8 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                    {"exit": 1}]
         script = self.codex_script()
         script["session"]["script"] = refusal
+        # Only a Codex that was given the setting refuses it.
+        script["session"]["select_argv"] = {"contains": ["agents.max_concurrent_threads_per_session=3"]}
         async with self.client("codex", script) as client:
             async with await self.open(client, "codex", sub_agents=SHOWN) as session:
                 async for event in session.events():

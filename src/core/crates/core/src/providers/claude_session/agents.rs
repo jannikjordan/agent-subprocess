@@ -4,7 +4,7 @@
 
 use super::checked::{Checked, Kind};
 use super::*;
-use crate::providers::session_events::{Voice, agent_update};
+use crate::providers::session_events::{Voice, agent_outcome, agent_update};
 use crate::session::authority::reports::Card;
 use crate::session::authority::{Action, Origin};
 
@@ -26,15 +26,6 @@ fn card(frame: &Checked) -> Card {
         parent: text("parent_task_id"),
         background: frame["is_backgrounded"] != false,
         ..Card::default()
-    }
-}
-
-/// The state of an ended task.
-fn outcome(status: &Value) -> &'static str {
-    match status.as_str() {
-        Some("completed") => "completed",
-        Some("failed") => "failed",
-        _ => "stopped",
     }
 }
 
@@ -101,7 +92,7 @@ impl Connection<'_> {
         let Some(native) = frame["agent_id"].as_str() else {
             return Ok(());
         };
-        let Some(speaker) = self.events.ledger(|ledger| ledger.speaker(native)) else {
+        let Some(speaker) = self.events.ledger(|ledger| ledger.speaker(native, None)) else {
             return Ok(());
         };
         if frame["type"] == "assistant" && frame["message"]["model"] != "<synthetic>" {
@@ -109,7 +100,7 @@ impl Connection<'_> {
             let text = text.as_ref().map(|text| (text.text.as_str(), text.truncated));
             let model = frame["message"]["model"].as_str();
             self.events
-                .ledger(|ledger| ledger.message(native, model, text));
+                .ledger(|ledger| ledger.message(native, None, model, text));
         }
         let from = Voice {
             turn: speaker.turn,
@@ -127,17 +118,21 @@ impl Connection<'_> {
         let call = frame["tool_use_id"].as_str();
         let outcome = match frame["subtype"].as_str() {
             Some("task_started") if frame["task_type"] == "local_agent" => None,
-            Some("task_notification") => Some(outcome(&frame["status"])),
+            Some("task_notification") => Some(agent_outcome(&frame["status"])),
             Some("task_updated")
                 if matches!(
                     frame["patch"]["status"].as_str(),
                     Some("completed" | "failed" | "killed")
                 ) =>
             {
-                Some(outcome(&frame["patch"]["status"]))
+                Some(agent_outcome(&frame["patch"]["status"]))
             }
             _ => return Ok(()),
         };
+        let running = self.open_turn().is_some() || self.turns.cli_turn().is_some();
+        if running && matches!(outcome, Some("completed" | "failed")) {
+            self.turns.ended_inside(run);
+        }
         self.events.ledger(|ledger| {
             if let Some(outcome) = outcome {
                 ledger.ended_as(task, run, outcome);
@@ -147,6 +142,20 @@ impl Connection<'_> {
             }
         });
         Ok(self.events.send(ProviderEvent::AgentsChanged).await?)
+    }
+
+    /// Tell the driver of each background end that this record shows the
+    /// running turn took into a model request.
+    pub(super) async fn observe_answers(&mut self, frame: &Checked) -> Result<()> {
+        if !frame.own() || !self.tracks_agents() {
+            return Ok(());
+        }
+        for run in self.turns.answered_by(frame) {
+            if let Some((agent, execution)) = self.events.ledger(|l| l.execution_by_run(&run)) {
+                self.events.send(ProviderEvent::AgentAnswered(agent, execution)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Do what is due: show, refuse or withdraw requests and interrupt stopped
@@ -222,9 +231,7 @@ impl Connection<'_> {
                 Action::Update { turn, data, follows } => {
                     agent_update(self.events, turn, data, follows).await?
                 }
-                Action::Unwanted { turn } => {
-                    self.events.send(ProviderEvent::UnwantedAgent(turn)).await?
-                }
+                Action::Unwanted => self.events.send(ProviderEvent::UnwantedAgent).await?,
             }
         }
         if self.verification.is_none()

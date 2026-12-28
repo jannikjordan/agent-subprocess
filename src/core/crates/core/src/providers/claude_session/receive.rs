@@ -21,6 +21,8 @@ impl<'a> Connection<'a> {
         let Some(frame) = self.admit(frame, closing).await? else {
             return self.finish_turn().await;
         };
+        // In the order of arrival: a held frame is acted on later.
+        self.observe_answers(&frame).await?;
         if self.settings.configured.is_some() {
             if let Some(usage) = configured::UsageAuthority::new(
                 self.attested, self.native_id.as_deref(), self.events,

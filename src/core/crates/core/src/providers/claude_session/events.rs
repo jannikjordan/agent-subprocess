@@ -113,7 +113,12 @@ impl Events {
         let from = from.into();
         // A child's text is shown only with its agent's name on it.
         let speaks = answers && (!frame.child() || from.agent.is_some());
-        let matches_prompt = codec::prompt_match(frame, prompt_id);
+        // A child's record is identified by its agent, not by a message.
+        let matches_prompt = if from.agent.is_some() {
+            None
+        } else {
+            codec::prompt_match(frame, prompt_id)
+        };
         // Of another message, only a result of an earlier turn's own call counts.
         let other = matches_prompt == Some(false);
         if other && frame["type"] != "user" {
@@ -271,6 +276,9 @@ impl Events {
             return Ok(());
         }
         let call = calls.remove(id).expect("matched call");
+        // The call's own turn and execution, whatever the result's record says.
+        let current = from.turn;
+        let from = Voice { turn: call.turn, agent: call.agent.as_ref() };
         let failed =
             block["is_error"] == true || (call.name == "Bash" && structured["interrupted"] == true);
         let mut data = call.event(id, if failed { "failed" } else { "completed" });
@@ -317,7 +325,7 @@ impl Events {
         if from.agent.is_some() {
             emit(events, from, "tool_call", data).await?;
         } else {
-            events.send(call.update(from.turn, "tool_call", data)).await?;
+            events.send(call.update(current, "tool_call", data)).await?;
         }
         if !failed && parent.is_none() {
             if from.agent.is_some() {
@@ -334,7 +342,7 @@ impl Events {
                 {
                     data["truncated"] = json!(true);
                 }
-                events.send(call.update(from.turn, "plan", data)).await?;
+                events.send(call.update(current, "plan", data)).await?;
             } else if self.task_result(&call.name, structured) {
                 let mut data = plan(
                     self.tasks
@@ -344,7 +352,7 @@ impl Events {
                 if !self.task_snapshot_complete {
                     data["truncated"] = json!(true);
                 }
-                events.send(call.update(from.turn, "plan", data)).await?;
+                events.send(call.update(current, "plan", data)).await?;
             }
         }
         Ok(())

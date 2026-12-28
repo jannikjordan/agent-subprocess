@@ -80,8 +80,17 @@ impl Ledger {
 
     /// A complete message of an execution: its model, and the text that is its
     /// result if nothing follows it.
-    pub(crate) fn message(&mut self, native: &str, model: Option<&str>, text: Option<(&str, bool)>) {
-        let Some(agent) = self.agents.get_mut(native) else {
+    /// `run` names the execution of the message, where the CLI does: a late
+    /// one of an earlier execution is no result of the current one.
+    pub(crate) fn message(
+        &mut self,
+        native: &str,
+        run: Option<&str>,
+        model: Option<&str>,
+        text: Option<(&str, bool)>,
+    ) {
+        let current = |agent: &&mut Agent| run.is_none_or(|run| agent.open.as_deref() == Some(run));
+        let Some(agent) = self.agents.get_mut(native).filter(current) else {
             return;
         };
         set(&mut agent.card.model, model.map(str::to_owned));
@@ -92,14 +101,15 @@ impl Ledger {
         }
     }
 
-    /// Whose execution a record of this agent belongs to: the open one, else
-    /// the last reported one. None for an agent the app does not know.
-    pub(crate) fn speaker(&self, native: &str) -> Option<Speaker> {
+    /// Whose execution a record of this agent belongs to: the one it names,
+    /// else the open one, else the last reported one. None for an execution the
+    /// app does not know.
+    pub(crate) fn speaker(&self, native: &str, run: Option<&str>) -> Option<Speaker> {
         if !self.shows_agents() {
             return None;
         }
         let agent = self.agents.get(native)?;
-        let id = agent.open.as_ref().or(agent.last.as_ref())?;
+        let id = run.or(agent.open.as_deref()).or(agent.last.as_deref())?;
         let run = agent.runs.get(id)?;
         (run.number > 0).then(|| Speaker {
             agent_id: self.public_id(native).expect("a known agent"),
@@ -140,7 +150,7 @@ impl Ledger {
         if self.shows_agents() {
             self.push_report(native, &id, "running");
         } else {
-            self.due.push(Action::Unwanted { turn });
+            self.due.push(Action::Unwanted);
         }
     }
 
@@ -188,18 +198,5 @@ impl Ledger {
             let number = agent.runs.get(run)?.number;
             (number > 0).then(|| (self.public_id(native).expect("a known agent"), number.into()))
         })
-    }
-
-    /// The reports that are due, taken ahead of a sweep.
-    pub(crate) fn take_reports(&mut self) -> Vec<(u64, Value, bool)> {
-        let mut reports = Vec::new();
-        self.due.retain(|action| match action {
-            Action::Update { turn, data, follows } => {
-                reports.push((*turn, data.clone(), *follows));
-                false
-            }
-            _ => true,
-        });
-        reports
     }
 }

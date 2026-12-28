@@ -159,6 +159,15 @@ impl From<u64> for Voice<'_> {
     }
 }
 
+/// The state of an ended execution, from the status the CLI gives it.
+pub(super) fn agent_outcome(status: &Value) -> &'static str {
+    match status.as_str() {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        _ => "stopped",
+    }
+}
+
 /// Send an event of the main agent's turn, or of a child execution, which may
 /// come after that turn. Boxed: the channel's future is large, and every
 /// emitting frame would hold it on its stack.

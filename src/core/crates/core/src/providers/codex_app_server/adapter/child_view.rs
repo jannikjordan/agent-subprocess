@@ -38,15 +38,6 @@ pub(super) fn card(item: &Value, sender: &Sender) -> Card {
     }
 }
 
-/// The state of a child's ended turn.
-pub(super) fn outcome(status: &Value) -> &'static str {
-    match status.as_str() {
-        Some("completed") => "completed",
-        Some("failed") => "failed",
-        _ => "stopped",
-    }
-}
-
 /// The threads a spawn or follow-up record of a parent thread names.
 fn spawned(item: &Value) -> Vec<String> {
     let activity = (item["type"] == "subAgentActivity"
@@ -132,7 +123,7 @@ impl Connection<'_> {
     /// Ask once what the CLI says about a child that the app is shown: its
     /// parent and its model provider.
     pub(super) fn read_child(&mut self, thread: &str) -> Result<()> {
-        let shown = self.events.ledger(|ledger| ledger.speaker(thread)).is_some();
+        let shown = self.events.ledger(|ledger| ledger.speaker(thread, None)).is_some();
         if !shown || self.agents.read.len() == CHILD_READS || !self.agents.read.insert(thread.to_owned()) {
             return Ok(());
         }
@@ -168,7 +159,7 @@ impl Connection<'_> {
         let Some(execution) = params["turnId"].as_str() else {
             return Ok(());
         };
-        let speaker = self.events.ledger(|ledger| ledger.speaker(thread));
+        let speaker = self.events.ledger(|ledger| ledger.speaker(thread, Some(execution)));
         let Some(speaker) = speaker else {
             return Ok(());
         };
@@ -176,7 +167,7 @@ impl Connection<'_> {
         if method == "item/completed" && item["type"] == "agentMessage" {
             let text = item["text"].as_str().map(|text| (text, false));
             self.events
-                .ledger(|ledger| ledger.message(thread, None, text));
+                .ledger(|ledger| ledger.message(thread, Some(execution), None, text));
         }
         let mut output = self.agents.take_output(thread, execution);
         let others: usize = self.agents.output.iter().map(|(_, output)| output.kept()).sum();

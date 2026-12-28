@@ -173,7 +173,7 @@ impl<'a> Session<'a> {
             }
             event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
             | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
-            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent(_) | ProviderEvent::Agent(..)) => self.turn_event(event)?,
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent | ProviderEvent::Agent(..) | ProviderEvent::AgentAnswered(..)) => self.turn_event(event)?,
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -215,6 +215,13 @@ impl<'a> Session<'a> {
     /// An update of a turn that may have ended. Usage is optional at the end of
     /// a session; the end of a tool call is not.
     fn late_event(&mut self, id: u64, kind: &str, data: Value) -> Result<()> {
+        // An execution without a place is not shown, and a shown one may have
+        // moved to a later turn.
+        let child = data["agent_id"].is_string();
+        if child && self.trees.is_hidden(&data) {
+            return Ok(());
+        }
+        let id = child.then(|| self.trees.turn_of(&data)).flatten().unwrap_or(id);
         let optional = kind == "usage";
         if !(optional && self.closing)
             && !self.emit(kind, Some(id), data, SessionCapacity::Event)
@@ -261,7 +268,8 @@ impl<'a> Session<'a> {
     /// What the adapter reports about the start and end of a turn.
     fn turn_event(&mut self, event: ProviderEvent) -> Result<()> {
         match event {
-            ProviderEvent::UnwantedAgent(turn) => return self.unwanted_agent(turn),
+            ProviderEvent::UnwantedAgent => return self.unwanted_agent(),
+            ProviderEvent::AgentAnswered(agent, execution) => self.trees.answered(&(agent, execution)),
             ProviderEvent::Agent(turn, data, follows) => return self.agent_event(turn, data, follows),
             ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
             ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
@@ -278,16 +286,6 @@ impl<'a> Session<'a> {
             _ => unreachable!("only turn events come here"),
         }
         Ok(())
-    }
-
-    /// The CLI started an agent it was told not to: the turn ends, and its
-    /// failure says why.
-    fn unwanted_agent(&mut self, id: u64) -> Result<()> {
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
-            let failure = Failure::unsupported(crate::rules::sub_agents::STARTED_ANYWAY);
-            turn.provider_failure.get_or_insert(failure);
-        }
-        self.interrupt(None)
     }
 
     fn note_turn_failure(&mut self, id: u64, failure: Failure) {

@@ -4,9 +4,9 @@
 //! the ledger asks for. Configured runs have no sub-agents.
 
 use super::*;
-use super::child_view::{SHOWN, outcome};
+use super::child_view::SHOWN;
 use crate::providers::codex_app_server::events::TurnEvents;
-use crate::providers::session_events::agent_update;
+use crate::providers::session_events::{agent_outcome, agent_update};
 use crate::session::authority::{Action, Asker, Origin};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio::sync::oneshot;
@@ -170,7 +170,7 @@ impl Connection<'_> {
             }
             "turn/completed" => {
                 let execution = turn_id(&params)?;
-                let outcome = outcome(&params["turn"]["status"]);
+                let outcome = agent_outcome(&params["turn"]["status"]);
                 self.events
                     .ledger(|ledger| ledger.ended_as(&thread, execution, outcome));
                 self.agents.take_patches(&thread, execution);
@@ -371,9 +371,7 @@ impl Connection<'_> {
                 Action::Update { turn, data, follows } => {
                     agent_update(self.events, turn, data, follows).await?
                 }
-                Action::Unwanted { turn } => {
-                    self.events.send(ProviderEvent::UnwantedAgent(turn)).await?
-                }
+                Action::Unwanted => self.events.send(ProviderEvent::UnwantedAgent).await?,
             }
         }
         Ok(())
