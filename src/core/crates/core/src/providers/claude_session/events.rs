@@ -32,11 +32,21 @@ pub(super) struct Events {
 struct Call {
     /// The turn that published the start.
     turn: u64,
+    /// The message of that turn; empty for a turn of the CLI's own.
+    prompt: String,
     name: String,
     parent: Option<String>,
 }
 
 impl Call {
+    /// An update of the call's own turn, which may have ended before `current`.
+    fn update(&self, current: u64, kind: &'static str, data: Value) -> ProviderEvent {
+        if self.turn == current {
+            return ProviderEvent::Event(current, kind.to_owned(), data);
+        }
+        ProviderEvent::Late(self.turn, kind, data)
+    }
+
     fn event(&self, id: &str, status: &str) -> Value {
         let category = match self.name.as_str() {
             "Read" => "read",
@@ -96,7 +106,9 @@ impl Events {
         answers: bool,
     ) -> Result<bool> {
         let matches_prompt = codec::prompt_match(frame, prompt_id);
-        if matches_prompt == Some(false) {
+        // Of another message, only a result of an earlier turn's own call counts.
+        let other = matches_prompt == Some(false);
+        if other && frame["type"] != "user" {
             return Ok(false);
         }
         let mut answered = false;
@@ -142,7 +154,7 @@ impl Events {
                     if let Ok(id) = codec::id(&block["id"])
                         && self.new_tool_frame(frame_id, id, matches_prompt)
                     {
-                        self.start_call(events, turn, parent, id, block).await?;
+                        self.start_call(events, (turn, prompt_id), parent, id, block).await?;
                     }
                 }
             }
@@ -157,7 +169,10 @@ impl Events {
                 };
                 for block in results {
                     if let Ok(id) = codec::id(&block["tool_use_id"])
-                        && self.new_tool_frame(frame_id, id, matches_prompt)
+                        && (!other || self.earlier.get(id).is_some_and(|call| {
+                            codec::prompt_match(frame, &call.prompt) == Some(true)
+                        }))
+                        && self.new_tool_frame(frame_id, id, matches_prompt.map(|_| true))
                     {
                         self.complete_call(events, turn, parent, id, block, structured)
                             .await?;
@@ -186,7 +201,7 @@ impl Events {
     async fn start_call(
         &mut self,
         events: &ProviderEvents,
-        turn: u64,
+        (turn, prompt): (u64, &str),
         parent: Option<&str>,
         id: &str,
         block: &Value,
@@ -202,6 +217,7 @@ impl Events {
         }
         let call = Call {
             turn,
+            prompt: prompt.to_owned(),
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
         };
@@ -287,11 +303,7 @@ impl Events {
         {
             data["truncated"] = json!(true);
         }
-        if call.turn == turn {
-            emit(events, turn, "tool_call", data).await?;
-        } else {
-            events.send(ProviderEvent::Late(call.turn, "tool_call", data)).await?;
-        }
+        events.send(call.update(turn, "tool_call", data)).await?;
         if !failed && parent.is_none() {
             if call.name == "TodoWrite"
                 && let Some(todos) = structured["newTodos"].as_array()
@@ -305,7 +317,7 @@ impl Events {
                 {
                     data["truncated"] = json!(true);
                 }
-                emit(events, turn, "plan", data).await?;
+                events.send(call.update(turn, "plan", data)).await?;
             } else if self.task_result(&call.name, structured) {
                 let mut data = plan(
                     self.tasks
@@ -315,7 +327,7 @@ impl Events {
                 if !self.task_snapshot_complete {
                     data["truncated"] = json!(true);
                 }
-                emit(events, turn, "plan", data).await?;
+                events.send(call.update(turn, "plan", data)).await?;
             }
         }
         Ok(())
@@ -518,42 +530,4 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn ends_of_a_reset_say_when_calls_went_untracked() {
-        let (events, mut received) = ProviderEvents::for_test();
-        let mut output = Events::default();
-        for number in 0..=CALLS {
-            let block = json!({"id":format!("c{number}"), "name":"Read"});
-            let id = format!("c{number}");
-            output.start_call(&events, 1, None, &id, &block).await.unwrap();
-            received.try_recv().unwrap();
-        }
-        output.end_calls(&events).await.unwrap();
-        let Ok(ProviderEvent::Late(1, "tool_call", data)) = received.try_recv() else {
-            panic!("an end of the first turn")
-        };
-        assert_eq!(data["truncated"], true);
-    }
-
-    #[tokio::test]
-    async fn a_call_of_an_earlier_turn_ends_in_its_own_turn_and_only_once() {
-        let (events, mut received) = ProviderEvents::for_test();
-        let mut output = Events::default();
-        let block = json!({"id":"old", "name":"Read"});
-        output.start_call(&events, 1, None, "old", &block).await.unwrap();
-        received.try_recv().unwrap();
-        output.start_turn();
-        let done = json!({"tool_use_id":"old", "content":"read"});
-        output.complete_call(&events, 2, None, "old", &done, &Value::Null).await.unwrap();
-        let Ok(ProviderEvent::Late(1, "tool_call", data)) = received.try_recv() else {
-            panic!("the end of the first turn's call")
-        };
-        assert_eq!(data["status"], "completed");
-        output.end_calls(&events).await.unwrap();
-        assert!(received.try_recv().is_err());
-    }
-
-}
+mod tests;
