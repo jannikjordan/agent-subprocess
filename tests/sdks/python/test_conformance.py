@@ -44,7 +44,6 @@ from agent_subprocess import (
     SessionError, SessionFailure,
 )
 from agent_subprocess import _client, _protocol_tables
-from agent_subprocess import _protocol_tables
 from agent_subprocess._codec import (
     exact_payload as _exact_payload,
     fields as _fields,
