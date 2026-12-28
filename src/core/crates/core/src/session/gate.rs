@@ -219,3 +219,67 @@ impl Replaced {
         self.0.release_before(current)
     }
 }
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use crate::system::platform::TemporaryDirectory;
+    use crate::system::process::{StopReason, stop_channel};
+
+    const ID: [&str; 3] = [
+        "00000000-0000-4000-8000-00000000000a",
+        "00000000-0000-4000-8000-00000000000b",
+        "00000000-0000-4000-8000-00000000000c",
+    ];
+
+    fn writer(root: &TemporaryDirectory) -> WriterClaim {
+        let path = crate::system::platform::resolve(root.path()).unwrap();
+        let store = Store::new(Provider::Claude, Some(path.clone())).with_fixture_namespace(path);
+        WriterClaim::new(store, None)
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + CONTROL_TIMEOUT
+    }
+
+    /// Whether another writer can claim `id` now.
+    async fn free(root: &TemporaryDirectory, id: &str) -> bool {
+        let (_signal, stop) = stop_channel();
+        let other = writer(root);
+        let free = other.confirm(Some(id), &stop, Some(soon())).await.is_ok();
+        other.release().unwrap();
+        free
+    }
+
+    #[tokio::test]
+    async fn a_claim_cancelled_while_it_is_taken_stays_until_the_cleanup() {
+        let root = TemporaryDirectory::for_test();
+        let claims = writer(&root);
+        let (cancel, stop) = stop_channel();
+        let held = Arc::clone(&claims.held);
+        let taken = claims.store.claim_into(ID[0], &stop, soon(), move |claim| {
+            held.lock().unwrap().push(claim);
+            cancel.request(StopReason::Cancel);
+        });
+        assert!(taken.await.is_err());
+        assert!(!free(&root, ID[0]).await);
+        claims.release().unwrap();
+        assert!(free(&root, ID[0]).await);
+    }
+
+    #[tokio::test]
+    async fn a_published_identity_releases_only_the_claims_before_its_own() {
+        let root = TemporaryDirectory::for_test();
+        let claims = writer(&root);
+        let (_signal, stop) = stop_channel();
+        // A first message `/clear`: the session that is left was never claimed.
+        claims.claim_left(ID[0], &stop, soon()).await.unwrap();
+        claims.switch(ID[1], &stop, soon()).await.unwrap();
+        claims.switch(ID[2], &stop, soon()).await.unwrap();
+        claims.release_before(Some(ID[1])).unwrap();
+        assert!(free(&root, ID[0]).await);
+        assert!(!free(&root, ID[1]).await && !free(&root, ID[2]).await);
+        claims.release().unwrap();
+        assert!(free(&root, ID[2]).await);
+    }
+}
