@@ -1257,7 +1257,8 @@ mod claude_configured {
 
     #[tokio::test]
     async fn configured_claude_refused_command_is_no_answer() {
-        let (case, request, fixture) = setup(None, None);
+        let (case, mut request, fixture) = setup(None, None);
+        request.prompt = "/compact".into();
         edit(&case, |v| {
             let steps = v["session"]["script"].as_array_mut().unwrap();
             steps[4] = json!({"send":{"$template":"claude.command_refused","session_id":ID}});

@@ -378,8 +378,9 @@ impl HeldTurn {
             }
             self.initialized = true;
         }
-        let session = self.session.as_str();
-        if value.as_object().is_some_and(|record| refused_command(record, session).is_some()) {
+        if value.as_object().is_some_and(|record| {
+            refused_command(record, self.session.as_str(), self.initialized, false).is_some()
+        }) {
             self.command_refused = true;
         }
         if value["type"] != "result" {
@@ -437,6 +438,7 @@ pub(crate) mod native {
 mod tests {
     use super::native::{MODEL, SESSION, init, lifecycle, ready, replay, result};
     use super::*;
+    use crate::providers::Decoder;
     use crate::run::image_input::{TEST_ACCEPTANCE_LIMIT, within_acceptance};
     use crate::system::process::{Invocation, RecordMode, run_child, start_test_spawner, stop_channel};
     use std::path::PathBuf;
@@ -502,6 +504,7 @@ mod tests {
         media: &[Media],
         prompt: &str,
         admission: Option<Failure>,
+        mut decoder: Option<&mut Decoder>,
     ) -> (Result<(), String>, bool, Vec<String>) {
         start_test_spawner();
         let root = crate::system::platform::TemporaryDirectory::new().unwrap();
@@ -529,6 +532,9 @@ mod tests {
                 |record| {
                     let value: Value = serde_json::from_slice(record).unwrap();
                     decoded.push(value["type"].as_str().unwrap().to_owned());
+                    if let Some(decoder) = decoder.as_deref_mut() {
+                        decoder.decode(record)?;
+                    }
                     Ok(Reply::Nothing)
                 },
             )
@@ -561,7 +567,7 @@ mod tests {
 
     async fn witness(script: Vec<Value>, admission: Option<Failure>) -> (Result<(), String>, bool, Vec<String>) {
         let images = DATA.map(|data| Image { data: data.to_owned() });
-        drive(script, &images, &MEDIA, PROMPT, admission).await
+        drive(script, &images, &MEDIA, PROMPT, admission, None).await
     }
 
     fn refused(code: &str, released: bool) -> (Result<(), String>, bool, Vec<String>) {
@@ -578,9 +584,26 @@ mod tests {
             result(json!(TRIGGER_ID), 0, "Synthetic refusal."),
         ]);
         script.push(json!({"expect_eof":true}));
-        let (outcome, released, decoded) = witness(script, None).await;
+        let images = DATA.map(|data| Image { data: data.to_owned() });
+        let mut decoder = Decoder::new(crate::providers::Provider::Claude, Permission::PromptOnly);
+        let (outcome, released, decoded) =
+            drive(script, &images, &MEDIA, PROMPT, None, Some(&mut decoder)).await;
         assert_eq!((outcome, released), (Ok(()), true));
         assert_eq!(decoded, ["command_lifecycle", "system", "assistant", "result"]);
+        assert_eq!(decoder.error.unwrap().code, "invalid_request");
+        assert!(decoder.text.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_the_turns_init_relaxes_no_result_check() {
+        let script = turn([
+            lifecycle(json!(HELD_ID), "completed"),
+            json!({"$template":"claude.command_refused", "session_id":SESSION}),
+            init(),
+            result(json!(TRIGGER_ID), 0, "Synthetic refusal."),
+        ]);
+        let (outcome, _, _) = witness(script, None).await;
+        assert_eq!(outcome, Err("protocol_error".to_owned()));
     }
 
     #[tokio::test]
@@ -738,7 +761,7 @@ mod tests {
             replay(json!(TRIGGER_ID), json!([{"type":"text","text":long}])),
             result(json!(TRIGGER_ID), 1, "Synthetic answer."),
         ]));
-        let (outcome, released, _) = drive(script, &images, &media, &long, None).await;
+        let (outcome, released, _) = drive(script, &images, &media, &long, None, None).await;
         assert_eq!((outcome, released), (Ok(()), true));
     }
 }

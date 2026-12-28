@@ -226,7 +226,7 @@ impl Decoder {
     /// Preserve pending prose when the runner stops processing native records.
     pub(crate) fn interrupt_reports(&mut self) -> Vec<ReportOutput> {
         match &mut self.reports {
-            Some(ReportAdapter::Claude(claude)) => claude.interrupt(),
+            Some(ReportAdapter::Claude(claude)) if !self.refused => claude.interrupt(),
             _ => Vec::new(),
         }
     }
@@ -293,7 +293,9 @@ impl Decoder {
             Provider::Claude => &CLAUDE_EVENT,
         };
         let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
-            (false, _) => &[],
+            // Always read, so that a replayed or nested record is never the run's own.
+            (false, Provider::Claude) => &[("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf)],
+            (false, Provider::Codex) => &[],
             (true, Provider::Codex) if self.codex_authority.is_none() =>
                 &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],
             (true, Provider::Codex) => &[],
@@ -328,23 +330,27 @@ impl Decoder {
             ));
         }
         if self.provider == Provider::Claude && kind == "assistant" {
-            self.note_refused_command(text);
+            self.note_refused_command(&event);
         }
         let attributed = self.provider != Provider::Claude
-            || !(self.output_schema || self.reports.is_some())
+            || !(self.output_schema || self.reports.is_some() || self.refused)
             || self.is_own_record(&event);
         let decoded = match self.provider {
             Provider::Codex => self.codex(&kind, &event),
             Provider::Claude => self.claude(&kind, &event, attributed),
         }?;
+        let decoded = if self.reports.is_some() && attributed {
+            self.report_event(&kind, &event, decoded, remaining)?
+        } else {
+            if self.capped_answer.is_some() {
+                self.capped_claude_answer(&kind, &event, remaining)?;
+            }
+            decoded
+        };
+        // A refused turn keeps every check but publishes no answer.
         if self.refused {
+            self.report_record = ReportRecord::default();
             return Ok(None);
-        }
-        if self.reports.is_some() && attributed {
-            return self.report_event(&kind, &event, decoded, remaining);
-        }
-        if self.capped_answer.is_some() {
-            self.capped_claude_answer(&kind, &event, remaining)?;
         }
         Ok(decoded)
     }

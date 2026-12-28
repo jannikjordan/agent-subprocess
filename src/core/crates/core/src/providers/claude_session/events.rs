@@ -68,6 +68,7 @@ impl Events {
         turn: u64,
         prompt_id: &str,
         frame: &Value,
+        answers: bool,
     ) -> Result<()> {
         let matches_prompt = codec::prompt_match(frame, prompt_id);
         if matches_prompt == Some(false) || frame["isReplay"] == true {
@@ -84,7 +85,7 @@ impl Events {
         };
         let content = frame["message"]["content"].as_array();
         match (frame["type"].as_str(), content) {
-            (Some("stream_event"), _) if parent.is_none() => {
+            (Some("stream_event"), _) if answers && parent.is_none() => {
                 let event = &frame["event"];
                 if event["type"] == "content_block_delta"
                     && event["delta"]["type"] == "text_delta"
@@ -94,7 +95,8 @@ impl Events {
                 }
             }
             (Some("assistant"), Some(blocks)) => {
-                if parent.is_none()
+                if answers
+                    && parent.is_none()
                     && frame["message"]["model"] != "<synthetic>"
                     && let Some(text) = assistant_text(frame)
                 {

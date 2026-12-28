@@ -89,7 +89,7 @@ Keep one `events()` iterator until `SessionFinished`, which carries the terminal
 To stop a turn, call `interrupt()` and wait for its outcome.
 Follow-up messages during a turn return `turn_active`.
 
-⚠️ Claude runs commands from text that starts with `/`, so send only trusted input.
+⚠️ In a `user_cli` chat Claude runs commands from text that starts with `/`, so send only trusted input.
 `/clear` ends the chat today. See [text that starts with "/"](../reference/claude.md#text-that-starts-with-).
 
 ### Render updates

@@ -98,9 +98,10 @@ pub(super) const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("errors", Shape::Array(&Shape::Leaf)),
     ("usage", USAGE_SHAPE),
     ("event", CLAUDE_PARTIAL),
+    ("local_command_outcome", Shape::Object(&[("kind", Shape::Leaf)])),
     (
         "message",
-        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+        Shape::Object(&[("model", Shape::Leaf), ("content", Shape::Array(&CLAUDE_BLOCK))]),
     ),
 ]);
 
@@ -116,17 +117,6 @@ pub(super) const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
         ("api_error_status", Shape::Leaf),
     ],
 );
-
-/// What tells that Claude took a prompt as a command it does not run.
-pub(super) const REFUSAL_RECORD: Shape = Shape::Object(&[
-    ("type", Shape::Leaf),
-    ("session_id", Shape::Leaf),
-    ("parent_tool_use_id", Shape::Leaf),
-    ("agent_id", Shape::Leaf),
-    ("isReplay", Shape::Leaf),
-    ("local_command_outcome", Shape::Object(&[("kind", Shape::Leaf)])),
-    ("message", Shape::Object(&[("model", Shape::Leaf)])),
-]);
 
 const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
 

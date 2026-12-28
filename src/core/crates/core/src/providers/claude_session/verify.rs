@@ -136,6 +136,9 @@ impl<'a> Connection<'a> {
             // The verification future now owns the timeout while approval input stays live.
             self.attest_by = None;
         }
+        if let Some(turn) = &mut self.turn {
+            turn.initialized = true;
+        }
         Ok(())
     }
 

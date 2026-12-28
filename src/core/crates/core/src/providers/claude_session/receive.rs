@@ -121,12 +121,16 @@ impl<'a> Connection<'a> {
         let turn = self.turn.as_mut().expect("open turn");
         if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
             && let Some(failure) = frame.as_object().and_then(|record| {
-                crate::providers::refused_command(record, self.native_id.as_deref())
+                let ended = turn.outcome.is_some();
+                let session = self.native_id.as_deref();
+                crate::providers::refused_command(record, session, turn.initialized, ended)
             })
         {
-            turn.refused = Some(failure);
+            turn.refused = true;
+            self.events.send(ProviderEvent::TurnFailure(turn.id, failure)).await?;
         }
-        self.output.receive(self.events, turn.id, &turn.prompt_id, frame).await
+        let answers = !turn.refused;
+        self.output.receive(self.events, turn.id, &turn.prompt_id, frame, answers).await
     }
 
     /// The result of the open turn decides its outcome and usage.
@@ -205,15 +209,10 @@ impl<'a> Connection<'a> {
                 && (turn.interrupt.is_none() || turn.interrupt_ack)
                 && (turn.outcome != Some("completed") || self.verification.is_none())
         }) {
-            let mut outcome = turn.outcome.unwrap();
-            if outcome == "completed"
-                && let Some(failure) = turn.refused.take()
-            {
-                outcome = "failed";
-                self.events.send(ProviderEvent::TurnFailure(turn.id, failure)).await?;
-            }
+            let outcome = turn.outcome.unwrap();
             if outcome == "completed"
                 && let Some(text) = self.configured_turn.answer_update.take()
+                && !turn.refused
             {
                 super::session_events::emit(
                     self.events,
