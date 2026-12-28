@@ -1,10 +1,11 @@
-//! The one place that decides which turn a frame of the CLI belongs to, when it
-//! can also start turns by itself. A frame is checked first (this session, not
-//! a replay, a result not seen before), then its owner is decided from the
+//! The one place that decides which turn a checked frame of the CLI belongs to,
+//! when it can also start turns by itself. Its owner is decided from the
 //! evidence, and only then does it change anything.
 
 use super::attribution::Lane;
+use super::checked::{Checked, Kind};
 use super::*;
+use crate::session::authority::ChildRequests;
 
 /// Whether the result says that background work caused it.
 pub(super) fn of_background_work(frame: &Value) -> bool {
@@ -20,16 +21,6 @@ pub(super) fn is_reply(frame: &Value) -> bool {
     }
 }
 
-/// What kind of evidence a frame can be.
-enum Source {
-    /// A question of the main agent.
-    Request,
-    Main,
-    /// A sub-agent's frame carries its own ID and is never held.
-    Child,
-    Result,
-}
-
 impl Connection<'_> {
     /// A start, change or end of the CLI's own tasks.
     pub(super) fn is_task_record(&self, frame: &Value) -> bool {
@@ -41,7 +32,7 @@ impl Connection<'_> {
             && frame["session_id"].as_str() == self.native_id.as_deref()
     }
 
-    pub(super) async fn task_record(&mut self, frame: &Value) -> Result<()> {
+    pub(super) async fn task_record(&mut self, frame: &Checked) -> Result<()> {
         let turn = self.turn.as_ref().map(|turn| turn.id);
         self.turns.task(frame, turn);
         self.observe_task(frame).await
@@ -68,111 +59,105 @@ impl Connection<'_> {
             .is_some_and(|turn| codec::prompt_match(frame, &turn.prompt_id) == Some(true))
     }
 
-    /// What `frame` may decide; None for one that says nothing about turns.
-    fn source(&self, frame: &Value) -> Option<Source> {
-        if frame["type"] == "control_request" {
-            let request = &frame["request"];
-            return (request["subtype"] == "can_use_tool" && request["agent_id"].is_null())
-                .then_some(Source::Request);
-        }
-        let own = self.native_id.is_some() && frame["session_id"].as_str() == self.native_id.as_deref();
-        let record = frame.as_object().filter(|_| own)?;
-        match frame["type"].as_str() {
-            Some("result") => {
-                let seen = codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id));
-                (!seen && crate::run::run_usage::claude_invocation(record)).then_some(Source::Result)
-            }
-            Some("assistant" | "stream_event" | "user") if frame["isReplay"] != true => {
-                Some(if crate::run::run_usage::claude_top_level(record) {
-                    Source::Main
-                } else {
-                    Source::Child
-                })
-            }
-            _ => None,
-        }
+    /// An older app sees a sub-agent's question as the main agent's, so it
+    /// belongs to the turn that runs.
+    fn presents_as_main(&self) -> bool {
+        self.settings.child_requests == ChildRequests::AsBefore && !self.events.has_policy()
     }
 
-    /// Take a frame that is not the open user turn's to show now. False leaves
-    /// it to the usual handling.
-    pub(super) async fn attribute(&mut self, frame: &Value, closing: bool) -> Result<bool> {
+    /// Take a frame that is not the open user turn's to show now; one that is
+    /// comes back for the usual handling.
+    pub(super) async fn attribute(
+        &mut self,
+        frame: Checked,
+        closing: bool,
+    ) -> Result<Option<Checked>> {
         if !self.tracks_agents() || self.failed {
-            return Ok(false);
+            return Ok(Some(frame));
         }
-        let Some(source) = self.source(frame) else {
-            return Ok(false);
+        let (asks, child) = match frame.kind() {
+            Kind::Question { child } if !child || self.presents_as_main() => (true, child),
+            Kind::Reply if frame.own() => (false, false),
+            Kind::Child if frame.own() => (false, true),
+            Kind::Result if frame.own() => {
+                let taken = self.settle_result(&frame, closing).await?;
+                return Ok((!taken).then_some(frame));
+            }
+            _ => return Ok(Some(frame)),
         };
-        let asks = matches!(source, Source::Request);
-        if matches!(source, Source::Result) {
-            return self.settle_result(frame, closing).await;
-        }
         if self.turns.failing.is_some() {
             if asks {
-                self.refuse(frame)?;
+                self.refuse(&frame)?;
             }
-            return Ok(true);
+            return Ok(None);
         }
-        if matches!(source, Source::Child) {
-            return match self.turns.cli_turn() {
-                Some(_) if self.open_turn().is_none() => {
-                    self.show_cli(frame, closing).await?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            };
+        if child && !asks {
+            if self.turns.cli_turn().is_some() && self.open_turn().is_none() {
+                self.show_cli(frame, closing).await?;
+                return Ok(None);
+            }
+            return Ok(Some(frame));
         }
-        if self.names_open_turn(frame) {
+        if self.names_open_turn(&frame) {
             self.claim(false, closing).await?;
-            return Ok(false);
+            return Ok(Some(frame));
         }
-        // A policy decides an approval as before, without a wait.
-        let decided = asks && self.events.has_policy();
+        // Decided without a wait, as before: by a policy, and for a sub-agent
+        // that an older app does not know.
+        let at_once = asks && (child || self.events.has_policy());
         match self.turns.lane {
             Lane::Cli(_) => self.show_cli(frame, closing).await?,
-            Lane::Held(_) if decided => return Ok(false),
+            Lane::Held(_) if at_once => return self.decide_bound(frame, closing).await,
             Lane::Held(_) => self.keep(frame, closing).await?,
             Lane::Direct if self.open_turn().is_some() => {
-                if decided || self.turns.named || !self.turns.unclear() {
+                if self.turns.named || !self.turns.unclear() {
                     // A reply taken without doubt makes the rest, up to the
                     // result, the same turn's: another one starts with `init`.
-                    self.turns.named |= !self.turns.unclear() && is_reply(frame);
-                    return Ok(false);
+                    self.turns.named |= !self.turns.unclear() && is_reply(&frame);
+                    return Ok(Some(frame));
+                }
+                if at_once {
+                    return self.decide_bound(frame, closing).await;
                 }
                 self.keep(frame, closing).await?;
             }
+            // Also while the finished turn of the app waits for its end.
             Lane::Direct => {
-                let starts = asks || matches!(frame["type"].as_str(), Some("assistant" | "stream_event"));
-                if !self.turns.fresh || !starts || self.rename.is_some() || self.turn.is_some() {
-                    return Ok(false);
+                let starts = !child
+                    && (asks || matches!(frame["type"].as_str(), Some("assistant" | "stream_event")));
+                if !self.turns.fresh || !starts || self.rename.is_some() {
+                    return Ok(Some(frame));
                 }
                 self.open_cli(closing).await?;
                 self.show_cli(frame, closing).await?;
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
-    /// Hold a frame without a sign. A request replaces the earlier one of its
-    /// ID at once, and is refused if nothing can be granted any more.
-    async fn keep(&mut self, frame: &Value, closing: bool) -> Result<()> {
-        if frame["type"] == "control_request" {
-            let id = codec::id(&frame["request_id"])?.to_owned();
-            let stopping = self.turn.as_ref().is_some_and(|turn| turn.interrupt.is_some());
-            let answered = self.retire_request(&id).await? == Replacement::Delivered;
-            self.drop_held(Some(&id))?;
-            Box::pin(self.sweep()).await?;
-            if closing || stopping || answered {
-                return self.refuse(frame);
-            }
+    /// Decide a question now, bound to the unclear part it came in.
+    async fn decide_bound(&mut self, frame: Checked, closing: bool) -> Result<Option<Checked>> {
+        // Boxed: a replayed frame can come back here.
+        let ticket = Box::pin(self.approval(frame, closing)).await?;
+        self.turns.bound.extend(ticket);
+        Ok(None)
+    }
+
+    /// Hold a frame without a sign. A request is refused if nothing can be
+    /// granted any more.
+    async fn keep(&mut self, frame: Checked, closing: bool) -> Result<()> {
+        let stopping = self.turn.as_ref().is_some_and(|turn| turn.interrupt.is_some());
+        if frame["type"] == "control_request" && (closing || stopping || frame.delivered()) {
+            return self.refuse(&frame);
         }
-        if let Some(over) = self.turns.hold(frame.clone()) {
+        if let Some(over) = self.turns.hold(frame) {
             self.unplaced(closing).await?;
-            self.show_cli(&over, closing).await?;
+            self.show_cli(over, closing).await?;
         }
         Ok(())
     }
 
-    pub(super) fn refuse(&mut self, request: &Value) -> Result<()> {
+    pub(super) fn refuse(&mut self, request: &Checked) -> Result<()> {
         self.send(codec::deny(codec::id(&request["request_id"])?, None, false))
     }
 

@@ -55,6 +55,43 @@ class ClearEndsTest(ClearCase):
             steps += [{"wait_for_file": "leave"}, {"exit": 0}]
         return self.script(*steps, first=first)
 
+    async def close_while_attesting(self, script, *, attests):
+        """Close while the attestation is gated; let it finish before the CLI is
+        stopped only when `attests`. Returns the chat's final native ID."""
+        directory = self.root / "gate"
+        directory.mkdir()
+        (directory / "resume").touch()
+        hooks = {sessions.HOOK_PREFIX + "EXIT_GATE": f"claude-store-attest:{directory}"}
+        async with self.client("claude", script, **hooks) as client:
+            async with await self.open(client, "claude") as session:
+                events = session.events()
+                await self.turn(session, events, "First")
+                (directory / "resume").unlink()
+                (directory / "exited").unlink(missing_ok=True)
+                await self.accepted(session.send("/clear"))
+                self.assertTrue(await wait_for_path(directory / "exited", BOUND))
+                closing = asyncio.ensure_future(session.close())
+                if attests:
+                    await asyncio.sleep(0.3)
+                    (directory / "resume").touch()
+                result = (await self.until(events, SessionFinished)).result
+                await closing
+            (directory / "resume").touch()
+            for native_session_id in (CLAUDE_ID, NEW_ID):
+                await self.claimable(client, native_session_id)
+        return result.native_session_id
+
+    @needs_debug_core
+    async def test_a_close_ends_with_the_new_id_once_it_is_attested_and_claimed(self):
+        interrupted = ended("", 2, user_message_uuid=MINE, session_id=NEW_ID, **INTERRUPTED)
+        script = self.script(user("/clear", CLAUDE_ID), reset(), init(NEW_ID), *claude_interrupt(2), interrupted)
+        self.assertEqual(await self.close_while_attesting(script, attests=True), NEW_ID)
+
+    @needs_debug_core
+    async def test_a_close_before_the_attestation_ends_with_no_id(self):
+        script = self.script(user("/clear", CLAUDE_ID), reset(), init(NEW_ID))
+        self.assertIsNone(await self.close_while_attesting(script, attests=False))
+
     async def run_stage(self, stage, cause):
         gate, claimed = STAGES[stage]
         directory = self.root / "gate"
@@ -135,6 +172,20 @@ class ClearEndsTest(ClearCase):
     @needs_debug_core
     async def test_an_ephemeral_chat_goes_on_after_clear(self):
         await self.goes_on(session="ephemeral")
+
+    @needs_debug_core
+    async def test_a_core_without_event_credit_ends_an_old_card_at_the_reset(self):
+        denied = expected(claude_response("held", {"behavior": "deny"}))
+        with legacy_event_stream():
+            async with self.old_agent([user("/clear"), reset(), denied, init(NEW_ID), cleared_result(NEW_ID)],
+                                      background_card=True) as (_, session):
+                events = session.events()
+                first = await self.turn(session, events, "First")
+                if not any(isinstance(event, ApprovalRequest) for event in first):
+                    await self.until(events, ApprovalRequest)
+                seen = await self.turn(session, events, "/clear")
+                self.assertEqual((self.states(seen), seen[-1].outcome), ([NEW_ID], "completed"))
+                await self.close(session, events)
 
     @needs_debug_core
     async def test_a_core_without_event_credit_goes_on_after_clear(self):

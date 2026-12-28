@@ -179,11 +179,7 @@ impl<'a> Connection<'a> {
         }
         // Frames of the new session are read only now, as any other frame.
         for frame in std::mem::take(&mut self.deferred) {
-            if cleared {
-                Box::pin(self.take_frame(frame, false)).await?;
-            } else {
-                Box::pin(self.receive(frame, false)).await?;
-            }
+            Box::pin(self.receive(frame, false)).await?;
         }
         if !self.ready {
             self.report_ready().await?;

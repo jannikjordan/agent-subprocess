@@ -39,9 +39,8 @@ impl<'a> Connection<'a> {
                         &mut self.configured_turn,
                         self.native_id.as_deref(),
                         self.model.as_deref(),
-                        configured::UsageAuthority::new(
-                            self.attested, self.native_id.as_deref(), self.events, &self.result_ids,
-                        ),
+                        configured::UsageAuthority::new(self.attested, self.native_id.as_deref(), self.events),
+                        &self.result_ids,
                         self.events
                             .graceful_close_deadline()
                             .unwrap_or_else(|| Instant::now() + CONTROL_TIMEOUT),
@@ -179,26 +178,19 @@ impl<'a> Connection<'a> {
                         }
                         return self.stdout_closed().await;
                     };
-                    if let Err(error) = self.take_frame(frame, closing).await {
+                    let received = async {
+                        if self.app.is_none() || self.app_frame(&frame).await? {
+                            self.receive(frame, closing).await?;
+                        }
+                        Ok(())
+                    };
+                    if let Err(error) = received.await {
                         self.fail(error).await?;
                     }
                     }
                 },
             }
         }
-    }
-
-    /// Hand a frame to what decides about it: a reset, the app relay, the turn.
-    pub(super) async fn take_frame(&mut self, mut frame: Value, closing: bool) -> Result<()> {
-        let ours = if self.app.is_some() {
-            self.app_frame(&frame).await?
-        } else {
-            !self.observe_clear(&mut frame, closing).await?
-        };
-        if ours {
-            self.receive(frame, closing).await?;
-        }
-        Ok(())
     }
 
     /// The next time at which the ledger or a wait for a sign needs a sweep.

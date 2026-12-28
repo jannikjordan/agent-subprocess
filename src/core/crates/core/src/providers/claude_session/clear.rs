@@ -87,7 +87,8 @@ impl Cleared {
 
     /// Remember the starts that this frame of the current session proves.
     fn record(&mut self, frame: &Value, native: Option<&str>) {
-        if native.is_none() || frame["session_id"].as_str() != native {
+        let replayed = frame["isReplay"] == true;
+        if replayed || native.is_none() || frame["session_id"].as_str() != native {
             return;
         }
         let mut keep = |calls: bool, id: &Value| {
@@ -100,7 +101,8 @@ impl Cleared {
             keep(false, &frame["task_id"]);
             keep(true, &frame["tool_use_id"]);
         }
-        let blocks = frame["message"]["content"].as_array();
+        let assistant = frame["type"] == "assistant";
+        let blocks = frame["message"]["content"].as_array().filter(|_| assistant);
         for block in blocks.into_iter().flatten() {
             if block["type"] == "tool_use"
                 && block["name"].as_str().is_some_and(agents::is_spawn_tool)
@@ -160,6 +162,16 @@ impl Cleared {
     }
 }
 
+/// The state after a settled reset that left `session`.
+#[cfg(test)]
+pub(super) fn left(session: &str) -> Cleared {
+    let mut cleared = Cleared::default();
+    cleared.accept(session).expect("no retired agents");
+    cleared.attesting();
+    cleared.settled();
+    cleared
+}
+
 impl Connection<'_> {
     /// Take a frame that its generation decides about. True when nothing else
     /// may see it now.
@@ -204,7 +216,9 @@ impl Connection<'_> {
                 self.hold(frame.clone())?;
             }
             Admission::Deny => {
-                self.send(codec::deny(codec::id(&frame["request_id"])?, None, false))?
+                let id = codec::id(&frame["request_id"])?.to_owned();
+                self.replace(&id).await?;
+                self.send(codec::deny(&id, None, false))?;
             }
             Admission::Drop => {}
         }
@@ -225,6 +239,7 @@ impl Connection<'_> {
                 && self.native_id.as_deref().is_none_or(|known| known == *id)
         });
         frame["trigger"] == "clear"
+            && frame["isReplay"] != true
             && self.settings.configured.is_none()
             && self.verification.is_none()
             && self.turn.as_ref().is_some_and(answers)

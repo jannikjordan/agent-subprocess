@@ -1,6 +1,7 @@
 //! What is known about whose turn a frame of the main agent is, once the CLI
 //! may answer by itself after background work ended. No I/O.
 
+use super::checked::Checked;
 use super::codec;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ pub(super) enum Lane {
 }
 
 pub(super) struct Held {
-    pub(super) frames: Vec<Value>,
+    pub(super) frames: Vec<Checked>,
     bytes: usize,
     by: Instant,
 }
@@ -62,6 +63,9 @@ pub(super) struct Attribution {
     pub(super) fresh: bool,
     /// The user turn behind each background record.
     causes: BTreeMap<String, Option<u64>>,
+    /// Requests decided at once while their part was unclear: if it becomes a
+    /// turn of the CLI's own, their grants end with that turn.
+    pub(super) bound: Vec<u64>,
     /// Until when the user turn's own `init` may still follow.
     pub(super) init_by: Option<Instant>,
     /// The interrupt before an unassigned user turn fails.
@@ -98,13 +102,14 @@ impl Attribution {
         self.init_by = None;
     }
 
+    /// A result whose turn is known.
     pub(super) fn result(&mut self) {
         self.ended = false;
         self.fresh = false;
     }
 
     /// Note a task record; `turn` is the open user turn.
-    pub(super) fn task(&mut self, frame: &Value, turn: Option<u64>) {
+    pub(super) fn task(&mut self, frame: &Checked, turn: Option<u64>) {
         if let Some(tasks) = frame["tasks"].as_array() {
             let now: BTreeSet<String> = tasks
                 .iter()
@@ -178,7 +183,7 @@ impl Attribution {
     }
 
     /// Hold a frame. One that would pass a bound is handed back instead.
-    pub(super) fn hold(&mut self, frame: Value) -> Option<Value> {
+    pub(super) fn hold(&mut self, frame: Checked) -> Option<Checked> {
         let size = frame.to_string().len();
         if !matches!(self.lane, Lane::Held(_)) {
             self.lane = Lane::Held(Held {
@@ -222,16 +227,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn checked(frame: Value) -> Checked {
+        Checked::of(frame, None, &Default::default(), false).expect("a frame that counts")
+    }
+
     #[test]
     fn nothing_past_a_bound_is_held() {
         let mut counted = Attribution::default();
         for _ in 0..HOLD_FRAMES {
-            assert!(counted.hold(json!({"type":"assistant"})).is_none());
+            assert!(counted.hold(checked(json!({"type":"assistant"}))).is_none());
         }
-        assert!(counted.hold(json!({"type":"assistant"})).is_some());
+        assert!(counted.hold(checked(json!({"type":"assistant"}))).is_some());
         assert!(matches!(&counted.lane, Lane::Held(held) if held.frames.len() == HOLD_FRAMES));
         let mut large = Attribution::default();
-        assert!(large.hold(json!({"type":"user", "text":"x".repeat(HOLD_BYTES)})).is_some());
+        assert!(large.hold(checked(json!({"type":"user", "text":"x".repeat(HOLD_BYTES)}))).is_some());
         assert!(matches!(&large.lane, Lane::Held(held) if held.frames.is_empty()));
     }
 
@@ -246,13 +255,13 @@ mod tests {
     #[test]
     fn background_work_leaves_a_frame_unclear_until_the_next_result() {
         let mut turns = Attribution::default();
-        turns.task(&json!({"subtype":"task_started", "task_id":"shell", "run_id":"r0",
-            "is_backgrounded":false}), Some(1));
+        turns.task(&checked(json!({"subtype":"task_started", "task_id":"shell", "run_id":"r0",
+            "is_backgrounded":false})), Some(1));
         assert!(!turns.unclear());
-        turns.task(&json!({"subtype":"task_started", "task_id":"agent", "run_id":"r1"}), Some(1));
+        turns.task(&checked(json!({"subtype":"task_started", "task_id":"agent", "run_id":"r1"})), Some(1));
         turns.result();
         assert!(turns.unclear());
-        turns.task(&json!({"subtype":"background_tasks_changed", "tasks":[]}), None);
+        turns.task(&checked(json!({"subtype":"background_tasks_changed", "tasks":[]})), None);
         assert!(turns.unclear());
         turns.result();
         assert!(!turns.unclear());

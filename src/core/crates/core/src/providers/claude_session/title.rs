@@ -1,5 +1,6 @@
 //! The title of a session and its rename.
 
+use super::checked::Checked;
 use super::*;
 
 pub(super) struct Rename {
@@ -98,10 +99,10 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    pub(super) async fn finish_rename(&mut self, frame: &Value) -> Result<()> {
-        let Ok(id) = codec::id(&frame["uuid"]) else {
+    pub(super) async fn finish_rename(&mut self, frame: &Checked) -> Result<()> {
+        if codec::id(&frame["uuid"]).is_err() {
             return Ok(());
-        };
+        }
         if frame["session_id"].as_str() != self.native_id.as_deref()
             || frame
                 .get("local_command")
@@ -129,7 +130,7 @@ impl<'a> Connection<'a> {
             None => {}
         }
         let rename = self.rename.take().expect("pending rename");
-        self.result_ids.insert(id.to_owned());
+        self.consume(frame);
         let outcome = if confirmed {
             let data = json!({"title":rename.title,"title_source":"set"});
             self.title = Some(rename.title);

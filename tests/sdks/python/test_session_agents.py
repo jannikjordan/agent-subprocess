@@ -895,16 +895,21 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             agent_call(), claude_control("interrupt", "interrupt-1"),
             native("claude.control_success", response={"request_id": "interrupt-1"}),
             *self.second_turn(task("task_started", task_type="local_agent", tool_use_id="toolu-1")),
-            claude_control("interrupt", "stop-task-1"), {"wait_for_file": "never"},
+            claude_control("interrupt", "stop-task-1"), {"touch": "stop-asked"}, {"wait_for_file": "never"},
         )
         async with self.client("claude", script, **STOP_LIMIT) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.written("stop-asked")
                 result = await asyncio.wait_for(self.terminal(events, "failed"), 5)
-                self.assertEqual(result.error.code, "provider_error")
+                self.assertEqual((result.error.code, result.error.message),
+                                 ("provider_error", "A provider control request timed out."))
 
     async def fails_over_a_limit(self, shown, held, *reads):
         """`shown` child cards, then `held` requests that a later verification
@@ -1146,7 +1151,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     def claude_turns(self, *steps):
         return claude_scenario(
-            self.workspace, "manual", captured_input("First", "default"), native("claude.system_init"), *steps,
+            self.workspace, "manual", captured_input("First", "default"), {"touch": "prompted"}, native("claude.system_init"), *steps,
             {"touch": "answered"},
         )
 
@@ -1570,6 +1575,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
@@ -1590,6 +1597,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))

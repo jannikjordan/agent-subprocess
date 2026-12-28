@@ -147,6 +147,7 @@ impl<'a> Connection<'a> {
             pending_usage: None,
             initialized: false,
             refused: false,
+            answered: false,
         });
         Ok(())
     }

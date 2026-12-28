@@ -2,6 +2,7 @@
 //! ledger asks for in return. Only a `local_agent` start creates an agent;
 //! other tasks, like shell commands, stay tool calls.
 
+use super::checked::Checked;
 use super::*;
 use crate::session::authority::{Action, Origin};
 
@@ -18,8 +19,11 @@ impl Connection<'_> {
         self.settings.configured.is_none() && self.app.is_none()
     }
 
-    /// Record the spawning calls of a frame.
-    pub(super) fn observe_spawns(&mut self, frame: &Value) {
+    /// Record the spawning calls of an assistant record.
+    pub(super) fn observe_spawns(&mut self, frame: &Checked) {
+        if frame["type"] != "assistant" {
+            return;
+        }
         let Some(blocks) = frame["message"]["content"].as_array() else {
             return;
         };
@@ -35,7 +39,7 @@ impl Connection<'_> {
         }
     }
 
-    pub(super) async fn observe_task(&mut self, frame: &Value) -> Result<()> {
+    pub(super) async fn observe_task(&mut self, frame: &Checked) -> Result<()> {
         let (Ok(task), Ok(run)) = (codec::id(&frame["task_id"]), codec::id(&frame["run_id"]))
         else {
             return Ok(());

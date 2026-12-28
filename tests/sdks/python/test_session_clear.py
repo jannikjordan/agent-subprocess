@@ -159,7 +159,8 @@ class ClearTest(ClearCase):
                 await self.turn(session, events, "First")
                 await self.accepted(session.send("/clear"))
                 result = (await self.until(events, SessionFinished)).result
-                self.assertEqual((result.status, result.error.code), ("failed", "session_busy"))
+                self.assertEqual((result.status, result.error.code, result.native_session_id),
+                                 ("failed", "session_busy", None))
                 await self.accepted(holder.close())
 
     @needs_debug_core

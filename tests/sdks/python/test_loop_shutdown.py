@@ -274,7 +274,7 @@ class LoopShutdownTest(unittest.TestCase):
             patch.object(_process._CoreProcess, "kill", side_effect=PermissionError("refused")),
         ):
             transport, result, process, confirmed, late_calls = self.expire("Ready.")
-        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.status, "succeeded", result.error)
         self.assertFalse(confirmed, "the core exited although the kill was refused")
         del result
         self.assert_left_to_its_owner(transport, process, late_calls)
@@ -292,7 +292,7 @@ class LoopShutdownTest(unittest.TestCase):
             patch.object(_process._CoreProcess, "kill", slow_kill),
         ):
             transport, result, process, confirmed, late_calls = self.expire("Ready.")
-        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.status, "succeeded", result.error)
         self.assertTrue(confirmed, "the lifecycle ended before the kill was confirmed")
         events = [entry["event"] for entry in read_observations(self.root / OBSERVATIONS)]
         self.assertNotIn("exit", events, "the core was not killed")

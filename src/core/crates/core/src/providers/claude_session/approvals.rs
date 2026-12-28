@@ -1,5 +1,6 @@
 //! The control requests that become approvals, or are refused without asking.
 
+use super::checked::Checked;
 use super::*;
 
 impl<'a> Connection<'a> {
@@ -137,12 +138,13 @@ impl<'a> Connection<'a> {
         Ok(replacement)
     }
 
-    /// Check a new request and hand it to the ledger; the next sweep shows or
-    /// refuses it.
-    pub(super) async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
+    /// Hand a new request to the ledger, under the ticket it returns; the next
+    /// sweep shows or refuses it.
+    pub(super) async fn approval(&mut self, frame: Checked, closing: bool) -> Result<Option<u64>> {
         let id = codec::id(&frame["request_id"])?.to_owned();
-        // Before any refusal below: no earlier request of this ID is left.
-        let replacement = self.retire_request(&id).await?;
+        // A committed reply on the same ID makes the replacement ambiguous.
+        let answered = frame.delivered();
+        let mut frame = frame.into_frame();
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
@@ -153,7 +155,7 @@ impl<'a> Connection<'a> {
             !tool.is_empty() && (*tool != "ExitPlanMode" || self.settings.mode == "plan")
         });
         let Some(tool) = tool.filter(|_| method == "can_use_tool").map(str::to_owned) else {
-            return self.refuse_unsupported(&id, &method).await;
+            return self.refuse_unsupported(&id, &method).await.map(|()| None);
         };
         let tracked = data["agent_id"]
             .as_str()
@@ -164,7 +166,7 @@ impl<'a> Connection<'a> {
             && self.settings.child_requests != ChildRequests::AsBefore
             && tool == "ExitPlanMode"
         {
-            return self.refuse_unsupported(&id, "can_use_tool").await;
+            return self.refuse_unsupported(&id, "can_use_tool").await.map(|()| None);
         }
         // Only a sub-agent the app can tell apart outlives the running turn.
         let apart = tracked.is_some() && self.settings.child_requests != ChildRequests::AsBefore;
@@ -174,21 +176,19 @@ impl<'a> Connection<'a> {
             .is_some_and(|turn| turn.outcome.is_none() && turn.interrupt.is_none())
             || self.turns.cli_turn().is_some();
         if self.failed || closing || !(apart || running) {
-            return self.send(codec::deny(&id, None, false));
+            return self.send(codec::deny(&id, None, false)).map(|()| None);
         }
         let asker = tracked.as_deref().map(|agent| Asker {
             agent,
             execution: None,
         });
-        // A committed reply on the same ID makes the replacement ambiguous.
-        let answered = replacement == Replacement::Delivered;
         let ticket = self
             .events
             .ledger(|ledger| ledger.asked(&id, asker, answered, Instant::now()));
         let ticket = match ticket {
             Ok(ticket) => {
                 self.asked.insert(ticket, frame);
-                Ok(())
+                Ok(ticket)
             }
             Err(failure) => {
                 self.send(codec::deny(&id, None, false))?;
@@ -197,6 +197,6 @@ impl<'a> Connection<'a> {
         };
         // Also after an error: an earlier request of this ID still gets its end.
         self.sweep().await?;
-        Ok(ticket?)
+        Ok(Some(ticket?))
     }
 }
