@@ -52,6 +52,14 @@ def _narrower(first: object, then: object) -> object:
     raise ValueError(f"the tables do not join the types {first} and {then}")
 
 
+def declared(node: dict) -> dict:
+    """`node`, refused where it requires a member it does not declare: no table would hold it."""
+    unknown = set(node.get("required", ())) - node.get("properties", {}).keys() - {"type"}  # the dispatch reads it
+    if unknown:
+        raise ValueError(f"no table holds the required member {', '.join(sorted(unknown))}: {node}")
+    return node
+
+
 class Walker:
     """Reads schema nodes, following `$ref`, with `load(stem)` as the reader."""
 
@@ -115,6 +123,7 @@ class Walker:
 
     def record(self, stem: str, node: dict, entries: dict | None = None, closed: bool | None = None) -> Table:
         """The `Table` of an object node, with `entries` where a caller built them."""
+        declared(node)
         return Table(self.members(stem, node) if entries is None else entries,
                      self.closed(node) if closed is None else closed, rules.across(self, stem, node), self.head(node))
 
@@ -230,7 +239,7 @@ class Walker:
     def object(self, stem: str, node: dict) -> tuple:
         if "properties" in node:
             return Check("is_object"), self.record(stem, node), {}
-        if any(key in node for key in rules.ACROSS):
+        if any(key in node for key in (*rules.ACROSS, "required")):
             raise ValueError(f"the tables do not translate rules on an object without members: {node}")
         if isinstance(node.get("additionalProperties"), dict):
             every = self.field(stem, node["additionalProperties"])

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from . import rules, schema_rules
 from .model import FORBIDDEN, Check, Choices, Field, Items, Rule, Table, Variants
-from .schema_fields import Walker
+from .schema_fields import Walker, declared
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
 BARRIERS = {"interactive": "COMMANDS_DONE", "configured_run": "RUN_COMMANDS_DONE"}
@@ -43,6 +43,7 @@ def finished(walker: Walker) -> dict[str, Table]:
     check_forbidden(branches)
     tables = {}
     for name, branch in branches.items():
+        declared(branch)
         if "x-table" not in branch:
             raise ValueError(f"finished has an operation without x-table: {name}")
         # The inventory's entries have their own table, so the walker passes them over.
@@ -56,7 +57,9 @@ def finished(walker: Walker) -> dict[str, Table]:
         if name == "providers":
             entries[name] = Field(Check("is_list"), inner=Items("PROVIDER_INFO"))
         entries.update({other: FORBIDDEN for other in branches if other != name})
-        stated = {key: value for key, value in shared.items() if key != "not"}  # the members forbid it
+        # An open branch's `not` is checked above and its members forbid it; a closed one's is a rule.
+        stated = shared if branch.get("additionalProperties") is False else {
+            key: value for key, value in shared.items() if key != "not"}
         listed = {name: node for name, node in branch["properties"].items() if name == "providers"}
         across = (*rules.across(walker, "finished", stated), *rules.beyond(walker, "finished", listed))
         tables[f"{branch['x-table']}_FINISHED"] = Table(entries, walker.closed(branch), across, walker.head(branch))
@@ -179,10 +182,12 @@ def auth_events(walker: Walker) -> dict:
     for branch in node["oneOf"]:
         stated = dict(branch["properties"])
         data[stated["kind"]["const"]] = walker.record("auth-event", stated.pop("data"))
-        rows.append(rules.condition(walker, "auth-event", {"properties": stated}))
+        # The whole branch, so that no keyword beside its members goes unread.
+        rows.append(rules.condition(walker, "auth-event", {**branch, "properties": stated}))
     shared = {key: value for key, value in node.items() if key != "oneOf"}
-    members = walker.members("auth-event", shared, node.get("x-unique", False))
-    event = Table(members, walker.closed(node), (Rule("one", tuple(rows)),), walker.head(node))
+    members = walker.members("auth-event", declared(shared), node.get("x-unique", False))
+    across = (Rule("one", tuple(rows)), *rules.across(walker, "auth-event", shared))
+    event = Table(members, walker.closed(node), across, walker.head(node))
     return {"AUTH_EVENT": event, "AUTH_DATA": Variants("kind", data)}
 
 

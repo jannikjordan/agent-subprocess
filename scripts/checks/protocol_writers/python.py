@@ -9,6 +9,7 @@ import feature_tables
 import host_tables
 
 from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Rule, Table, Variants
+from .rules import TYPES
 
 
 def wrap(line: str, width: int = 100) -> list[str]:
@@ -46,7 +47,7 @@ def render(data: dict, model) -> str:
         "",
     ]
     for name, items in data.items():
-        if name in {"DROPPABLE", "RUN_MODE"}:
+        if name in {"DROPPABLE", "RUN_MODE", *host_tables.NOT_IN_PYTHON}:
             continue
         if isinstance(items, int):
             lines.append(f"{name} = {items}")
@@ -215,11 +216,29 @@ RULE_KINDS = ("all", "one", "not", "if", "member", "in", "is")
 
 
 def rule_source(rule: Rule):
-    """The source of one rule across members; fails for a kind the SDK has no function for."""
-    if rule.kind not in RULE_KINDS:
-        raise ValueError(f"the Python SDK has no function for this rule: {rule.kind}")
+    """The source of one rule across members; fails for one the SDK has no function for."""
+    if rule.kind not in RULE_KINDS or rule.kind == "is" and rule.args[0] not in TYPES:
+        raise ValueError(f"the Python SDK has no function for this rule: {rule.kind} {rule.args}")
     return call(f"_{rule.kind}", *(rule_source(value) if isinstance(value, Rule) else repr(value)
                                    for value in rule.args))
+
+
+def tables_below(place: str, shape: object):
+    """(place, table) of a shape and of every table it holds."""
+    match shape:
+        case Table():
+            yield place, shape
+            for name, field in shape.members.items():
+                yield from tables_below(f"{place}.{name}", field.inner)
+        case Variants():
+            for name, each in shape.tables.items():
+                yield from tables_below(f"{place}.{name}", each)
+        case Items():
+            yield from tables_below(f"{place}[]", shape.each)
+        case EveryMember():
+            yield from tables_below(f"{place}.*", shape.field.inner)
+        case Payload():
+            yield from tables_below(place, shape.shape)
 
 
 def auth_rules(tables: dict) -> list[str]:
@@ -228,7 +247,14 @@ def auth_rules(tables: dict) -> list[str]:
     event, finished = tables.get("AUTH_EVENT"), tables.get("AUTH_FINISHED")
     if event is None or finished is None:
         raise ValueError("the schemas name no sign-in event or result table")
-    rules = {"AUTH_EVENT_RULE": event.rules, "AUTH_RESULT_RULE": finished.members["auth"].inner.rules}
+    emitted = {"AUTH_EVENT": "AUTH_EVENT_RULE", "AUTH_FINISHED.auth": "AUTH_RESULT_RULE"}
+    rules = {}
+    for root in ("AUTH_EVENT", "AUTH_DATA", "AUTH_FINISHED"):
+        for place, table in tables_below(root, tables.get(root)):
+            if place in emitted:
+                rules[emitted[place]] = table.rules
+            elif table.rules:
+                raise ValueError(f"the Python SDK does not check the rules of this sign-in table: {place}")
     return [f"{name} = {rule_source(Rule('all', found)).render('', f'{name} = ')}" for name, found in rules.items()]
 
 

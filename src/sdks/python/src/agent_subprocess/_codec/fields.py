@@ -251,12 +251,39 @@ def _member(name: str, rule: Check) -> Check:
     return lambda value: not isinstance(value, dict) or name not in value or rule(value[name])
 
 
+def _same_json(first: object, second: object) -> bool:
+    """JSON equality: 1 equals 1.0, but not true, at any depth."""
+    if isinstance(first, bool) or isinstance(second, bool):
+        return first is second
+    if isinstance(first, list):
+        return isinstance(second, list) and len(first) == len(second) and all(map(_same_json, first, second))
+    if isinstance(first, dict):
+        return (isinstance(second, dict) and first.keys() == second.keys()
+                and all(_same_json(item, second[name]) for name, item in first.items()))
+    return first == second
+
+
 def _in(*choices: object) -> Check:
-    return lambda value: value in choices
+    return lambda value: any(_same_json(value, choice) for choice in choices)
+
+
+def _is_number(value: object) -> bool:
+    return type(value) in (int, float, Decimal)
+
+
+def _is_integer(value: object) -> bool:
+    """A mathematical integer: 1.0 is one."""
+    if type(value) is Decimal:
+        return value.is_finite() and value == value.to_integral_value()
+    return type(value) is int or type(value) is float and value.is_integer()
 
 
 def _is(kind: str) -> Check:
-    expected = {"null": type(None), "object": dict}[kind]
+    if kind == "number":
+        return _is_number
+    if kind == "integer":
+        return _is_integer
+    expected = {"array": list, "boolean": bool, "null": type(None), "object": dict, "string": str}[kind]
     return lambda value: type(value) is expected
 
 

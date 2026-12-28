@@ -265,6 +265,22 @@ def negotiation_classes(data: dict, model) -> list[str]:
             static_class("SdkReserved", reserved)]
 
 
+def constant(name: str, value: object) -> str:
+    """One member of a class of fixed values: a count, a text or a list of texts."""
+    if isinstance(value, int):
+        return number(name, value)
+    if isinstance(value, str):
+        return f"    public const string {pascal(name)} = {literal(value)};"
+    return texts(name, value)
+
+
+def address_classes(model) -> list[str]:
+    """What a browser and a device sign-in address must look like."""
+    browser, device = host_tables.addresses(model.load)
+    return [static_class(owner, [constant(name, value) for name, value in rule.items()])
+            for owner, rule in (("BrowserAddress", browser), ("DeviceAddress", device))]
+
+
 def auth_routes_class(model) -> str:
     """What an app needs about a sign-in route before a core runs."""
     terminal = model.load("auth")["x-auth-caller-terminal"]
@@ -278,7 +294,9 @@ def auth_routes_class(model) -> str:
         "    /// The routes that run in the caller's own terminal.",
         f"    public static readonly (string Provider, string Method)[] CallerTerminal = [{routes}];",
         f"    public const string NoWindowsConsole = {literal(terminal['no_windows_console'])};",
-        member(table)])
+        member(table),
+        "    /// The event kind of the challenge that each method answers with.",
+        mapping("SIGN_IN_KINDS", host_tables.sign_in_kinds(model.load))])
 
 
 def queue_class(data: dict) -> str:
@@ -293,6 +311,7 @@ def queue_class(data: dict) -> str:
 def render_tables(data: dict, model) -> str:
     """Enumerations, limits and what negotiation and queues read; `model` is the generator."""
     blocks = [constants(name, data[name]) for name, _schema, _path in model.ENUMS]
-    blocks += [limit_class(data, model), *negotiation_classes(data, model), queue_class(data), auth_routes_class(model)]
+    blocks += [limit_class(data, model), *negotiation_classes(data, model), queue_class(data), auth_routes_class(model),
+               *address_classes(model)]
     distinct([block.split("\n", 1)[0].rsplit(" ", 1)[1] for block in blocks], "Generated")
     return HEADER + "\n" + "\n\n".join(blocks) + "\n"

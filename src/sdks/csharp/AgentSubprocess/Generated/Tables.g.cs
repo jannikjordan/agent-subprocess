@@ -650,4 +650,31 @@ internal static class AuthRoutes
         [("codex", "device")] = "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
         [("claude", "gui")] = "Run `claude auth login` once in a terminal on this host, then try again.",
     };
+    /// The event kind of the challenge that each method answers with.
+    public static readonly IReadOnlyDictionary<string, string> SignInKinds = new Dictionary<string, string>
+    {
+        ["browser"] = "browser_challenge",
+        ["device"] = "device_challenge",
+        ["terminal"] = "terminal_started",
+        ["gui"] = "gui_started",
+    };
+}
+
+internal static class BrowserAddress
+{
+    public const string Prefix = "https://auth.openai.com/oauth/authorize?";
+    public static readonly IReadOnlyList<string> RedirectUris = ["http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback", "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"];
+    public const string KeyPunctuation = "_";
+    public const string ValuePunctuation = "-._~+";
+    public const string Refused = "#\\";
+    public const string RefusedEscaped = "%#\\";
+    public const long MaxLength = 4096;
+}
+
+internal static class DeviceAddress
+{
+    public const string Url = "https://auth.openai.com/codex/device";
+    public const long CodeMin = 4;
+    public const long CodeMax = 32;
+    public const string CodePunctuation = "-";
 }
