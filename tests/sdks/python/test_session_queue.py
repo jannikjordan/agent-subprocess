@@ -32,6 +32,27 @@ class SessionQueueTest(unittest.TestCase):
                     kinds.append(event["kind"])
                 self.assertEqual(kinds.count("session"), 2)
 
+    def test_an_identity_report_that_does_not_fit_fails_the_delivery(self):
+        identity = {**_event("session", None, native_session_id="s"), "sequence": 1}
+        for queue in (SessionQueue("s1", "claude", frames=2, reserve_bytes=2),
+                      CreditedSessionQueue("s1", "claude", frames=2, window_bytes=2)):
+            with self.subTest(type(queue).__name__):
+                for _ in range(2):
+                    queue.offer(identity, 1, awaiting_result=True)
+                queue.begin_close("c1")
+                queue.offer({**_event("command_result", None, command_id="c1"), "sequence": 9}, 1)
+                accepted = 2
+                with self.assertRaises(WireError) as error:
+                    for _ in range(3):
+                        queue.offer(identity, 1)
+                        accepted += 1
+                self.assertEqual(error.exception.code, "consumer_stalled")
+                queue.finish()
+                delivered = 0
+                while (event := queue.pop()) is not None:
+                    delivered += event["kind"] == "session"
+                self.assertEqual(delivered, accepted)
+
     def test_runner_supplies_the_default_reserve_limits(self):
         runner = json.loads((REPOSITORY / "tests/conformance/runner.json").read_text("utf-8"))
         queue = SessionQueue("s1", "codex")

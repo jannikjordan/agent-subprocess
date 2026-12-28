@@ -105,7 +105,8 @@ class SessionQueue:
         if closing and kind == "session" and self._make_room(wire_bytes):
             self._append(event, wire_bytes)
             return True
-        if self._close_ack or (closing and kind not in _PROTECTED):
+        # An identity report is never discarded: it arrives, or the delivery fails.
+        if kind != "session" and (self._close_ack or (closing and kind not in _PROTECTED)):
             self._sdk_discarded += 1
             if kind == "turn_finished":
                 self._truncated.discard(turn_id)
@@ -286,12 +287,12 @@ class CreditedSessionQueue(SessionQueue):
                         self._used -= size
                         self._sdk_discarded += 1
                         continue
-                if self._close_ack or (self._closing and kind not in _PROTECTED):
+                if kind != "session" and (self._close_ack or (self._closing and kind not in _PROTECTED)):
                     self._sdk_discarded += 1
                     if kind == "turn_finished":
                         self._truncated.discard(turn_id)
                     return True
-                if not self._terminal_drain:
+                if not self._terminal_drain and not self._closing:
                     raise _bad_frame("The core exceeded its negotiated event window.")
                 raise WireError("consumer_stalled", "The session consumer did not drain events.")
             self._truncate(victim["turn_id"])
