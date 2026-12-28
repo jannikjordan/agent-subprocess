@@ -1,0 +1,11 @@
+{
+  "src/sdks/python/src/agent_subprocess/_auth.py": 2,
+  "src/sdks/python/src/agent_subprocess/_codec/inbound.py": 2,
+  "src/sdks/python/src/agent_subprocess/_codec/results.py": 2,
+  "src/sdks/python/src/agent_subprocess/_codec/run_request.py": 4,
+  "src/sdks/python/src/agent_subprocess/_codec/session.py": 3,
+  "src/sdks/python/src/agent_subprocess/_status.py": 1,
+  "src/sdks/python/src/agent_subprocess/_transport/deciding.py": 1,
+  "src/sdks/python/src/agent_subprocess/_transport/handshake.py": 3,
+  "src/sdks/python/src/agent_subprocess/_transport/reader.py": 1
+}
