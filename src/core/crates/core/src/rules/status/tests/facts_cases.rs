@@ -120,13 +120,35 @@ fn queries(cases: &Value, operation: &str) -> Vec<(String, Value)> {
 
 /// Whether every row says that no core answered: what an SDK shows for a frame
 /// the core refuses.
-fn closed(rows: &Value) -> bool {
-    rows.as_array().is_some_and(|rows| {
-        !rows.is_empty()
-            && rows.iter().all(|row| {
-                row[1] == false && row[2] == "core_error" && row[3] == "The core exited without a result."
-            })
-    })
+/// What a status says where no core answers it.
+const NO_ANSWER: &str = "The core exited without a result.";
+/// Every row closed with `NO_ANSWER`, under the names `answered` has in its order,
+/// and beside them only the selected ones it does not list.
+fn closed(rows: &Value, answered: &Value, arguments: &Value) -> bool {
+    let (Some(rows), Some(answered)) = (rows.as_array(), answered.as_array()) else {
+        return false;
+    };
+    let listed: Vec<&Value> = answered.iter().map(|row| &row[0]).collect();
+    let selected = arguments["selected"].as_array().map_or(&[][..], Vec::as_slice);
+    let (shared, beside): (Vec<&Value>, Vec<&Value>) =
+        rows.iter().map(|row| &row[0]).partition(|name| listed.contains(name));
+    rows.iter().all(|row| row[1] == false && row[2] == "core_error" && row[3] == NO_ANSWER)
+        && shared == listed
+        && beside.len() == selected.iter().filter(|name| !listed.contains(name)).count()
+        && beside.iter().all(|name| selected.contains(name))
+}
+
+/// The entry no change touched, as a core that advertises everything reads it.
+fn unchanged(cases: &Value, operation: &str, provider: &str) -> Asked {
+    let facts = &cases["facts"];
+    Asked {
+        entry: entries(cases, &json!([]), operation == "auth", None)
+            .into_iter()
+            .find(|entry| entry["provider"] == provider)
+            .unwrap(),
+        features: facts["hello"].clone(),
+        requested: requested(operation),
+    }
 }
 
 struct Case<'a> {
@@ -230,13 +252,19 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
                 continue;
             }
             let readable = asked.readable();
+            let reference = unchanged(&recording.cases, case.operation, provider);
             for (key, arguments) in queries {
                 let expected = recording.outcome(&block[&key]);
                 let label = || format!("{} facts {name} {key}", system.0);
+                let named = || {
+                    reference
+                        .ask(&arguments, system.1)
+                        .is_some_and(|answered| closed(&expected, &answered, &arguments))
+                };
                 match asked.ask(&arguments, system.1) {
                     Some(found) => tally.compare(label, &expected, &found),
                     // Facts that contradict their entry: nothing is available.
-                    None if !readable && closed(&expected) => tally.equal += 1,
+                    None if !readable && named() => tally.equal += 1,
                     None => tally.compare(label, &expected, &json!("frame refused")),
                 }
             }

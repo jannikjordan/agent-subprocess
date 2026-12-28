@@ -7,6 +7,7 @@ argument types, the question's frame and what to show where no core answers.
 
 import sys
 import uuid
+from pathlib import Path
 from typing import Any
 
 from . import _core
@@ -20,26 +21,32 @@ _STALE = "The core or the system differs from the one of this inventory. Call li
 _PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
 # The app profile has one row, named after it: apps unpack it. B2 should generate this name.
 _APP_TOOLS = "app_tools"
-# The most tool names a question carries; a longer list is refused all the same.
+# The most tool names a question carries; more is refused all the same.
 _MOST_TOOLS = 1024
+# Stands for a selector that is no text: no domain holds it.
+_NO_TEXT = object()
+# The types whose truth runs none of the application's code.
+_PLAIN = (type(None), bool, int, float, str, bytes, dict, set, frozenset)
 
 
 def feature_status(info: ProviderInfo, *, permissions: str, session: str | None, resume: bool,
                    selected: tuple[str, ...], operation: str | None, approval_mode: str,
                    native_tools: object) -> tuple[FeatureStatus, ...]:
     """The status of one question about `info`; see `ProviderInfo.feature_status`."""
-    named = not (type(native_tools) in (tuple, list) and not native_tools)
+    named = not (_is_names(native_tools) and not native_tools)
+    operation = _selector(operation)
     if operation == "auth":
         query: dict[str, Any] = {"operation": "auth"}
         key = ("auth", None, None, None, None)
     elif operation is None:
-        if native_tools != () and native_tools != []:
+        if named:
             raise ValueError('native_tools requires operation="run" or operation="interactive".')
         _check_legacy(permissions, session, resume, selected)
         query = {"operation": None, "permissions": permissions, "session": session, "resume": resume,
                  "selected": list(selected)}
         key = (None, permissions, session, resume, None) if not selected else None
     else:
+        permissions, session, approval_mode = map(_selector, (permissions, session, approval_mode))
         _check_operation(operation, permissions, session, resume, selected, approval_mode)
         query = {"operation": operation, "permissions": permissions, "session": session, "resume": resume,
                  "selected": list(selected), "approval_mode": approval_mode,
@@ -49,6 +56,20 @@ def feature_status(info: ProviderInfo, *, permissions: str, session: str | None,
     if inventory is not None and key in inventory.answers:
         return inventory.answers[key]
     return _fresh(info, query)
+
+
+def _selector(value: object) -> object:
+    """A selector of a run or chat question as it is compared: text as an exact
+    str, None as it is. Runs no code of the value or of its class."""
+    if value is None:
+        return None
+    return str.__str__(value) if issubclass(type(value), str) else _NO_TEXT
+
+
+def _is_names(value: object) -> bool:
+    """Whether `value` lists names. By identity, so no metaclass is asked."""
+    kind = type(value)
+    return kind is tuple or kind is list
 
 
 def _check_legacy(permissions: object, session: object, resume: object, selected: object) -> None:
@@ -89,24 +110,29 @@ def _check_operation(operation: object, permissions: object, session: object, re
 
 def _written(native_tools: object) -> object:
     """Native tools as the question carries them. The core refuses every value
-    that is no list of registered names, so only the names keep their text."""
-    if type(native_tools) not in (tuple, list):
-        return bool(native_tools)
-    return [name if type(name) is str else None for name in native_tools[:_MOST_TOOLS]]
+    that is no list of registered names, so only such a name keeps its text,
+    and another value only says whether it names anything."""
+    if not _is_names(native_tools):
+        if not any(type(native_tools) is kind for kind in _PLAIN):
+            return True
+        return None if native_tools is None else bool(native_tools)
+    return [name if type(name) is str and name in tables.NATIVE_TOOL_NAMES else None
+            for name in native_tools[:_MOST_TOOLS]]
 
 
 def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
     """Ask the core of the inventory, or the configured one for a value no
     inventory made. Raises what the core refuses as a wrong setting."""
     inventory = info._inventory
-    answers = {} if inventory is None else inventory.answers
+    if inventory is not None and inventory.failure is not None:
+        return _closed(query, inventory.failure)
     origin = None if inventory is None else inventory.origin
     if origin is not None and origin.system != sys.platform:
-        return _closed(query, RunError("core_error", _STALE), answers)
+        return _closed(query, RunError("core_error", _STALE))
     try:
-        core = _core.configured_core() if origin is None else origin.path
+        core = _core.configured_core() if origin is None else Path(origin.path)
     except ValueError as error:
-        return _closed(query, RunError("core_error", str(error)), answers)
+        return _closed(query, RunError("core_error", str(error)))
     request_id = uuid.uuid4().hex
 
     def question(hello: Hello):
@@ -124,32 +150,32 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
 
     answer = ask_core(core, question, _core.WATCHDOG_SECONDS)
     if isinstance(answer, RunError):
-        return _closed(query, answer, answers)
+        return _closed(query, answer)
     raise_refusal(answer)
     return answer.features
 
 
-def _delivered_names(query: dict, answers: dict) -> tuple[str, ...]:
-    """The row names of the default answers for this operation and these
-    permissions, empty where none came."""
-    asked = (query["operation"], query.get("permissions"))
-    return next((tuple(row.name for row in rows) for key, rows in answers.items() if key[:2] == asked), ())
-
-
-def _closed(query: dict, error: RunError, answers: dict) -> tuple[FeatureStatus, ...]:
-    """Every row the question would answer with, unavailable for `error`."""
-    if delivered := _delivered_names(query, answers):
-        names = delivered
-    elif query.get("permissions") == _APP_TOOLS:
-        names = (_APP_TOOLS,)
-    elif query["operation"] == "auth":
-        names = (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
-    elif query["operation"] is None:
-        names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
-    else:
-        names = tables.DISCOVERY_FEATURES
+def _names(query: dict) -> tuple[str, ...]:
+    """The row names of a successful answer to the question, and every selected one."""
+    operation = query["operation"]
+    if operation == "auth":
+        return (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
+    if operation is None:
+        return tuple(feature["name"] for feature in tables.RUN_FEATURES)
+    chat, selected, scopes = operation == "interactive", query["selected"], tables.DISCOVERY_SCOPES
+    if query["permissions"] == _APP_TOOLS:
+        # The profile's row, then what the question selects: the parts first.
+        order = sorted((name for name in tables.DISCOVERY_FEATURES if name in selected),
+                       key=lambda name: (scopes.get(name) != "selected", scopes.get(name) != "chat"))
+        return (_APP_TOOLS, *order)
+    everywhere = (None, "chat" if chat else "run")
+    names = tuple(name for name in tables.DISCOVERY_FEATURES if scopes.get(name) in everywhere or name in selected)
     # The core lists the native tools for every run, and for a chat that names one.
-    if names != (_APP_TOOLS,) and (query["operation"] == "run"
-                                   or query["operation"] == "interactive" and query["native_tools"]):
-        names += tuple(name for name in tables.NATIVE_TOOL_RULES["tools"] if name not in names)
-    return tuple(FeatureStatus(name, False, error.code, error.message) for name in names)
+    if not chat or query["native_tools"]:
+        names += tuple(tables.NATIVE_TOOL_RULES["tools"])
+    return names
+
+
+def _closed(query: dict, error: RunError) -> tuple[FeatureStatus, ...]:
+    """Every row the question would answer with, unavailable for `error`."""
+    return tuple(FeatureStatus(name, False, error.code, error.message) for name in _names(query))

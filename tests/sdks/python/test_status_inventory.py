@@ -17,7 +17,7 @@ from _repository import CURRENT, OLDER_CORE
 from _rule_values import CASES
 from _rule_facts import FakeCore, ask_real_core, changed_entries, complete, listing_steps
 from _scenarios import READ_PROMPT, install_fake, read_observations
-from agent_subprocess import Client, ProviderInfo, _core, _run_check, _status, _wire
+from agent_subprocess import Client, ProviderInfo, RunSettingError, _core, _core_check, _run_check, _status, _wire
 from agent_subprocess import _protocol_tables as tables
 
 _STALE = _status._STALE
@@ -114,15 +114,111 @@ class InventoryTest(unittest.TestCase):
         for query in (_QUERY, dict(operation="interactive", selected=("interrupt",)),
                       dict(permissions="prompt_only", selected=("reports",)),
                       dict(operation="run", permissions="app_tools", selected=("turn_usage",))):
-            with self.subTest(query=query), Starts() as started:
-                rows = info.feature_status(**query)
+            with self.subTest(query=query):
+                answered = self.names(**query)
+                with Starts() as started:
+                    rows = info.feature_status(**query)
                 self.assert_closed(rows, _core._cannot_run(gone))
-                default = {key: value for key, value in query.items() if key != "selected"}
-                self.assertEqual([row.name for row in rows], self.names(**default))
+                unlisted = [name for name in query["selected"] if name not in answered]
+                self.assertEqual([row.name for row in rows], answered + unlisted)
                 self.assertEqual(started, [])
-        app = info.feature_status(operation="run", permissions="app_tools", selected=("turn_usage",))
-        self.assertEqual(len(self.info.feature_status(operation="run", permissions="app_tools")), 1)
-        self.assertEqual([row.name for row in app], ["app_tools"])
+
+    def test_a_failed_listing_never_goes_to_another_core(self):
+        client = Client()
+        client._core = Path(self.folder.name) / "absent-core"
+        info = asyncio.run(client.list_providers())[0]
+        with patch.object(_core, "configured_core", return_value=real_core()), Starts() as started:
+            for query in ({}, _QUERY, {"operation": "auth"}):
+                with self.subTest(query=query):
+                    rows = pickle.loads(pickle.dumps(info)).feature_status(**query)
+                    self.assert_closed(rows, info.error.message)
+        self.assertEqual(started, [])
+
+    def test_a_pickle_and_a_repr_carry_no_path_of_the_core(self):
+        absent = listed({"codex": str(Path(self.folder.name) / "absent-codex"),
+                         "claude": str(Path(self.folder.name) / "absent-claude")})["codex"]
+        self.assertIsNone(absent.executable)
+        # A path of one system does not load on another.
+        self.assertNotIn(b"pathlib", pickle.dumps(absent))
+        for private in (str(real_core()), "_Origin(", "cli_missing"):
+            self.assertNotIn(private, repr(absent._inventory))
+        self.assertNotIn(str(real_core()), repr(absent._inventory.origin))
+
+    def test_wrong_native_tools_are_a_wrong_setting_and_run_no_code(self):
+        class Hostile:
+            def __bool__(self):
+                raise AssertionError("ran __bool__")
+            __len__ = __str__ = __eq__ = __ne__ = __bool__
+
+        for name, value in (("an object", Hostile()), ("a number", 1), ("none", None),
+                            ("an unregistered name", ("shell",)), ("a long name", ("x" * 9_000_000,)),
+                            ("many long names", ["x" * 9000] * 1100), ("a name twice", ("web_search",) * 2000)):
+            for operation in ("run", "interactive"):
+                with self.subTest(wrong=name, operation=operation):
+                    with self.assertRaises(RunSettingError) as caught:
+                        self.info.feature_status(operation=operation, native_tools=value)
+                    self.assertEqual((caught.exception.code, caught.exception.reason, caught.exception.tool),
+                                     ("invalid_request", "invalid", "native_tools"))
+        with self.assertRaisesRegex(ValueError, "native_tools requires"):
+            self.info.feature_status(native_tools=Hostile())
+
+    def test_no_code_of_a_value_or_its_class_runs(self):
+        def refuse(*_):
+            raise AssertionError("ran code of the value")
+
+        class Meta(type):
+            __eq__ = __ne__ = __hash__ = refuse
+
+        class Hostile(metaclass=Meta):
+            __eq__ = __ne__ = __hash__ = __bool__ = __len__ = __str__ = refuse
+
+        class Text(str):
+            __eq__ = __ne__ = __hash__ = __len__ = __str__ = refuse
+
+        for name, value in (("an instance of a hostile class", Hostile()), ("a str subclass", (Text("web_search"),)),
+                            ("a lone surrogate", ("\ud800",)), ("a very long name", ["x" * 9_000_000])):
+            with self.subTest(native_tools=name):
+                with self.assertRaises(RunSettingError) as caught:
+                    self.info.feature_status(operation="run", native_tools=value)
+                self.assertEqual((caught.exception.reason, caught.exception.tool), ("invalid", "native_tools"))
+        for query, message in (
+                (dict(operation=Hostile()), "operation must be run or interactive."),
+                (dict(operation="run", session=Hostile()), "Invalid session or resume selector."),
+                (dict(operation="run", resume=Hostile()), "Invalid session or resume selector."),
+                (dict(operation="run", permissions=Hostile()), "Invalid permissions selector."),
+                (dict(operation="run", approval_mode=Hostile()), "Invalid approval_mode selector."),
+                (dict(operation="run", selected=Hostile()), "selected must be a tuple of registered feature names."),
+                (dict(operation="run", selected=(Text("reports"),)),
+                 "selected must be a tuple of registered feature names."),
+                (dict(permissions=Hostile()), "Invalid permissions. Expected"),
+                (dict(permissions=Text("prompt_only")), "Invalid permissions. Expected"),
+                (dict(session=Hostile()), "Invalid session. Expected"),
+                (dict(native_tools=Hostile()), "native_tools requires")):
+            with self.subTest(query=list(query), message=message):
+                with self.assertRaises(ValueError) as caught:
+                    self.info.feature_status(**query)
+                self.assertIn(message, str(caught.exception))
+        # A str subclass names what its text names, as it did before the core answered.
+        plain = dict(operation="interactive", permissions="user_cli", session="persistent", approval_mode="ask")
+        for extra in ({}, {"selected": ("reports",)}):
+            with self.subTest(str_subclass=extra):
+                subclassed = {key: Text(value) for key, value in plain.items()}
+                self.assertEqual(self.info.feature_status(**subclassed, **extra),
+                                 self.info.feature_status(**plain, **extra))
+        self.assertEqual(self.info.feature_status(operation=Text("auth")), self.info.feature_status(operation="auth"))
+
+    def test_a_replaced_entry_carries_no_facts_of_the_one_it_was_made_from(self):
+        client = Client()
+        client._core = Path(self.folder.name) / "absent-core"
+        failed = asyncio.run(client.list_providers())[0]
+        for name, info in (("listed", self.info), ("failed", failed)):
+            changed = dataclasses.replace(info)
+            for operation in ("run", "interactive", "auth"):
+                with self.subTest(entry=name, operation=operation), \
+                        patch.object(_core, "configured_core", return_value=real_core()):
+                    rows = changed.feature_status(operation=operation)
+                    self.assertTrue(rows)
+                    self.assertEqual([row.name for row in rows if row.available], [])
 
     def test_a_copy_and_a_pickle_answer_alike(self):
         expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
@@ -159,18 +255,24 @@ class HandBuiltTest(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertEqual(old.feature_status(**query), ProviderInfo("codex").feature_status(**query))
 
-    def test_without_a_core_the_generated_names_answer(self):
-        with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
-            run = ProviderInfo("codex").feature_status(operation="run")
-            chat = ProviderInfo("codex").feature_status(operation="interactive")
-            named = ProviderInfo("codex").feature_status(operation="interactive", native_tools=("web_search",))
-            app = ProviderInfo("claude").feature_status(operation="run", permissions="app_tools")
-        tools = set(tables.NATIVE_TOOL_RULES["tools"])
-        self.assertEqual({row.name for row in run}, {*tables.DISCOVERY_FEATURES, *tools})
-        self.assertEqual({row.name for row in chat}, set(tables.DISCOVERY_FEATURES))
-        self.assertEqual({row.name for row in named}, {*tables.DISCOVERY_FEATURES, *tools})
-        self.assertEqual({row.code for row in (*run, *app)}, {"core_error"})
-        self.assertEqual([row.name for row in app], ["app_tools"])
+    def test_without_a_core_the_rows_are_named_as_an_answer_names_them(self):
+        parts = ("app_tools_multi_server", "app_tools_system_prompt", "turn_usage", "text")
+        queries = [{}, {"selected": ("reports",)}, {"operation": "auth"}]
+        for operation in ("run", "interactive"):
+            for selected in ((), ("reports",), ("turn_usage",), ("app_tools_multi_server",), ("image_input",), parts):
+                queries.append({"operation": operation, "selected": selected})
+                queries.append({"operation": operation, "selected": selected, "permissions": "app_tools"})
+            queries.append({"operation": operation, "native_tools": ("web_search",)})
+        for query in queries:
+            with self.subTest(query=query):
+                answered = [row.name for row in ProviderInfo("claude").feature_status(**query)]
+                with patch.object(_core, "configured_core", return_value=Path(tempfile.gettempdir()) / "absent-core"):
+                    closed = ProviderInfo("claude").feature_status(**query)
+                self.assertEqual({row.code for row in closed}, {"core_error"})
+                names = [row.name for row in closed]
+                # The answer's names in its order, and the selected ones it does not list.
+                self.assertEqual([name for name in names if name in answered], answered)
+                self.assertEqual(set(names) - set(answered), set(query.get("selected", ())) - set(answered))
 
 
 class ScriptedCoreTest(unittest.TestCase):
@@ -278,6 +380,29 @@ class ContradictionTest(unittest.TestCase):
         self.assert_nothing_available("auth", "too_old_but_new")
 
 
+class InventoryFactsTest(unittest.TestCase):
+    """The facts a status question gives back to the core."""
+
+    def test_whole_numbers_stay_whole_at_any_size(self):
+        line = '{"version": [%d, %d], "used": 0.5}' % (10 ** 19, -(2 ** 64))
+        parsed = _wire._DECODER.decode(line)
+        facts = _wire._inventory_facts({"version": parsed["version"], "limits": parsed["used"]})
+        self.assertEqual(json.dumps(facts), '{"version": [10000000000000000000, -18446744073709551616], "limits": 0.5}')
+
+    def test_a_whole_number_written_as_a_decimal_stays_whole(self):
+        line = '{"version": 9007199254740993.0, "plan": 1E+3, "limits": [-9007199254740993.00, 0.5, 100.0]}'
+        facts = _wire._inventory_facts(_wire._DECODER.decode(line))
+        self.assertEqual(json.dumps(facts),
+                         '{"version": 9007199254740993, "plan": 1000, "limits": [-9007199254740993, 0.5, 100]}')
+
+    def test_a_huge_exponent_builds_no_giant_number(self):
+        parsed = _wire._DECODER.decode('{"window_minutes": 1E+999999999}')
+        # No field allows it, and as a fact it would not be written out digit by digit.
+        with self.assertRaisesRegex(_wire.WireError, "window_minutes"):
+            _wire._validate(dict(parsed, kind="session", used_percent=1, resets_at=None), "limits", _wire._WINDOW)
+        self.assertEqual(_wire._inventory_facts({"limits": parsed["window_minutes"]}), {"limits": float("inf")})
+
+
 class DeliveredAnswersTest(unittest.TestCase):
     """The default answers as a core sends them: a wrong shape is a bad frame."""
 
@@ -295,9 +420,54 @@ class DeliveredAnswersTest(unittest.TestCase):
                 ("a short key", dict(good, queries=[[key[:4], [0]]])),
                 ("a row with another member", dict(good, answers=[dict(row, other=1)])),
                 ("a row of another type", dict(good, answers=[dict(row, available=1)])),
+                ("a number for resume", dict(good, queries=[[[*key[:3], 0, key[4]], [0]]])),
+                ("an unknown operation", dict(good, queries=[[["chat", *key[1:]], [0]]])),
+                ("an unknown profile", dict(good, queries=[[[key[0], "all", *key[2:]], [0]]])),
+                ("an unknown session", dict(good, queries=[[[*key[:2], "kept", *key[3:]], [0]]])),
+                ("an unknown approval mode", dict(good, queries=[[[*key[:4], "never"], [0]]])),
+                ("a key twice", dict(good, queries=[[key, [0]], [key, [0]]])),
+                ("an answer without rows", dict(good, queries=[[key, []]])),
+                ("an unknown row name", dict(good, answers=[dict(row, name="bogus")])),
+                ("a row name twice", dict(good, queries=[[key, [0, 0]]])),
+                ("queries that are no list", {"queries": {}, "answers": [row]}),
+                ("queries as text", {"queries": "", "answers": [row]}),
+                ("answers that are no list", {"queries": [], "answers": {}}),
+                ("answers as text", {"queries": [], "answers": ""}),
+                ("both empty objects", {"queries": {}, "answers": {}}),
+                ("a query that is no pair", dict(good, queries=[{"a": 1, "b": 2}])),
+                ("a query as text", dict(good, queries=["ab"])),
+                ("a key that is no list", dict(good, queries=[["abcde", [0]]])),
+                ("numbers that are no list", dict(good, queries=[[key, {}]])),
+                ("numbers as text", dict(good, queries=[[key, ""]])),
                 ("no object", [])):
             with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
                 _wire._status_answers(json.loads(json.dumps(value)))
+
+    def test_a_wrong_fresh_answer_is_refused(self):
+        row = {"name": "text", "available": True, "code": None, "message": None, "minimum_version": None,
+               "reason": None, "remedy": None, "live_verified": None, "deferred_checks": [],
+               "eligible_native_tools": []}
+        refusal = {"raise_as": "setting", "code": "invalid_request", "message": "No.",
+                   "reason": None, "tool": None, "remedy": None}
+
+        def answer(**members):
+            frame = {"type": "status", "id": "q", "refusal": None, "features": [row], **members}
+            return _core_check.StatusFrames("q").accept(json.dumps(frame).encode())
+
+        self.assertEqual(len(answer().features), 1)
+        self.assertEqual(answer(refusal=refusal, features=[]).refusal, refusal)
+        for name, members in (
+                ("no rows", {"features": []}),
+                ("a refusal beside rows", {"refusal": refusal}),
+                ("a refusal as the run's result", {"refusal": dict(refusal, raise_as="result"), "features": []}),
+                ("an unknown row name", {"features": [dict(row, name="bogus")]}),
+                ("a row name twice", {"features": [row, row]}),
+                ("rows that are no list", {"features": {}}),
+                ("a refusal that is no object", {"refusal": [], "features": []}),
+                ("row checks that are no list", {"features": [dict(row, deferred_checks={})]}),
+                ("row tools as text", {"features": [dict(row, eligible_native_tools="")]})):
+            with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
+                answer(**members)
 
 
 if __name__ == "__main__":

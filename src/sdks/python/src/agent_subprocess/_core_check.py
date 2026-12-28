@@ -17,7 +17,7 @@ from ._core_operations import SessionOperation
 from ._models import FeatureStatus, RunError, RunEvent
 from ._protocol_tables import CHECK_RAISE_AS, ERROR_CODES, RUN_ONLY_ERROR_CODES, RUN_VALIDATION_MESSAGES
 from ._wire import Field, Finished, Hello, WireError, parse_frame
-from ._wire import _STATUS_ROW, _is_list, _status_row
+from ._wire import _STATUS_ROW, _is_list, _status_row, _status_rows
 from ._wire import _ClosedMembers, _bad_frame, _is_bool, _is_optional_object, _is_optional_str, _is_str, _one_of, _validate
 
 if TYPE_CHECKING:
@@ -75,10 +75,12 @@ class CheckFrames:
         return Checked(frame["refusal"], frame["control_lane"])
 
 
+# A status question is refused only as a wrong setting.
+_STATUS_REFUSAL = _ExactMembers({**_REFUSAL, "raise_as": Field(_one_of("setting"))})
 _STATUS = _ExactMembers({
     "type": Field(_is_str),
     "id": Field(_is_str),
-    "refusal": Field(_is_optional_object, inner=_REFUSAL),
+    "refusal": Field(_is_optional_object, inner=_STATUS_REFUSAL),
     "features": Field(_is_list, inner=(_ExactMembers(_STATUS_ROW),)),
 })
 
@@ -104,7 +106,12 @@ class StatusFrames:
         _validate(frame, "status", _STATUS)
         if frame["id"] != self._request_id:
             raise _bad_frame("The core sent an invalid status (id).")
-        return Reported(frame["refusal"], tuple(map(_status_row, frame["features"])))
+        rows = [_status_row(row) for row in frame["features"]]
+        if frame["refusal"] is None:
+            return Reported(None, _status_rows(rows))
+        if rows:  # a refusal answers instead of the rows
+            raise _bad_frame("The core sent an invalid status (features).")
+        return Reported(frame["refusal"], ())
 
 
 def _encode_payload(transport: weakref.ref, operation: "RunOperation", host_cwd: str | OSError | None,

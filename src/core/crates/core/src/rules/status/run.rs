@@ -196,22 +196,28 @@ pub(super) fn statuses(
     statuses
 }
 
-/// One registry feature; None where it does not belong to a run.
-fn feature(ask: &Ask, name: &'static str) -> Option<Status> {
-    if let Some(part) = app::part_refusal(name) {
-        return ask.query.selected.contains(&name).then_some(part);
+/// Whether this question lists the feature, by its scope in the registry.
+fn listed(ask: &Ask, name: &str) -> bool {
+    match table::DISCOVERY_SCOPES.iter().find(|(scoped, _)| *scoped == name) {
+        Some((_, "run")) => !ask.query.chat,
+        Some((_, "chat")) => ask.query.chat,
+        Some(_) => ask.query.selected.contains(&name),
+        None => true,
     }
-    let chat = ask.query.chat;
-    if name == crate::run::run_usage::TURN_USAGE && !chat {
+}
+
+/// One registry feature; None where the question does not list it.
+fn feature(ask: &Ask, name: &'static str) -> Option<Status> {
+    if !listed(ask, name) {
         return None;
     }
+    if let Some(part) = app::part_refusal(name) {
+        return Some(part);
+    }
     if model::is_model_feature(name) {
-        return (!chat).then(|| model::status(ask, name));
+        return Some(model::status(ask, name));
     }
     if ADMISSION.contains(&name) {
-        if chat {
-            return None;
-        }
         return Some(if ask.templated(name) {
             admission::templated(ask, name)
         } else {

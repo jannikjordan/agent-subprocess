@@ -24,7 +24,7 @@ from agent_subprocess import (
     RunRequest,
     RunResult,
 )
-from agent_subprocess import _core
+from agent_subprocess import _core, _json_syntax
 from agent_subprocess import _wire as wire
 from agent_subprocess._wire import (
     CANCEL_FRAME,
@@ -440,6 +440,44 @@ class ExactPayloadTest(unittest.TestCase):
                 self.decode(raw)
             self.assertEqual(caught.exception.code, "core_error")
         self.assertEqual(self.decode(b'[1.' + b'0' * 62 + b']'), [1])
+
+    def test_plain_fields_keep_the_refusals_of_exact_ones(self):
+        def decode(payload, limit=1024 * 1024):
+            field = wire.Field(lambda value: True, inner=wire.PlainPayload(limit))
+            line = b'{"payload":' + payload + b',"type":"fixture"}'
+            return parse_frame(line, tables={"fixture": {"payload": field}})["payload"]
+
+        self.assertEqual(
+            decode(br'{"a":[true,null,-0,9223372036854775807],"b":"\uD834\uDD1E"}'),
+            {"a": [True, None, 0, 9223372036854775807], "b": "\U0001D11E"},
+        )
+        for raw in (
+            b'{"a":1,"a":2}', br'{"a":[{"x":0,"\u0078":1}]}',
+            br'{"a":"\ud800"}', br'[{"\uDEAD":1}]', b'{"a":"\xff"}', b'"a\nb"',
+            b'[9223372036854775808]', b'[-9223372036854775809]', b'[1' + b'0' * 5000 + b']',
+            b'[1.0]', b'[1e3]', b'[1e999]', b'[1,]', b'[01]', b'[NaN]', b'[-Infinity]',
+        ):
+            with self.subTest(raw=raw[:40]), self.assertRaises(WireError) as caught:
+                decode(raw)
+            self.assertEqual(caught.exception.code, "core_error")
+
+        compact = '{"x":"\U0001D11E"}'.encode("utf-8")
+        decode(br'{ "x" : "\uD834\uDD1E" }', len(compact))
+        with self.assertRaises(WireError):
+            decode(compact, len(compact) - 1)
+        for depth, accepted in ((32, True), (33, False), (100_000, False)):
+            for raw in (b"[" * depth + b"]" * depth, b'{"x":' * depth + b"0" + b"}" * depth):
+                with self.subTest(depth=depth, raw=raw[:5]):
+                    with nullcontext() if accepted else self.assertRaises(WireError):
+                        decode(raw)
+        decode(b"[" + b"0," * 65_534 + b"0]")
+        with self.assertRaises(WireError):
+            decode(b"[" + b"0," * 65_535 + b"0]")
+        with self.assertRaises(WireError):
+            parse_frame(
+                br'{"payload":0,"type":"fixture","\u0070ayload":1}',
+                tables={"fixture": {"payload": wire.Field(lambda value: True, inner=wire.PlainPayload(16))}},
+            )
 
     def test_repeated_exact_fields_are_rejected_before_assignment(self):
         for line in (
@@ -1993,7 +2031,7 @@ class RoundThreeTest(unittest.TestCase):
         )
         for backend in (decimal, _pydecimal):
             with mock.patch.multiple(
-                wire, decimal=backend, Decimal=backend.Decimal,
+                _json_syntax, decimal=backend, Decimal=backend.Decimal,
                 _QUIET=backend.Context(traps=[]),
             ):
                 for number in invalid:
@@ -2013,7 +2051,7 @@ class RoundThreeTest(unittest.TestCase):
         )
         for backend in (decimal, _pydecimal):
             with mock.patch.multiple(
-                wire, decimal=backend, Decimal=backend.Decimal,
+                _json_syntax, decimal=backend, Decimal=backend.Decimal,
                 _QUIET=backend.Context(traps=[]),
             ):
                 for number in valid:

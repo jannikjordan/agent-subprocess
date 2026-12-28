@@ -425,8 +425,8 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     await asyncio.gather(*tasks, return_exceptions=True)
             for owner in transports:
                 await owner.closed()
-            # The core without a required feature is an older one: its entries have no inventory.
-            self.assertIsNone(b[0]._inventory)
+            # The core without a required feature is an older one: its entries keep the failure only.
+            self.assertEqual((b[0]._inventory.failure, b[0]._inventory.origin), (b[0].error, None))
             hellos = [info._inventory.origin.features for info in (a[0], old[0])]
             a, b, old = ([on_real_core(info) for info in pair] for pair in (a, b, old))
             self.assertEqual(hellos, [CURRENT, CURRENT])
