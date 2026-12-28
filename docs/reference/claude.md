@@ -45,10 +45,10 @@ Claude reads such text as a command.
 - In interactive `user_cli` sessions and configured runs, commands run as in the
   CLI, with the user's setup. ⚠️ Treat text sent there as trusted input.
 - `/clear` in a `user_cli` chat ends the chat with an error today.
-- When Claude does not run the command in this environment, the run or turn fails
-  with `invalid_request`. The model did not see the text; a chat stays usable.
-  Answer text sent before the refusal cannot be taken back. Restricted routes
-  refuse known commands this way.
+- When Claude does not run the command here, the run or turn fails with
+  `invalid_request`. The model did not see the text.
+- A chat stays usable. Answer text sent before the refusal cannot be taken back.
+  Restricted routes refuse known commands this way.
 - The core reads Claude's structured mark, not its sentence. A CLI without the
   mark behaves as before.
 - An unknown command name reaches the model. The library never changes the
