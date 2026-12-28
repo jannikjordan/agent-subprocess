@@ -11,6 +11,19 @@ from .schema_fields import Walker, declared
 BARRIERS = {"interactive": "COMMANDS_DONE", "configured_run": "RUN_COMMANDS_DONE"}
 
 
+# What may stand beside the branches of a frame that is one of them.
+_ROOT_PROSE = {"$schema", "$id", "title", "description", "$comment", "oneOf"}
+
+
+def branches_of(walker: Walker, stem: str) -> list:
+    """The `oneOf` of a schema that holds every constraint of its frame."""
+    schema = walker.load(stem)
+    beside = sorted(key for key in schema.keys() - _ROOT_PROSE if not key.startswith("x-"))
+    if beside:
+        raise ValueError(f"the tables do not translate {', '.join(beside)} beside the branches of {stem}")
+    return schema["oneOf"]
+
+
 def update_error(walker: Walker, entries: dict) -> None:
     """A failed update names a code that one of the result cases admits."""
     stem, result = walker.node("cli-update", "/$defs/result")
@@ -39,7 +52,7 @@ def check_forbidden(branches: dict) -> None:
 def finished(walker: Walker) -> dict[str, Table]:
     """One `finished` table per operation: its own member, and every other forbidden."""
     branches = {next(name for name in branch["required"] if name != "type"): branch
-                for branch in walker.load("finished")["oneOf"]}
+                for branch in branches_of(walker, "finished")}
     check_forbidden(branches)
     tables = {}
     for name, branch in branches.items():
@@ -68,7 +81,7 @@ def finished(walker: Walker) -> dict[str, Table]:
 
 def commands_done(walker: Walker) -> dict[str, Table]:
     """The barrier of each reader: the codes it admits differ."""
-    schema = walker.load("commands-done")
+    schema = declared(walker.load("commands-done"))
     codes = schema["properties"]["error_code"].get("x-codes")
     if codes is None or set(codes) != set(BARRIERS):
         raise ValueError("commands-done needs x-codes for every reader of the barrier")
@@ -101,6 +114,8 @@ def provider_info(walker: Walker) -> Table:
     codes = [code for code in enum_of(walker, "error_code") if code not in opt_in]
     error["code"] = Field(Check("one_of", tuple(codes)))
     inner = walker.record(failure_stem, failure, error, closed=False)
+    excluded = rules.condition(walker, stem, {"not": node["properties"]["error"]["not"]})
+    inner = replace(inner, rules=(*inner.rules, excluded))
     entries["error"] = Field(Check("is_optional_object"), inner=inner)
     answers = entries["status_answers"]
     if not isinstance(answers.inner, Payload):
@@ -196,7 +211,8 @@ def row_members(walker: Walker, unique: bool = False) -> dict:
 def commands(walker: Walker) -> Variants:
     """The members of each session command beside its type and ID."""
     tables = {}
-    for branch in walker.load("session-command")["oneOf"]:
+    for branch in branches_of(walker, "session-command"):
+        declared(branch)
         kind = branch["properties"]["type"]["const"]
         entries = walker.members("session-command", branch)
         command_id = entries.pop("command_id")

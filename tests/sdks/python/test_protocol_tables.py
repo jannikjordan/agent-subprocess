@@ -191,6 +191,46 @@ class ProtocolTablesTest(unittest.TestCase):
                          (("auth", "install_cli"), ("auth", "gui_sign_in")))
         self.assertEqual(_protocol_tables.PUBLIC_AUTH_REASONS, ("cli_too_old",))
 
+    def described(self, stem: str, change):
+        """The frame description of the schemas, with `change` applied to a copy of one."""
+        schema = deepcopy(generator.load(stem))
+        change(schema)
+        load = generator.load
+        with patch.object(generator, "load", lambda other: schema if other == stem else load(other)):
+            return generator.describe_frames()
+
+    def test_no_constraint_of_a_frame_is_dropped(self):
+        branch = lambda schema: schema["oneOf"][0]
+        payload = ("$defs", "provider_info", "properties", "operation_facts_v1")
+        cases = (
+            ("finished", lambda schema: schema.update(required=["type"])),
+            ("session-command", lambda schema: schema.update(**{"not": {"required": ["x"]}})),
+            ("session-command", lambda schema: branch(schema)["required"].append("undeclared")),
+            ("commands-done", lambda schema: schema["required"].append("undeclared")),
+            ("common", lambda schema: self.node_at(schema, payload).update(allOf=[{"required": ["auth"]}])),
+        )
+        for stem, change in cases:
+            with self.subTest(stem=stem), self.assertRaises(ValueError):
+                self.described(stem, change)
+
+    def test_a_condition_in_the_data_of_a_session_event_stays_a_rule(self):
+        only_kind = {"if": {"properties": {"kind": {"const": "session"}}},
+                     "then": {"properties": {"data": {"$ref": "common.schema.json#/$defs/wire_id"}}}}
+        tables = self.described("session-event", lambda schema: schema["$defs"]["session"].update(allOf=[only_kind]))
+        self.assertEqual([rule.kind for rule in tables["SESSION_DATA"].tables["session"].rules], ["if"])
+
+    def test_the_excluded_errors_of_an_inventory_entry_come_from_the_schema(self):
+        def change(schema):
+            excluded = schema["$defs"]["provider_info"]["properties"]["error"]["not"]
+            excluded["anyOf"].append({"required": ["message"]})
+
+        description = Description(self.described("common", change))
+        entry = {"provider": "codex", "executable": None, "version": None, "compatible": False,
+                 "auth_status": "unknown", "plan": None, "limits": [], "usage_status": "not_requested",
+                 "error": {"code": "cli_missing", "message": "m"}}
+        self.assertFalse(description.table("PROVIDER_INFO", entry))
+        self.assertTrue(Description(generator.describe_frames()).table("PROVIDER_INFO", entry))
+
     def node_at(self, schema, path):
         for key in path:
             schema = schema[key]

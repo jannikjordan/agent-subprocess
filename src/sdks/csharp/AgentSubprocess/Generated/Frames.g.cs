@@ -186,6 +186,7 @@ internal static class Frames
             new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
             new Rule("if", new Rule("requires", "resets_at"), new Rule("requires", "tool"), new Rule("all")),
             new Rule("if", new Rule("requires", "resets_at"), new Rule("all", new Rule("member", "code", new Rule("in", "quota_exceeded")), new Rule("member", "tool", new Rule("in", "image_generation"))), new Rule("all")),
+            new Rule("not", new Rule("all", new Rule("is", "object"), new Rule("any", new Rule("requires", "tool"), new Rule("member", "code", new Rule("in", "output_invalid", "session_busy", "session_not_found"))))),
         ])),
         ["features"] = new(new("array", new Check("matches", "[a-z][a-z0-9_]*"), 0m, null, true), Required: false, Inner: new Items(null)),
         ["feature_checks"] = new(new("is_object"), Required: false, Inner: new Payload(false, 33554432)),

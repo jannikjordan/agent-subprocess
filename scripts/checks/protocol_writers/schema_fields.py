@@ -219,6 +219,9 @@ class Walker:
         return limits[name]
 
     def payload(self, stem: str, node: dict) -> tuple:
+        conditions = [key for key in rules.ACROSS if key in node]
+        if conditions:  # no table reads inside a payload for them, so they would be lost
+            raise ValueError(f"the tables do not translate {', '.join(conditions)} on a payload: {node}")
         if node["x-payload"] == "json":
             name = {"object": "is_object", "array": "is_list", None: "anything"}[node.get("type")]
             return Check(name), True, {}
