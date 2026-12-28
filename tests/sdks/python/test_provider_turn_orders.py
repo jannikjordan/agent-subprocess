@@ -10,7 +10,7 @@ from agent_subprocess import AnswerSnapshot, ApprovalRequest, ApprovalResolved, 
 from agent_subprocess._transport import handshake as _handshake
 from test_chat_check import ChatFixture, _HELLO, _LINE, answer
 from test_native_sessions import CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, expected, native
-from test_session_agents import claude_child_approval, task
+from test_session_agents import BASH, claude_child_approval, task
 
 WAITS = turns.WAITS
 Kept = turns.Kept
@@ -370,6 +370,39 @@ class CheckedFrameTest(turns.ProviderTurnCase):
                 await self.close(session, events)
 
     @needs_debug_core
+    async def test_an_older_sdk_gets_no_child_card_when_cli_frames_are_read_after_the_message(self):
+        # The adapter can write the message before it reads what the CLI said on its own.
+        script = self.script(
+            task("task_started", task_type="local_agent", task_id="task-9", run_id="run-9"),
+            user("Second"), *notified(), INIT, said("cli"),
+            claude_child_approval("child", agent="task-9")[0], denied("child"),
+            ended("cli", 2, **origin()), INIT, said("mine", user_message_uuid=MINE),
+            ended("mine", 3, user_message_uuid=MINE),
+        )
+        with self.older_sdk():
+            async with self.opened(script) as session:
+                events = await self.second(session)
+                [(_, texts, finished)] = await self.turns(events)
+                self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
+                await self.close(session, events)
+
+    @needs_debug_core
+    async def test_an_older_sdks_child_request_is_shown_once_the_message_is_named(self):
+        ask, allow = claude_child_approval("child", agent="task-9", behavior="allow", updatedInput=BASH)
+        script = self.script(
+            task("task_started", task_type="local_agent", task_id="task-9", run_id="run-9"),
+            *notified(), user("Second"), INIT, ask, said("mine", user_message_uuid=MINE), allow,
+            ended("mine", 2, user_message_uuid=MINE),
+        )
+        with self.older_sdk():
+            async with self.opened(script, **HELD) as session:
+                events = await self.second(session)
+                [(_, texts, finished)] = await self.turns(
+                    events, answer=lambda card: session.reply(card.request_id, "allow"))
+                self.assertEqual((texts, finished.outcome), (["card", "mine"], "completed"))
+                await self.close(session, events)
+
+    @needs_debug_core
     async def test_the_grant_of_a_held_request_ends_with_the_cli_turn(self):
         script = self.script(
             task("task_started", task_type="local_agent", task_id="task-9", run_id="run-9"),
@@ -378,10 +411,10 @@ class CheckedFrameTest(turns.ProviderTurnCase):
             INIT, said("mine", user_message_uuid=MINE), ended("mine", 3, user_message_uuid=MINE),
         )
         with self.older_sdk():
-            async with self.opened(script) as session:
+            async with self.opened(script, **HELD) as session:
                 events = await self.second(session)
                 [(_, texts, finished)] = await self.turns(events)
-                self.assertEqual((texts, finished.outcome), (["card", "mine"], "completed"))
+                self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
                 await self.close(session, events)
 
     @needs_debug_core

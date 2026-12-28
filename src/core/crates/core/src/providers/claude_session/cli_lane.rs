@@ -2,7 +2,7 @@
 //! It exists also for an SDK that does not show it.
 
 use super::attribution::{Cli, Lane};
-use super::checked::Checked;
+use super::checked::{Checked, Kind};
 use super::provider_turns::is_reply;
 use super::*;
 
@@ -77,8 +77,10 @@ impl Connection<'_> {
         match std::mem::take(&mut self.turns.lane) {
             Lane::Direct => {}
             Lane::Held(held) => {
+                // A sub-agent's question is no sign of a turn of the CLI's.
                 let apart = held.frames.iter().any(|frame| {
-                    is_reply(frame) || !by_result && frame["type"] == "assistant"
+                    frame.kind() != Kind::Question { child: true }
+                        && (is_reply(frame) || !by_result && frame["type"] == "assistant")
                 });
                 if apart {
                     self.turns.lane = Lane::Held(held);
