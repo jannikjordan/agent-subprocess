@@ -7,5 +7,6 @@ pub mod hooks;
 #[cfg(not(debug_assertions))]
 #[path = "hooks/disabled.rs"]
 pub(crate) mod hooks;
+pub(crate) mod limits;
 pub(crate) mod schema_subset;
 pub(crate) mod time;

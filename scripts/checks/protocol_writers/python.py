@@ -22,6 +22,7 @@ def sdk_lines(load) -> list[str]:
     """Tables only the SDK's codec reads."""
     common = load("common")
     lines = [f"MAX_{name.upper()} = {value}" for name, value in common["x-limits"].items()]
+    lines.append(f"USAGE_WINDOW_MINUTES = {common['x-usage-window-minutes']!r}")
     lines += [f"OPT_IN_{name.upper()} = {value!r}" for name, value in common["x-opt-in"].items()]
     lines.append(f"PROTOCOL_VERSION = {load('hello')['properties']['protocol']['const']}")
     definitions = common["$defs"]

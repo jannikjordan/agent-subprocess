@@ -257,6 +257,12 @@ def limit_class(data: dict, model) -> str:
     return static_class("Limits", [number(name, value) for name, value in limits.items()])
 
 
+def usage_windows_class(model) -> str:
+    """The minutes of each subscription usage window."""
+    windows = model.load("common")["x-usage-window-minutes"]
+    return static_class("UsageWindowMinutes", [number(name, value) for name, value in windows.items()])
+
+
 def negotiation_classes(data: dict, model) -> list[str]:
     """What an SDK sends and accepts by what the core's `hello` lists."""
     common = model.load("common")
@@ -325,7 +331,7 @@ def inventory_class(model) -> str:
 def render_tables(data: dict, model) -> str:
     """Enumerations, limits and what negotiation and queues read; `model` is the generator."""
     blocks = [constants(name, data[name]) for name, _schema, _path in model.ENUMS]
-    blocks += [limit_class(data, model), *negotiation_classes(data, model), queue_class(data), inventory_class(model),
+    blocks += [limit_class(data, model), usage_windows_class(model), *negotiation_classes(data, model), queue_class(data), inventory_class(model),
                auth_routes_class(model),
                *address_classes(model)]
     distinct([block.split("\n", 1)[0].rsplit(" ", 1)[1] for block in blocks], "Generated")

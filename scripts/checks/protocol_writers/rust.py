@@ -21,6 +21,27 @@ def rust_version(minimum) -> str:
     return "None" if minimum is None else f"Some({list(minimum)})"
 
 
+# The limits of `x-limits` the core reads, and the Rust type of each.
+CORE_LIMITS = {"prompt_bytes": "usize", "images": "usize", "image_bytes": "usize", "image_base64_bytes": "usize",
+               "schema_bytes": "usize", "structured_output_bytes": "usize", "exact_json_containers": "usize",
+               "exact_json_values": "usize", "exact_json_number_bytes": "usize", "exact_json_digits": "usize",
+               "exact_json_exponent": "i16", "exact_json_least_magnitude": "i16", "exact_json_most_magnitude": "i16"}
+
+
+def render_limits(data: dict, model) -> str:
+    """The core's module of the limits every layer may read."""
+    common = model.load("common")
+    lines = [
+        "//! Generated from src/protocol/schema/common.schema.json.",
+        "//! Do not edit. Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
+        "",
+    ]
+    lines += [f"pub(crate) const {name.upper()}: {kind} = {common['x-limits'][name]};" for name, kind in CORE_LIMITS.items()]
+    lines += [f"pub(crate) const {name.upper()}_WINDOW_MINUTES: u32 = {minutes};"
+              for name, minutes in common["x-usage-window-minutes"].items()]
+    return "\n".join(lines) + "\n"
+
+
 def render(data: dict, model) -> str:
     """The core's run-mode table module for `data`, deterministic and formatted."""
     run = data["RUN_MODE"]

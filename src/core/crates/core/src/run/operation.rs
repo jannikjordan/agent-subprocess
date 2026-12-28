@@ -1,6 +1,7 @@
 //! The two operations: one provider run and one provider inventory.
 
 use crate::base::failure::{Error, Failure, Result};
+use crate::base::limits::PROMPT_BYTES as MAX_PROMPT_BYTES;
 use crate::install::compat::{HelpCache, Installation};
 use crate::install::discovery;
 use crate::providers::{Decoder, Launch, Provider, claude_session};
@@ -57,7 +58,6 @@ use {
     outcome::{FailureOrder, generation_unavailable, settle_provider, usable_run_answer},
 };
 
-const MAX_PROMPT_BYTES: usize = 1_048_576;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
 
 pub(crate) fn check_answer_bytes(

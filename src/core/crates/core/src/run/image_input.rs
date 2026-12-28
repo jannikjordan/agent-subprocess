@@ -1,6 +1,7 @@
 //! Image request envelopes are checked before any route or media probe.
 
 use crate::base::failure::Failure;
+use crate::base::limits::{IMAGE_BASE64_BYTES as MAX_ENCODED, IMAGE_BYTES as MAX_BYTES, IMAGES};
 use crate::system::process::{Stop, StopHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,8 +32,6 @@ mod budget;
 pub use budget::DecoderAllocator;
 
 pub(crate) const FEATURE: &str = "image_input";
-const MAX_BYTES: usize = 1_048_576;
-const MAX_ENCODED: usize = 1_572_864;
 /// Time from launch until the CLI has to accept the images or report its usage.
 const ACCEPTANCE_LIMIT: Duration = Duration::from_secs(30);
 
@@ -91,7 +90,7 @@ pub(crate) fn parse(raw: Option<&Value>) -> Result<Vec<Image>, ()> {
         return Ok(Vec::new());
     };
     let images: Vec<Image> = serde_json::from_str(raw.as_str().ok_or(())?).map_err(|_| ())?;
-    if !(1..=4).contains(&images.len()) {
+    if !(1..=IMAGES).contains(&images.len()) {
         return Err(());
     }
     let mut total = 0;

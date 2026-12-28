@@ -544,6 +544,21 @@ internal static class Limits
     public const long MaxContentBytes = 262144;
     public const long MaxNoticeMessageBytes = 4096;
     public const long MaxQuestionTools = 1024;
+    public const long MaxPromptBytes = 1048576;
+    public const long MaxImages = 4;
+    public const long MaxImageBytes = 1048576;
+    public const long MaxImageBase64Bytes = 1572864;
+    public const long MaxTags = 16;
+    public const long MaxTagKeyBytes = 64;
+    public const long MaxTagValueBytes = 256;
+    public const long MaxTagsBytes = 2048;
+    public const long MaxExactJsonContainers = 32;
+    public const long MaxExactJsonValues = 65536;
+    public const long MaxExactJsonNumberBytes = 64;
+    public const long MaxExactJsonDigits = 34;
+    public const long MaxExactJsonExponent = 999;
+    public const long MaxExactJsonLeastMagnitude = 308;
+    public const long MaxExactJsonMostMagnitude = 18;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;
@@ -554,6 +569,12 @@ internal static class Limits
     public const long ToolDataBytes = 1048576;
     public const ulong MaxCount = 18446744073709551615;
     public const long ProtocolVersion = 1;
+}
+
+internal static class UsageWindowMinutes
+{
+    public const long Session = 300;
+    public const long Weekly = 10080;
 }
 
 internal static class Features

@@ -231,6 +231,23 @@ class ProtocolTablesTest(unittest.TestCase):
         self.assertFalse(description.table("PROVIDER_INFO", entry))
         self.assertTrue(Description(generator.describe_frames()).table("PROVIDER_INFO", entry))
 
+    def test_every_hand_checked_limit_comes_from_the_schema(self):
+        common = generator.load("common")
+        limits = common["x-limits"]
+        images = generator.load("run")["properties"]["images"]
+        self.assertEqual(images["maxItems"], limits["images"])
+        self.assertEqual(images["items"]["properties"]["data"]["maxLength"], (limits["image_bytes"] + 2) // 3 * 4)
+        changed = deepcopy(common)
+        changed["x-limits"] = {name: value + 1 for name, value in limits.items()}
+        changed["x-usage-window-minutes"] = {"session": 1, "weekly": 2}
+        load = generator.load
+        with patch.object(generator, "load", lambda stem: changed if stem == "common" else load(stem)):
+            python, core = generator.render_python(generator.tables()), generator.RENDERERS["rust_limits"](generator.tables())
+        self.assertIn(f"MAX_TAGS_BYTES = {limits['tags_bytes'] + 1}", python)
+        self.assertIn("USAGE_WINDOW_MINUTES = {'session': 1, 'weekly': 2}", python)
+        self.assertIn(f"const IMAGES: usize = {limits['images'] + 1};", core)
+        self.assertIn("const WEEKLY_WINDOW_MINUTES: u32 = 2;", core)
+
     def node_at(self, schema, path):
         for key in path:
             schema = schema[key]

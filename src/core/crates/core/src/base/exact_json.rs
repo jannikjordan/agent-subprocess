@@ -10,12 +10,14 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
 use std::io::{self, Write};
 
-const MAX_CONTAINERS: usize = 32;
-const MAX_VALUES: usize = 65_536;
-const MAX_NUMBER_BYTES: usize = 64;
-const MAX_DIGITS: usize = 34;
-pub(crate) const MAX_SCHEMA_BYTES: usize = 16 * 1024;
-pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+use crate::base::limits::{
+    EXACT_JSON_CONTAINERS as MAX_CONTAINERS, EXACT_JSON_DIGITS as MAX_DIGITS, EXACT_JSON_EXPONENT,
+    EXACT_JSON_LEAST_MAGNITUDE, EXACT_JSON_MOST_MAGNITUDE,
+    EXACT_JSON_NUMBER_BYTES as MAX_NUMBER_BYTES, EXACT_JSON_VALUES as MAX_VALUES,
+};
+pub(crate) use crate::base::limits::{
+    SCHEMA_BYTES as MAX_SCHEMA_BYTES, STRUCTURED_OUTPUT_BYTES as MAX_OUTPUT_BYTES,
+};
 
 /// Keep raw JSON in a selective projection without decoding it as a Value.
 pub(crate) fn raw_text(raw: &RawValue) -> serde_json::Value {
@@ -56,7 +58,7 @@ impl Decimal {
             }
             None => (unsigned, 0),
         };
-        if !(-999..=999).contains(&exponent) {
+        if !(-EXACT_JSON_EXPONENT..=EXACT_JSON_EXPONENT).contains(&exponent) {
             return None;
         }
         let (whole, fraction) = match mantissa.split_once('.') {
@@ -82,7 +84,7 @@ impl Decimal {
         let exponent =
             exponent + (significant.len() - trimmed.len()) as i16 - fraction.len() as i16;
         let adjusted = exponent + trimmed.len() as i16 - 1;
-        if trimmed.len() > MAX_DIGITS || !(-308..=18).contains(&adjusted) {
+        if trimmed.len() > MAX_DIGITS || !(-EXACT_JSON_LEAST_MAGNITUDE..=EXACT_JSON_MOST_MAGNITUDE).contains(&adjusted) {
             return None;
         }
         let coefficient = trimmed.parse::<u128>().ok()?;
