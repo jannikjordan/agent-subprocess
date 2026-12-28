@@ -17,6 +17,7 @@ import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import _scenarios
@@ -601,38 +602,51 @@ class PickledClientTest(unittest.TestCase):
 
 
 class CaseFolderTest(unittest.TestCase):
-    """The removal of a case folder that Windows still holds."""
+    """The removal of a case folder that Windows still holds, on a patched clock."""
 
-    def remove(self, windows: bool, locked: int) -> int:
-        """Remove a folder whose first `locked` removals are refused; return the attempts."""
+    def remove(self, windows: bool, *failures: str) -> int:
+        """Remove a folder whose first removals fail as `failures` say; return the attempts.
+
+        A "refused" one detaches the finalizer, removes a part and raises; a
+        "silent" one returns although the folder is left.
+        """
         real = tempfile.TemporaryDirectory.cleanup
-        attempts = []
+        attempts, now = [], [0.0]
 
         def cleanup(folder):
             attempts.append(folder)
-            if len(attempts) <= locked:
+            if len(attempts) > len(failures):
+                return real(folder)
+            if failures[len(attempts) - 1] == "refused":
+                folder._finalizer.detach()
+                (Path(folder.name) / "part").unlink(missing_ok=True)
                 raise PermissionError(32, "in use")
-            real(folder)
+
+        def sleep(seconds):
+            now[0] += seconds
 
         folder = workspace_directory()
         self.addCleanup(real, folder)
+        (Path(folder.name) / "part").touch()
         with (
             patch.object(_scenarios, "WINDOWS", windows),
-            patch.object(_scenarios, "REMOVAL_SECONDS", 0.3),
+            patch.object(_scenarios, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)),
             patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup),
         ):
             folder.cleanup()
         self.assertFalse(Path(folder.name).exists())
         return len(attempts)
 
-    def test_windows_retries_a_short_lock_and_fails_a_lasting_one(self):
-        self.assertEqual(self.remove(True, 2), 3)
-        with self.assertRaises(PermissionError):
-            self.remove(True, 1000)
+    def test_windows_retries_until_the_folder_is_gone(self):
+        self.assertEqual(self.remove(True, "refused", "silent"), 3)
 
-    def test_other_systems_do_not_retry(self):
-        with self.assertRaises(PermissionError):
-            self.remove(False, 1)
+    def test_a_folder_that_stays_fails(self):
+        for windows, failure, raised in (
+            (True, "refused", PermissionError), (True, "silent", OSError),
+            (False, "refused", PermissionError), (False, "silent", OSError),
+        ):  # fmt: skip
+            with self.subTest(windows=windows, failure=failure), self.assertRaises(raised):
+                self.remove(windows, *[failure] * 1000)
 
 
 if __name__ == "__main__":

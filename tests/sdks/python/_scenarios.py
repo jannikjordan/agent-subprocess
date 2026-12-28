@@ -93,14 +93,27 @@ class _CaseFolder(tempfile.TemporaryDirectory):
     """
 
     def cleanup(self):
+        if self._ignore_cleanup_errors:
+            return super().cleanup()
         deadline = time.monotonic() + REMOVAL_SECONDS
         while True:
             try:
-                return super().cleanup()
-            except PermissionError:
-                if not WINDOWS or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
+                super().cleanup()
+            except PermissionError as error:
+                left = error
+            else:
+                # A repeated cleanup can return although the folder is still there.
+                try:
+                    os.lstat(self.name)
+                except FileNotFoundError:
+                    return
+                except OSError as error:
+                    left = error
+                else:
+                    left = OSError(f"The case folder is still there: {self.name}")
+            if not WINDOWS or time.monotonic() >= deadline:
+                raise left
+            time.sleep(0.05)
 
 
 def workspace_directory(**kwargs) -> tempfile.TemporaryDirectory:
