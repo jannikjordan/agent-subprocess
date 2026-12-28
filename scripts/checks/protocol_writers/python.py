@@ -214,9 +214,8 @@ def table_source(table: object) -> Tree:
 
 def render_frames(tables: dict) -> str:
     """The module of the frame tables."""
-    # The SDK takes these two open: it compares the members of a cached status row itself
-    # (`_codec/providers.py`), and ignores a further one beside `cli_update`.
-    tables = {**tables, **{name: replace(tables[name], closed=False) for name in ("STATUS_ROW", "UPDATE_FINISHED") if name in tables}}
+    # The SDK compares the members of a cached status row itself (`_codec/providers.py`).
+    tables = {**tables, "STATUS_ROW": replace(tables["STATUS_ROW"], closed=False)}
     bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()]
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
