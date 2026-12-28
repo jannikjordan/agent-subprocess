@@ -2,10 +2,12 @@
 
 import ctypes
 import os
+import select
 import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 
 # Windows process creation flag: start suspended until the job holds it.
 CREATE_SUSPENDED = 0x4
@@ -25,40 +27,74 @@ def reap(process: subprocess.Popen) -> None:
         process.wait(timeout=END_SECONDS)
 
 
-def group_kill(process: subprocess.Popen) -> None:
-    """Kill the POSIX process group `process` leads.
+def await_exit(process: subprocess.Popen, timeout: float) -> bool:
+    """Whether `process` ended within `timeout`; POSIX leaves it unreaped, keeping its group number."""
+    if os.name == "nt":
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    # macOS has `os.waitid` only from Python 3.13.
+    if sys.platform == "darwin":
+        event = select.kevent(process.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+        queue = select.kqueue()
+        try:
+            return bool(queue.control([event], 1, timeout))
+        except ProcessLookupError:  # It had ended already.
+            return True
+        finally:
+            queue.close()
+    deadline = time.monotonic() + timeout
+    while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
-    macOS answers EPERM for a group that holds only ended processes nobody has
-    reaped yet. That counts as killed once no living member is left. Raises
-    `PermissionError`, naming the members, when living ones stay past the deadline.
+
+def group_kill(process: subprocess.Popen) -> None:
+    """Kill the POSIX process group `process` leads; a process that left the group is not covered.
+
+    Call it before `process` is reaped, or the number may name another group.
+    macOS answers EPERM for a group of only ended, unreaped processes. After it,
+    the group counts as killed only without a living member, else `OSError` names them.
     """
     deadline = time.monotonic() + END_SECONDS
-    while True:
-        try:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError as error:
+        if sys.platform != "darwin":
+            raise
+        refusal = error
+    while living := living_members(process.pid, deadline - time.monotonic()):
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
-            return
-        except ProcessLookupError:
-            return
-        except PermissionError as error:
-            if sys.platform != "darwin":
-                raise
-            living = living_members(process.pid)
-            if not living:
-                return
-            if time.monotonic() >= deadline:
-                message = f"cannot end process group {process.pid}: {', '.join(living)}"
-                raise PermissionError(error.errno, message) from error
         time.sleep(0.02)
+        if time.monotonic() > deadline - 0.1:
+            message = f"cannot end process group {process.pid}: {', '.join(living)}"
+            raise PermissionError(refusal.errno, message) from refusal
 
 
-def living_members(group: int) -> list[str]:
+def living_members(group: int, timeout: float) -> list[str]:
     """The processes of `group` that have not ended, as "pid command"."""
     listing = subprocess.run(
         ["/bin/ps", "-A", "-o", "pid=,pgid=,stat=,comm="],
-        capture_output=True, text=True, errors="replace", check=True, timeout=END_SECONDS,
+        capture_output=True, text=True, errors="replace", check=True, timeout=timeout,
     ).stdout  # fmt: skip
-    rows = (line.split(maxsplit=3) for line in listing.splitlines())
-    return [f"{pid} {name}" for pid, pgid, state, name in rows if int(pgid) == group and not state.startswith("Z")]
+    living = []
+    for line in listing.splitlines():
+        try:
+            pid, pgid, state, *name = line.split(maxsplit=3)
+            member = int(pgid) == group and not state.startswith("Z")
+        except ValueError:
+            raise OSError(f"cannot read the ps line {line!r}") from None
+        if member:
+            living.append(" ".join([pid, *name]))
+    return living
 
 
 def windows_job(process: subprocess.Popen):

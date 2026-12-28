@@ -1,5 +1,6 @@
 import contextlib
 import io
+import subprocess
 import time
 import sys
 import tempfile
@@ -112,17 +113,25 @@ class RunTest(unittest.TestCase):
         self.assertIn("suite/test_a.py: ended without a readable test record", output)
         self.assertIn("cut short while writing", output)
 
-    def test_a_module_whose_processes_cannot_be_ended_fails_with_its_output(self):
-        def unkillable(command, root, log, timeout):
-            log.write(b"output before the kill")
-            raise PermissionError(1, "cannot end process group 7: 8 helper")
+    def test_a_module_whose_processes_cannot_be_ended_fails_and_the_others_still_run(self):
+        real = run_python_tests.run_tree
+        for failure in (
+            PermissionError(1, "cannot end process group 7: 8 helper"),
+            subprocess.TimeoutExpired("ps", 5),
+        ):
 
-        with patch.object(run_python_tests, "run_tree", unkillable):
-            code, output = self.run_suite({"test_a.py": PASS})
-        self.assertEqual(code, 1, output)
-        self.assertIn("suite/test_a.py: could not run or clean up", output)
-        self.assertIn("cannot end process group 7: 8 helper", output)
-        self.assertIn("output before the kill", output)
+            def unkillable(command, root, log, timeout, failure=failure):
+                if "test_a.py" not in command:
+                    return real(command, root, log, timeout)
+                log.write(b"output before the kill")
+                raise failure
+
+            with self.subTest(failure=failure), patch.object(run_python_tests, "run_tree", unkillable):
+                code, output = self.run_suite({"test_a.py": PASS, "test_b.py": PASS}, jobs=1)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"suite/test_a.py: could not run or clean up: {failure}", output)
+                self.assertIn("output before the kill", output)
+                self.assertIn("ok suite/test_b.py", output)
 
     def test_a_hung_module_fails_at_the_time_limit_and_takes_its_processes_along(self):
         hang = """
