@@ -23,6 +23,22 @@ def run(provider: Literal["codex"]):
 '''
         self.assertEqual(sdk_rules.python_lines(text, sdk_rules.vocabulary()), {7, 8, 10, 11})
 
+    def test_frames_and_transport_are_not_decisions(self):
+        text = """query = {"session": session, "native_tools": value}
+if kind == "session": pass
+if "tool_inventory" in frame: pass
+if "image_input" in hello.features: pass
+if "image_input" in negotiated: pass
+if set(REQUIRED_FEATURES) <= set(features): pass
+"""
+        self.assertEqual(sdk_rules.python_lines(text, sdk_rules.vocabulary()), set())
+
+    def test_user_cli_permission(self):
+        words = sdk_rules.vocabulary()
+        self.assertEqual(sdk_rules.python_lines('if permissions == "user_cli": pass', words), {1})
+        self.assertEqual(sdk_rules.brace_lines('if (permissions === "user_cli") {}', words), {1})
+        self.assertTrue(any("user_cli" in group for group in sdk_rules.groups()))
+
     def test_brace_languages(self):
         words = sdk_rules.vocabulary()
         for text in (

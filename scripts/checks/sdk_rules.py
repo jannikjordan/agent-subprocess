@@ -12,6 +12,7 @@ import ast
 import json
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent))
@@ -27,11 +28,18 @@ FLAGS = re.compile(r"(?i)^(_?is_?gui|needs_?caller_?terminal|(hello_?)?features|
 
 def vocabulary() -> frozenset[str]:
     """The providers, permissions, modes and sign-in methods, from the protocol schemas."""
+    return frozenset().union(*groups())
+
+
+@lru_cache(maxsize=1)
+def groups() -> list[set[str]]:
+    """Protocol value groups eligible as lookup keys."""
     tables = generator.tables()
-    permissions = tables["RUN_MODE"]["labels"]["permissions"]
-    return frozenset({*tables["PROVIDERS"], *tables["APPROVAL_MODES"], *tables["AUTH_METHODS"],
-                      *permissions, *tables["AUTH_SOURCES"], *tables["AUTH_FEATURES"],
-                      *tables["REQUIRED_FEATURES"], *tables["NATIVE_TOOL_NAMES"]})
+    query = json.loads((ROOT / "src/protocol/schema/feature-status.schema.json").read_text())
+    permissions = query["$defs"]["run_query"]["properties"]["permissions"]["enum"]
+    return [set(tables[name]) for name in ("PROVIDERS", "APPROVAL_MODES", "AUTH_METHODS",
+            "AUTH_SOURCES", "AUTH_FEATURES", "NATIVE_TOOL_NAMES")] + [set(permissions),
+            set(tables["RUN_MODE"]["labels"]["retention"])]
 
 
 def _conditions(tree: ast.AST):
@@ -46,7 +54,9 @@ def _conditions(tree: ast.AST):
         elif isinstance(node, ast.Compare):
             yield node
         elif isinstance(node, ast.Dict):
-            yield from (key for key in node.keys if key is not None)
+            keys = [key.value for key in node.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)]
+            if keys and len(keys) == len(node.keys) and any(set(keys) <= group for group in groups()):
+                yield from node.keys
 
 
 def _decides(node: ast.AST, words: frozenset) -> bool:
@@ -58,8 +68,16 @@ def _decides(node: ast.AST, words: frozenset) -> bool:
 
 def python_lines(text: str, words: frozenset) -> set[int]:
     """The numbers of the lines that decide by one of `words` or by a feature."""
-    return {node.lineno for condition in _conditions(ast.parse(text))
-            for node in ast.walk(condition) if _decides(node, words)}
+    lines = set()
+    for condition in _conditions(ast.parse(text)):
+        names = {node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}
+        attrs = {node.attr for node in ast.walk(condition) if isinstance(node, ast.Attribute)}
+        if names & {"hello", "negotiated", "REQUIRED_FEATURES"} or "REQUIRED_FEATURES" in attrs:
+            continue
+        for node in ast.walk(condition):
+            if _decides(node, words):
+                lines.add(node.lineno)
+    return lines
 
 
 def brace_lines(text: str, words: frozenset) -> set[int]:
@@ -70,7 +88,7 @@ def brace_lines(text: str, words: frozenset) -> set[int]:
         r"|\b(?i:isgui|needscallerterminal)\b|\b[Ff]eatures\.(?:Contains|includes|has)\b")
     branch = re.compile(r'''==|!=|=>|\?\s|\b(?:if|switch|case|is|when|in)\b|\.(?:Contains|includes|has)\(|["\x27][^"\x27]+["\x27]\s*:|\[[^]]+\]\s*=''')
     return {number for number, line in enumerate(text.splitlines(), 1)
-            if not line.lstrip().startswith(("//", "*", "/*")) and subject.search(line) and branch.search(line)}
+            if not line.lstrip().startswith(("//", "*", "/*")) and not re.search(r"\b(?:hello|negotiated|REQUIRED_FEATURES)\b", line) and subject.search(line) and branch.search(line)}
 
 
 def found(root: Path, words: frozenset) -> dict[str, list[int]]:
