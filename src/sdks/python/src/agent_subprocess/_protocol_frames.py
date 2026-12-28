@@ -1109,6 +1109,7 @@ SESSION_EVENT = {
             'notice',
             'command_result',
             'turn_finished',
+            'agent_update',
         ),
     ),
     'turn_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')))),
@@ -1128,13 +1129,19 @@ SESSION_DATA = {
         'command_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')))),
     },
     'answer_delta': {
+        'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
+        'execution': Field(_whole(1, 4294967295), required=False),
         'text': Field(_content(262144)),
     },
     'answer_snapshot': {
+        'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
+        'execution': Field(_whole(1, 4294967295), required=False),
         'text': Field(_content(262144)),
         'truncated': Field(_is_bool, required=False),
     },
     'tool_call': {
+        'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
+        'execution': Field(_whole(1, 4294967295), required=False),
         'call_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
         'tool': Field(_is_str),
         'server': Field(
@@ -1175,6 +1182,7 @@ SESSION_DATA = {
     'approval_request': {
         'request_id': Field(_lacking(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), re.compile('^review:'))),
         'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
+        'execution': Field(_whole(1, 4294967295), required=False),
         'policy_decision': Field(_is_optional_str, required=False, unique=True),
         'kind': Field(_one_of('tool', 'question', 'plan_exit', 'command', 'file_change', 'permissions')),
         'call_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
@@ -1289,6 +1297,7 @@ SESSION_DATA = {
             ),
         ),
         'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
+        'execution': Field(_whole(1, 4294967295), required=False),
     },
     'approval_review_started': {
         'review_id': Field(_matches(re.compile('review:[A-Za-z0-9._:-]{1,121}'))),
@@ -1474,6 +1483,18 @@ SESSION_DATA = {
         ),
         'follows_turn_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
         'next_mode': Field(_one_of('ask', 'accept_edits'), required=False),
+    },
+    'agent_update': {
+        'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
+        'parent_agent_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
+        'call_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
+        'name': Field(_is_optional_str, required=False),
+        'task': Field(_optional(_content(262144)), required=False),
+        'model': Field(_is_optional_str, required=False),
+        'execution': Field(_whole(1, 4294967295)),
+        'state': Field(_one_of('running', 'completed', 'failed', 'stopped')),
+        'result': Field(_optional(_content(262144)), required=False),
+        'truncated': Field(_is_bool, required=False),
     },
 }
 COMMANDS_DONE = {

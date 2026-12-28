@@ -1277,6 +1277,7 @@
         "interactive_app_tools",
         "agent_approvals",
         "provider_turns",
+        "sub_agents",
         "app_tools_multi_server",
         "app_tools_system_prompt",
         "output_schema",

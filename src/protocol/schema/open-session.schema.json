@@ -60,6 +60,21 @@
       "description": "The SDK accepts turns the CLI starts by itself. Requires provider_turns in hello.features.",
       "type": "boolean"
     },
+    "sub_agents": {
+      "description": "Absent: the CLI decides. false: sub-agents are switched off. An object: they are shown (agent_update and agent_id on events) within these limits; absent members have the core's defaults. Requires sub_agents in hello.features, agent_approvals and provider_turns.",
+      "oneOf": [
+        {"const": false},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_active": {"type": "integer", "minimum": 1},
+            "max_starts": {"type": "integer", "minimum": 1},
+            "max_depth": {"type": "integer", "minimum": 1}
+          }
+        }
+      ]
+    },
     "policy_decision": {
       "description": "Every approval_request names the decision the approval policy gives. Requires policy_decision in hello.features.",
       "type": "boolean"

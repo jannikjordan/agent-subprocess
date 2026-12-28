@@ -4,6 +4,8 @@
 
 use super::checked::{Checked, Kind};
 use super::*;
+use crate::providers::session_events::{Voice, agent_update};
+use crate::session::authority::reports::Card;
 use crate::session::authority::{Action, Origin};
 
 /// The tools that start or resume a sub-agent.
@@ -12,6 +14,27 @@ const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", "SendMessage"];
 /// Whether a call of this tool can start or resume a sub-agent.
 pub(super) fn is_spawn_tool(name: &str) -> bool {
     SPAWN_TOOLS.contains(&name)
+}
+
+/// What a start record says about its agent.
+fn card(frame: &Checked) -> Card {
+    let text = |name: &str| frame[name].as_str().map(str::to_owned);
+    Card {
+        name: text("description"),
+        task: text("prompt"),
+        call_id: text("tool_use_id").filter(|id| crate::wire::protocol::is_wire_id(id)),
+        parent: text("parent_task_id"),
+        ..Card::default()
+    }
+}
+
+/// The state of an ended task.
+fn outcome(status: &Value) -> &'static str {
+    match status.as_str() {
+        Some("completed") => "completed",
+        Some("failed") => "failed",
+        _ => "stopped",
+    }
 }
 
 impl Connection<'_> {
@@ -67,29 +90,58 @@ impl Connection<'_> {
         codec::prompt_match(frame, prompt) != Some(false)
     }
 
+    /// A forwarded record of a sub-agent, shown as that execution's. Without
+    /// its agent it is dropped: unnamed it would read as the main agent's.
+    pub(super) async fn child_record(&mut self, frame: &Checked) -> Result<()> {
+        if !frame.own() || !self.tracks_agents() {
+            return Ok(());
+        }
+        self.observe_spawns(frame);
+        let Some(native) = frame["agent_id"].as_str() else {
+            return Ok(());
+        };
+        let Some(speaker) = self.events.ledger(|ledger| ledger.speaker(native)) else {
+            return Ok(());
+        };
+        if frame["type"] == "assistant" && frame["message"]["model"] != "<synthetic>" {
+            let text = super::events::assistant_text(frame);
+            let text = text.as_ref().map(|text| (text.text.as_str(), text.truncated));
+            let model = frame["message"]["model"].as_str();
+            self.events
+                .ledger(|ledger| ledger.message(native, model, text));
+        }
+        let from = Voice {
+            turn: speaker.turn,
+            agent: Some(&speaker),
+        };
+        self.output.receive(self.events, from, "", frame, true).await?;
+        Ok(())
+    }
+
     pub(super) async fn observe_task(&mut self, frame: &Checked) -> Result<()> {
         let (Ok(task), Ok(run)) = (codec::id(&frame["task_id"]), codec::id(&frame["run_id"]))
         else {
             return Ok(());
         };
         let call = frame["tool_use_id"].as_str();
-        let ended = match frame["subtype"].as_str() {
-            Some("task_started") if frame["task_type"] == "local_agent" => false,
-            Some("task_notification") => true,
+        let outcome = match frame["subtype"].as_str() {
+            Some("task_started") if frame["task_type"] == "local_agent" => None,
+            Some("task_notification") => Some(outcome(&frame["status"])),
             Some("task_updated")
                 if matches!(
                     frame["patch"]["status"].as_str(),
                     Some("completed" | "failed" | "killed")
                 ) =>
             {
-                true
+                Some(outcome(&frame["patch"]["status"]))
             }
             _ => return Ok(()),
         };
         self.events.ledger(|ledger| {
-            if ended {
-                ledger.ended(task, run);
+            if let Some(outcome) = outcome {
+                ledger.ended_as(task, run, outcome);
             } else {
+                ledger.describe(task, card(frame));
                 ledger.started(task, run, Origin::Call(call), Instant::now());
             }
         });
@@ -113,10 +165,12 @@ impl Connection<'_> {
                     ticket,
                     turn,
                     agent_id,
+                    execution,
                     detached,
                 } => {
                     let owner = agent_id.map(|agent_id| Owner {
                         agent_id,
+                        execution,
                         detached,
                     });
                     self.show(request, ticket, turn, owner).await?;
@@ -164,6 +218,10 @@ impl Connection<'_> {
                 }
                 // Claude has no start that waits for its proof.
                 Action::StartNotice => {}
+                Action::Update { turn, data } => agent_update(self.events, turn, data).await?,
+                Action::Unwanted { turn } => {
+                    self.events.send(ProviderEvent::UnwantedAgent(turn)).await?
+                }
             }
         }
         if self.verification.is_none()

@@ -4,7 +4,10 @@
 //! the ledger asks for. Configured runs have no sub-agents.
 
 use super::*;
-use crate::session::authority::{Action, Asker, Origin, Sender};
+use super::child_view::{SHOWN, outcome};
+use crate::providers::codex_app_server::events::TurnEvents;
+use crate::providers::session_events::agent_update;
+use crate::session::authority::{Action, Asker, Origin};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use tokio::sync::oneshot;
 
@@ -13,7 +16,7 @@ const TURNS: usize = 1024;
 /// Starts kept until the response names their root turn.
 const UNROOTED: usize = 32;
 /// Executions whose patches are kept, and the bytes of all of them.
-const PATCHED_RUNS: usize = 32;
+pub(super) const PATCHED_RUNS: usize = 32;
 const PATCH_BYTES: usize = 16 * 1024 * 1024;
 /// How long a failing session tries to write its last refusals.
 const LAST_WRITE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -36,6 +39,8 @@ pub(super) struct Children {
     unrooted: VecDeque<(String, String, String)>,
     /// Patches by thread and execution.
     patches: VecDeque<((String, String), approvals::Patches)>,
+    /// What is shown of each execution, when the app sees sub-agents.
+    pub(super) output: VecDeque<((String, String), TurnEvents)>,
     /// Requests by their ticket in the ledger.
     asked: BTreeMap<u64, Asked>,
     pub interrupts: HashSet<RequestId>,
@@ -63,7 +68,7 @@ impl Children {
         rooted
     }
 
-    fn user_turn(&self, native: &Value) -> Option<u64> {
+    pub(super) fn user_turn(&self, native: &Value) -> Option<u64> {
         self.turns
             .iter()
             .rev()
@@ -110,69 +115,13 @@ impl Children {
     }
 }
 
-/// The threads a spawn or follow-up record of a parent thread names.
-fn spawned(item: &Value) -> Vec<String> {
-    let activity = (item["type"] == "subAgentActivity"
-        && matches!(item["kind"].as_str(), Some("started" | "interacted")))
-    .then(|| item["agentThreadId"].as_str())
-    .flatten();
-    // Older models report these as collaboration tool calls.
-    let calls = (item["type"] == "collabAgentToolCall"
-        && matches!(
-            item["tool"].as_str(),
-            Some("spawnAgent" | "sendInput" | "resumeAgent")
-        ))
-    .then(|| item["receiverThreadIds"].as_array())
-    .flatten();
-    activity
-        .into_iter()
-        .chain(calls.into_iter().flatten().filter_map(Value::as_str))
-        .map(str::to_owned)
-        .collect()
-}
-
 impl Connection<'_> {
     pub(super) fn tracks_agents(&self) -> bool {
         !self.configured && !self.thread.is_empty()
     }
 
-    async fn agents_changed(&mut self) -> Result<()> {
+    pub(super) async fn agents_changed(&mut self) -> Result<()> {
         Ok(self.events.send(ProviderEvent::AgentsChanged).await?)
-    }
-
-    /// Record what a record of the main thread or of an agent names.
-    pub(super) async fn observe_spawn(
-        &mut self,
-        method: &str,
-        params: &Value,
-        sender: Option<&str>,
-    ) -> Result<()> {
-        if !self.tracks_agents() || !matches!(method, "item/started" | "item/completed") {
-            return Ok(());
-        }
-        let mut children = spawned(&params["item"]);
-        children.retain(|child| *child != self.thread);
-        if children.is_empty() {
-            return Ok(());
-        }
-        // The record counts for the user turn or the execution that sent it.
-        let sender = match sender {
-            None => self.agents.user_turn(&params["turnId"]).map(Sender::Turn),
-            Some(agent) => params["turnId"].as_str().map(|run| Sender::Run {
-                agent: agent.to_owned(),
-                run: run.to_owned(),
-            }),
-        };
-        let Some(sender) = sender else {
-            return Ok(());
-        };
-        let item_started = method == "item/started";
-        self.events.ledger(|ledger| {
-            for child in &children {
-                ledger.named(child, sender.clone(), item_started, Instant::now());
-            }
-        });
-        self.agents_changed().await
     }
 
     /// The executions whose root turn got its name.
@@ -199,6 +148,9 @@ impl Connection<'_> {
             .as_str()
             .expect("routed thread")
             .to_owned();
+        if SHOWN.contains(&method.as_str()) {
+            self.show_record(&thread, &method, &params).await?;
+        }
         match method.as_str() {
             "turn/started" => {
                 let execution = turn_id(&params)?;
@@ -214,9 +166,11 @@ impl Connection<'_> {
             }
             "turn/completed" => {
                 let execution = turn_id(&params)?;
+                let outcome = outcome(&params["turn"]["status"]);
                 self.events
-                    .ledger(|ledger| ledger.ended(&thread, execution));
+                    .ledger(|ledger| ledger.ended_as(&thread, execution, outcome));
                 self.agents.take_patches(&thread, execution);
+                self.agents.take_output(&thread, execution);
                 self.agents_changed().await
             }
             _ if approvals::patch_frame(&method, &params).is_some() => {
@@ -364,10 +318,11 @@ impl Connection<'_> {
                     ticket,
                     turn: label,
                     agent_id,
+                    execution,
                     detached,
                     ..
                 } => {
-                    let owner = agent_id.map(|agent_id| Owner { agent_id, detached });
+                    let owner = agent_id.map(|agent_id| Owner { agent_id, execution, detached });
                     self.show(ticket, label, owner, turn).await?;
                 }
                 Action::Refuse {
@@ -409,6 +364,10 @@ impl Connection<'_> {
                     self.agents_changed().await?;
                 }
                 Action::StartNotice => self.unsupported("turn/started", None).await?,
+                Action::Update { turn, data } => agent_update(self.events, turn, data).await?,
+                Action::Unwanted { turn } => {
+                    self.events.send(ProviderEvent::UnwantedAgent(turn)).await?
+                }
             }
         }
         Ok(())

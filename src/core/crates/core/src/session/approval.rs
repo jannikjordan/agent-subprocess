@@ -19,6 +19,8 @@ pub(crate) const POLICY_DECISION: &str = "policy_decision";
 pub(crate) struct Owner {
     /// The core's ID, never the CLI's.
     pub agent_id: String,
+    /// Its execution, when the app is shown sub-agents.
+    pub execution: Option<u32>,
     /// The request settles with the execution, not with the user turn.
     pub detached: bool,
 }

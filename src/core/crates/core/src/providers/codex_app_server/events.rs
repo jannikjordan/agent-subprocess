@@ -2,7 +2,7 @@ use super::approvals;
 use crate::base::failure::Result;
 use crate::wire::protocol::is_wire_id;
 use crate::providers::session_events::{
-    self, DATA, IdHistory, TextPrefix, deltas, emit, file_changes, text_field, tool, tool_text,
+    self, DATA, IdHistory, TextPrefix, Voice, deltas, emit, file_changes, text_field, tool, tool_text,
 };
 #[cfg(test)]
 use crate::providers::session_events::{EXACT_HISTORY_IDS, IdFilter, json_prefix};
@@ -21,14 +21,15 @@ pub(super) struct TurnEvents {
 impl TurnEvents {
     pub async fn notification(
         &mut self,
-        turn: u64,
+        from: impl Into<Voice<'_>>,
         method: &str,
         params: &Value,
         events: &ProviderEvents,
     ) -> Result<()> {
+        let from = from.into();
         if method == "item/agentMessage/delta" {
             if let Some(text) = params["delta"].as_str() {
-                deltas(events, turn, text).await?;
+                deltas(events, from, text).await?;
             }
             return Ok(());
         }
@@ -53,7 +54,7 @@ impl TurnEvents {
             _ => None,
         };
         if let Some((kind, data)) = event {
-            emit(events, turn, kind, data).await?;
+            emit(events, from, kind, data).await?;
         }
         Ok(())
     }

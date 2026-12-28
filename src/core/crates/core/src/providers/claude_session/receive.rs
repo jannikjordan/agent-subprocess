@@ -38,6 +38,13 @@ impl<'a> Connection<'a> {
 
     /// Find whose turn a checked frame is, then apply it there.
     pub(super) async fn act(&mut self, frame: Checked, closing: bool) -> Result<()> {
+        // A shown child speaks for itself, in whatever turn the main agent is.
+        if frame.child() && self.events.ledger(|ledger| ledger.shows_agents()) {
+            if !closing && !self.failed {
+                self.child_record(&frame).await?;
+            }
+            return self.finish_turn().await;
+        }
         let Some(frame) = self.attribute(frame, closing).await? else {
             return self.finish_turn().await;
         };

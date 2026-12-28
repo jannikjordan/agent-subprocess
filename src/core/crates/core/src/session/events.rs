@@ -27,6 +27,8 @@ pub(crate) enum ProviderEvent {
     TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
     RunToolInventory(crate::rules::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
+    /// An agent started in a turn although sub-agents are switched off.
+    UnwantedAgent(u64),
     /// A sub-agent changed in the ledger; the driver reads it again.
     AgentsChanged,
     SessionEvent(&'static str, Value),

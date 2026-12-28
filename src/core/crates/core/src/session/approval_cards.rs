@@ -2,10 +2,13 @@
 
 use super::*;
 
-/// Name the sub-agent that an approval event belongs to.
+/// Name the sub-agent, and execution, that an approval event belongs to.
 fn name_agent(data: &mut Value, key: &approval::Key) {
     if let Some(owner) = &key.owner {
         data["agent_id"] = json!(owner.agent_id);
+        if let Some(execution) = owner.execution {
+            data["execution"] = json!(execution);
+        }
     }
 }
 

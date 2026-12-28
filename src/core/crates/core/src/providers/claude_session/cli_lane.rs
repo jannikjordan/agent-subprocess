@@ -146,6 +146,6 @@ impl Connection<'_> {
         let mut text_prefix = session_events::TextPrefix::default();
         text_prefix.append(text);
         let data = json!({"text":text_prefix.text, "truncated":text_prefix.truncated});
-        session_events::emit(self.events, turn, "answer_snapshot", data).await
+        Ok(session_events::emit(self.events, turn, "answer_snapshot", data).await?)
     }
 }

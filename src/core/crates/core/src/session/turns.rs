@@ -173,7 +173,7 @@ impl<'a> Session<'a> {
             }
             event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
             | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
-            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_)) => self.turn_event(event),
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent(_)) => self.turn_event(event)?,
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -258,8 +258,9 @@ impl<'a> Session<'a> {
 
     /// Why the provider says the open turn fails; its end still follows.
     /// What the adapter reports about the start and end of a turn.
-    fn turn_event(&mut self, event: ProviderEvent) {
+    fn turn_event(&mut self, event: ProviderEvent) -> Result<()> {
         match event {
+            ProviderEvent::UnwantedAgent(turn) => return self.unwanted_agent(turn),
             ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
             ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
             ProviderEvent::FinishedAfterInterrupt(turn, outcome) => {
@@ -274,6 +275,17 @@ impl<'a> Session<'a> {
             }
             _ => unreachable!("only turn events come here"),
         }
+        Ok(())
+    }
+
+    /// The CLI started an agent it was told not to: the turn ends, and its
+    /// failure says why.
+    fn unwanted_agent(&mut self, id: u64) -> Result<()> {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
+            let failure = Failure::unsupported(crate::rules::sub_agents::STARTED_ANYWAY);
+            turn.provider_failure.get_or_insert(failure);
+        }
+        self.interrupt(None)
     }
 
     fn note_turn_failure(&mut self, id: u64, failure: Failure) {

@@ -134,6 +134,7 @@ impl Selection {
                     (_, None) | ("model" | "effort", Some(Value::Null)) => None,
                     ("app_tools", Some(value)) => Some(app_tools(value)),
                     ("native_tools", Some(value)) => Some(tuple(value)),
+                    ("sub_agents", Some(Value::Object(limits))) => Some(pairs(limits)),
                     (_, Some(Value::Null)) => Some(invalid()),
                     (_, Some(value)) => Some(plain(value)),
                 };
@@ -181,6 +182,11 @@ fn whole_number(value: &Value) -> Value {
         .and_then(Decimal::read)
         .and_then(Decimal::as_i64)
         .map_or_else(invalid, |turns| json!(turns))
+}
+
+/// An object of an `open_session` frame as the pairs a `check` frame writes.
+fn pairs(object: &Map<String, Value>) -> Value {
+    json!({"$pairs": object.iter().map(|(key, value)| json!([key, plain(value)])).collect::<Vec<_>>()})
 }
 
 fn invalid() -> Value {

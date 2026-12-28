@@ -1,4 +1,5 @@
 mod account;
+mod child_view;
 mod children;
 mod close;
 mod exchange;
@@ -26,7 +27,9 @@ use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, Instant, timeout_at};
 use crate::base::failure::{Error, Failure, Result};
+use crate::providers::launch::codex::{CODEX_SUBAGENTS_DISABLED, config_args};
 use crate::providers::{Provider, is_session_id, missing_session_failure};
+use crate::rules::sub_agents::SubAgents;
 use crate::run::operation::{check_executable, check_platform, find_installation};
 use crate::run::run_usage::{CumulativeUsage, InteractiveUsage, ThreadUsage, Totals};
 use crate::session::approval::Owner;
@@ -67,7 +70,9 @@ pub(crate) async fn prepare(
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
-    prepare_with(request, stop, startup, launch(), None).await
+    let mut launch = launch();
+    launch.args.extend(config_args(sub_agent_settings(request.sub_agents)));
+    prepare_with(request, stop, startup, launch, None).await
 }
 
 /// Prepare the configured route after ordinary-source screening.
@@ -155,6 +160,19 @@ async fn prepare_with(
         configured,
         settings: settings.unwrap_or_default(),
     })
+}
+
+/// The settings the `sub_agents` setting adds. Codex counts the children of a
+/// session, and has no depth limit for current models.
+fn sub_agent_settings(sub_agents: SubAgents) -> Vec<String> {
+    match sub_agents {
+        SubAgents::Native => Vec::new(),
+        SubAgents::Off => CODEX_SUBAGENTS_DISABLED.map(str::to_owned).to_vec(),
+        SubAgents::On(limits) => vec![
+            format!("agents.max_concurrent_threads_per_session={}", limits.max_active),
+            format!("agents.max_depth={}", limits.max_depth),
+        ],
+    }
 }
 
 const CONFIGURED_FEATURE: &str = "user configuration (permissions=\"user_cli\")";

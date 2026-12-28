@@ -54,9 +54,10 @@ APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access",
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
 TITLE_SOURCES = frozenset({"provider", "set", "unknown"})
-SESSION_EVENT_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
-    "approval_resolved", "approval_review_completed", "approval_review_started", "command_result",
-    "notice", "plan", "session", "title", "tool_call", "turn_finished", "turn_started", "usage"})
+SESSION_EVENT_KINDS = frozenset({"agent_update", "answer_delta", "answer_snapshot",
+    "approval_request", "approval_resolved", "approval_review_completed", "approval_review_started",
+    "command_result", "notice", "plan", "session", "title", "tool_call", "turn_finished",
+    "turn_started", "usage"})
 SESSION_STATES = frozenset({"attested", "awaiting_attestation"})
 TOOL_CATEGORIES = frozenset({"command", "delete", "edit", "mcp", "move", "other", "read", "search",
     "switch_mode", "task", "think", "web", "write"})
@@ -93,9 +94,9 @@ APPROVAL_REQUIRED_ACTION = {
     "tool": frozenset({"input", "paths", "tool"}),
 }
 INCOMPLETE_APPROVAL_DECISIONS = frozenset({"cancel", "decline", "deny"})
-REQUIRED_TURN_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
-    "approval_resolved", "approval_review_completed", "approval_review_started", "tool_call",
-    "turn_finished", "turn_started"})
+REQUIRED_TURN_KINDS = frozenset({"agent_update", "answer_delta", "answer_snapshot",
+    "approval_request", "approval_resolved", "approval_review_completed", "approval_review_started",
+    "tool_call", "turn_finished", "turn_started"})
 NULL_TURN_KINDS = frozenset({"command_result", "session"})
 TOOL_DATA_BYTES = 1048576
 TOOL_DATA_FIELDS = {
@@ -118,8 +119,8 @@ RECEIPT_BYTES = 2048
 RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
 CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
-CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt",)
-REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
+CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt", "sub_agents",)
+REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
 CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})

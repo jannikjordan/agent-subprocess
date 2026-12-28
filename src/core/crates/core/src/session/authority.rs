@@ -85,6 +85,8 @@ struct Run {
     /// When an open run was first reported.
     started: Option<Instant>,
     noticed: bool,
+    /// Its execution number once the app was told; 0 before that.
+    number: u32,
 }
 
 /// Who sent a Codex record that names a thread.
@@ -105,6 +107,11 @@ struct Agent {
     names: BTreeSet<Sender>,
     /// Until when a named Codex thread whose start is missing counts as running.
     awaiting: Option<Instant>,
+    /// What the app is told about it, and how often it has started.
+    card: reports::Card,
+    executions: u32,
+    /// The last execution the app was told about.
+    last: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -191,6 +198,7 @@ pub(crate) enum Action {
         ticket: u64,
         turn: u64,
         agent_id: Option<String>,
+        execution: Option<u32>,
         /// The card settles with the execution, not with the user turn.
         detached: bool,
     },
@@ -211,6 +219,10 @@ pub(crate) enum Action {
     Interrupt { agent: String, run: String },
     /// A Codex start stayed without proof.
     StartNotice,
+    /// What the app learns about an execution, on the turn it belongs to.
+    Update { turn: u64, data: serde_json::Value },
+    /// An agent started although sub-agents are switched off.
+    Unwanted { turn: u64 },
 }
 
 #[derive(Clone)]
@@ -231,6 +243,7 @@ pub(crate) struct Ledger {
     verifying: bool,
     agents: BTreeMap<String, Agent>,
     agent_count: u64,
+    sub_agents: crate::rules::sub_agents::SubAgents,
     clock: u64,
     calls: BTreeMap<String, Call>,
     call_order: VecDeque<String>,
@@ -263,6 +276,7 @@ impl Ledger {
             verifying: provider == Provider::Claude,
             agents: BTreeMap::new(),
             agent_count: 0,
+            sub_agents: Default::default(),
             clock: 0,
             calls: BTreeMap::new(),
             call_order: VecDeque::new(),
@@ -425,6 +439,7 @@ impl Ledger {
             revoked: false,
             started,
             noticed: false,
+            number: 0,
         }
     }
 
@@ -454,6 +469,7 @@ impl Ledger {
         });
         let seeds = runs.collect();
         self.prove(seeds);
+        self.report_start(native);
     }
 
     /// A start record. A repeated one joins its evidence and opens nothing.
@@ -473,6 +489,7 @@ impl Ledger {
                 if let Some(old) = agent.runs.get_mut(&replaced) {
                     old.state = State::Replaced;
                 }
+                self.report_end(native, &replaced, "stopped");
                 self.ended.push_back((native.to_owned(), replaced));
             }
             for request in &mut self.requests {
@@ -501,11 +518,17 @@ impl Ledger {
         }
         self.retain(native);
         self.prove(vec![(Node::Run(native.to_owned(), run.to_owned()), before)]);
+        self.report_start(native);
     }
 
     /// The end of a run. Its start may still be on the way: then the run is
     /// created as ended.
     pub fn ended(&mut self, native: &str, run: &str) {
+        self.ended_as(native, run, "stopped");
+    }
+
+    /// The end of a run with the state the app is told.
+    pub fn ended_as(&mut self, native: &str, run: &str, outcome: &'static str) {
         let state = self
             .agents
             .get(native)
@@ -528,6 +551,7 @@ impl Ledger {
             .entry(run.to_owned())
             .and_modify(|run| run.state = State::Ended)
             .or_insert(tombstone);
+        self.report_end(native, run, outcome);
         self.ended.push_back((native.to_owned(), run.to_owned()));
         self.end_requests(|request| {
             if request.agent.as_deref() != Some(native) {
@@ -849,119 +873,6 @@ impl Ledger {
         due
     }
 
-    /// Who takes proof from whom.
-    fn dependents(&self) -> BTreeMap<Node, Vec<Node>> {
-        let mut map: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
-        for (id, call) in &self.calls {
-            let calls = call.by.iter().map(|by| Node::Call(by.clone()));
-            let runs = call
-                .runs
-                .iter()
-                .map(|(a, r)| Node::Run(a.clone(), r.clone()));
-            for from in calls.chain(runs) {
-                map.entry(from).or_default().push(Node::Call(id.clone()));
-            }
-        }
-        for (native, agent) in &self.agents {
-            for (id, run) in &agent.runs {
-                let calls = run.calls.iter().map(|call| Node::Call(call.clone()));
-                let senders = agent.names.iter().filter(|_| run.root.is_some());
-                let senders = senders.filter_map(|sender| match sender {
-                    Sender::Turn(_) => None,
-                    Sender::Run { agent, run } => Some(Node::Run(agent.clone(), run.clone())),
-                });
-                for from in calls.chain(senders) {
-                    let to = Node::Run(native.clone(), id.clone());
-                    map.entry(from).or_default().push(to);
-                }
-            }
-        }
-        map
-    }
-
-    /// Join the evidence of what changed, and of what depends on it. Each entry
-    /// carries the proof before its record.
-    fn prove(&mut self, mut due: Vec<(Node, Proof)>) {
-        let mut dependents = None;
-        while let Some((node, before)) = due.pop() {
-            let after = match &node {
-                Node::Call(id) => self.prove_call(id),
-                Node::Run(agent, run) => self.prove_run(agent, run),
-            };
-            if after == before {
-                continue;
-            }
-            let map = dependents.get_or_insert_with(|| self.dependents());
-            for next in map.get(&node).into_iter().flatten() {
-                let proof = match next {
-                    Node::Call(id) => self.calls.get(id).and_then(|call| call.proof),
-                    Node::Run(agent, run) => self
-                        .agents
-                        .get(agent)
-                        .and_then(|agent| agent.runs.get(run))
-                        .and_then(|run| run.proof),
-                };
-                due.push((next.clone(), proof));
-            }
-        }
-    }
-
-    fn prove_call(&mut self, id: &str) -> Proof {
-        let call = self.calls.get(id)?;
-        let by = call.by.iter().filter_map(|by| self.calls.get(by)?.proof);
-        let runs = call
-            .runs
-            .iter()
-            .filter_map(|(agent, run)| self.agents.get(agent)?.runs.get(run)?.proof);
-        let proof = by
-            .chain(runs)
-            .fold(call.proof, |all, more| join(all, Some(more)));
-        self.calls.get_mut(id)?.proof = proof;
-        proof
-    }
-
-    fn prove_run(&mut self, native: &str, id: &str) -> Proof {
-        let agent = self.agents.get(native)?;
-        let proof = self.proof_of(agent, agent.runs.get(id)?);
-        let run = self.run_mut(native, id)?;
-        run.proof = proof;
-        for (low, _) in [run.proof, run.root].into_iter().flatten() {
-            run.lowest = run.lowest.min(low);
-        }
-        proof
-    }
-
-    fn proof_of(&self, agent: &Agent, run: &Run) -> Proof {
-        let calls = run
-            .calls
-            .iter()
-            .filter_map(|call| self.calls.get(call)?.proof);
-        let proof = calls.fold(run.proof, |all, more| join(all, Some(more)));
-        let Some((low, high)) = run.root else {
-            return proof;
-        };
-        // Two different roots conflict. One root needs a record that names the
-        // thread; a sender run proves it with its whole range, so a later
-        // conflict of the sender reaches this run too.
-        let mut proven = (low != high).then_some(run.root);
-        for sender in &agent.names {
-            let by = match sender {
-                Sender::Turn(turn) => (*turn == low).then_some(None),
-                Sender::Run { agent, run } => self
-                    .agents
-                    .get(agent)
-                    .and_then(|agent| agent.runs.get(run))
-                    .and_then(|run| run.proof)
-                    .filter(|&(from, to)| (from..=to).contains(&low))
-                    .map(Some),
-            };
-            if let Some(by) = by {
-                proven = Some(join(join(proven.flatten(), by), run.root));
-            }
-        }
-        join(proof, proven.flatten())
-    }
-
     fn judge(&self, request: &Request, now: Instant) -> Verdict {
         let verdict = self.may(request, now);
         match verdict {
@@ -1054,11 +965,17 @@ impl Ledger {
                     let request = &mut self.requests[index];
                     request.shown = true;
                     request.unrecorded = request.agent.is_some() && request.run.is_none();
+                    let (ticket, id) = (request.ticket, request.id.clone());
+                    let (native, run) = (request.agent.clone(), request.run.clone());
+                    let execution = agent_id.as_ref().zip(native).and_then(|(_, native)| {
+                        self.execution_of(&native, run.as_deref())
+                    });
                     shown.push(Action::Show {
-                        request: request.id.clone(),
-                        ticket: request.ticket,
+                        request: id,
+                        ticket,
                         turn,
                         agent_id,
+                        execution,
                         detached,
                     });
                 }
@@ -1091,4 +1008,6 @@ impl Ledger {
 mod order_tests;
 #[cfg(test)]
 mod tests;
+mod proof;
+pub(crate) mod reports;
 mod turns;

@@ -654,7 +654,7 @@ internal static class Frames
         ["session_ref"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         ["provider"] = new(new("one_of", "codex", "claude")),
         ["sequence"] = new(new("whole", 1m, null)),
-        ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished")),
+        ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished", "agent_update")),
         ["turn_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}"))),
         ["data"] = new(new("is_object")),
     }, Head:
@@ -663,7 +663,7 @@ internal static class Frames
         ["type"] = new(new("one_of", "session_event")),
     }, Rules:
     [
-        new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
+        new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
         new Rule("if", new Rule("member", "kind", new Rule("in", "session", "command_result")), new Rule("member", "turn_id", new Rule("is", "null")), new Rule("all")),
     ]);
 
@@ -686,15 +686,21 @@ internal static class Frames
         }),
         ["answer_delta"] = new Table(new Dictionary<string, Field>
         {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["text"] = new(new("content", 262144m)),
         }),
         ["answer_snapshot"] = new Table(new Dictionary<string, Field>
         {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["text"] = new(new("content", 262144m)),
             ["truncated"] = new(new("is_bool"), Required: false),
         }),
         ["tool_call"] = new Table(new Dictionary<string, Field>
         {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["call_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
             ["tool"] = new(new("is_str")),
             ["server"] = new(new("excluding", new Check("text", 1m, 32m, "[a-z0-9]+(?:[-_][a-z0-9]+)*"), new object?[] { "workspace", "claude-in-chrome", "computer-use", "widgets" }), Required: false),
@@ -714,6 +720,7 @@ internal static class Frames
         {
             ["request_id"] = new(new("lacking", new Check("matches", "[A-Za-z0-9._:-]{1,128}"), "^review:")),
             ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["policy_decision"] = new(new("is_optional_str"), Required: false, Unique: true),
             ["kind"] = new(new("one_of", "tool", "question", "plan_exit", "command", "file_change", "permissions")),
             ["call_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
@@ -789,6 +796,7 @@ internal static class Frames
             ["reason"] = new(new("one_of", "answered", "provider_withdrawn", "timed_out", "turn_ended", "draining", "attestation_failed")),
             ["decision"] = new(new("optional", new Check("one_of", "allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"))),
             ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
         }),
         ["approval_review_started"] = new Table(new Dictionary<string, Field>
         {
@@ -939,6 +947,19 @@ internal static class Frames
         ])))), new Rule("member", "error", new Rule("is", "null"))),
             new Rule("if", new Rule("member", "outcome", new Rule("in", "plan_accepted")), new Rule("requires", "next_mode"), new Rule("not", new Rule("requires", "next_mode"))),
         ]),
+        ["agent_update"] = new Table(new Dictionary<string, Field>
+        {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
+            ["parent_agent_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
+            ["call_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
+            ["name"] = new(new("is_optional_str"), Required: false),
+            ["task"] = new(new("optional", new Check("content", 262144m)), Required: false),
+            ["model"] = new(new("is_optional_str"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m)),
+            ["state"] = new(new("one_of", "running", "completed", "failed", "stopped")),
+            ["result"] = new(new("optional", new Check("content", 262144m)), Required: false),
+            ["truncated"] = new(new("is_bool"), Required: false),
+        }),
     });
 
     public static readonly Table CommandsDone = new Table(new Dictionary<string, Field>

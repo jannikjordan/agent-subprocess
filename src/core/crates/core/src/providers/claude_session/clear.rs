@@ -7,6 +7,7 @@
 //! generation.
 
 use super::*;
+use crate::providers::session_events::agent_update;
 
 /// Sub-agents and their spawning calls kept by name in one generation, and the
 /// retired ones of the whole chat.
@@ -261,10 +262,16 @@ impl Connection<'_> {
         self.events.send(ProviderEvent::Resetting).await?;
         // A reset before any `init` leaves a session nobody claimed yet.
         self.events.claim_left_session(old, deadline).await?;
-        self.events.ledger(|ledger| {
+        // The old agents end here: nothing about them follows the new session.
+        let ended = self.events.ledger(|ledger| {
             ledger.verifying();
-            ledger.new_generation();
+            ledger.process_ended();
+            ledger.take_reports()
         });
+        for (turn, data) in ended {
+            agent_update(self.events, turn, data).await?;
+        }
+        self.events.ledger(|ledger| ledger.new_generation());
         // Held and unshown requests are refused before anything can place them.
         self.refuse_asked()?;
         let cli = self.turns.cli_turn();

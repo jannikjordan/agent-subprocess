@@ -268,11 +268,7 @@ async fn run_open(
             let gate = Arc::new(Mutex::new(ProviderState {
                 policy: request.approval_policy.clone(),
                 provider: Some(id.provider),
-                ledger: authority::Ledger::new(
-                    id.provider,
-                    request.child_requests,
-                    request.approval_policy.is_some(),
-                ),
+                ledger: authority::Ledger::for_session(id.provider, &request),
                 ..ProviderState::default()
             }));
             let mut transport = adapter.start(
@@ -683,6 +679,7 @@ mod tests {
             policy_decision,
             child_requests: authority::ChildRequests::Detached,
             provider_turns: false,
+            sub_agents: Default::default(),
             app_tools,
             idle: None,
         };
@@ -1150,6 +1147,7 @@ mod tests {
         }));
         native.key.owner = detached.map(|detached| approval::Owner {
             agent_id: "child".into(),
+            execution: None,
             detached,
         });
         approval::qualify_test(&mut native);
@@ -1273,6 +1271,7 @@ mod tests {
             let mut native = request("native");
             native.key.owner = Some(approval::Owner {
                 agent_id: "child".into(),
+                execution: None,
                 detached: true,
             });
             state.end_authority(&native.key);
@@ -1315,6 +1314,7 @@ mod tests {
         let mut native = request("native");
         native.key.owner = sub_agent.then(|| approval::Owner {
             agent_id: "child".into(),
+            execution: None,
             detached: false,
         });
         if kind == "command" {

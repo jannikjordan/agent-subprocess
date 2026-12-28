@@ -10,7 +10,7 @@ pub(crate) mod claude_session;
 pub(crate) mod codex_app_server;
 mod decode;
 mod launch;
-mod session_events;
+pub(crate) mod session_events;
 #[cfg(test)]
 mod tests;
 

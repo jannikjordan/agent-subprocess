@@ -3,8 +3,9 @@ use super::codec;
 use super::replay::ReplayWindow;
 use crate::base::failure::Result;
 use crate::providers::session_events::{
-    DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
+    DATA, TEXT, TextPrefix, Voice, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
 };
+use crate::session::authority::reports::Speaker;
 use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -30,8 +31,9 @@ pub(super) struct Events {
 }
 
 struct Call {
-    /// The turn that published the start.
+    /// The turn that published the start, and the sub-agent that made it.
     turn: u64,
+    agent: Option<Speaker>,
     name: String,
     parent: Option<String>,
 }
@@ -81,6 +83,9 @@ impl Events {
             if self.cut {
                 data["truncated"] = json!(true);
             }
+            if let Some(agent) = &call.agent {
+                agent.name(&mut data);
+            }
             events.send(ProviderEvent::Late(call.turn, "tool_call", data)).await?;
         }
         Ok(())
@@ -90,11 +95,14 @@ impl Events {
     pub(super) async fn receive(
         &mut self,
         events: &ProviderEvents,
-        turn: u64,
+        from: impl Into<Voice<'_>>,
         prompt_id: &str,
         frame: &Checked,
         answers: bool,
     ) -> Result<bool> {
+        let from = from.into();
+        // A child's text is shown only with its agent's name on it.
+        let speaks = answers && (!frame.child() || from.agent.is_some());
         let matches_prompt = codec::prompt_match(frame, prompt_id);
         if matches_prompt == Some(false) {
             return Ok(false);
@@ -111,26 +119,25 @@ impl Events {
         };
         let content = frame["message"]["content"].as_array();
         match (frame["type"].as_str(), content) {
-            (Some("stream_event"), _) if answers && !frame.child() => {
+            (Some("stream_event"), _) if speaks => {
                 let event = &frame["event"];
                 if event["type"] == "content_block_delta"
                     && event["delta"]["type"] == "text_delta"
                     && let Some(text) = event["delta"]["text"].as_str()
                 {
                     answered |= !text.is_empty();
-                    deltas(events, turn, text).await?;
+                    deltas(events, from, text).await?;
                 }
             }
             (Some("assistant"), Some(blocks)) => {
-                if answers
-                    && !frame.child()
+                if speaks
                     && frame["message"]["model"] != "<synthetic>"
                     && let Some(text) = assistant_text(frame)
                 {
                     answered = true;
                     emit(
                         events,
-                        turn,
+                        from,
                         "answer_snapshot",
                         json!({
                             "text":text.text, "truncated":text.truncated,
@@ -142,7 +149,7 @@ impl Events {
                     if let Ok(id) = codec::id(&block["id"])
                         && self.new_tool_frame(frame_id, id, matches_prompt)
                     {
-                        self.start_call(events, turn, parent, id, block).await?;
+                        self.start_call(events, from, parent, id, block).await?;
                     }
                 }
             }
@@ -159,7 +166,7 @@ impl Events {
                     if let Ok(id) = codec::id(&block["tool_use_id"])
                         && self.new_tool_frame(frame_id, id, matches_prompt)
                     {
-                        self.complete_call(events, turn, parent, id, block, structured)
+                        self.complete_call(events, from, parent, id, block, structured)
                             .await?;
                     }
                 }
@@ -186,11 +193,12 @@ impl Events {
     async fn start_call(
         &mut self,
         events: &ProviderEvents,
-        turn: u64,
+        from: impl Into<Voice<'_>>,
         parent: Option<&str>,
         id: &str,
         block: &Value,
     ) -> Result<()> {
+        let from = from.into();
         let Ok(name) = codec::id(&block["name"]) else {
             return Ok(());
         };
@@ -201,7 +209,8 @@ impl Events {
             return Ok(());
         }
         let call = Call {
-            turn,
+            turn: from.turn,
+            agent: from.agent.cloned(),
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
         };
@@ -228,13 +237,13 @@ impl Events {
             data["paths"] = paths;
         }
         tool_value(&mut data, "input", input, &mut budget);
-        emit(events, turn, "tool_call", data).await
+        Ok(emit(events, from, "tool_call", data).await?)
     }
 
     async fn complete_call(
         &mut self,
         events: &ProviderEvents,
-        turn: u64,
+        from: Voice<'_>,
         parent: Option<&str>,
         id: &str,
         block: &Value,
@@ -290,9 +299,11 @@ impl Events {
         {
             data["truncated"] = json!(true);
         }
-        emit(events, turn, "tool_call", data).await?;
+        emit(events, from, "tool_call", data).await?;
         if !failed && parent.is_none() {
-            if call.name == "TodoWrite"
+            if from.agent.is_some() {
+                // The plan is the main agent's.
+            } else if call.name == "TodoWrite"
                 && let Some(todos) = structured["newTodos"].as_array()
             {
                 let mut data = plan(todos.iter().filter_map(|todo| {
@@ -304,7 +315,7 @@ impl Events {
                 {
                     data["truncated"] = json!(true);
                 }
-                emit(events, turn, "plan", data).await?;
+                emit(events, from, "plan", data).await?;
             } else if self.task_result(&call.name, structured) {
                 let mut data = plan(
                     self.tasks
@@ -314,7 +325,7 @@ impl Events {
                 if !self.task_snapshot_complete {
                     data["truncated"] = json!(true);
                 }
-                emit(events, turn, "plan", data).await?;
+                emit(events, from, "plan", data).await?;
             }
         }
         Ok(())

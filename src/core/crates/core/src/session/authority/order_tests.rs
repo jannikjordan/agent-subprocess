@@ -245,6 +245,7 @@ impl Run {
             Action::Refuse { request, shown, .. } => self.end(&request, shown, Out::Refused),
             Action::Withdraw { request, shown, .. } => self.end(&request, shown, Out::Withdrawn),
             Action::Interrupt { .. } | Action::StartNotice => {}
+            Action::Update { .. } | Action::Unwanted { .. } => {}
         }
     }
 
