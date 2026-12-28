@@ -131,8 +131,11 @@ struct Request {
     /// None is the main agent.
     agent: Option<String>,
     run: Option<String>,
-    /// The user turn open at arrival, 0 is none.
+    /// The turn that asked, whose end takes the request back. 0 is none.
     seen: u64,
+    /// The turn that must be open for a grant too. Under a policy a turn of
+    /// the CLI's own makes nothing eligible, so this stays the user turn.
+    eligible: u64,
     /// The deadline for placing the request.
     until: Instant,
     shown: bool,
@@ -431,35 +434,6 @@ impl Ledger {
         Some((0, self.latest.max(1)))
     }
 
-    /// A Claude call that starts or resumes a sub-agent. A call without any
-    /// sender is the main agent's.
-    pub fn call(&mut self, id: &str, by_call: Option<&str>, by_agent: Option<&str>) {
-        let turn = self.latest;
-        let by_run = by_agent.and_then(|agent| {
-            let run = self.agents.get(agent)?.open.clone()?;
-            Some((agent.to_owned(), run))
-        });
-        let overflow = self.overflow();
-        if !self.calls.contains_key(id) {
-            self.call_order.push_back(id.to_owned());
-        }
-        let call = self.calls.entry(id.to_owned()).or_default();
-        let before = call.proof;
-        if by_call.is_none() && by_agent.is_none() && turn > 0 {
-            call.proof = join(call.proof, Some((turn, turn)));
-        }
-        let new_parents = usize::from(by_call.is_some_and(|by| !call.by.contains(by)))
-            + usize::from(by_run.as_ref().is_some_and(|run| !call.runs.contains(run)));
-        if call.by.len() + call.runs.len() + new_parents > EDGES {
-            call.proof = join(call.proof, overflow);
-        } else {
-            call.by.extend(by_call.map(str::to_owned));
-            call.runs.extend(by_run);
-        }
-        self.retain("");
-        self.prove(vec![(Node::Call(id.to_owned()), before)]);
-    }
-
     /// A Codex spawn or follow-up record names a thread. `item_started` is its
     /// `item/started` form, after which a new execution is due.
     pub fn named(&mut self, native: &str, sender: Sender, item_started: bool, now: Instant) {
@@ -611,8 +585,9 @@ impl Ledger {
         // Without the opt-in a Claude app cannot tell a sub-agent apart, so
         // without a policy its request lives like the main agent's.
         let as_main = !self.codex && self.children == ChildRequests::AsBefore && !self.policy;
-        let cli = self.main_turn.filter(|_| asker.is_none() && !self.policy);
-        let seen = cli.or_else(|| self.open.get(&self.latest).copied()).unwrap_or(0);
+        let user = self.open.get(&self.latest).copied().unwrap_or(0);
+        let seen = self.main_turn.filter(|_| asker.is_none()).unwrap_or(user);
+        let eligible = if self.policy { user } else { seen };
         let (agent, run, until) = match asker.filter(|_| !as_main) {
             None => (None, None, now),
             Some(Asker { agent, execution }) => {
@@ -631,6 +606,7 @@ impl Ledger {
             agent,
             run,
             seen,
+            eligible,
             until,
             shown: false,
             unrecorded: false,
@@ -1003,7 +979,7 @@ impl Ledger {
         }
         let seen_open = self.open.contains(&request.seen);
         let Some(native) = &request.agent else {
-            return if seen_open {
+            return if seen_open && self.open.contains(&request.eligible) {
                 Verdict::Grant(request.seen)
             } else {
                 REFUSE

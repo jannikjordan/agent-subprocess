@@ -649,3 +649,26 @@ fn a_cli_turn_takes_no_eligibility_from_the_open_user_turn() {
     ledger.asked("main", None, false, now).expect("accepted");
     assert!(shown(&ledger.sweep(now, true), "main"));
 }
+
+#[test]
+fn a_cli_request_ends_with_its_turn_and_needs_the_user_turn_under_a_policy() {
+    let now = Instant::now();
+    for closed in [1, 2] {
+        let mut ledger = policy();
+        assert_eq!(ledger.cli_turn_opened(), 2);
+        let ticket = ledger.asked("main", None, false, now).expect("accepted");
+        assert!(matches!(ledger.sweep(now, true)[..], [Action::Show { turn: 2, .. }]));
+        assert!(ledger.verdict(ticket, now));
+        ledger.turn_closed(closed);
+        assert!(!ledger.verdict(ticket, now), "turn {closed}");
+    }
+}
+
+#[test]
+fn a_spawn_of_a_cli_turn_never_takes_the_user_turns_proof() {
+    let now = Instant::now();
+    let mut ledger = policy();
+    ledger.cli_turn_opened();
+    start(&mut ledger, "agent", "run", "call", now);
+    assert!(!shown(&ask(&mut ledger, "child", "agent", now), "child"));
+}
