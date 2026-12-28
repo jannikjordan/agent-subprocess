@@ -115,7 +115,7 @@ on those routes on macOS, Linux x64 and Windows 11.
 
 ### Planned SDKs and tools
 
-10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
+10. **C# SDK (planned).** `Client.RunAsync`, `Client.StartAsync` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
     `ListProvidersAsync`, an interactive session type and the same inherited
     features. Added to the release pipeline and smoke tests. It comes before
