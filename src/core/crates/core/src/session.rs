@@ -2355,6 +2355,9 @@ mod tests {
         let (data, run) = refused_turn(|| ProviderEvent::FinishedAfterInterrupt(1, "failed"), false);
         assert_eq!(data["error"]["code"], "provider_error", "{data}");
         assert_eq!(run, None);
+        let (data, run) = refused_turn(|| ProviderEvent::FinishedAfterInterrupt(1, "completed"), false);
+        assert_eq!((data["outcome"].as_str(), run), (Some("completed"), None), "{data}");
+        assert!(data["error"].is_null(), "{data}");
         let (data, run) = refused_turn(|| ProviderEvent::Finished(1, "completed"), true);
         assert_eq!(data["error"]["code"], event_backlog().code, "{data}");
         assert_eq!(run, None);

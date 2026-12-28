@@ -1273,6 +1273,18 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_ignores_a_refusal_held_from_before_the_init() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps.insert(3, json!({"send":{"$template":"claude.command_refused","session_id":ID}}));
+        });
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["text"], "Answer", "{result}");
+    }
+
+    #[tokio::test]
     async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
         for result_text in [None, Some("")] {
             let (case, request, fixture) = setup(None, None);
