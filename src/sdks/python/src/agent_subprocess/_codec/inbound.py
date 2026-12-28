@@ -15,6 +15,7 @@ from .providers import _inventory
 from .results import (Finished, Hello, _decode_hello, _next_sequence, _rate_limit, _run_result,
                       _run_usage, _tool_inventory)
 from .run_request import APP_TOOLS_MULTI_SERVER
+from .session import SessionFrames, _TABLES as session_tables
 
 
 # The exact values each declared report field type accepts (S1a numbers:
@@ -74,7 +75,6 @@ class InboundFrames:
         self._controls = None
         self._tables = _TABLES[self._operation]
         if "workspace_trusted" in opt_ins and not {"images", "max_used_percent"} & opt_ins:
-            from .session import SessionFrames, _TABLES as session_tables
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
             self._controls = SessionFrames(*self._run, configured_run=True)
             self._controls._greeted = True

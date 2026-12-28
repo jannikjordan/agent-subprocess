@@ -9,7 +9,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from .. import _protocol_tables
-from .._models import Prompt, ReportSpec, ReportType, RunRequest, RunSettingError, _as_error
+from .._models import (Prompt, ReportSpec, ReportType, RunRequest, RunSettingError,
+                       AppToolsServers, _as_error)
 from .._protocol_tables import MAX_REPORT_SPEC_BYTES, MAX_SCHEMA_BYTES
 from .errors import WireError, _bad_request
 from .exact_payload import _snapshot_exact_object
@@ -22,8 +23,6 @@ APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
 
 def app_tools_fields(config: Any) -> dict[str, Any]:
     """The app tool servers of a request the core allowed, as its frame carries them."""
-    from .._models import AppToolsServers
-
     def server(one):
         return {"command": os.fspath(one.command), "args": one.args, "allowed_tools": one.allowed_tools}
 
@@ -69,9 +68,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     if request.permissions == "user_cli":
         fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
-        from .. import _protocol_tables as tables
-        if request.approval_policy not in tables.APPROVAL_POLICY["values"]:
-            raise WireError("invalid_request", tables.APPROVAL_POLICY["invalid"])
+        if request.approval_policy not in _protocol_tables.APPROVAL_POLICY["values"]:
+            raise WireError("invalid_request", _protocol_tables.APPROVAL_POLICY["invalid"])
         fields.update(approval_policy=request.approval_policy, policy_decision=True)
     if request.approval_timeout_seconds is not None:
         fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
