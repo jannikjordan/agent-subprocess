@@ -421,7 +421,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             (17, self.gui_account("pro"), ("auth_flow_failed", "signed_in_eligible")),
             (17, self.gui_account("free"), ("subscription_required", "signed_in_ineligible")),
             (0, {"raw": "invalid"}, ("auth_check_failed", "unknown")),
-            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 4000}]},
+            # The core gives up on the check long before the CLI answers.
+            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 60000}]},
              ("auth_check_failed", "unknown")),
             (0, self.gui_account("pro", configDirectory=str(self.root)), ("auth_check_failed", "unknown")),
         ):
@@ -2046,7 +2047,9 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 if mode == "forged_challenge":
                     steps.append({"emit": {**event, "sequence": 2, "kind": "device_challenge",
                                            "data": {"url": "https://auth.openai.com/codex/device", "code": secret}}})
-                steps.append({"sleep_ms": 2400})
+                # The core stays until the SDK has its answer, however slow the machine: one that
+                # ended first would turn it into `core_error`. The SDK never kills an auth core.
+                steps.append({"wait_for_file": "release", "timeout_ms": 60000})
                 install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps},
                                 "core.observations.jsonl")
                 with (
@@ -2058,12 +2061,15 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                     async with Client().start_sign_in(
                         "claude", method="gui", deadline_seconds=1.5 if mode.endswith("timeout") else 10,
                     ) as sign_in:
-                        if mode == "launched_cancel":
-                            events = sign_in.events()
-                            self.assertIsInstance(await anext(events), AuthStarted)
-                            self.assertIsInstance(await anext(events), AuthGuiStarted)
-                            await sign_in.cancel()
-                        result = await sign_in.wait()
+                        try:
+                            if mode == "launched_cancel":
+                                events = sign_in.events()
+                                self.assertIsInstance(await anext(events), AuthStarted)
+                                self.assertIsInstance(await anext(events), AuthGuiStarted)
+                                await sign_in.cancel()
+                            result = await sign_in.wait()
+                        finally:
+                            (root / "release").touch()
                         await asyncio.wait_for(sign_in._transport.closed(), 5)
                 self.assertEqual((result.error.code, result.status), (expected, "unknown"))
                 self.assertEqual(GUI_TERMINAL_HINT in result.error.message, fallback)
