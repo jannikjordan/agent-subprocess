@@ -1435,11 +1435,18 @@ def _status_rows(rows: list[FeatureStatus]) -> tuple[FeatureStatus, ...]:
     return tuple(rows)
 
 
+def _array(value: object, length: int | None = None) -> list:
+    """An array of a status answer, of `length` items where its shape fixes them.
+    Nothing else iterates like one: not an object, not text."""
+    if type(value) is not list or length is not None and len(value) != length:
+        raise ValueError
+    return value
+
+
 def _status_key(key: object) -> tuple:
     """The question of an answer. The types are exact, so 0 never stands for False."""
-    if type(key) is not list or len(key) != len(_KEY_VALUES) or any(
-            value is not None and (type(value) is not type(known[0]) or value not in known)
-            for value, known in zip(key, _KEY_VALUES)):
+    if any(value is not None and (type(value) is not type(known[0]) or value not in known)
+           for value, known in zip(_array(key, len(_KEY_VALUES)), _KEY_VALUES)):
         raise ValueError
     return tuple(key)
 
@@ -1452,11 +1459,13 @@ def _status_answers(value: Any) -> dict:
     try:
         if value.keys() != {"queries", "answers"}:
             raise ValueError
-        rows = [_status_row(row) for row in value["answers"]]
+        rows = [_status_row(row) for row in _array(value["answers"])]
         found = {}
-        for written, numbers in value["queries"]:
+        for query in _array(value["queries"]):
+            written, numbers = _array(query, 2)
             key = _status_key(written)
-            if key in found or any(type(number) is not int or not 0 <= number < len(rows) for number in numbers):
+            if key in found or any(
+                    type(number) is not int or not 0 <= number < len(rows) for number in _array(numbers)):
                 raise ValueError
             found[key] = _status_rows([rows[number] for number in numbers])
         return found

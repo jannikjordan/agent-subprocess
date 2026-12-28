@@ -358,6 +358,16 @@ class DeliveredAnswersTest(unittest.TestCase):
                 ("an answer without rows", dict(good, queries=[[key, []]])),
                 ("an unknown row name", dict(good, answers=[dict(row, name="bogus")])),
                 ("a row name twice", dict(good, queries=[[key, [0, 0]]])),
+                ("queries that are no list", {"queries": {}, "answers": [row]}),
+                ("queries as text", {"queries": "", "answers": [row]}),
+                ("answers that are no list", {"queries": [], "answers": {}}),
+                ("answers as text", {"queries": [], "answers": ""}),
+                ("both empty objects", {"queries": {}, "answers": {}}),
+                ("a query that is no pair", dict(good, queries=[{"a": 1, "b": 2}])),
+                ("a query as text", dict(good, queries=["ab"])),
+                ("a key that is no list", dict(good, queries=[["abcde", [0]]])),
+                ("numbers that are no list", dict(good, queries=[[key, {}]])),
+                ("numbers as text", dict(good, queries=[[key, ""]])),
                 ("no object", [])):
             with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
                 _wire._status_answers(json.loads(json.dumps(value)))
@@ -380,7 +390,11 @@ class DeliveredAnswersTest(unittest.TestCase):
                 ("a refusal beside rows", {"refusal": refusal}),
                 ("a refusal as the run's result", {"refusal": dict(refusal, raise_as="result"), "features": []}),
                 ("an unknown row name", {"features": [dict(row, name="bogus")]}),
-                ("a row name twice", {"features": [row, row]})):
+                ("a row name twice", {"features": [row, row]}),
+                ("rows that are no list", {"features": {}}),
+                ("a refusal that is no object", {"refusal": [], "features": []}),
+                ("row checks that are no list", {"features": [dict(row, deferred_checks={})]}),
+                ("row tools as text", {"features": [dict(row, eligible_native_tools="")]})):
             with self.subTest(wrong=name), self.assertRaises(_wire.WireError):
                 answer(**members)
 
