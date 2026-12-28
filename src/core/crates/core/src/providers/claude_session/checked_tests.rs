@@ -3,6 +3,7 @@
 use super::*;
 use super::checked::Checked;
 use crate::session::ProviderEvent;
+use crate::screening::user_cli::screen::Screen;
 use crate::session::authority::ChildRequests;
 use crate::system::process::ChildInput;
 use serde_json::{Value, json};
@@ -386,5 +387,33 @@ async fn a_frame_of_a_left_session_never_becomes_a_checked_frame() {
         reset,
     ] {
         assert!(connection.admit(stale, false).await.unwrap().is_none());
+    }
+}
+
+/// A configured run follows no turns, but its automatic policy may not decide a
+/// question that names another message.
+#[tokio::test]
+async fn a_configured_run_refuses_a_question_of_another_message() {
+    for agent in [None, Some("task")] {
+        let mut settings = chat();
+        let environment = crate::system::platform::Environment::default();
+        settings.configured = Some(configured::Policy::new(
+            None,
+            Arc::new(Screen::new(Provider::Claude, environment.clone(), Instant::now() + CONTROL_TIMEOUT)),
+            &environment,
+        ));
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        events.set_test_policy("auto_approve");
+        events.ledger(|ledger| ledger.verified());
+        let (mut connection, peer) = open(&settings, &events, &store);
+        let mut asked = question("ask");
+        asked["user_message_uuid"] = json!("another");
+        asked["request"]["agent_id"] = json!(agent);
+        connection.receive(asked, false).await.unwrap();
+        assert_eq!(cards(&mut received), 0, "{agent:?}");
+        let written = answers(connection, peer).await;
+        assert_eq!(written.len(), 1, "{agent:?}: {written:?}");
+        assert!(written[0].contains(r#""behavior":"deny""#), "{written:?}");
     }
 }

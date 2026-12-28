@@ -364,8 +364,10 @@ class ClearTest(ClearCase):
                   cleared_result(NEW_ID), *message("Next", NEW_ID, 3)]
         async with self.old_agent(script) as (_, session):
             events = session.events()
-            await self.turn(session, events, "First")
-            await self.until(events, AnswerSnapshot, text="busy")
+            first = await self.turn(session, events, "First")
+            # The CLI's own turn may start before the end of the first turn is out.
+            if "busy" not in self.texts(first):
+                await self.until(events, AnswerSnapshot, text="busy")
             # The CLI's own turn ends at the reset, before the turn of the command.
             seen = await self.turn(session, events, "/clear")
             self.assertEqual((seen[-1].outcome, seen[-1].follows_turn_id), ("interrupted", None))
