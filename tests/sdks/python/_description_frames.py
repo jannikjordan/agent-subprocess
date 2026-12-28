@@ -15,6 +15,7 @@ from _repository import REPOSITORY, SCHEMA_DIR
 SCHEMA_OF_TYPE = {
     "hello": "hello", "event": "event", "finished": "finished", "status": "status",
     "checked": "checked", "session_event": "session-event", "commands_done": "commands-done",
+    "auth_event": "auth-event",
     **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "close"), "session-command"),
 }
 # Above this length a limit is tried at one place only, not in every frame.
@@ -127,6 +128,25 @@ _REPORT = {"workspace": "/work", "profile": "/work", "disposition": "inspected",
 _STOPPED = {"code": "timeout", "reason": "workspace_trust_timeout", "message": "m", "effective_root": "/work"}
 EXTRA_FRAMES += [{"type": "finished", "workspace_trust": {**_TRUST, **result}} for result in (
     {"outcome": "success", "report": _REPORT}, {"outcome": "error", "error": _STOPPED})]
+
+
+_SIGN_IN = {"auth_id": "a1", "provider": "codex", "action": "sign_in"}
+_AUTH_DONE = {**_SIGN_IN, "outcome": "succeeded", "status": "signed_in_eligible", "plan": "plus", "error": None,
+              "cancellation": None}
+EXTRA_FRAMES += [
+    *({"type": "auth_event", **_SIGN_IN, "sequence": 1 if kind == "started" else 2, "kind": kind, "data": data}
+      for kind, data in (
+          ("started", {}), ("terminal_started", {}),
+          ("browser_challenge", {"url": "https://auth.openai.com/oauth/authorize?a=b"}),
+          ("device_challenge", {"url": "https://auth.openai.com/codex/device", "code": "ABCD-1234"}))),
+    {"type": "auth_event", **_SIGN_IN, "provider": "claude", "sequence": 2, "kind": "gui_started", "data": {}},
+    *({"type": "finished", "auth": {**_AUTH_DONE, **changed}} for changed in (
+        {}, {"action": "sign_out", "status": "signed_out", "plan": None},
+        {"action": "status", "status": "unknown", "plan": None},
+        *({"outcome": outcome, "status": "unknown", "plan": None, "cancellation": "accepted",
+           "error": {"code": code, "message": "m"}} for outcome, code in (
+              ("failed", "auth_flow_failed"), ("cancelled", "cancelled"), ("timed_out", "timeout"))))),
+]
 
 
 def _strings(value: object):

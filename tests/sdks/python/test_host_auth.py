@@ -421,7 +421,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             (17, self.gui_account("pro"), ("auth_flow_failed", "signed_in_eligible")),
             (17, self.gui_account("free"), ("subscription_required", "signed_in_ineligible")),
             (0, {"raw": "invalid"}, ("auth_check_failed", "unknown")),
-            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 4000}]},
+            # The core gives up on the check long before the CLI answers.
+            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 45000}]},
              ("auth_check_failed", "unknown")),
             (0, self.gui_account("pro", configDirectory=str(self.root)), ("auth_check_failed", "unknown")),
         ):
@@ -430,8 +431,14 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 if next_account is not None:
                     login["next_account"] = next_account
                 cli = self.install_claude(login=login)
-                async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
-                    result = await sign_in.wait()
+                # Without a bound, a lost core limit would only make the slow case pass later.
+                limit = 30 if "before" in (next_account or {}) else None
+                try:
+                    async with asyncio.timeout(limit):
+                        async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+                            result = await sign_in.wait()
+                except TimeoutError:
+                    self.fail(f"the core did not give up on the account check within {limit} s")
                 self.assertEqual((result.error.code, result.status), expected)
                 if expected[0] == "auth_terminal_required":
                     self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
@@ -2046,7 +2053,9 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 if mode == "forged_challenge":
                     steps.append({"emit": {**event, "sequence": 2, "kind": "device_challenge",
                                            "data": {"url": "https://auth.openai.com/codex/device", "code": secret}}})
-                steps.append({"sleep_ms": 2400})
+                # The core stays until the SDK has its answer, however slow the machine: one that
+                # ended first would turn it into `core_error`. The SDK never kills an auth core.
+                steps.append({"wait_for_file": "release", "timeout_ms": 60000})
                 install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps},
                                 "core.observations.jsonl")
                 with (
@@ -2058,13 +2067,20 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                     async with Client().start_sign_in(
                         "claude", method="gui", deadline_seconds=1.5 if mode.endswith("timeout") else 10,
                     ) as sign_in:
-                        if mode == "launched_cancel":
-                            events = sign_in.events()
-                            self.assertIsInstance(await anext(events), AuthStarted)
-                            self.assertIsInstance(await anext(events), AuthGuiStarted)
-                            await sign_in.cancel()
-                        result = await sign_in.wait()
-                        await asyncio.wait_for(sign_in._transport.closed(), 5)
+                        try:
+                            if mode == "launched_cancel":
+                                events = sign_in.events()
+                                self.assertIsInstance(await anext(events), AuthStarted)
+                                self.assertIsInstance(await anext(events), AuthGuiStarted)
+                                await sign_in.cancel()
+                            result = await sign_in.wait()
+                        finally:
+                            (root / "release").touch()
+                            # Also after a failure: the folder must stay until the core has seen the file.
+                            # `wait` does not raise, so it cannot replace the error that led here.
+                            closing = asyncio.ensure_future(sign_in._transport.closed())
+                            await asyncio.wait([closing], timeout=5)
+                        closing.result()
                 self.assertEqual((result.error.code, result.status), (expected, "unknown"))
                 self.assertEqual(GUI_TERMINAL_HINT in result.error.message, fallback)
                 self.assertNotIn(secret, repr(result))
@@ -2106,8 +2122,6 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
 
 def test_shared_auth_contradictions_violate_the_sdk_contract():
     frames = json.loads((REPOSITORY / "tests/conformance/auth-invalid-frames.json").read_text())
-    # Rows that only the core can rule out, which its own tests prove it never builds.
-    core_only = {2, 3}
     for index, frame in enumerate(frames):
         identity = frame.get("auth", frame)
         operation = AuthOperation("id", "codex", identity["action"],
@@ -2127,7 +2141,7 @@ def test_shared_auth_contradictions_violate_the_sdk_contract():
             refused = True
         else:
             refused = False
-        assert refused is (index not in core_only), (index, frame["type"])
+        assert refused, (index, frame["type"])
 
 
 def test_a_sign_in_error_message_beyond_the_shared_limit_is_a_bad_frame():

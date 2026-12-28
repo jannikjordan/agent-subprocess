@@ -8,7 +8,8 @@ from dataclasses import replace
 import feature_tables
 import host_tables
 
-from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Table, Variants
+from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Rule, Table, Variants
+from .rules import TYPES
 
 
 def wrap(line: str, width: int = 100) -> list[str]:
@@ -31,8 +32,6 @@ def sdk_lines(load) -> list[str]:
     lines.append(f"PERMISSIONS = {tuple(query['properties']['permissions']['enum'])!r}")
     lines.append(f"QUERY_OPERATIONS = {tuple(query['properties']['operation']['enum'])!r}")
     lines.append(f"QUERY_SESSIONS = {tuple(v for v in query['properties']['session']['enum'] if v is not None)!r}")
-    message = load("install-cli")["$defs"]["result"]["properties"]["error"]["properties"]["message"]
-    lines.append(f"AUTH_MESSAGE_LENGTH = {(message['minLength'], message['maxLength'])!r}")
     lines.append(f"MAX_COUNT = {load('common')['$defs']['usage_count']['maximum']}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     return lines
@@ -48,7 +47,7 @@ def render(data: dict, model) -> str:
         "",
     ]
     for name, items in data.items():
-        if name in {"DROPPABLE", "RUN_MODE"}:
+        if name in {"DROPPABLE", "RUN_MODE", *host_tables.NOT_IN_PYTHON}:
             continue
         if isinstance(items, int):
             lines.append(f"{name} = {items}")
@@ -212,11 +211,59 @@ def table_source(table: object) -> Tree:
     return inner_source(table)
 
 
+# The rules of `model.Rule` that the SDK applies to sign-in frames, as `_codec/fields.py` spells them.
+RULE_KINDS = ("all", "one", "not", "if", "member", "in", "is")
+
+
+def rule_source(rule: Rule):
+    """The source of one rule across members; fails for one the SDK has no function for."""
+    if rule.kind not in RULE_KINDS or rule.kind == "is" and rule.args[0] not in TYPES:
+        raise ValueError(f"the Python SDK has no function for this rule: {rule.kind} {rule.args}")
+    return call(f"_{rule.kind}", *(rule_source(value) if isinstance(value, Rule) else repr(value)
+                                   for value in rule.args))
+
+
+def tables_below(place: str, shape: object):
+    """(place, table) of a shape and of every table it holds."""
+    match shape:
+        case Table():
+            yield place, shape
+            for name, field in shape.members.items():
+                yield from tables_below(f"{place}.{name}", field.inner)
+        case Variants():
+            for name, each in shape.tables.items():
+                yield from tables_below(f"{place}.{name}", each)
+        case Items():
+            yield from tables_below(f"{place}[]", shape.each)
+        case EveryMember():
+            yield from tables_below(f"{place}.*", shape.field.inner)
+        case Payload():
+            yield from tables_below(place, shape.shape)
+
+
+def auth_rules(tables: dict) -> list[str]:
+    """The rules across the members of a sign-in event and result. The other frames' rules are
+    checked in the codec."""
+    event, finished = tables.get("AUTH_EVENT"), tables.get("AUTH_FINISHED")
+    if event is None or finished is None:
+        raise ValueError("the schemas name no sign-in event or result table")
+    emitted = {"AUTH_EVENT": "AUTH_EVENT_RULE", "AUTH_FINISHED.auth": "AUTH_RESULT_RULE"}
+    rules = {}
+    for root in ("AUTH_EVENT", "AUTH_DATA", "AUTH_FINISHED"):
+        for place, table in tables_below(root, tables.get(root)):
+            if place in emitted:
+                rules[emitted[place]] = table.rules
+            elif table.rules:
+                raise ValueError(f"the Python SDK does not check the rules of this sign-in table: {place}")
+    return [f"{name} = {rule_source(Rule('all', found)).render('', f'{name} = ')}" for name, found in rules.items()]
+
+
 def render_frames(tables: dict) -> str:
     """The module of the frame tables."""
     # The SDK compares the members of a cached status row itself (`_codec/providers.py`).
     tables = {**tables, "STATUS_ROW": replace(tables["STATUS_ROW"], closed=False)}
     bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()]
+    bodies += auth_rules(tables)
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
     lines = [
