@@ -38,6 +38,7 @@ After a failed `list_providers()`, every row of its entries is unavailable with 
 | `selected=("output_schema",)` | Check each option together with the selected feature |
 
 Explicit queries return immutable records in stable order for text, permission profiles, schemas, reports, explicit deltas, retention, approvals, timeout and interactive controls and modes.
+
 Where no core answers, the rows keep the names and order of an answer, and a selected name the answer would not list appears too. Look rows up by `name`.
 
 An unprobed operation returns unavailable and identifies `list_providers(operation=...)` as the remedy. Profile and retention checks match execution requirements.
