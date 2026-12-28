@@ -218,14 +218,15 @@ class LoopShutdownTest(unittest.TestCase):
         Nothing calls back into the closed loop, nothing logs, no handle is
         left open, and the operation's state is gone while the core runs.
         """
-        self.assert_collected(transport)
-        self.assertIsNone(process.returncode, "the SDK ended the core")
-        self.assertTrue(all(_closed(process.pipe(fd)) for fd in (0, 1, 2)), "a pipe stayed open")
         with warnings.catch_warnings(record=True) as caught, self.assertNoLogs(level=logging.DEBUG):
             warnings.simplefilter("always", ResourceWarning)
+            self.assert_collected(transport)
+            self.assertIsNone(process.returncode, "the SDK ended the core")
+            self.assertTrue(all(_closed(process.pipe(fd)) for fd in (0, 1, 2)), "a pipe stayed open")
             (self.root / "release").touch()
             self.assert_reaped(process)
             gc.collect()
+        self.assertEqual(process.returncode, 0, "the core timed out before it was released")
         self.assertEqual([str(warning.message) for warning in caught], [])
         self.assertEqual(late_calls, [], "a callback targeted the closed loop")
 
@@ -234,8 +235,8 @@ class LoopShutdownTest(unittest.TestCase):
 
         That thread holds it for a moment after the loop closed: while it
         queues `_kill_failed`, and at each look for a closed loop, when it
-        releases the lifecycle. The bound ends before the core's own, so a
-        transport kept for as long as the core runs still fails.
+        releases the lifecycle. The caller checks the core's exit status, so a
+        transport freed only because the core timed out still fails.
         """
         give_up = time.monotonic() + READY_BOUND
         while True:
