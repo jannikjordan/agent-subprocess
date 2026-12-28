@@ -7,6 +7,9 @@ import json
 import re
 from pathlib import Path
 
+# A minimum version as a route names it: three numbers, nothing after them.
+RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
 
 def discovery_scopes(load) -> dict:
     """The discovery features that not every run or chat status lists: `run` or
@@ -41,7 +44,7 @@ def native_tool_candidates(load, evidence: Path) -> tuple:
                 or permissions not in profiles
                 or (permissions == "workspace_read" and os != "darwin")
                 or retention != "ephemeral" or set(row) - {*keys, "minimum", "receipt"}
-                or minimum is not None and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum)
+                or minimum is not None and not RELEASE.fullmatch(minimum)
                 or receipt is not None and not receipt.strip()
                 or key in candidates):
             raise ValueError(f"Invalid native tool route: {key}")

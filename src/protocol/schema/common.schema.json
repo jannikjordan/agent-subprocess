@@ -6,6 +6,14 @@
   "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt"],
   "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "codex_model_aliases": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected"},
   "x-persistent-session-commands": ["set_mode", "set_title"],
+  "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024},
+  "x-status-of-code": {"timeout": "timed_out", "cancelled": "cancelled"},
+  "x-opt-in": {
+    "event_kinds": {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},
+    "event_members": {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},
+    "error_codes": {"model_catalog_unavailable": "model_selector", "unknown_model_family": "model_selector", "model_family_unverifiable": "model_selector", "model_effort_unsupported": "model_selector", "model_selection_mismatch": "model_selector", "output_invalid": "output_schema", "session_not_found": "resume_session_id", "session_busy": "resume_session_id", "limit_turns": "max_turns", "usage_headroom": "max_used_percent", "usage_unavailable": "max_used_percent", "usage_probe_failed": "max_used_percent", "unsupported_input": "images", "image_validation_failed": "images", "image_cleanup_failed": "images", "image_generation_failed": "artifact_dir"},
+    "result_fields": {"structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage", "limits_hit": "max_turns", "partial_text": "max_turns", "tool_inventory": "tool_inventory", "usage_readings": "max_used_percent", "image_cleanup_error": "images"}
+  },
   "x-native-tool-rules": {
     "tools": {
       "web_search": ["codex", "claude"],
@@ -125,7 +133,7 @@
         "tool": {"$ref": "#/$defs/native_tool"},
         "reason": {"type": "string", "minLength": 1},
         "remedy": {"type": "string", "minLength": 1},
-        "resets_at": {
+        "resets_at": {"x-check": "is_nonempty_str", 
           "description": "UTC reset time of the image limit, in RFC 3339 form. Absent when not reported.",
           "type": "string",
           "format": "date-time"
@@ -201,7 +209,7 @@
           "type": "string",
           "minLength": 1
         },
-        "tool": {"$ref": "#/$defs/native_tool"},
+        "tool": {"$ref": "#/$defs/native_tool", "x-check": "is_nonempty_str"},
         "remedy": {"type": "string", "minLength": 1},
         "reason": {
           "$ref": "#/$defs/error_reason"
@@ -284,11 +292,11 @@
       ],
       "additionalProperties": {
         "type": "integer",
-        "minimum": 0,
+        "x-integer": "whole", "minimum": 0,
         "maximum": 18446744073709551615
       }
     },
-    "usage_count": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+    "usage_count": {"type": ["integer", "null"], "x-integer": "whole", "minimum": 0, "maximum": 18446744073709551615},
     "run_usage": {
       "description": "A replacement observation of per-run counts. Null or omitted fields are unknown.",
       "type": "object",
@@ -310,7 +318,7 @@
       "properties": {
         "path": {"type": "string", "minLength": 1},
         "media_type": {"type": "string", "pattern": "^image/[a-zA-Z0-9.+-]+$"},
-        "byte_count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+        "byte_count": {"type": "integer", "x-integer": "whole", "minimum": 1, "maximum": 18446744073709551615}
       }
     },
     "app_server_name": {
@@ -321,7 +329,7 @@
     "app_tool_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
     "inventory_label": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"},
     "inventory_names": {
-      "type": ["array", "null"], "maxItems": 1024, "uniqueItems": true,
+      "type": ["array", "null"], "maxItems": 1024, "uniqueItems": true, "x-distinct": false,
       "items": {"$ref": "#/$defs/inventory_label"}
     },
     "tool_inventory": {
@@ -357,6 +365,7 @@
     },
     "auth_source": {
       "description": "Authentication category supported by the selected provider evidence.",
+      "x-unique": true,
       "enum": ["subscription", "api_key"]
     },
     "run_result": {
@@ -372,8 +381,8 @@
         "auth_source": {"$ref": "#/$defs/auth_source"},
         "usage_readings": {
           "description": "Verified readings for requested windows, session then weekly.",
-          "type": "array", "minItems": 1, "maxItems": 2,
-          "items": {"$ref": "#/$defs/guard_reading"},
+          "type": "array", "x-unique": true, "x-unique-items": true, "minItems": 1, "maxItems": 2,
+          "items": {"$ref": "#/$defs/guard_reading", "x-frame": {"$ref": "#/$defs/rate_limit_window", "x-closed": true}},
           "if": {"minItems": 2},
           "then": {"prefixItems": [
             {"properties": {"kind": {"const": "session"}}},
@@ -381,7 +390,7 @@
           ]}
         },
         "image_cleanup_error": {
-          "type": "object", "additionalProperties": false, "required": ["code", "reason"],
+          "type": "object", "x-unique": true, "additionalProperties": false, "required": ["code", "reason"],
           "properties": {
             "code": {"const": "image_cleanup_failed"},
             "reason": {"enum": ["process_unsettled", "private_residue"]}
@@ -414,8 +423,8 @@
         "usage": {
           "$ref": "#/$defs/usage"
         },
-        "limits_hit": {"const": ["max_turns"]},
-        "partial_text": {"type": "string", "maxLength": 4194304, "description": "Wire limit in Unicode characters. The core uses a 4 MiB UTF-8 budget to build the answer."},
+        "limits_hit": {"x-unique": true, "const": ["max_turns"]},
+        "partial_text": {"type": "string", "x-unique": true, "maxLength": 4194304, "description": "Wire limit in Unicode characters. The core uses a 4 MiB UTF-8 budget to build the answer."},
         "usage_summary": {
           "$ref": "#/$defs/run_usage",
           "description": "Final per-run usage when negotiated and at least one count is known.",
@@ -437,7 +446,7 @@
         },
         "structured_output": {
           "description": "Required only for successful runs that requested output_schema. Absent for every other result.",
-          "type": "object"
+          "type": "object", "x-payload": "exact", "x-max-bytes": "structured_output_bytes"
         }
       },
       "allOf": [
@@ -521,7 +530,7 @@
           ]
         },
         "used_percent": {
-          "type": "number",
+          "x-check": "is_percent", "type": "number",
           "minimum": 0,
           "maximum": 100
         },
@@ -534,7 +543,7 @@
           "format": "date-time"
         },
         "window_minutes": {
-          "type": "integer",
+          "type": "integer", "x-integer": "whole",
           "minimum": 1,
           "maximum": 18446744073709551615
         }
@@ -555,6 +564,22 @@
       ],
       "properties": {
         "auth_source": {"$ref": "#/$defs/auth_source"},
+        "models": {
+          "type": "array", "maxItems": 512,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "model", "display_name", "effort_levels", "context_window", "aliases"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "model": {"type": "string", "minLength": 1},
+              "display_name": {"type": "string", "minLength": 1},
+              "effort_levels": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "context_window": {"type": ["integer", "null"], "minimum": 1, "x-integer": "whole"},
+              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}
+            }
+          }
+        },
+        "model_catalog_error": {"$ref": "#/$defs/run_error"},
         "provider": {
           "$ref": "#/$defs/provider"
         },
@@ -567,63 +592,6 @@
         },
         "compatible": {
           "type": "boolean"
-        },
-        "features": {
-          "description": "Provider capabilities include output_schema for the local fresh ephemeral prompt_only run, and interactive, interactive_auto_review and interactive_full_access when verified.",
-          "type": "array",
-          "uniqueItems": true,
-          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
-        },
-        "models": {
-          "type": "array", "maxItems": 512,
-          "items": {
-            "type": "object", "additionalProperties": false,
-            "required": ["id", "model", "display_name", "effort_levels", "context_window", "aliases"],
-            "properties": {
-              "id": {"type": "string", "minLength": 1},
-              "model": {"type": "string", "minLength": 1},
-              "display_name": {"type": "string", "minLength": 1},
-              "effort_levels": {"type": "array", "items": {"type": "string", "minLength": 1}},
-              "context_window": {"type": ["integer", "null"], "minimum": 1},
-              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}
-            }
-          }
-        },
-        "model_catalog_error": {"$ref": "#/$defs/run_error"},
-        "status_answers": {"$ref": "status.schema.json#/$defs/status_answers"},
-        "feature_checks": {
-          "description": "Privacy-safe facts from separate run and interactive candidate selections. No extra executable paths or raw output.",
-          "type": "object",
-          "properties": {
-            "run": {"$ref": "#/$defs/run_candidate_checks"},
-            "interactive": {"$ref": "#/$defs/interactive_candidate_checks"},
-            "auth": {"$ref": "auth.schema.json#/$defs/checks"}
-          }
-        },
-        "operation_facts_v1": {
-          "description": "Structured facts returned only on a negotiated inventory request.",
-          "type": "object",
-          "required": ["auth"],
-          "properties": {
-            "install_cli": {"$ref": "install-cli.schema.json#/$defs/availability"},
-            "gui_sign_in": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["reason"],
-              "properties": {
-                "reason": {"enum": [null, "cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting", "unqualified_platform", "desktop_unavailable", "unsupported_provider"]}
-              }
-            },
-            "auth": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["reason", "minimum_version"],
-              "properties": {
-                "reason": {"enum": [null, "cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"]},
-                "minimum_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
-              }
-            }
-          }
         },
         "auth_status": {
           "enum": [
@@ -650,7 +618,7 @@
           ]
         },
         "error": {
-          "$ref": "#/$defs/optional_error",
+          "x-inventory": {"forbidden": ["reason", "tool", "remedy", "resets_at"]}, "$ref": "#/$defs/optional_error",
           "not": {
             "type": "object",
             "anyOf": [
@@ -658,7 +626,50 @@
               {"properties": {"code": {"enum": ["output_invalid", "session_busy", "session_not_found"]}}}
             ]
           }
-        }
+        },
+        "features": {
+          "description": "Provider capabilities include output_schema for the local fresh ephemeral prompt_only run, and interactive, interactive_auto_review and interactive_full_access when verified.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+        },
+        "feature_checks": {
+          "description": "Privacy-safe facts from separate run and interactive candidate selections. No extra executable paths or raw output.",
+          "type": "object",
+          "x-payload": "exact", "x-max-bytes": "inbound_frame_bytes",
+          "properties": {
+            "run": {"$ref": "#/$defs/run_candidate_checks"},
+            "interactive": {"$ref": "#/$defs/interactive_candidate_checks"},
+            "auth": {"$ref": "auth.schema.json#/$defs/checks"}
+          }
+        },
+        "operation_facts_v1": {
+          "description": "Structured facts returned only on a negotiated inventory request.",
+          "type": "object",
+          "x-payload": "exact", "x-max-bytes": "inbound_frame_bytes",
+          "required": ["auth"],
+          "properties": {
+            "install_cli": {"$ref": "install-cli.schema.json#/$defs/availability"},
+            "gui_sign_in": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reason"],
+              "properties": {
+                "reason": {"enum": [null, "cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting", "unqualified_platform", "desktop_unavailable", "unsupported_provider"]}
+              }
+            },
+            "auth": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reason", "minimum_version"],
+              "properties": {
+                "reason": {"enum": [null, "cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"]},
+                "minimum_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
+              }
+            }
+          }
+        },
+        "status_answers": {"x-payload": "plain", "x-max-bytes": "inbound_frame_bytes", "$ref": "status.schema.json#/$defs/status_answers"}
       }
     },
     "app_tools_candidate_checks": {

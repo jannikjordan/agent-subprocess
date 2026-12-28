@@ -15,7 +15,7 @@
     },
     "protocol": {
       "description": "Protocol major version. This schema describes major version 1.",
-      "const": 1
+      "const": 1, "x-check": "is_protocol_token"
     },
     "core_version": {
       "type": "string",

@@ -33,19 +33,21 @@
     "token": {"type": "string", "pattern": "^v1:[a-f0-9]{64}$"},
     "state": {
       "type": "object",
+      "x-unique": true,
       "required": ["stored", "effective"],
       "properties": {
         "stored": {"enum": ["absent", "trusted", "denied"]},
         "effective": {"enum": ["undecided", "trusted", "denied"]},
-        "inherited_from": {"type": ["string", "null"]}
+        "inherited_from": {"x-check": "display_path", "type": ["string", "null"]}
       }
     },
     "report": {
       "type": "object",
+      "x-unique": true,
       "required": ["workspace", "profile", "disposition", "prior", "current"],
       "properties": {
-        "workspace": {"type": "string"},
-        "profile": {"type": "string"},
+        "workspace": {"type": "string", "x-check": "display_path"},
+        "profile": {"type": "string", "x-check": "display_path"},
         "disposition": {"enum": ["inspected", "previewed", "changed", "no_change"]},
         "prior": {"$ref": "#/$defs/state"},
         "current": {"$ref": "#/$defs/state"},
@@ -63,6 +65,7 @@
     },
     "error": {
       "type": "object",
+      "x-unique": true,
       "required": ["code", "reason", "message"],
       "properties": {
         "code": {"enum": ["invalid_request", "unsupported_setting", "cli_missing", "provider_error", "protocol_error", "timeout", "cancelled", "core_error"]},
@@ -75,14 +78,15 @@
           "workspace_trust_scope", "workspace_trust_config", "workspace_trust_denied"
         ]},
         "message": {"type": "string", "minLength": 1, "maxLength": 256},
-        "effective_root": {"type": "string"}
+        "effective_root": {"type": "string", "x-check": "display_path"}
       }
     },
     "result": {
       "type": "object",
+      "x-unique": true,
       "required": ["operation_id", "provider", "outcome", "mutation_state", "helper_state"],
       "properties": {
-        "operation_id": {"$ref": "#/$defs/id"},
+        "operation_id": {"$ref": "#/$defs/id", "x-check": "is_str"},
         "provider": {"$ref": "common.schema.json#/$defs/provider"},
         "outcome": {"enum": ["success", "error"]},
         "mutation_state": {"enum": ["not_started", "verified_unchanged", "verified_changed", "unknown"]},

@@ -4,14 +4,20 @@ checks the generated frame tables are written in."""
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
+
+from . import _protocol_tables as tables
+from ._models import MAX_PROMPT_BYTES
 
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
+_BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
 Check = Callable[[object], bool]
 
@@ -125,6 +131,48 @@ def _is_feature_list(value: object) -> bool:
     return isinstance(value, list) and all(map(matches, value)) and len(set(value)) == len(value)
 
 
+def _excluding(check: Check, names: tuple[str, ...]) -> Check:
+    return lambda value: check(value) and value not in names
+
+
+def _network_host(value: object) -> bool:
+    return isinstance(value, str) and value != "" and not re.search(r"[\s\x00-\x20\x7f-\x9f]", value)
+
+
+def _display_path(value: object) -> bool:
+    return isinstance(value, str) and Path(value).is_absolute() and all(
+        unicodedata.category(char) != "Cc" and char not in _BIDI for char in value
+    )
+
+
+def _executable_path(value: object) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 4096
+            and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+            and Path(value).is_absolute())
+
+
+_WIRE_ID = re.compile(tables.WIRE_ID_PATTERN)
+_REVIEW_ID_PREFIX = "review:"
+
+
+def _approval_id(value: object) -> bool:
+    return (isinstance(value, str) and _WIRE_ID.fullmatch(value) is not None
+            and not value.startswith(_REVIEW_ID_PREFIX))
+
+
+def _prompt_text(value: object) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_PROMPT_BYTES or "\x00" in value:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= MAX_PROMPT_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
+def _text_map(value: object) -> bool:
+    return isinstance(value, dict) and all(_is_str(key) and _is_str(item) for key, item in value.items())
+
+
 def _is_percent(value: object) -> bool:
     return type(value) in (int, Decimal) and 0 <= value <= 100  # type: ignore[operator]
 
@@ -141,6 +189,48 @@ class _EveryMember(dict):
 
 
 _FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
+
+
+def _anything(value: object) -> bool:
+    return True
+
+
+def _is_true(value: object) -> bool:
+    return value is True
+
+
+def _equals(constant: list) -> Check:
+    return lambda value: value == constant
+
+
+def _optional(check: Check) -> Check:
+    return lambda value: value is None or check(value)
+
+
+def _uint(minimum: int, maximum: int) -> Check:
+    """An integer written as one: neither 1.0 nor 1e0."""
+    return lambda value: type(value) is int and minimum <= value <= maximum
+
+
+def _text(least: int, most: int, pattern: str | None = None) -> Check:
+    matches = None if pattern is None else re.compile(pattern)
+    return lambda value: (isinstance(value, str) and least <= len(value) <= most
+                          and (matches is None or matches.fullmatch(value) is not None))
+
+
+_is_short_text = _text(1, 256)
+
+
+def _content(limit: int) -> Check:
+    """Text of at most `limit` characters and UTF-8 bytes."""
+    return lambda value: isinstance(value, str) and len(value) <= limit and len(value.encode("utf-8")) <= limit
+
+
+def _array(each: Check | None = None, *, least: int = 0, most: int | None = None, unique: bool = False) -> Check:
+    """A list within its length, whose items all pass `each`, and are distinct where `unique`."""
+    return lambda value: (isinstance(value, list) and least <= len(value) and (most is None or len(value) <= most)
+                          and (each is None or all(map(each, value)))
+                          and (not unique or len(set(value)) == len(value)))
 
 
 class _ClosedMembers(dict[str, Field]):

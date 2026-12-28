@@ -4,13 +4,15 @@
   "title": "status",
   "description": "Core to SDK, the answer to a feature_status frame: every feature of the question in the order an application shows it. refusal is set, and features empty, for native tools no request can name.",
   "type": "object",
+  "x-unique": true,
   "required": ["type", "id", "refusal", "features"],
   "additionalProperties": false,
   "properties": {
-    "type": {"const": "status"},
-    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "type": {"const": "status", "x-check": "is_str"},
+    "id": {"x-check": "is_str", "$ref": "common.schema.json#/$defs/run_id"},
     "refusal": {
       "type": ["object", "null"],
+      "x-unique": true,
       "required": ["raise_as", "code", "message", "reason", "tool", "remedy"],
       "additionalProperties": false,
       "properties": {
@@ -24,6 +26,7 @@
     },
     "features": {
       "type": "array",
+      "x-unique-items": true,
       "items": {"$ref": "#/$defs/row"}
     }
   },
@@ -33,15 +36,15 @@
         "required": ["name", "available", "code", "message", "minimum_version", "deferred_checks", "reason", "remedy", "live_verified", "eligible_native_tools"],
         "additionalProperties": false,
         "properties": {
-          "name": {"type": "string"},
+          "name": {"type": "string", "x-names": ["gui_sign_in", "app_tools"]},
           "available": {"type": "boolean"},
           "code": {"type": ["string", "null"]},
           "message": {"type": ["string", "null"]},
           "minimum_version": {"type": ["string", "null"]},
-          "deferred_checks": {"type": "array", "items": {"type": "string"}},
           "reason": {"type": ["string", "null"]},
           "remedy": {"type": ["string", "null"]},
           "live_verified": {"type": ["boolean", "null"]},
+          "deferred_checks": {"type": "array", "items": {"type": "string"}},
           "eligible_native_tools": {"type": "array", "items": {"type": "string"}}
         }
       },

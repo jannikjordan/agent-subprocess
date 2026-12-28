@@ -27,6 +27,7 @@
     "sequence": {
       "description": "Position among the session_event frames this core wrote, starting at 1 with no gaps.",
       "type": "integer",
+      "x-integer": "whole",
       "minimum": 1,
       "maximum": 18446744073709551615
     },
@@ -110,7 +111,7 @@
       "required": ["text"],
       "properties": {
         "text": {
-          "description": "Never truncated: the core splits text longer than the 256 KiB cap into consecutive deltas, and the answer_snapshot that follows carries the marker.",
+          "x-max-bytes": "content_bytes", "description": "Never truncated: the core splits text longer than the 256 KiB cap into consecutive deltas, and the answer_snapshot that follows carries the marker.",
           "type": "string"
         }
       }
@@ -119,7 +120,7 @@
       "type": "object",
       "required": ["text"],
       "properties": {
-        "text": {"description": "The complete text of one finished assistant message.", "type": "string"},
+        "text": {"x-max-bytes": "content_bytes", "description": "The complete text of one finished assistant message.", "type": "string"},
         "truncated": {"$ref": "#/$defs/truncated"}
       }
     },
@@ -137,13 +138,13 @@
           "description": "updated frames are droppable; a completed or failed frame carries the full capped output, so dropped updates are recovered.",
           "enum": ["started", "updated", "completed", "failed", "declined"]
         },
-        "input": {"description": "The tool input as the provider reported it."},
+        "input": {"x-payload": "json", "description": "The tool input as the provider reported it."},
         "paths": {"type": "array", "items": {"type": "string"}},
-        "command": {"$ref": "common.schema.json#/$defs/optional_string"},
+        "command": {"x-max-bytes": "content_bytes", "$ref": "common.schema.json#/$defs/optional_string"},
         "cwd": {"$ref": "common.schema.json#/$defs/optional_string"},
-        "output": {"$ref": "common.schema.json#/$defs/optional_string"},
-        "exit_code": {"type": ["integer", "null"], "minimum": -9223372036854775808, "maximum": 9223372036854775807},
-        "diff": {"$ref": "common.schema.json#/$defs/optional_string"},
+        "output": {"x-max-bytes": "content_bytes", "$ref": "common.schema.json#/$defs/optional_string"},
+        "exit_code": {"type": ["integer", "null"], "x-integer": "whole", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+        "diff": {"x-max-bytes": "content_bytes", "$ref": "common.schema.json#/$defs/optional_string"},
         "parent_call_id": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]},
         "truncated": {"$ref": "#/$defs/truncated"}
       }
@@ -180,6 +181,7 @@
         "agent_id": {"$ref": "#/$defs/agent_id"},
         "policy_decision": {
           "description": "Only when the request set policy_decision. The offered decision the approval policy gives, or null without a policy.",
+          "x-check": "is_str", "x-unique": true,
           "oneOf": [{"type": "null"}, {"$ref": "#/$defs/decision"}]
         }
       },
@@ -190,6 +192,7 @@
       "$ref": "common.schema.json#/$defs/wire_id"
     },
     "approval_request_id": {
+      "x-check": "approval_id",
       "$ref": "common.schema.json#/$defs/wire_id",
       "not": {"pattern": "^review:"}
     },
@@ -340,7 +343,7 @@
           "items": {
             "type": "object",
             "required": ["text", "status"],
-            "properties": {"text": {"type": "string"}, "status": {"enum": ["pending", "in_progress", "completed"]}}
+            "properties": {"text": {"x-max-bytes": "content_bytes", "type": "string"}, "status": {"enum": ["pending", "in_progress", "completed"]}}
           }
         },
         "truncated": {"$ref": "#/$defs/truncated"}
@@ -363,9 +366,9 @@
           "description": "events_discarded: the core discarded count non-droppable events it could not deliver (on close within close_grace_seconds, or for a full event lane). updates_dropped: the core dropped count droppable frames while the event lane was full. unsupported_request: the core declined a provider request no decision covers (method names it). claim_check_unavailable: an advisory writer check could not run. guardian_warning: Codex reported an auto-review warning. stream_truncated is reserved for the SDK.",
           "enum": ["events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable", "guardian_warning"]
         },
-        "count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+        "count": {"type": "integer", "x-integer": "whole", "minimum": 1, "maximum": 18446744073709551615},
         "method": {"type": "string"},
-        "message": {"type": "string", "maxLength": 4096}
+        "message": {"type": "string", "x-max-bytes": "notice_message_bytes", "maxLength": 4096}
       },
       "allOf": [
         {"if": {"properties": {"reason": {"enum": ["events_discarded", "updates_dropped"]}}}, "then": {"required": ["count"]}},
@@ -415,9 +418,9 @@
       "type": "object",
       "properties": {
         "tool": {"type": "string"},
-        "input": {},
+        "input": {"x-payload": "json"},
         "paths": {"type": "array", "items": {"type": "string"}},
-        "rule": {"type": "object", "required": ["text", "scope"], "properties": {"text": {"type": "string"}, "scope": {"const": "session"}}},
+        "rule": {"type": "object", "required": ["text", "scope"], "properties": {"text": {"x-max-bytes": "content_bytes", "type": "string"}, "scope": {"const": "session"}}},
         "questions": {
           "type": "array",
           "items": {
@@ -426,22 +429,22 @@
             "properties": {
               "id": {"type": "string"},
               "header": {"type": "string"},
-              "question": {"type": "string"},
+              "question": {"x-max-bytes": "content_bytes", "type": "string"},
               "multi_select": {"type": "boolean"},
               "options": {
                 "type": "array",
-                "items": {"type": "object", "required": ["label"], "properties": {"label": {"type": "string"}, "description": {"type": "string"}}}
+                "items": {"type": "object", "required": ["label"], "properties": {"label": {"x-max-bytes": "content_bytes", "type": "string"}, "description": {"x-max-bytes": "content_bytes", "type": "string"}}}
               }
             }
           },
           "minItems": 1
         },
-        "plan": {"type": "string"},
+        "plan": {"x-max-bytes": "content_bytes", "type": "string"},
         "next_modes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "common.schema.json#/$defs/plan_exit_mode"}},
-        "command": {"type": "string"},
+        "command": {"x-max-bytes": "content_bytes", "type": "string"},
         "cwd": {"type": "string"},
         "reason": {"$ref": "common.schema.json#/$defs/optional_string"},
-        "command_actions": {"type": "array"},
+        "command_actions": {"type": "array", "x-payload": "json"},
         "network": {
           "oneOf": [
             {"type": "null"},
@@ -449,7 +452,7 @@
               "type": "object",
               "required": ["host", "protocol"],
               "properties": {
-                "host": {"type": "string", "minLength": 1, "not": {"pattern": "[\\s\\u0000-\\u0020\\u007F-\\u009F]"}},
+                "host": {"x-check": "network_host", "type": "string", "minLength": 1, "not": {"pattern": "[\\s\\u0000-\\u0020\\u007F-\\u009F]"}},
                 "protocol": {"enum": ["http", "https", "socks5Tcp", "socks5Udp"]}
               }
             }
@@ -463,14 +466,14 @@
             "properties": {
               "path": {"type": "string"},
               "kind": {"enum": ["add", "delete", "update", "move"]},
-              "diff": {"type": "string", "description": "The authoritative patch of that file, required in a complete preview."},
+              "diff": {"x-max-bytes": "content_bytes", "type": "string", "description": "The authoritative patch of that file, required in a complete preview."},
               "move_path": {"type": "string"}
             }
           },
           "minItems": 1
         },
         "grant_root": {"$ref": "common.schema.json#/$defs/optional_string"},
-        "permissions": {"type": "object"}
+        "permissions": {"type": "object", "x-payload": "json"}
       }
     },
     "truncated": {

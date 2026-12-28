@@ -49,28 +49,31 @@
     },
     "artifact": {
       "type": "object",
+      "x-unique": true, "x-closed": false,
       "additionalProperties": false,
       "required": ["executable", "version"],
       "properties": {
-        "executable": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "executable": {"x-check": "executable_path", "type": "string", "minLength": 1, "maxLength": 4096},
         "version": {"type": "string", "minLength": 1, "maxLength": 256}
       }
     },
     "result": {
       "type": "object",
       "additionalProperties": false,
+      "x-unique": true, "x-closed": false,
       "required": ["operation_id", "provider", "outcome"],
       "properties": {
-        "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
+        "operation_id": {"$ref": "common.schema.json#/$defs/run_id", "x-frame": {"type": "string", "minLength": 1, "maxLength": 256}},
         "provider": {"$ref": "common.schema.json#/$defs/provider"},
         "outcome": {"enum": ["installed", "error"]},
         "destination": {"$ref": "#/$defs/artifact"},
         "selected": {"$ref": "#/$defs/artifact"},
-        "setup_url": {"$ref": "#/$defs/setup_url"},
+        "setup_url": {"$ref": "#/$defs/setup_url", "x-frame": {"type": "string", "minLength": 1, "maxLength": 256}},
         "remedy": {"enum": ["manual_install", "update_override", "use_verified_executable"]},
         "error": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true, "x-closed": false,
           "required": ["code", "message"],
           "properties": {
             "code": {

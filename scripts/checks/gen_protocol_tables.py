@@ -18,6 +18,7 @@ from types import SimpleNamespace
 sys.path.append(str(Path(__file__).resolve().parent))
 import feature_tables  # noqa: E402
 import host_tables  # noqa: E402  (a sibling, also when a test loads this file by path)
+from protocol_writers import frames as frames_writer  # noqa: E402
 from protocol_writers import python as python_writer  # noqa: E402
 from protocol_writers import rust as rust_writer  # noqa: E402
 
@@ -33,6 +34,7 @@ SCRIPTS = tuple(sorted(path for pattern in ("*_tables.py", "protocol_writers/*.p
                        for path in Path(__file__).resolve().parent.glob(pattern)))
 TARGETS = {
     "python": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py",
+    "python_frames": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_frames.py",
     "rust": ROOT / "src/core/crates/core/src/rules/run_rules/table.rs",
     "case_schema": SCHEMAS / "conformance-case.schema.json",
 }
@@ -397,7 +399,7 @@ def admission_routes() -> tuple:
                 ))
                 or (minimum is None) != (receipt is None)
                 or minimum is not None and (
-                    not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) or not receipt.strip()
+                    not feature_tables.RELEASE.fullmatch(minimum) or not receipt.strip()
                 )):
             raise ValueError(f"Invalid admission route {key}")
         result[key] = None if minimum is None else tuple(map(int, minimum.split(".")))
@@ -412,7 +414,7 @@ def app_tools_routes(registry: str) -> tuple:
         key = (row["os"], row["arch"])
         minimum = row["minimum"]
         if (key in result or key[0] not in ("darwin", "linux", "win32") or key[1] not in ("x64", "arm64")
-                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum)
+                or not feature_tables.RELEASE.fullmatch(minimum)
                 or not row["receipt"]):
             raise ValueError(f"invalid app_tools qualification: {key}")
         result[key] = tuple(map(int, minimum.split(".")))
@@ -513,6 +515,11 @@ def render_python(data: dict) -> str:
     return python_writer.render(data, SimpleNamespace(**globals()))
 
 
+def render_frames(_data: dict) -> str:
+    """The Python SDK's frame tables."""
+    return frames_writer.render(SimpleNamespace(**globals()))
+
+
 def render_rust(data: dict) -> str:
     """The core's table module for `data`."""
     return rust_writer.render(data, SimpleNamespace(**globals()))
@@ -533,7 +540,7 @@ def render_case_schema(_data: dict) -> str:
     return result
 
 
-RENDERERS = {"python": render_python, "rust": render_rust, "case_schema": render_case_schema}
+RENDERERS = {"python": render_python, "python_frames": render_frames, "rust": render_rust, "case_schema": render_case_schema}
 
 
 class ArgumentParser(argparse.ArgumentParser):

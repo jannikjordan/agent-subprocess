@@ -124,6 +124,33 @@ class ProtocolTablesTest(unittest.TestCase):
                 with patch.object(generator, "RUN_EVIDENCE", evidence), self.assertRaises(ValueError):
                     generator.policy_tables()
 
+    def test_a_frame_table_is_refused_without_the_annotation_it_needs(self):
+        integer = {"type": "integer", "minimum": 0}
+        walker = generator.frames_writer.Walker(generator.load)
+        with self.assertRaisesRegex(ValueError, "x-integer"):
+            walker.field("hello", integer)
+        finished = deepcopy(generator.load("finished"))
+        del finished["oneOf"][-1]["x-table"]
+        walker = generator.frames_writer.Walker(lambda name: finished if name == "finished" else generator.load(name))
+        with self.assertRaisesRegex(ValueError, "x-table"):
+            generator.frames_writer.finished(walker)
+
+    def test_a_new_operation_needs_a_schema_change_only(self):
+        finished = deepcopy(generator.load("finished"))
+        finished["oneOf"].append({
+            "x-table": "SAMPLE", "required": ["type", "sample"],
+            "properties": {"sample": {"type": "object", "required": ["count"], "properties": {
+                "count": {"type": "integer", "minimum": 0, "x-integer": "whole"}}}},
+        })
+        with patch.object(generator, "load", lambda name, load=generator.load: (
+                finished if name == "finished" else load(name))):
+            namespace = {"__package__": "agent_subprocess"}
+            exec(generator.render_frames({}), namespace)
+        table = namespace["SAMPLE_FINISHED"]
+        self.assertTrue(table["sample"].inner["count"].check(0))
+        self.assertFalse(table["result"].check({}))
+        self.assertFalse(namespace["RUN_FINISHED"]["sample"].check({}))
+
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

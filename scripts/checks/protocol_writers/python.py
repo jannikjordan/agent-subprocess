@@ -12,6 +12,23 @@ def wrap(line: str, width: int = 100) -> list[str]:
     return textwrap.wrap(line, width, subsequent_indent="    ", break_long_words=False, break_on_hyphens=False)
 
 
+def sdk_lines(load) -> list[str]:
+    """Tables only the SDK's codec reads."""
+    common = load("common")
+    lines = [f"MAX_{name.upper()} = {value}" for name, value in common["x-limits"].items()]
+    lines += [f"OPT_IN_{name.upper()} = {value!r}" for name, value in common["x-opt-in"].items()]
+    lines.append(f"PROTOCOL_VERSION = {load('hello')['properties']['protocol']['const']}")
+    definitions = common["$defs"]
+    for name, path in (("WIRE_ID_PATTERN", "wire_id"), ("IDENTIFIER_PATTERN", "open_identifier")):
+        lines.append(f"{name} = {definitions[path]['pattern'].removeprefix('^').removesuffix('$')!r}")
+    lines.append(f"SDK_ACTIVITY = {definitions['sdk_activity']['const']!r}")
+    lines.append(f"STATUS_OF_CODE = {common['x-status-of-code']!r}")
+    query = load("feature-status")["$defs"]["run_query"]
+    lines.append(f"PERMISSIONS = {tuple(query['properties']['permissions']['enum'])!r}")
+    lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
+    return lines
+
+
 def render(data: dict, model) -> str:
     """The Python module for `data`, deterministic and formatted. `model` is the generator."""
     lines = [
@@ -58,6 +75,7 @@ def render(data: dict, model) -> str:
     lines.append(f"ADMISSION_ROUTES = {model.admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(model.load, model.RUN_EVIDENCE)!r}")
+    lines += sdk_lines(model.load)
     lines += host_tables.python_lines(model.load, model.pointer)
     lines.append(f"APPROVAL_POLICY = {model.load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {model.policy_evidence()!r}")
