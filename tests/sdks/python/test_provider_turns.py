@@ -236,3 +236,41 @@ class ProviderTurnTest(sessions.NativeSessionCase):
     async def test_an_older_sdk_gets_the_unassigned_failure_without_its_reason(self):
         with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
             await self.unassigned(None)
+
+    @needs_debug_core
+    async def test_a_message_named_after_the_bound_continues_its_turn(self):
+        go = self.root / "go"
+        script = self.script(
+            user("Second"), native("claude.system_init"), said("early"), {"wait_for_file": "go"},
+            said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            await self.first_turn(session, events)
+            await self.accepted(session.send("Second"))
+            await self.until(events, AnswerSnapshot, text="early")
+            go.touch()
+            texts = {}
+            async for event in events:
+                if isinstance(event, AnswerSnapshot):
+                    texts.setdefault(event.turn_id, []).append(event.text)
+                elif isinstance(event, TurnFinished) and event.turn_id in texts:
+                    break
+            self.assertEqual(list(texts.values()), [["mine"]])
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_refused_command_beside_background_work_still_fails_its_turn(self):
+        refusal = "/compact isn't available in this environment."
+        script = self.script(
+            user("/compact"), native("claude.system_init"), native("claude.command_refused"),
+            ended(refusal, 2, num_turns=0),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            await self.first_turn(session, events)
+            await self.accepted(session.send("/compact"))
+            [(start, texts, finished)] = await self.turns(events)
+            self.assertIsNotNone(start.command_id)
+            self.assertEqual((texts, finished.outcome, finished.error.code), ([], "failed", "invalid_request"))
+            await self.close(session, events)
