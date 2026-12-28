@@ -104,9 +104,11 @@ fn is_native_failure(value: &Value) -> bool {
 }
 
 /// A record may omit the message it belongs to, but may not name another one.
+/// Whether either member names a prompt other than `id`.
 fn names_other(value: &Value, id: &str) -> bool {
-    let named = &value["user_message_uuid"];
-    !named.is_null() && named != id
+    let single = &value["user_message_uuid"];
+    let all = &value["user_message_uuids"];
+    !single.is_null() && single != id || !all.is_null() && *all != json!([id])
 }
 
 fn too_late() -> Failure {
@@ -378,11 +380,13 @@ impl HeldTurn {
             }
             self.initialized = true;
         }
-        if !names_other(&value, &self.trigger_id)
-            && value.as_object().is_some_and(|record| {
-                refused_command(record, self.session.as_str(), self.initialized, false).is_some()
-            })
-        {
+        if value.as_object().is_some_and(|record| {
+            refused_command(record, self.session.as_str(), self.initialized, false).is_some()
+        }) {
+            // Another prompt's refusal is not the run decoder's to judge.
+            if names_other(&value, &self.trigger_id) {
+                return Ok(Reply::Nothing);
+            }
             self.command_refused = true;
         }
         if value["type"] != "result" {
@@ -637,10 +641,27 @@ mod tests {
         foreign["user_message_uuid"] = json!("other");
         let mut broken = zero_turns();
         broken["result"] = json!(1);
-        for records in [[init(), foreign, zero_turns()], [init(), command_refusal(), broken]] {
+        let mut listed = command_refusal();
+        listed["user_message_uuids"] = json!(["other"]);
+        for records in [
+            [init(), foreign, zero_turns()],
+            [init(), listed, zero_turns()],
+            [init(), command_refusal(), broken],
+        ] {
             let (outcome, _, _) = refused_turn(sends(records)).await;
             assert_eq!(outcome, Err("protocol_error".to_owned()));
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_another_prompt_never_reaches_the_run_decoder() {
+        let mut foreign = command_refusal();
+        foreign["user_message_uuid"] = json!("other");
+        let answered = result(json!(TRIGGER_ID), 1, "Synthetic answer.");
+        let records = sends([init(), replay(json!(TRIGGER_ID), prompt()), foreign, answered]);
+        let (outcome, decoded, failure) = refused_turn(records).await;
+        assert_eq!((outcome, failure), (Ok(()), None));
+        assert_eq!(decoded, ["system", "result"]);
     }
 
     #[tokio::test]

@@ -146,7 +146,7 @@ pub(super) const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
             "message",
             Shape::Object(&[
                 ("id", Shape::Identity),
-                ("model", Shape::Leaf),
+                ("model", Shape::Tolerant(&Shape::Leaf)),
                 ("content", Shape::Array(&CLAUDE_TEXT_BLOCK)),
             ]),
         ),

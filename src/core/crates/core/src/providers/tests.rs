@@ -674,3 +674,28 @@ fn odd_or_repeated_refusal_members_fail_no_record() {
         assert!(claude.error.is_none(), "{members}");
     }
 }
+
+#[test]
+fn a_repeated_model_never_counts_as_a_refusal() {
+    let record = refusal().to_string().replace(
+        r#""model":"<synthetic>""#,
+        r#""model":"claude-haiku","model":"<synthetic>""#,
+    );
+    for (route, mut claude) in routes() {
+        // The other routes reject the repeated member or keep it as ambiguous.
+        let _ = claude.decode(record.as_bytes());
+        assert!(claude.error.is_none(), "{route}: {:?}", claude.error);
+    }
+}
+
+#[test]
+fn a_record_the_identified_routes_cannot_read_is_still_rejected_without_usage() {
+    for members in [r#""isReplay":1e999"#, r#""agent_id":1e999"#, r#""isReplay":false,"isReplay":false"#] {
+        for (route, mut claude) in routes() {
+            let read = claude.decode(refusal_with(members).as_bytes());
+            let strict = ["max_turns", "schema", "reports"].contains(&route);
+            assert_eq!(read.is_err(), strict, "{route}: {members}");
+            assert!(claude.error.is_none(), "{route}: {members}");
+        }
+    }
+}
