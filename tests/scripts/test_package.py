@@ -822,10 +822,9 @@ class PackageTest(unittest.TestCase):
             patch.object(package.ctypes, "get_last_error", return_value=5, create=True),
         ):
             try:
-                kill = package.windows_job(process)
+                package.windows_job(process)()
             except OSError as error:
                 return kernel32, process, error
-        kill()
         return kernel32, process, None
 
     def test_a_failed_job_step_kills_reaps_and_closes_everything(self):
@@ -838,9 +837,9 @@ class PackageTest(unittest.TestCase):
                 closed = kernel32.CloseHandle.call_args_list
                 self.assertEqual(closed, [] if failure == {"create": 0} else [call(1)])
 
-    def test_a_job_that_cannot_be_terminated_still_kills_the_core(self):
+    def test_a_job_that_cannot_be_terminated_still_kills_the_core_and_raises(self):
         kernel32, process, error = self.windows_job(terminate=0)
-        self.assertIsNone(error)
+        self.assertRegex(str(error), "terminate the job")
         process.kill.assert_called_once_with()
         kernel32.CloseHandle.assert_called_once_with(1)
         kernel32, process, _ = self.windows_job()

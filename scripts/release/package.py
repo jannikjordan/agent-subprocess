@@ -482,10 +482,10 @@ def windows_job(process: subprocess.Popen):
         fail("resume the core", status)
 
     def kill() -> None:
-        # A job that cannot be terminated still holds the core itself.
-        if not kernel32.TerminateJobObject(job, 1):
-            process.kill()
+        error = None if kernel32.TerminateJobObject(job, 1) else ctypes.get_last_error()
         kernel32.CloseHandle(job)
+        if error is not None:  # Descendants may live on: the caller must hear of it.
+            fail("terminate the job object", error)
 
     return kill
 
