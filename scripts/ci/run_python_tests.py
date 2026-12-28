@@ -1,9 +1,9 @@
 """Run the Python test modules side by side, one process per module.
 
 Each module runs as `python -m unittest discover -p <module> -v` does, and
-records the tests it started. The run fails on a failed, crashed or hung
+records the tests it finished. The run fails on a failed, crashed or hung
 module, a module that cannot be loaded or holds no test, a suite without
-modules and a module that started other tests than discovery finds in it.
+modules and a module that finished other tests than discovery finds in it.
 Build the fixtures first and export their variables (docs/maintain/testing.md),
 or the modules build them at the same time and replace each other's binaries.
 """
@@ -38,6 +38,9 @@ MODULE_TIMEOUT = 8 * 60
 # Windows and then on macOS. Other platforms take LINUX_JOBS.
 PLATFORM_JOBS = {"win32": 2, "darwin": 3}
 LINUX_JOBS = 4
+# The worker's exit code for a complete record of a successful run. Not 0, which a
+# module that ends the process early would give too.
+PASSED = 97
 # Both programs write their answer to a file of their own: imported test modules
 # and tests may write anything to stdout.
 DISCOVERY = """
@@ -59,22 +62,22 @@ Path(target).write_text(json.dumps({"all": found()["ids"], "modules": modules}),
 WORKER = """
 import json, sys, unittest
 from pathlib import Path
-suite, pattern, target = sys.argv[1:]
-started = []
+suite, pattern, target, passed = sys.argv[1:]
+done = []
 
 class Result(unittest.TextTestResult):
-    def startTest(self, test):
-        started.append(test.id())
-        super().startTest(test)
+    def stopTest(self, test):
+        super().stopTest(test)
+        done.append(test.id())
 
 class Runner(unittest.TextTestRunner):
     resultclass = Result
 
 sys.argv = ["python -m unittest", "discover", "-s", suite, "-p", pattern, "-v"]
 result = unittest.main(module=None, testRunner=Runner, exit=False).result
-record = {"ids": sorted(started), "skipped": len(result.skipped), "success": result.wasSuccessful()}
+record = {"ids": sorted(done), "skipped": len(result.skipped), "success": result.wasSuccessful()}
 Path(target).write_text(json.dumps(record), "utf-8")
-sys.exit(not result.wasSuccessful())
+sys.exit(int(passed) if result.wasSuccessful() else 1)
 """
 
 
@@ -120,8 +123,10 @@ def run_tree(command: list[str], root: Path, log, timeout: float) -> int | None:
     except subprocess.TimeoutExpired:
         return None
     finally:
-        kill()
-        package.reap(process)
+        try:
+            kill()
+        finally:
+            package.reap(process)
 
 
 def judge(code: int | None, record: dict | None, expected: dict, timeout: float) -> str:
@@ -130,10 +135,10 @@ def judge(code: int | None, record: dict | None, expected: dict, timeout: float)
         return f"no end within {timeout:.0f} seconds"
     if expected["errors"]:
         return "discovery cannot load it:\n" + "".join(expected["errors"])
-    if code != 0:
+    if code != PASSED:
         return f"exit code {code}"
     if record is None:
-        return "ended without a test record"
+        return "ended without a readable test record"
     if not record["success"]:
         return "its tests did not succeed"
     if not expected["ids"]:
@@ -141,7 +146,7 @@ def judge(code: int | None, record: dict | None, expected: dict, timeout: float)
     missing = Counter(expected["ids"]) - Counter(record["ids"])
     extra = Counter(record["ids"]) - Counter(expected["ids"])
     if missing or extra:
-        return f"did not start {sorted(missing.elements())}, started beyond discovery {sorted(extra.elements())}"
+        return f"did not finish {sorted(missing.elements())}, started beyond discovery {sorted(extra.elements())}"
     return ""
 
 
@@ -152,10 +157,13 @@ def run_module(root: Path, module: str, expected: dict, timeout: float) -> Resul
     # A file, not a pipe: a process that escaped the kill cannot keep the run waiting.
     with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as log:
         target = Path(temporary) / "record.json"
-        command = [sys.executable, "-c", WORKER, path.parent.as_posix(), path.name, str(target)]
+        command = [sys.executable, "-c", WORKER, path.parent.as_posix(), path.name, str(target), str(PASSED)]
         code = run_tree(command, root, log, timeout)
         seconds = time.monotonic() - started
-        record = json.loads(target.read_text("utf-8")) if target.is_file() else None
+        try:
+            record = json.loads(target.read_text("utf-8"))
+        except (OSError, ValueError):
+            record = None
         log.seek(0)
         output = log.read().decode("utf-8", "replace")
     problem = judge(code, record, expected, timeout)

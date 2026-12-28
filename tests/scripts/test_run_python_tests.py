@@ -68,8 +68,9 @@ class RunTest(unittest.TestCase):
             ("an import error", "import no_such_module\n", "discovery cannot load it", "no_such_module"),
             ("a module without a test", "import unittest\n", "", "holds no test"),
             ("a crash", module("os._exit(3)"), "exit code 3", "test_one"),
-            ("a silent exit", module("os._exit(0)"), "ended without a test record", "test_one"),
-            ("a forged report", module(forged), "ended without a test record", "Ran 1 test"),
+            ("a silent exit", module("os._exit(0)"), "exit code 0", "test_one"),
+            ("an exit after the record", module("__import__('atexit').register(os._exit, 0)"), "exit code 0", "test_one"),
+            ("a forged report", module(forged), "exit code 0", "Ran 1 test"),
         ):
             with self.subTest(name):
                 code, output = self.run_suite({"test_a.py": PASS, "test_broken.py": source})
@@ -77,6 +78,39 @@ class RunTest(unittest.TestCase):
                 self.assertIn(f"suite/test_broken.py: {problem}", output)
                 self.assertIn(evidence, output)
                 self.assertIn("FAILED: 2 modules, 1 failed", output)
+
+    def test_a_test_that_starts_without_finishing_fails(self):
+        unfinished = """
+            import unittest
+
+            class One(unittest.TestCase):
+                def test_one(self):
+                    pass
+
+            class Unfinished(unittest.TestSuite):
+                def run(self, result, debug=False):
+                    for test in self:
+                        result.startTest(test)
+                    return result
+
+            def load_tests(loader, tests, pattern):
+                return Unfinished([One("test_one")])
+        """
+        code, output = self.run_suite({"test_a.py": unfinished})
+        self.assertEqual(code, 1, output)
+        self.assertIn("did not finish ['test_a.One.test_one']", output)
+
+    def test_a_record_that_cannot_be_parsed_fails_the_module(self):
+        def cut_short(command, root, log, timeout):
+            Path(command[-2]).write_text('{"ids": [', "utf-8")
+            log.write(b"cut short while writing")
+            return run_python_tests.PASSED
+
+        with patch.object(run_python_tests, "run_tree", cut_short):
+            code, output = self.run_suite({"test_a.py": PASS})
+        self.assertEqual(code, 1, output)
+        self.assertIn("suite/test_a.py: ended without a readable test record", output)
+        self.assertIn("cut short while writing", output)
 
     def test_a_hung_module_fails_at_the_time_limit_and_takes_its_processes_along(self):
         hang = """
@@ -115,7 +149,7 @@ class RunTest(unittest.TestCase):
             with self.subTest(name), patch.object(run_python_tests, "discover", changed):
                 code, output = self.run_suite({"test_a.py": PASS})
                 self.assertEqual(code, 1, output)
-                self.assertIn("suite/test_a.py: did not start", output)
+                self.assertIn("suite/test_a.py: did not finish", output)
 
     def test_discovery_that_the_modules_do_not_add_up_to_fails(self):
         modules = {"test_a.py": PASS, "nested/__init__.py": "", "nested/test_deep.py": PASS}
