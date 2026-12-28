@@ -1087,6 +1087,7 @@ impl Ledger {
     }
 }
 
+mod generation;
 #[cfg(test)]
 mod order_tests;
 #[cfg(test)]

@@ -34,8 +34,9 @@ impl<'a> Connection<'a> {
         self.prompt = None;
         self.rename = None;
         let refusals = self.refuse_all().await;
-        // Also what a sweep that stopped half way left behind.
-        self.refuse_asked();
+        // Also what a sweep that stopped half way left behind. A closed pipe
+        // leaves nothing to answer.
+        let _ = self.refuse_asked();
         self.events
             .send(ProviderEvent::Failed(error.into_failure()))
             .await?;
@@ -59,7 +60,7 @@ impl<'a> Connection<'a> {
         self.attest_by = None;
         self.sweep().await?;
         // Nothing held may be asked after the stop.
-        self.drop_held(None);
+        self.drop_held(None)?;
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             if turn.interrupt.is_some() {
                 return Ok(());

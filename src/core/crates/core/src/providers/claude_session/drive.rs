@@ -124,7 +124,8 @@ impl<'a> Connection<'a> {
                         self.verification = None;
                         self.prompt = None;
                         self.refuse_all().await?;
-                        self.refuse_asked();
+                        // A closed pipe leaves nothing to answer.
+                        let _ = self.refuse_asked();
                         self.close_app().await?;
                         closing = true;
                     }

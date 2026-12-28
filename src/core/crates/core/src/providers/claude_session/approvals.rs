@@ -26,14 +26,14 @@ impl<'a> Connection<'a> {
     }
 
     /// Answer every request that got neither a card nor an answer yet.
-    pub(super) fn refuse_asked(&mut self) {
-        self.drop_held(None);
+    pub(super) fn refuse_asked(&mut self) -> Result<()> {
+        let mut sent = self.drop_held(None);
         for frame in std::mem::take(&mut self.asked).into_values() {
             if let Some(id) = frame["request_id"].as_str() {
-                // A closed pipe leaves nothing to answer.
-                let _ = self.send(codec::deny(id, None, false));
+                sent = sent.and(self.send(codec::deny(id, None, false)));
             }
         }
+        sent
     }
 
     async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {

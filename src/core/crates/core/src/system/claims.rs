@@ -273,6 +273,42 @@ impl Store {
         stop: &Stop,
         deadline: Instant,
     ) -> crate::base::failure::Result<Claim> {
+        let claim = self
+            .lookup(id, resume, stop, deadline, |claim, check| recheck(claim, check))
+            .await?;
+        if let Err(failure) = check_claim(stop, false, deadline) {
+            Claim::release(Some(claim))?;
+            return Err(failure.into());
+        }
+        Ok(claim)
+    }
+
+    /// Acquire a writer claim that `keep` owns from the moment it is locked. A
+    /// cancel or deadline then still fails, and the claim is released by its
+    /// owner, after the process has ended.
+    pub(crate) async fn claim_into(
+        &self,
+        id: &str,
+        stop: &Stop,
+        deadline: Instant,
+        keep: impl FnOnce(Claim) + Send + 'static,
+    ) -> crate::base::failure::Result<()> {
+        self.lookup(id, false, stop, deadline, |claim, _| {
+            keep(claim);
+            Ok(())
+        })
+        .await?;
+        Ok(check_claim(stop, false, deadline)?)
+    }
+
+    async fn lookup<T: Send + 'static>(
+        &self,
+        id: &str,
+        resume: bool,
+        stop: &Stop,
+        deadline: Instant,
+        then: impl FnOnce(Claim, &dyn Fn() -> Result<(), Failure>) -> Result<T, Failure> + Send + 'static,
+    ) -> crate::base::failure::Result<T> {
         let store = self.clone();
         let id = id.to_owned();
         let worker_stop = stop.clone();
@@ -289,16 +325,12 @@ impl Store {
             move || {
                 let check = || check_claim(&worker_stop, worker.is_closed(), deadline);
                 check()?;
-                store.acquire(&id, resume, check)
+                then(store.acquire(&id, resume, check)?, &check)
             },
         );
-        let claim = process::before_stop(task, stop, deadline).await??;
+        let found = process::before_stop(task, stop, deadline).await??;
         drop(waiting);
-        if let Err(failure) = check_claim(stop, false, deadline) {
-            Claim::release(Some(claim))?;
-            return Err(failure.into());
-        }
-        Ok(claim)
+        Ok(found)
     }
 
     fn acquire(
@@ -334,7 +366,7 @@ impl Store {
         let file = open().map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
         crate::base::hooks::exit_gate("session-claim-file-open");
-        lock_claim(file, id, check)
+        try_claim(file, id, check)
     }
 }
 
@@ -429,24 +461,38 @@ fn check_claim(stop: &Stop, abandoned: bool, deadline: Instant) -> Result<(), Fa
     process::check_deadline(deadline)
 }
 
+/// Give a claim up again if it was cancelled while it was locked.
+fn recheck(
+    claim: Claim,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Claim, Failure> {
+    if let Err(failure) = check() {
+        Claim::release(Some(claim))?;
+        return Err(failure);
+    }
+    Ok(claim)
+}
+
+#[cfg(test)]
 fn lock_claim(
+    file: File,
+    id: &str,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Claim, Failure> {
+    recheck(try_claim(file, id, &check)?, check)
+}
+
+fn try_claim(
     file: File,
     id: &str,
     check: impl Fn() -> Result<(), Failure>,
 ) -> Result<Claim, Failure> {
     check()?;
     match LockedFile::try_lock(file) {
-        Ok(file) => {
-            let claim = Claim {
-                file,
-                id: id.into(),
-            };
-            if let Err(failure) = check() {
-                Claim::release(Some(claim))?;
-                return Err(failure);
-            }
-            Ok(claim)
-        }
+        Ok(file) => Ok(Claim {
+            file,
+            id: id.into(),
+        }),
         Err(TryLockError::WouldBlock) => {
             check()?;
             Err(Failure::new(

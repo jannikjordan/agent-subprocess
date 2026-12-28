@@ -16,6 +16,8 @@ const TASKS: usize = 128;
 #[derive(Default)]
 pub(super) struct Events {
     calls: HashMap<String, Call>,
+    /// Calls of earlier turns that never got an end.
+    earlier: HashMap<String, Call>,
     seen_calls: ReplayWindow<String, TURN_CALL_IDS>,
     tool_frames: ReplayWindow<(String, String), TOOL_FRAME_IDS>,
     tasks: BTreeMap<String, (String, &'static str)>,
@@ -58,8 +60,18 @@ impl Events {
     }
 
     pub(super) fn start_turn(&mut self) {
-        self.calls.clear();
+        let room = CALLS - self.earlier.len();
+        self.earlier.extend(self.calls.drain().take(room));
         self.seen_calls.clear();
+    }
+
+    /// End every published call that has no end, as an interrupted call ends.
+    pub(super) async fn end_calls(&mut self, events: &ProviderEvents, turn: u64) -> Result<()> {
+        let open = std::mem::take(&mut self.calls).into_iter();
+        for (id, call) in open.chain(std::mem::take(&mut self.earlier)) {
+            emit(events, turn, "tool_call", call.event(&id, "failed")).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn receive(

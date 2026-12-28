@@ -17,7 +17,7 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
     /// The session after a reset is attested; this report is never merged.
-    Cleared(Value, Option<u64>),
+    Cleared(Value, Option<u64>, gate::Replaced),
     Event(u64, String, Value),
     RunUsage(crate::run::run_usage::UsageObservation),
     TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
@@ -104,12 +104,18 @@ impl ProviderEvents {
             .await
     }
 
+    pub(crate) async fn claim_left_session(&self, id: &str, deadline: Instant) -> Result<()> {
+        self.claim.claim_left(id, &self.stop, deadline).await
+    }
+
     pub(crate) async fn switch_writer_claim(&self, id: &str, deadline: Instant) -> Result<()> {
         self.claim.switch(id, &self.stop, deadline).await
     }
 
-    pub(crate) fn release_previous_claims(&self) -> Result<()> {
-        self.claim.release_previous()
+    /// Report the session after a reset, with the claims it replaces.
+    pub(crate) async fn send_cleared(&self, report: Value, reopen: Option<u64>) -> Result<()> {
+        let replaced = gate::Replaced(Arc::clone(&self.claim));
+        self.send(ProviderEvent::Cleared(report, reopen, replaced)).await
     }
 
     pub(crate) async fn confirm_run_close(&self) -> Result<()> {
@@ -146,7 +152,7 @@ impl ProviderEvents {
         // owns that ID. A provider may otherwise write before the report is consumed.
         if let ProviderEvent::Ready(report, _)
         | ProviderEvent::Attested(report, _)
-        | ProviderEvent::Cleared(report, _) = &event
+        | ProviderEvent::Cleared(report, ..) = &event
         {
             self.claim
                 .confirm(report["native_session_id"].as_str(), &self.stop, None)

@@ -128,18 +128,18 @@ impl ProviderState {
 }
 
 /// The driver owns the claims until the adapter and its process tree have
-/// stopped. The last one is the current session's; an earlier one is only left
+/// stopped. The last one is the current session's; earlier ones are only left
 /// while a new session is being published.
 pub(super) struct WriterClaim {
     pub(super) store: Store,
-    pub(super) held: Mutex<Vec<Claim>>,
+    pub(super) held: Arc<Mutex<Vec<Claim>>>,
 }
 
 impl WriterClaim {
     pub(super) fn new(store: Store, held: Option<Claim>) -> Self {
         Self {
             store,
-            held: Mutex::new(held.into_iter().collect()),
+            held: Arc::new(Mutex::new(held.into_iter().collect())),
         }
     }
 
@@ -158,6 +158,14 @@ impl WriterClaim {
         }
     }
 
+    /// Claim the session a reset left, if none is held yet.
+    pub(super) async fn claim_left(&self, id: &str, stop: &Stop, deadline: Instant) -> Result<()> {
+        if self.held.lock().unwrap().is_empty() {
+            self.take(id, stop, Some(deadline)).await?;
+        }
+        Ok(())
+    }
+
     /// Claim the session the CLI went on in, and keep the earlier claim.
     pub(super) async fn switch(&self, id: &str, stop: &Stop, deadline: Instant) -> Result<()> {
         let same = self.held.lock().unwrap().last().is_some_and(|held| held.verify_id(Some(id)).is_ok());
@@ -171,24 +179,23 @@ impl WriterClaim {
         let budget = crate::base::hooks::session_control_timeout(hook_label!("session-writer-claim"))
             .unwrap_or(CONTROL_TIMEOUT);
         let claim_by = Instant::now() + budget;
-        let claim = self
-            .store
-            .claim(
+        let held = Arc::clone(&self.held);
+        self.store
+            .claim_into(
                 id,
-                false,
                 stop,
                 deadline.map_or(claim_by, |due| due.min(claim_by)),
+                move |claim| held.lock().unwrap().push(claim),
             )
             .await
             .map_err(crate::base::failure::Error::into_failure)?;
-        self.held.lock().unwrap().push(claim);
         Ok(())
     }
 
-    /// Release every claim but the current one.
-    pub(super) fn release_previous(&self) -> Result<()> {
+    /// Release the claims taken before the one of `id`.
+    pub(super) fn release_before(&self, id: Option<&str>) -> Result<()> {
         let mut held = self.held.lock().unwrap();
-        let earlier = held.len().saturating_sub(1);
+        let earlier = held.iter().position(|claim| claim.verify_id(id).is_ok()).unwrap_or(0);
         for claim in held.drain(..earlier) {
             Claim::release(Some(claim))?;
         }
@@ -201,5 +208,14 @@ impl WriterClaim {
             Claim::release(Some(claim))?;
         }
         Ok(())
+    }
+}
+
+/// The claims a new identity replaces. Who publishes the identity releases them.
+pub(crate) struct Replaced(pub(super) Arc<WriterClaim>);
+
+impl Replaced {
+    pub(super) fn release(&self, current: Option<&str>) -> Result<()> {
+        self.0.release_before(current)
     }
 }
