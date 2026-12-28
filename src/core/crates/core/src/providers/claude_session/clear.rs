@@ -182,7 +182,7 @@ impl Connection<'_> {
     /// End everything of the old session: its requests and cards, its agents,
     /// its tool calls, its held frames and a turn the CLI started itself. The
     /// turn of the command stays open.
-    async fn revoke_old_session(&mut self, old: &str) -> Result<()> {
+    pub(super) async fn revoke_old_session(&mut self, old: &str) -> Result<()> {
         self.cleared.accept(old);
         self.native_id = None;
         self.title = None;
@@ -253,32 +253,5 @@ mod tests {
         assert_eq!(cleared.admit(&text, Some("new"), true), Admission::Drop);
         assert_eq!(cleared.admit(&asked("any"), Some("new"), false), Admission::Deny);
         assert_eq!(cleared.admit(&answered, Some("new"), false), Admission::Pass);
-    }
-
-    #[tokio::test]
-    async fn a_reset_whose_refusals_cannot_be_queued_fails_the_session() {
-        let settings = Settings {
-            child_requests: crate::session::authority::ChildRequests::AsBefore,
-            provider_turns: false,
-            configured: None,
-            cwd: String::new(),
-            selection: ModelSelection { model: None, effort: None },
-            environment: vec![],
-            mode: "ask".into(),
-            resume: None,
-            title: None,
-            generation: 1,
-            ephemeral: true,
-        };
-        let (events, _received) = ProviderEvents::for_test();
-        let store = Store::new(Provider::Claude, None);
-        let (input, _unread) = tokio::io::duplex(64);
-        let (_stdout, output) = tokio::io::duplex(64);
-        let input: crate::system::process::ChildInput = Box::new(input);
-        let mut connection =
-            Connection::new(&settings, &events, &store, false, input, Box::new(output));
-        while connection.send(json!({"type":"keep_alive"})).is_ok() {}
-        connection.asked.insert(1, json!({"request_id":"held"}));
-        assert!(connection.revoke_old_session("old").await.is_err());
     }
 }

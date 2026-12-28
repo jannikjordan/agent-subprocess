@@ -921,3 +921,17 @@ async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
     connection.sweep().await.unwrap_err();
     assert_eq!(connection.asked.len(), 1);
 }
+
+#[tokio::test]
+async fn a_reset_whose_refusals_cannot_be_queued_fails_the_session() {
+    let mut settings = settings();
+    settings.configured = None;
+    let (events, _received) = ProviderEvents::for_test();
+    let store = Store::new(Provider::Claude, None);
+    let (input, _unread) = input_pipe();
+    let (_stdout, output) = tokio::io::duplex(64);
+    let mut connection = Connection::new(&settings, &events, &store, false, input, Box::new(output));
+    while connection.send(json!({"type":"keep_alive"})).is_ok() {}
+    connection.asked.insert(1, json!({"request_id":"held"}));
+    assert!(connection.revoke_old_session("old").await.is_err());
+}

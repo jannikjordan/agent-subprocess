@@ -672,3 +672,19 @@ fn a_spawn_of_a_cli_turn_never_takes_the_user_turns_proof() {
     start(&mut ledger, "agent", "run", "call", now);
     assert!(!shown(&ask(&mut ledger, "child", "agent", now), "child"));
 }
+
+#[test]
+fn nothing_of_an_earlier_session_proves_a_later_record() {
+    let mut ledger = Ledger::new(Provider::Claude, ChildRequests::Detached, false);
+    ledger.call("spawn", None, None);
+    ledger.started("agent", "first", Origin::Call(Some("spawn")), Instant::now());
+    let asker = Asker { agent: "agent", execution: None };
+    ledger.asked("held", Some(asker), false, Instant::now()).unwrap();
+    let (turns, tickets, agents) = (ledger.turns, ledger.tickets, ledger.agent_count);
+    ledger.new_generation();
+    assert!(ledger.requests.is_empty() && ledger.agents.is_empty() && ledger.calls.is_empty());
+    ledger.started("agent", "second", Origin::Call(Some("spawn")), Instant::now());
+    assert!(ledger.agents["agent"].runs["second"].proof.is_none());
+    assert_eq!((ledger.turns, ledger.tickets), (turns, tickets));
+    assert!(ledger.agents["agent"].number > agents);
+}

@@ -188,8 +188,10 @@ impl Connection<'_> {
             refused.extend(id.filter(|_| drop && withdrawn.is_none()).map(str::to_owned));
             !drop
         });
-        refused
-            .into_iter()
-            .fold(Ok(()), |sent, id| sent.and(self.send(codec::deny(&id, None, false))))
+        let mut sent = Ok(());
+        for id in refused {
+            sent = sent.and(self.send(codec::deny(&id, None, false)));
+        }
+        sent
     }
 }
