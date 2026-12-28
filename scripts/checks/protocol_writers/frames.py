@@ -3,7 +3,7 @@ and for every member of a session command."""
 
 import re
 
-from . import annotations
+from . import schema_rules
 from .schema_fields import Tree, Walker, call, mapping
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
@@ -19,27 +19,20 @@ def update_error(walker: Walker, entries: dict) -> None:
         code = case["properties"].get("error", {}).get("properties", {}).get("code", {})
         codes += code.get("enum", [code["const"]] if "const" in code else [])
     error["code"] = call("Field", call("_one_of", *map(repr, dict.fromkeys(codes))), unique="True")
-    entries["error"] = call("Field", "_is_object", required="False", inner=mapping(error), unique="True")
-
-
-def prohibited(branch: dict) -> set | None:
-    """The members a finished branch forbids itself; None where `oneOf` alone does."""
-    if branch.get("additionalProperties") is False:
-        return set()  # closed: no other member at all
-    rules = branch.get("not", {}).get("anyOf")
-    return None if rules is None else {name for rule in rules for name in rule["required"]}
+    inner = mapping(error, walker.wrapper(result["properties"]["error"]))
+    entries["error"] = call("Field", "_is_object", required="False", inner=inner, unique="True")
 
 
 def check_forbidden(branches: dict) -> None:
-    """The tables forbid every other operation's member. What a branch states itself has to agree:
-    no member of its own, and every operation whose branch states its prohibitions too."""
-    stating = {name for name, branch in branches.items() if prohibited(branch) is not None}
+    """The tables forbid every other operation's member, so an open branch has to say exactly that."""
     for name, branch in branches.items():
-        stated = prohibited(branch)
-        if stated is None or branch.get("additionalProperties") is False:
-            continue
-        if not stating - {name} <= stated <= branches.keys() - {name}:
-            raise ValueError(f"the finished branch of {name} does not forbid the other operations: {sorted(stated)}")
+        if branch.get("additionalProperties") is False:
+            continue  # closed: no other member at all
+        stated = branch.get("not", {})
+        others = sorted(([other] for other in branches if other != name))
+        if stated.keys() != {"anyOf"} or sorted(rule.get("required", []) for rule in stated["anyOf"]) != others \
+                or any(rule.keys() != {"required"} for rule in stated["anyOf"]):
+            raise ValueError(f"the finished branch of {name} does not forbid the other operations: {stated}")
 
 
 def finished(walker: Walker) -> dict[str, Tree]:
@@ -60,7 +53,7 @@ def finished(walker: Walker) -> dict[str, Tree]:
             stem, member = walker.resolve("finished", branch["properties"][name])
             result = walker.members(stem, member)
             update_error(walker, result)
-            entries[name] = call("Field", "_is_object", inner=mapping(result), unique="True")
+            entries[name] = call("Field", "_is_object", inner=mapping(result, walker.wrapper(member)), unique="True")
         if name == "providers":
             entries[name] = call("Field", "_is_list", inner=Tree("(", [("", "PROVIDER_INFO")], ")"))
         entries.update({other: "_FORBIDDEN" for other in branches if other != name})
@@ -150,9 +143,10 @@ def commands(walker: Walker) -> Tree:
         kind = branch["properties"]["type"]["const"]
         entries = walker.members("session-command", branch)
         del entries["command_id"]
-        forbidden = {name for name, entry in entries.items() if entry == "_FORBIDDEN"}
-        if forbidden != set(branch.get("not", {}).get("required", ())):
-            raise ValueError(f"the {kind} command does not forbid what its table forbids: {sorted(forbidden)}")
+        forbidden = [name for name, entry in entries.items() if entry == "_FORBIDDEN"]
+        # One member: two in one `required` would only forbid them together.
+        if len(forbidden) > 1 or branch.get("not") != ({"required": forbidden} if forbidden else None):
+            raise ValueError(f"the {kind} command does not forbid what its table forbids: {forbidden}")
         tables[kind] = mapping(entries)
     return mapping(tables)
 
@@ -189,9 +183,7 @@ def tables(load) -> dict[str, Tree]:
 
 def render(model) -> str:
     """The module of the frame tables."""
-    for path in sorted(model.SCHEMAS.glob("*.schema.json")):
-        stem = path.name.removesuffix(".schema.json")
-        annotations.check(model.load(stem), stem)
+    schema_rules.check_schemas(model.load, sorted(path.name.removesuffix(".schema.json") for path in model.SCHEMAS.glob("*.schema.json")))
     bodies = [f"{name} = {tree.render('', f'{name} = ')}" for name, tree in tables(model.load).items()]
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))

@@ -3,40 +3,15 @@
 A schema says most of it. What it does not say is an annotation beside the node:
 `x-integer` (whole, token or unsigned), `x-check` (a named check of the SDK),
 `x-max-bytes`, `x-payload`, `x-unique`,
-`x-unique-items`, `x-distinct`, `x-closed`, `x-forbidden` and `x-frame`. A
-constraint it does not translate is refused, not dropped.
+`x-unique-items`, `x-distinct`, `x-closed`, `x-forbidden` and `x-frame`. `schema_rules`
+refuses what none of them translates.
 """
 
 import re
 
+from .schema_rules import FRAME_SCHEMAS
+
 NULL = {"type": "null"}
-# The schema keywords that narrow a value, and those each translated kind reads. The
-# rules across the members of an object (`if`, `not`, `allOf`, `anyOf`) stay code.
-CONSTRAINTS = frozenset("""pattern minLength maxLength minimum maximum exclusiveMinimum exclusiveMaximum
-    multipleOf minItems maxItems uniqueItems contains prefixItems additionalItems minProperties maxProperties
-    patternProperties propertyNames dependentRequired dependentSchemas format not const enum""".split())
-# The constraints each named check of the SDK stands for. A check may read looser than its schema, which
-# the annotation says; a new kind of constraint beside it is refused. `executable_path` takes its lengths
-# from the schema, and `prompt_text` implements exactly the values below.
-COVERED = {
-    "is_str": {"const", "enum", "minLength", "pattern", "not"},
-    "is_nonempty_str": {"format", "pattern"},
-    "is_protocol_token": {"const"},
-    "executable_path": {"minLength", "maxLength"},
-    "prompt_text": {"minLength", "maxLength", "pattern"},
-}
-PROMPT_TEXT = {"minLength": 1, "maxLength": 1_048_576, "pattern": "^[^\\x00]*$"}
-TRANSLATED = {
-    "string": {"pattern", "minLength", "maxLength", "not", "const", "enum", "format"},  # a time is parsed later
-    "integer": {"minimum", "maximum", "const", "enum"},
-    "number": {"minimum", "maximum"},
-    "boolean": {"const", "enum"},
-    "object": {"not", "dependentRequired", "dependentSchemas"},  # across members
-    "array": {"minItems", "maxItems", "uniqueItems", "const"},
-    None: {"const", "enum"},
-}
-
-
 class Tree:
     """A literal that breaks into one entry per line where it does not fit."""
 
@@ -89,6 +64,8 @@ class Walker:
         self.load = load
 
     def node(self, stem: str, path: str) -> tuple[str, dict]:
+        if stem not in FRAME_SCHEMAS:
+            raise ValueError(f"add {stem} to FRAME_SCHEMAS, whose constraints are checked")
         found = self.load(stem)
         for part in path.strip("/").split("/") if path else ():
             found = found[int(part)] if isinstance(found, list) else found[part]
@@ -166,12 +143,9 @@ class Walker:
         if "x-frame" in node:  # the frame takes another shape than the schema says
             stem, node = self.resolve(stem, node["x-frame"])
         if "x-payload" in node:
-            self.refuse(CONSTRAINTS & node.keys(), node)
             return self.payload(node)
         if "x-check" in node:
             return self.named(stem, node)
-        kind = node.get("type")
-        self.translatable(kind, node)
         if "x-max-bytes" in node:
             return call("_content", str(self.limit(node["x-max-bytes"]))), None, {}
         if "const" in node or "enum" in node:
@@ -179,6 +153,7 @@ class Walker:
         if "anyOf" in node and "type" not in node:
             values = [value for entry in node["anyOf"] for value in self.resolve(stem, entry)[1]["enum"]]
             return self.choice({"enum": values})
+        kind = node.get("type")
         if kind == "object":
             return self.object(stem, node)
         if kind == "array":
@@ -197,33 +172,13 @@ class Walker:
         """A check the SDK implements by hand, under its name in `x-check`."""
         name = node["x-check"]
         check, inner = f"_{name}", None
-        stated = {key: node[key] for key in CONSTRAINTS & node.keys()}
-        self.refuse(stated.keys() - COVERED.get(name, set()), node)
         if node.get("type") == "array":  # the check reads the whole list
             items = node.get("items", {})
             inner = Tree("(", [("", mapping(self.members(*self.resolve(stem, items))))], ")") if items else "(None,)"
             return check, inner, {}
-        if name == "prompt_text" and stated != PROMPT_TEXT:
-            raise ValueError(f"the prompt text check implements {PROMPT_TEXT}: {node}")
-        if name == "executable_path" and stated:
-            if stated.keys() != COVERED[name]:
-                raise ValueError(f"an executable path states both lengths: {node}")
+        if name == "executable_path":
             check = call("_both", call("_text", str(node["minLength"]), str(node["maxLength"])), check)
         return check, inner, {}
-
-    @staticmethod
-    def refuse(extra: set, node: dict) -> None:
-        if extra:
-            raise ValueError(f"the tables do not translate {', '.join(sorted(extra))}: {node}")
-
-    def translatable(self, kind: str | None, node: dict) -> None:
-        extra = CONSTRAINTS & node.keys() - TRANSLATED.get(kind, set())
-        if "x-max-bytes" in node:  # at most that many characters and bytes, and nothing else
-            limit = self.limit(node["x-max-bytes"])
-            extra = CONSTRAINTS & node.keys() - ({"maxLength"} if node.get("maxLength") == limit else set())
-        if {"const", "enum"} & node.keys():  # the values are the whole rule
-            extra |= CONSTRAINTS & node.keys() - {"const", "enum"}
-        self.refuse(extra, node)
 
     def limit(self, name: str | None) -> int:
         limits = self.load("common")["x-limits"]
@@ -247,10 +202,14 @@ class Walker:
             return call("_equals", repr(constant)), "(None,)", {}
         return call("_one_of", repr(constant)), None, {}
 
+    @staticmethod
+    def wrapper(node: dict) -> str:
+        """What refuses a further member of an object with these properties."""
+        return "_ClosedMembers" if node.get("x-closed", node.get("additionalProperties") is False) else ""
+
     def object(self, stem: str, node: dict) -> tuple:
-        closed = node.get("x-closed", node.get("additionalProperties") is False)
         if "properties" in node:
-            return "_is_object", mapping(self.members(stem, node), "_ClosedMembers" if closed else ""), {}
+            return "_is_object", mapping(self.members(stem, node), self.wrapper(node)), {}
         if isinstance(node.get("additionalProperties"), dict):
             every = self.field(stem, node["additionalProperties"])
             return "_is_object", call("_EveryMember", every), {}
@@ -266,8 +225,7 @@ class Walker:
             if unique:
                 raise ValueError(f"the tables do not compare the objects of an array: {node}")
             entries = self.members(item_stem, item, node.get("x-unique-items", False))
-            closed = item.get("x-closed", item.get("additionalProperties") is False)
-            inner = Tree("(", [("", mapping(entries, "_ClosedMembers" if closed else ""))], ")")
+            inner = Tree("(", [("", mapping(entries, self.wrapper(item)))], ")")
             check = call("_array", **bounds) if least or most is not None else "_is_list"
             return check, inner, {}
         each = self.shape(item_stem, item)[0]
@@ -301,8 +259,6 @@ class Walker:
         if form is None:
             raise ValueError(f"an integer needs x-integer (whole, token or unsigned): {node}")
         if form == "token":
-            if CONSTRAINTS & node.keys() - {"const"}:
-                raise ValueError(f"a protocol token has no bounds: {node}")
             return "_is_protocol_token", None, {}
         largest = self.load("common")["$defs"]["usage_count"]["maximum"]  # `_whole` assumes it
         least, most = node["minimum"], node.get("maximum", largest)
