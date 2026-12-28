@@ -38,18 +38,17 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     if request.max_used_percent:
         fields["max_used_percent"] = {key: float(value) for key, value in request.max_used_percent.items()}
         fields["on_unavailable"] = request.on_unavailable
-    if request.permissions == _protocol_tables.APP_TOOLS_PERMISSION:
+    if request.app_tools is not None:
         fields["app_tools"] = app_tools_fields(request.app_tools)
-        if request.system_prompt is not None:
-            fields["system_prompt"] = request.system_prompt
-        return fields
+    if request.system_prompt is not None:
+        fields["system_prompt"] = request.system_prompt
     if request.max_turns is not None:
         fields["max_turns"] = request.max_turns
     if request.native_tools:
         fields["native_tools"] = list(request.native_tools)
     if request.artifact_dir is not None:
         fields["artifact_dir"] = _path_text(request.artifact_dir, "artifact directory")
-    if request.permissions == _protocol_tables.CONFIGURED_PERMISSION:
+    if request.workspace_trusted is not False:
         fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
         fields.update(approval_policy=request.approval_policy, policy_decision=True)

@@ -8,7 +8,6 @@
   "x-public-auth-reasons": ["cli_too_old"],
   "x-image-cleanup-message": "Image processing could not be fully cleaned up.",
   "x-sdk-facts": {
-    "CONFIGURED_PERMISSION": "user_cli",
     "AUTH_OPERATION": "auth",
     "CHAT_OPERATION": "interactive",
     "SESSION_DEFAULTS": {"interactive": "persistent"},

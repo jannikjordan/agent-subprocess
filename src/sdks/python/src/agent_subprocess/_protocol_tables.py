@@ -133,7 +133,6 @@ APP_TOOLS_NATIVE = ('Read', 'Grep', 'Glob')
 PUBLIC_AUTH_REASONS = ('cli_too_old',)
 IMAGE_CLEANUP_MESSAGE = 'Image processing could not be fully cleaned up.'
 # Facts of the frames that the SDK only passes on (x-sdk-facts).
-CONFIGURED_PERMISSION = 'user_cli'
 AUTH_OPERATION = 'auth'
 CHAT_OPERATION = 'interactive'
 SESSION_DEFAULTS = {'interactive': 'persistent'}
