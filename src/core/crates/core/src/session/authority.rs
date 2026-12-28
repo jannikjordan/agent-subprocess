@@ -471,15 +471,16 @@ impl Ledger {
         self.ended_as(native, run, "stopped");
     }
 
-    /// The end of a run with the state the app is told.
-    pub fn ended_as(&mut self, native: &str, run: &str, outcome: &'static str) {
+    /// The end of a run with the state the app is told. False for a run that
+    /// had ended.
+    pub fn ended_as(&mut self, native: &str, run: &str, outcome: &'static str) -> bool {
         let state = self
             .agents
             .get(native)
             .and_then(|agent| agent.runs.get(run))
             .map(|run| run.state);
         if state.is_some_and(|state| state != State::Open) {
-            return;
+            return false;
         }
         let tombstone = self.new_run(State::Ended, None);
         let agent = self.touch(native);
@@ -510,6 +511,7 @@ impl Ledger {
         });
         self.report_end(native, run, outcome);
         self.retain(native);
+        true
     }
 
     /// Remove every request the closure ends and queue its last action.
@@ -707,12 +709,6 @@ impl Ledger {
     /// Whether a stopped run has not ended yet.
     pub fn stopping(&self) -> bool {
         self.open_runs().any(|(.., run)| self.stopped(run))
-    }
-
-    /// Claude's interrupt stops the whole tree, so no new turn may start while
-    /// a stopped run is left.
-    pub fn holds_new_turn(&self) -> bool {
-        !self.codex && self.stopping()
     }
 
     /// Since when the earliest interrupted run is awaited.

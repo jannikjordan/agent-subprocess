@@ -37,6 +37,13 @@ impl Ledger {
         }
     }
 
+    /// Claude's interrupt stops the whole tree, so no new turn may start while
+    /// a stopped run is left.
+    pub fn holds_new_turn(&self) -> bool {
+        // A reset revokes the runs it left: their stops are awaited too.
+        !self.codex && (self.stopping() || self.open_runs().any(|(.., run)| run.revoked))
+    }
+
     /// The number of the next turn.
     pub fn next_turn(&mut self) -> u64 {
         self.turns += 1;

@@ -163,3 +163,14 @@ fn a_running_turn_of_the_cli_holds_the_five_minute_bound_back() {
     trees.advance(now + Duration::from_secs(401), false, false);
     assert_eq!(finals(&mut trees), [(1, false)]);
 }
+
+#[test]
+fn a_later_join_keeps_the_limit_an_earlier_one_broke() {
+    let mut trees = Trees::new(Some(LIMITS));
+    for (turn, agent) in [(1, "a"), (1, "b"), (2, "c"), (2, "d"), (3, "e"), (4, "f")] {
+        start(&mut trees, turn, agent, false);
+    }
+    trees.followed(2, Some(1), None);
+    trees.followed(4, Some(3), None);
+    assert!(trees.take_broken().is_some());
+}

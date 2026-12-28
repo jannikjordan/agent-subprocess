@@ -700,8 +700,10 @@ fn a_run_left_open_by_a_reset_is_stopped_and_awaited_until_confirmed() {
     start(&mut ledger, "agent", "run", "call", now);
     assert_eq!(ledger.new_generation(now), ["agent"]);
     assert_eq!(ledger.interrupted_since(), Some(now));
+    assert!(ledger.holds_new_turn(), "a new turn waits for the stop");
     assert!(refusals(&ask(&mut ledger, "late", "agent", now)) == [("late", false)]);
     ledger.stop_confirmed("agent");
+    assert!(!ledger.holds_new_turn());
     assert!(!ledger.running(now));
 }
 

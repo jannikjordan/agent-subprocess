@@ -130,24 +130,30 @@ impl Connection<'_> {
             _ => return Ok(()),
         };
         let running = self.open_turn().is_some() || self.turns.cli_turn().is_some();
-        if running && matches!(outcome, Some("completed" | "failed")) {
+        let accepted = self.events.ledger(|ledger| {
+            if let Some(outcome) = outcome {
+                return ledger.ended_as(task, run, outcome);
+            }
+            ledger.describe(task, card(frame));
+            ledger.started(task, run, Origin::Call(call), Instant::now());
+            false
+        });
+        if accepted && running && matches!(outcome, Some("completed" | "failed")) {
             self.turns.ended_inside(run);
         }
-        self.events.ledger(|ledger| {
-            if let Some(outcome) = outcome {
-                ledger.ended_as(task, run, outcome);
-            } else {
-                ledger.describe(task, card(frame));
-                ledger.started(task, run, Origin::Call(call), Instant::now());
-            }
-        });
         Ok(self.events.send(ProviderEvent::AgentsChanged).await?)
     }
 
     /// Tell the driver of each background end that this record shows the
     /// running turn took into a model request.
     pub(super) async fn observe_answers(&mut self, frame: &Checked) -> Result<()> {
-        if !frame.own() || !self.tracks_agents() {
+        // A record that names another message is not of the turn that runs. No
+        // message of a user is that of a turn of the CLI's own.
+        let prompt = match self.turns.cli_turn() {
+            Some(_) => "",
+            None => self.turn.as_ref().map_or("", |turn| turn.prompt_id.as_str()),
+        };
+        if !frame.own() || !self.tracks_agents() || codec::prompt_match(frame, prompt) == Some(false) {
             return Ok(());
         }
         for run in self.turns.answered_by(frame) {

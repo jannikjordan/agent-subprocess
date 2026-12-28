@@ -181,7 +181,7 @@ impl Events {
                 };
                 for block in results {
                     if let Ok(id) = codec::id(&block["tool_use_id"])
-                        && (!other || self.earlier.get(id).is_some_and(|call| {
+                        && (!other || self.calls.get(id).or_else(|| self.earlier.get(id)).is_some_and(|call| {
                             codec::prompt_match(frame, &call.prompt) == Some(true)
                         }))
                         && self.new_tool_frame(frame_id, id, matches_prompt.map(|_| true))

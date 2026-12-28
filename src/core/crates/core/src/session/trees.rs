@@ -107,6 +107,7 @@ pub(super) struct Trees {
     /// Turns up to this one may have been reported and forgotten.
     floor: u64,
     hidden: BTreeSet<Key>,
+    reassigned: BTreeMap<Key, u64>,
     /// The limit a joined tree breaks, until the driver takes it.
     broken: Option<String>,
 }
@@ -121,6 +122,7 @@ impl Trees {
             reported: BTreeSet::new(),
             floor: 0,
             hidden: BTreeSet::new(),
+            reassigned: BTreeMap::new(),
             broken: None,
         }
     }
@@ -157,8 +159,24 @@ impl Trees {
         self.hidden.contains(&key(data))
     }
 
-    /// The turn of a running execution.
+    /// An execution that was given to another turn than its own: the app saw
+    /// that turn on its start, so everything later of it has it too.
+    pub(super) fn reassign(&mut self, data: &Value, turn: u64) {
+        if self.reassigned.len() == HIDDEN {
+            self.reassigned.pop_first();
+        }
+        self.reassigned.insert(key(data), turn);
+    }
+
+    pub(super) fn reassigned_turn(&self, data: &Value) -> Option<u64> {
+        self.reassigned.get(&key(data)).copied()
+    }
+
+    /// The turn of a running or reassigned execution.
     pub(super) fn turn_of(&self, data: &Value) -> Option<u64> {
+        if let Some(turn) = self.reassigned_turn(data) {
+            return Some(turn);
+        }
         let key = key(data);
         let mut trees = self.trees.values();
         trees.find_map(|tree| Some(tree.running.get(&key)?.turn))
@@ -249,7 +267,9 @@ impl Trees {
             tree.last_end = tree.last_end.max(joined.last_end);
             let starts = tree.starts;
             let limits = self.limits;
-            self.broken = limits.and_then(|limits| sub_agents::broken_limit(limits, 0, starts, 0));
+            // A later join that keeps the limits takes nothing back.
+            let broken = limits.and_then(|limits| sub_agents::broken_limit(limits, 0, starts, 0));
+            self.broken = self.broken.take().or(broken);
         }
     }
 

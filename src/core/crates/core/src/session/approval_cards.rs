@@ -84,7 +84,8 @@ impl<'a> Session<'a> {
             let decision = policy.and_then(|_| approval::published_decision(&frame));
             frame[approval::POLICY_DECISION] = json!(decision);
         }
-        let frame = self.event_frame("approval_request", Some(turn), frame);
+        let shown_turn = self.trees.reassigned_turn(&frame).unwrap_or(turn);
+        let frame = self.event_frame("approval_request", Some(shown_turn), frame);
         if let Some(slot) = self.writer.approval_slot() {
             if self.writer.session_event(frame, SessionCapacity::Event) {
                 pending.visible = Some((id, slot));
@@ -241,15 +242,8 @@ impl<'a> Session<'a> {
                 Some(provider_exit()),
             ),
         };
-        if let Some((id, slot)) = pending.visible {
-            let mut data = json!({"request_id": id, "reason": reason, "decision": decision});
-            name_agent(&mut data, &pending.request.key);
-            self.emit(
-                "approval_resolved",
-                Some(pending.request.key.turn),
-                data,
-                SessionCapacity::ApprovalEnd(slot),
-            );
+        if let Some(card) = pending.visible {
+            self.resolved_card(&pending.request.key, card, reason, decision.clone());
         }
         if let Some((command, _)) = pending.answer {
             self.result(command, error.as_ref());
@@ -259,6 +253,35 @@ impl<'a> Session<'a> {
             && !cancels_one(Some(self.id.provider), &pending.request.key)
         {
             let _ = self.interrupt(None);
+        }
+    }
+
+    fn resolved_card(
+        &mut self,
+        key: &approval::Key,
+        (id, slot): (String, OwnedSemaphorePermit),
+        reason: &str,
+        decision: Option<String>,
+    ) {
+        let mut data = json!({"request_id": id, "reason": reason, "decision": decision});
+        name_agent(&mut data, key);
+        let turn = self.trees.reassigned_turn(&data).unwrap_or(key.turn);
+        self.emit("approval_resolved", Some(turn), data, SessionCapacity::ApprovalEnd(slot));
+    }
+
+    /// Before the end of an execution is reported: a card of it that is being
+    /// refused is gone for the app. The refusal is still written.
+    pub(super) fn retire_cards(&mut self, data: &Value) {
+        for index in 0..self.approvals.len() {
+            let pending = &mut self.approvals[index];
+            let refused = pending.terminal.is_some_and(|reason| reason != "answered");
+            let ours = pending.request.key.owner.as_ref().is_some_and(|owner| {
+                data["agent_id"] == owner.agent_id && data["execution"].as_u64() == owner.execution.map(u64::from)
+            });
+            if refused && ours && let Some(card) = pending.visible.take() {
+                let key = pending.request.key.clone();
+                self.resolved_card(&key, card, "provider_withdrawn", None);
+            }
         }
     }
 

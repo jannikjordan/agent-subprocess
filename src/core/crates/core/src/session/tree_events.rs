@@ -12,6 +12,7 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         if data["state"] != "running" {
+            self.retire_cards(&data);
             if let Some(end) = self.trees.ended(data, follows, Instant::now()) {
                 self.agent_end(end);
             }
@@ -20,7 +21,10 @@ impl<'a> Session<'a> {
         // A turn whose tree is final gets no second one: the execution belongs
         // to the turn that runs.
         let now_running = self.turns().find(|open| open.end.is_none()).map(|open| open.id);
-        let turn = now_running.filter(|_| self.trees.is_final(turn)).unwrap_or(turn);
+        if let Some(running) = now_running.filter(|_| self.trees.is_final(turn)) {
+            self.trees.reassign(&data, running);
+        }
+        let turn = self.trees.reassigned_turn(&data).unwrap_or(turn);
         let open = self.turns().find(|open| open.id == turn);
         let room = Room {
             open: open.is_some(),
@@ -59,7 +63,10 @@ impl<'a> Session<'a> {
     /// Stop every turn and agent, and say why: the turns that run fail. With
     /// none the app sees, a broken limit gets a notice. One stop says it once.
     fn stop_agents(&mut self, failure: Failure) -> Result<()> {
-        if self.closing || self.interrupt.is_some() {
+        // After the user's own interrupt a limit leaves the turn interrupted.
+        let limit = failure.code == LIMIT_CODE;
+        let by_user = self.interrupt.as_ref().is_some_and(|stop| !stop.commands.is_empty());
+        if self.closing || limit && by_user {
             return Ok(());
         }
         let mut told = false;
@@ -67,13 +74,20 @@ impl<'a> Session<'a> {
             turn.provider_failure.get_or_insert_with(|| failure.clone());
             told |= turn.terminal.is_some();
         }
-        if !told && failure.code == LIMIT_CODE {
-            // No failed turn says it, so the end of each tree does too.
-            self.trees.mark_incomplete();
-            let data = json!({"reason": LIMIT_CODE, "message": failure.message});
-            self.emit("notice", None, data, SessionCapacity::TurnStart);
+        if self.interrupt.is_some() {
+            return Ok(());
+        }
+        if !told && limit {
+            self.say_limit(&failure.message);
         }
         self.interrupt(None)
+    }
+
+    /// No failed turn says that a limit broke, so the end of each tree does too.
+    fn say_limit(&mut self, message: &str) {
+        self.trees.mark_incomplete();
+        let data = json!({"reason": LIMIT_CODE, "message": message});
+        self.emit("notice", None, data, SessionCapacity::TurnStart);
     }
 
     /// Run the waits of the trees and report those that are final.
@@ -109,6 +123,9 @@ impl<'a> Session<'a> {
     pub(super) fn end_agents(&mut self) {
         for end in self.trees.end_all() {
             self.agent_end(end);
+        }
+        if let Some(broken) = self.trees.take_broken() {
+            self.say_limit(&broken);
         }
         self.finished_trees(true);
     }
