@@ -1830,10 +1830,24 @@ fn each_part_of_a_route_opens_only_with_its_own_evidence() {
 
 #[tokio::test]
 async fn app_tools_run_fails_a_refused_command() {
-    let fake = Fake::new(released());
+    let mut script = released();
+    for step in &mut script {
+        if step["expect"]["message"]["content"] == PROMPT {
+            step["expect"]["message"]["content"] = json!("/compact");
+        }
+    }
+    let mut fake = Fake::new(script);
+    fake.request["prompt"] = json!("/compact");
     let refused = json!({"send":{"$template":"claude.command_refused", "session_id":ID}});
-    play(&fake, [init(&fake, &[]), refused, result()]);
-    let (finished, _) = fake.run().await;
+    let mut ended = result();
+    ended["send"]["num_turns"] = json!(0);
+    ended["send"]["result"] = json!("/compact isn't available in this environment.");
+    play(&fake, [init(&fake, &[]), refused, ended]);
+    let (finished, events) = fake.run().await;
     assert_eq!(finished["error"]["code"], "invalid_request", "{finished}");
     assert!(finished["text"].is_null(), "{finished}");
+    assert!(
+        events.iter().all(|event| !matches!(event["kind"].as_str(), Some("answer_snapshot" | "answer_delta"))),
+        "{events:?}"
+    );
 }

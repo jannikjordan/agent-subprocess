@@ -1,1 +1,1 @@
-Handle `invalid_request` for Claude prompts that start with `/`. Put a word before the slash.
+Handle `invalid_request` for a `/` command that Claude refuses. Put a word before the slash to send it as text.

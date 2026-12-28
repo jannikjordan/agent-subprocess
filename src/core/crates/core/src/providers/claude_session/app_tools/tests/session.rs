@@ -1286,6 +1286,11 @@ async fn session_turn_usage_claude_app_guard_checks_excluded_results() {
     }
 }
 
+fn said(text: &str) -> Value {
+    json!({"send":{"type":"assistant", "session_id":ID, "message":{"id":format!("m-{text}"),
+        "model":"claude-haiku-4-5", "content":[{"type":"text", "text":text}]}}})
+}
+
 #[tokio::test]
 async fn app_tools_session_fails_a_refused_command_and_takes_the_next_turn() {
     let fake = playing(|fake| {
@@ -1295,9 +1300,11 @@ async fn app_tools_session_fails_a_refused_command_and_takes_the_next_turn() {
             prompt("/compact"),
             init(fake, &[]),
             json!({"send":{"$template":"claude.command_refused", "session_id":ID}}),
+            said("late"),
             refused,
             prompt("hello"),
             init(fake, &[]),
+            said("Ready."),
             session_result(),
         ]
     });
@@ -1314,4 +1321,7 @@ async fn app_tools_session_fails_a_refused_command_and_takes_the_next_turn() {
     assert_eq!(outcomes(&events), ["failed", "completed"], "{events:?}");
     let ended: Vec<_> = events.iter().filter(|event| event["kind"] == "turn_finished").collect();
     assert_eq!(ended[0]["data"]["error"]["code"], "invalid_request", "{events:?}");
+    let answers = events.iter().filter(|event| matches!(event["kind"].as_str(), Some("answer_snapshot" | "answer_delta")));
+    let answers: Vec<_> = answers.map(|event| &event["data"]["text"]).collect();
+    assert_eq!(answers, ["Ready."], "only the next turn answers: {events:?}");
 }

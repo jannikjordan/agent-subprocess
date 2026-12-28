@@ -220,27 +220,32 @@ impl<'a> Session<'a> {
 
     /// Why the provider says the open turn fails; its end still follows.
     fn note_turn_failure(&mut self, id: u64, failure: Failure) {
-        if !self.is_active_turn(id) {
-            return;
+        if self.is_active_turn(id) {
+            self.turn.as_mut().unwrap().turn_failure = Some(failure);
         }
-        if let Some(run) = self.mode.one_turn_mut() {
-            run.record_failure(&failure);
-        }
-        self.turn.as_mut().unwrap().provider_failure = Some(failure);
     }
 
-    /// The provider ended the turn.
+    /// The provider ended the turn. A failure of this turn alone replaces a
+    /// native success or failure; a backlog or an interrupt outranks it.
     fn provider_finished(&mut self, id: u64, outcome: &'static str, after_interrupt: bool) {
         if !self.is_active_turn(id) {
             return;
         }
+        let interrupted = after_interrupt || self.interrupt.is_some();
         if after_interrupt {
             self.interrupt_ack = true;
             self.resolve_interrupt(None);
         }
         self.deny("turn_ended", |pending| !pending.request.key.detached());
+        let refusal = self.turn.as_mut().unwrap().turn_failure.take()
+            .filter(|_| outcome == "completed" || outcome == "failed" && !interrupted);
         let (outcome, error) = if self.backlog {
             ("failed", Some(event_backlog()))
+        } else if let Some(failure) = refusal {
+            if let Some(run) = self.mode.one_turn_mut() {
+                run.record_failure(&failure);
+            }
+            ("failed", Some(failure))
         } else {
             (
                 outcome,

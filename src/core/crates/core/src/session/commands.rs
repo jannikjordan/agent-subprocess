@@ -210,6 +210,7 @@ impl<'a> Session<'a> {
             deadline,
             end: None,
             provider_failure: None,
+            turn_failure: None,
             usage_summary: None,
             next_mode: None,
         });

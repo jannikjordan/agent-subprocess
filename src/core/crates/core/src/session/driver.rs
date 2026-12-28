@@ -8,6 +8,8 @@ pub(super) struct Turn {
     pub(super) deadline: Option<Instant>,
     pub(super) end: Option<(&'static str, Option<Failure>)>,
     pub(super) provider_failure: Option<Failure>,
+    /// Why this turn alone fails when the provider ends it.
+    pub(super) turn_failure: Option<Failure>,
     pub(super) usage_summary: Option<crate::run::run_usage::RunUsage>,
     pub(super) next_mode: Option<&'static str>,
 }
