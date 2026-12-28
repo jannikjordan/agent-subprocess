@@ -121,6 +121,9 @@ for _error in (_BACKLOG, _CONFIGURED):
 EXTRA_FRAMES.append({**_TURN, "kind": "approval_request", "turn_id": "t1", "data": {
     "request_id": "a1", "kind": "command", "decisions": ["accept", "cancel"], "preview_complete": True,
     "action": {"command": "ls", "cwd": "/w"}, "policy_decision": None}})
+EXTRA_FRAMES.append({**_TURN, "kind": "agent_update", "turn_id": "t1", "data": {
+    "agent_id": "g1-1", "parent_agent_id": None, "execution": 1, "state": "completed", "task": "do", "result": "done",
+    "truncated": False}})
 _STATE = {"stored": "absent", "effective": "undecided", "inherited_from": "/work"}
 _TRUST = {"operation_id": "o1", "provider": "codex", "mutation_state": "verified_unchanged",
           "helper_state": "stopped"}

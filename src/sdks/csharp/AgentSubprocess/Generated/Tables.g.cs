@@ -533,6 +533,15 @@ internal static class TurnOutcomes
     public static readonly IReadOnlyList<string> All = [Completed, Interrupted, Failed, PlanAccepted];
 }
 
+internal static class AgentStates
+{
+    public const string Running = "running";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
+    public const string Stopped = "stopped";
+    public static readonly IReadOnlyList<string> All = [Running, Completed, Failed, Stopped];
+}
+
 internal static class Limits
 {
     public const long MaxOutboundFrameBytes = 8388608;

@@ -248,3 +248,20 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                         break
                 await self.accepted(session.close())
 
+
+    @needs_debug_core
+    async def test_codex_is_launched_with_the_settings(self):
+        for sub_agents, expect in (
+            (False, ["agents.enabled=false", "features.multi_agent_v2=false"]),
+            (SHOWN, ["agents.max_concurrent_threads_per_session=3", "agents.max_depth=1"]),
+        ):
+            with self.subTest(sub_agents=sub_agents):
+                script = self.codex_script(codex_completed())
+                async with self.client("codex", script) as client:
+                    async with await self.open(client, "codex", sub_agents=sub_agents) as session:
+                        await self.accepted(session.send("First"))
+                        await self.until(session.events(), TurnFinished)
+                        await self.accepted(session.close())
+                argv = [record["argv"] for record in observations(self.root, "codex")
+                        if "app-server" in record.get("argv", [])][-1]
+                self.assertLessEqual(set(expect), set(argv))

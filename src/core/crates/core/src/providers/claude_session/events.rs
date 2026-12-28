@@ -559,7 +559,7 @@ mod tests {
         received.try_recv().unwrap();
         output.start_turn();
         let done = json!({"tool_use_id":"old", "content":"read"});
-        output.complete_call(&events, 2, None, "old", &done, &Value::Null).await.unwrap();
+        output.complete_call(&events, 2.into(), None, "old", &done, &Value::Null).await.unwrap();
         let Ok(ProviderEvent::Late(1, "tool_call", data)) = received.try_recv() else {
             panic!("the end of the first turn's call")
         };

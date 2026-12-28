@@ -86,7 +86,7 @@ EXCEPTIONS = [
           "workspace_trust.report.current.inherited_from workspace_trust.error.effective_root",
           _not_a_path, lambda value, _: "/work"),
     *_all("x-max-bytes: a byte limit that the schema does not state", "session_event",
-          "data.text data.action.command data.action.changes.*.diff data.action.plan data.action.rule.text data.entries.*.text",
+          "data.text data.action.command data.action.changes.*.diff data.action.plan data.action.rule.text data.entries.*.text data.result data.task",
           _too_long, lambda value, _: "x"),
     Allowed("x-integer whole: at most the unsigned 64-bit maximum", "finished", "providers.*.models.*.context_window",
             lambda value, _: isinstance(value, int) and value >= 2**64, lambda value, _: 1, None),

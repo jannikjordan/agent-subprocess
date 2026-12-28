@@ -9,6 +9,10 @@ from agent_subprocess._models import RunSettingError
 _IDENTIFIERS = ("run_id", "auth_id", "operation_id", "session_ref", "preview_token", "command_id")
 
 
+# Public fields added after the recording. While one is None it is no answer.
+_LATER = ("execution", "sub_agents")
+
+
 def reduce(recorder, found):
     """The fields and properties an application can read; private state is left out."""
     if isinstance(found, RunSettingError):
@@ -31,6 +35,9 @@ def reduce(recorder, found):
         if name.startswith("_"):
             continue
         value = getattr(found, name)
+        later = name in _LATER or (name == "agent_id" and not type(found).__name__.startswith("Approval"))
+        if value is None and later:
+            continue
         # An identifier is random, but whether there is one is an answer.
         result[name] = value is not None if name in _IDENTIFIERS else reduce(recorder, value)
     # The class is what an application matches on, so it is part of the answer.
