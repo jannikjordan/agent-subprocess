@@ -1,6 +1,7 @@
 """Start and end a process with everything it leaves behind: a POSIX group or a Windows job."""
 
 import ctypes
+import errno
 import os
 import select
 import signal
@@ -40,7 +41,11 @@ def await_exit(process: subprocess.Popen, timeout: float) -> bool:
         event = select.kevent(process.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
         queue = select.kqueue()
         try:
-            return bool(queue.control([event], 1, timeout))
+            events = queue.control([event], 1, timeout)
+            # A registration that failed comes back as an event too.
+            if events and events[0].flags & select.KQ_EV_ERROR and events[0].data != errno.ESRCH:
+                raise OSError(events[0].data, f"cannot watch process {process.pid}")
+            return bool(events)
         except ProcessLookupError:  # It had ended already.
             return True
         finally:
