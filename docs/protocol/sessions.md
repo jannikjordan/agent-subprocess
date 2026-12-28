@@ -175,8 +175,9 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - An accepted `send` yields `turn_started` with the core's `turn_id` and the command's
     ID; every event of the turn carries the `turn_id`, and `turn_finished` closes it
     exactly once with `completed`, `interrupted`, `failed` (with an error) or
-    `plan_accepted` (with `next_mode`, see approvals). Only `usage` and, after
-    `/clear`, the `failed` end of a tool call still open can follow it.
+    `plan_accepted` (with `next_mode`, see approvals).
+  - Only `usage` can follow `turn_finished`, and after `/clear` the `failed` end of a
+    tool call still open.
   - `send` while a turn runs is `turn_active`.
 - A `send` received during startup stays pending. The core accepts it
   after dispatch to a ready adapter. If startup fails or the send is
