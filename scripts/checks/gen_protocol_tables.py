@@ -152,6 +152,7 @@ def tables() -> dict:
         (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
     ]
     session_event = load("session-event")
+    result["PROTECTED_KINDS"], result["IDENTITY_KINDS"] = session_event["x-protected"].values()
     approval_rules = session_event["$defs"]["approval"]["allOf"]
     result["APPROVAL_DECISIONS"] = {
         rule["if"]["properties"]["kind"]["const"]: values(decisions["items"])

@@ -657,6 +657,8 @@ internal static class QueueRules
         ["tool_call"] = ["input", "command", "output", "diff"],
         ["approval_request"] = ["action.input", "action.rule.text", "action.questions.*.header", "action.questions.*.question", "action.questions.*.options.*.label", "action.questions.*.options.*.description", "action.plan", "action.command", "action.reason", "action.command_actions", "action.network.host", "action.network.protocol", "action.changes.*.diff", "action.permissions"],
     };
+    public static readonly IReadOnlyList<string> ProtectedKinds = ["command_result", "turn_finished", "session"];
+    public static readonly IReadOnlyList<string> IdentityKinds = ["session"];
     /// The frames a queue may drop: kind, and the tool call status or null.
     public static readonly (string Kind, string? Status)[] Droppable = [("answer_delta", null), ("tool_call", "updated"), ("approval_review_started", null)];
 }
@@ -665,6 +667,14 @@ internal static class InventoryRules
 {
     public static readonly (string Operation, string Member)[] OperationFacts = [("auth", "install_cli"), ("auth", "gui_sign_in")];
     public static readonly IReadOnlyList<string> PublicAuthReasons = ["cli_too_old"];
+}
+
+internal static class LiteralModel
+{
+    public const string Provider = "codex";
+    public const string Member = "model_literal";
+    public const string Option = "model_selector";
+    public const string Feature = "settings_check";
 }
 
 internal static class AuthRoutes

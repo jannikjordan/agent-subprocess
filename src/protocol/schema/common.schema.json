@@ -22,6 +22,7 @@
     "exact_json_exponent": 999,
     "exact_json_least_magnitude": 308,
     "exact_json_most_magnitude": 18},
+  "x-literal-model": {"provider": "codex", "member": "model_literal", "option": "model_selector", "feature": "settings_check"},
   "x-usage-window-minutes": {"session": 300, "weekly": 10080},
   "x-status-of-code": {"timeout": "timed_out", "cancelled": "cancelled"},
   "x-opt-in": {

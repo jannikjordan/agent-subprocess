@@ -248,6 +248,18 @@ class ProtocolTablesTest(unittest.TestCase):
         self.assertIn(f"const IMAGES: usize = {limits['images'] + 1};", core)
         self.assertIn("const WEEKLY_WINDOW_MINUTES: u32 = 2;", core)
 
+    def test_the_kinds_a_queue_keeps_and_the_literal_model_come_from_the_schemas(self):
+        self.assertEqual(_protocol_tables.IDENTITY_KINDS, {"session"})
+        self.assertLess(_protocol_tables.IDENTITY_KINDS, _protocol_tables.PROTECTED_KINDS)
+        tables = generator.RENDERERS["csharp_tables"](generator.tables())
+        self.assertIn('public const string Feature = "settings_check";', tables)
+        common = deepcopy(generator.load("common"))
+        common["x-literal-model"]["feature"] = "unknown"
+        load = generator.load
+        with patch.object(generator, "load", lambda stem: common if stem == "common" else load(stem)), \
+                self.assertRaises(ValueError):
+            generator.RENDERERS["csharp_tables"](generator.tables())
+
     def node_at(self, schema, path):
         for key in path:
             schema = schema[key]

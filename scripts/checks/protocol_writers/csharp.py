@@ -276,6 +276,17 @@ def negotiation_classes(data: dict, model) -> list[str]:
             static_class("SdkReserved", reserved)]
 
 
+def literal_model_class(model) -> str:
+    """When a model sent as written may answer with the errors of a family: a lower-case word of
+    this provider, sent with this member false to a core that lists the feature."""
+    rule = model.load("common")["x-literal-model"]
+    if rule["option"] not in model.load("common")["x-opt-in"]["error_codes"].values() \
+            or rule["member"] not in model.load("run")["properties"] \
+            or rule["feature"] not in json.loads(model.CORE_FEATURES.read_text(encoding="utf-8"))["release"]:
+        raise ValueError(f"the literal model admission names something unknown: {rule}")
+    return static_class("LiteralModel", [constant(name, value) for name, value in rule.items()])
+
+
 def constant(name: str, value: object) -> str:
     """One member of a class of fixed values: a count, a text or a list of texts."""
     if isinstance(value, int):
@@ -315,6 +326,8 @@ def queue_class(data: dict) -> str:
     droppable = ", ".join(f"({literal(kind)}, {literal(status)})" for kind, status in data["DROPPABLE"])
     return static_class("QueueRules", [
         lookup("TOOL_DATA_FIELDS", data["TOOL_DATA_FIELDS"]),
+        texts("PROTECTED_KINDS", data["PROTECTED_KINDS"]),
+        texts("IDENTITY_KINDS", data["IDENTITY_KINDS"]),
         "    /// The frames a queue may drop: kind, and the tool call status or null.",
         f"    public static readonly (string Kind, string? Status)[] Droppable = [{droppable}];"])
 
@@ -331,7 +344,7 @@ def inventory_class(model) -> str:
 def render_tables(data: dict, model) -> str:
     """Enumerations, limits and what negotiation and queues read; `model` is the generator."""
     blocks = [constants(name, data[name]) for name, _schema, _path in model.ENUMS]
-    blocks += [limit_class(data, model), usage_windows_class(model), *negotiation_classes(data, model), queue_class(data), inventory_class(model),
+    blocks += [limit_class(data, model), usage_windows_class(model), *negotiation_classes(data, model), queue_class(data), inventory_class(model), literal_model_class(model),
                auth_routes_class(model),
                *address_classes(model)]
     distinct([block.split("\n", 1)[0].rsplit(" ", 1)[1] for block in blocks], "Generated")

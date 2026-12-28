@@ -76,6 +76,8 @@ NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "guar
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
+PROTECTED_KINDS = frozenset({"command_result", "session", "turn_finished"})
+IDENTITY_KINDS = frozenset({"session"})
 APPROVAL_DECISIONS = {
     "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
     "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),

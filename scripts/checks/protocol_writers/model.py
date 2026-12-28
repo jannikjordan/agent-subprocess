@@ -33,7 +33,8 @@ What the description leaves to later steps or says more strictly than the schema
 - `tool`, `remedy` and `reason` of a session error come together as the schema says. The
   Python SDK checks only that the reason fits the code; CS1 confirms what the core sends
   before it refuses a lone member.
-- Negotiating `model_literal` is still open; no table says it.
+- A model sent as written (`model_literal` false) may answer with the errors of a family
+  only from a core that implements the check: `x-literal-model` says which.
 """
 
 from dataclasses import dataclass, field
