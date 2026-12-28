@@ -12,12 +12,15 @@ import json
 import math
 import pickle
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import _scenarios
 from _binaries import fake_cli, fake_core
 from _process_fixture import RELEASE_BOUND
 from _repository import host_os
@@ -596,6 +599,54 @@ class PickledClientTest(unittest.TestCase):
                 b"X\x05\x00\x00\x00_coreq\x05cagent_subprocess._core\n_BundledCore\nq\x06K\x01\x85q\x07Rq\x08ub.")
         # The default core, whatever CORE_PATH the environment of this test sets.
         self.assertEqual(vars(pickle.loads(data)), {"_executables": {}, "_core": _BundledCore.DEFAULT})
+
+
+class CaseFolderTest(unittest.TestCase):
+    """The removal of a case folder that Windows still holds, on a patched clock."""
+
+    def remove(self, windows: bool, *failures: str) -> int:
+        """Remove a folder whose first removals fail as `failures` say; return the attempts.
+
+        A "refused" one detaches the finalizer, removes a part and raises; a
+        "silent" one returns although the folder is left.
+        """
+        real = tempfile.TemporaryDirectory.cleanup
+        attempts, now = [], [0.0]
+
+        def cleanup(folder):
+            attempts.append(folder)
+            if len(attempts) > len(failures):
+                return real(folder)
+            if failures[len(attempts) - 1] == "refused":
+                folder._finalizer.detach()
+                (Path(folder.name) / "part").unlink(missing_ok=True)
+                raise PermissionError(32, "in use")
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        folder = workspace_directory()
+        self.addCleanup(real, folder)
+        (Path(folder.name) / "part").touch()
+        with (
+            patch.object(_scenarios, "WINDOWS", windows),
+            patch.object(_scenarios, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)),
+            patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup),
+        ):
+            folder.cleanup()
+        self.assertFalse(Path(folder.name).exists())
+        return len(attempts)
+
+    def test_windows_retries_until_the_folder_is_gone(self):
+        self.assertEqual(self.remove(True, "refused", "silent"), 3)
+
+    def test_a_folder_that_stays_fails(self):
+        for windows, failure, raised in (
+            (True, "refused", PermissionError), (True, "silent", OSError),
+            (False, "refused", PermissionError), (False, "silent", OSError),
+        ):  # fmt: skip
+            with self.subTest(windows=windows, failure=failure), self.assertRaises(raised):
+                self.remove(windows, *[failure] * 1000)
 
 
 if __name__ == "__main__":
