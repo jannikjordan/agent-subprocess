@@ -164,6 +164,10 @@ IDENTIFIER_PATTERN = '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'
 SDK_ACTIVITY = 'stream_truncated'
 STATUS_OF_CODE = {'timeout': 'timed_out', 'cancelled': 'cancelled'}
 PERMISSIONS = ('prompt_only', 'workspace_read', 'user_cli', 'app_tools')
+QUERY_OPERATIONS = ('run', 'interactive')
+QUERY_SESSIONS = ('ephemeral', 'persistent')
+AUTH_MESSAGE_LENGTH = (1, 256)
+MAX_COUNT = 18446744073709551615
 APP_TOOLS_PERMISSION = 'app_tools'
 # What a sign-in address must look like before an app may show or open it.
 AUTH_BROWSER_ADDRESS = {'prefix': 'https://auth.openai.com/oauth/authorize?', 'redirect_uris': ['http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback', 'http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback'], 'key_punctuation': '_', 'value_punctuation': '-._~+', 'refused': '#\\', 'refused_escaped': '%#\\', 'max_length': 4096}

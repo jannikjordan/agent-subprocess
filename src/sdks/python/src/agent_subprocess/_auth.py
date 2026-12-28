@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from . import _protocol_tables as tables
-from ._codec.fields import _is_short_text
+from ._codec.fields import _text
 from ._models import Provider, RunError, _status_of
 from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame
@@ -27,6 +27,7 @@ AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
 AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgment"]
 
 _PROBLEM = "The core sent an invalid authentication frame."
+_is_message = _text(*tables.AUTH_MESSAGE_LENGTH)
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,7 +276,7 @@ class AuthFrames(InboundFrames):
                 or (cancellation is not None and (type(cancellation) is not str or cancellation not in tables.AUTH_CANCELLATIONS))):
             return None
         if error is not None:
-            if (type(error) is not dict or set(error) != tables.AUTH_ERROR_MEMBERS or not _is_short_text(error["message"])
+            if (type(error) is not dict or set(error) != tables.AUTH_ERROR_MEMBERS or not _is_message(error["message"])
                     or type(error["code"]) is not str or error["code"] not in tables.AUTH_ERROR_CODES):
                 return None
             error = RunError(error["code"], error["message"])

@@ -135,6 +135,52 @@ class ProtocolTablesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "x-table"):
             generator.frames_writer.finished(walker)
 
+    def test_every_frame_annotation_counts(self):
+        changes = {
+            "x-integer": lambda value: "token", "x-payload": lambda value: "plain",
+            "x-check": lambda value: "is_str", "x-unique": lambda value: not value,
+            "x-unique-items": lambda value: not value, "x-distinct": lambda value: not value,
+            "x-closed": lambda value: not value, "x-forbidden": lambda value: False,
+            "x-max-bytes": lambda value: "other_bytes", "x-frame": lambda value: {"type": "boolean"},
+            "x-codes": lambda value: {}, "x-inventory": lambda value: {"forbidden": []},
+            "x-names": lambda value: ["sample"], "x-table": lambda value: "SAMPLE",
+        }
+        self.assertEqual(set(changes), set(generator.frames_writer.annotations.FRAME_ANNOTATIONS))
+
+        def mutated(node, name, mutate):
+            if isinstance(node, list):
+                return [mutated(item, name, mutate) for item in node]
+            if not isinstance(node, dict):
+                return node
+            members = [(key, mutated(value, name, mutate)) for key, value in node.items()]
+            return dict(mutate(key, value) if key == name else (key, value) for key, value in members)
+
+        original = generator.render_frames({})
+        for name, change in changes.items():
+            for how, mutate in (("changed", lambda key, value: (key, change(value))),
+                                ("misspelled", lambda key, value: (key + "s", value))):
+                with self.subTest(annotation=name, how=how), patch.object(
+                        generator, "load",
+                        lambda stem, load=generator.load: mutated(load(stem), name, mutate)):
+                    try:
+                        self.assertNotEqual(generator.render_frames({}), original)
+                    except ValueError:
+                        pass
+
+    def test_a_constraint_the_tables_do_not_translate_is_refused(self):
+        walker = generator.frames_writer.Walker(generator.load)
+        for node in (
+            {"type": "string", "minLength": 2}, {"type": "string", "format": "uri", "maxProperties": 1},
+            {"type": "integer", "minimum": 0, "multipleOf": 2, "x-integer": "whole"},
+            {"type": "number", "minimum": 0}, {"type": "object", "maxProperties": 2},
+            {"enum": ["a"], "maxLength": 1}, {"type": "object", "x-payload": "json", "maxProperties": 1},
+            {"type": "string", "maxLength": 8, "x-check": "is_nonempty_str"},
+            {"type": "string", "minLength": 1, "maxLength": 8, "x-check": "prompt_text"},
+            {"type": "string", "minLength": 1, "x-check": "executable_path"},
+        ):
+            with self.subTest(node=node), self.assertRaises(ValueError):
+                walker.field("hello", node)
+
     def test_a_new_operation_needs_a_schema_change_only(self):
         finished = deepcopy(generator.load("finished"))
         finished["oneOf"].append({
