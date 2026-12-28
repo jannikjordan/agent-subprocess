@@ -399,7 +399,8 @@ class CheckedFrameTest(turns.ProviderTurnCase):
                 events = await self.second(session)
                 [(_, texts, finished)] = await self.turns(
                     events, answer=lambda card: session.reply(card.request_id, "allow"))
-                self.assertEqual((texts, finished.outcome), (["card", "mine"], "completed"))
+                # Both are of this turn; which reaches the app first is not fixed.
+                self.assertEqual((sorted(texts), finished.outcome), (["card", "mine"], "completed"))
                 await self.close(session, events)
 
     @needs_debug_core
