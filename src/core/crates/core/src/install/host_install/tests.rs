@@ -189,3 +189,17 @@ fn a_failed_install_result_carries_only_what_its_code_does() {
         }
     }
 }
+
+/// An app may open the setup page, so no other address can leave the core.
+#[test]
+fn the_setup_page_is_always_the_providers_own() {
+    for (provider, page) in [
+        (Provider::Claude, "https://code.claude.com/docs/en/setup"),
+        (Provider::Codex, "https://developers.openai.com/codex/cli/"),
+    ] {
+        assert_eq!(facts(provider, None)["setup_url"], page);
+        let mut result = json!({});
+        report_error(&mut result, provider, &refusal("unsafe_home"));
+        assert_eq!(result["setup_url"], page);
+    }
+}
