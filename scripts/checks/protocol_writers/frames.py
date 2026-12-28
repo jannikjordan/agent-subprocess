@@ -4,11 +4,24 @@ the core may send, and for every member of a session command."""
 from dataclasses import replace
 
 from . import rules, schema_rules
-from .model import FORBIDDEN, Check, Choices, Field, Items, Rule, Table, Variants
+from .model import FORBIDDEN, Check, Field, Items, Payload, Positions, Rule, Table, Variants
 from .schema_fields import Walker, declared
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
 BARRIERS = {"interactive": "COMMANDS_DONE", "configured_run": "RUN_COMMANDS_DONE"}
+
+
+# What may stand beside the branches of a frame that is one of them.
+_ROOT_PROSE = {"$schema", "$id", "title", "description", "$comment", "oneOf"}
+
+
+def branches_of(walker: Walker, stem: str) -> list:
+    """The `oneOf` of a schema that holds every constraint of its frame."""
+    schema = walker.load(stem)
+    beside = sorted(key for key in schema.keys() - _ROOT_PROSE if not key.startswith("x-"))
+    if beside:
+        raise ValueError(f"the tables do not translate {', '.join(beside)} beside the branches of {stem}")
+    return schema["oneOf"]
 
 
 def update_error(walker: Walker, entries: dict) -> None:
@@ -39,7 +52,7 @@ def check_forbidden(branches: dict) -> None:
 def finished(walker: Walker) -> dict[str, Table]:
     """One `finished` table per operation: its own member, and every other forbidden."""
     branches = {next(name for name in branch["required"] if name != "type"): branch
-                for branch in walker.load("finished")["oneOf"]}
+                for branch in branches_of(walker, "finished")}
     check_forbidden(branches)
     tables = {}
     for name, branch in branches.items():
@@ -68,7 +81,7 @@ def finished(walker: Walker) -> dict[str, Table]:
 
 def commands_done(walker: Walker) -> dict[str, Table]:
     """The barrier of each reader: the codes it admits differ."""
-    schema = walker.load("commands-done")
+    schema = declared(walker.load("commands-done"))
     codes = schema["properties"]["error_code"].get("x-codes")
     if codes is None or set(codes) != set(BARRIERS):
         raise ValueError("commands-done needs x-codes for every reader of the barrier")
@@ -101,17 +114,78 @@ def provider_info(walker: Walker) -> Table:
     codes = [code for code in enum_of(walker, "error_code") if code not in opt_in]
     error["code"] = Field(Check("one_of", tuple(codes)))
     inner = walker.record(failure_stem, failure, error, closed=False)
+    excluded = rules.condition(walker, stem, {"not": node["properties"]["error"]["not"]})
+    inner = replace(inner, rules=(*inner.rules, excluded))
     entries["error"] = Field(Check("is_optional_object"), inner=inner)
+    answers = entries["status_answers"]
+    if not isinstance(answers.inner, Payload):
+        raise ValueError(f"the status answers are a nested payload, not {answers.inner}")
+    entries["status_answers"] = replace(answers, inner=replace(answers.inner, shape=status_answers(walker)))
     return walker.record(stem, node, entries, closed=False)
 
 
 def status(walker: Walker) -> Table:
-    """A status answer, whose rows are checked as the rows of an inventory are."""
+    """A status answer, whose rows are checked as the rows of an inventory are. A refusal
+    answers instead of the rows, and an answer without one has some."""
     stem, node = walker.node("status", "")
     entries = walker.members(stem, node)
-    unique = bool(node["properties"]["features"].get("x-unique-items"))
-    entries["features"] = Field(Check("is_list"), inner=Items(status_row(walker, unique)), unique=True)
-    return walker.record(stem, node, entries, closed=True)
+    features = node["properties"]["features"]
+    entries["features"] = Field(Check("is_list"), inner=Items(status_row(walker, bool(features.get("x-unique-items")))),
+                                unique=True)
+    answered = Rule("member", ("features", Rule("rows", (features["x-rows"],))))
+    refused = Rule("member", ("features", Rule("max_items", (0,))))
+    given = Rule("member", ("refusal", Rule("is", ("null",))))
+    table = walker.record(stem, node, entries, closed=True)
+    return replace(table, rules=(*table.rules, Rule("if", (given, answered, refused))))
+
+
+def status_answers(walker: Walker) -> Table:
+    """The default answers of one inventory entry: each row once, and each question as its
+    key and the numbers of its rows. A reader bounds no length but by the frame."""
+    stem, node = walker.node("status", "/$defs/status_answers")
+    query = node["properties"]["queries"]["items"]["prefixItems"]
+    key = Positions(tuple(key_position(walker, stem, member) for member in query[0]["prefixItems"]))
+    least_number = Check("uint", (query[1]["items"]["minimum"], walker.largest()))
+    numbers = Field(Check("array", (least_number, 0, None, False)))
+    entries = {
+        "queries": Field(Check("is_list"), inner=Items(Positions((Field(Check("is_list"), inner=key), numbers)))),
+        "answers": Field(Check("is_list"), inner=Items("STATUS_ROW")),
+    }
+    source, position = node["x-unique-at"]
+    picks = tuple(node["x-picks"])
+    rules_across = (Rule("distinct_at", (source, position)), Rule("indexes", picks[:3]), Rule("picked_rows", picks))
+    return Table(entries, walker.closed(node), rules_across)
+
+
+def key_position(walker: Walker, stem: str, node: dict) -> Field:
+    """The values of one member of a question's key, or null."""
+    if "anyOf" in node:
+        node = walker.resolve(stem, node["anyOf"][0])[1]
+    values = tuple(value for value in node["enum"] if value is not None)
+    check = Check("is_bool") if set(values) == {True, False} else Check("one_of", values)
+    return Field(Check("optional", (check,)))
+
+
+# The table of each provider's installer facts.
+INSTALLERS = {"codex": "INSTALLER_CODEX", "claude": "INSTALLER_CLAUDE"}
+
+
+def installers(walker: Walker) -> dict[str, Table]:
+    """What `operation_facts_v1.install_cli` of each provider's entry holds: its own sources
+    and setup page, and either a reason why none is offered or a source."""
+    stem, node = walker.node("install-cli", "/$defs/availability")
+    tables = {}
+    every = walker.load("install-cli")["x-install-sources"]
+    for provider, sources in every.items():
+        named = {name: walker.resolve("install-cli", entry)[1]["const"] for name, entry in sources.items()}
+        entries = walker.members(stem, {**node, "properties": {
+            **node["properties"],
+            "source": {"type": ["string", "null"], "enum": [named["unix"], named["windows"], None]},
+            "setup_url": {"type": "string", "const": named["setup"]},
+        }})
+        offered = Rule("any", tuple(Rule("member", (name, Rule("is", ("string",)))) for name in ("reason", "source")))
+        tables[INSTALLERS[provider]] = Table(entries, walker.closed(node), (offered,))
+    return tables
 
 
 def status_row(walker: Walker, unique: bool = False) -> Table:
@@ -134,22 +208,11 @@ def row_members(walker: Walker, unique: bool = False) -> dict:
     return entries
 
 
-def key_values(walker: Walker) -> Choices:
-    """The values of each member of a status answer's key, beside null."""
-    queries = walker.load("status")["$defs"]["status_answers"]["properties"]["queries"]
-    members = queries["items"]["prefixItems"][0]["prefixItems"]
-    rows = []
-    for member in members:
-        if "anyOf" in member:
-            member = walker.resolve("status", member["anyOf"][0])[1]
-        rows.append(tuple(value for value in member["enum"] if value is not None))
-    return Choices(tuple(rows))
-
-
 def commands(walker: Walker) -> Variants:
     """The members of each session command beside its type and ID."""
     tables = {}
-    for branch in walker.load("session-command")["oneOf"]:
+    for branch in branches_of(walker, "session-command"):
+        declared(branch)
         kind = branch["properties"]["type"]["const"]
         entries = walker.members("session-command", branch)
         command_id = entries.pop("command_id")
@@ -207,11 +270,11 @@ def describe(load, stems: list[str]) -> dict:
     return {
         "HELLO": walker.table("hello", ""),
         "EVENT": walker.table("event", ""),
+        "STATUS_ROW": status_row(walker),  # before the tables that name it
         "PROVIDER_INFO": provider_info(walker),  # before the frame that lists it
+        **installers(walker),
         **finished(walker),
         "WINDOW": walker.table("common", "/$defs/rate_limit_window"),
-        "STATUS_ROW": status_row(walker),
-        "STATUS_KEY_VALUES": key_values(walker),
         "STATUS": status(walker),
         "CHECKED": walker.table("checked", "", closed=True),
         "SESSION_EVENT": walker.table("session-event", ""),

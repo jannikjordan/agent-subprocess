@@ -2,6 +2,7 @@
 //! user prompt, and keep identities and raw status out of results.
 
 use crate::base::failure::{Error, Failure, Result};
+use crate::base::limits::{SESSION_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES};
 use crate::system::process::{Invocation, Reply, Stop, command, run_child};
 use crate::providers::codex_app_server::rpc::{initialize_request, initialized_notification};
 use crate::providers::{
@@ -104,8 +105,8 @@ impl LimitKind {
 
     fn minutes(self) -> u32 {
         match self {
-            Self::Session => 300,
-            Self::Weekly => 10_080,
+            Self::Session => SESSION_WINDOW_MINUTES,
+            Self::Weekly => WEEKLY_WINDOW_MINUTES,
         }
     }
 

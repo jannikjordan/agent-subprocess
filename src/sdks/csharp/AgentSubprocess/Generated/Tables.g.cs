@@ -544,6 +544,21 @@ internal static class Limits
     public const long MaxContentBytes = 262144;
     public const long MaxNoticeMessageBytes = 4096;
     public const long MaxQuestionTools = 1024;
+    public const long MaxPromptBytes = 1048576;
+    public const long MaxImages = 4;
+    public const long MaxImageBytes = 1048576;
+    public const long MaxImageBase64Bytes = 1572864;
+    public const long MaxTags = 16;
+    public const long MaxTagKeyBytes = 64;
+    public const long MaxTagValueBytes = 256;
+    public const long MaxTagsBytes = 2048;
+    public const long MaxExactJsonContainers = 32;
+    public const long MaxExactJsonValues = 65536;
+    public const long MaxExactJsonNumberBytes = 64;
+    public const long MaxExactJsonDigits = 34;
+    public const long MaxExactJsonExponent = 999;
+    public const long MaxExactJsonLeastMagnitude = 308;
+    public const long MaxExactJsonMostMagnitude = 18;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;
@@ -554,6 +569,12 @@ internal static class Limits
     public const long ToolDataBytes = 1048576;
     public const ulong MaxCount = 18446744073709551615;
     public const long ProtocolVersion = 1;
+}
+
+internal static class UsageWindowMinutes
+{
+    public const long Session = 300;
+    public const long Weekly = 10080;
 }
 
 internal static class Features
@@ -636,8 +657,24 @@ internal static class QueueRules
         ["tool_call"] = ["input", "command", "output", "diff"],
         ["approval_request"] = ["action.input", "action.rule.text", "action.questions.*.header", "action.questions.*.question", "action.questions.*.options.*.label", "action.questions.*.options.*.description", "action.plan", "action.command", "action.reason", "action.command_actions", "action.network.host", "action.network.protocol", "action.changes.*.diff", "action.permissions"],
     };
+    public static readonly IReadOnlyList<string> ProtectedKinds = ["command_result", "turn_finished", "session"];
+    public static readonly IReadOnlyList<string> IdentityKinds = ["session"];
     /// The frames a queue may drop: kind, and the tool call status or null.
     public static readonly (string Kind, string? Status)[] Droppable = [("answer_delta", null), ("tool_call", "updated"), ("approval_review_started", null)];
+}
+
+internal static class InventoryRules
+{
+    public static readonly (string Operation, string Member)[] OperationFacts = [("auth", "install_cli"), ("auth", "gui_sign_in")];
+    public static readonly IReadOnlyList<string> PublicAuthReasons = ["cli_too_old"];
+}
+
+internal static class LiteralModel
+{
+    public const string Provider = "codex";
+    public const string Member = "model_literal";
+    public const string Option = "model_selector";
+    public const string Feature = "settings_check";
 }
 
 internal static class AuthRoutes

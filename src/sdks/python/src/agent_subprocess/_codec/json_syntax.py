@@ -14,12 +14,16 @@ import re
 from decimal import Decimal
 from typing import Any
 
-_MAX_NUMBER_BYTES = 64
+from .._protocol_tables import (MAX_EXACT_JSON_CONTAINERS, MAX_EXACT_JSON_DIGITS, MAX_EXACT_JSON_EXPONENT,
+                                MAX_EXACT_JSON_LEAST_MAGNITUDE, MAX_EXACT_JSON_MOST_MAGNITUDE,
+                                MAX_EXACT_JSON_NUMBER_BYTES, MAX_EXACT_JSON_VALUES)
+
+_MAX_NUMBER_BYTES = MAX_EXACT_JSON_NUMBER_BYTES
 _MIN_INTEGER = -(2**63)
 _MAX_INTEGER = 2**63 - 1
 # A strict nested value: its open containers and its values, names not counted.
-_MAX_EXACT_CONTAINERS = 32
-_MAX_EXACT_VALUES = 65_536
+_MAX_EXACT_CONTAINERS = MAX_EXACT_JSON_CONTAINERS
+_MAX_EXACT_VALUES = MAX_EXACT_JSON_VALUES
 
 
 class _Syntax(Exception):
@@ -222,7 +226,7 @@ def _read_exact_number(token: str) -> int | Decimal:
     if len(token) > _MAX_NUMBER_BYTES or not _EXACT_NUMBER.fullmatch(token):
         raise _Syntax
     _, _, explicit = token.lower().partition("e")
-    if explicit and abs(int(explicit)) > 999:
+    if explicit and abs(int(explicit)) > MAX_EXACT_JSON_EXPONENT:
         raise _Syntax
     value = _parse_decimal(token)
     if value.is_zero():
@@ -233,7 +237,8 @@ def _read_exact_number(token: str) -> int | Decimal:
     significant = len(digits)
     while digits[significant - 1] == 0:
         significant -= 1
-    if significant > 34 or not -308 <= adjusted <= 18:
+    if (significant > MAX_EXACT_JSON_DIGITS
+            or not -MAX_EXACT_JSON_LEAST_MAGNITUDE <= adjusted <= MAX_EXACT_JSON_MOST_MAGNITUDE):
         raise _Syntax
     if not _MIN_INTEGER <= value <= _MAX_INTEGER:
         raise _Syntax

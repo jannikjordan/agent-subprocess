@@ -88,15 +88,12 @@ def _frozen(members: list) -> str:
 
 
 def _member_lines(load) -> list[str]:
-    """The sign-in challenge of each method, and the members an installer answer may name."""
+    """The sign-in challenge of each method, and the codes an installer answer may name."""
     definitions = load("install-cli")["$defs"]
-    remedies = definitions["result"]["properties"]["remedy"]["enum"]
     return [
         f"AUTH_SIGN_IN_KINDS = {sign_in_kinds(load)!r}",
-        f"INSTALL_AVAILABILITY_MEMBERS = {_frozen(definitions['availability']['required'])}",
         f"INSTALL_CODES = {_frozen(definitions['result']['properties']['error']['properties']['code']['enum'])}",
         f"INSTALL_REASONS = {_frozen(definitions['reason']['enum'])}",
-        f"INSTALL_REMEDIES = {_frozen(remedies)}",
     ]
 
 
@@ -120,8 +117,21 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
         f"INSTALL_SOURCES = {sources!r}",
+        f"INVENTORY_OPERATION_FACTS = {inventory_rules(load)[0]!r}",
+        f"PUBLIC_AUTH_REASONS = {inventory_rules(load)[1]!r}",
         *_member_lines(load),
     ]
+
+
+def inventory_rules(load) -> tuple[tuple, tuple]:
+    """(operation, member of `operation_facts_v1`) of each fact an inventory entry holds for that
+    operation only, and the `auth.reason`s that are the public code of an entry's error."""
+    listed = next(branch["properties"]["providers"] for branch in load("finished")["oneOf"]
+                  if "providers" in branch["properties"])
+    facts = tuple((operation, member) for operation, members in listed["x-operation-facts"].items()
+                  for member in members)
+    reason = load("common")["$defs"]["provider_info"]["properties"]["operation_facts_v1"]["properties"]["auth"]
+    return facts, tuple(reason["properties"]["reason"]["x-public-code"])
 
 
 def rust_lines(load, pointer, rust_str) -> list[str]:

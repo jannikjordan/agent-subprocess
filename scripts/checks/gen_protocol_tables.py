@@ -38,6 +38,7 @@ TARGETS = {
     "python": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py",
     "python_frames": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_frames.py",
     "rust": ROOT / "src/core/crates/core/src/rules/run_rules/table.rs",
+    "rust_limits": ROOT / "src/core/crates/core/src/base/limits.rs",
     "case_schema": SCHEMAS / "conformance-case.schema.json",
     "csharp_tables": CSHARP / "Tables.g.cs",
     "csharp_frames": CSHARP / "Frames.g.cs",
@@ -151,6 +152,7 @@ def tables() -> dict:
         (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
     ]
     session_event = load("session-event")
+    result["PROTECTED_KINDS"], result["IDENTITY_KINDS"] = session_event["x-protected"].values()
     approval_rules = session_event["$defs"]["approval"]["allOf"]
     result["APPROVAL_DECISIONS"] = {
         rule["if"]["properties"]["kind"]["const"]: values(decisions["items"])
@@ -554,7 +556,7 @@ def render_case_schema(_data: dict) -> str:
     return result
 
 
-RENDERERS = {"python": render_python, "python_frames": render_frames, "rust": render_rust, "case_schema": render_case_schema,
+RENDERERS = {"python": render_python, "python_frames": render_frames, "rust": render_rust, "rust_limits": lambda data: rust_writer.render_limits(data, SimpleNamespace(load=load)), "case_schema": render_case_schema,
              "csharp_tables": lambda data: csharp_writer.render_tables(data, SimpleNamespace(**globals())),
              "csharp_frames": lambda _data: csharp_writer.render_frames(describe_frames(), describe_dispatch())}
 

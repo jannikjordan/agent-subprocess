@@ -15,7 +15,7 @@ TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
 def across(walker, stem: str, node: dict) -> tuple:
     """The rules of an object node beside its members."""
     stated = {key: node[key] for key in (*ACROSS, "then", "else") if key in node}
-    if "allOf" in stated and stem == "session-event":  # its variant tables say these
+    if "allOf" in stated and node is walker.load("session-event"):  # its variant tables say these
         stated["allOf"] = [entry for entry in stated["allOf"] if not variant(entry)]
         if not stated["allOf"]:
             del stated["allOf"]

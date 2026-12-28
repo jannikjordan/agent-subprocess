@@ -4,6 +4,7 @@
   "title": "session_event",
   "description": "Core to SDK, opt-in feature interactive. One update from an interactive session. Kinds and their data are listed in $defs; events of a turn carry its turn_id, others null.",
   "x-droppable": [{"kind": "answer_delta"}, {"kind": "tool_call", "status": "updated"}, {"kind": "approval_review_started"}],
+  "x-protected": {"kinds": ["command_result", "turn_finished", "session"], "identity": ["session"]},
   "x-tool-data": {
     "limit_bytes": 1048576,
     "fields": {

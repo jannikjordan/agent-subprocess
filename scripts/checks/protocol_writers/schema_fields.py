@@ -219,6 +219,9 @@ class Walker:
         return limits[name]
 
     def payload(self, stem: str, node: dict) -> tuple:
+        conditions = [key for key in rules.ACROSS if key in node]
+        if conditions:  # no table reads inside a payload for them, so they would be lost
+            raise ValueError(f"the tables do not translate {', '.join(conditions)} on a payload: {node}")
         if node["x-payload"] == "json":
             name = {"object": "is_object", "array": "is_list", None: "anything"}[node.get("type")]
             return Check(name), True, {}
@@ -285,13 +288,17 @@ class Walker:
             return Check("lacking", (check, excluded["pattern"]))
         raise ValueError(f"the tables do not translate this `not`: {node}")
 
+    def largest(self) -> int:
+        """The unsigned 64-bit maximum, which `_whole` assumes."""
+        return self.load("common")["$defs"]["usage_count"]["maximum"]
+
     def integer(self, node: dict) -> tuple:
         form = node.get("x-integer")
         if form is None:
             raise ValueError(f"an integer needs x-integer (whole, token or unsigned): {node}")
         if form == "token":
             return Check("is_protocol_token"), None, {}
-        largest = self.load("common")["$defs"]["usage_count"]["maximum"]  # `_whole` assumes it
+        largest = self.largest()
         least, most = node["minimum"], node.get("maximum", largest)
         if form == "unsigned":
             return Check("uint", (least, most)), None, {"unsigned": True}

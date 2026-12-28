@@ -8,7 +8,8 @@ from dataclasses import replace
 import feature_tables
 import host_tables
 
-from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Rule, Table, Variants
+from .frames import INSTALLERS
+from .model import FORBIDDEN, Check, EveryMember, Field, Items, Payload, Positions, Rule, Table, Variants
 from .rules import TYPES
 
 
@@ -21,6 +22,7 @@ def sdk_lines(load) -> list[str]:
     """Tables only the SDK's codec reads."""
     common = load("common")
     lines = [f"MAX_{name.upper()} = {value}" for name, value in common["x-limits"].items()]
+    lines.append(f"USAGE_WINDOW_MINUTES = {common['x-usage-window-minutes']!r}")
     lines += [f"OPT_IN_{name.upper()} = {value!r}" for name, value in common["x-opt-in"].items()]
     lines.append(f"PROTOCOL_VERSION = {load('hello')['properties']['protocol']['const']}")
     definitions = common["$defs"]
@@ -206,13 +208,11 @@ def table_source(table: object) -> Tree:
     match table:
         case Variants():
             return mapping({name: inner_source(value) for name, value in table.tables.items()})
-        case Choices():
-            return Tree("(", [("", repr(row)) for row in table.rows], ")")
     return inner_source(table)
 
 
 # The rules of `model.Rule` that the SDK applies to sign-in frames, as `_codec/fields.py` spells them.
-RULE_KINDS = ("all", "one", "not", "if", "member", "in", "is")
+RULE_KINDS = ("all", "any", "one", "not", "if", "member", "in", "is", "distinct_at", "indexes")
 
 
 def rule_source(rule: Rule):
@@ -241,6 +241,36 @@ def tables_below(place: str, shape: object):
             yield from tables_below(place, shape.shape)
 
 
+def value_source(field: Field):
+    """The source of one check of a member and all it holds, for the values the SDK judges itself."""
+    match field.inner:
+        case Positions(fields=fields):
+            return call("_positions", *(value_source(each) for each in fields))
+        case Items(each=Positions() as each):
+            return call("_array", call("_positions", *(value_source(part) for part in each.fields)))
+    return check_source(field.check)
+
+
+# `picked_rows` also holds in the SDK: `_status_rows` judges the rows of every answer.
+SDK_ROW_RULES = ("picked_rows",)
+
+
+def record_source(table: Table, rules: tuple):
+    """The source of the check of a closed object."""
+    members = mapping({name: value_source(field) for name, field in table.members.items()})
+    return call("_record", members, *(rule_source(rule) for rule in rules))
+
+
+def judged_checks(tables: dict) -> list[str]:
+    """The checks of an inventory's status answers and installer facts."""
+    answers = tables["PROVIDER_INFO"].members["status_answers"].inner.shape
+    rules = tuple(rule for rule in answers.rules if rule.kind not in SDK_ROW_RULES)
+    bodies = {"STATUS_ANSWERS": record_source(answers, rules),
+              "INSTALLER_AVAILABILITY": mapping({
+                  provider: record_source(tables[name], tables[name].rules) for provider, name in INSTALLERS.items()})}
+    return [f"{name} = {tree.render('', f'{name} = ')}" for name, tree in bodies.items()]
+
+
 def auth_rules(tables: dict) -> list[str]:
     """The rules across the members of a sign-in event and result. The other frames' rules are
     checked in the codec."""
@@ -262,8 +292,10 @@ def render_frames(tables: dict) -> str:
     """The module of the frame tables."""
     # The SDK compares the members of a cached status row itself (`_codec/providers.py`).
     tables = {**tables, "STATUS_ROW": replace(tables["STATUS_ROW"], closed=False)}
-    bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()]
-    bodies += auth_rules(tables)
+    # The installer tables are checks of the SDK, not frame tables.
+    bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()
+              if name not in INSTALLERS.values()]
+    bodies += judged_checks(tables) + auth_rules(tables)
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
     lines = [

@@ -8,11 +8,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from .. import _protocol_frames as frames
+from .. import _protocol_tables as tables
 from .._models import FeatureStatus, ModelInfo, Provider, ProviderInfo, RunError, _Inventory
 from .errors import _bad_frame, _bad_request
 from .exact_payload import _ExactPayload
 from .fields import MAX_COUNT, _whole
-from .frame_reader import _KEY_VALUES, _PROVIDER_INFO, _STATUS_ROW, _validate
+from .frame_reader import _PROVIDER_INFO, _STATUS_ROW, _validate
 from .outbound import _PROVIDERS, _argv, _deadline, _encode, _provider
 from .results import _rate_limit, _run_error
 
@@ -66,37 +68,19 @@ def _status_rows(rows: list[FeatureStatus]) -> tuple[FeatureStatus, ...]:
     return tuple(rows)
 
 
-def _array(value: object, length: int | None = None) -> list:
-    """`value` if it is a JSON array, of `length` items where given; an object or text never passes."""
-    if type(value) is not list or length is not None and len(value) != length:
-        raise ValueError
-    return value
-
-
 def _status_answers(value: Any) -> dict:
     """The default answers of one entry by their question:
     (operation, permissions, session, resume, approval_mode)."""
     if value is None:
         return {}
-    try:
-        if value.keys() != {"queries", "answers"}:
-            raise ValueError
-        rows = [_status_row(row) for row in _array(value["answers"])]
-        found = {}
-        for query in _array(value["queries"]):
-            written, numbers = _array(query, 2)
-            # The types are exact, so 0 never stands for False.
-            if any(item is not None and (type(item) is not type(known[0]) or item not in known)
-                   for item, known in zip(_array(written, len(_KEY_VALUES)), _KEY_VALUES)):
-                raise ValueError
-            key = tuple(written)
-            if key in found or any(
-                    type(number) is not int or not 0 <= number < len(rows) for number in _array(numbers)):
-                raise ValueError
-            found[key] = _status_rows([rows[number] for number in numbers])
-        return found
-    except (AttributeError, TypeError, ValueError):
-        raise _bad_frame("The core sent an invalid providers (status_answers).") from None
+    invalid = "The core sent an invalid providers (status_answers)."
+    # The rows are judged first, each with its own text.
+    if type(value) is not dict or type(value.get("answers")) is not list:
+        raise _bad_frame(invalid)
+    rows = [_status_row(row) for row in value["answers"]]
+    if not frames.STATUS_ANSWERS(value):
+        raise _bad_frame(invalid)
+    return {tuple(key): _status_rows([rows[number] for number in numbers]) for key, numbers in value["queries"]}
 
 
 def _json_number(number: Decimal) -> int | float:
@@ -124,8 +108,8 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     error = _run_error(raw["error"])
     auth = None if negotiated is None else negotiated.get("auth")
     # The core's reason names the public code; the facts keep the core's own.
-    if error is not None and type(auth) is dict and auth.get("reason") == "cli_too_old":
-        error = RunError("cli_too_old", error.message)
+    if error is not None and type(auth) is dict and auth.get("reason") in tables.PUBLIC_AUTH_REASONS:
+        error = RunError(auth["reason"], error.message)
     result = ProviderInfo(
         provider=provider,
         executable=None if executable is None else Path(executable),

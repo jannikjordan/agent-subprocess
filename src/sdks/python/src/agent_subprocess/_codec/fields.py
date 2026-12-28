@@ -234,6 +234,10 @@ def _all(*rules: Check) -> Check:
     return lambda value: all(rule(value) for rule in rules)
 
 
+def _any(*rules: Check) -> Check:
+    return lambda value: any(rule(value) for rule in rules)
+
+
 def _one(*rules: Check) -> Check:
     return lambda value: sum(rule(value) for rule in rules) == 1
 
@@ -285,6 +289,29 @@ def _is(kind: str) -> Check:
         return _is_integer
     expected = {"array": list, "boolean": bool, "null": type(None), "object": dict, "string": str}[kind]
     return lambda value: type(value) is expected
+
+
+def _record(members: Mapping[str, Check], *rules: Check) -> Check:
+    """An object of exactly `members`, which all pass, and on which every rule holds."""
+    return lambda value: (isinstance(value, dict) and value.keys() == members.keys()
+                          and all(check(value[name]) for name, check in members.items())
+                          and all(rule(value) for rule in rules))
+
+
+def _positions(*checks: Check) -> Check:
+    """An array of exactly these members, one check per position."""
+    return lambda value: (isinstance(value, list) and len(value) == len(checks)
+                          and all(check(item) for check, item in zip(checks, value)))
+
+
+def _distinct_at(source: str, position: int) -> Check:
+    """No two items of `value[source]` hold an equal array at `position`."""
+    return lambda value: len({tuple(item[position]) for item in value[source]}) == len(value[source])
+
+
+def _indexes(source: str, position: int, target: str) -> Check:
+    """Each number at `position` of the items of `value[source]` names an item of `value[target]`."""
+    return lambda value: all(number < len(value[target]) for item in value[source] for number in item[position])
 
 
 class _ClosedMembers(dict[str, Field]):

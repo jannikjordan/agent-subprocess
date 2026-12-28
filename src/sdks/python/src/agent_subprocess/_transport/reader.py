@@ -5,6 +5,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+from .. import _protocol_tables as tables
 from .._auth import AuthOperation
 from .._codec.check import Checked
 from .._codec.errors import MissingCoreFeature, WireError
@@ -15,6 +16,11 @@ from .._operations.requests import InventoryOperation
 from .handshake import _HANDSHAKE_FAILED
 
 _READ_CHUNK = 256 * 1024
+# The text for a fact an inventory entry holds for another operation than asked.
+_MISPLACED = {
+    "install_cli": "Invalid installer availability presence.",
+    "gui_sign_in": "Invalid GUI auth facts presence.",
+}
 
 
 class Reader:
@@ -96,14 +102,12 @@ class Reader:
                 self._sink(frame)
             return
         if isinstance(self._operation, InventoryOperation):
-            expected = self._operation.operation == "auth"
-            if any((entry.installer is not None) != expected for entry in frame.result):
-                self._frame_error(WireError("protocol_error", "Invalid installer availability presence."))
-                return
-            if any(("gui_sign_in" in entry._inventory.facts.get("operation_facts_v1", {})) != expected
-                   for entry in frame.result):
-                self._frame_error(WireError("protocol_error", "Invalid GUI auth facts presence."))
-                return
+            for operation, member in tables.INVENTORY_OPERATION_FACTS:
+                expected = self._operation.operation == operation
+                if any((member in entry._inventory.facts.get("operation_facts_v1", {})) != expected
+                       for entry in frame.result):
+                    self._frame_error(WireError("protocol_error", _MISPLACED[member]))
+                    return
             assert isinstance(self._core, Path)
             origin = _Origin(str(self._core), self._inventory_hello.core_version, self._inventory_hello.features, sys.platform)
             for entry in frame.result:

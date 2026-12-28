@@ -23,7 +23,9 @@ internal sealed record Table(
     IReadOnlyDictionary<string, Field> Members, bool Closed = false, Rule[]? Rules = null,
     IReadOnlyDictionary<string, Field>? Head = null) : Shape;
 
-internal sealed record Items(Table? Each) : Shape;
+internal sealed record Items(Shape? Each) : Shape;
+
+internal sealed record Positions(params Field[] Fields) : Shape;
 
 internal sealed record EveryMember(Field Each) : Shape;
 
@@ -115,6 +117,20 @@ internal static class Frames
         new Rule("member", "activity", new Rule("one", new Rule("is", "null"), new Rule("all", new Rule("is", "string"), new Rule("min_length", 1m), new Rule("not", new Rule("matches", new Field(new("one_of", "stream_truncated"))))))),
     ]);
 
+    public static readonly Table StatusRow = new Table(new Dictionary<string, Field>
+    {
+        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "web_search", "web_fetch", "image_generation", "sub_agents", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
+        ["available"] = new(new("is_bool")),
+        ["code"] = new(new("is_optional_str")),
+        ["message"] = new(new("is_optional_str")),
+        ["minimum_version"] = new(new("is_optional_str")),
+        ["reason"] = new(new("is_optional_str")),
+        ["remedy"] = new(new("is_optional_str")),
+        ["live_verified"] = new(new("optional", new Check("is_bool"))),
+        ["deferred_checks"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null)),
+        ["eligible_native_tools"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null)),
+    }, Closed: true);
+
     public static readonly Table ProviderInfo = new Table(new Dictionary<string, Field>
     {
         ["auth_source"] = new(new("one_of", "subscription", "api_key"), Required: false, Unique: true),
@@ -170,12 +186,44 @@ internal static class Frames
             new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
             new Rule("if", new Rule("requires", "resets_at"), new Rule("requires", "tool"), new Rule("all")),
             new Rule("if", new Rule("requires", "resets_at"), new Rule("all", new Rule("member", "code", new Rule("in", "quota_exceeded")), new Rule("member", "tool", new Rule("in", "image_generation"))), new Rule("all")),
+            new Rule("not", new Rule("all", new Rule("is", "object"), new Rule("any", new Rule("requires", "tool"), new Rule("member", "code", new Rule("in", "output_invalid", "session_busy", "session_not_found"))))),
         ])),
         ["features"] = new(new("array", new Check("matches", "[a-z][a-z0-9_]*"), 0m, null, true), Required: false, Inner: new Items(null)),
         ["feature_checks"] = new(new("is_object"), Required: false, Inner: new Payload(false, 33554432)),
         ["operation_facts_v1"] = new(new("is_object"), Required: false, Inner: new Payload(false, 33554432)),
-        ["status_answers"] = new(new("is_object"), Required: false, Inner: new Payload(true, 33554432)),
+        ["status_answers"] = new(new("is_object"), Required: false, Inner: new Payload(true, 33554432, new Table(new Dictionary<string, Field>
+        {
+            ["queries"] = new(new("is_list"), Inner: new Items(new Positions(new(new("is_list"), Inner: new Positions(new(new("optional", new Check("one_of", "run", "interactive", "auth"))), new(new("optional", new Check("one_of", "prompt_only", "workspace_read", "user_cli", "app_tools"))), new(new("optional", new Check("one_of", "ephemeral", "persistent"))), new(new("optional", new Check("is_bool"))), new(new("optional", new Check("one_of", "ask", "accept_edits", "plan", "auto_review", "full_access"))))), new(new("array", new Check("uint", 0m, 18446744073709551615m), 0m, null, false))))),
+            ["answers"] = new(new("is_list"), Inner: new Items(StatusRow)),
+        }, Closed: true, Rules:
+        [
+            new Rule("distinct_at", "queries", 0m),
+            new Rule("indexes", "queries", 1m, "answers"),
+            new Rule("picked_rows", "queries", 1m, "answers", "name"),
+        ]))),
     });
+
+    public static readonly Table InstallerClaude = new Table(new Dictionary<string, Field>
+    {
+        ["reason"] = new(new("optional", new Check("one_of", "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"))),
+        ["source"] = new(new("optional", new Check("one_of", "https://claude.ai/install.sh", "https://claude.ai/install.cmd", null))),
+        ["setup_url"] = new(new("one_of", "https://code.claude.com/docs/en/setup")),
+        ["remedy"] = new(new("optional", new Check("one_of", "manual_install", "update_override"))),
+    }, Closed: true, Rules:
+    [
+        new Rule("any", new Rule("member", "reason", new Rule("is", "string")), new Rule("member", "source", new Rule("is", "string"))),
+    ]);
+
+    public static readonly Table InstallerCodex = new Table(new Dictionary<string, Field>
+    {
+        ["reason"] = new(new("optional", new Check("one_of", "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"))),
+        ["source"] = new(new("optional", new Check("one_of", "https://chatgpt.com/codex/install.sh", "https://chatgpt.com/codex/install.ps1", null))),
+        ["setup_url"] = new(new("one_of", "https://developers.openai.com/codex/cli/")),
+        ["remedy"] = new(new("optional", new Check("one_of", "manual_install", "update_override"))),
+    }, Closed: true, Rules:
+    [
+        new Rule("any", new Rule("member", "reason", new Rule("is", "string")), new Rule("member", "source", new Rule("is", "string"))),
+    ]);
 
     public static readonly Table AuthFinished = new Table(new Dictionary<string, Field>
     {
@@ -575,28 +623,6 @@ internal static class Frames
         ["window_minutes"] = new(new("whole", 1m, null)),
     });
 
-    public static readonly Table StatusRow = new Table(new Dictionary<string, Field>
-    {
-        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "web_search", "web_fetch", "image_generation", "sub_agents", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
-        ["available"] = new(new("is_bool")),
-        ["code"] = new(new("is_optional_str")),
-        ["message"] = new(new("is_optional_str")),
-        ["minimum_version"] = new(new("is_optional_str")),
-        ["reason"] = new(new("is_optional_str")),
-        ["remedy"] = new(new("is_optional_str")),
-        ["live_verified"] = new(new("optional", new Check("is_bool"))),
-        ["deferred_checks"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null)),
-        ["eligible_native_tools"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null)),
-    }, Closed: true);
-
-    public static readonly object[][] StatusKeyValues = {
-        ["run", "interactive", "auth"],
-        ["prompt_only", "workspace_read", "user_cli", "app_tools"],
-        ["ephemeral", "persistent"],
-        [true, false],
-        ["ask", "accept_edits", "plan", "auto_review", "full_access"],
-    };
-
     public static readonly Table Status = new Table(new Dictionary<string, Field>
     {
         ["type"] = new(new("is_str"), Unique: true),
@@ -627,6 +653,7 @@ internal static class Frames
     [
         new Rule("member", "type", new Rule("in", "status")),
         new Rule("member", "id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))),
+        new Rule("if", new Rule("member", "refusal", new Rule("is", "null")), new Rule("member", "features", new Rule("rows", "name")), new Rule("member", "features", new Rule("max_items", 0m))),
     ]);
 
     public static readonly Table Checked = new Table(new Dictionary<string, Field>
@@ -1115,5 +1142,11 @@ internal static class Frames
     {
         ["interactive"] = CommandsDone,
         ["configured_run"] = RunCommandsDone,
+    };
+
+    public static readonly IReadOnlyDictionary<string, Table> InstallerByProvider = new Dictionary<string, Table>
+    {
+        ["codex"] = InstallerCodex,
+        ["claude"] = InstallerClaude,
     };
 }

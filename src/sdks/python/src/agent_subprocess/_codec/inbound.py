@@ -8,7 +8,7 @@ from typing import Any
 
 from .. import _protocol_tables
 from .._models import AppToolEvent, Provider, RateLimitWindow, ReportSpec, RunEvent, TaskReport
-from .._protocol_tables import MAX_REPORT_STRING_BYTES
+from .._protocol_tables import MAX_REPORT_STRING_BYTES, USAGE_WINDOW_MINUTES
 from .errors import _bad_frame
 from .frame_reader import _TABLES, _validate, parse_frame
 from .providers import _inventory
@@ -239,7 +239,7 @@ class InboundFrames:
     def _usage_readings(self, result: dict) -> tuple[RateLimitWindow, ...]:
         readings = tuple(_rate_limit(item) for item in result.get("usage_readings", ()))
         kinds = tuple(item.kind for item in readings)
-        durations = {"session": 300, "weekly": 10_080}
+        durations = USAGE_WINDOW_MINUTES
         if kinds != tuple(kind for kind in durations if kind in kinds) or any(
             item.kind not in self._thresholds or item.window_minutes != durations[item.kind]
             or item.resets_at is None for item in readings

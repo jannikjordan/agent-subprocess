@@ -76,6 +76,8 @@ NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "guar
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
+PROTECTED_KINDS = frozenset({"command_result", "session", "turn_finished"})
+IDENTITY_KINDS = frozenset({"session"})
 APPROVAL_DECISIONS = {
     "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
     "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
@@ -143,6 +145,22 @@ MAX_REPORT_STRING_BYTES = 1024
 MAX_CONTENT_BYTES = 262144
 MAX_NOTICE_MESSAGE_BYTES = 4096
 MAX_QUESTION_TOOLS = 1024
+MAX_PROMPT_BYTES = 1048576
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 1048576
+MAX_IMAGE_BASE64_BYTES = 1572864
+MAX_TAGS = 16
+MAX_TAG_KEY_BYTES = 64
+MAX_TAG_VALUE_BYTES = 256
+MAX_TAGS_BYTES = 2048
+MAX_EXACT_JSON_CONTAINERS = 32
+MAX_EXACT_JSON_VALUES = 65536
+MAX_EXACT_JSON_NUMBER_BYTES = 64
+MAX_EXACT_JSON_DIGITS = 34
+MAX_EXACT_JSON_EXPONENT = 999
+MAX_EXACT_JSON_LEAST_MAGNITUDE = 308
+MAX_EXACT_JSON_MOST_MAGNITUDE = 18
+USAGE_WINDOW_MINUTES = {'session': 300, 'weekly': 10080}
 OPT_IN_EVENT_KINDS = {'report': 'reports', 'usage': 'run_usage', 'tool_inventory': 'tool_inventory', 'app_tool': 'app_tools'}
 OPT_IN_EVENT_MEMBERS = {'report': 'reports', 'usage_summary': 'run_usage', 'tool_inventory': 'tool_inventory', 'app_tool': 'app_tools'}
 OPT_IN_ERROR_CODES = {'model_catalog_unavailable': 'model_selector', 'unknown_model_family': 'model_selector', 'model_family_unverifiable': 'model_selector', 'model_effort_unsupported': 'model_selector', 'model_selection_mismatch': 'model_selector', 'output_invalid': 'output_schema', 'session_not_found': 'resume_session_id', 'session_busy': 'resume_session_id', 'limit_turns': 'max_turns', 'usage_headroom': 'max_used_percent', 'usage_unavailable': 'max_used_percent', 'usage_probe_failed': 'max_used_percent', 'unsupported_input': 'images', 'image_validation_failed': 'images', 'image_cleanup_failed': 'images', 'image_generation_failed': 'artifact_dir'}
@@ -166,11 +184,11 @@ AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
+INVENTORY_OPERATION_FACTS = (('auth', 'install_cli'), ('auth', 'gui_sign_in'))
+PUBLIC_AUTH_REASONS = ('cli_too_old',)
 AUTH_SIGN_IN_KINDS = {'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
-INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})
-INSTALL_REMEDIES = frozenset({'manual_install', 'update_override', 'use_verified_executable'})
 APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'qualified_reasons': {'codex': ['file-change scope qualification incomplete'], 'claude': ['file-tool scope qualification incomplete']}, 'unavailable_configured': 'auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
 POLICY_EVIDENCE = (('interactive', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))
 POLICY_DISABLED = {}

@@ -16,7 +16,7 @@ from _policy_cells import load_generator
 load_generator()  # puts the writers on the import path
 
 from protocol_writers.model import (FORBIDDEN, Check, EveryMember, Items, Payload,  # noqa: E402
-                                    Table)
+                                    Positions, Table)
 
 _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 MAX_PROMPT_BYTES = 1_048_576
@@ -80,6 +80,11 @@ def equal(first: object, second: object) -> bool:
 
 def _distinct(items: list) -> bool:
     return all(not equal(item, other) for index, item in enumerate(items) for other in items[:index])
+
+
+def _rows(rows: list, member: str) -> bool:
+    """At least one object, no two with an equal `member`."""
+    return bool(rows) and _distinct([row[member] for row in rows])
 
 
 def _text(value: object, least: int, most: int, pattern: str | None = None) -> bool:
@@ -184,8 +189,13 @@ class Description:
         match self.resolve(inner):
             case Table() as table:
                 return self.table(table, value)
+            case Items(each=Positions() as each):
+                return all(self.inner(each, item) for item in value)
             case Items(each=each) if each is not None:
                 return all(self.table(each, item) for item in value)
+            case Positions(fields=fields):
+                return (isinstance(value, list) and len(value) == len(fields)
+                        and all(map(self.field, fields, value)))
             case EveryMember(field=field):
                 return all(self.field(field, item) for item in value.values())
             case Payload() as payload:
@@ -254,6 +264,15 @@ class Description:
                 return not isinstance(value, dict) or len(value) <= args[0]
             case "names":
                 return not isinstance(value, dict) or all(self.holds(args[0], name) for name in value)
+            case "rows":
+                return not isinstance(value, list) or _rows(value, args[0])
+            case "distinct_at":
+                return _distinct([item[args[1]] for item in value[args[0]]])
+            case "indexes":
+                return all(number < len(value[args[2]]) for item in value[args[0]] for number in item[args[1]])
+            case "picked_rows":
+                return all(_rows([value[args[2]][number] for number in item[args[1]]], args[3])
+                           for item in value[args[0]])
             case "matches":
                 return self.field(args[0], value)
         raise ValueError(f"no reader rule for {rule.kind}")

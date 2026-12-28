@@ -251,7 +251,7 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
 
 _SCALAR = Field(lambda value: True)  # an array item, checked by its array
 _HELLO, _EVENT, _WINDOW = frames.HELLO, frames.EVENT, frames.WINDOW
-_PROVIDER_INFO, _STATUS_ROW, _KEY_VALUES = frames.PROVIDER_INFO, frames.STATUS_ROW, frames.STATUS_KEY_VALUES
+_PROVIDER_INFO, _STATUS_ROW = frames.PROVIDER_INFO, frames.STATUS_ROW
 # The tables of each operation, by frame type. `finished` differs by operation;
 # `truncated` belongs to runs only, so an inventory skips it like any unknown member.
 _TABLES = {

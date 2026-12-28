@@ -8,9 +8,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MAX_IMAGE_BYTES = 1_048_576
-MAX_IMAGE_COUNT = 4
-MAX_IMAGE_BASE64_BYTES = 1_572_864
+from ._protocol_tables import MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES
+
 
 
 def _copy(data: object) -> bytes:
@@ -158,10 +157,10 @@ def snapshot_images(images) -> tuple[ImageInput, ...]:
     result = []
     encoded = 0
     try:
-        if hasattr(images, "__len__") and len(images) > MAX_IMAGE_COUNT:
+        if hasattr(images, "__len__") and len(images) > MAX_IMAGES:
             raise ValueError("Attach at most four images.")
         for index, image in enumerate(images):
-            if index >= MAX_IMAGE_COUNT:
+            if index >= MAX_IMAGES:
                 raise ValueError("Attach at most four images.")
             data = image.data if type(image) is ImageInput else None
             if type(data) is not bytes or not 0 < len(data) <= MAX_IMAGE_BYTES:

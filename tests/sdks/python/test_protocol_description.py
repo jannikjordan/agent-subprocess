@@ -20,10 +20,11 @@ from _description_frames import (SCHEMA_OF_TYPE, Changes, _below, _expand, _sche
 from _policy_cells import load_generator
 
 generator = load_generator()
-from protocol_writers.model import FORBIDDEN, EveryMember, Items, Payload, Table, Variants  # noqa: E402
+from protocol_writers.model import (FORBIDDEN, EveryMember, Items, Payload, Positions, Table,  # noqa: E402
+                                    Variants)
 
-# Members whose nested document the description does not hold: it has its own reader.
-OPAQUE = {"operation_facts_v1", "status_answers", "feature_checks"}
+# Members whose nested document the description does not hold: a reader hands it back unread.
+OPAQUE = {"operation_facts_v1", "feature_checks"}
 # By the frame type, the variants that read its `data` by its `kind`.
 DATA_OF_TYPE = {"session_event": "SESSION_DATA", "auth_event": "AUTH_DATA"}
 
@@ -239,9 +240,15 @@ class ProtocolDescriptionTest(unittest.TestCase):
         self.assertEqual((tables["STATUS_ROW"].closed, tables["STATUS_ROW"].rules), (rows.closed, rows.rules))
         self.assertEqual(tables["WINDOW"].members, tables["PROVIDER_INFO"].members["limits"].inner.each.members)
         query = _schema("status")["$defs"]["status_answers"]["properties"]["queries"]["items"]["prefixItems"][0]
-        for values, node in zip(tables["STATUS_KEY_VALUES"].rows, query["prefixItems"], strict=True):
+        answers = tables["PROVIDER_INFO"].members["status_answers"].inner.shape
+        key = answers.members["queries"].inner.each.fields[0].inner
+        for field, node in zip(key.fields, query["prefixItems"], strict=True):
             enum = [value for _, each in _expand("status", node) for value in each.get("enum", [])]
-            self.assertEqual(list(values), [value for value in enum if value is not None])
+            listed = [value for value in enum if value is not None]
+            stated = field.check.args[0]
+            self.assertEqual(stated.kind, "is_bool" if listed == [True, False] else "one_of")
+            if stated.kind == "one_of":
+                self.assertEqual(list(stated.args), listed)
 
     def test_the_reader_reads_raw_json(self):
         hello = '{"type":"hello","protocol":%s,"core_version":"1.2.3"}'
@@ -310,7 +317,10 @@ def member_differences(description: Description) -> list:
             case Table() as table:
                 walk(table, nodes, place)
             case Items(each=each) if each is not None:
-                walk(description.resolve(each), _below(nodes, 0), f"{place}.*")
+                inside(each, _below(nodes, 0), f"{place}.*")
+            case Positions(fields=fields):
+                for index, field in enumerate(fields):
+                    inside(field.inner, _below(nodes, index), f"{place}.{index}")
             case EveryMember(field=field):
                 inside(field.inner, _below(nodes, "any"), f"{place}.*")
             case Payload(shape=shape) if shape is not None:

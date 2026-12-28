@@ -175,6 +175,91 @@ class ProtocolTablesTest(unittest.TestCase):
         for key, value in node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ():
             yield from self.nodes(value, (*path, key))
 
+    def test_the_inventory_rules_an_sdk_applies_are_described(self):
+        description = Description(generator.describe_frames())
+        setup = "https://developers.openai.com/codex/cli/"
+        offered = {"reason": None, "source": "https://chatgpt.com/codex/install.sh", "setup_url": setup, "remedy": None}
+        for facts, admitted in (
+            (offered, True),
+            ({**offered, "reason": "unsafe_home", "source": None}, True),
+            ({**offered, "source": None}, False),  # nothing to offer and no reason why
+            ({**offered, "source": "https://claude.ai/install.sh"}, False),  # another provider's
+        ):
+            with self.subTest(facts=facts):
+                self.assertIs(description.table("INSTALLER_CODEX", facts), admitted)
+        self.assertEqual(_protocol_tables.INVENTORY_OPERATION_FACTS,
+                         (("auth", "install_cli"), ("auth", "gui_sign_in")))
+        self.assertEqual(_protocol_tables.PUBLIC_AUTH_REASONS, ("cli_too_old",))
+
+    def described(self, stem: str, change):
+        """The frame description of the schemas, with `change` applied to a copy of one."""
+        schema = deepcopy(generator.load(stem))
+        change(schema)
+        load = generator.load
+        with patch.object(generator, "load", lambda other: schema if other == stem else load(other)):
+            return generator.describe_frames()
+
+    def test_no_constraint_of_a_frame_is_dropped(self):
+        branch = lambda schema: schema["oneOf"][0]
+        payload = ("$defs", "provider_info", "properties", "operation_facts_v1")
+        cases = (
+            ("finished", lambda schema: schema.update(required=["type"])),
+            ("session-command", lambda schema: schema.update(**{"not": {"required": ["x"]}})),
+            ("session-command", lambda schema: branch(schema)["required"].append("undeclared")),
+            ("commands-done", lambda schema: schema["required"].append("undeclared")),
+            ("common", lambda schema: self.node_at(schema, payload).update(allOf=[{"required": ["auth"]}])),
+        )
+        for stem, change in cases:
+            with self.subTest(stem=stem), self.assertRaises(ValueError):
+                self.described(stem, change)
+
+    def test_a_condition_in_the_data_of_a_session_event_stays_a_rule(self):
+        only_kind = {"if": {"properties": {"kind": {"const": "session"}}},
+                     "then": {"properties": {"data": {"$ref": "common.schema.json#/$defs/wire_id"}}}}
+        tables = self.described("session-event", lambda schema: schema["$defs"]["session"].update(allOf=[only_kind]))
+        self.assertEqual([rule.kind for rule in tables["SESSION_DATA"].tables["session"].rules], ["if"])
+
+    def test_the_excluded_errors_of_an_inventory_entry_come_from_the_schema(self):
+        def change(schema):
+            excluded = schema["$defs"]["provider_info"]["properties"]["error"]["not"]
+            excluded["anyOf"].append({"required": ["message"]})
+
+        description = Description(self.described("common", change))
+        entry = {"provider": "codex", "executable": None, "version": None, "compatible": False,
+                 "auth_status": "unknown", "plan": None, "limits": [], "usage_status": "not_requested",
+                 "error": {"code": "cli_missing", "message": "m"}}
+        self.assertFalse(description.table("PROVIDER_INFO", entry))
+        self.assertTrue(Description(generator.describe_frames()).table("PROVIDER_INFO", entry))
+
+    def test_every_hand_checked_limit_comes_from_the_schema(self):
+        common = generator.load("common")
+        limits = common["x-limits"]
+        images = generator.load("run")["properties"]["images"]
+        self.assertEqual(images["maxItems"], limits["images"])
+        self.assertEqual(images["items"]["properties"]["data"]["maxLength"], (limits["image_bytes"] + 2) // 3 * 4)
+        changed = deepcopy(common)
+        changed["x-limits"] = {name: value + 1 for name, value in limits.items()}
+        changed["x-usage-window-minutes"] = {"session": 1, "weekly": 2}
+        load = generator.load
+        with patch.object(generator, "load", lambda stem: changed if stem == "common" else load(stem)):
+            python, core = generator.render_python(generator.tables()), generator.RENDERERS["rust_limits"](generator.tables())
+        self.assertIn(f"MAX_TAGS_BYTES = {limits['tags_bytes'] + 1}", python)
+        self.assertIn("USAGE_WINDOW_MINUTES = {'session': 1, 'weekly': 2}", python)
+        self.assertIn(f"const IMAGES: usize = {limits['images'] + 1};", core)
+        self.assertIn("const WEEKLY_WINDOW_MINUTES: u32 = 2;", core)
+
+    def test_the_kinds_a_queue_keeps_and_the_literal_model_come_from_the_schemas(self):
+        self.assertEqual(_protocol_tables.IDENTITY_KINDS, {"session"})
+        self.assertLess(_protocol_tables.IDENTITY_KINDS, _protocol_tables.PROTECTED_KINDS)
+        tables = generator.RENDERERS["csharp_tables"](generator.tables())
+        self.assertIn('public const string Feature = "settings_check";', tables)
+        common = deepcopy(generator.load("common"))
+        common["x-literal-model"]["feature"] = "unknown"
+        load = generator.load
+        with patch.object(generator, "load", lambda stem: common if stem == "common" else load(stem)), \
+                self.assertRaises(ValueError):
+            generator.RENDERERS["csharp_tables"](generator.tables())
+
     def node_at(self, schema, path):
         for key in path:
             schema = schema[key]

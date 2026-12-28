@@ -7,9 +7,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from ._image_input import ImageInput, snapshot_images
-from ._protocol_tables import STATUS_OF_CODE
+from ._protocol_tables import MAX_PROMPT_BYTES, STATUS_OF_CODE
 
-MAX_PROMPT_BYTES = 1_048_576
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
