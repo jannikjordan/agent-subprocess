@@ -158,7 +158,8 @@ async fn probe_base(
                 .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
         }
         // Restricted runs resolve short names too, without the configured route.
-        info.model_aliases = provider == Provider::Codex;
+        info.model_aliases =
+            provider == Provider::Codex && (configured.is_none() || outcome.is_ok());
         routes.checks.insert("user_cli/ephemeral".into(), json!(configured));
         Ok(json!({"route_checks": std::mem::take(&mut routes.checks)}))
     }

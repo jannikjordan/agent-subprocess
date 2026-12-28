@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from agent_subprocess import (
+    AgentUpdate,
+    AgentsFinished,
     AnswerDelta,
     AnswerSnapshot,
     ApprovalRequest,
@@ -26,6 +28,7 @@ from agent_subprocess import (
     SessionEvent,
     SessionFinished,
     SessionRequest,
+    SubAgents,
     SessionState,
     TitleChanged,
     ToolCall,
@@ -146,7 +149,8 @@ def accepted(receipt: CommandResult) -> bool:
 
 def show_approval(request: ApprovalRequest) -> None:
     """Render the authoritative preview as structured data."""
-    show(f"[Approval] {request.approval_kind}")
+    asker = " (sub-agent)" if request.agent_id else ""
+    show(f"[Approval] {request.approval_kind}{asker}")
     show(json.dumps(request.action, indent=2))
 
 
@@ -165,14 +169,63 @@ def ask_approval(
     return stdin.prompt(f"Type accept to approve, or press Enter to {refusal}. ")
 
 
+class AgentPanels:
+    """One panel per task of a sub-agent: its text and tools never join the answer."""
+
+    def __init__(self) -> None:
+        self.titles: dict[str, str] = {}
+        self.text: dict[tuple[str, int], str] = {}
+        self.streamed: dict[tuple[str, int], str] = {}
+
+    def event(self, event: SessionEvent) -> bool:
+        """Take an event of a sub-agent. False for one of the main agent."""
+        if isinstance(event, AgentsFinished):
+            show("\n[Agents] finished" if event.complete else "\n[Agents] finished, a follow-up is missing")
+        elif isinstance(event, AgentUpdate):
+            self._update(event)
+        elif isinstance(event, ApprovalRequest) or getattr(event, "agent_id", None) is None:
+            return False
+        else:
+            self._collect(event)
+        return True
+
+    def title(self, agent_id: str) -> str:
+        """The heading of an agent's panel, numbered in the order they appear."""
+        return self.titles.setdefault(agent_id, f"Agent {len(self.titles) + 1}")
+
+    def _update(self, event: AgentUpdate) -> None:
+        key = (event.agent_id, event.execution)
+        if event.state == "running":
+            show(f"\n[{self.title(event.agent_id)}] running: {event.name or 'task'}")
+            return
+        show(f"\n[{self.title(event.agent_id)}] {event.state}")
+        self.streamed.pop(key, None)
+        text = self.text.pop(key, "") or event.result
+        if text:
+            show(text)
+
+    def _collect(self, event: SessionEvent) -> None:
+        key = (event.agent_id, event.execution)
+        if isinstance(event, AnswerDelta):
+            self.streamed[key] = self.streamed.get(key, "") + event.text
+        elif isinstance(event, AnswerSnapshot):
+            self.streamed.pop(key, None)
+            self.text[key] = self.text.get(key, "") + event.text
+        elif isinstance(event, ToolCall):
+            show(f"\n[{self.title(event.agent_id)}] {event.status} {event.tool}")
+
+
 class Display:
     """Render updates and reconcile the streamed answer with each snapshot."""
 
     def __init__(self) -> None:
         self.streamed = ""
+        self.agents = AgentPanels()
 
     def event(self, event: SessionEvent) -> None:
         """Print updates that are useful in the console."""
+        if self.agents.event(event):
+            return
         if isinstance(event, SessionState):
             show(f"[Session ID] {event.native_session_id}")
             if event.title is not None:
@@ -315,6 +368,7 @@ def run(args: argparse.Namespace, cwd: Path, client: Client) -> int:
         workspace_trusted=True,
         resume_session_id=args.resume,
         title=args.title,
+        sub_agents=SubAgents(),
     )
     return asyncio.run(chat(client, request))
 

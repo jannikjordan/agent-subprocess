@@ -75,7 +75,8 @@
         "native_tools": {"$ref": "#/$defs/setting", "default": {"$tuple": []}},
         "app_tools": {"$ref": "#/$defs/setting", "default": null},
         "system_prompt": {"$ref": "#/$defs/setting", "default": null},
-        "model_literal": {"$ref": "#/$defs/setting", "default": false}
+        "model_literal": {"$ref": "#/$defs/setting", "default": false},
+        "sub_agents": {"$ref": "#/$defs/setting", "default": null}
       }
     },
     "setting": {

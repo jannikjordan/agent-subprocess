@@ -85,6 +85,7 @@ ENUMS = (
     ("SDK_NOTICE_REASONS", "common", "/$defs/sdk_notice_reason"),
     ("COMMAND_OUTCOMES", "session-event", "/$defs/command_result/properties/outcome"),
     ("TURN_OUTCOMES", "session-event", "/$defs/turn_finished/properties/outcome"),
+    ("AGENT_STATES", "session-event", "/$defs/agent_update/properties/state"),
 )
 
 

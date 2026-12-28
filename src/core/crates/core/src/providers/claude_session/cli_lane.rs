@@ -114,6 +114,8 @@ impl Connection<'_> {
         let Lane::Cli(cli) = std::mem::take(&mut self.turns.lane) else {
             return Ok(());
         };
+        let run = result.and_then(|result| result["origin"]["runId"].as_str());
+        let ran = run.and_then(|run| self.events.ledger(|ledger| ledger.execution_by_run(run)));
         // What waits for a record of this turn is decided while it is open.
         self.events
             .ledger(|ledger| ledger.turn_ending(cli.turn, Instant::now()));
@@ -132,7 +134,7 @@ impl Connection<'_> {
             }
         }
         self.events
-            .send(ProviderEvent::CliFinished(cli.turn, outcome, cause))
+            .send(ProviderEvent::CliFinished(cli.turn, outcome, cause, ran))
             .await?;
         self.turns.inherit(cli, cause);
         Ok(())
@@ -146,6 +148,6 @@ impl Connection<'_> {
         let mut text_prefix = session_events::TextPrefix::default();
         text_prefix.append(text);
         let data = json!({"text":text_prefix.text, "truncated":text_prefix.truncated});
-        session_events::emit(self.events, turn, "answer_snapshot", data).await
+        Ok(session_events::emit(self.events, turn, "answer_snapshot", data).await?)
     }
 }

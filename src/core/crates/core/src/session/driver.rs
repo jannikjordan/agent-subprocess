@@ -16,6 +16,8 @@ pub(super) struct Turn {
     pub(super) next_mode: Option<&'static str>,
     /// On a turn of the CLI's own: the user turn that caused it.
     pub(super) follows: Option<u64>,
+    /// And the execution it answers for, by agent and number.
+    pub(super) ran: Option<(String, u64)>,
 }
 
 impl Turn {
@@ -30,6 +32,7 @@ impl Turn {
             usage_summary: None,
             next_mode: None,
             follows: None,
+            ran: None,
         }
     }
 }
@@ -71,6 +74,7 @@ pub(super) struct Session<'a> {
     pub(super) turn: Option<Turn>,
     /// Turns of the CLI's own whose end is not out yet, the oldest first.
     pub(super) cli: VecDeque<Turn>,
+    pub(super) trees: super::trees::Trees,
     pub(super) turn_count: u64,
     pub(super) interrupt: Option<Interrupt>,
     /// Whether a sub-agent ran at the last read under the gate.
@@ -131,6 +135,7 @@ impl<'a> Session<'a> {
             mode_changes_after: None,
             turn: None,
             cli: VecDeque::new(),
+            trees: super::trees::Trees::new(request.sub_agents.limits()),
             turn_count: 0,
             interrupt: None,
             agents_running: false,
@@ -200,7 +205,7 @@ impl<'a> Session<'a> {
                 .iter()
                 .filter(|pending| !pending.in_flight && pending.terminal.is_none())
                 .filter_map(|pending| pending.deadline)
-                .min();
+                .chain(self.trees.deadline()).min();
             let credit = self
                 .request
                 .approval_policy
@@ -446,7 +451,7 @@ impl<'a> Session<'a> {
         {
             state.stop_grants(turn.id);
         }
-        let outcome = outcome.and(self.finish_turn());
+        let outcome = outcome.and(self.finish_turn()).and(self.settle_trees());
         if outcome.is_err() && !self.closing {
             return outcome;
         }

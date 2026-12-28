@@ -14,6 +14,7 @@ use crate::providers::{Provider, is_session_id, validate_model_effort};
 use crate::rules::evidence;
 use crate::rules::refusal::{RaiseAs, Refusal};
 use crate::rules::run_rules::{self, table};
+use crate::rules::sub_agents::{self, SubAgents};
 use crate::screening::user_cli;
 use crate::session::approval;
 use crate::system::platform::Platform;
@@ -31,6 +32,12 @@ pub(crate) fn check_open_session(provider: Provider, frame: &Map<String, Value>)
     let mut chat = Selection::of_open_session(provider.name(), frame);
     chat.policy_fixture = approval::policy_fixture(frame);
     check_chat(&chat)
+}
+
+/// The `sub_agents` setting of an `open_session` frame. None for a value it
+/// does not take.
+pub(crate) fn sub_agents(provider: Provider, frame: &Map<String, Value>) -> Option<SubAgents> {
+    SubAgents::read(Selection::of_open_session(provider.name(), frame).get("sub_agents"))
 }
 
 fn refused(chat: &Selection) -> Result<(), Refusal> {
@@ -51,6 +58,13 @@ fn app_only(chat: &Selection) -> bool {
 
 /// The app profile's shape, or the consent of a `user_cli` chat.
 fn launch(chat: &Selection) -> Checked {
+    let wanted = chat.get("sub_agents");
+    if SubAgents::read(wanted).is_none() {
+        return Err(invalid(sub_agents::INVALID));
+    }
+    if app_only(chat) && !wanted.is_null() {
+        return Err(Failure::unsupported(sub_agents::APP_ONLY));
+    }
     if !app_only(chat) {
         app_tools::outside_profile(chat)?;
         if chat.get("permissions").eq_text("user_cli")

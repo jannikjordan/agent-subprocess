@@ -77,6 +77,7 @@ impl Adapter for AppSession {
         let settings = Settings {
             child_requests: crate::session::authority::ChildRequests::AsBefore,
             provider_turns: false,
+            sub_agents: Default::default(),
             configured: None,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),

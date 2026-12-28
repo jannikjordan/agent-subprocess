@@ -3,8 +3,8 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt"],
-  "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected"},
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents"],
+  "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected", "sub_agents": "selected"},
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-limits": {"outbound_frame_bytes": 8388608, "inbound_frame_bytes": 33554432, "schema_bytes": 16384, "structured_output_bytes": 1048576, "report_spec_bytes": 65536, "report_bytes": 16384, "report_string_bytes": 1024, "content_bytes": 262144, "notice_message_bytes": 4096, "question_tools": 1024},
   "x-status-of-code": {"timeout": "timed_out", "cancelled": "cancelled"},
@@ -95,7 +95,8 @@
         "cancelled",
         "core_error",
         "session_not_found",
-        "session_busy"
+        "session_busy",
+        "agent_limit"
       ]
     },
     "native_tools": {

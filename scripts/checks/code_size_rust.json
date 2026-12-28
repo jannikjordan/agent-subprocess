@@ -1,6 +1,6 @@
 {
   "files": {
-    "src/core/crates/core/src/session/authority.rs": [1090]
+    "src/core/crates/core/src/session/authority.rs": [951]
   },
   "functions": {
     "actions": [216],
@@ -14,7 +14,7 @@
     "provider_event": [186],
     "run": [122],
     "run_auth_command": [145],
-    "run_open": [144],
+    "run_open": [140],
     "serve": [220],
     "spawn": [153, 119],
     "start": [107]

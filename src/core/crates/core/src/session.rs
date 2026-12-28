@@ -15,6 +15,8 @@ mod request;
 #[cfg(debug_assertions)]
 mod scripted;
 pub(crate) mod transport;
+mod tree_events;
+mod trees;
 mod turns;
 
 use commands::write_command_result;
@@ -268,11 +270,7 @@ async fn run_open(
             let gate = Arc::new(Mutex::new(ProviderState {
                 policy: request.approval_policy.clone(),
                 provider: Some(id.provider),
-                ledger: authority::Ledger::new(
-                    id.provider,
-                    request.child_requests,
-                    request.approval_policy.is_some(),
-                ),
+                ledger: authority::Ledger::for_session(id.provider, &request),
                 ..ProviderState::default()
             }));
             let mut transport = adapter.start(
@@ -684,6 +682,7 @@ mod tests {
             policy_decision,
             child_requests: authority::ChildRequests::Detached,
             provider_turns: false,
+            sub_agents: Default::default(),
             app_tools,
             idle: None,
         };
@@ -944,6 +943,57 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_being_written_outlives_the_end_of_its_execution() {
+        with_turn(|mut session, mut controls, provider, mut events, _| {
+            runtime().block_on(async {
+                let (_, close) = watch::channel(None);
+                let mut native = request("native");
+                native.key.owner = Some(approval::Owner {
+                    agent_id: "a1".into(),
+                    execution: Some(1),
+                    detached: true,
+                });
+                provider.send(ProviderEvent::Approval(native)).await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let card = session.writer.take_session_event().unwrap();
+                session
+                    .approval_reply(
+                        Command { id: "reply".into(), result: session.writer.reserve_command_slot() },
+                        json!({"request_id":card["data"]["request_id"],"decision":"allow"})
+                            .as_object()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let Control::Approval(dispatch) = controls.try_recv().unwrap() else {
+                    panic!("expected reply")
+                };
+                let written = std::cell::Cell::new(false);
+                let mut writing = Box::pin(provider.dispatch_when_written(dispatch, |_, step| {
+                    match step {
+                        ApprovalWrite::Complete { .. } if !written.get() => Poll::Pending,
+                        _ => Poll::Ready(Ok(())),
+                    }
+                }));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(writing.as_mut().poll(&mut cx).is_pending());
+                // An interrupt, then the end of the execution.
+                session.deny("turn_ended", |_| true);
+                session.retire_cards(&json!({"agent_id":"a1","execution":1}));
+                assert!(session.writer.take_session_event().is_none());
+                written.set(true);
+                writing.await.unwrap();
+                session.pump(&mut events, &close, false).unwrap();
+                let receipt = session.writer.take_session_event().unwrap();
+                assert_eq!(receipt["data"]["outcome"], "accepted");
+                let resolution = session.writer.take_session_event().unwrap();
+                assert_eq!(resolution["data"]["reason"], "answered");
+                assert_eq!(resolution["data"]["decision"], "allow");
+            });
+        });
+    }
+
+    #[test]
     fn title_saturation_rejects_before_native_dispatch() {
         with_turn(|mut session, mut controls, _, _, _| {
             session.turn = None;
@@ -1151,6 +1201,7 @@ mod tests {
         }));
         native.key.owner = detached.map(|detached| approval::Owner {
             agent_id: "child".into(),
+            execution: None,
             detached,
         });
         approval::qualify_test(&mut native);
@@ -1274,6 +1325,7 @@ mod tests {
             let mut native = request("native");
             native.key.owner = Some(approval::Owner {
                 agent_id: "child".into(),
+                execution: None,
                 detached: true,
             });
             state.end_authority(&native.key);
@@ -1316,6 +1368,7 @@ mod tests {
         let mut native = request("native");
         native.key.owner = sub_agent.then(|| approval::Owner {
             agent_id: "child".into(),
+            execution: None,
             detached: false,
         });
         if kind == "command" {

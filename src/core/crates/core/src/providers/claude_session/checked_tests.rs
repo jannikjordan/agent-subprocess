@@ -17,6 +17,7 @@ pub(super) fn chat() -> Settings {
         configured: None,
         child_requests: ChildRequests::AsBefore,
         provider_turns: true,
+        sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection { model: None, effort: None },
         environment: vec![],

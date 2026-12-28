@@ -66,3 +66,17 @@ async fn a_late_result_counts_under_its_calls_own_prompt_only() {
     }
     assert!(received.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn a_result_that_names_its_calls_message_ends_a_call_of_this_turn() {
+    let (events, mut received) = ProviderEvents::for_test();
+    let mut output = Events::default();
+    let checked = |frame| Checked::of(frame, Some("s"), &Default::default(), false).unwrap();
+    let block = json!({"id":"c", "name":"Read"});
+    output.start_call(&events, (1, "first"), None, "c", &block).await.unwrap();
+    received.try_recv().unwrap();
+    let result = json!({"type":"user", "uuid":"r", "session_id":"s", "user_message_uuid":"first",
+        "message":{"content":[{"type":"tool_result", "tool_use_id":"c", "content":"done"}]}});
+    output.receive(&events, 2, "second", &checked(result), true).await.unwrap();
+    assert!(received.try_recv().is_ok(), "the call ends");
+}

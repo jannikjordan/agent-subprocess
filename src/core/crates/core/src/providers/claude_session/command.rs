@@ -1,6 +1,7 @@
 //! The visible command line of a session and what it requires.
 
 use super::*;
+use crate::rules::sub_agents::SubAgents;
 
 const AUTO_REVIEW: &str = "auto_review";
 
@@ -31,6 +32,22 @@ pub(super) fn check_mode(requested: &str, effective: &Value) -> Result<()> {
 pub(crate) fn supported(provider: Provider) -> bool {
     provider == Provider::Claude
         && crate::rules::evidence::supports(provider, crate::rules::evidence::INTERACTIVE)
+}
+
+/// The options and environment the `sub_agents` setting adds. The CLI's own
+/// limits hold back what it can; its workflows escape them, so they are off.
+pub(super) fn sub_agent_launch(sub_agents: SubAgents) -> (Vec<&'static str>, Vec<(&'static str, u64)>) {
+    match sub_agents {
+        SubAgents::Native => (Vec::new(), Vec::new()),
+        SubAgents::Off => (vec!["--disallowedTools", "Agent,Workflow"], Vec::new()),
+        SubAgents::On(limits) => (
+            vec!["--forward-subagent-text", "--disallowedTools", "Workflow"],
+            vec![
+                ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", limits.max_active),
+                ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", limits.max_depth),
+            ],
+        ),
+    }
 }
 
 /// Visible options for open and reopen, shared by inventory and launch.

@@ -122,7 +122,7 @@ class RunFrameShapeTest(unittest.TestCase):
         rows = (
             ("defaults", {}, {}),
             ("str subclasses", {"provider": S("codex"), "cwd": S(WORK), "model": S("gpt-5-codex")},
-             {"model": "gpt-5-codex"}),
+             {"model": "gpt-5-codex", "model_literal": False}),
             ("Path cwd", {"cwd": Path(WORK)}, {}),
             ("PathLike cwd", {"cwd": P(S(WORK))}, {}),
             ("executable str", {"executable": CLI}, {"executable": [CLI]}),

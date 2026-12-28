@@ -172,6 +172,19 @@ class SidebarTest(unittest.TestCase):
         )
         self.assertIn({"method": "thread/read"}, self.records())
 
+    def test_a_sub_agent_gets_its_own_panel(self) -> None:
+        done = subprocess.run(
+            self.command(scenario="agents"),
+            cwd=self.scratch, env=self.env, input="Suggest a change\n\n/quit\n",
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = [line for line in done.stdout.splitlines() if line]
+        start = lines.index("[Agent 1] running: reader")
+        self.assertEqual(lines[start + 1:start + 3], ["[Agent 1] completed", "The notes file does not exist yet."])
+        self.assertEqual(done.stdout.count("The notes file does not exist yet."), 1)
+        self.assertIn("[Agents] finished", lines)
+
     def test_withdrawal_invalidates_the_pending_input(self) -> None:
         with self.piped_chat("withdraw") as process:
             process.stdin.write("Suggest a change\n")

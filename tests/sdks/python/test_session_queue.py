@@ -162,6 +162,27 @@ class SessionQueueTest(unittest.TestCase):
         self.assertEqual(notice["data"], {"reason": "stream_truncated"})
         self.assertIsNone(queue.pop())
 
+    def test_truncation_stops_one_execution_and_leaves_the_answer_alone(self):
+        queue = SessionQueue("s1", "claude", frames=2, reserve_bytes=2)
+
+        def child(kind, execution, state=None):
+            event = _event(kind)
+            event["data"] = {"agent_id": "a", "execution": execution, **({"state": state} if state else {})}
+            return event
+
+        answer, ended = _event("answer_delta"), child("agent_update", 1, "completed")
+        offers = [child("answer_delta", 1), child("answer_delta", 1), child("answer_delta", 1), ended, answer]
+        for event in offers:
+            self.assertTrue(queue.offer(event, 1))
+        popped = []
+        while (event := queue.pop()) is not None:
+            popped.append(event)
+        notices = [event for event in popped if event["kind"] == "notice"]
+        self.assertEqual([event["data"] for event in notices],
+                         [{"reason": "stream_truncated", "agent_id": "a", "execution": 1}])
+        self.assertIn(answer, popped)
+        self.assertLess(popped.index(ended), popped.index(notices[0]))
+
     def test_arriving_result_settles_before_saturated_queue_backpressure(self):
         def saturated():
             queue = SessionQueue("s1", "codex", frames=1, reserve_bytes=1)

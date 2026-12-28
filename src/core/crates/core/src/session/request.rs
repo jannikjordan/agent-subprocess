@@ -3,6 +3,7 @@
 use super::*;
 use crate::rules::check::chat;
 use crate::rules::run_rules::table;
+use crate::rules::sub_agents::SubAgents;
 
 pub(super) fn invalid() -> Failure {
     Failure::invalid_frame()
@@ -67,6 +68,7 @@ pub(crate) struct OpenSession {
     pub(crate) child_requests: authority::ChildRequests,
     /// The SDK accepts turns the CLI starts by itself.
     pub(crate) provider_turns: bool,
+    pub(crate) sub_agents: SubAgents,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
@@ -186,12 +188,24 @@ impl OpenSession {
                 Some(value) => value.as_bool().ok_or_else(invalid)?,
             },
             app_tools: app_tools.map(Arc::new),
+            sub_agents: sub_agents(provider, &frame)?,
             provider_turns: match frame.get("provider_turns") {
                 None => false,
                 Some(value) => value.as_bool().ok_or_else(invalid)?,
             },
         })
     }
+}
+
+/// The setting, which the check of the chat has judged. It needs the frames
+/// that name a child's approval and the CLI's own turns.
+fn sub_agents(provider: Provider, frame: &Map<String, Value>) -> Result<SubAgents> {
+    let wanted = chat::sub_agents(provider, frame).ok_or_else(invalid)?;
+    let opted = |name| frame.get(name) == Some(&Value::Bool(true));
+    if wanted != SubAgents::Native && !(opted("agent_approvals") && opted("provider_turns")) {
+        return Err(invalid());
+    }
+    Ok(wanted)
 }
 
 /// The approval policy the request may use on this route.

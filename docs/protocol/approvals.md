@@ -78,7 +78,7 @@ authorizes something it could not show.
 - An agent exists once a start record of the main thread or a known agent names it.
 - A request belongs to one execution of its agent. `turn_id` is the user turn that execution serves.
 - A request waits up to 5 s for that record, then is decided with what is known.
-- The end of an execution withdraws its requests: a card ends as `provider_withdrawn`.
+- The end of an execution withdraws its requests: a card ends as `provider_withdrawn`. A card whose answer is already on its way to the CLI ends with that write instead, possibly after the agent's end.
 - A new execution of the same agent replaces the running one. The CLI did not give up the old requests, so the core refuses them: a card ends as `turn_ended`.
 - An ended execution never opens again, and nothing is granted to it.
 - Codex: an execution serves a turn once its root turn spawned the agent or sent it a follow-up. Without that the request is refused with a `notice`.

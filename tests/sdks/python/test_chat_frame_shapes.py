@@ -43,7 +43,7 @@ class ChatFrameShapeTest(unittest.TestCase):
             ("defaults", {}, {}),
             ("str subclasses", {"provider": S("codex"), "cwd": S(WORK), "model": S("gpt-5-codex"),
                                 "effort": S("low"), "approval_mode": S("plan"), "title": S("Synthetic")},
-             {"model": "gpt-5-codex", "effort": "low", "approval_mode": "plan", "title": "Synthetic"}),
+             {"model": "gpt-5-codex", "model_literal": False, "effort": "low", "approval_mode": "plan", "title": "Synthetic"}),
             ("Path cwd", {"cwd": Path(WORK)}, {}),
             ("PathLike cwd", {"cwd": P(S(WORK))}, {}),
             ("launcher", {"executable": [P(CLI), S("--x")]}, {"executable": [CLI, "--x"]}),

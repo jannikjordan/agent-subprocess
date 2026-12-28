@@ -37,6 +37,7 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - A request and its resolution can arrive before or after `TurnFinished`. Answer it with `reply` as usual.
 - An unanswered request makes the sub-agent wait. `approval_timeout_seconds` denies it.
 - `interrupt` stops the running turn and every sub-agent, also between turns. `close` ends the session and its agents.
+- Claude: `/clear` stops the sub-agents of the old session. A new turn waits for the stops. If Claude does not confirm a stop, the chat ends with `provider_error`.
 - ⚠️ Codex: a shell command that was already approved can still finish after `interrupt`, for the main agent too. Whether `close` ends it was not tested.
 - ⚠️ Claude: you stop a turn after a sub-agent has finished, and a later turn resumes that agent. If it then starts its own sub-agent, the library stops both and shows no request.
   - Start a new sub-agent instead of resuming the old one.
@@ -44,6 +45,51 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - Only the main agent can leave plan mode. A sub-agent's request to do so is refused with a notice.
 - A Claude agent without a start record, such as a workflow agent, asks like the main agent, without `agent_id`.
 - When a request ends, what an automatic policy may grant and what a stop covers: [sub-agent requests](../protocol/approvals.md#sub-agent-requests).
+
+#### Watching sub-agents
+
+`SessionRequest.sub_agents` decides what a chat shows of them.
+
+```python
+SessionRequest(..., sub_agents=SubAgents())  # show them
+SessionRequest(..., sub_agents=False)        # switch them off
+```
+
+- With `SubAgents`, their text and tool calls arrive as the usual events with
+  `agent_id` and `execution`. The main answer is what has no `agent_id`, so
+  filter on it before you join text.
+- `AgentUpdate` reports when an agent starts a task and when it ends, with the
+  name, task and result where the CLI gives them. Codex reports no task text.
+- `SubAgents(max_active=3, max_starts=12, max_depth=1)` shows the defaults.
+  `max_active` counts the tasks that run at once, `max_starts` the tasks one
+  turn of yours starts (a resumed agent counts again) and `max_depth` how far
+  below the main agent an agent may be.
+- Over a limit, the whole tree of the session is stopped. Every turn the stop
+  interrupts fails with `agent_limit`.
+- With no turn open, you get one `SessionNotice` with reason `agent_limit`, the
+  agents end as `stopped` and `AgentsFinished.complete` is `False`.
+- A session also keeps places for the ends of 32 tasks and 8 turns with agents
+  at once; past that it stops the same way.
+- `AgentsFinished` follows `TurnFinished` once, only for a turn that had agents.
+- By then every one of its tasks has ended, each with exactly one end, also
+  when the session closes or fails.
+- After a background Claude agent, Claude usually answers in a turn of its own.
+  The tree waits 30 seconds without a running turn for it, at most 5 minutes;
+  then `complete` is `False`.
+- `turn_deadline_seconds` holds until the tree is final, also when only an
+  agent still runs. `idle_close_seconds` counts only while no agent runs.
+- A slow reader loses deltas per agent and task: the `stream_truncated` notice
+  then names `agent_id` and `execution`. Ends are never dropped, and an agent
+  never shortens the main answer.
+- A Codex chat reads each shown agent once. An agent on another model provider
+  than OpenAI ends the chat; a failed read is only a notice.
+- `feature_status(operation="interactive", selected=("sub_agents",))` on a
+  `ProviderInfo` says whether a chat can have this view.
+- `False` switches sub-agents off. If one starts anyway, the turn fails with
+  `unsupported_setting`.
+- `None`, the default, leaves them to the CLI and shows no more than their
+  approval requests.
+- A chat with app tools cannot use `sub_agents`.
 
 ### Turns Claude starts by itself
 

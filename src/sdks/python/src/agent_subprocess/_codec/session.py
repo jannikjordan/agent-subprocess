@@ -1,11 +1,11 @@
 """Private protocol codec for an interactive session."""
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from .. import _protocol_frames as frames, _protocol_tables as tables
-from .._models import Provider, SessionRequest
+from .._models import Provider, SessionRequest, SubAgents
 from .errors import _bad_frame, _bad_request
 from .fields import ByMember, Field, _is_bool, _is_object, _matches
 from .frame_reader import _validate, parse_frame
@@ -93,6 +93,8 @@ def encode_open_session(
         frame["env_passthrough"] = list(request.env_passthrough)
     if request.trust_workspace is not None:
         frame["trust_workspace"] = request.trust_workspace
+    if request.sub_agents is not None:
+        frame["sub_agents"] = _limits(request.sub_agents)
     if request.session == "ephemeral":
         frame["session"] = request.session
     if not _is_bool(request.acknowledge_unrestricted):  # the frame's own constraint
@@ -100,6 +102,14 @@ def encode_open_session(
     if request.acknowledge_unrestricted:  # absent is false; the core judges the mode
         frame["acknowledge_unrestricted"] = request.acknowledge_unrestricted
     return _encode(frame)
+
+
+def _limits(sub_agents: object) -> object:
+    """False, or the limits that are set; the core has judged both."""
+    if not isinstance(sub_agents, SubAgents):
+        return sub_agents
+    limits = {member.name: getattr(sub_agents, member.name) for member in fields(SubAgents)}
+    return {name: limit for name, limit in limits.items() if limit is not None}
 
 
 def offered_decision(data: dict) -> str | None:
@@ -223,14 +233,25 @@ def _validate_event(frame: dict[str, Any]) -> None:
             raise _bad_frame("The core sent an accounting notice without a count.")
         if reason == "unsupported_request" and "method" not in data:
             raise _bad_frame("The core sent an unsupported request notice without a method.")
-        if reason == "guardian_warning" and "message" not in data:
-            raise _bad_frame("The core sent a guardian warning without a message.")
+        if reason in ("guardian_warning", "agent_limit") and "message" not in data:
+            raise _bad_frame("The core sent a warning without a message.")
         if "count" in data:
             data["count"] = int(data["count"])
     elif kind == "usage" and data["usage"] is not None:
         data["usage"] = {key: int(count) for key, count in data["usage"].items()}
     elif kind == "tool_call" and data.get("exit_code") is not None:
         data["exit_code"] = int(data["exit_code"])
+    if data.get("execution") is not None:
+        data["execution"] = int(data["execution"])
+
+
+def _of_sub_agent(kind: str, data: dict[str, Any]) -> bool:
+    """Whether an event carries what only a session that shows sub-agents may get."""
+    if kind in ("agent_update", "agents_finished") or "execution" in data:
+        return True
+    if kind == "notice" and data["reason"] == "agent_limit":
+        return True
+    return "agent_id" in data and not kind.startswith("approval_")
 
 
 def _of_provider_turn(kind: str, data: dict[str, Any]) -> bool:
@@ -246,6 +267,7 @@ class SessionFrames:
 
     def __init__(
         self, session_ref: str, provider: Provider, *, configured_run: bool = False,
+        sub_agents: bool = False,
     ):
         self._identity = session_ref, provider
         self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
@@ -253,6 +275,7 @@ class SessionFrames:
         self._finished = False
         self._agent_approvals = False
         self._provider_turns = False
+        self._sub_agents = sub_agents
         self._sequence = 0
         self.credited = False
         self.barrier: dict[str, Any] | None = None
@@ -296,6 +319,8 @@ class SessionFrames:
             return hello
         if kind == "session_event" and "agent_id" in frame["data"] and not self._agent_approvals:
             raise _bad_frame("The core sent an unsolicited agent ID.")
+        if kind == "session_event" and not self._sub_agents and _of_sub_agent(frame["kind"], frame["data"]):
+            raise _bad_frame("The core sent an unsolicited sub-agent event.")
         if kind == "session_event" and not self._provider_turns and _of_provider_turn(frame["kind"], frame["data"]):
             raise _bad_frame("The core sent an unsolicited provider turn.")
         if (kind == "session_event" and frame["kind"] == "tool_call" and "server" in frame["data"]

@@ -132,7 +132,7 @@ internal static class Frames
         }, Closed: true))),
         ["model_catalog_error"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
         {
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
             ["tool"] = new(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}"), Required: false),
             ["reason"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -161,7 +161,7 @@ internal static class Frames
         ["usage_status"] = new(new("one_of", "not_requested", "available", "unavailable")),
         ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
         {
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error")),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "agent_limit")),
             ["tool"] = Field.Forbidden,
             ["reason"] = Field.Forbidden,
             ["remedy"] = Field.Forbidden,
@@ -259,7 +259,7 @@ internal static class Frames
             ["text"] = new(new("is_optional_str")),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
-                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
+                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
                 ["tool"] = new(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}"), Required: false),
                 ["reason"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -307,7 +307,7 @@ internal static class Frames
             new Rule("if", new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "error", new Rule("not", new Rule("all", new Rule("is", "object"), new Rule("requires", "reason"), new Rule("not", new Rule("requires", "tool")), new Rule("member", "reason", new Rule("in", "workspace_untrusted"))))), new Rule("all")),
             new Rule("if", new Rule("member", "status", new Rule("in", "succeeded")), new Rule("all", new Rule("member", "text", new Rule("is", "string")), new Rule("member", "error", new Rule("is", "null"))), new Rule("all", new Rule("not", new Rule("any", new Rule("requires", "structured_output"), new Rule("requires", "artifacts"))), new Rule("member", "text", new Rule("is", "null")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
             ["tool"] = new(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}"), Required: false),
             ["reason"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -362,7 +362,7 @@ internal static class Frames
             ["status"] = new(new("one_of", "closed", "failed", "timed_out", "cancelled")),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
-                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
+                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
                 ["message"] = new(new("is_nonempty_str")),
                 ["tool"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -384,7 +384,7 @@ internal static class Frames
         [
             new Rule("if", new Rule("member", "status", new Rule("in", "closed")), new Rule("member", "error", new Rule("is", "null")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
             ["message"] = new(new("is_nonempty_str")),
             ["tool"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -580,7 +580,7 @@ internal static class Frames
 
     public static readonly Table StatusRow = new Table(new Dictionary<string, Field>
     {
-        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "web_search", "web_fetch", "image_generation", "sub_agents", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
+        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
         ["available"] = new(new("is_bool")),
         ["code"] = new(new("is_optional_str")),
         ["message"] = new(new("is_optional_str")),
@@ -607,7 +607,7 @@ internal static class Frames
         ["refusal"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
         {
             ["raise_as"] = new(new("one_of", "setting"), Unique: true),
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"), Unique: true),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"), Unique: true),
             ["message"] = new(new("is_str"), Unique: true),
             ["reason"] = new(new("is_optional_str"), Unique: true),
             ["tool"] = new(new("is_optional_str"), Unique: true),
@@ -615,7 +615,7 @@ internal static class Frames
         }, Closed: true), Unique: true),
         ["features"] = new(new("is_list"), Inner: new Items(new Table(new Dictionary<string, Field>
         {
-            ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "web_search", "web_fetch", "image_generation", "sub_agents", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image"), Unique: true),
+            ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image"), Unique: true),
             ["available"] = new(new("is_bool"), Unique: true),
             ["code"] = new(new("is_optional_str"), Unique: true),
             ["message"] = new(new("is_optional_str"), Unique: true),
@@ -639,7 +639,7 @@ internal static class Frames
         ["refusal"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
         {
             ["raise_as"] = new(new("one_of", "setting", "session", "result"), Unique: true),
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"), Unique: true),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"), Unique: true),
             ["message"] = new(new("is_str"), Unique: true),
             ["reason"] = new(new("is_optional_str"), Unique: true),
             ["tool"] = new(new("is_optional_str"), Unique: true),
@@ -657,7 +657,7 @@ internal static class Frames
         ["session_ref"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         ["provider"] = new(new("one_of", "codex", "claude")),
         ["sequence"] = new(new("whole", 1m, null)),
-        ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished")),
+        ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished", "agent_update", "agents_finished")),
         ["turn_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}"))),
         ["data"] = new(new("is_object")),
     }, Head:
@@ -666,7 +666,7 @@ internal static class Frames
         ["type"] = new(new("one_of", "session_event")),
     }, Rules:
     [
-        new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
+        new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update", "agents_finished")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
         new Rule("if", new Rule("member", "kind", new Rule("in", "session", "command_result")), new Rule("member", "turn_id", new Rule("is", "null")), new Rule("all")),
     ]);
 
@@ -689,15 +689,21 @@ internal static class Frames
         }),
         ["answer_delta"] = new Table(new Dictionary<string, Field>
         {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["text"] = new(new("content", 262144m)),
         }),
         ["answer_snapshot"] = new Table(new Dictionary<string, Field>
         {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["text"] = new(new("content", 262144m)),
             ["truncated"] = new(new("is_bool"), Required: false),
         }),
         ["tool_call"] = new Table(new Dictionary<string, Field>
         {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["call_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
             ["tool"] = new(new("is_str")),
             ["server"] = new(new("excluding", new Check("text", 1m, 32m, "[a-z0-9]+(?:[-_][a-z0-9]+)*"), new object?[] { "workspace", "claude-in-chrome", "computer-use", "widgets" }), Required: false),
@@ -717,6 +723,7 @@ internal static class Frames
         {
             ["request_id"] = new(new("lacking", new Check("matches", "[A-Za-z0-9._:-]{1,128}"), "^review:")),
             ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
             ["policy_decision"] = new(new("is_optional_str"), Required: false, Unique: true),
             ["kind"] = new(new("one_of", "tool", "question", "plan_exit", "command", "file_change", "permissions")),
             ["call_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
@@ -792,6 +799,7 @@ internal static class Frames
             ["reason"] = new(new("one_of", "answered", "provider_withdrawn", "timed_out", "turn_ended", "draining", "attestation_failed")),
             ["decision"] = new(new("optional", new Check("one_of", "allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"))),
             ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m), Required: false),
         }),
         ["approval_review_started"] = new Table(new Dictionary<string, Field>
         {
@@ -834,7 +842,7 @@ internal static class Frames
         }),
         ["notice"] = new Table(new Dictionary<string, Field>
         {
-            ["reason"] = new(new("one_of", "events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable", "guardian_warning")),
+            ["reason"] = new(new("one_of", "events_discarded", "updates_dropped", "unsupported_request", "claim_check_unavailable", "guardian_warning", "agent_limit")),
             ["count"] = new(new("whole", 1m, null), Required: false),
             ["method"] = new(new("is_str"), Required: false),
             ["message"] = new(new("content", 4096m), Required: false),
@@ -842,7 +850,7 @@ internal static class Frames
         [
             new Rule("if", new Rule("member", "reason", new Rule("in", "events_discarded", "updates_dropped")), new Rule("requires", "count"), new Rule("all")),
             new Rule("if", new Rule("member", "reason", new Rule("in", "unsupported_request")), new Rule("requires", "method"), new Rule("all")),
-            new Rule("if", new Rule("member", "reason", new Rule("in", "guardian_warning")), new Rule("requires", "message"), new Rule("all")),
+            new Rule("if", new Rule("member", "reason", new Rule("in", "guardian_warning", "agent_limit")), new Rule("requires", "message"), new Rule("all")),
         ]),
         ["command_result"] = new Table(new Dictionary<string, Field>
         {
@@ -850,7 +858,7 @@ internal static class Frames
             ["outcome"] = new(new("one_of", "accepted", "rejected")),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
-                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
+                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
                 ["message"] = new(new("is_nonempty_str")),
                 ["tool"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -870,7 +878,7 @@ internal static class Frames
         [
             new Rule("if", new Rule("member", "outcome", new Rule("in", "accepted")), new Rule("member", "error", new Rule("is", "null")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
             ["message"] = new(new("is_nonempty_str")),
             ["tool"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -902,7 +910,7 @@ internal static class Frames
             }, Closed: true)),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
-                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
+                ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
                 ["message"] = new(new("is_nonempty_str")),
                 ["tool"] = new(new("is_nonempty_str"), Required: false),
                 ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -924,7 +932,7 @@ internal static class Frames
         [
             new Rule("if", new Rule("member", "outcome", new Rule("in", "failed")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
-            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
+            ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")),
             ["message"] = new(new("is_nonempty_str")),
             ["tool"] = new(new("is_nonempty_str"), Required: false),
             ["remedy"] = new(new("is_nonempty_str"), Required: false),
@@ -942,6 +950,23 @@ internal static class Frames
         ])))), new Rule("member", "error", new Rule("is", "null"))),
             new Rule("if", new Rule("member", "outcome", new Rule("in", "plan_accepted")), new Rule("requires", "next_mode"), new Rule("not", new Rule("requires", "next_mode"))),
         ]),
+        ["agent_update"] = new Table(new Dictionary<string, Field>
+        {
+            ["agent_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
+            ["parent_agent_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
+            ["call_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Required: false),
+            ["name"] = new(new("is_optional_str"), Required: false),
+            ["task"] = new(new("optional", new Check("content", 262144m)), Required: false),
+            ["model"] = new(new("is_optional_str"), Required: false),
+            ["execution"] = new(new("whole", 1m, 4294967295m)),
+            ["state"] = new(new("one_of", "running", "completed", "failed", "stopped")),
+            ["result"] = new(new("optional", new Check("content", 262144m)), Required: false),
+            ["truncated"] = new(new("is_bool"), Required: false),
+        }),
+        ["agents_finished"] = new Table(new Dictionary<string, Field>
+        {
+            ["complete"] = new(new("is_bool")),
+        }),
     });
 
     public static readonly Table CommandsDone = new Table(new Dictionary<string, Field>
@@ -952,7 +977,7 @@ internal static class Frames
         ["ordinary_count"] = new(new("uint", 0m, 16385m), Unique: true, Unsigned: true),
         ["close_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Unique: true),
         ["status"] = new(new("one_of", "closed", "failed", "timed_out", "cancelled"), Unique: true),
-        ["error_code"] = new(new("optional", new Check("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")), Unique: true),
+        ["error_code"] = new(new("optional", new Check("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "turn_active", "session_closing", "unsupported_operation", "command_limit")), Unique: true),
     }, Head:
     new Dictionary<string, Field>
     {
@@ -970,7 +995,7 @@ internal static class Frames
         ["ordinary_count"] = new(new("uint", 0m, 16385m), Unique: true, Unsigned: true),
         ["close_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Unique: true),
         ["status"] = new(new("one_of", "closed", "failed", "timed_out", "cancelled"), Unique: true),
-        ["error_code"] = new(new("optional", new Check("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")), Unique: true),
+        ["error_code"] = new(new("optional", new Check("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")), Unique: true),
     }, Head:
     new Dictionary<string, Field>
     {

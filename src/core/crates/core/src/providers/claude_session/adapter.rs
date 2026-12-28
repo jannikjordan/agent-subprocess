@@ -21,6 +21,7 @@ impl Adapter for Claude {
             configured: self.policy.clone(),
             child_requests: request.child_requests,
             provider_turns: request.provider_turns,
+            sub_agents: request.sub_agents,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
             environment: request.environment.clone(),
@@ -91,8 +92,14 @@ impl Claude {
         }
         let mut argv = process::command(&self.executable, launch.argv());
         // S1 C2 established stdio routing for this hidden option.
+        let (options, limits) = sub_agent_launch(settings.sub_agents);
+        argv.extend(options.into_iter().map(OsString::from));
         argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
-        let (env, pinned) = self.launch_environment(&settings.environment);
+        let (mut env, pinned) = self.launch_environment(&settings.environment);
+        for (name, value) in limits {
+            env.retain(|(key, _)| !key.eq_ignore_ascii_case(OsStr::new(name)));
+            env.push((name.into(), value.to_string().into()));
+        }
         let spec = Spec {
             argv,
             env,
