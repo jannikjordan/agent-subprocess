@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from . import _protocol_tables as tables
 from ._codec.fields import _is_short_text
-from ._models import Provider, RunError
+from ._models import Provider, RunError, _status_of
 from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame
 from ._codec.inbound import InboundFrames
@@ -200,7 +200,7 @@ class AuthOperation:
             hint = tables.AUTH_TIMEOUT_HINTS.get((self.provider, self.method))
             if hint:
                 error = RunError(error.code, f"{error.message} {hint}")
-        outcome = tables.STATUS_OF_CODE.get(error.code, "failed")
+        outcome = _status_of(error.code)
         return Finished(AuthResult(**self.identity(), outcome=outcome, status="unknown", error=error))
 
 

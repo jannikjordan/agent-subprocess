@@ -15,8 +15,7 @@ from .._codec.results import Finished
 from .._codec.run_request import prepare_run
 from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
 from .._install import InstallOperation
-from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory, _as_error
-from .._protocol_tables import STATUS_OF_CODE
+from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory, _as_error, _status_of
 from .._session_events import SessionFailure, SessionResult
 from .._settings import Settings, read_chat, read_run
 from .._trust import TrustOperation
@@ -94,7 +93,7 @@ class RunOperation:
         )
 
     def failure(self, error: RunError) -> Finished:
-        status = STATUS_OF_CODE.get(error.code, "failed")
+        status = _status_of(error.code)
         return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
 
 
@@ -244,7 +243,7 @@ class SessionOperation:
         return SessionFrames(self.session_ref, self.request.provider)
 
     def failure(self, error: RunError) -> Finished:
-        status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
+        status = _status_of(error.code)
         return Finished(SessionResult(
             self.session_ref, self.request.provider, status,
             _as_error(SessionFailure, error), None,

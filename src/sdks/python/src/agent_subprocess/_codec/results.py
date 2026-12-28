@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _protocol_tables
 from .._models import (McpServer, ProviderInfo, Provider, RateLimitWindow, RunArtifact, RunError,
-                       RunResult, RunUsage, ToolInventory)
+                       RunResult, RunUsage, ToolInventory,
+                       _status_of)
 from .._protocol_tables import PROTOCOL_VERSION
 from .._session_events import SessionResult
 from .errors import MissingCoreFeature, _bad_frame
@@ -118,7 +119,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
     # status, and the status follows the error code.
     error = raw["error"]
     expected = (
-        "succeeded" if error is None else _protocol_tables.STATUS_OF_CODE.get(error["code"], "failed")
+        "succeeded" if error is None else _status_of(error["code"])
     )
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
