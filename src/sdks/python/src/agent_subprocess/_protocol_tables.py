@@ -30,10 +30,10 @@ NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex
     "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})
 AUTH_SOURCES = frozenset({"api_key", "subscription"})
-ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli_missing",
-    "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
-    "quota_exceeded", "session_busy", "session_not_found", "subscription_required", "timeout",
-    "unsupported_setting"})
+ERROR_CODES = frozenset({"agent_limit", "auth_check_failed", "auth_required", "cancelled",
+    "cli_missing", "core_error", "invalid_request", "permission_denied", "protocol_error",
+    "provider_error", "quota_exceeded", "session_busy", "session_not_found",
+    "subscription_required", "timeout", "unsupported_setting"})
 RUN_ONLY_ERROR_CODES = frozenset({"image_cleanup_failed", "image_generation_failed",
     "image_validation_failed", "limit_turns", "limit_unsupported", "model_catalog_unavailable",
     "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch",
@@ -54,10 +54,10 @@ APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access",
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
 TITLE_SOURCES = frozenset({"provider", "set", "unknown"})
-SESSION_EVENT_KINDS = frozenset({"agent_update", "answer_delta", "answer_snapshot",
-    "approval_request", "approval_resolved", "approval_review_completed", "approval_review_started",
-    "command_result", "notice", "plan", "session", "title", "tool_call", "turn_finished",
-    "turn_started", "usage"})
+SESSION_EVENT_KINDS = frozenset({"agent_update", "agents_finished", "answer_delta",
+    "answer_snapshot", "approval_request", "approval_resolved", "approval_review_completed",
+    "approval_review_started", "command_result", "notice", "plan", "session", "title", "tool_call",
+    "turn_finished", "turn_started", "usage"})
 SESSION_STATES = frozenset({"attested", "awaiting_attestation"})
 TOOL_CATEGORIES = frozenset({"command", "delete", "edit", "mcp", "move", "other", "read", "search",
     "switch_mode", "task", "think", "web", "write"})
@@ -72,8 +72,8 @@ RESOLUTION_REASONS = frozenset({"answered", "attestation_failed", "draining", "p
 NETWORK_APPROVAL_PROTOCOLS = frozenset({"http", "https", "socks5Tcp", "socks5Udp"})
 FILE_CHANGE_KINDS = frozenset({"add", "delete", "move", "update"})
 PLAN_STATUSES = frozenset({"completed", "in_progress", "pending"})
-NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "guardian_warning",
-    "unsupported_request", "updates_dropped"})
+NOTICE_REASONS = frozenset({"agent_limit", "claim_check_unavailable", "events_discarded",
+    "guardian_warning", "unsupported_request", "updates_dropped"})
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
@@ -95,9 +95,9 @@ APPROVAL_REQUIRED_ACTION = {
     "tool": frozenset({"input", "paths", "tool"}),
 }
 INCOMPLETE_APPROVAL_DECISIONS = frozenset({"cancel", "decline", "deny"})
-REQUIRED_TURN_KINDS = frozenset({"agent_update", "answer_delta", "answer_snapshot",
-    "approval_request", "approval_resolved", "approval_review_completed", "approval_review_started",
-    "tool_call", "turn_finished", "turn_started"})
+REQUIRED_TURN_KINDS = frozenset({"agent_update", "agents_finished", "answer_delta",
+    "answer_snapshot", "approval_request", "approval_resolved", "approval_review_completed",
+    "approval_review_started", "tool_call", "turn_finished", "turn_started"})
 NULL_TURN_KINDS = frozenset({"command_result", "session"})
 TOOL_DATA_BYTES = 1048576
 TOOL_DATA_FIELDS = {

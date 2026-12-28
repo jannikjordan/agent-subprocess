@@ -278,6 +278,9 @@ class SessionNotice(SessionEvent):
     core_count: int | None = None
     sdk_count: int | None = None
     message: str | None = field(default=None, repr=False)
+    agent_id: str | None = field(default=None, repr=False)
+    """The sub-agent of a stream_truncated notice. None for the main agent."""
+    execution: int | None = None
 
 
 @_session_event
@@ -324,6 +327,18 @@ class AgentUpdate(SessionEvent):
 
 
 @_session_event
+class AgentsFinished(SessionEvent):
+    """Every sub-agent of the turn has ended. Once, after its TurnFinished.
+
+    complete is False when a turn of the CLI that was expected for one of them
+    never came.
+    """
+
+    kind: Literal["agents_finished"] = field(default="agents_finished", init=False)
+    complete: bool
+
+
+@_session_event
 class SessionFinished(SessionEvent):
     """The final event carrying the settled session outcome."""
 
@@ -335,7 +350,7 @@ _EVENT_TYPES: dict[str, type[SessionEvent]] = {
     cls.__dataclass_fields__["kind"].default: cls for cls in (
         SessionState, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest,
         ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, PlanUpdate,
-        UsageUpdate, TitleChanged, SessionNotice, CommandResult, TurnFinished, AgentUpdate,
+        UsageUpdate, TitleChanged, SessionNotice, CommandResult, TurnFinished, AgentUpdate, AgentsFinished,
     )
 }
 

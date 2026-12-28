@@ -8,7 +8,7 @@ use super::child_view::{SHOWN, outcome};
 use crate::providers::codex_app_server::events::TurnEvents;
 use crate::providers::session_events::agent_update;
 use crate::session::authority::{Action, Asker, Origin};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio::sync::oneshot;
 
 /// Native turn IDs kept to place a sub-agent execution in its user turn.
@@ -44,6 +44,9 @@ pub(super) struct Children {
     /// Requests by their ticket in the ledger.
     asked: BTreeMap<u64, Asked>,
     pub interrupts: HashSet<RequestId>,
+    /// The `thread/read` requests that are out, and the children they read.
+    pub(super) reads: HashMap<RequestId, String>,
+    pub(super) read: HashSet<String>,
 }
 
 impl Children {
@@ -162,6 +165,7 @@ impl Connection<'_> {
                 self.events.ledger(|ledger| {
                     ledger.started(&thread, execution, Origin::Root(root), Instant::now());
                 });
+                self.read_child(&thread)?;
                 self.agents_changed().await
             }
             "turn/completed" => {

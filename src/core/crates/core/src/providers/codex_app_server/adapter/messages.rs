@@ -194,6 +194,14 @@ impl<'a> Connection<'a> {
             {
                 Ok(())
             }
+            Message::Response { id, result } if self.agents.reads.contains_key(&id) => {
+                let thread = self.agents.reads.remove(&id).expect("an open read");
+                self.child_read(&thread, Some(&result)).await
+            }
+            Message::Error { id, .. } if self.agents.reads.contains_key(&id) => {
+                let thread = self.agents.reads.remove(&id).expect("an open read");
+                self.child_read(&thread, None).await
+            }
             message => {
                 let turn = turn.ok_or_else(unexpected_response)?;
                 turn.receive(message)

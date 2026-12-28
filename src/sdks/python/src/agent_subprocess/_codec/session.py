@@ -230,8 +230,8 @@ def _validate_event(frame: dict[str, Any]) -> None:
             raise _bad_frame("The core sent an accounting notice without a count.")
         if reason == "unsupported_request" and "method" not in data:
             raise _bad_frame("The core sent an unsupported request notice without a method.")
-        if reason == "guardian_warning" and "message" not in data:
-            raise _bad_frame("The core sent a guardian warning without a message.")
+        if reason in ("guardian_warning", "agent_limit") and "message" not in data:
+            raise _bad_frame("The core sent a warning without a message.")
         if "count" in data:
             data["count"] = int(data["count"])
     elif kind == "usage" and data["usage"] is not None:
@@ -244,7 +244,9 @@ def _validate_event(frame: dict[str, Any]) -> None:
 
 def _of_sub_agent(kind: str, data: dict[str, Any]) -> bool:
     """Whether an event carries what only a session that shows sub-agents may get."""
-    if kind == "agent_update" or "execution" in data:
+    if kind in ("agent_update", "agents_finished") or "execution" in data:
+        return True
+    if kind == "notice" and data["reason"] == "agent_limit":
         return True
     return "agent_id" in data and not kind.startswith("approval_")
 

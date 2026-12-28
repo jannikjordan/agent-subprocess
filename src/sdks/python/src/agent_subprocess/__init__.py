@@ -64,6 +64,7 @@ from ._session_events import (
     ToolCall,
     TurnFinished,
     AgentUpdate,
+    AgentsFinished,
     TurnStarted,
     UsageUpdate,
 )
@@ -136,6 +137,7 @@ __all__ = [
     "ToolCall",
     "TurnFinished",
     "AgentUpdate",
+    "AgentsFinished",
     "TurnStarted",
     "UsageUpdate",
 ]

@@ -95,7 +95,8 @@
         "cancelled",
         "core_error",
         "session_not_found",
-        "session_busy"
+        "session_busy",
+        "agent_limit"
       ]
     },
     "native_tools": {

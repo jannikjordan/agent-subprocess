@@ -7,6 +7,13 @@ use crate::providers::session_events::Voice;
 use crate::session::authority::Sender;
 use crate::session::authority::reports::Card;
 
+/// Children that are read; a chat with more agents reads no further ones.
+const CHILD_READS: usize = 4096;
+/// Unfinished output kept for one execution of a child and for all of them.
+const AGENT_OUTPUT: usize = 1024 * 1024;
+const SESSION_OUTPUT: usize = 8 * AGENT_OUTPUT;
+const OTHER_PROVIDER: &str = "A Codex sub-agent uses another model provider than OpenAI.";
+
 /// The records of a child thread that the app is shown.
 pub(super) const SHOWN: [&str; 6] = [
     "item/agentMessage/delta",
@@ -116,7 +123,43 @@ impl Connection<'_> {
                 ledger.named(child, sender.clone(), item_started, Instant::now());
             }
         });
+        for child in &children {
+            self.read_child(child)?;
+        }
         self.agents_changed().await
+    }
+
+    /// Ask once what the CLI says about a child that the app is shown: its
+    /// parent and its model provider.
+    pub(super) fn read_child(&mut self, thread: &str) -> Result<()> {
+        let shown = self.events.ledger(|ledger| ledger.speaker(thread)).is_some();
+        if !shown || self.agents.read.len() == CHILD_READS || !self.agents.read.insert(thread.to_owned()) {
+            return Ok(());
+        }
+        let params = json!({"threadId":thread, "includeTurns":false});
+        let id = self.request("thread/read", params)?;
+        self.agents.reads.insert(id, thread.to_owned());
+        Ok(())
+    }
+
+    /// The answer about a child. A chat never blocks what the CLI allows, but
+    /// it promises subscription sign-in: another model provider ends it. A read
+    /// that fails only gets the app a notice.
+    pub(super) async fn child_read(&mut self, thread: &str, result: Option<&Value>) -> Result<()> {
+        let Some(read) = result.map(|result| &result["thread"]) else {
+            return self.unsupported("thread/read", None).await;
+        };
+        if read["modelProvider"] != "openai" {
+            return Err(Failure::unsupported(OTHER_PROVIDER).into());
+        }
+        let parent = read["parentThreadId"].as_str();
+        let ours = parent.is_some_and(|parent| {
+            parent == self.thread || self.events.ledger(|ledger| ledger.named_thread(parent))
+        });
+        if parent == Some(thread) || !ours {
+            return self.unsupported("thread/read", None).await;
+        }
+        Ok(())
     }
 
     /// Show a record of a child execution. Only the record of its own turn
@@ -136,6 +179,8 @@ impl Connection<'_> {
                 .ledger(|ledger| ledger.message(thread, None, text));
         }
         let mut output = self.agents.take_output(thread, execution);
+        let others: usize = self.agents.output.iter().map(|(_, output)| output.kept()).sum();
+        output.room = Some(AGENT_OUTPUT.min(SESSION_OUTPUT.saturating_sub(others)));
         let from = Voice {
             turn: speaker.turn,
             agent: Some(&speaker),

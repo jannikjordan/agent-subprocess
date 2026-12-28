@@ -268,7 +268,8 @@ internal static class ErrorCodes
     public const string CoreError = "core_error";
     public const string SessionNotFound = "session_not_found";
     public const string SessionBusy = "session_busy";
-    public static readonly IReadOnlyList<string> All = [CliMissing, InvalidRequest, UnsupportedSetting, PermissionDenied, AuthRequired, SubscriptionRequired, AuthCheckFailed, QuotaExceeded, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, SessionNotFound, SessionBusy];
+    public const string AgentLimit = "agent_limit";
+    public static readonly IReadOnlyList<string> All = [CliMissing, InvalidRequest, UnsupportedSetting, PermissionDenied, AuthRequired, SubscriptionRequired, AuthCheckFailed, QuotaExceeded, ProviderError, ProtocolError, Timeout, Cancelled, CoreError, SessionNotFound, SessionBusy, AgentLimit];
 }
 
 internal static class RunOnlyErrorCodes
@@ -392,7 +393,8 @@ internal static class SessionEventKinds
     public const string CommandResult = "command_result";
     public const string TurnFinished = "turn_finished";
     public const string AgentUpdate = "agent_update";
-    public static readonly IReadOnlyList<string> All = [Session, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest, ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, Plan, Usage, Title, Notice, CommandResult, TurnFinished, AgentUpdate];
+    public const string AgentsFinished = "agents_finished";
+    public static readonly IReadOnlyList<string> All = [Session, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest, ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, Plan, Usage, Title, Notice, CommandResult, TurnFinished, AgentUpdate, AgentsFinished];
 }
 
 internal static class SessionStates
@@ -508,7 +510,8 @@ internal static class NoticeReasons
     public const string UnsupportedRequest = "unsupported_request";
     public const string ClaimCheckUnavailable = "claim_check_unavailable";
     public const string GuardianWarning = "guardian_warning";
-    public static readonly IReadOnlyList<string> All = [EventsDiscarded, UpdatesDropped, UnsupportedRequest, ClaimCheckUnavailable, GuardianWarning];
+    public const string AgentLimit = "agent_limit";
+    public static readonly IReadOnlyList<string> All = [EventsDiscarded, UpdatesDropped, UnsupportedRequest, ClaimCheckUnavailable, GuardianWarning, AgentLimit];
 }
 
 internal static class SdkNoticeReasons
