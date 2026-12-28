@@ -22,11 +22,21 @@ _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u206
 MAX_PROMPT_BYTES = 1_048_576
 
 
+def _bounded(text: str) -> str:
+    """A number that compares like `text` against every bound, short enough for a Python without
+    the C `_decimal`, whose `Decimal` goes through `int` and its limit of 4300 digits."""
+    mantissa, _, exponent = text.lower().partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = whole + fraction
+    kept = digits[:100] + ("1" if digits[100:].strip("0") else "")  # a dropped digit still counts
+    return f"{kept}e{int(exponent or 0) - len(fraction) + len(digits) - len(kept)}"
+
+
 class Token(Decimal):
     """A number written with a fraction or exponent, with its token."""
 
     def __new__(cls, text: str):
-        number = super().__new__(cls, text)
+        number = super().__new__(cls, _bounded(text))
         number.token = text
         return number
 
