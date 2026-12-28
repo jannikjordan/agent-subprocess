@@ -2,31 +2,64 @@
 
 use crate::reader::{Shared, lock};
 use fake_cli::schemas;
+use jsonschema::Validator;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, Read};
 
 /// Validate SDK conformance cases on stdin instead of running a scenario.
 pub(crate) const CHECK_SDK_CASES_FLAG: &str = "--check-sdk-cases";
 
+/// Validate protocol frames on stdin, each against the schema it names.
+pub(crate) const CHECK_FRAMES_FLAG: &str = "--check-frames";
+
 /// Print the schema errors of each SDK case in the JSON array on stdin.
 pub(crate) fn check_sdk_cases() -> Result<(), String> {
+    let cases = stdin_array()?;
+    let validator = schemas::validator(&schemas::registry()?, "sdk-case.schema.json")?;
+    print_report(cases.iter().map(|case| errors_of(&validator, case)))
+}
+
+/// Print the schema errors of each `[schema file name, frame]` pair on stdin.
+pub(crate) fn check_frames() -> Result<(), String> {
+    let pairs = stdin_array()?
+        .into_iter()
+        .map(|pair| match pair[0].as_str() {
+            Some(name) => Ok((name.to_owned(), pair[1].clone())),
+            None => Err(format!("not a [schema, frame] pair: {pair}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let registry = schemas::registry()?;
+    let mut validators = HashMap::new();
+    for (name, _) in &pairs {
+        if !validators.contains_key(name) {
+            validators.insert(name.clone(), schemas::validator(&registry, name)?);
+        }
+    }
+    print_report(
+        pairs
+            .iter()
+            .map(|(name, frame)| errors_of(&validators[name], frame)),
+    )
+}
+
+fn stdin_array() -> Result<Vec<Value>, String> {
     let mut text = String::new();
     io::stdin()
         .read_to_string(&mut text)
         .map_err(|error| format!("stdin: {error}"))?;
-    let cases: Vec<Value> =
-        serde_json::from_str(&text).map_err(|error| format!("not a JSON array: {error}"))?;
-    let validator = schemas::validator(&schemas::registry()?, "sdk-case.schema.json")?;
-    let report: Vec<Vec<String>> = cases
-        .iter()
-        .map(|case| {
-            validator
-                .iter_errors(case)
-                .map(|error| format!("{error} at {}", error.instance_path()))
-                .collect()
-        })
-        .collect();
-    println!("{}", json!(report));
+    serde_json::from_str(&text).map_err(|error| format!("not a JSON array: {error}"))
+}
+
+fn errors_of(validator: &Validator, value: &Value) -> Vec<String> {
+    validator
+        .iter_errors(value)
+        .map(|error| format!("{error} at {}", error.instance_path()))
+        .collect()
+}
+
+fn print_report(report: impl Iterator<Item = Vec<String>>) -> Result<(), String> {
+    println!("{}", json!(report.collect::<Vec<_>>()));
     Ok(())
 }
 

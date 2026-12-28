@@ -242,6 +242,8 @@ impl Connection<'_> {
             && frame["isReplay"] != true
             && self.settings.configured.is_none()
             && self.verification.is_none()
+            // A turn that is being stopped as unassigned still has to end.
+            && self.turns.failing.is_none()
             && self.turn.as_ref().is_some_and(answers)
             && current.is_some()
     }
@@ -263,10 +265,20 @@ impl Connection<'_> {
             ledger.verifying();
             ledger.new_generation();
         });
-        // Held and unshown requests are refused before anything can place them.
+        // Held, set aside and unshown requests are refused before anything can
+        // place them.
         self.refuse_asked()?;
+        for frame in std::mem::take(&mut self.unidentified) {
+            if frame["type"] == "control_request" {
+                self.send(codec::deny(codec::id(&frame["request_id"])?, None, false))?;
+            }
+        }
         let cli = self.turns.cli_turn();
         self.turns = attribution::Attribution::default();
+        // The command's turn goes on: its message stays known.
+        if let Some(turn) = &self.turn {
+            self.turns.sent(turn.id, &turn.prompt_id);
+        }
         if let Some(turn) = cli {
             self.events.stop_grants(turn);
         }

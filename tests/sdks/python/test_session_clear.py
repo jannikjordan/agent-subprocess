@@ -192,6 +192,16 @@ class ClearTest(ClearCase):
             self.assertEqual([event for event in seen if isinstance(event, ApprovalRequest)], [])
             await self.close(session, events)
 
+    @needs_debug_core
+    async def test_what_the_new_session_said_before_its_init_is_shown_after_the_claim(self):
+        early = said("early", user_message_uuid=MINE, session_id=NEW_ID)
+        async with self.opened(self.script(*clear(before=[early]))) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            seen = await self.turn(session, events, "/clear")
+            self.assertEqual((self.states(seen), self.texts(seen)), ([NEW_ID], ["early"]))
+            await self.close(session, events)
+
     async def answers_after_clear(self, *steps, first=("/clear",)):
         """A background agent, `/clear`, then `Next` with `steps` inside its turn."""
         script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), user("Next", NEW_ID),

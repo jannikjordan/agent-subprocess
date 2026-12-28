@@ -63,8 +63,10 @@ pub(super) struct Attribution {
     pub(super) fresh: bool,
     /// The user turn behind each background record.
     causes: BTreeMap<String, Option<u64>>,
+    /// The ID of each user turn's message.
+    prompts: BTreeMap<u64, String>,
     /// Requests decided at once while their part was unclear: if it becomes a
-    /// turn of the CLI's own, their grants end with that turn.
+    /// turn of the CLI's own, their grants are withdrawn.
     pub(super) bound: Vec<u64>,
     /// Until when the user turn's own `init` may still follow.
     pub(super) init_by: Option<Instant>,
@@ -83,10 +85,11 @@ pub(super) struct Failing {
 }
 
 impl Attribution {
-    /// Whether background work ran or ended since the last result, so that a
-    /// frame without a sign can belong to either turn.
+    /// Whether a frame without a sign can belong to either turn: background
+    /// work ran or ended since the last result, or the user turn still waits
+    /// for its own `init` after a result that nobody could place.
     pub(super) fn unclear(&self) -> bool {
-        self.ended || !self.background.is_empty()
+        self.ended || !self.background.is_empty() || self.init_by.is_some()
     }
 
     pub(super) fn cli_turn(&self) -> Option<u64> {
@@ -94,6 +97,18 @@ impl Attribution {
             Lane::Cli(cli) => Some(cli.turn),
             _ => None,
         }
+    }
+
+    /// The message of a user turn was written.
+    pub(super) fn sent(&mut self, turn: u64, prompt: &str) {
+        if self.prompts.len() >= CAUSES {
+            self.prompts.pop_first();
+        }
+        self.prompts.insert(turn, prompt.to_owned());
+    }
+
+    pub(super) fn prompt(&self, turn: u64) -> Option<&str> {
+        self.prompts.get(&turn).map(String::as_str)
     }
 
     pub(super) fn init(&mut self) {
@@ -208,7 +223,9 @@ impl Attribution {
     }
 
     pub(super) fn await_init(&mut self) {
-        self.init_by = Some(wait(hook_label!("claude-own-init"), INIT_WAIT));
+        // A further result of that kind buys no more time.
+        self.init_by
+            .get_or_insert_with(|| wait(hook_label!("claude-own-init"), INIT_WAIT));
     }
 
     /// The next time at which a wait here runs out.

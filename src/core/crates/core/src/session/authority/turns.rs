@@ -48,7 +48,7 @@ impl Ledger {
         }
     }
 
-    /// The request's grant lasts only while `turn` is open, too.
+    /// The request's grant lasts only while `turn` is open, too; turn 0 never is.
     pub fn bind(&mut self, ticket: u64, turn: u64) {
         if let Some(request) = self.requests.iter_mut().find(|request| request.ticket == ticket) {
             request.eligible = turn;
@@ -59,6 +59,16 @@ impl Ledger {
     pub fn turn_closed(&mut self, turn: u64) {
         self.open.remove(&turn);
         self.main_turn.take_if(|main| *main == turn);
+    }
+
+    /// The one turn that the parent of a sub-agent's record is proven to be of.
+    pub fn owner_of(&self, by_call: Option<&str>, by_agent: Option<&str>) -> Option<u64> {
+        let call = by_call.and_then(|id| self.calls.get(id)?.proof);
+        let run = by_agent.and_then(|agent| {
+            let agent = self.agents.get(agent)?;
+            agent.runs.get(agent.open.as_ref()?)?.proof
+        });
+        one(join(call, run))
     }
 
     /// A Claude call that starts or resumes a sub-agent. A call without any
@@ -91,7 +101,7 @@ impl Ledger {
         self.prove(vec![(Node::Call(id.to_owned()), before)]);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn has_call(&self, id: &str) -> bool {
         self.calls.contains_key(id)
     }

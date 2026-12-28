@@ -58,7 +58,7 @@ impl<'a> Connection<'a> {
             }
             Some("system") if self.is_task_record(&frame) => self.task_record(&frame).await?,
             Some("control_request") => {
-                self.approval(frame, closing).await?;
+                self.approval(frame, closing, false).await?;
             }
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
@@ -74,6 +74,7 @@ impl<'a> Connection<'a> {
                 self.turns.init();
                 self.observe_init(&frame, deadline)?;
                 self.publish_inventory(&frame).await?;
+                self.admit_identified(closing).await?;
             }
             Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
                 self.observe_status(&frame)?;
@@ -128,7 +129,7 @@ impl<'a> Connection<'a> {
 
     /// A record of the open turn: what it shows, and whether Claude took the
     /// text as a command it does not run.
-    async fn turn_record(&mut self, frame: &Value) -> Result<()> {
+    async fn turn_record(&mut self, frame: &Checked) -> Result<()> {
         let turn = self.turn.as_mut().expect("open turn");
         if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
             && let Some(failure) = frame.as_object().and_then(|record| {

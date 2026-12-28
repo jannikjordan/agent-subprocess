@@ -1,3 +1,4 @@
+use super::checked::Checked;
 use super::codec;
 use super::replay::ReplayWindow;
 use crate::base::failure::Result;
@@ -91,11 +92,11 @@ impl Events {
         events: &ProviderEvents,
         turn: u64,
         prompt_id: &str,
-        frame: &Value,
+        frame: &Checked,
         answers: bool,
     ) -> Result<bool> {
         let matches_prompt = codec::prompt_match(frame, prompt_id);
-        if matches_prompt == Some(false) || frame["isReplay"] == true {
+        if matches_prompt == Some(false) {
             return Ok(false);
         }
         let mut answered = false;
@@ -110,7 +111,7 @@ impl Events {
         };
         let content = frame["message"]["content"].as_array();
         match (frame["type"].as_str(), content) {
-            (Some("stream_event"), _) if answers && parent.is_none() => {
+            (Some("stream_event"), _) if answers && !frame.child() => {
                 let event = &frame["event"];
                 if event["type"] == "content_block_delta"
                     && event["delta"]["type"] == "text_delta"
@@ -122,7 +123,7 @@ impl Events {
             }
             (Some("assistant"), Some(blocks)) => {
                 if answers
-                    && parent.is_none()
+                    && !frame.child()
                     && frame["message"]["model"] != "<synthetic>"
                     && let Some(text) = assistant_text(frame)
                 {

@@ -36,6 +36,7 @@ impl<'a> Connection<'a> {
         Self {
             app: None,
             deferred: Vec::new(),
+            unidentified: Vec::new(),
             configured_turn: configured::Turn::default(),
             settings,
             events,
@@ -137,7 +138,11 @@ impl<'a> Connection<'a> {
     async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
         loop {
+            // Startup records pass the same check as every later one.
             let frame = self.read().await?;
+            let Some(frame) = self.admit(frame, false).await? else {
+                continue;
+            };
             match frame["type"].as_str() {
                 Some("control_response") => {
                     let response = &frame["response"];
@@ -165,9 +170,7 @@ impl<'a> Connection<'a> {
                     return Ok(());
                 }
                 Some("control_request") => {
-                    if let Some(request) = self.admit(frame, false).await? {
-                        self.approval(request, false).await?;
-                    }
+                    self.approval(frame, false, false).await?;
                 }
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)
@@ -175,6 +178,7 @@ impl<'a> Connection<'a> {
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?;
                     self.publish_inventory(&frame).await?;
+                    self.admit_identified(false).await?;
                 }
                 Some("system") if frame["subtype"] == "status" => {
                     self.observe_status(&frame)?;

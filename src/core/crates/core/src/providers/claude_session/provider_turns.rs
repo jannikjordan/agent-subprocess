@@ -102,9 +102,9 @@ impl Connection<'_> {
             self.claim(false, closing).await?;
             return Ok(Some(frame));
         }
-        // Decided without a wait, as before: by a policy, and for a sub-agent
-        // that an older app does not know.
-        let at_once = asks && (child || self.events.has_policy());
+        // Only a policy decides without a wait. Every question the app sees is
+        // held until its turn is known.
+        let at_once = asks && self.events.has_policy();
         match self.turns.lane {
             Lane::Cli(_) => self.show_cli(frame, closing).await?,
             Lane::Held(_) if at_once => return self.decide_bound(frame, closing).await,
@@ -138,8 +138,7 @@ impl Connection<'_> {
     /// Decide a question now, bound to the unclear part it came in.
     async fn decide_bound(&mut self, frame: Checked, closing: bool) -> Result<Option<Checked>> {
         // Boxed: a replayed frame can come back here.
-        let ticket = Box::pin(self.approval(frame, closing)).await?;
-        self.turns.bound.extend(ticket);
+        Box::pin(self.approval(frame, closing, true)).await?;
         Ok(None)
     }
 

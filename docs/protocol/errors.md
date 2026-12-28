@@ -73,6 +73,7 @@ An interactive session error may carry a `reason` that refines its code. Configu
 | `image_generation_failed` | `request_failed`, `no_image`, `invalid_image`, `artifact_write` | Image generation. |
 | `quota_exceeded` | `image_limit` | Image limit, with `tool` and optional `resets_at`. |
 | `provider_error` | `app_server_startup`, `app_server_lost`, `app_mcp_timeout` | App tools error. |
+| `provider_error` | `answer_unassigned` | The answer of a turn could not be told from a turn the CLI started by itself. |
 | `unsupported_setting` | `managed_mcp_conflict`, `mcp_sideload_disabled`, `mcp_server_filtered` | Managed MCP restriction. |
 
 `consumer_stalled` is a code reserved for SDKs, which report it when their control reserve fills or the consumer stalls under negotiated event credit. The core never sends it.

@@ -76,9 +76,7 @@ impl Connection<'_> {
                 // Nobody's: it counts once, what ended stays unexplained and
                 // what was granted for its part grants nothing.
                 self.consume(frame);
-                for ticket in std::mem::take(&mut self.turns.bound) {
-                    self.events.ledger(|ledger| ledger.bind(ticket, 0));
-                }
+                self.withdraw_bound();
             }
             if !closing {
                 self.turns.await_init();

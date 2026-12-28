@@ -10,9 +10,10 @@ from agent_subprocess import AnswerSnapshot, ApprovalRequest, ApprovalResolved, 
 from agent_subprocess._transport import handshake as _handshake
 from test_chat_check import ChatFixture, _HELLO, _LINE, answer
 from test_native_sessions import CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, expected, native
-from test_session_agents import claude_child_approval, task
+from test_session_agents import BASH, claude_child_approval, task
 
 WAITS = turns.WAITS
+Kept = turns.Kept
 MINE, origin, said, ended, user, notified = (
     turns.MINE, turns.origin, turns.said, turns.ended, turns.user, turns.notified)
 # A hold that outlasts the test: whatever happens earlier did not wait for it.
@@ -36,7 +37,7 @@ def denied(request_id):
 
 class ProviderTurnOrderTest(turns.ProviderTurnCase):
     async def second(self, session):
-        events = session.events()
+        events = Kept(session.events())
         await self.first_turn(session, events)
         await self.accepted(session.send("Second"))
         return events
@@ -108,7 +109,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             INIT, said("two"), ended("two", 3, **origin()),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             done = await self.turns(events, 2)
             self.assertEqual(self.whose(done), [(True, ["one"], "completed"), (True, ["two"], "completed")])
@@ -121,7 +122,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             *claude_approval("same", "Write", WRITE)[:1], {"wait_for_file": "never"},
         )
         async with self.opened(script, **HELD) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.accepted(session.send("First"))
             card = await self.until(events, ApprovalRequest)
             await self.accepted(session.send("Second"))
@@ -210,7 +211,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
         )
         async with self.client("claude", script, **WAITS) as client:
             async with await self.open(client, "claude", turn_deadline_seconds=2) as session:
-                events = session.events()
+                events = Kept(session.events())
                 await self.first_turn(session, events)
                 await self.accepted(session.send("Second"))
                 done = await self.turns_of(events, 2)
@@ -229,7 +230,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
     async def test_a_process_exit_ends_both_open_turns(self):
         script = self.script(*notified(), INIT, said("cli"), user("Second"))
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.until(events, AnswerSnapshot, text="cli")
             await self.accepted(session.send("Second"))
@@ -251,7 +252,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             ended("cli", 4, **origin()), ended("stale", 5),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             started = await self.until(events, turns.TurnStarted, command_id=None)
             await self.accepted(session.send("Second"))
@@ -276,7 +277,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
         )
         with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
             async with self.opened(script) as session:
-                events = session.events()
+                events = Kept(session.events())
                 await self.first_turn(session, events)
                 await self.written("working")
                 await asyncio.sleep(0.2)
@@ -291,6 +292,7 @@ class CheckedFrameTest(turns.ProviderTurnCase):
     """Nothing is decided, shown or granted before the frame is checked."""
 
     second = ProviderTurnOrderTest.second
+    failed_unassigned = ProviderTurnOrderTest.failed_unassigned
 
     @needs_debug_core
     async def test_a_repeated_ambiguous_result_never_completes_the_users_turn(self):
@@ -303,6 +305,28 @@ class CheckedFrameTest(turns.ProviderTurnCase):
             events = await self.second(session)
             [(_, texts, finished)] = await self.turns(events)
             self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_text_of_a_child_named_only_by_its_agent_is_not_the_answer(self):
+        script = self.script(
+            user("Second"), INIT, said("child", agent_id="task-9"), ended("mine", 2, user_message_uuid=MINE),
+        )
+        async with self.opened(script) as session:
+            events = await self.second(session)
+            [(_, texts, finished)] = await self.turns(events)
+            self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_second_unnamed_result_while_the_init_is_awaited_is_not_the_answer(self):
+        script = self.script(
+            user("Second"), *notified(), INIT, said("whose"), ended("whose", 2), ended("other", 3),
+            *interrupted("unassigned-2", acknowledged("unassigned-2"), ended("", 9, user_message_uuid=MINE)),
+        )
+        async with self.opened(script) as session:
+            events = await self.second(session)
+            await self.failed_unassigned(events)
             await self.close(session, events)
 
     @needs_debug_core
@@ -346,6 +370,40 @@ class CheckedFrameTest(turns.ProviderTurnCase):
                 await self.close(session, events)
 
     @needs_debug_core
+    async def test_an_older_sdk_gets_no_child_card_when_cli_frames_are_read_after_the_message(self):
+        # The adapter can write the message before it reads what the CLI said on its own.
+        script = self.script(
+            task("task_started", task_type="local_agent", task_id="task-9", run_id="run-9"),
+            user("Second"), *notified(), INIT, said("cli"),
+            claude_child_approval("child", agent="task-9")[0], denied("child"),
+            ended("cli", 2, **origin()), INIT, said("mine", user_message_uuid=MINE),
+            ended("mine", 3, user_message_uuid=MINE),
+        )
+        with self.older_sdk():
+            async with self.opened(script) as session:
+                events = await self.second(session)
+                [(_, texts, finished)] = await self.turns(events)
+                self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
+                await self.close(session, events)
+
+    @needs_debug_core
+    async def test_an_older_sdks_child_request_is_shown_once_the_message_is_named(self):
+        ask, allow = claude_child_approval("child", agent="task-9", behavior="allow", updatedInput=BASH)
+        script = self.script(
+            task("task_started", task_type="local_agent", task_id="task-9", run_id="run-9"),
+            *notified(), user("Second"), INIT, ask, said("mine", user_message_uuid=MINE), allow,
+            ended("mine", 2, user_message_uuid=MINE),
+        )
+        with self.older_sdk():
+            async with self.opened(script, **HELD) as session:
+                events = await self.second(session)
+                [(_, texts, finished)] = await self.turns(
+                    events, answer=lambda card: session.reply(card.request_id, "allow"))
+                # Both are of this turn; which reaches the app first is not fixed.
+                self.assertEqual((sorted(texts), finished.outcome), (["card", "mine"], "completed"))
+                await self.close(session, events)
+
+    @needs_debug_core
     async def test_the_grant_of_a_held_request_ends_with_the_cli_turn(self):
         script = self.script(
             task("task_started", task_type="local_agent", task_id="task-9", run_id="run-9"),
@@ -354,10 +412,10 @@ class CheckedFrameTest(turns.ProviderTurnCase):
             INIT, said("mine", user_message_uuid=MINE), ended("mine", 3, user_message_uuid=MINE),
         )
         with self.older_sdk():
-            async with self.opened(script) as session:
+            async with self.opened(script, **HELD) as session:
                 events = await self.second(session)
                 [(_, texts, finished)] = await self.turns(events)
-                self.assertEqual((texts, finished.outcome), (["card", "mine"], "completed"))
+                self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
                 await self.close(session, events)
 
     @needs_debug_core

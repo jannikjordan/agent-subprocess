@@ -136,6 +136,7 @@ impl<'a> Connection<'a> {
         if self.turns.cli_turn().is_none() {
             self.output.start_turn();
         }
+        self.turns.sent(id, &prompt_id);
         self.turns.named = false;
         self.turns.init_by = None;
         self.turn = Some(Turn {

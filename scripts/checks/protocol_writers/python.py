@@ -1,10 +1,14 @@
-"""The Python SDK's literal tables."""
+"""The Python SDK's literal tables and frame tables."""
 
 import json
+import re
 import textwrap
+from dataclasses import replace
 
 import feature_tables
 import host_tables
+
+from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Table, Variants
 
 
 def wrap(line: str, width: int = 100) -> list[str]:
@@ -101,4 +105,131 @@ def render(data: dict, model) -> str:
     lines.append("RUN_EVIDENCE = frozenset({")
     lines.extend(f"    {key!r}," for key in run["evidence"])
     lines.append("})")
+    return "\n".join(lines) + "\n"
+
+
+class Tree:
+    """A literal that breaks into one entry per line where it does not fit."""
+
+    def __init__(self, opening: str, entries: list, closing: str):
+        self.opening, self.entries, self.closing = opening, entries, closing
+
+    def holds_mapping(self) -> bool:
+        return self.opening.endswith("{") or any(
+            isinstance(value, Tree) and value.holds_mapping() for _, value in self.entries)
+
+    def flat(self) -> str:
+        """The literal on one line."""
+        line = ", ".join(head + (value if isinstance(value, str) else value.flat()) for head, value in self.entries)
+        single = "," if self.opening == "(" and len(self.entries) == 1 else ""
+        return f"{self.opening}{line}{single}{self.closing}"
+
+    def render(self, indent: str = "", prefix: str = "", width: int = 118) -> str:
+        line = self.flat()
+        # A table keeps one line per member; only a short one of plain members stays on one.
+        dictionary = self.opening.endswith("{")
+        plain = all(isinstance(value, str) for _, value in self.entries)
+        if (plain or not dictionary) and not any(
+                isinstance(value, Tree) and value.holds_mapping() for _, value in self.entries) \
+                and len(indent) + len(prefix) + len(line) < width:
+            return line
+        inner = indent + "    "
+        lines = [self.opening]
+        for head, value in self.entries:
+            text = value if isinstance(value, str) else value.render(inner, head, width)
+            lines.append(f"{inner}{head}{text},")
+        return "\n".join(lines + [indent + self.closing])
+
+
+def call(name: str, *arguments, **keywords):
+    """The source of a call; a default keyword value of None is left out."""
+    entries = [("", value) for value in arguments]
+    entries += [(f"{key}=", value) for key, value in keywords.items() if value is not None]
+    return Tree(f"{name}(", entries, ")")
+
+
+def mapping(entries: dict, wrapper: str = "") -> Tree:
+    opening, closing = (f"{wrapper}({{", "})") if wrapper else ("{", "}")
+    return Tree(opening, [(f"{name!r}: ", value) for name, value in entries.items()], closing)
+
+
+def check_source(check: Check):
+    """The Python source of one check: the function of its name in `_codec/fields.py`."""
+    name, args = f"_{check.kind}", check.args
+    if not args:
+        return name
+    if check.kind == "text":
+        least, most, pattern = args
+        return call(name, str(least), str(most), pattern=None if pattern is None else repr(pattern))
+    if check.kind == "array":
+        each, least, most, unique = args
+        return call(name, *([] if each is None else [check_source(each)]), unique="True" if unique else None,
+                    least=str(least) if least else None, most=None if most is None else str(most))
+    source = [check_source(value) if isinstance(value, Check) else repr(value) for value in args if value is not None]
+    if check.kind in ("matches", "lacking"):
+        source[-1] = call("re.compile", source[-1])
+    return call(name, *source)
+
+
+def field_source(field: Field):
+    """The source of one member."""
+    if field == FORBIDDEN:
+        return "_FORBIDDEN"
+    keywords = dict(required=None if field.required else "False", inner=inner_source(field.inner),
+                    unsigned="True" if field.unsigned else None, unique="True" if field.unique else None)
+    return call("Field", check_source(field.check), **keywords)
+
+
+def inner_source(inner: object):
+    """The source of what a value holds inside, None for nothing."""
+    match inner:
+        case None:
+            return None
+        case True:
+            return "True"
+        case Table():
+            return mapping({name: field_source(field) for name, field in inner.members.items()},
+                           "_ClosedMembers" if inner.closed else "")
+        case Items(each=None):
+            return "(None,)"
+        case Items():
+            each = inner.each if isinstance(inner.each, str) else inner_source(inner.each)
+            return Tree("(", [("", each)], ")")
+        case EveryMember():
+            return call("_EveryMember", field_source(inner.field))
+        case Payload():
+            return call("PlainPayload" if inner.plain else "ExactPayload", str(inner.limit))
+    raise ValueError(f"the tables do not spell this: {inner}")
+
+
+def table_source(table: object) -> Tree:
+    """The source of one table of `frames.describe`."""
+    match table:
+        case Variants():
+            return mapping({name: inner_source(value) for name, value in table.tables.items()})
+        case Choices():
+            return Tree("(", [("", repr(row)) for row in table.rows], ")")
+    return inner_source(table)
+
+
+def render_frames(tables: dict) -> str:
+    """The module of the frame tables."""
+    # The SDK compares the members of a cached status row itself (`_codec/providers.py`).
+    tables = {**tables, "STATUS_ROW": replace(tables["STATUS_ROW"], closed=False)}
+    bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()]
+    text = "\n".join(bodies)
+    helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
+    lines = [
+        '"""Generated from the protocol schemas. Do not edit.',
+        "",
+        "Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
+        '"""',
+        "",
+        *(["import re", ""] if "re.compile(" in text else []),
+        "from ._codec.fields import (",
+        *(f"    {name}," for name in helpers),
+        ")",
+        "",
+        *bodies,
+    ]
     return "\n".join(lines) + "\n"
