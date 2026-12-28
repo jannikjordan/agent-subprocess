@@ -177,7 +177,9 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         fixtures = REPOSITORY / "tests/conformance/install-invalid-frames.json"
         # Only the last row is a success that lacks a value. The core's own tests
         # prove that it never builds the others.
-        rows = json.loads(fixtures.read_text(encoding="utf-8"))
+        # The executable must be absolute on this host, or the path is refused first.
+        rows = json.loads(fixtures.read_text(encoding="utf-8").replace(
+            "/home/fixture/codex", Path(os.path.abspath("/home/fixture/codex")).as_posix()))
         for index, result in enumerate(rows):
             with self.subTest(result=result):
                 decoder = InstallOperation("codex", 10, False, operation_id=_ID.hex)
