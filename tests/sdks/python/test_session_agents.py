@@ -885,6 +885,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script, **STOP_LIMIT) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
@@ -1131,7 +1133,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     def claude_turns(self, *steps):
         return claude_scenario(
-            self.workspace, "manual", claude_input("First"), native("claude.system_init"), *steps,
+            self.workspace, "manual", claude_input("First"), {"touch": "prompted"}, native("claude.system_init"), *steps,
             {"touch": "answered"},
         )
 
@@ -1553,6 +1555,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
@@ -1574,6 +1578,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
