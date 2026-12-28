@@ -104,6 +104,10 @@ _OPERATIONS = [
     ("install_cli", {"outcome": "error", "error": {"code": "cancelled", "message": "m"}}),
 ]
 EXTRA_FRAMES += [{"type": "finished", name: {**_INSTALL, **result}} for name, result in _OPERATIONS]
+ANSWERS = {"queries": [[["run", "prompt_only", "ephemeral", False, None], [0]],
+                       [["interactive", None, "persistent", True, "ask"], [0]]], "answers": [_ROW]}
+EXTRA_FRAMES.append({"type": "finished", "providers": [{**_ENTRY, "status_answers": ANSWERS},
+                                                       {**_ENTRY, "provider": "claude"}]})
 _MODEL = {"id": "a", "model": "a", "display_name": "A", "effort_levels": ["low"], "context_window": 1,
           "aliases": ["b"]}
 EXTRA_FRAMES.append({"type": "finished", "providers": [{**_ENTRY, "models": [_MODEL]},

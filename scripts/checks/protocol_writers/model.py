@@ -25,8 +25,11 @@ and is compared with the protocol schemas.
 What the description leaves to later steps or says more strictly than the schema:
 
 - A time (`resets_at`) is any string here; the SDK parses it where it uses it.
-- A nested value without a shape (`operation_facts_v1`, `status_answers`) has its own
-  reader, and so has the sign-in result `finished.auth`.
+- `operation_facts_v1` and `feature_checks` of an inventory entry have no shape: a reader
+  hands them back to the core as it got them, and the core judges them. It reads three
+  things of them: `install_cli`, judged by `INSTALLER_AVAILABILITY` of the entry's provider;
+  which members are there for the operation asked (`INVENTORY_OPERATION_FACTS`); and an
+  `auth.reason` that is the public code of the entry's error (`PUBLIC_AUTH_REASONS`).
 - `tool`, `remedy` and `reason` of a session error come together as the schema says. The
   Python SDK checks only that the reason fits the code; CS1 confirms what the core sends
   before it refuses a lone member.
@@ -132,6 +135,14 @@ class Rule:
     - `min_length` counts text; `is` a JSON type (`integer` and `number` as above);
       `in` the values, by JSON equality; `never` refuses every value.
     - `matches` is (Field,): the value passes its check and what it holds inside.
+    - `rows` is (member,): an array of at least one object, no two with an equal `member`.
+
+    On an object with arrays among its members, where each item of `source` is an array:
+    - `distinct_at` is (source, position): no two items hold an equal value there.
+    - `indexes` is (source, position, target): each item holds there a list of numbers,
+      each below the length of `target`.
+    - `picked_rows` is (source, position, target, member): the items of `target` that
+      each of those lists picks pass `rows`.
     """
 
     kind: str
@@ -147,7 +158,7 @@ class Variants:
 
 
 @dataclass(frozen=True)
-class Choices:
-    """For each member of a key, the values it takes beside null."""
+class Positions:
+    """An array of exactly these members, one `Field` per position."""
 
-    rows: tuple
+    fields: tuple

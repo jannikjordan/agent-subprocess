@@ -285,13 +285,17 @@ class Walker:
             return Check("lacking", (check, excluded["pattern"]))
         raise ValueError(f"the tables do not translate this `not`: {node}")
 
+    def largest(self) -> int:
+        """The unsigned 64-bit maximum, which `_whole` assumes."""
+        return self.load("common")["$defs"]["usage_count"]["maximum"]
+
     def integer(self, node: dict) -> tuple:
         form = node.get("x-integer")
         if form is None:
             raise ValueError(f"an integer needs x-integer (whole, token or unsigned): {node}")
         if form == "token":
             return Check("is_protocol_token"), None, {}
-        largest = self.load("common")["$defs"]["usage_count"]["maximum"]  # `_whole` assumes it
+        largest = self.largest()
         least, most = node["minimum"], node.get("maximum", largest)
         if form == "unsigned":
             return Check("uint", (least, most)), None, {"unsigned": True}

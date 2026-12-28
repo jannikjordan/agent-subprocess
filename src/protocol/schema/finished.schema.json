@@ -67,6 +67,7 @@
           "const": "finished"
         },
         "providers": {
+          "x-operation-facts": {"auth": ["install_cli", "gui_sign_in"]},
           "type": "array",
           "minItems": 2,
           "maxItems": 2,

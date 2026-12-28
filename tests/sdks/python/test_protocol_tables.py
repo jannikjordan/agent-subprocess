@@ -175,6 +175,22 @@ class ProtocolTablesTest(unittest.TestCase):
         for key, value in node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ():
             yield from self.nodes(value, (*path, key))
 
+    def test_the_inventory_rules_an_sdk_applies_are_described(self):
+        description = Description(generator.describe_frames())
+        setup = "https://developers.openai.com/codex/cli/"
+        offered = {"reason": None, "source": "https://chatgpt.com/codex/install.sh", "setup_url": setup, "remedy": None}
+        for facts, admitted in (
+            (offered, True),
+            ({**offered, "reason": "unsafe_home", "source": None}, True),
+            ({**offered, "source": None}, False),  # nothing to offer and no reason why
+            ({**offered, "source": "https://claude.ai/install.sh"}, False),  # another provider's
+        ):
+            with self.subTest(facts=facts):
+                self.assertIs(description.table("INSTALLER_CODEX", facts), admitted)
+        self.assertEqual(_protocol_tables.INVENTORY_OPERATION_FACTS,
+                         (("auth", "install_cli"), ("auth", "gui_sign_in")))
+        self.assertEqual(_protocol_tables.PUBLIC_AUTH_REASONS, ("cli_too_old",))
+
     def node_at(self, schema, path):
         for key in path:
             schema = schema[key]

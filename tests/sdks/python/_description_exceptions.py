@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from _description import is_absolute
+from _description_frames import ANSWERS
 from _policy_cells import load_generator
 
 _load = load_generator().load
@@ -42,6 +43,17 @@ class Allowed:
     changed: Callable[[object, dict], bool]  # the value and the object that holds it
     good: Callable[[object, dict], object]
     error: str | None = None  # part of the schema's error; None where the schema admits the value
+
+
+_ANSWERS = ANSWERS
+_ROW = ANSWERS["answers"][0]
+
+
+def _rows_named_once(value: object) -> bool:
+    if not isinstance(value, list) or not value or not all(isinstance(row, dict) for row in value):
+        return False
+    names = [row.get("name") for row in value]
+    return len({str(name) for name in names}) == len(names)
 
 
 def _not_a_path(value: object, _) -> bool:
@@ -90,8 +102,19 @@ EXCEPTIONS = [
           _too_long, lambda value, _: "x"),
     Allowed("x-integer whole: at most the unsigned 64-bit maximum", "finished", "providers.*.models.*.context_window",
             lambda value, _: isinstance(value, int) and value >= 2**64, lambda value, _: 1, None),
-    Allowed("x-names: a feature some registry knows", "status", "features.*.name",
-            lambda value, _: isinstance(value, str) and value not in _FEATURES, lambda value, _: "interactive"),
+    *[Allowed("x-names: a feature some registry knows", kind, path,
+              lambda value, _: isinstance(value, str) and value not in _FEATURES, lambda value, _: "interactive")
+      for kind, path in (("status", "features.*.name"), ("finished", "providers.*.status_answers.answers.*.name"))],
+    Allowed("a plain payload: a row number is written as an integer", "finished",
+            "providers.*.status_answers.queries.*.*.*", _written_as_float, lambda value, _: int(value)),
+    *_all("x-rows: an answer without a refusal has rows, and no name twice", "status", "features",
+          lambda value, parent: parent.get("refusal") is None and not _rows_named_once(value),
+          lambda _, __: [_ROW]),
+    *_all("x-picks: the schema cannot bound an index by another array", "finished", "providers.*.status_answers.queries",
+          lambda value, _: value != _ANSWERS["queries"], lambda _, __: _ANSWERS["queries"]),
+    *_all("a reader bounds no length of the status answers but by the frame", "finished",
+          "providers.*.status_answers.answers", lambda value, _: isinstance(value, list) and len(value) > 4096,
+          lambda _, __: _ANSWERS["answers"], ONE_OF),
     Allowed("x-inventory: no opt-in code", "finished", "providers.*.error.code",
             lambda value, _: isinstance(value, str) and value in _OPT_IN, lambda value, _: "cli_missing"),
     Allowed("x-frame: a reply names no review", "approval_reply", "request_id",
@@ -108,7 +131,7 @@ EXCEPTIONS = [
             lambda value, parent: isinstance(value, str) and 0 < len(value) <= 256
             and value != _setup_of(value, parent), _setup_of, ONE_OF),
     *_all("x-payload: a nested document has its own reader", "finished",
-          "providers.*.operation_facts_v1 providers.*.status_answers",
+          "providers.*.operation_facts_v1",
           lambda value, _: value == {}, lambda value, _: REMOVE, ONE_OF),
     *_all("format date-time: a time is parsed later", "finished",
           "providers.*.limits.*.resets_at providers.*.model_catalog_error.resets_at result.error.resets_at "
@@ -121,6 +144,12 @@ EXCEPTIONS = [
 def _replace(value: object, names: list, allowed: Allowed) -> bool:
     """Put the good value at every place under `value` that `names` and the exception match."""
     name, rest = names[0], names[1:]
+    if name == "*" and not rest:  # each item of a list is the value
+        matched = [index for index, item in enumerate(value)
+                   if allowed.changed(item, value)] if isinstance(value, list) else []
+        for index in matched:
+            value[index] = allowed.good(value[index], value)
+        return bool(matched)
     if name == "*":
         return isinstance(value, list) and any([_replace(item, rest, allowed) for item in value])
     if not isinstance(value, dict) or name not in value:

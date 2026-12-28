@@ -54,13 +54,8 @@ class InstallResult:
 
 
 def availability(provider, data) -> InstallerAvailability:
-    sources, setup = tables.INSTALL_SOURCES[provider]
-    if type(data) is dict and data.keys() == tables.INSTALL_AVAILABILITY_MEMBERS:
-        source, reason = data["source"], data["reason"]
-        # An available installer without a source would offer nothing to run.
-        if (data["setup_url"] == setup and source in (None, *sources) and reason in (None, *tables.INSTALL_REASONS)
-                and data["remedy"] in (None, *tables.INSTALL_REMEDIES) and (reason is not None or source is not None)):
-            return InstallerAvailability(**data)
+    if frames.INSTALLER_AVAILABILITY[provider](data):
+        return InstallerAvailability(**data)
     raise _bad_frame("Invalid installer availability.")
 
 

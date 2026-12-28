@@ -663,7 +663,7 @@
               "additionalProperties": false,
               "required": ["reason", "minimum_version"],
               "properties": {
-                "reason": {"enum": [null, "cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"]},
+                "reason": {"x-public-code": ["cli_too_old"], "enum": [null, "cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"]},
                 "minimum_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
               }
             }

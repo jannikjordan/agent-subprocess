@@ -27,6 +27,7 @@
     "features": {
       "type": "array",
       "x-unique-items": true,
+      "x-rows": "name",
       "items": {"$ref": "#/$defs/row"}
     }
   },
@@ -50,6 +51,8 @@
       },
     "status_answers": {
       "description": "The default answers of one inventory entry, asked for with status_answers in list_providers: every feature_status question without selected features or native tools. answers holds each row once; queries lists each question by its key [operation, permissions, session, resume, approval_mode], null where the question carries no such member, with the numbers of its rows in answers.",
+      "x-unique-at": ["queries", 0],
+      "x-picks": ["queries", 1, "answers", "name"],
       "type": "object",
       "required": ["queries", "answers"],
       "additionalProperties": false,

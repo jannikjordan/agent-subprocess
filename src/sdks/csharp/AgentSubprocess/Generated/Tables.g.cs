@@ -640,6 +640,12 @@ internal static class QueueRules
     public static readonly (string Kind, string? Status)[] Droppable = [("answer_delta", null), ("tool_call", "updated"), ("approval_review_started", null)];
 }
 
+internal static class InventoryRules
+{
+    public static readonly (string Operation, string Member)[] OperationFacts = [("auth", "install_cli"), ("auth", "gui_sign_in")];
+    public static readonly IReadOnlyList<string> PublicAuthReasons = ["cli_too_old"];
+}
+
 internal static class AuthRoutes
 {
     /// The routes that run in the caller's own terminal.
