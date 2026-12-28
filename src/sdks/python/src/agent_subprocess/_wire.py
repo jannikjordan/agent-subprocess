@@ -42,6 +42,29 @@ from ._json_syntax import (
     _skip_space,
     _skip_value,
 )
+from ._fields import (
+    MAX_COUNT,
+    ByMember,
+    ExactPayload,
+    Field,
+    PlainPayload,
+    _ClosedMembers,
+    _EveryMember,
+    _FORBIDDEN,
+    _is_bool,
+    _is_feature_list,
+    _is_list,
+    _is_nonempty_str,
+    _is_object,
+    _is_optional_object,
+    _is_optional_str,
+    _is_percent,
+    _is_protocol_token,
+    _is_str,
+    _matches,
+    _one_of,
+    _whole,
+)
 from ._models import (
     RunSettingError,
     FeatureStatus,
@@ -78,8 +101,6 @@ MAX_REPORT_SPEC_BYTES = 64 * 1024
 # normalized numbers can grow, so the frame check allows some headroom.
 MAX_REPORT_BYTES = 16 * 1024
 MAX_REPORT_STRING_BYTES = 1024
-# Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
-MAX_COUNT = 2**64 - 1
 if TYPE_CHECKING:
     from ._auth import AuthResult
 
@@ -137,7 +158,6 @@ _OPT_IN_RESULT_FIELDS = {
     "usage_readings": "max_used_percent",
     "image_cleanup_error": "images",
 }
-_FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol/errors.md).
 _STATUS_OF_CODE = {"timeout": "timed_out", "cancelled": "cancelled"}
@@ -671,59 +691,6 @@ def _snapshot_exact_object(source: object, byte_limit: int) -> _ExactPayload:
     raise _bad_request("The request payload must be a strict JSON object within its limits.")
 
 
-Check = Callable[[object], bool]
-
-
-@dataclass(frozen=True, slots=True)
-class ByMember:
-    """Top-level field whose shape depends on another frame member."""
-
-    name: str
-    fields: Mapping[str, "Field"]
-
-
-@dataclass(frozen=True, slots=True)
-class ExactPayload:
-    """A strict nested JSON field with an inclusive compact byte limit."""
-
-    byte_limit: int
-
-
-@dataclass(frozen=True, slots=True)
-class PlainPayload(ExactPayload):
-    """A strict field that holds text, booleans, null and whole numbers only.
-
-    It decodes to plain values. Large ones are much faster to read this way,
-    since no compact copy of exact numbers is built token by token.
-    """
-
-
-# A field can hold a shaped object, an array of shaped objects or scalars,
-# strict JSON, or arbitrary JSON (True).
-Inner = (
-    Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None] | ByMember | ExactPayload
-    | Literal[True]
-)
-
-
-@dataclass(frozen=True, slots=True)
-class Field:
-    """One known frame member: how to check it and which parts to decode.
-
-    The same table drives decoding (`inner` names the known members of an
-    object or of each array item) and validation (`check`, `required`).
-    """
-
-    check: Check
-    required: bool = True
-    inner: Inner | None = None
-    content_limit: int | None = None
-    counts_as_content: bool = False
-    unique: bool = False
-    unsigned: bool = False
-    strict_descendants_only: bool = False
-
-
 def _exact_projection(field: Field) -> Field | None:
     """Keep the strict descendants of a value that the frame will discard."""
     inner = field.inner
@@ -957,81 +924,6 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
 # Field checks --------------------------------------------------------------
 
 
-def _is_str(value: object) -> bool:
-    return isinstance(value, str)
-
-
-def _is_nonempty_str(value: object) -> bool:
-    return isinstance(value, str) and value != ""
-
-
-def _is_optional_str(value: object) -> bool:
-    return value is None or isinstance(value, str)
-
-
-def _is_bool(value: object) -> bool:
-    return isinstance(value, bool)
-
-
-def _is_object(value: object) -> bool:
-    return isinstance(value, dict)
-
-
-def _is_optional_object(value: object) -> bool:
-    return value is None or isinstance(value, dict)
-
-
-def _is_list(value: object) -> bool:
-    return isinstance(value, list)
-
-
-def _is_protocol_token(value: object) -> bool:
-    return type(value) is int  # the integer token, not 1.0 or 1e0
-
-
-def _one_of(*choices: str) -> Check:
-    return lambda value: isinstance(value, str) and value in choices
-
-
-def _matches(pattern: re.Pattern[str]) -> Check:
-    return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
-
-
-def _whole(minimum: int, maximum: int = MAX_COUNT) -> Check:
-    """A mathematical integer between the given bounds, as JSON Schema
-    counts them: 1.0 is one. The test is exact and runs before any conversion."""
-
-    def check(value: object) -> bool:
-        if type(value) is int:
-            return minimum <= value <= maximum
-        if type(value) is Decimal:
-            return minimum <= value <= maximum and value == value.to_integral_value()
-        return False
-
-    return check
-
-
-def _is_feature_list(value: object) -> bool:
-    matches = _matches(_FEATURE)
-    return isinstance(value, list) and all(map(matches, value)) and len(set(value)) == len(value)
-
-
-def _is_percent(value: object) -> bool:
-    return type(value) in (int, Decimal) and 0 <= value <= 100  # type: ignore[operator]
-
-
-class _EveryMember(dict):
-    """Fields of an object with free member names, which all share `field`."""
-
-    def __init__(self, field: Field):
-        super().__init__()
-        self._field = field
-
-    def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
-        return self._field
-
-
-_FORBIDDEN = Field(lambda value: False, required=False)  # the schema's `not`
 _SCALAR = Field(lambda value: True)  # an array item, checked by its array
 _FEATURE_LIST = Field(_is_feature_list, required=False, inner=(None,))
 
@@ -1048,11 +940,6 @@ _INVENTORY_ERROR = Field(
     _is_optional_object,
     inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy", "resets_at")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - (_OPT_IN_ERROR_CODES.keys() | {"limit_unsupported"}))))},
 )
-class _ClosedMembers(dict[str, Field]):
-    def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
-        return super().get(key, _FORBIDDEN)
-
-
 _USAGE_COUNTS = tuple(RunUsage.__dataclass_fields__)
 _USAGE_COUNT = _whole(0)
 _USAGE_SUMMARY = Field(_is_object, required=False, inner=_ClosedMembers({
