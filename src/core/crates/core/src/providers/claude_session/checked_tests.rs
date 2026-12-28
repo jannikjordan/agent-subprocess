@@ -165,8 +165,7 @@ fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
 /// A replayed record read before the answer to `initialize` changes nothing.
 #[tokio::test]
 async fn startup_records_pass_the_same_check() {
-    let mut settings = chat();
-    settings.resume = Some(ID.into());
+    let settings = chat();
     let status = json!({"type":"system", "subtype":"status", "permissionMode":"auto",
         "session_id":ID, "isReplay":true});
     let answer = json!({"type":"control_response",
