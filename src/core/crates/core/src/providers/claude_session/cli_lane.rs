@@ -12,10 +12,7 @@ impl Connection<'_> {
         let place = (self.settings.provider_turns && !closing)
             .then(|| self.events.cli_place())
             .flatten();
-        // What was granted while this part was unclear ends with this turn.
-        for ticket in std::mem::take(&mut self.turns.bound) {
-            self.events.ledger(|ledger| ledger.bind(ticket, turn));
-        }
+        self.withdraw_bound();
         self.turns.lane = Lane::Cli(Cli {
             turn,
             shown: place.is_some(),
@@ -23,6 +20,14 @@ impl Connection<'_> {
         });
         self.events.send(ProviderEvent::CliStarted(turn, place)).await?;
         Ok(())
+    }
+
+    /// What was granted while a part was unclear is not the user turn's, and it
+    /// moves to no other turn: no reply is written for it any more.
+    pub(super) fn withdraw_bound(&mut self) {
+        for ticket in std::mem::take(&mut self.turns.bound) {
+            self.events.ledger(|ledger| ledger.bind(ticket, 0));
+        }
     }
 
     /// The bound of the held frames: show them as an answer of its own.

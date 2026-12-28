@@ -88,44 +88,6 @@ async fn replayed_and_foreign_frames_register_no_spawning_call() {
 }
 
 #[tokio::test]
-async fn a_policy_grant_made_while_unclear_ends_with_the_turn_of_the_cli() {
-    let settings = chat();
-    let store = Store::new(Provider::Claude, None);
-    let (events, mut received) = ProviderEvents::for_test();
-    events.set_test_policy("auto_approve");
-    events.ledger(|ledger| ledger.verified());
-    let (mut connection, _peer) = open(&settings, &events, &store);
-    connection.receive(background("task_started"), false).await.unwrap();
-    connection.receive(background("task_notification"), false).await.unwrap();
-    connection.receive(question("ask"), false).await.unwrap();
-    let ticket = std::iter::from_fn(|| received.try_recv().ok())
-        .find_map(|event| match event {
-            ProviderEvent::Approval(request) => request.key.ticket,
-            _ => None,
-        })
-        .expect("the policy's request is published at once");
-    let granted = || events.ledger(|ledger| ledger.verdict(ticket, Instant::now()));
-    assert!(granted());
-    let result = json!({"type":"result", "session_id":ID, "uuid":"cli-result", "subtype":"success",
-        "is_error":false, "result":"heard", "origin":{"kind":"task-notification"}});
-    let said = json!({"type":"assistant", "session_id":ID, "uuid":"said",
-        "message":{"model":"claude-haiku-5-5", "content":[{"type":"text", "text":"heard"}]}});
-    connection.receive(said, false).await.unwrap();
-    connection.receive(result, false).await.unwrap();
-    assert!(!granted(), "the CLI's turn ended");
-}
-
-/// The ticket of the request that was published.
-fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
-    std::iter::from_fn(|| received.try_recv().ok())
-        .find_map(|event| match event {
-            ProviderEvent::Approval(request) => request.key.ticket,
-            _ => None,
-        })
-        .expect("the request is published at once")
-}
-
-#[tokio::test]
 async fn a_replayed_or_foreign_control_request_replaces_nothing() {
     let settings = chat();
     let store = Store::new(Provider::Claude, None);
@@ -162,6 +124,42 @@ async fn a_spawn_needs_a_known_session_and_a_known_owning_turn() {
     let known = ["other", "unknown", "after", "nested"]
         .map(|call| events.ledger(|ledger| ledger.has_call(call)));
     assert_eq!(known, [false, false, false, true]);
+}
+
+#[tokio::test]
+async fn a_policy_grant_made_while_unclear_is_withdrawn_when_the_part_becomes_a_cli_turn() {
+    for hidden in [false, true] {
+        let settings = chat();
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        events.set_test_policy("auto_approve");
+        events.ledger(|ledger| ledger.verified());
+        let _taken: Vec<_> = std::iter::from_fn(|| events.cli_place()).take(if hidden { 64 } else { 0 }).collect();
+        let (mut connection, _peer) = open(&settings, &events, &store);
+        connection.receive(background("task_started"), false).await.unwrap();
+        connection.receive(background("task_notification"), false).await.unwrap();
+        connection.receive(question("ask"), false).await.unwrap();
+        let ticket = ticket(&mut received);
+        let granted = || events.ledger(|ledger| ledger.verdict(ticket, Instant::now()));
+        assert!(granted());
+        let said = json!({"type":"assistant", "session_id":ID, "uuid":"said",
+            "message":{"model":"claude-haiku-5-5", "content":[{"type":"text", "text":"heard"}]}});
+        connection.receive(said, false).await.unwrap();
+        // The held part becomes a turn, which stays open.
+        connection.unplaced(false).await.unwrap();
+        assert!(connection.turns.cli_turn().is_some());
+        assert!(!granted(), "hidden: {hidden}");
+    }
+}
+
+/// The ticket of the request that was published.
+fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
+    std::iter::from_fn(|| received.try_recv().ok())
+        .find_map(|event| match event {
+            ProviderEvent::Approval(request) => request.key.ticket,
+            _ => None,
+        })
+        .expect("the request is published at once")
 }
 
 #[tokio::test]

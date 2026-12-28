@@ -35,7 +35,7 @@ impl Ledger {
         }
     }
 
-    /// The request's grant lasts only while `turn` is open, too.
+    /// The request's grant lasts only while `turn` is open, too; turn 0 never is.
     pub fn bind(&mut self, ticket: u64, turn: u64) {
         if let Some(request) = self.requests.iter_mut().find(|request| request.ticket == ticket) {
             request.eligible = turn;

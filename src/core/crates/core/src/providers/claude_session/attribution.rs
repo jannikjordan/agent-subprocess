@@ -64,7 +64,7 @@ pub(super) struct Attribution {
     /// The user turn behind each background record.
     causes: BTreeMap<String, Option<u64>>,
     /// Requests decided at once while their part was unclear: if it becomes a
-    /// turn of the CLI's own, their grants end with that turn.
+    /// turn of the CLI's own, their grants are withdrawn.
     pub(super) bound: Vec<u64>,
     /// Until when the user turn's own `init` may still follow.
     pub(super) init_by: Option<Instant>,
