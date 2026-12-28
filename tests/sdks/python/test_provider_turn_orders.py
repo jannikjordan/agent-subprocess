@@ -292,6 +292,7 @@ class CheckedFrameTest(turns.ProviderTurnCase):
     """Nothing is decided, shown or granted before the frame is checked."""
 
     second = ProviderTurnOrderTest.second
+    failed_unassigned = ProviderTurnOrderTest.failed_unassigned
 
     @needs_debug_core
     async def test_a_repeated_ambiguous_result_never_completes_the_users_turn(self):
@@ -315,6 +316,17 @@ class CheckedFrameTest(turns.ProviderTurnCase):
             events = await self.second(session)
             [(_, texts, finished)] = await self.turns(events)
             self.assertEqual((texts, finished.outcome), (["mine"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_second_unnamed_result_while_the_init_is_awaited_is_not_the_answer(self):
+        script = self.script(
+            user("Second"), *notified(), INIT, said("whose"), ended("whose", 2), ended("other", 3),
+            *interrupted("unassigned-2", acknowledged("unassigned-2"), ended("", 9, user_message_uuid=MINE)),
+        )
+        async with self.opened(script) as session:
+            events = await self.second(session)
+            await self.failed_unassigned(events)
             await self.close(session, events)
 
     @needs_debug_core

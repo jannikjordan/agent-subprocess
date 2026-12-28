@@ -83,10 +83,11 @@ pub(super) struct Failing {
 }
 
 impl Attribution {
-    /// Whether background work ran or ended since the last result, so that a
-    /// frame without a sign can belong to either turn.
+    /// Whether a frame without a sign can belong to either turn: background
+    /// work ran or ended since the last result, or the user turn still waits
+    /// for its own `init` after a result that nobody could place.
     pub(super) fn unclear(&self) -> bool {
-        self.ended || !self.background.is_empty()
+        self.ended || !self.background.is_empty() || self.init_by.is_some()
     }
 
     pub(super) fn cli_turn(&self) -> Option<u64> {
@@ -208,7 +209,9 @@ impl Attribution {
     }
 
     pub(super) fn await_init(&mut self) {
-        self.init_by = Some(wait(hook_label!("claude-own-init"), INIT_WAIT));
+        // A further result of that kind buys no more time.
+        self.init_by
+            .get_or_insert_with(|| wait(hook_label!("claude-own-init"), INIT_WAIT));
     }
 
     /// The next time at which a wait here runs out.
