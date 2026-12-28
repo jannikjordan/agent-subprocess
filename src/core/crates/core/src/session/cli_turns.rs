@@ -52,7 +52,13 @@ impl<'a> Session<'a> {
     }
 
     /// The result of a turn arrived.
-    pub(super) fn turn_result(&mut self, id: u64, outcome: &'static str, follows: Option<u64>) {
+    pub(super) fn turn_result(
+        &mut self,
+        id: u64,
+        outcome: &'static str,
+        follows: Option<u64>,
+        ran: Option<(String, u64)>,
+    ) {
         if !self.is_active_turn(id) {
             return;
         }
@@ -68,6 +74,7 @@ impl<'a> Session<'a> {
         };
         if let Some(turn) = self.turn_mut(id) {
             turn.follows = follows;
+            turn.ran = ran;
             turn.end = Some((outcome, error));
         }
     }
@@ -84,7 +91,7 @@ impl<'a> Session<'a> {
         if self.request.provider_turns {
             failure = failure.with_reason("answer_unassigned");
         }
-        self.turn_result(id, "failed", None);
+        self.turn_result(id, "failed", None, None);
         if let Some(turn) = self.turn_mut(id) {
             turn.end = Some(("failed", Some(failure)));
         }

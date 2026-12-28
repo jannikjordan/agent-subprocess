@@ -345,7 +345,6 @@ async fn run_open(
                 "interrupted"
             };
             session.end_turns(turn_outcome, &pending_error);
-            session.end_agents();
             let outcome = if let Some(cleanup) = transport.cleanup {
                 let cleaned = cleanup.await;
                 #[cfg(debug_assertions)]

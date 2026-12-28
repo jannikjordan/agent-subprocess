@@ -79,6 +79,12 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// No turn of the CLI's own follows from a session it left.
+    pub(super) fn leave_agents(&mut self) {
+        self.trees.give_up();
+        self.finished_trees(false);
+    }
+
     /// The session ends: every execution and tree gets its end first.
     pub(super) fn end_agents(&mut self) {
         for end in self.trees.end_all() {

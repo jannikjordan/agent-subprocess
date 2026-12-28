@@ -232,9 +232,7 @@ impl<'a> Session<'a> {
         let (report, mode_changes_after, replaced) = match event {
             ProviderEvent::Resetting => {
                 self.native_id = Value::Null;
-                // No turn of the CLI's own follows from the session it left.
-                self.trees.give_up();
-                self.finished_trees(false);
+                self.leave_agents();
                 return Ok(());
             }
             ProviderEvent::Attested(report, after) => (report, after, None),
@@ -272,10 +270,7 @@ impl<'a> Session<'a> {
             }
             ProviderEvent::CliStarted(turn, place) => self.open_cli_turn(turn, place),
             ProviderEvent::CliFinished(turn, outcome, follows, ran) => {
-                self.turn_result(turn, outcome, follows);
-                if let Some(open) = self.cli.iter_mut().find(|open| open.id == turn) {
-                    open.ran = ran;
-                }
+                self.turn_result(turn, outcome, follows, ran);
             }
             ProviderEvent::Unassigned(turn) => {
                 self.answer_unassigned(turn);
@@ -384,6 +379,7 @@ impl<'a> Session<'a> {
     pub(super) fn end_turns(&mut self, outcome: &str, error: &Failure) {
         self.end_cli_turns(outcome, error);
         self.end_turn(outcome, Some(error), None);
+        self.end_agents();
     }
 
     pub(super) fn end_turn(&mut self, outcome: &str, error: Option<&Failure>, next_mode: Option<&str>) {

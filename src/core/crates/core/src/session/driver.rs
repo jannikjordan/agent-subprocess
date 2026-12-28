@@ -205,7 +205,7 @@ impl<'a> Session<'a> {
                 .iter()
                 .filter(|pending| !pending.in_flight && pending.terminal.is_none())
                 .filter_map(|pending| pending.deadline)
-                .min();
+                .chain(self.trees.deadline()).min();
             let credit = self
                 .request
                 .approval_policy
@@ -217,9 +217,7 @@ impl<'a> Session<'a> {
                 .as_ref()
                 .filter(|_| self.writer.event_credit_enabled())
                 .map(|_| Instant::now() + std::time::Duration::from_secs(1));
-            let tree = self.trees.deadline();
             let deadline = [
-                tree,
                 credit,
                 credit_poll,
                 self.startup,
@@ -262,7 +260,7 @@ impl<'a> Session<'a> {
                             return Err(Failure::new("provider_error", "The plan turn did not end after acceptance."));
                         }
                         self.interrupt(None)?;
-                    } else if deadline != tree {
+                    } else {
                         self.deny("timed_out", |pending| pending.deadline.is_some_and(|at| at <= Instant::now()));
                     }
                 }
