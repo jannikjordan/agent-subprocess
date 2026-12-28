@@ -12,9 +12,10 @@ from unittest.mock import patch
 
 from _binaries import real_core
 from _refused import assert_hides_run_id, refused_run
+from _repository import host_os
 from _scenarios import install_fake, observations
 from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
-from agent_subprocess import _client, _run_rules
+from agent_subprocess import _client
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH, expected_alternative
 
 ID = "00000000-0000-0000-0000-000000000000"
@@ -96,7 +97,7 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
     async def assert_entry_failure(self, selection, code, message, *, os=None, eligible=True):
         """Refuse through every entry. The core decides for the system it runs on,
         so a row written for another system is asserted there."""
-        host = _run_rules.host_os()
+        host = host_os()
         self.assertIn(host, SYSTEMS)
         if os is not None:
             self.assertIn(os, SYSTEMS)
@@ -154,8 +155,8 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_packaged_combination_matches_the_raw_wire_literal(self):
         await self.assert_entry_failure(request(output_schema=Poison(), reports=Poison()), "unsupported_setting",
-            COMBINED + expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH) + " "
-            + ("" if _run_rules.host_os() == "darwin" else
+            COMBINED + expected_alternative("output_schema", "claude", host_os(), SCHEMA_FRESH) + " "
+            + ("" if host_os() == "darwin" else
                "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. ")
             + REPORTS_FRESH)
 
@@ -211,21 +212,20 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
             transport.assert_called_once()
 
     async def test_static_discovery_uses_the_same_rules_and_is_immutable(self):
-        with patch.object(_run_rules, "host_os", return_value="darwin"):
-            info = ProviderInfo("codex")
-            checks = info.feature_status()
-            self.assertEqual(tuple(check.name for check in checks), ("output_schema", "reports", "answer_deltas"))
-            self.assertTrue(all(check.available and check.code is None for check in checks[:2]))
-            self.assertIn("developer_instructions", checks[1].deferred_checks)
-            blocked = info.feature_status(session="persistent")
-            self.assertFalse(blocked[1].available)
-            await self.assert_entry_failure(dataclasses.replace(request(reports=Poison(), session="persistent"), provider="codex"),
-                                            blocked[1].code, blocked[1].message, os="darwin")
-            selected = ProviderInfo("claude").feature_status(selected=("output_schema",))
-            self.assertIn(COMBINED, selected[1].message)
-            self.assertIs(type(checks[0]), FeatureStatus)
-            with self.assertRaises(dataclasses.FrozenInstanceError):
-                checks[0].available = False
+        info = ProviderInfo("codex")
+        checks = info.feature_status()
+        self.assertEqual(tuple(check.name for check in checks), ("output_schema", "reports", "answer_deltas"))
+        self.assertTrue(all(check.available and check.code is None for check in checks[:2]))
+        self.assertIn("developer_instructions", checks[1].deferred_checks)
+        blocked = info.feature_status(session="persistent")
+        self.assertFalse(blocked[1].available)
+        await self.assert_entry_failure(dataclasses.replace(request(reports=Poison(), session="persistent"), provider="codex"),
+                                        blocked[1].code, blocked[1].message, os="darwin")
+        selected = ProviderInfo("claude").feature_status(selected=("output_schema",))
+        self.assertIn(COMBINED, selected[1].message)
+        self.assertIs(type(checks[0]), FeatureStatus)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            checks[0].available = False
 
 
 class WireTest(unittest.IsolatedAsyncioTestCase):
@@ -261,7 +261,7 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
     async def test_attributed_wire_refuses_combination_before_invalid_payload(self):
         # The installed core has a fixture-independent packaged matrix.
         prefix = COMBINED
-        os = _run_rules.host_os()
+        os = host_os()
         schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
         reports = expected_alternative("reports", "claude", os, REPORTS_FRESH)
         error = await self.wire({"output_schema": None, "reports": {"malformed": True}})

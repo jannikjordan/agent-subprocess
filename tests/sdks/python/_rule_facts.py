@@ -7,14 +7,16 @@
 import dataclasses
 import json
 import os
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
-from _binaries import fake_core
+from _binaries import fake_core, real_core
 from _repository import REPOSITORY
 from _rule_answers import error_fields, settle, tracked
 from _rule_public import reduce
+from _rule_replay import real_hello
 from _rule_values import CASES
 from _scenarios import install_sidecar, read_observations, write_scenario
 from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, _core
@@ -38,6 +40,11 @@ def complete(features: list, missing: str | None = None) -> list:
     """The features of a current core with `features`, without the one a case misses."""
     return [name for name in (*features, *(name for name in _EXTRA_FEATURES if name not in features))
             if name != missing]
+
+
+def listing_steps(providers: list) -> tuple:
+    """What the fake core does for a listing: read it and answer `providers`."""
+    return _READ, {"emit": {"type": "finished", "providers": providers}}
 
 
 def check_steps(lane: bool) -> list:
@@ -94,7 +101,19 @@ class FakeCore:
                 await settle()
 
 
-def _entries(paths: list, auth: bool = False, only: str | None = None) -> list:
+def ask_real_core(info) -> None:
+    """Point the status queries of an inventory the fake core listed at the real
+    one, which holds every rule of the answers. The fake delivers no default
+    answers, so each query asks."""
+    if info._inventory is None or info._inventory.origin is None:
+        return
+    hello = real_hello(real_core())
+    origin = dataclasses.replace(info._inventory.origin, path=real_core(), core_version=hello.core_version,
+                                 features=hello.features, system=sys.platform)
+    object.__setattr__(info, "_inventory", dataclasses.replace(info._inventory, origin=origin, answers={}))
+
+
+def changed_entries(paths: list, auth: bool = False, only: str | None = None) -> list:
     """The two inventory entries with each path of a change applied to both,
     or to `only` that provider."""
     facts = CASES["facts"]
@@ -159,17 +178,19 @@ async def _ask(recorder, core, result: dict, operation: str, name: str, features
     # Auth facts carry the extension a request has to opt into.
     auth = operation == "auth"
     hello = dict(_HELLO, features=features)
-    finished = {"type": "finished", "providers": _entries(paths, auth, only)}
     options = {"include_models": True} if operation == "models" else {"operation": operation}
     try:
-        async with core.answering(hello, _READ, {"emit": finished}) as client:
+        async with core.answering(hello, *listing_steps(changed_entries(paths, auth, only))) as client:
             infos = await client.list_providers(**options)
     except Exception as error:
         result[f"{operation}/{name}"] = {"list_providers": recorder.outcomes.number(recorder.failure(error))}
         return
     sent = [_SENT] if missing and core_read(core) else []
     for info in infos:
-        answers = {key: recorder.status_outcome(info, query) for key, query in _queries(operation)}
+        ask_real_core(info)
+        case = f"facts {operation}/{name}/{info.provider}"
+        numbers = recorder.status_outcomes(info, {f"{case} {key}": query for key, query in _queries(operation)})
+        answers = {key.removeprefix(f"{case} "): number for key, number in numbers.items()}
         # Invalid facts come back as an entry with an error instead of an exception.
         answers["inventory"] = recorder.outcomes.number([
             info.version, info.compatible, None if info.error is None else error_fields(info.error), *sent])
@@ -199,7 +220,7 @@ def _operations(recorder) -> dict:
     run = RunRequest("codex", workspace, Prompt.text("Synthetic."), deadline_seconds=30)
     done = {"run_id": _RUN_ID, "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None}
     entries = [{key: value for key, value in entry.items() if key not in ("feature_checks", "features")}
-               for entry in _entries([])]
+               for entry in changed_entries([])]
     return {
         "run": ([_READ, {"emit": {"type": "finished", "result": done}}], lambda client: client.run(run)),
         "list_providers": ([_READ, {"emit": {"type": "finished", "providers": entries}}], providers),

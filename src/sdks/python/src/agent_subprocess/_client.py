@@ -32,7 +32,7 @@ from ._models import (
 )
 from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
-from ._session_wire import encode_command
+from ._session_wire import encode_command, offered_decision
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._install import InstallOperation, InstallResult
@@ -215,7 +215,6 @@ class Session:
         self._available.set()
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import offered_decision
         choice = offered_decision(data)
         try:
             if choice is not None:

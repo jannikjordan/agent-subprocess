@@ -7,8 +7,9 @@ from typing import Any
 
 from . import _protocol_tables as tables
 from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
-from ._run_rules import app_server_name, app_tools_fields
 from ._wire import (
+    app_server_name,
+    app_tools_fields,
     CANCEL_FRAME as _CANCEL_FRAME,
     ByMember,
     Field,
@@ -156,6 +157,12 @@ _COMMANDS = {
     "set_title": {"title": Field(_is_nonempty_str)},
     "close": {},
 }
+
+
+def offered_decision(data: dict) -> str | None:
+    """The core's answer to a card under the policy, if the card offers it."""
+    choice = data.get("policy_decision")
+    return choice if choice in data["decisions"] else None
 
 
 def encode_command(kind: str, command_id: str | None = None, /, **data: Any) -> bytes:

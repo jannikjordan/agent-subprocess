@@ -391,6 +391,30 @@ class ModelInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class _Origin:
+    """The core that listed an inventory, and the system it ran on."""
+
+    #: Text: a pickled path of one system does not load on another.
+    path: str = field(repr=False)
+    core_version: str
+    features: tuple[str, ...]
+    system: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Inventory:
+    """What `feature_status` needs of one listed entry: the facts as the core
+    sent them and its default answers. The origin is added once they are read.
+    A listing that failed has its error only, and no core is asked for it."""
+
+    facts: dict = field(default_factory=dict, repr=False)
+    answers: dict = field(default_factory=dict, repr=False)
+    origin: _Origin | None = field(default=None, repr=False)
+    requested: str | None = None
+    failure: "RunError | None" = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderInfo:
     """The installed CLI and a privacy-safe snapshot of its account status."""
 
@@ -405,17 +429,18 @@ class ProviderInfo:
     error: RunError | None = None
     features: tuple[str, ...] = ()
 
-    _hello_features: tuple[str, ...] = field(default=(), repr=False, compare=False, init=False)
-    _feature_checks: tuple = field(default=(), repr=False, compare=False, init=False)
-    _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
-    _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
+    _inventory: "_Inventory | None" = field(default=None, repr=False, compare=False, init=False)
     installer: "InstallerAvailability | None" = field(default=None, compare=False, init=False)
-    _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
     models: tuple[ModelInfo, ...] | None = None
     model_catalog_error: RunError | None = None
     auth_source: AuthSource | None = None
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        # Releases 0.7.0 to 0.18.0 kept their facts in members of their own, so
+        # their pickles have these lengths. They load as never probed.
+        if len(state) in (13, 16, 18, 19):
+            state = [*state[:10], None, *state[14:15], *state[16:19]]
+        _restore_slots(self, state)
 
     def feature_status(
         self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
@@ -423,7 +448,7 @@ class ProviderInfo:
         operation: Literal["run", "interactive", "auth"] | None = None, approval_mode: str = "ask",
         native_tools: tuple[str, ...] | list[str] = (),
     ) -> tuple[FeatureStatus, ...]:
-        """Check feature eligibility without launching a process.
+        """Check feature eligibility without starting a provider CLI.
 
         Omit operation for the legacy static schema, report and delta rules.
         Explicit run or interactive queries use this inventory's worker and
@@ -431,34 +456,15 @@ class ProviderInfo:
         is checked together with selected. Availability means eligible to
         request, with deferred_checks still required at launch. Workspace trust
         is a launch prerequisite and is never authorized by discovery.
+
+        A question without selected features or native tools is answered from
+        the inventory. Every other one, and any about a `ProviderInfo` built by
+        hand or changed with dataclasses.replace, blocks for one start of the core.
         """
-        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection, operation_status
+        from ._status import feature_status
 
-        if operation is not None:
-            return operation_status(self, operation, permissions, session, resume, selected, approval_mode, native_tools)
-        if native_tools != () and native_tools != []:
-            raise ValueError('native_tools requires operation="run" or operation="interactive".')
-
-        session = "ephemeral" if session is None else session
-        if type(resume) is not bool:
-            raise ValueError("resume must be a boolean.")
-        failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)
-        if failed:
-            raise ValueError(failed[1])
-        if type(selected) is not tuple or any(type(name) is not str or name not in FEATURES for name in selected):
-            raise ValueError("selected must be a tuple of registered run feature names.")
-        checks = []
-        for name in FEATURES:
-            mode = RunMode(self.provider, host_os(), permissions, "resume" if resume else session, (*selected, name))
-            failed = refusal(mode)
-            message = failed[1] if failed else None
-            deferred = () if failed else ("installation", "capabilities", "account", "workspace", "runtime")
-            if not failed and self.provider == "codex" and name == "reports":
-                deferred += ("developer_instructions",)
-                message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
-            checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
-                                        deferred_checks=deferred))
-        return tuple(checks)
+        return feature_status(self, permissions=permissions, session=session, resume=resume, selected=selected,
+                              operation=operation, approval_mode=approval_mode, native_tools=native_tools)
 
 
 @dataclass(frozen=True, slots=True)

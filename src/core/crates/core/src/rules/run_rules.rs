@@ -761,7 +761,10 @@ mod tests {
     #[test]
     fn every_alternative_is_eligible_or_names_the_missing_build() {
         let anything = |_: &str, _: RunMode<'_>| true;
-        let predicates: [Eligible<'_>; 2] = [&packaged, &anything];
+        let nothing = |_: &str, _: RunMode<'_>| false;
+        let codex_only =
+            |feature: &str, mode: RunMode<'_>| mode.provider == "codex" && packaged(feature, mode);
+        let predicates: [Eligible<'_>; 4] = [&packaged, &anything, &nothing, &codex_only];
         for eligible in predicates {
             let mut checked = 0;
             every_mode(&mut |selection| {

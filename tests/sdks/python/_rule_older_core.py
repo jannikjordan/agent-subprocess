@@ -18,6 +18,7 @@ from _rule_values import CASES
 from agent_subprocess import ProviderInfo, RunError, RunResult
 from agent_subprocess._auth import AuthFinished, AuthResult
 from agent_subprocess._install import InstallResult
+from agent_subprocess._models import _Inventory
 from agent_subprocess._session_events import SessionFailure, SessionResult
 from agent_subprocess._trust import WorkspaceTrustError, WorkspaceTrustResult
 from agent_subprocess._update import CliUpdateCheck, CliUpdateResult
@@ -70,6 +71,8 @@ def _entry(provider: str) -> ProviderInfo:
 def _facts(key: str, queries) -> object:
     operation, provider, question = re.match(r"facts (\w+)/core without \w+/(\w+) (.+)$", key).groups()
     info = _entry(provider)
+    # As the failed listing leaves it, so no question reaches a core.
+    object.__setattr__(info, "_inventory", _Inventory(failure=_ERROR))
     if question == "inventory":
         return [info.version, info.compatible, [_ERROR.code, _ERROR.message, None, None, None]]
     query = dict(queries(operation))[question]

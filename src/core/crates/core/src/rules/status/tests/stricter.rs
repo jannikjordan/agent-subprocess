@@ -16,7 +16,7 @@ fn features() -> Vec<String> {
 }
 
 /// The complete run and auth entry of one provider.
-fn entry(provider: &str) -> Value {
+pub(super) fn entry(provider: &str) -> Value {
     rules("cases.json")["facts"]["entries"][provider].clone()
 }
 

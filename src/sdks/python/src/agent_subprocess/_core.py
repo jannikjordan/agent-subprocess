@@ -31,12 +31,13 @@ import os
 import select
 import stat
 import subprocess
+import sys
 import threading
 import time
 import weakref
 from collections.abc import Callable
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -62,7 +63,7 @@ from ._core_operations import (
 )
 from ._core_check import Checked, CheckStage
 from ._core_decide import _EXPIRED, _INTERNAL, _INTERRUPTED, Decision, Facts, Instant, _interrupted, decide
-from ._models import RunError, RunEvent
+from ._models import RunError, RunEvent, _Origin
 from ._session_wire import AGENT_APPROVALS_FEATURE, SessionFrames, SessionOpenEncodings
 from ._trust import TrustOperation
 from ._install import WINDOWS_INSTALL, InstallOperation
@@ -777,7 +778,7 @@ class CoreTransport(CheckStage):
         self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
-        self._inventory_hello: tuple[str, ...] = ()
+        self._inventory_hello = Hello(0, "")
         self._init_check(asks(operation))
         self._greeted = False
         self._request_pending = False
@@ -1361,14 +1362,13 @@ class CoreTransport(CheckStage):
         budget = decide(self._facts, self._loop.time(), self._watchdog_seconds).budget
         self._greeted = True
         if isinstance(self._operation, InventoryOperation):
-            self._inventory_hello = tuple(hello.features)
-            if self._operation.operation == "auth" and "operation_facts_v1" in hello.features:
+            self._inventory_hello = hello
+            if self._operation.operation == "auth":
                 assert isinstance(self._inbound, InboundFrames)
-                opt_ins = [name for name in ("operation_facts_v1", WINDOWS_INSTALL) if name in hello.features]
-                if not self._opt_in(opt_ins, "inventory"):
+                if not self._opt_in(["operation_facts_v1", WINDOWS_INSTALL], "inventory"):
                     return
                 self._inbound.select_operation_facts()
-        if (isinstance(self._operation, InstallOperation) and WINDOWS_INSTALL in hello.features
+        if (isinstance(self._operation, InstallOperation)
                 and not self._opt_in([WINDOWS_INSTALL], "installer")):
             return
         if budget is None:
@@ -1386,10 +1386,9 @@ class CoreTransport(CheckStage):
             assert isinstance(self._inbound, InboundFrames)
             for feature, select in (("run_usage", self._inbound.select_run_usage),
                                     ("tool_inventory", self._inbound.select_tool_inventory)):
-                if feature in hello.features:
-                    if not self._opt_in([feature], "run"):
-                        return
-                    select()
+                if not self._opt_in([feature], "run"):
+                    return
+                select()
         if isinstance(self._operation, RunOperation) and self._lane:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
@@ -1562,18 +1561,19 @@ class CoreTransport(CheckStage):
                 self._sink(frame)
             return
         if isinstance(self._operation, InventoryOperation):
-            expected = (self._operation.operation == "auth"
-                        and {"operation_facts_v1", "install_cli"}.issubset(self._inventory_hello))
+            expected = self._operation.operation == "auth"
             if any((entry.installer is not None) != expected for entry in frame.result):
                 self._frame_error(WireError("protocol_error", "Invalid installer availability presence."))
                 return
-            expects_gui = self._operation.operation == "auth" and "claude_gui_auth" in self._inventory_hello
-            if any((entry._gui_auth is not None) != expects_gui for entry in frame.result):
+            if any(("gui_sign_in" in entry._inventory.facts.get("operation_facts_v1", {})) != expected
+                   for entry in frame.result):
                 self._frame_error(WireError("protocol_error", "Invalid GUI auth facts presence."))
                 return
+            assert isinstance(self._core, Path)
+            origin = _Origin(str(self._core), self._inventory_hello.core_version, self._inventory_hello.features, sys.platform)
             for entry in frame.result:
-                object.__setattr__(entry, "_hello_features", self._inventory_hello)
-                object.__setattr__(entry, "_requested_operation", self._operation.operation)
+                object.__setattr__(entry, "_inventory", replace(
+                    entry._inventory, origin=origin, requested=self._operation.operation))
         self._conclude(frame)
 
     def _frame_error(self, error: WireError) -> None:

@@ -1,4 +1,4 @@
-"""The shared run-mode rule table, generator and evaluator."""
+"""The shared run-mode rule table and generator, and the core's alternatives."""
 
 import importlib.util
 import itertools
@@ -10,12 +10,10 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from _repository import REPOSITORY
+from _repository import REPOSITORY, host_os
 
 from agent_subprocess import _protocol_tables, Prompt, ReportSpec, ReportType, RunRequest, RunSettingError
-from agent_subprocess._run_rules import host_os, verified
 from _asking import preflight
-from agent_subprocess._run_rules import FEATURES, RunMode, refusal
 
 SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "checks" / "gen_protocol_tables.py")
 generator = importlib.util.module_from_spec(SPEC)
@@ -30,6 +28,7 @@ REPORTS_FRESH = (
     'For task reports (reports), use permissions="prompt_only", workspace_trusted=False, session="ephemeral", '
     "omit resume_session_id, omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."
 )
+FEATURES = tuple(feature["name"] for feature in _protocol_tables.RUN_FEATURES)
 DOMAINS = {
     "provider": ("claude", "codex"),
     "os": ("darwin", "linux", "win32"),
@@ -38,171 +37,72 @@ DOMAINS = {
 }
 
 
-def every_mode():
-    """Every selection of the table's domains, with each feature subset."""
-    subsets = [combo for size in range(len(FEATURES) + 1) for combo in itertools.combinations(FEATURES, size)]
-    for values in itertools.product(*DOMAINS.values(), subsets):
-        yield RunMode(*values)
+def verified(feature, provider, os_name, permissions, retention="ephemeral"):
+    """Whether the packaged evidence has a receipt for the route."""
+    route = (provider, os_name, permissions, retention)
+    return (feature, *route) in _protocol_tables.RUN_EVIDENCE and (
+        permissions != "user_cli" or ("run_user_cli", *route) in _protocol_tables.RUN_EVIDENCE
+    )
 
 
 def expected_alternative(feature, provider, os_name, text, *, permissions="prompt_only", eligible=verified):
     """Keep literal remedy wording while deriving its route from the evidence."""
-    target = RunMode(provider, os_name, permissions, "ephemeral", (feature,))
-    if not eligible(feature, target):
-        target = RunMode(provider, os_name, "prompt_only", "ephemeral", (feature,))
-    text = text.replace('permissions="prompt_only"', f'permissions="{target.permissions}"')
-    if eligible(feature, target):
+    target = permissions
+    if not eligible(feature, provider, os_name, target):
+        target = "prompt_only"
+    text = text.replace('permissions="prompt_only"', f'permissions="{target}"')
+    if eligible(feature, provider, os_name, target):
         return text
     title = {"claude": "Claude", "codex": "Codex"}[provider]
     return f"Requires a {title} build and worker advertising {feature} for prompt_only and fresh ephemeral. {text}"
 
 
-class EvaluatorTest(unittest.TestCase):
-    def test_verified_routes_and_plain_runs_pass(self):
-        for feature, provider, os_name, permissions, retention in _protocol_tables.RUN_EVIDENCE:
-            mode = RunMode(provider, os_name, permissions, retention, (feature,))
-            with self.subTest(mode=mode):
-                self.assertIsNone(refusal(mode))
-        for provider in DOMAINS["provider"]:
-            # Plain runs keep their established result paths.
-            self.assertIsNone(refusal(RunMode(provider, "linux", "workspace_read", "resume", ())))
+class CoreAlternativeTest(unittest.TestCase):
+    """The rules' own tests are the core's (rules/run_rules.rs). Here the
+    alternatives of the real core's refusals are replayed as requests."""
 
-    def test_removing_each_evidence_row_restores_refusal(self):
-        evidence = _protocol_tables.RUN_EVIDENCE
-        for row in evidence:
-            feature, provider, os_name, permissions, retention = row
-            if feature in ("run_user_cli", "max_turns"):
-                continue  # Their own preflight tests check the route gating.
-            mode = RunMode(provider, os_name, permissions, retention, (feature,))
-            with self.subTest(mode=mode), patch.object(_protocol_tables, "RUN_EVIDENCE", evidence - {row}):
-                code, message = refusal(mode)
-                self.assertEqual(code, "unsupported_setting")
-                self.assertIn("is unverified", message)
+    def request(self, provider, permissions, retention, features, trusted):
+        sample = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                  "required": ["ok"], "additionalProperties": False}
+        values = {"output_schema": sample, "reports": ReportSpec((ReportType("done", {"ok": "boolean"}),)),
+                  "answer_deltas": True}
+        session = {"session": "persistent"} if retention != "ephemeral" else {}
+        if retention == "resume":
+            session["resume_session_id"] = "00000000-0000-0000-0000-000000000000"
+        return RunRequest(provider, ".", Prompt.text("Synthetic."), permissions=permissions,
+                          workspace_trusted=trusted, **session, **{name: values[name] for name in features})
 
-    def test_missing_usage_receipts_have_one_reason_per_feature(self):
-        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("run_usage", "live_usage"))
-        code, message = refusal(mode, lambda *_: False)
-        self.assertEqual(code, "unsupported_setting")
-        self.assertIn("Claude run_usage is unverified", message)
-        self.assertIn("Claude live_usage is unverified", message)
-
-    def test_a_combination_names_every_feature_and_one_alternative_each(self):
-        mode = RunMode("claude", "linux", "prompt_only", "ephemeral", ("reports", "output_schema"))
-        self.assertEqual(refusal(mode), (
-            "unsupported_setting",
-            "Claude cannot combine structured output (output_schema), task reports (reports) in one run. "
-            f"{SCHEMA_FRESH} Requires a Claude build and worker advertising reports for prompt_only and "
-            f"fresh ephemeral. {REPORTS_FRESH}",
-        ))
-
-    def test_every_matching_exclusion_joins_in_table_order(self):
-        mode = RunMode("codex", "linux", "workspace_read", "persistent", ("reports",))
-        self.assertEqual(refusal(mode), (
-            "unsupported_setting",
-            "Codex task reports (reports) require fresh ephemeral exec instructions. Codex task reports "
-            '(reports) cannot use permissions="workspace_read" on Linux. Workspace reads require macOS. '
-            f"{REPORTS_FRESH}",
-        ))
-        mode = RunMode("claude", "win32", "workspace_read", "ephemeral", ("output_schema",))
-        self.assertEqual(refusal(mode), (
-            "unsupported_setting",
-            'Claude structured output (output_schema) cannot use permissions="workspace_read" on Windows. '
-            f"Workspace reads require macOS. {SCHEMA_FRESH}",
-        ))
-
-    def test_a_route_without_evidence_is_unverified_with_a_verified_alternative(self):
-        mode = RunMode("claude", "darwin", "workspace_read", "resume", ("output_schema",))
-        self.assertEqual(refusal(mode), (
-            "unsupported_setting",
-            'Claude structured output (output_schema) is unverified for permissions="workspace_read" '
-            f"with persistent resume on macOS in this build. {SCHEMA_FRESH}",
-        ))
-        # A plural feature label still reads as one subject with "is".
-        mode = RunMode("claude", "linux", "prompt_only", "ephemeral", ("reports",))
-        self.assertEqual(refusal(mode), (
-            "unsupported_setting",
-            'Claude task reporting (reports) is unverified for permissions="prompt_only" with fresh ephemeral '
-            "on Linux in this build. Requires a Claude build and worker advertising reports for prompt_only and "
-            f"fresh ephemeral. {REPORTS_FRESH}",
-        ))
-
-    def test_the_alternative_keeps_an_eligible_requested_profile(self):
-        def read(feature, mode):
-            return feature == "output_schema" and mode.retention == "ephemeral"
-
-        mode = RunMode("codex", "darwin", "workspace_read", "persistent", ("output_schema",))
-        self.assertEqual(refusal(mode, read), (
-            "unsupported_setting",
-            'Codex structured output (output_schema) is unverified for permissions="workspace_read" with '
-            'fresh persistent on macOS in this build. For structured output (output_schema), use '
-            'permissions="workspace_read", workspace_trusted=False, session="ephemeral", omit resume_session_id, keep output_schema, '
-            "omit reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds.",
-        ))
-        # An exclusion is static: evidence never lifts it.
-        mode = RunMode("codex", "darwin", "prompt_only", "resume", ("reports",))
-        self.assertEqual(refusal(mode, lambda *_: True), (
-            "unsupported_setting",
-            f"Codex task reports (reports) require fresh ephemeral exec instructions. {REPORTS_FRESH}",
-        ))
+    def refused(self, *selection):
+        try:
+            preflight(self.request(*selection))
+        except RunSettingError as error:
+            return str(error)
+        return None
 
     def test_every_alternative_is_eligible_or_names_the_missing_build(self):
-        """Replay each rendered alternative as a request: it passes unless it names a build,
-        and it names a build only when the fallback profile fails too."""
+        """An alternative passes unless it names a build, and names one only
+        when the fallback profile fails too."""
+        features = tuple(feature["name"] for feature in _protocol_tables.RUN_FEATURES)
+        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=(False|True), '
+                             r'session="ephemeral", omit resume_session_id, (.+?)\.(?= |$)')
         wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
-        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=(False|True), session="ephemeral", '
-                             r"omit resume_session_id, (.+?)\.(?= |$)")
-        for eligible in (None, lambda *_: True, lambda *_: False,
-                         lambda feature, mode: mode.provider == "codex" and verified(feature, mode)):
-            for mode in every_mode():
-                with self.subTest(mode=mode, all_eligible=eligible is not None):
-                    found = refusal(mode) if eligible is None else refusal(mode, eligible)
-                    if found is None:
-                        continue
-                    alternatives = pattern.findall(found[1])
-                    current = tuple(feature for feature in mode.requested() if mode.provider not in wording[feature]["future"])
-                    self.assertEqual(len(alternatives), len(current))
-                    for feature in set(mode.requested()) - set(current):
-                        future = wording[feature]["future"][mode.provider]
-                        configured = RunMode(mode.provider, mode.os, "user_cli", "ephemeral", (feature,))
-                        qualified = (refusal(configured) if eligible is None else refusal(configured, eligible)) is None
-                        self.assertIn(future.split(". ", 1)[1] if qualified else future, found[1])
-                        self.assertEqual(future in found[1], not qualified)
-                    for (build, permissions, trusted, clauses), feature in zip(alternatives, current):
-                        kept = tuple(name for name in FEATURES if wording[name]["keep"] in clauses)
-                        self.assertEqual(kept, (feature,))
-                        omitted = tuple(name for name in FEATURES if wording[name]["omit"] in clauses)
-                        self.assertEqual(omitted, tuple(name for name in FEATURES if name != feature))
-                        replay = RunMode(mode.provider, mode.os, permissions, "ephemeral", kept)
-                        again = refusal(replay) if eligible is None else refusal(replay, eligible)
-                        self.assertEqual(again is not None, bool(build))
-                        sample = {"type": "object", "properties": {"ok": {"type": "boolean"}},
-                                  "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else True if feature == "answer_deltas" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
-                        request = RunRequest(replay.provider, ".", Prompt.text("Synthetic."),
-                                             permissions=replay.permissions, workspace_trusted=trusted == "True", **{feature: sample})
-                        # The core answers from its own evidence and system.
-                        if eligible is None and replay.os == host_os():
-                            if build:
-                                with self.assertRaises(RunSettingError):
-                                    preflight(request)
-                            else:
-                                preflight(request)
-                        if build:
-                            fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
-                            again = refusal(fallback) if eligible is None else refusal(fallback, eligible)
-                            self.assertIsNotNone(again)
-                    # No message carries a path, an ID or a raw selector the table does not label.
-                    self.assertNotIn("/", found[1].replace("(s)", ""))
-
-    def test_the_rules_match_the_packaged_tables(self):
-        self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
-        self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
-        data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
-        routes = data["routes"] + data["usage_routes"] + [
-            row for row in data["configured_routes"] if row["enabled"]
-        ]
-        self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
-            tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
-        })
+        modes = itertools.product(("claude", "codex"), ("prompt_only", "workspace_read", "user_cli"),
+                                  ("ephemeral", "persistent", "resume"),
+                                  [c for n in range(1, len(features) + 1) for c in itertools.combinations(features, n)])
+        replayed = 0
+        for provider, permissions, retention, selected in modes:
+            found = self.refused(provider, permissions, retention, selected, permissions == "user_cli")
+            if found is None:
+                continue
+            with self.subTest(provider=provider, permissions=permissions, retention=retention, selected=selected):
+                for build, profile, trusted, clauses in pattern.findall(found):
+                    replayed += 1
+                    kept = tuple(name for name in features if wording[name]["keep"] in clauses)
+                    again = self.refused(provider, profile, "ephemeral", kept, trusted == "True")
+                    self.assertEqual(again is not None, bool(build))
+                    if build:
+                        self.assertIsNotNone(self.refused(provider, "prompt_only", "ephemeral", kept, False))
+        self.assertGreater(replayed, 100)
 
 
 class GeneratorTest(unittest.TestCase):
@@ -222,6 +122,17 @@ class GeneratorTest(unittest.TestCase):
             with patch.object(generator, "load", side_effect=lambda name: schema if name == "run" else original(name)), \
                     patch.object(generator, "RUN_EVIDENCE", evidence):
                 return generator.run_mode()
+
+    def test_the_rules_match_the_packaged_tables(self):
+        self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
+        self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
+        data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
+        routes = data["routes"] + data["usage_routes"] + [
+            row for row in data["configured_routes"] if row["enabled"]
+        ]
+        self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
+            tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
+        })
 
     def test_each_inconsistency_is_refused(self):
         row = {"feature": "reports", "provider": "claude", "os": "linux", "permissions": "prompt_only",
@@ -313,8 +224,7 @@ class GeneratorTest(unittest.TestCase):
         self.assertIn(key, self.generate(edit_routes=replace_row)["evidence"])
 
     def test_validation_templates_are_generated_and_consumed(self):
-        from agent_subprocess import _wire
-        from agent_subprocess._run_rules import invalid_selector, selection
+        from agent_subprocess import _status, _wire
         messages = {
             "deadline": "A positive finite deadline is required.",
             "selector": "{parameter} has domain {domain}.",
@@ -329,9 +239,12 @@ class GeneratorTest(unittest.TestCase):
         for message in messages.values():
             self.assertIn(json.dumps(message), rust)
         with patch.object(_protocol_tables, "RUN_VALIDATION_MESSAGES", messages, create=True):
-            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only, workspace_read or user_cli."))
-            self.assertEqual(selection("prompt_only", "ephemeral", "00000000-0000-0000-0000-000000000000"),
-                             ("invalid_request", "A persistent session is required for resume."))
+            for arguments, message in (
+                (("nowhere", "ephemeral", False), "permissions has domain prompt_only, workspace_read or user_cli."),
+                (("prompt_only", "ephemeral", True), "A persistent session is required for resume."),
+            ):
+                with self.assertRaisesRegex(ValueError, f"^{re.escape(message)}$"):
+                    _status._check_legacy(*arguments, ())
             with self.assertRaises(_wire.WireError) as caught:
                 _wire._deadline(False)
             self.assertEqual((caught.exception.code, caught.exception.message),

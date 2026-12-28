@@ -16,7 +16,7 @@ from unittest.mock import patch
 from _repository import OLDER_CORE
 from _binaries import fake_cli, fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, ANSWER, READ_PROMPT, codex_scenario, write_scenario, workspace_directory, install_sidecar, read_observations
-from agent_subprocess import Client, Prompt, RunRequest, _client, _core, _protocol_tables, _run_rules
+from agent_subprocess import Client, Prompt, RunRequest, _client, _core
 
 # Run imports in a fresh interpreter, so the frozen SDK cannot reuse current modules.
 FROZEN_WORKER = '''
@@ -109,13 +109,12 @@ class ConfiguredVersionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
                 self.observed.unlink(missing_ok=True)
                 (self.root / "core.jsonl").unlink(missing_ok=True)
             for provider in ('claude', 'codex'):
-                evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
                 writes = []
                 original = _core.CoreTransport._write
                 def observe(owner, frame):
                     writes.append(frame)
                     return original(owner, frame)
-                with patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_core.CoreTransport, '_write', observe):
+                with patch.object(_core.CoreTransport, '_write', observe):
                     async with self.core_scope():
                         result = await client.run(RunRequest(provider, self.root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
                 self.assertEqual(result.error.code, 'core_error')

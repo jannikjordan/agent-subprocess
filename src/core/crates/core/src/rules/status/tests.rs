@@ -6,11 +6,13 @@
 //! probed, so each host asks those of its own system. Only the answers that are
 //! no status, and a selection with the wrong argument type, are counted instead.
 
+mod admission;
 mod agreement;
 mod agreement_chat;
 mod delivery;
 mod facts_cases;
 mod inventories;
+mod moved_from_python;
 mod stricter;
 
 use super::facts::Facts;

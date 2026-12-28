@@ -14,10 +14,10 @@ from _binaries import fake_core, real_core
 from _scenarios import (ScopedCoreTestMixin, checked_steps, install_fake, install_sidecar, observations,
                         open_observations)
 from _policy_cells import CODEX_OPEN
-from _asking import evidence_off, own_rows, preflight
+from _asking import configured_facts, tell, evidence_off, own_rows, preflight
 from _binaries import needs_debug_core
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
-from agent_subprocess import _client, _core, _protocol_tables, _run_rules
+from agent_subprocess import _client, _core, _protocol_tables
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 from test_operation_discovery import entry, statuses
 
@@ -44,7 +44,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
             key = tuple(row[k] for k in ('feature', 'provider', 'os', 'permissions', 'retention'))
             self.assertEqual(key in _protocol_tables.RUN_EVIDENCE, enabled)
         for system in own_rows('linux', 'win32', 'darwin'):
-            with patch.object(_run_rules, 'host_os', return_value=system):
+            with self.subTest(system=system):
                 for provider in ('claude', 'codex'):
                     for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
                         request = self.request(provider, **settings)
@@ -59,7 +59,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                                 self.assertIn('answer_deltas=True', error.exception.message)
                                 self.assertIn('unverified', error.exception.message)
                             else:
-                                message = (_protocol_tables.POLICY_DISABLED[('run', provider, system, 'ask', 'ephemeral', settings['approval_policy'])] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
+                                message = (_protocol_tables.POLICY_DISABLED[('run', provider, system, 'ask', 'ephemeral', settings['approval_policy'])] if 'approval_policy' in settings else _protocol_tables.CONFIGURED_RUN['unavailable'])
                                 self.assertEqual(error.exception.message, message)
 
     @needs_debug_core
@@ -84,20 +84,17 @@ class ConfiguredSelectionTest(unittest.TestCase):
 
     def test_discovery_uses_run_evidence_without_chat_bits(self):
         for provider in ('claude', 'codex'):
-            evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
             candidate = entry(provider, bits=('run_user_cli',))
-            facts = dict(candidate._feature_checks)
-            run = dict(facts['run'])
-            run['evidence'] = (('run_user_cli', 'user_cli', 'ephemeral'),)
-            run['route_checks'] = (('user_cli/ephemeral', None),)
-            object.__setattr__(candidate, '_feature_checks', (('run', tuple(run.items())),))
-            with patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence):
+            run = configured_facts(candidate)
+            run['evidence'] = [['run_user_cli', 'user_cli', 'ephemeral']]
+            run['route_checks'] = {'user_cli/ephemeral': None}
+            with self.subTest(provider=provider):
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertTrue(checks['text'].available)
                 self.assertTrue(checks['approval_forwarding'].available)
                 self.assertFalse(checks['answer_deltas'].available)
                 self.assertFalse(checks['auto_deny'].available)
-                object.__setattr__(candidate, '_hello_features', ())
+                tell(candidate, ())
                 self.assertEqual(statuses(candidate, permissions='user_cli')['text'].code, 'core_error')
 
     def test_generator_requires_passing_evidence_and_enables_only_one_cell(self):
@@ -150,8 +147,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                 {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='failed', text=None,
                     error=dict(code=code, message=message)))},
             ]}, 'observed.jsonl')
-            evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
-            with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex=RUN)):
+            with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex=RUN)):
                 async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
                     result = await run.wait()
                 self.assertEqual(result.error.code, code)
@@ -194,9 +190,8 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                     steps.append({'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider,
                                   status='succeeded', text=text, error=None, **summaries))})
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
-                    evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
                     ids = iter([RUN, 'reply'])
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
                         request = RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli',
                                              workspace_trusted=True, tags={'job': 'approval-tag'})
                         async with Client().start(request) as run:
@@ -314,8 +309,7 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['interactive'])},
                         {'read_stdin': {}},
                     ]}, 'observed.jsonl')
-                    evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence):
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}):
                         async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
                             result = await run.wait()
                             await run._transport.closed()

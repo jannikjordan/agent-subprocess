@@ -4,13 +4,16 @@ import asyncio
 import dataclasses
 import json
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
+from _binaries import real_core
 from _repository import CURRENT
 from _scenarios import ScopedCoreTestMixin
 
-from agent_subprocess import ProviderInfo, Client
+from agent_subprocess import ProviderInfo, Client, _status
+from agent_subprocess._models import _Origin
 from agent_subprocess._wire import _provider_info, WireError
 from test_wire import info
 
@@ -18,21 +21,70 @@ BITS = ('output_schema', 'reports', 'answer_deltas', 'session', 'interactive',
         'interactive_ephemeral', 'interactive_permission_modes')
 
 
+class Listed(ProviderInfo):
+    """A `ProviderInfo` as a core with the features of its origin listed it. The
+    real core answers, told those features instead of the ones its hello names."""
+
+    __slots__ = ()
+
+    def feature_status(self, **query):
+        origin = self._inventory.origin
+        ask = _status.ask_core
+
+        def as_listed(core, question, seconds):
+            def told(hello):
+                return question(dataclasses.replace(
+                    hello, core_version=origin.core_version, features=origin.features))
+
+            return ask(core, told, seconds)
+
+        with patch.object(_status, 'ask_core', as_listed):
+            return ProviderInfo.feature_status(self, **query)
+
+
+# (listed banner, chat candidate's banner, chat floor) per provider: the core
+# refuses facts that carry another provider's banner.
+_CANDIDATES = {
+    'codex': ('codex-cli 0.177.4', 'codex-cli 0.177.5', '0.177.4'),
+    'claude': ('2.1.400 (Claude Code)', '2.1.401 (Claude Code)', '2.1.346'),
+}
+
+
 def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
-    raw = info(provider, executable=None if missing else '/synthetic/cli', version='codex-cli 0.177.4', compatible=not missing)
+    version, chat_version, chat_floor = _CANDIDATES[provider]
+    raw = info(provider, executable=None if missing else '/synthetic/cli', version=version, compatible=not missing)
     raw['feature_checks'] = {
         'run': dict(source='base', version=raw['version'], compatible=not missing, problem=None,
                     capabilities={'output_schema': None, 'reports': None, 'persistent': None, 'resume': None},
                     evidence=[['reports', 'prompt_only', 'ephemeral']] if evidence else [],
                     session=evidence, route_checks={f'{profile}/{retention}{suffix}': None for profile in ('prompt_only', 'workspace_read') for retention in ('ephemeral', 'persistent', 'resume') for suffix in ('', '/output_schema', '/reports', '/answer_deltas')}, deferred=['account', 'workspace', 'runtime', 'credentials']),
-        'interactive': dict(source='fallback', version='codex-cli 0.177.5', compatible=True, problem=None,
+        'interactive': dict(source='fallback', version=chat_version, compatible=True, problem=None,
                             evidence=['interactive', 'interactive_auto_review', 'interactive_full_access'],
-                            minimum_version='0.177.4', ephemeral_error=None, route_checks={f'user_cli/{retention}': None for retention in ('ephemeral', 'persistent', 'resume')},
+                            minimum_version=chat_floor, ephemeral_error=None, route_checks={f'user_cli/{retention}': None for retention in ('ephemeral', 'persistent', 'resume')},
                             deferred=['account', 'workspace_trust', 'runtime', 'rpc', 'credentials']),
     }
-    result = _provider_info(raw, provider)
-    object.__setattr__(result, '_hello_features', bits)
+    return on_real_core(_provider_info(raw, provider), bits)
+
+
+def on_real_core(info, bits=None):
+    """`info` as the real core answers for it, told `bits` or the features its
+    own core listed."""
+    if info._inventory is None:
+        return info  # Built without a core: it asks the configured one.
+    origin = info._inventory.origin
+    if origin is None:
+        origin = _Origin(real_core(), 'synthetic', (), sys.platform)
+    origin = dataclasses.replace(origin, path=real_core(), features=origin.features if bits is None else tuple(bits))
+    result = object.__new__(Listed)
+    for member in dataclasses.fields(ProviderInfo):
+        object.__setattr__(result, member.name, getattr(info, member.name))
+    object.__setattr__(result, '_inventory', dataclasses.replace(info._inventory, origin=origin, answers={}))
     return result
+
+
+def rows(info, operation='run'):
+    """(name, available, code) of every row of one question."""
+    return {(row.name, row.available, row.code) for row in info.feature_status(operation=operation)}
 
 
 def statuses(entry, **kwargs):
@@ -83,20 +135,16 @@ class OperationDiscoveryTest(unittest.TestCase):
 
     def test_chat_floor_refusal_and_contradictory_base_facts(self):
         a = entry()
-        facts = dict(a._feature_checks)
-        chat = dict(facts['interactive'])
-        chat['ephemeral_error'] = ('unsupported_setting', 'Codex ephemeral interactive session requires Codex CLI 0.177.4 or newer. Detected 0.177.3. Upgrade the CLI or select a compatible installation with Client(executables=...).')
-        object.__setattr__(a, '_feature_checks', (('interactive', tuple(chat.items())),))
+        checks = a._inventory.facts['feature_checks']
+        checks['interactive']['ephemeral_error'] = {'code': 'unsupported_setting', 'message': 'Codex ephemeral interactive session requires Codex CLI 0.177.4 or newer. Detected 0.177.3. Upgrade the CLI or select a compatible installation with Client(executables=...).'}
+        del checks['run']
         status = {x.name: x for x in a.feature_status(operation='interactive', session='ephemeral')}['text']
         self.assertEqual(status.code, 'unsupported_setting')
         self.assertEqual(status.minimum_version, '0.177.4')
         self.assertIn('Detected 0.177.3.', status.message)
-        run = dict(facts['run'])
-        run.update(version='codex-cli 0.177.5', capabilities=dict(run['capabilities']), route_checks=dict(run['route_checks']),
-                   evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
-        raw = info('codex', version='codex-cli 0.177.4', compatible=True, feature_checks={'run': run})
-        with self.assertRaises(WireError):
-            _provider_info(raw, 'codex')
+        b = entry()
+        b._inventory.facts['feature_checks']['run']['version'] = 'codex-cli 0.177.5'
+        self.assertEqual({(available, code) for _, available, code in rows(b)}, {(False, 'core_error')})
 
     def test_chat_defaults_and_command_admission_match_both_retentions(self):
         from agent_subprocess import SessionRequest
@@ -125,10 +173,10 @@ class OperationDiscoveryTest(unittest.TestCase):
 
     def test_known_bad_facts_refuse_and_unknown_additions_are_ignored(self):
         raw = info('codex', feature_checks={'run': {'source': 'other'}})
-        with self.assertRaises(WireError):
-            _provider_info(raw, 'codex')
+        bad = on_real_core(_provider_info(raw, 'codex'), BITS)
+        self.assertEqual({(available, code) for _, available, code in rows(bad)}, {(False, 'core_error')})
         raw = info('codex', feature_checks={'future': {'anything': 1}})
-        self.assertEqual(_provider_info(raw, 'codex')._feature_checks, ())
+        self.assertIsNone(_provider_info(raw, 'codex').error)
 
     def test_every_registered_feature_has_an_independent_expected_route(self):
         import sys
@@ -153,10 +201,9 @@ class OperationDiscoveryTest(unittest.TestCase):
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
                                                 'run_usage', 'live_usage', 'max_turns'})
 
-        facts = dict(a._feature_checks)
-        interactive = dict(facts["interactive"])
-        interactive["evidence"] += ("turn_usage/user_cli/persistent/ask",)
-        object.__setattr__(a, "_feature_checks", (("interactive", tuple(interactive.items())),))
+        checks = a._inventory.facts["feature_checks"]
+        checks["interactive"]["evidence"].append("turn_usage/user_cli/persistent/ask")
+        del checks["run"]
         for retention in ("persistent", "ephemeral"):
             status = next(item for item in a.feature_status(operation="interactive", session=retention)
                           if item.name == "turn_usage")
@@ -170,82 +217,6 @@ class OperationDiscoveryTest(unittest.TestCase):
             named = next(feature for feature in options if feature.name == "app_tools_multi_server")
             self.assertEqual((named.available, named.reason), (False, "unsupported_route"))
 
-    def test_admission_discovery_separates_policy_from_live_evidence(self):
-        from agent_subprocess import _run_rules
-
-        candidate = entry(bits=(*BITS, "usage_headroom", "image_input"))
-        facts = dict(candidate._feature_checks)
-        run = dict(facts["run"])
-        run["route_checks"] = (*run["route_checks"], ("prompt_only/ephemeral/usage_headroom", None))
-        facts["run"] = tuple(run.items())
-        object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-        def usage(*windows):
-            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor)
-                         for window, floor in zip(("session", "weekly"), windows))
-            with patch.object(_run_rules._tables, "ADMISSION_ROUTES", rows):
-                return statuses(candidate)["usage_headroom"]
-
-        closed = usage(None, None)
-        self.assertEqual((closed.available, closed.live_verified, closed.code), (False, False, "limit_unsupported"))
-        newer = usage(None, (999, 0, 0))
-        self.assertEqual((newer.available, newer.minimum_version), (False, "999.0.0"))
-        weekly = usage(None, (0, 1, 0))
-        self.assertEqual((weekly.available, weekly.live_verified, weekly.message),
-                         (True, True, "Only the weekly window is live-verified."))
-        self.assertIn("account", weekly.deferred_checks)
-        self.assertIsNone(usage((0, 1, 0), (0, 1, 0)).message)
-        self.assertEqual(statuses(candidate)["image_input"].code, "unsupported_input")
-        self.assertFalse(statuses(candidate, selected=("image_input",))["usage_headroom"].available)
-        self.assertEqual(statuses(candidate, permissions="user_cli")["usage_headroom"].code, "limit_unsupported")
-
-    def test_codex_images_need_a_row_and_a_new_enough_version(self):
-        from agent_subprocess import _run_rules
-
-        candidate = entry(bits=(*BITS, "image_input"))
-        facts = dict(candidate._feature_checks)
-        run = dict(facts["run"])
-
-        def images(floor, problem=None):
-            run["route_checks"] = (("prompt_only/ephemeral/image_input", problem),)
-            facts["run"] = tuple(run.items())
-            object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-            row = ("image_input", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", "", floor)
-            with patch.object(_run_rules._tables, "ADMISSION_ROUTES", (row,)):
-                return statuses(candidate)["image_input"]
-
-        verified = images((0, 1, 0))
-        self.assertEqual((verified.available, verified.live_verified, verified.minimum_version), (True, True, "0.1.0"))
-        self.assertEqual(verified.deferred_checks,
-                         ("account", "model", "image_validation", "held_acceptance", "cleanup"))
-        older = images((999, 0, 0))
-        self.assertEqual((older.available, older.code, older.message, older.minimum_version),
-                         (False, "unsupported_input", "Image input requires Codex CLI 999.0.0 or newer.", "999.0.0"))
-        refused = "Image input has no live-qualified route for this request."
-        for closed in (images(None), images((0, 1, 0), refused)):
-            self.assertEqual((closed.available, closed.code, closed.message, closed.minimum_version),
-                             (False, "unsupported_input", refused, None))
-
-    def test_windows_combined_route_requires_trigger_delivery_proof(self):
-        from agent_subprocess import _run_rules
-
-        candidate = entry('claude', bits=(*BITS, 'usage_headroom', 'image_input'))
-        facts = dict(candidate._feature_checks)
-        run = dict(facts['run'])
-        names = ('usage_headroom', 'image_input')
-        run['route_checks'] = (*run['route_checks'], *(
-            (f'prompt_only/ephemeral/{name}', None) for name in names
-        ))
-        facts['run'] = tuple(run.items())
-        object.__setattr__(candidate, '_feature_checks', tuple(facts.items()))
-        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0))
-                     for name, window in [('usage_headroom', 'session'), ('usage_headroom', 'weekly'),
-                                          ('image_input', ''), ('usage_headroom_with_images', '')])
-        with patch.object(_run_rules, 'host_os', return_value='win32'), patch.object(_run_rules._tables, 'ADMISSION_ROUTES', rows):
-            self.assertTrue(statuses(candidate)['image_input'].available)
-            combined = statuses(candidate, selected=('usage_headroom',))['image_input']
-        self.assertFalse(combined.available)
-        self.assertEqual(combined.code, 'unsupported_input')
-
     def test_previous_provider_pickle_layout_restores_auth_inventory(self):
         previous_state = [
             "claude", None, None, False, "unknown", None, (), "not_requested", None, (),
@@ -253,21 +224,25 @@ class OperationDiscoveryTest(unittest.TestCase):
         ]
         restored = ProviderInfo.__new__(ProviderInfo)
         restored.__setstate__(previous_state)
-        self.assertEqual(restored._requested_operation, "auth")
-        self.assertIsNone(restored._auth_detection)
-        self.assertEqual(restored.feature_status(operation="auth")[0].message, "Unavailable")
+        # Its facts are of no core of today: it loads as never probed.
+        self.assertIsNone(restored._inventory)
+        real_core()
+        self.assertEqual(restored.feature_status(operation="auth"),
+                         ProviderInfo("claude").feature_status(operation="auth"))
 
     def test_auth_detection_rejects_contradictory_evidence(self):
         for code, version in (("cli_missing", "codex-cli 0.177.9"),
                               ("unsupported_setting", "codex-cli 0.179.0"),
                               ("unsupported_setting", "0.177.9 (Claude Code)"),
                               ("unsupported_setting", "codex-cli 0.177.9-rc.1")):
-            with self.subTest(code=code, version=version), self.assertRaises(WireError):
-                _provider_info(info("codex", executable="/test/codex", version=version,
-                                    error={"code": code, "message": "Unavailable"},
-                                    operation_facts_v1={"auth": {
-                                        "reason": "cli_too_old", "minimum_version": "0.178.0",
-                                    }}), "codex")
+            with self.subTest(code=code, version=version):
+                listed = _provider_info(info("codex", executable="/test/codex", version=version,
+                                             error={"code": code, "message": "Unavailable"},
+                                             operation_facts_v1={"auth": {
+                                                 "reason": "cli_too_old", "minimum_version": "0.178.0",
+                                             }}), "codex")
+                self.assertEqual({(available, code) for _, available, code in rows(on_real_core(listed, BITS), "auth")},
+                                 {(False, "core_error")})
 
     def test_auth_detection_validates_outdated_build_metadata(self):
         for suffix, valid in (
@@ -281,11 +256,10 @@ class OperationDiscoveryTest(unittest.TestCase):
                            operation_facts_v1={"auth": {
                                "reason": "cli_too_old", "minimum_version": "0.178.0",
                            }})
-                if valid:
-                    self.assertEqual(_provider_info(raw, "codex").error.code, "cli_too_old")
-                else:
-                    with self.assertRaises(WireError):
-                        _provider_info(raw, "codex")
+                listed = _provider_info(raw, "codex")
+                self.assertEqual(listed.error.code, "cli_too_old")
+                refused = {code for _, _, code in rows(on_real_core(listed, BITS), "auth")} == {"core_error"}
+                self.assertEqual(refused, not valid)
 
     def test_terminal_refusal_does_not_inherit_missing_cli_remedy(self):
         entry = _provider_info(info("claude", error={"code": "cli_missing", "message": "Install CLI."},
@@ -312,7 +286,7 @@ class OperationDiscoveryTest(unittest.TestCase):
             stream = _wire.InboundFrames()
             stream.accept(hello)
             result = stream.accept(json.dumps(finished).encode())
-            self.assertEqual(result.result[0]._feature_checks, ())
+            self.assertNotIn('feature_checks', result.result[0]._inventory.facts)
         stream = _wire.InboundFrames()
         stream.accept(hello)
         duplicate = json.dumps(finished).replace('"future": {}', '"run": {}, "run": {}')
@@ -338,7 +312,7 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     lacking = {"legacy": "operation_facts_v1", "unsolicited": "operation_facts_v1",
                                "gui_unsolicited": "claude_gui_auth"}.get(mode)
                     features = [name for name in CURRENT if name != lacking]
-                    providers = [info(provider, compatible=True, feature_checks={"auth": auth})
+                    providers = [info(provider, compatible=True, executable="/synthetic/cli", feature_checks={"auth": auth})
                                  for provider in ("codex", "claude")]
                     if mode in ("valid", "malformed", "unsolicited") or mode.startswith("gui"):
                         for entry, minimum in zip(providers, ("0.178.0", "2.1.351")):
@@ -378,11 +352,17 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(request.get("windows_install"),
                                      True if "windows_install" in features else None)
                     if mode in ("valid", "gui"):
+                        codex, claude = on_real_core(codex), on_real_core(claude)
                         self.assertTrue(codex.feature_status(operation="auth")[0].available)
-                        self.assertEqual(codex._auth_detection, (None, "0.178.0"))
+                        self.assertEqual(codex._inventory.facts["operation_facts_v1"]["auth"],
+                                         {"reason": None, "minimum_version": "0.178.0"})
                         gui = next(check for check in claude.feature_status(operation="auth")
                                    if check.name == "gui_sign_in")
                         self.assertEqual((gui.available, gui.reason), (True, None))
+                    elif mode in ("malformed", "gui_malformed") and claude._inventory is not None:
+                        # The listing keeps the facts; the core refuses them where it reads them.
+                        claude = on_real_core(claude)
+                        self.assertEqual({code for _, _, code in rows(claude, "auth")}, {"core_error"})
                     else:
                         self.assertEqual((codex.error.code, claude.error.code), ("core_error", "core_error"))
 
@@ -407,10 +387,7 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 root.mkdir()
                 binary = root / ('fake-core.exe' if os.name == 'nt' else 'fake-core')
                 raw = info('codex', executable='/synthetic/cli', version='codex-cli 0.177.4', compatible=True)
-                facts = dict(entry()._feature_checks)
-                run = dict(facts['run'])
-                run.update(capabilities=dict(run['capabilities']), route_checks=dict(run['route_checks']), evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
-                raw['feature_checks'] = {'run': run}
+                raw['feature_checks'] = {'run': entry()._inventory.facts['feature_checks']['run']}
                 if i == 2:
                     raw.pop('feature_checks')
                 steps = [
@@ -448,10 +425,15 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     await asyncio.gather(*tasks, return_exceptions=True)
             for owner in transports:
                 await owner.closed()
+            # The core without a required feature is an older one: its entries keep the failure only.
+            self.assertEqual((b[0]._inventory.failure, b[0]._inventory.origin), (b[0].error, None))
+            hellos = [info._inventory.origin.features for info in (a[0], old[0])]
+            a, b, old = ([on_real_core(info) for info in pair] for pair in (a, b, old))
+            self.assertEqual(hellos, [CURRENT, CURRENT])
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
             self.assertEqual(statuses(b[0])['reports'].code, 'core_error')
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
-            self.assertEqual(a[1]._hello_features, CURRENT)
+            self.assertEqual(a[1]._inventory.origin.features, CURRENT)
             self.assertIn('Upgrade the SDK and bundled core together.', statuses(old[0])['text'].message)
             self.assertNotIn('Call list_providers', statuses(old[0])['text'].message)
 
@@ -506,8 +488,8 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             })
             codex, _ = await client.list_providers(operation="run")
             self.assertTrue(statuses(codex)["text"].available)
-            routes = dict(dict(codex._feature_checks)["run"])["route_checks"]
-            self.assertFalse(any(key.endswith("/web_search") for key, _ in routes))
+            routes = codex._inventory.facts["feature_checks"]["run"]["route_checks"]
+            self.assertFalse(any(key.endswith("/web_search") for key in routes))
             for permissions in ("prompt_only", "workspace_read"):
                 with self.subTest(permissions=permissions):
                     search = statuses(codex, permissions=permissions)["web_search"]

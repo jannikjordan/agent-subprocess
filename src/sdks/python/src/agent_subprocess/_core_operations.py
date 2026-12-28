@@ -16,6 +16,7 @@ from ._models import (
     RunRequest,
     RunResult,
     SessionRequest,
+    _Inventory,
 )
 from ._session_events import SessionFailure, SessionResult
 from ._settings import Settings, read_chat, read_run
@@ -194,7 +195,8 @@ class InventoryOperation:
         return self.deadline_seconds
 
     def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models)
+        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models,
+                                     status_answers=True)
 
     def inbound(self) -> InboundFrames:
         features = {"auth"} if self.operation == "auth" else set()
@@ -204,10 +206,12 @@ class InventoryOperation:
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"
-        return Finished(
-            tuple(ProviderInfo(name, usage_status=usage, error=error,
-                               model_catalog_error=error if self.include_models else None) for name in _PROVIDERS)
-        )
+        entries = tuple(ProviderInfo(name, usage_status=usage, error=error,
+                                     model_catalog_error=error if self.include_models else None)
+                        for name in _PROVIDERS)
+        for entry in entries:
+            object.__setattr__(entry, "_inventory", _Inventory(failure=error))
+        return Finished(entries)
 
 
 @dataclass(frozen=True, slots=True)

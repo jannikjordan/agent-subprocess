@@ -29,6 +29,7 @@ from _rule_facts import _queries
 from _rule_file import cases, inline, load, pack, write
 from _rule_intended import apply
 from _rule_older_core import CASES_PER_SYSTEM, answers, check_refusals, covered
+from _rule_replay import replaying
 from _rule_selection import SKIPPED, Selection, selection
 from _rule_values import RECORDING
 from test_conformance import json_equal
@@ -37,6 +38,8 @@ GROUPS = (*SHARDS, *QUERY_SHARDS)
 # The sections of the provider groups; every other section is a query.
 _CHAT_SECTIONS = ("run", "open_session", "accepted", "policy")
 _GROUP_SECONDS = 900
+# `every` starts a core for tens of thousands of questions, slow on Windows.
+_EVERY_GROUP_SECONDS = 3600
 # Differences listed per failure; the first ones show the cause.
 _SHOWN = 15
 
@@ -57,7 +60,8 @@ def _worker(group: str, folder: Path, every: bool) -> dict:
     target = folder / f"{group.replace('/', '-')}.json"
     options = ["--every"] if every else []
     finished = subprocess.run([sys.executable, __file__, "group", group, str(target), *options], check=False,
-                              capture_output=True, text=True, errors="replace", timeout=_GROUP_SECONDS)
+                              capture_output=True, text=True, errors="replace",
+                              timeout=_EVERY_GROUP_SECONDS if every else _GROUP_SECONDS)
     if finished.returncode:
         raise RuntimeError(f"The {group} cases could not be asked.\n{finished.stderr[-4000:]}")
     return json.loads(target.read_text("utf-8"))
@@ -92,7 +96,8 @@ def differences(groups: tuple[str, ...], every: bool) -> tuple[list, int]:
     older = [key for key in expected if covered(key)]
     if len(older) != CASES_PER_SYSTEM:
         raise RuntimeError(f"{len(older)} recorded cases lack a feature, {CASES_PER_SYSTEM} expected.")
-    expected.update(answers(older, _queries))
+    with replaying():
+        expected.update(answers(older, _queries))
     apply(expected)
     chats = not set(groups) & set(QUERY_SHARDS)
     if groups != GROUPS:

@@ -13,17 +13,17 @@ from unittest.mock import patch
 
 from _binaries import real_core
 from _asking import preflight
+from _asking import tell
+from test_operation_discovery import entry
 from _refused import refused_run
-from _repository import REPOSITORY, CURRENT, OLDER_CORE
+from _repository import host_os, REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
-    Client,
-    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
+    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
 from agent_subprocess._core import CORE_PATH_VARIABLE, SessionOperation
 from agent_subprocess._session_wire import encode_open_session
-from agent_subprocess._run_rules import host_os
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 
 
@@ -223,43 +223,47 @@ class AppToolsTest(unittest.TestCase):
         self.assertIsNone(finished.result.tool_inventory)
 
     def test_discovery_uses_selected_candidate_facts(self):
-        info = ProviderInfo("claude")
-        object.__setattr__(info, "_hello_features", ("app_tools",))
-        object.__setattr__(info, "_feature_checks", (("run", (("app_tools", ("Awaiting qualification.", None)),)),))
+        info = entry("claude", bits=("app_tools",))
+        checks = info._inventory.facts["feature_checks"]
+        checks["run"]["app_tools"] = {"problem": "Awaiting qualification.", "minimum_version": None}
+        del checks["interactive"]
         status, = info.feature_status(operation="run", permissions="app_tools")
         self.assertFalse(status.available)
         self.assertEqual(status.reason, "unqualified_platform")
         self.assertEqual(status.eligible_native_tools, ())
 
     def test_a_selected_part_reports_its_own_facts(self):
-        info = ProviderInfo("claude")
         parts = ("app_tools_multi_server", "app_tools_system_prompt")
-        object.__setattr__(info, "_hello_features", ("app_tools", *parts))
-        profile = ("app_tools", (None, "2.1.353"))
+        info = entry("claude", bits=("app_tools", *parts))
+        checks = info._inventory.facts["feature_checks"]
+        del checks["interactive"]
+        checks["run"]["app_tools"] = {"problem": None, "minimum_version": "2.1.357"}
         for part in parts:
-            for facts, available in ((("Awaiting qualification.", None), False), ((None, "2.1.353"), True)):
+            for problem, minimum, available in (("Awaiting qualification.", None, False), (None, "2.1.357", True)):
                 with self.subTest(part=part, available=available):
-                    object.__setattr__(info, "_feature_checks", (("run", (profile, (part, facts))),))
+                    for other in parts:
+                        checks["run"].pop(other, None)
+                    checks["run"][part] = {"problem": problem, "minimum_version": minimum}
                     statuses = info.feature_status(operation="run", permissions="app_tools", selected=(part,))
                     self.assertEqual([(item.name, item.available) for item in statuses],
                                      [("app_tools", True), (part, available)])
             refused = next(item for item in info.feature_status(operation="run", selected=(part,)) if item.name == part)
             self.assertEqual((refused.available, refused.reason), (False, "unsupported_route"))
-        object.__setattr__(info, "_hello_features", ("app_tools",))
+        tell(info, ("app_tools",))
         _, worker = info.feature_status(operation="run", permissions="app_tools", selected=parts[:1])
         self.assertEqual((worker.available, worker.reason), (False, "worker"))
 
     def test_turn_usage_is_a_selected_part_of_sessions_only(self):
-        info = ProviderInfo("claude")
-        object.__setattr__(info, "_hello_features", (
+        info = entry("claude", bits=(
             "app_tools", "interactive", "interactive_ephemeral", "interactive_app_tools", "turn_usage",
         ))
-        profile = ("app_tools", (None, "2.1.353"))
+        checks = info._inventory.facts["feature_checks"]
+        for name in ("run", "interactive"):
+            checks[name]["app_tools"] = {"problem": None, "minimum_version": "2.1.357"}
         selectors = dict(permissions="app_tools", session="ephemeral", selected=("turn_usage",))
         for evidence, available in (((), False), (("turn_usage/app_tools/ephemeral/ask",), True)):
             with self.subTest(available=available):
-                facts = (profile, ("evidence", evidence))
-                object.__setattr__(info, "_feature_checks", (("interactive", facts), ("run", facts)))
+                checks["interactive"]["evidence"] = list(evidence)
                 statuses = info.feature_status(operation="interactive", **selectors)
                 self.assertEqual([(item.name, item.available, item.live_verified) for item in statuses],
                                  [("app_tools", True, True), ("turn_usage", available, available)])

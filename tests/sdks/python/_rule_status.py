@@ -1,8 +1,10 @@
 """`feature_status` asked of hand-built values and of inventories of each CLI variant."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from operator import attrgetter
 
+from _rule_replay import WORKERS
 from _rule_public import reduce
 from _rule_selection import SKIPPED
 from _rule_values import CASES, PROVIDERS, executables
@@ -60,11 +62,12 @@ class StatusQueries:
         return found
 
     def _queries(self, info, inventory: str) -> dict:
-        grouped = {}
-        for group, name, query in _queries(info, inventory):
-            asked = self.selection.asks(f"status {info.provider}/{inventory} {group} {name}")
-            grouped.setdefault(group, {})[name] = (
-                self.status_outcome(info, query) if asked else self.outcomes.number(SKIPPED))
+        named = {f"status {info.provider}/{inventory} {group} {name}": (group, name, query)
+                 for group, name, query in _queries(info, inventory)}
+        numbers = self.status_outcomes(info, {case: query for case, (_, _, query) in named.items()})
+        grouped: dict = {}
+        for case, (group, name, _) in named.items():
+            grouped.setdefault(group, {})[name] = numbers[case]
         return grouped
 
     def _row(self, row: tuple) -> int:
@@ -75,14 +78,24 @@ class StatusQueries:
             number = self._rows[row] = self.statuses.number(self.scrub(row))
         return number
 
-    def status_outcome(self, info, query: dict) -> int:
-        """The answer of one `feature_status` call."""
-        try:
-            rows = info.feature_status(**query)
-            answer = [self._row(_STATUS_ROW(row)) for row in rows]
-        except Exception as error:
-            answer = self.failure(error)
-        return self.outcomes.number(answer)
+    def status_outcomes(self, info, queries: dict) -> dict:
+        """{case: the number of the answer} of one `feature_status` call per case
+        the selection asks."""
+        def ask(query: dict):
+            try:
+                return info.feature_status(**query)
+            except Exception as error:
+                return error
+
+        asked = [case for case in queries if self.selection.asks(case)]
+        numbers = dict.fromkeys(queries, self.outcomes.number(SKIPPED))
+        with ThreadPoolExecutor(WORKERS) as pool:
+            # Numbered in the order of the cases, whichever answer came first.
+            for case, rows in zip(asked, pool.map(ask, [queries[case] for case in asked])):
+                numbers[case] = self.outcomes.number(
+                    self.failure(rows) if isinstance(rows, Exception)
+                    else [self._row(_STATUS_ROW(row)) for row in rows])
+        return numbers
 
 
 def _depth(inventory: str) -> str:

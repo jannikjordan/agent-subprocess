@@ -13,7 +13,6 @@ underlying exception, so no traceback or exception chain carries them.
 
 from __future__ import annotations
 
-import decimal
 import base64
 import json
 import os
@@ -27,8 +26,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
-from ._run_rules import APP_TOOLS_MULTI_SERVER, app_server_name, invalid_selector
+from ._json_syntax import (
+    _DECODER,
+    _JsonBuilder,
+    _MAX_EXACT_CONTAINERS,
+    _MAX_EXACT_VALUES,
+    _MAX_INTEGER,
+    _MAX_NUMBER_BYTES,
+    _MIN_INTEGER,
+    _Syntax,
+    _check_text,
+    _read_exact_number,
+    _read_plain,
+    _scalar_value,
+    _skip_space,
+    _skip_value,
+)
 from ._models import (
+    RunSettingError,
+    FeatureStatus,
+    _Inventory,
     AppToolEvent,
     McpServer,
     ToolInventory,
@@ -61,11 +78,6 @@ MAX_REPORT_SPEC_BYTES = 64 * 1024
 # normalized numbers can grow, so the frame check allows some headroom.
 MAX_REPORT_BYTES = 16 * 1024
 MAX_REPORT_STRING_BYTES = 1024
-_MAX_EXACT_CONTAINERS = 32
-_MAX_EXACT_VALUES = 65_536
-_MAX_NUMBER_BYTES = 64
-_MIN_INTEGER = -(2**63)
-_MAX_INTEGER = 2**63 - 1
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
 if TYPE_CHECKING:
@@ -75,7 +87,6 @@ CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
 _RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
-_CLI_BUILD_METADATA = r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
 _CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
@@ -219,12 +230,43 @@ def _optional_text(value: object, what: str) -> str | None:
     return value
 
 
+APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
+
+
+def app_server_name(name: object) -> bool:
+    """Match the server names used by the app tools wire contract."""
+    return (type(name) is str and 1 <= len(name) <= 32
+            and name not in _protocol_tables.APP_SERVER_RESERVED_NAMES
+            and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
+
+
+def app_tools_fields(config: Any) -> dict[str, Any]:
+    """The app tool servers of a request the core allowed, as its frame carries them."""
+    from ._models import AppToolsServers
+
+    def server(one):
+        return {"command": os.fspath(one.command), "args": one.args, "allowed_tools": one.allowed_tools}
+
+    if isinstance(config, AppToolsServers):
+        return {"servers": [(name, server(one)) for name, one in config.servers.items()],
+                "native_tools": config.native_tools}
+    return {**server(config), "native_tools": config.native_tools}
+
+
+def native_tool_selection(value: object) -> tuple[str, ...]:
+    """The tool names a frame can carry: distinct names of the generated table."""
+    if type(value) not in (tuple, list) or any(
+        type(name) is not str or name not in _protocol_tables.NATIVE_TOOL_NAMES for name in value
+    ) or len(set(value)) != len(value):
+        messages = _protocol_tables.NATIVE_TOOL_RULES["messages"]
+        raise RunSettingError("invalid_request", messages["invalid"], "invalid", "native_tools",
+                              messages["invalid_remedy"])
+    return tuple(value)
+
+
 def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
-    from ._models import RunSettingError
-    from ._run_rules import app_tools_fields, native_tool_selection
-
     fields: dict[str, Any] = {}
     if request.max_used_percent:
         fields["max_used_percent"] = {key: float(value) for key, value in request.max_used_percent.items()}
@@ -254,7 +296,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     if request.approval_timeout_seconds is not None:
         fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
     if type(request.answer_deltas) is not bool:
-        raise WireError(*invalid_selector("answer_deltas"))
+        raise _bad_request(_protocol_tables.RUN_VALIDATION_MESSAGES["selector"].format(
+            parameter="answer_deltas", domain=_protocol_tables.RUN_SELECTOR_DOMAINS["answer_deltas"]))
     if request.answer_deltas:
         fields["answer_deltas"] = True
     if request.session != "ephemeral":
@@ -373,6 +416,7 @@ def encode_list_providers(
     executables: Mapping[Provider, object] | None = None,
     operation: str | None = None,
     include_models: bool = False,
+    status_answers: bool = False,
 ) -> bytes:
     """Encode the `list_providers` frame, with its trailing newline."""
     if not isinstance(include_usage, bool):
@@ -382,6 +426,8 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if status_answers:
+        frame["status_answers"] = True
     if include_models and operation in (None, "run"):
         frame["include_models"] = True
         operation = "run"
@@ -453,207 +499,6 @@ class LineReader:
         """Drop the buffer and every later byte, but keep accepting reads."""
         self._discarding = True
         self._buffer = bytearray()
-
-
-# JSON syntax ---------------------------------------------------------------
-#
-# A frame's known members are decoded into Python values. Every other member
-# is checked for JSON syntax only, in the same single pass and without building
-# it, so an unknown field with deep nesting or an out-of-range number cannot
-# fail a frame. This matches the Rust codec (`src/core/crates/core/src/wire/members.rs`).
-
-
-class _Syntax(Exception):
-    """Internal: the text is not the JSON the frame needs."""
-
-
-_STRING = r'"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"'
-_NUMBER = r"-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?(?:[eE][+-]?[0-9]++)?"
-# Runs of array brackets are one token, so a deeply nested extension costs
-# one match per run instead of one per level.
-_TOKEN = re.compile(
-    rf"[ \t\n\r]*(?:({_STRING})|({_NUMBER}|true|false|null)"
-    r"|(\[(?:[ \t\n\r]*\[)*+)|(\](?:[ \t\n\r]*\])*+)|([{},:]))"
-)
-_WHITESPACE = re.compile(r"[ \t\n\r]*")
-_EXACT_NUMBER = re.compile(_NUMBER)
-
-
-def _skip_space(text: str, pos: int) -> int:
-    return _WHITESPACE.match(text, pos).end()  # type: ignore[union-attr]
-
-
-class _JsonBuilder:
-    """Build opaque JSON without consuming Python call stack per container."""
-
-    def __init__(self) -> None:
-        self.value: Any = None
-        self.containers: list[dict | list] = []
-        self.key = ""
-
-    def append(self, value: Any) -> None:
-        if not self.containers:
-            self.value = value
-        elif isinstance(parent := self.containers[-1], list):
-            parent.append(value)
-        else:
-            parent[self.key] = value
-
-    def push(self, container: dict | list) -> None:
-        self.append(container)
-        self.containers.append(container)
-
-    def read_key(self, text: str, start: int, end: int) -> None:
-        self.key, _ = _scalar_value(text, start)
-
-    def read_scalar(self, text: str, start: int, end: int, is_string: bool) -> None:
-        value, _ = _scalar_value(text, start)
-        self.append(value)
-
-    def push_arrays(self, count: int) -> None:
-        for _ in range(count):
-            self.push([])
-
-    def close(self, delimiter: bytes, count: int = 1) -> None:
-        del self.containers[-count:]
-
-
-def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int:
-    """Scan a JSON value, optionally retaining each of its parsed tokens."""
-    stack = bytearray()  # the open containers, one byte each: "[" or "{"
-    state = "value"
-    while True:
-        match = _TOKEN.match(text, pos)
-        if match is None:
-            raise _Syntax
-        pos = match.end()
-        kind = match.lastindex  # string, scalar, "[" run, "]" run, other
-        punct = text[match.start(5)] if kind == 5 else ""
-        opening = state in ("value", "array_start")
-        if state == "colon":
-            if punct != ":":
-                raise _Syntax
-            state = "value"
-        elif state in ("key", "object_start") and kind == 1:
-            if builder is not None:
-                builder.read_key(text, match.start(1), match.end(1))
-            state = "colon"
-        elif state == "after" and punct == ",":
-            state = "key" if stack.endswith(b"{") else "value"
-        elif opening and kind == 3:
-            count = text.count("[", match.start(3), match.end(3))
-            if builder is not None:
-                builder.push_arrays(count)
-            stack += b"[" * count
-            state = "array_start"
-        elif opening and punct == "{":
-            stack += b"{"
-            if builder is not None:
-                builder.push({})
-            state = "object_start"
-        elif opening and kind in (1, 2):
-            if builder is not None:
-                builder.read_scalar(text, match.start(kind), match.end(kind), kind == 1)
-            if not stack:
-                return pos
-            state = "after"
-        elif kind == 4 and state in ("array_start", "after"):
-            count = text.count("]", match.start(4), match.end(4))
-            if not stack.endswith(b"[" * count):
-                raise _Syntax
-            del stack[-count:]
-            if builder is not None:
-                builder.close(b"]", count)
-            if not stack:
-                return pos
-            state = "after"
-        elif (
-            punct == "}" and state in ("object_start", "after") and stack.endswith(b"{")
-        ):
-            stack.pop()
-            if builder is not None:
-                builder.close(b"}")
-            if not stack:
-                return pos
-            state = "after"
-        else:
-            raise _Syntax
-
-
-# Parsing never signals, so the caller's traps cannot raise from here.
-_QUIET = decimal.Context(traps=[])
-# Shared codec bounds, independent of the decimal backend and build limits.
-_MAX_DECIMAL_ADJUSTED = 999_999_999_999_999_999
-_MIN_DECIMAL_EXPONENT = -1_999_999_999_999_999_997
-
-
-def _parse_decimal(token: str) -> Decimal:
-    """An exact Decimal, or ValueError for a number outside the wire range."""
-    with decimal.localcontext(_QUIET):
-        value = Decimal(token)
-    # The pure Python backend accepts exponents the C constructor rejects.
-    # Check the stored exponent before trailing-zero normalization, including
-    # for zero, and the upper exponent after accounting for precision.
-    if (
-        not value.is_finite()
-        or value.as_tuple().exponent < _MIN_DECIMAL_EXPONENT
-        or value.adjusted() > _MAX_DECIMAL_ADJUSTED
-    ):
-        raise ValueError("number out of range")
-    return value
-
-
-def _parse_int(token: str) -> int | Decimal:
-    # Python caps int(str) at 4300 digits. A longer integer stays exact as a
-    # Decimal, which the field checks then reject by range.
-    return int(token) if len(token) <= 18 else _parse_decimal(token)
-
-
-def _reject_constant(name: str) -> None:
-    raise ValueError(f"{name} is not JSON")
-
-
-# Decimals keep every number exact, so no check runs after a lossy float.
-_DECODER = json.JSONDecoder(
-    parse_constant=_reject_constant, parse_int=_parse_int, parse_float=_parse_decimal
-)
-
-
-def _check_text(value: Any) -> None:
-    """Reject lone surrogates, which no UTF-8 consumer can encode."""
-    if isinstance(value, str):
-        value.encode("utf-8")
-
-
-def _scalar_value(text: str, pos: int) -> tuple[Any, int]:
-    value, end = _DECODER.raw_decode(text, pos)
-    _check_text(value)
-    return value, end
-
-
-def _read_exact_number(token: str) -> int | Decimal:
-    """Check the wire bounds before converting a number to its public type."""
-    if len(token) > _MAX_NUMBER_BYTES or not _EXACT_NUMBER.fullmatch(token):
-        raise _Syntax
-    _, _, explicit = token.lower().partition("e")
-    if explicit and abs(int(explicit)) > 999:
-        raise _Syntax
-    value = _parse_decimal(token)
-    if value.is_zero():
-        return 0
-    adjusted = value.adjusted()
-    digits = value.as_tuple().digits
-    # Strip trailing zeros without rounding in the caller's decimal context.
-    significant = len(digits)
-    while digits[significant - 1] == 0:
-        significant -= 1
-    if significant > 34 or not -308 <= adjusted <= 18:
-        raise _Syntax
-    if not _MIN_INTEGER <= value <= _MAX_INTEGER:
-        raise _Syntax
-    if adjusted >= significant - 1:
-        return int(value)
-    return value
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -844,6 +689,15 @@ class ExactPayload:
     byte_limit: int
 
 
+@dataclass(frozen=True, slots=True)
+class PlainPayload(ExactPayload):
+    """A strict field that holds text, booleans, null and whole numbers only.
+
+    It decodes to plain values. Large ones are much faster to read this way,
+    since no compact copy of exact numbers is built token by token.
+    """
+
+
 # A field can hold a shaped object, an array of shaped objects or scalars,
 # strict JSON, or arbitrary JSON (True).
 Inner = (
@@ -926,6 +780,8 @@ def _value(
         return _members(text, pos, inner, budget)
     if isinstance(inner, tuple) and text.startswith("[", pos):
         return _items(text, pos, inner[0], budget)
+    if isinstance(inner, PlainPayload):
+        return _read_plain(text, pos, inner.byte_limit)
     if isinstance(inner, ExactPayload):
         exact = _ExactJsonBuilder(inner.byte_limit)
         end = _skip_value(text, pos, exact)
@@ -1295,6 +1151,7 @@ _PROVIDER_INFO = {
     "features": _FEATURE_LIST,
     "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
     "operation_facts_v1": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
+    "status_answers": Field(_is_object, required=False, inner=PlainPayload(MAX_INBOUND_FRAME_BYTES)),
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
@@ -1538,93 +1395,99 @@ def _rate_limit(raw: dict[str, Any]) -> RateLimitWindow:
     )
 
 
-def _feature_checks(raw: dict) -> tuple:
-    """Validate known candidate facts and freeze them without retaining extensions."""
-    from ._run_rules import freeze_facts
-    if isinstance(raw.get("feature_checks"), _ExactPayload):
-        raw = {**raw, "feature_checks": raw["feature_checks"].value()}
+# Every name a status row may have.
+_ROW_NAMES = (
+    *_protocol_tables.AUTH_FEATURES, "gui_sign_in", "app_tools", *_protocol_tables.DISCOVERY_FEATURES,
+    *(feature["name"] for feature in _protocol_tables.RUN_FEATURES),
+    *_protocol_tables.NATIVE_TOOL_RULES["tools"],
+)
+# The values of each member of an answer's key, beside null: (operation, permissions, session, resume, approval_mode).
+_KEY_VALUES = (("run", "interactive", "auth"), (*_protocol_tables.RUN_LABELS["permissions"], "app_tools"),
+               ("ephemeral", "persistent"), (False, True), tuple(_protocol_tables.APPROVAL_MODES))
+_STATUS_ROW = {
+    "name": Field(_one_of(*_ROW_NAMES)),
+    "available": Field(_is_bool),
+    **{name: Field(_is_optional_str) for name in ("code", "message", "minimum_version", "reason", "remedy")},
+    "live_verified": Field(lambda value: value is None or type(value) is bool),
+    "deferred_checks": Field(lambda value: _is_list(value) and all(map(_is_str, value)), inner=(None,)),
+    "eligible_native_tools": Field(lambda value: _is_list(value) and all(map(_is_str, value)), inner=(None,)),
+}
+
+
+def _status_row(raw: object) -> FeatureStatus:
+    """One row of a status answer, of exactly the members a `FeatureStatus` has."""
+    if type(raw) is not dict or raw.keys() != _STATUS_ROW.keys():
+        raise _bad_frame("The core sent an invalid status row.")
+    _validate(raw, "status row", _STATUS_ROW)
+    return FeatureStatus(**{name: tuple(value) if type(value) is list else value for name, value in raw.items()})
+
+
+def _status_rows(rows: list[FeatureStatus]) -> tuple[FeatureStatus, ...]:
+    """The rows of one answer: at least one, and no name twice."""
+    if not rows or len({row.name for row in rows}) != len(rows):
+        raise _bad_frame("The core sent an invalid status row.")
+    return tuple(rows)
+
+
+def _array(value: object, length: int | None = None) -> list:
+    """`value` if it is a JSON array, of `length` items where given; an object or text never passes."""
+    if type(value) is not list or length is not None and len(value) != length:
+        raise ValueError
+    return value
+
+
+def _status_answers(value: Any) -> dict:
+    """The default answers of one entry by their question:
+    (operation, permissions, session, resume, approval_mode)."""
+    if value is None:
+        return {}
     try:
-        return freeze_facts(raw)
-    except (ValueError, TypeError, KeyError):
-        raise _bad_frame("The core reported invalid feature checks.") from None
+        if value.keys() != {"queries", "answers"}:
+            raise ValueError
+        rows = [_status_row(row) for row in _array(value["answers"])]
+        found = {}
+        for query in _array(value["queries"]):
+            written, numbers = _array(query, 2)
+            # The types are exact, so 0 never stands for False.
+            if any(item is not None and (type(item) is not type(known[0]) or item not in known)
+                   for item, known in zip(_array(written, len(_KEY_VALUES)), _KEY_VALUES)):
+                raise ValueError
+            key = tuple(written)
+            if key in found or any(
+                    type(number) is not int or not 0 <= number < len(rows) for number in _array(numbers)):
+                raise ValueError
+            found[key] = _status_rows([rows[number] for number in numbers])
+        return found
+    except (AttributeError, TypeError, ValueError):
+        raise _bad_frame("The core sent an invalid providers (status_answers).") from None
 
 
-def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
-    from ._run_rules import AUTH_DETECTION_REASONS
-
-    facts = raw["operation_facts_v1"]
-    if isinstance(facts, _ExactPayload):
-        facts = facts.value()
-    auth = facts.get("auth")
-    if type(auth) is not dict or set(auth) != {"reason", "minimum_version"}:
-        raise _bad_frame("The core reported invalid auth detection facts.")
-    reason, minimum = auth["reason"], auth["minimum_version"]
-    triplet = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
-    error = raw["error"]
-    if (type(minimum) is not str or re.fullmatch(triplet, minimum) is None
-            or reason is not None and (type(reason) is not str or reason not in AUTH_DETECTION_REASONS)
-            or (reason is None) != (error is None)
-            or raw["compatible"] != (reason is None)):
-        raise _bad_frame("The core reported invalid auth detection facts.")
-    if reason is None:
-        return reason, minimum
-
-    legacy = {"cli_missing": "cli_missing", "cli_too_old": "unsupported_setting",
-              "unsupported_setting": "unsupported_setting"}
-    code = error["code"]
-    if (reason in legacy and code != legacy[reason]
-            or reason == "auth_check_failed" and code in legacy.values()):
-        raise _bad_frame("The core reported inconsistent auth detection errors.")
-    if reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None):
-        raise _bad_frame("The core reported an executable for a missing CLI.")
-    if reason == "cli_too_old":
-        stable = rf"({triplet})(?:\+(.{{1,41}}))?"
-        banner = rf"codex-cli {stable}" if raw["provider"] == "codex" else rf"{stable} \(Claude Code\)"
-        match = re.fullmatch(banner, raw["version"] or "")
-        if (not raw["executable"] or match is None
-                or match[2] is not None and re.fullmatch(_CLI_BUILD_METADATA, match[2]) is None
-                or tuple(map(int, match[1].split("."))) >= tuple(map(int, minimum.split(".")))):
-            raise _bad_frame("The core reported invalid evidence for an outdated CLI.")
-    return reason, minimum
+def _json_number(number: Decimal) -> int | float:
+    """A decoded number as JSON writes it: a whole one stays whole. Written another way than
+    as an integer, up to MAX_COUNT only, so a huge exponent builds no giant number."""
+    whole = number.as_tuple().exponent == 0 or _whole(-MAX_COUNT)(number)
+    return int(number) if whole else float(number)
 
 
-def _gui_auth_status(provider, facts, detection, compatible):
-    from ._auth import _TERMINAL_REMEDY
-    from ._models import FeatureStatus
-    from ._run_rules import AUTH_DETECTION_REASONS
-
-    remedies = {
-        **AUTH_DETECTION_REASONS,
-        "unqualified_platform": _TERMINAL_REMEDY,
-        "desktop_unavailable": _TERMINAL_REMEDY,
-        "unsupported_provider": None,
-    }
-    if type(facts) is not dict or set(facts) != {"reason"}:
-        raise _bad_frame("The core reported invalid GUI auth facts.")
-    reason = facts["reason"]
-    if (reason is not None and (type(reason) is not str or reason not in remedies)
-            or (reason == "unsupported_provider") != (provider == "codex")
-            or reason is None and not compatible):
-        raise _bad_frame("The core reported inconsistent GUI auth facts.")
-    codes = {"desktop_unavailable": "auth_terminal_required",
-             "unsupported_provider": "unsupported_setting"}
-    return FeatureStatus(
-        "gui_sign_in", reason is None, codes.get(reason, reason),
-        None if reason is None else "GUI sign-in is unavailable.",
-        minimum_version=detection[1] if provider == "claude" else None,
-        deferred_checks=("browser", "callback") if reason is None else (),
-        reason=reason, remedy=remedies.get(reason),
-    )
+def _inventory_facts(raw: dict[str, Any]) -> dict:
+    """The entry as the core takes it back in a status question: its known members,
+    in plain values."""
+    facts = {name: raw[name] for name in _PROVIDER_INFO if name in raw and name != "status_answers"}
+    plain = {name: value.value() if isinstance(value, _ExactPayload) else value for name, value in facts.items()}
+    # A copy of its own, with no number type that JSON cannot write.
+    return json.loads(json.dumps(plain, default=_json_number))
 
 
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
     executable = raw["executable"]
-    detection = _auth_detection(raw) if "operation_facts_v1" in raw else None
+    facts = _inventory_facts(raw)
+    negotiated = facts.get("operation_facts_v1")
     error = _run_error(raw["error"])
-    if detection is not None and detection[0] == "cli_too_old":
-        assert error is not None  # checked with the extension
+    auth = None if negotiated is None else negotiated.get("auth")
+    # The core's reason names the public code; the facts keep the core's own.
+    if error is not None and type(auth) is dict and auth.get("reason") == "cli_too_old":
         error = RunError("cli_too_old", error.message)
     result = ProviderInfo(
         provider=provider,
@@ -1645,20 +1508,11 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         model_catalog_error=_run_error(raw.get("model_catalog_error")),
     )
 
-    object.__setattr__(result, "_feature_checks", _feature_checks(raw))
-    object.__setattr__(result, "_auth_detection", detection)
-    if detection is not None:
+    object.__setattr__(result, "_inventory", _Inventory(facts, _status_answers(raw.get("status_answers"))))
+    if negotiated is not None and "install_cli" in negotiated:
         from ._install import availability
 
-        facts = raw["operation_facts_v1"]
-        if isinstance(facts, _ExactPayload):
-            facts = facts.value()
-        if "gui_sign_in" in facts:
-            object.__setattr__(result, "_gui_auth", _gui_auth_status(
-                provider, facts["gui_sign_in"], detection, result.compatible,
-            ))
-        if "install_cli" in facts:
-            object.__setattr__(result, "installer", availability(provider, facts["install_cli"]))
+        object.__setattr__(result, "installer", availability(provider, negotiated["install_cli"]))
     return result
 
 

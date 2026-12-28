@@ -16,11 +16,11 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from . import _core
-from ._core_check import Checked, CheckFrames
+from ._core_check import Checked, CheckFrames, Reported, StatusFrames
 from ._core_decide import _EXPIRED, _INTERNAL, _interrupted
 from ._models import RunError, RunSettingError
 from ._session_events import SessionError, SessionFailure
-from ._wire import InboundFrames, LineReader, MissingCoreFeature, WireError, _deadline
+from ._wire import Hello, InboundFrames, LineReader, MissingCoreFeature, WireError, _deadline
 
 if TYPE_CHECKING:
     from ._core_operations import RunOperation
@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger("agent_subprocess")
 
 _CHUNK = 64 * 1024
+
+# What a core is asked once it said hello: the frame and the decoder of its one
+# answer, or the error that keeps it unasked.
+Question = Callable[[Hello], "tuple[bytes, CheckFrames | StatusFrames] | RunError"]
 
 
 def raise_refusal(answer: Checked | None) -> None:
@@ -98,12 +102,7 @@ def check_frame_of(operation: "RunOperation") -> bytes | RunError:
 
 def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: object,
               since: float | None = None) -> Checked | RunError:
-    """Ask a core of its own, and end it. A core that is missing, silent or
-    wrong is an answer too: the run fails with it and no other core starts.
-
-    The caller waits no longer than the deadline, counted from `since`, whatever
-    the pipes or a kill do: the dialogue runs on a thread of its own.
-    """
+    """Check a request with a core of its own, within its deadline, counted from `since`."""
     try:
         seconds, by_deadline = _deadline(budget), True
     except WireError:
@@ -112,12 +111,23 @@ def check_now(core: _core.CoreLocation, run_id: str, frame: bytes, budget: objec
         seconds -= time.monotonic() - since
     if seconds > _core.WATCHDOG_SECONDS:
         seconds, by_deadline = _core.WATCHDOG_SECONDS, False
+    return ask_core(core, lambda hello: (frame, CheckFrames(run_id)), seconds, by_deadline)
+
+
+def ask_core(core: _core.CoreLocation, question: Question, seconds: float,
+             by_deadline: bool = False) -> "Checked | Reported | RunError":
+    """Ask a core of its own one question, and end it. A core that is missing,
+    silent or wrong is an answer too: no other core starts.
+
+    The caller waits no longer than `seconds`, whatever the pipes or a kill do:
+    the dialogue runs on a thread of its own.
+    """
     ends = time.monotonic() + max(seconds, 0)
     path = _core._bundled_core() if core is _core._BundledCore.DEFAULT else core
     if not _core._runnable(path):
         return RunError("core_error", _core._cannot_run(path))
     dialogue = _Dialogue()
-    thread = threading.Thread(target=dialogue.run, args=(path, run_id, frame), name="agent-subprocess-check",
+    thread = threading.Thread(target=dialogue.run, args=(path, question), name="agent-subprocess-check",
                               daemon=True)
     try:
         thread.start()  # inside the guard: an interrupt may arrive when the thread already runs
@@ -140,12 +150,12 @@ class _Dialogue:
 
     def __init__(self):
         self.answered = threading.Event()
-        self.answer: Checked | RunError | None = None
+        self.answer: Checked | Reported | RunError | None = None
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
         self._abandoned = False
 
-    def run(self, path: os.PathLike, run_id: str, frame: bytes) -> None:
+    def run(self, path: os.PathLike, question: Question) -> None:
         """Start the core, ask it and end it."""
         try:
             process = _start(path)
@@ -162,7 +172,7 @@ class _Dialogue:
             _stop(process)
             return
         try:
-            self.answer = _ask(process, run_id, frame, lambda: self._exit_code(process))
+            self.answer = _ask(process, question, lambda: self._exit_code(process))
         except BaseException as error:  # the caller waits for an answer, whatever happened
             cause = error.run_error() if isinstance(error, MissingCoreFeature) else None
             message = getattr(error, "message", _core._HANDSHAKE_FAILED)
@@ -217,17 +227,19 @@ def _lines(process: subprocess.Popen):
     reader.finish()
 
 
-def _ask(process: subprocess.Popen, run_id: str, frame: bytes,
-         exit_code: Callable[[], int | None]) -> Checked | RunError:
+def _ask(process: subprocess.Popen, question: Question,
+         exit_code: Callable[[], int | None]) -> "Checked | Reported | RunError":
     lines = _lines(process)
     hello = next(lines, None)
     if hello is None:
         return RunError("core_error", _core._HANDSHAKE_FAILED)
-    InboundFrames().accept(hello)
+    asked = question(InboundFrames().accept(hello))
+    if isinstance(asked, RunError):
+        return asked
+    frame, decoder = asked
     view = memoryview(frame)
     while view:
         view = view[process.stdin.write(view):]
-    decoder = CheckFrames(run_id)
     line = next(lines, None)
     if line is None:
         return RunError("core_error", "The core exited without a result.")

@@ -96,3 +96,50 @@ fn what_the_core_accepts_from_a_cli_stays_readable() {
     assert!(readable(&changed("/executable", json!("\u{20ac}".repeat(32_767)))));
     assert!(!readable(&changed("/executable", json!("x".repeat(super::MAX_PATH + 1)))));
 }
+
+/// An auth entry of Claude whose CLI is outdated, which the reader accepts.
+fn outdated() -> Value {
+    let mut entry = entry();
+    entry["feature_checks"] = json!({"auth": entry["feature_checks"]["auth"]});
+    entry["compatible"] = json!(false);
+    entry["version"] = json!("2.1.350 (Claude Code)");
+    entry["error"] = json!({"code": "unsupported_setting", "message": "Synthetic."});
+    entry["operation_facts_v1"] = json!({
+        "auth": {"reason": "cli_too_old", "minimum_version": "2.1.351"},
+        "gui_sign_in": {"reason": "cli_too_old"},
+    });
+    entry
+}
+
+#[test]
+fn sign_in_facts_that_contradict_their_entry_are_unreadable() {
+    assert!(readable(&outdated()));
+    let auth = "/operation_facts_v1/auth";
+    let gui = "/operation_facts_v1/gui_sign_in";
+    let cases: [&[(&str, &str, Value)]; 13] = [
+        &[(auth, "reason", json!("other"))],
+        &[(auth, "minimum_version", json!("1"))],
+        &[("", "error", json!(null))],
+        &[("", "compatible", json!(true))],
+        &[(auth, "reason", json!("auth_check_failed"))],
+        &[(auth, "reason", json!("cli_missing"))],
+        &[("", "version", json!("2.1.351 (Claude Code)"))],
+        &[("", "executable", json!(null))],
+        &[(gui, "reason", json!("other"))],
+        &[(gui, "reason", json!("unsupported_provider"))],
+        &[(gui, "reason", json!(null))],
+        &[(gui, "extra", json!(1))],
+        // A missing CLI has no version and no file.
+        &[
+            (auth, "reason", json!("cli_missing")),
+            ("/error", "code", json!("cli_missing")),
+        ],
+    ];
+    for changes in cases {
+        let mut entry = outdated();
+        for (parent, name, value) in changes {
+            entry.pointer_mut(parent).unwrap()[*name] = value.clone();
+        }
+        assert!(!readable(&entry), "{changes:?}");
+    }
+}
