@@ -253,7 +253,7 @@ class SubAgentViewTest(sessions.NativeSessionCase):
     async def test_codex_is_launched_with_the_settings(self):
         for sub_agents, expect in (
             (False, ["agents.enabled=false", "features.multi_agent_v2=false"]),
-            (SHOWN, ["agents.max_concurrent_threads_per_session=3", "agents.max_depth=1"]),
+            (SHOWN, ["agents.max_concurrent_threads_per_session=3"]),
         ):
             with self.subTest(sub_agents=sub_agents):
                 script = self.codex_script(codex_completed())
@@ -265,3 +265,4 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                 argv = [record["argv"] for record in observations(self.root, "codex")
                         if "app-server" in record.get("argv", [])][-1]
                 self.assertLessEqual(set(expect), set(argv))
+                self.assertFalse([word for word in argv if word.startswith("agents.max_depth")])

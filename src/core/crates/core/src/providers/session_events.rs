@@ -2,14 +2,14 @@
 
 use crate::base::failure::Result;
 use crate::session::authority::reports::Speaker;
-use std::pin::Pin;
-
-/// What the channel to the driver answers.
-type Sent = std::result::Result<(), crate::base::failure::Failure>;
 use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
+use std::pin::Pin;
+
+/// What the channel to the driver answers.
+type Sent = std::result::Result<(), crate::base::failure::Failure>;
 
 pub(crate) const TEXT: usize = 256 * 1024;
 pub(super) const DATA: usize = 1024 * 1024;
@@ -136,7 +136,6 @@ pub(super) fn tool_value(data: &mut Value, field: &str, value: &Value, budget: &
     }
 }
 
-/// What the ledger reports about an execution. It may come after its turn.
 /// What the ledger reports about an execution. It may come after its turn.
 pub(super) fn agent_update<'a>(
     events: &'a ProviderEvents,

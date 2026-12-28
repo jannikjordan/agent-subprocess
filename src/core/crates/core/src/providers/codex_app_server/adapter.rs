@@ -163,15 +163,16 @@ async fn prepare_with(
 }
 
 /// The settings the `sub_agents` setting adds. Codex counts the children of a
-/// session, and has no depth limit for current models.
+/// session. It has no depth limit for current models, and an `agents` key a
+/// version does not know stops its start, so the core alone counts the depth.
 fn sub_agent_settings(sub_agents: SubAgents) -> Vec<String> {
     match sub_agents {
         SubAgents::Native => Vec::new(),
         SubAgents::Off => CODEX_SUBAGENTS_DISABLED.map(str::to_owned).to_vec(),
-        SubAgents::On(limits) => vec![
-            format!("agents.max_concurrent_threads_per_session={}", limits.max_active),
-            format!("agents.max_depth={}", limits.max_depth),
-        ],
+        SubAgents::On(limits) => vec![format!(
+            "agents.max_concurrent_threads_per_session={}",
+            limits.max_active
+        )],
     }
 }
 

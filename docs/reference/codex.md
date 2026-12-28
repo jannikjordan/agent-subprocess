@@ -96,7 +96,7 @@ Every `exec` launch passes `--ignore-rules`. User and project execpolicy `.rules
 - It checks effective permissions and locality before sending a turn.
 - Chat can stream answer deltas.
 - Chats follow sub-agent threads. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
-- With `sub_agents`, the library sets `agents.max_concurrent_threads_per_session` and `agents.max_depth`, or with `False` the switches that restricted turns use. Current models may ignore the depth setting. See [watching sub-agents](chat-events.md#watching-sub-agents).
+- With `sub_agents`, the library sets `agents.max_concurrent_threads_per_session`, or with `False` the switches that restricted turns use. Codex gets no depth setting; the library counts the depth. See [watching sub-agents](chat-events.md#watching-sub-agents).
 
 [Non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 [Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
