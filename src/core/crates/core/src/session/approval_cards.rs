@@ -270,11 +270,14 @@ impl<'a> Session<'a> {
     }
 
     /// Before the end of an execution is reported: a card of it that is being
-    /// refused is gone for the app. The refusal is still written.
+    /// refused is gone for the app. The refusal is still written. An answer that
+    /// was already handed to the CLI counts: its receipt resolves the card.
     pub(super) fn retire_cards(&mut self, data: &Value) {
         for index in 0..self.approvals.len() {
             let pending = &mut self.approvals[index];
-            let refused = pending.terminal.is_some_and(|reason| reason != "answered");
+            let refused = pending.terminal.is_some_and(|reason| reason != "answered")
+                // Dispatch takes the reply out of the answer.
+                && !matches!(pending.answer, Some((_, None)));
             let ours = pending.request.key.owner.as_ref().is_some_and(|owner| {
                 data["agent_id"] == owner.agent_id && data["execution"].as_u64() == owner.execution.map(u64::from)
             });
