@@ -7,11 +7,13 @@ import test_session_agents as agents
 from _binaries import needs_debug_core
 from _scenarios import observations
 from agent_subprocess import (
-    AgentUpdate, AnswerDelta, AnswerSnapshot, RunSettingError, SessionError, SessionFinished, SubAgents, ToolCall, TurnFinished,
+    AgentUpdate, AgentsFinished, AnswerDelta, AnswerSnapshot, RunSettingError, SessionError, SessionFinished,
+    SessionNotice, SubAgents, ToolCall, TurnFinished, TurnStarted,
 )
 from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
-    CLAUDE_ID, claude_scenario, codex_completed, codex_notification, expected, native,
+    CLAUDE_ID, CODEX_ID, CONTROL_TIMEOUT_HOOK, claude_control, claude_scenario, codex_completed, codex_notification,
+    expected, native,
 )
 from test_session_agents import (
     CHILD, CHILD_TURN, LATE, LATE_TURN, child_spawned, child_turn, claude_input, started, task,
@@ -19,6 +21,24 @@ from test_session_agents import (
 from test_session_clear import NEW_ID, clear
 
 SHOWN = SubAgents()
+# The test's stand-in for the 30 seconds a finished tree waits for a turn of the CLI.
+SHORT_WAIT = {CONTROL_TIMEOUT_HOOK: "session-agent-follow:300"}
+
+
+def read(number, thread=CHILD, **fields):
+    """The one `thread/read` of a child and what the CLI says about it."""
+    info = {"id": thread, "parentThreadId": CODEX_ID, "modelProvider": "openai", **fields}
+    return [expected({"method": "thread/read", "id": number, "params": {"threadId": thread, "includeTurns": False}},
+                     exact=True), {"send": {"id": number, "result": {"thread": info}}}]
+
+
+def stopped(agent="task-1", run="run-1"):
+    return task("task_updated", task_id=agent, run_id=run, patch={"status": "killed"})
+
+
+def stop_request(request_id):
+    return [claude_control("interrupt", request_id),
+            native("claude.control_success", response={"request_id": request_id})]
 
 
 def said(text, agent=None, call="toolu-1", **fields):
@@ -61,8 +81,9 @@ class SubAgentViewTest(sessions.NativeSessionCase):
     async def seen(self, provider, script, *, turns=1, **values):
         """Every event of the first turns, then close."""
         events_seen = []
+        values.setdefault("sub_agents", SHOWN)
         async with self.client(provider, script) as client:
-            async with await self.open(client, provider, sub_agents=SHOWN, **values) as session:
+            async with await self.open(client, provider, **values) as session:
                 events = session.events()
                 await self.accepted(session.send("First"))
                 async for event in events:
@@ -124,7 +145,7 @@ class SubAgentViewTest(sessions.NativeSessionCase):
         script = self.claude(
             *started(), *second(parent_task_id="task-1"), done("task-2", "run-2"), done(), native("claude.result"),
         )
-        events = await self.seen("claude", script)
+        events = await self.seen("claude", script, sub_agents=SubAgents(max_depth=2))
         parent, child = (event for event in events if isinstance(event, AgentUpdate) and event.state == "running")
         self.assertEqual((parent.parent_agent_id, child.parent_agent_id), (None, parent.agent_id))
 
@@ -144,7 +165,8 @@ class SubAgentViewTest(sessions.NativeSessionCase):
     @needs_debug_core
     async def test_claude_clear_ends_the_old_agents_before_the_new_session(self):
         script = self.claude(
-            *started(), native("claude.result"), *clear(before=[said("old", "task-1")]),
+            *started(), *second(), native("claude.result"),
+            *clear(before=[said("old", "task-1"), said("older", "task-2", "toolu-2")]),
         )
         async with self.client("claude", script) as client:
             async with await self.open(client, "claude", sub_agents=SHOWN) as session:
@@ -157,17 +179,22 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                     seen.append(event)
                     if isinstance(event, TurnFinished):
                         break
-                self.assertEqual([state for _, _, state in self.updates(seen)], ["stopped"])
-                last = max(index for index, event in enumerate(seen) if isinstance(event, AgentUpdate))
+                ends = [(agent, state) for agent, _, state in self.updates(seen)]
+                self.assertEqual([state for _, state in ends], ["stopped", "stopped"])
+                self.assertEqual(len({agent for agent, _ in ends}), 2)
                 new = next(index for index, event in enumerate(seen)
                            if getattr(event, "native_session_id", None) == NEW_ID)
+                last = max(index for index, event in enumerate(seen)
+                           if isinstance(event, (AgentUpdate, AgentsFinished)) or getattr(event, "agent_id", None))
                 self.assertLess(last, new)
+                self.assertEqual(self.ends(seen)[:3], ["stopped", "stopped", "finished True"])
                 await self.accepted(session.close())
 
     @needs_debug_core
     async def test_codex_child_text_and_end_states(self):
         script = self.codex_script(
-            child_spawned(), child_turn("started"), child_spawned(LATE), child_turn("started", LATE, LATE_TURN),
+            child_spawned(), child_turn("started"), *read(8), child_spawned(LATE),
+            child_turn("started", LATE, LATE_TURN), *read(9, LATE),
             child_delta("half "), child_delta("late", LATE, LATE_TURN), child_delta("done"),
             child_answer("half done"), child_turn("completed", status="completed"),
             child_turn("completed", LATE, LATE_TURN, "interrupted"), codex_completed(),
@@ -266,3 +293,143 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                         if "app-server" in record.get("argv", [])][-1]
                 self.assertLessEqual(set(expect), set(argv))
                 self.assertFalse([word for word in argv if word.startswith("agents.max_depth")])
+
+    def ends(self, events):
+        """What ends the trees and the chat, in the order the app saw it."""
+        kinds = (AgentUpdate, TurnFinished, AgentsFinished, SessionNotice, SessionFinished)
+        names = []
+        for event in events:
+            if isinstance(event, AgentUpdate) and event.state != "running":
+                names.append(event.state)
+            elif isinstance(event, AgentsFinished):
+                names.append(f"finished {event.complete}")
+            elif isinstance(event, kinds) and not isinstance(event, AgentUpdate):
+                names.append(type(event).__name__)
+        return names
+
+    async def watched(self, script, *, until, hooks=None, **values):
+        """Every event of a first turn up to the first `until`, then close."""
+        seen = []
+        values.setdefault("sub_agents", SHOWN)
+        async with self.client("claude", script, **(hooks or {})) as client:
+            async with await self.open(client, "claude", **values) as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                async for event in events:
+                    seen.append(event)
+                    if isinstance(event, (until, SessionFinished)):
+                        break
+                await self.accepted(session.close())
+                async for event in events:
+                    seen.append(event)
+        return seen
+
+    @needs_debug_core
+    async def test_a_tree_is_final_after_its_turn_and_a_turn_without_agents_reports_none(self):
+        script = self.claude(*started(is_backgrounded=False), done(), native("claude.result"))
+        events = await self.watched(script, until=AgentsFinished)
+        self.assertEqual(self.ends(events), ["completed", "TurnFinished", "finished True", "SessionFinished"])
+        self.assertEqual(events[[type(event) for event in events].index(AgentsFinished)].turn_id,
+                         next(event.turn_id for event in events if isinstance(event, TurnFinished)))
+        events = await self.watched(self.claude(native("claude.result")), until=TurnFinished)
+        self.assertEqual(self.ends(events), ["TurnFinished", "SessionFinished"])
+
+    @needs_debug_core
+    async def test_closing_ends_each_running_agent_once_before_the_session(self):
+        script = self.claude(*started(), *second(), native("claude.result"))
+        events = await self.watched(script, until=TurnFinished)
+        self.assertEqual(self.ends(events), ["TurnFinished", "stopped", "stopped", "finished True", "SessionFinished"])
+
+    @needs_debug_core
+    async def test_an_expected_turn_of_the_cli_that_never_comes_leaves_the_tree_incomplete(self):
+        script = self.claude(*started(), native("claude.result"), done())
+        events = await self.watched(script, until=AgentsFinished, hooks=SHORT_WAIT)
+        self.assertEqual(self.ends(events), ["TurnFinished", "completed", "finished False", "SessionFinished"])
+
+    @needs_debug_core
+    async def test_the_turn_deadline_stops_a_child_that_runs_alone(self):
+        script = self.claude(*started(), native("claude.result"), *stop_request("stop-task-1"), stopped())
+        events = await self.watched(script, until=AgentsFinished, turn_deadline_seconds=1)
+        self.assertEqual(self.ends(events)[:3], ["TurnFinished", "stopped", "finished True"])
+
+    @needs_debug_core
+    async def test_a_limit_fails_the_open_turn(self):
+        script = self.claude(
+            *started(), *second(), *stop_request("interrupt-1"), stopped(), stopped("task-2", "run-2"),
+            native("claude.result_interrupted"),
+        )
+        events = await self.watched(script, until=AgentsFinished, sub_agents=SubAgents(max_active=1))
+        finished = next(event for event in events if isinstance(event, TurnFinished))
+        self.assertEqual((finished.outcome, finished.error.code), ("failed", "agent_limit"))
+        self.assertIn("max_active=1", finished.error.message)
+        self.assertNotIn("SessionNotice", self.ends(events))
+
+    @needs_debug_core
+    async def test_a_limit_without_an_open_turn_stops_the_tree_with_one_notice(self):
+        script = self.claude(
+            *started(), native("claude.result"), *second(), *stop_request("stop-task-1"),
+            stopped(), stopped("task-2", "run-2"),
+        )
+        events = await self.watched(script, until=AgentsFinished, sub_agents=SubAgents(max_starts=1))
+        self.assertEqual(self.ends(events)[:5],
+                         ["TurnFinished", "SessionNotice", "stopped", "stopped", "finished False"])
+        notice = next(event for event in events if isinstance(event, SessionNotice))
+        self.assertEqual(notice.reason, "agent_limit")
+        self.assertIn("max_starts=1", notice.message)
+
+    async def codex_ends(self, *steps, **values):
+        script = self.codex_script(child_spawned(), child_turn("started"), *steps)
+        return await self.seen("codex", script, **values)
+
+    @needs_debug_core
+    async def test_codex_child_of_another_model_provider_ends_the_chat(self):
+        script = self.codex_script(child_spawned(), child_turn("started"),
+                                   *read(8, modelProvider="elsewhere"))
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex", sub_agents=SHOWN) as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                finished = await self.until(events, SessionFinished)
+        self.assertEqual(finished.result.error.code, "unsupported_setting")
+        self.assertIn("model provider", finished.result.error.message)
+
+    @needs_debug_core
+    async def test_codex_child_that_cannot_be_read_gets_a_notice_and_the_chat_goes_on(self):
+        for reply in ({"error": {"code": -32600, "message": "no such thread"}},
+                      {"result": {"thread": {"id": CHILD, "parentThreadId": "x", "modelProvider": "openai"}}}):
+            with self.subTest(reply=reply):
+                asked = read(8)[0]
+                events = await self.codex_ends(asked, {"send": {"id": 8, **reply}},
+                                               child_turn("completed", status="completed"), codex_completed())
+                notice = next(event for event in events if isinstance(event, SessionNotice))
+                self.assertEqual((notice.reason, notice.method), ("unsupported_request", "thread/read"))
+                self.assertIn("finished True", self.ends(events))
+
+    @needs_debug_core
+    async def test_codex_agent_that_starts_although_switched_off_ends_the_turn(self):
+        script = self.codex_script(
+            child_spawned(), child_turn("started"), *agents.interrupted(8, CODEX_ID, agents.CODEX_TURN),
+            *agents.interrupted(9, CHILD, CHILD_TURN), codex_completed("interrupted"),
+            child_turn("completed", status="interrupted"),
+        )
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex", sub_agents=False) as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                finished = await self.until(events, TurnFinished)
+                self.assertEqual(finished.error.code, "unsupported_setting")
+                await self.accepted(session.close())
+
+    @needs_debug_core
+    async def test_codex_that_refuses_the_thread_limit_fails_the_open(self):
+        refusal = [{"stderr": "Error: unknown configuration field `agents.max_concurrent_threads_per_session`\n"},
+                   {"exit": 1}]
+        script = self.codex_script()
+        script["session"]["script"] = refusal
+        async with self.client("codex", script) as client:
+            async with await self.open(client, "codex", sub_agents=SHOWN) as session:
+                async for event in session.events():
+                    self.assertNotIsInstance(event, (TurnStarted, TurnFinished), repr(event))
+                    if isinstance(event, SessionFinished):
+                        break
+        self.assertEqual((event.result.status, event.result.error.code), ("failed", "provider_error"))

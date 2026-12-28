@@ -212,6 +212,10 @@ impl Trees {
         self.trees.values_mut().for_each(Tree::give_up);
     }
 
+    pub(super) fn mark_incomplete(&mut self) {
+        self.trees.values_mut().for_each(|tree| tree.incomplete = true);
+    }
+
     /// Nothing is stopped twice by a deadline that was handled.
     pub(super) fn clear_deadlines(&mut self) {
         self.trees.values_mut().for_each(|tree| tree.deadline = None);

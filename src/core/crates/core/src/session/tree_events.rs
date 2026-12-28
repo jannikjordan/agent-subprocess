@@ -51,6 +51,8 @@ impl<'a> Session<'a> {
             failed = true;
         }
         if !failed {
+            // No failed turn says it, so the end of each tree does too.
+            self.trees.mark_incomplete();
             let data = json!({"reason": LIMIT_CODE, "message": broken});
             self.emit("notice", None, data, SessionCapacity::TurnStart);
         }
