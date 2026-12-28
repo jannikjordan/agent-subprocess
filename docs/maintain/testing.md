@@ -25,6 +25,9 @@ python scripts/checks/check_examples.py
 Set `AGENT_SUBPROCESS_REQUIRE_CASES=1`, as CI does, to fail instead of skip
 when a case or the core is missing.
 
+CI runs the three suites with `python scripts/ci/run_python_tests.py`, one process per module and
+several at a time; build the fixtures first (`python tests/sdks/python/_binaries.py fixtures`).
+
 - The library suite includes the shared [conformance cases](../protocol/conformance.md#conformance-suite).
 - They need the Rust fake CLI: with `cargo` on `PATH` the suite builds it, otherwise set `AGENT_SUBPROCESS_FAKE_CLI` to a built binary or the process cases are skipped.
 - Run `cargo test` in `src/core/` to check the fake CLI, the protocol schemas and every case file.
