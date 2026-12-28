@@ -122,12 +122,9 @@ fn queries(cases: &Value, operation: &str) -> Vec<(String, Value)> {
 /// the core refuses.
 /// What a status says where no core answers it.
 const NO_ANSWER: &str = "The core exited without a result.";
-/// What a listing of a core without a required feature fails with.
-const OLDER_CORE: &str = "The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.";
-
-/// Every row closed with `message`, under the names `answered` has in its order,
+/// Every row closed with `NO_ANSWER`, under the names `answered` has in its order,
 /// and beside them only the selected ones it does not list.
-fn closed(rows: &Value, message: &str, answered: &Value, arguments: &Value) -> bool {
+fn closed(rows: &Value, answered: &Value, arguments: &Value) -> bool {
     let (Some(rows), Some(answered)) = (rows.as_array(), answered.as_array()) else {
         return false;
     };
@@ -135,7 +132,7 @@ fn closed(rows: &Value, message: &str, answered: &Value, arguments: &Value) -> b
     let selected = arguments["selected"].as_array().map_or(&[][..], Vec::as_slice);
     let (shared, beside): (Vec<&Value>, Vec<&Value>) =
         rows.iter().map(|row| &row[0]).partition(|name| listed.contains(name));
-    rows.iter().all(|row| row[1] == false && row[2] == "core_error" && row[3] == message)
+    rows.iter().all(|row| row[1] == false && row[2] == "core_error" && row[3] == NO_ANSWER)
         && shared == listed
         && beside.len() == selected.iter().filter(|name| !listed.contains(name)).count()
         && beside.iter().all(|name| selected.contains(name))
@@ -256,24 +253,18 @@ pub(super) fn ask(recording: &Recording, tally: &mut Tally, system: (&str, Platf
             }
             let readable = asked.readable();
             let reference = unchanged(&recording.cases, case.operation, provider);
-            let older = case.name.contains("/core without ");
             for (key, arguments) in queries {
                 let expected = recording.outcome(&block[&key]);
                 let label = || format!("{} facts {name} {key}", system.0);
-                let named = |message| {
+                let named = || {
                     reference
                         .ask(&arguments, system.1)
-                        .is_some_and(|answered| closed(&expected, message, &answered, &arguments))
+                        .is_some_and(|answered| closed(&expected, &answered, &arguments))
                 };
-                // The listing of such a core fails, so no question reaches a core.
-                if older && named(OLDER_CORE) {
-                    tally.equal += 1;
-                    continue;
-                }
                 match asked.ask(&arguments, system.1) {
                     Some(found) => tally.compare(label, &expected, &found),
                     // Facts that contradict their entry: nothing is available.
-                    None if !readable && named(NO_ANSWER) => tally.equal += 1,
+                    None if !readable && named() => tally.equal += 1,
                     None => tally.compare(label, &expected, &json!("frame refused")),
                 }
             }
