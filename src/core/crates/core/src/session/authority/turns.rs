@@ -78,7 +78,7 @@ impl Ledger {
         self.prove(vec![(Node::Call(id.to_owned()), before)]);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn has_call(&self, id: &str) -> bool {
         self.calls.contains_key(id)
     }
