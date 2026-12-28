@@ -256,3 +256,19 @@ fn claude_rows_without_a_resolved_id() {
     );
     assert_names(Provider::Claude, &claude(&[]), &[]);
 }
+
+#[test]
+fn a_variant_is_never_latest_even_under_the_short_name() {
+    let models = claude(&[("sonnet", Some("claude-sonnet-9[1m]"), "Sonnet")]);
+    assert_names(
+        Provider::Claude,
+        &models,
+        &[(
+            "claude-sonnet-9[1m]",
+            "Claude Sonnet 9 (1M)",
+            Some("sonnet"),
+            false,
+            false,
+        )],
+    );
+}
