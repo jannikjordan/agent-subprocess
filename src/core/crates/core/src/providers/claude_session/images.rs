@@ -8,9 +8,10 @@ use crate::run::image_input::{Image, refused, unsupported, validator::Media};
 use crate::system::process::{MAX_RECORD, Reply, Stop, check_deadline};
 use crate::providers::session_events::PromptIds;
 use crate::providers::{
-    Launch, Permission, Session, claude_launch, recognized_error, refused_command,
+    Launch, Permission, Session, claude_launch, recognized_error, refusal_marks, refused_command,
 };
-use serde_json::{Value, json};
+use super::codec::prompt_match;
+use serde_json::{Map, Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -101,14 +102,6 @@ fn is_native_failure(value: &Value) -> bool {
         Some("result") => value["is_error"] == true,
         _ => false,
     }
-}
-
-/// A record may omit the message it belongs to, but may not name another one.
-/// Whether either member names a prompt other than `id`.
-fn names_other(value: &Value, id: &str) -> bool {
-    let single = &value["user_message_uuid"];
-    let all = &value["user_message_uuids"];
-    !single.is_null() && single != id || !all.is_null() && *all != json!([id])
 }
 
 fn too_late() -> Failure {
@@ -328,7 +321,7 @@ impl HeldTurn {
             && value["subtype"] == "success"
             && value["is_error"] == false
             && value["session_id"] == self.session
-            && !names_other(value, &self.held_id)
+            && prompt_match(value, &self.held_id) != Some(false)
             && value["num_turns"] == 0
             && [
                 "input_tokens",
@@ -380,11 +373,13 @@ impl HeldTurn {
             }
             self.initialized = true;
         }
-        if value.as_object().is_some_and(|record| {
+        let refused = |record: &Map<String, Value>| {
             refused_command(record, self.session.as_str(), self.initialized, false).is_some()
-        }) {
+        };
+        // Also read as the run decoder reads it, so that no repeated mark counts.
+        if value.as_object().is_some_and(refused) && refusal_marks(record).is_some_and(|read| refused(&read)) {
             // Another prompt's refusal is not the run decoder's to judge.
-            if names_other(&value, &self.trigger_id) {
+            if prompt_match(&value, &self.trigger_id) == Some(false) {
                 return Ok(Reply::Nothing);
             }
             self.command_refused = true;
@@ -396,7 +391,7 @@ impl HeldTurn {
             && self.trigger_replayed
             && value["num_turns"].as_u64().is_some_and(|turns| turns > 0);
         let idle = value["is_error"] == false && !ran;
-        if names_other(&value, &self.trigger_id) || idle && !self.command_refused {
+        if prompt_match(&value, &self.trigger_id) == Some(false) || idle && !self.command_refused {
             return Err(unordered());
         }
         provider_record(record)?;
@@ -650,6 +645,24 @@ mod tests {
         ] {
             let (outcome, _, _) = refused_turn(sends(records)).await;
             assert_eq!(outcome, Err("protocol_error".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_or_null_named_refusal_is_no_refusal() {
+        let line = json!({"type":"assistant", "session_id":SESSION, "message":{"model":"<synthetic>"},
+            "local_command_outcome":{"kind":"unavailable_headless"}}).to_string();
+        let raw = |line: String| json!({"send_raw":line});
+        for refusal in [
+            raw(line.replace(r#""model":"#, r#""model":"claude-haiku","model":"#)),
+            raw(line.replace(r#""local_command_outcome":"#, r#""local_command_outcome":1,"local_command_outcome":"#)),
+            raw(line.replace(r#""type":"#, r#""user_message_uuid":null,"type":"#)),
+        ] {
+            let mut records = sends([init()]);
+            records.push(refusal.clone());
+            records.extend(sends([zero_turns()]));
+            let (outcome, _, _) = refused_turn(records).await;
+            assert_eq!(outcome, Err("protocol_error".to_owned()), "{refusal}");
         }
     }
 

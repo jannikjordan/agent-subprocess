@@ -15,7 +15,7 @@ mod claude;
 mod claude_result;
 mod codex;
 pub(super) mod codex_items;
-pub(super) use claude::refused_command;
+pub(super) use claude::{refusal_marks, refused_command};
 pub(crate) use codex::{foreign_tool, turn_failed};
 pub(super) mod diagnostics;
 pub(super) mod reports;
