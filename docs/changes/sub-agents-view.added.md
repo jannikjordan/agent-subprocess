@@ -1,1 +1,1 @@
-**Chats:** `SessionRequest.sub_agents` shows the text, tools and states of sub-agents (`SubAgents`, `AgentUpdate`) or switches sub-agents off (`False`). `AgentsFinished` says when every agent of a turn has ended, and the limits of `SubAgents` stop the agents of a chat with `agent_limit`. `feature_status` answers for `sub_agents`.
+**Chats:** `SessionRequest.sub_agents` shows sub-agents' work within limits, ending with `AgentsFinished`, or switches them off.

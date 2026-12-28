@@ -71,16 +71,17 @@ A chat decides with `sub_agents` in `open_session` what happens with sub-agents.
   `agent_approvals` and `provider_turns` in the same `open_session`, else
   `invalid_request`. App tools and `sub_agents` exclude each other.
 - The core counts all three limits: tasks at once, tasks one user turn starts
-  and depth below the main agent. A CLI that has a setting also gets it: Claude
-  `max_active` and `max_depth`, Codex
-  `agents.max_concurrent_threads_per_session`. Over a limit, the whole session
-  tree is stopped: each interrupted turn fails with `agent_limit`, or with no
-  turn open a `notice` with reason `agent_limit` is sent. A session keeps
-  places for the ends of 32 executions and 8 trees.
+  and depth below the main agent.
+- A CLI that has a setting also gets it: Claude `max_active` and `max_depth`,
+  Codex `agents.max_concurrent_threads_per_session`.
+- Over a limit, the whole session tree is stopped. Each interrupted turn fails
+  with `agent_limit`; with no turn open a `notice` with that reason is sent.
+- A session keeps places for the ends of 32 executions and 8 trees.
 - `agents_finished` (`turn_id`, `complete`) follows the `turn_finished` of a
-  turn that had agents, once every execution of it has ended. An expected turn
-  of the CLI is waited for 30 idle seconds, at most 5 minutes; then `complete`
-  is false. Each execution ends exactly once, also before `session` ends.
+  turn that had agents, once every execution of it has ended.
+- An expected turn of the CLI is waited for 30 idle seconds, at most 5 minutes;
+  then `complete` is false.
+- Each execution ends exactly once, also before `session` ends.
 - Codex children are read once with `thread/read`. A model provider other than
   OpenAI ends the session.
 - Claude workflows are off while `sub_agents` is set.

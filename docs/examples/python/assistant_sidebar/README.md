@@ -38,11 +38,13 @@ On Ctrl-C the async context settles the session and the core declines pending ap
 
 ## Sub-agents
 
-The chat asks to see sub-agents (`sub_agents=SubAgents()`). Each agent gets
-its own panel: a line when its task starts, then its state and report when it
-ends. Its text never joins the answer. `[Agents] finished` follows once every
-agent of the turn has ended. See
-[watching sub-agents](../../../reference/chat-events.md#watching-sub-agents).
+The chat asks to see sub-agents (`sub_agents=SubAgents()`).
+
+- Each agent gets its own panel: a line when its task starts, then its state and report.
+- Its text never joins the answer.
+- `[Agents] finished` follows once every agent of the turn has ended.
+
+See [watching sub-agents](../../../reference/chat-events.md#watching-sub-agents).
 
 ## Resume
 
