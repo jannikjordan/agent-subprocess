@@ -9,44 +9,21 @@ import logging
 import threading
 import weakref
 from contextvars import copy_context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from . import _protocol_frames as frames
 from ._core_decide import _INTERNAL, Decision
 from ._core_operations import SessionOperation
 from ._models import FeatureStatus, RunError, RunEvent
-from ._protocol_tables import CHECK_RAISE_AS, ERROR_CODES, RUN_ONLY_ERROR_CODES, RUN_VALIDATION_MESSAGES
-from ._wire import Field, Finished, Hello, WireError, parse_frame
-from ._wire import _STATUS_ROW, _is_list, _status_row, _status_rows
-from ._wire import _ClosedMembers, _bad_frame, _is_bool, _is_optional_object, _is_optional_str, _is_str, _one_of, _validate
+from ._protocol_tables import RUN_VALIDATION_MESSAGES
+from ._wire import Finished, Hello, WireError, parse_frame
+from ._wire import _bad_frame, _status_row, _status_rows, _validate
 
 if TYPE_CHECKING:
     from ._core_operations import RunOperation
 
 _LOG = logging.getLogger("agent_subprocess")
-
-
-class _ExactMembers(_ClosedMembers):
-    """A closed table whose every member may come once."""
-
-    def __init__(self, members: dict[str, Field]):
-        super().__init__({name: replace(member, unique=True) for name, member in members.items()})
-
-
-# The answer to a `check` frame. Closed at every level: nothing is passed over
-# when the answer decides whether a request is written.
-_REFUSAL = _ExactMembers({
-    "raise_as": Field(_one_of(*CHECK_RAISE_AS)),
-    "code": Field(_one_of(*(ERROR_CODES | RUN_ONLY_ERROR_CODES))),
-    "message": Field(_is_str),
-    **{name: Field(_is_optional_str) for name in ("reason", "tool", "remedy")},
-})
-_CHECKED = _ExactMembers({
-    "type": Field(_is_str),
-    "id": Field(_is_str),
-    "refusal": Field(_is_optional_object, inner=_REFUSAL),
-    "control_lane": Field(_is_bool),
-})
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,24 +42,14 @@ class CheckFrames:
         self._answered = False
 
     def accept(self, line: bytes | bytearray) -> Checked:
-        frame = parse_frame(line, tables={"checked": _CHECKED})
+        frame = parse_frame(line, tables={"checked": frames.CHECKED})
         if self._answered or frame["type"] != "checked":
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "checked", _CHECKED)
+        _validate(frame, "checked", frames.CHECKED)
         if frame["id"] != self._request_id:
             raise _bad_frame("The core sent an invalid checked (id).")
         self._answered = True
         return Checked(frame["refusal"], frame["control_lane"])
-
-
-# A status question is refused only as a wrong setting.
-_STATUS_REFUSAL = _ExactMembers({**_REFUSAL, "raise_as": Field(_one_of("setting"))})
-_STATUS = _ExactMembers({
-    "type": Field(_is_str),
-    "id": Field(_is_str),
-    "refusal": Field(_is_optional_object, inner=_STATUS_REFUSAL),
-    "features": Field(_is_list, inner=(_ExactMembers(_STATUS_ROW),)),
-})
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,10 +67,10 @@ class StatusFrames:
         self._request_id = request_id
 
     def accept(self, line: bytes | bytearray) -> Reported:
-        frame = parse_frame(line, tables={"status": _STATUS})
+        frame = parse_frame(line, tables={"status": frames.STATUS})
         if frame["type"] != "status":
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "status", _STATUS)
+        _validate(frame, "status", frames.STATUS)
         if frame["id"] != self._request_id:
             raise _bad_frame("The core sent an invalid status (id).")
         rows = [_status_row(row) for row in frame["features"]]

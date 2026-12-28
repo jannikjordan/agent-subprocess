@@ -18,9 +18,6 @@ from ._run_check import ask_core, raise_refusal
 from ._wire import Hello, _encode
 
 _STALE = "The core or the system differs from the one of this inventory. Call list_providers() again."
-_PERMISSIONS = ("prompt_only", "workspace_read", "user_cli", "app_tools")
-# The app profile has one row, named after it: apps unpack it. B2 should generate this name.
-_APP_TOOLS = "app_tools"
 # The most tool names a question carries; more is refused all the same.
 _MOST_TOOLS = 1024
 # Stands for a selector that is no text: no domain holds it.
@@ -99,7 +96,7 @@ def _check_operation(operation: object, permissions: object, session: object, re
     if (type(resume) is not bool or session not in (None, "ephemeral", "persistent")
             or resume and not persistent):
         raise ValueError("Invalid session or resume selector.")
-    if permissions not in _PERMISSIONS:
+    if permissions not in tables.PERMISSIONS:
         raise ValueError("Invalid permissions selector.")
     if approval_mode not in tables.APPROVAL_MODES:
         raise ValueError("Invalid approval_mode selector.")
@@ -163,11 +160,11 @@ def _names(query: dict) -> tuple[str, ...]:
     if operation is None:
         return tuple(feature["name"] for feature in tables.RUN_FEATURES)
     chat, selected, scopes = operation == "interactive", query["selected"], tables.DISCOVERY_SCOPES
-    if query["permissions"] == _APP_TOOLS:
+    if query["permissions"] == tables.APP_TOOLS_PERMISSION:
         # The profile's row, then what the question selects: the parts first.
         order = sorted((name for name in tables.DISCOVERY_FEATURES if name in selected),
                        key=lambda name: (scopes.get(name) != "selected", scopes.get(name) != "chat"))
-        return (_APP_TOOLS, *order)
+        return (tables.APP_TOOLS_PERMISSION, *order)
     everywhere = (None, "chat" if chat else "run")
     names = tuple(name for name in tables.DISCOVERY_FEATURES if scopes.get(name) in everywhere or name in selected)
     # The core lists the native tools for every run, and for a chat that names one.
