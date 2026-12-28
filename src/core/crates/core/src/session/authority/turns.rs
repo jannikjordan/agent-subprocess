@@ -40,4 +40,34 @@ impl Ledger {
         self.open.remove(&turn);
         self.main_turn.take_if(|main| *main == turn);
     }
+
+    /// A Claude call that starts or resumes a sub-agent. A call without any
+    /// sender is the main agent's.
+    pub fn call(&mut self, id: &str, by_call: Option<&str>, by_agent: Option<&str>) {
+        // The main agent may work in a turn of the CLI's own.
+        let turn = self.main_turn.unwrap_or(self.latest);
+        let by_run = by_agent.and_then(|agent| {
+            let run = self.agents.get(agent)?.open.clone()?;
+            Some((agent.to_owned(), run))
+        });
+        let overflow = self.overflow();
+        if !self.calls.contains_key(id) {
+            self.call_order.push_back(id.to_owned());
+        }
+        let call = self.calls.entry(id.to_owned()).or_default();
+        let before = call.proof;
+        if by_call.is_none() && by_agent.is_none() && turn > 0 {
+            call.proof = join(call.proof, Some((turn, turn)));
+        }
+        let new_parents = usize::from(by_call.is_some_and(|by| !call.by.contains(by)))
+            + usize::from(by_run.as_ref().is_some_and(|run| !call.runs.contains(run)));
+        if call.by.len() + call.runs.len() + new_parents > EDGES {
+            call.proof = join(call.proof, overflow);
+        } else {
+            call.by.extend(by_call.map(str::to_owned));
+            call.runs.extend(by_run);
+        }
+        self.retain("");
+        self.prove(vec![(Node::Call(id.to_owned()), before)]);
+    }
 }

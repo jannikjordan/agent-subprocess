@@ -58,6 +58,8 @@ impl<'a> Connection<'a> {
         // The driver closed or stopped what this turn covers.
         self.attest_by = None;
         self.sweep().await?;
+        // Nothing held may be asked after the stop.
+        self.drop_held(None);
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
             if turn.interrupt.is_some() {
                 return Ok(());

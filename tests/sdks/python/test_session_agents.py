@@ -63,10 +63,19 @@ def started(call="toolu-1", **fields):
     return [agent_call(call), task("task_started", task_type="local_agent", tool_use_id=call, **fields)]
 
 
+def captured_input(text, thread=CLAUDE_ID):
+    """A later message whose ID the script keeps for what answers it."""
+    return {**claude_input(text, thread), "capture": {"prompt": "/uuid"}}
+
+
+def own_result(uuid=None):
+    """A result that names the captured message, as the CLI reports it."""
+    return native("claude.result", **({"uuid": uuid} if uuid else {}), user_message_uuid={"$var": "prompt"})
+
+
 def named_input(text):
     """A later message and the reply frame by which the CLI says it works on it."""
-    prompt = {**claude_input(text, CLAUDE_ID), "capture": {"prompt": "/uuid"}}
-    return [prompt, native("claude.assistant", user_message_uuid={"$var": "prompt"},
+    return [captured_input(text), native("claude.assistant", user_message_uuid={"$var": "prompt"},
                            uuid="00000000-0000-4000-8000-00000000000a")]
 
 
@@ -388,10 +397,10 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         script = claude_scenario(
             self.workspace, "manual", claude_input("First"), native("claude.system_init"),
             native("claude.assistant", message={"content": [call]}), native("claude.result"),
-            claude_input("Second", CLAUDE_ID), late, shell,
+            captured_input("Second"), late, shell,
             *claude_child_approval("child", behavior="allow", updatedInput=BASH),
             task("task_notification", status="completed"),
-            native("claude.result", uuid="00000000-0000-4000-8000-000000000009"), {"touch": "answered"},
+            own_result(SECOND_RESULT), {"touch": "answered"},
         )
         async with self.client("claude", script) as client:
             async with await self.open(client, "claude") as session:
@@ -1137,7 +1146,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     def claude_turns(self, *steps):
         return claude_scenario(
-            self.workspace, "manual", claude_input("First"), native("claude.system_init"), *steps,
+            self.workspace, "manual", captured_input("First", "default"), native("claude.system_init"), *steps,
             {"touch": "answered"},
         )
 
@@ -1145,7 +1154,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_start_without_a_recorded_call_serves_no_turn(self):
         script = self.claude_turns(
             task("task_started", task_type="local_agent"), *claude_child_approval("child", **ALLOW),
-            task("task_notification", status="completed"), native("claude.result"),
+            task("task_notification", status="completed"), own_result(),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
@@ -1184,7 +1193,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_waiting_request_never_passes_as_unrecorded_once_its_start_arrived(self):
         script = self.claude_turns(
             task("task_started", task_type="local_agent", tool_use_id="missing"),
-            *claude_child_approval("child", **ALLOW)[:1], native("claude.result"),
+            *claude_child_approval("child", **ALLOW)[:1], own_result(),
             *claude_child_approval("child", **ALLOW)[1:],
         )
         async with self.client("claude", script) as client:
@@ -1238,8 +1247,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     @needs_debug_core
     async def test_claude_policy_never_decides_for_a_child_of_an_ended_turn(self):
         script = self.claude_turns(
-            *started(), native("claude.result"), claude_input("Second", CLAUDE_ID),
-            *claude_child_approval("old", **DENIAL), native("claude.result", uuid=SECOND_RESULT),
+            *started(), native("claude.result"), captured_input("Second"),
+            *claude_child_approval("old", **DENIAL), own_result(SECOND_RESULT),
         )
         script["version"] = "2.1.347 (Claude Code)"
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
@@ -1448,8 +1457,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             await self.ended(session, events)
 
     def second_turn(self, *steps):
-        return [native("claude.result"), claude_input("Second", CLAUDE_ID), *steps,
-                native("claude.result", uuid=SECOND_RESULT)]
+        return [native("claude.result"), captured_input("Second"), *steps, own_result(SECOND_RESULT)]
 
     @needs_debug_core
     async def test_claude_policy_waits_for_the_call_of_a_start_and_never_guesses_a_turn(self):
@@ -1476,7 +1484,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         script = self.claude_turns(
             task("task_started", task_type="local_agent", tool_use_id="missing"),
             claude_child_approval("child", behavior="deny")[0], task("task_notification", status="completed"),
-            native("claude.result"),
+            own_result(),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
@@ -1577,8 +1585,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             claude_control("interrupt", "stop-task-1"),
             native("claude.control_success", response={"request_id": "stop-task-1"}),
             {"wait_for_file": "killed"}, task("task_updated", patch={"status": "killed"}),
-            claude_input("Third", CLAUDE_ID),
-            native("claude.result", uuid="00000000-0000-4000-8000-000000000010"),
+            captured_input("Third"), own_result("00000000-0000-4000-8000-000000000010"),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)

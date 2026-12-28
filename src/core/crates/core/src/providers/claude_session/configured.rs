@@ -372,8 +372,12 @@ impl Turn {
         if !matches!(frame["type"].as_str(), Some("assistant" | "result")) {
             return Ok(false);
         }
-        // The run ended with its result; the process is closed after it.
-        if self.followed || frame["type"] == "result" && self.of_background_work(frame) {
+        // The run ended with its result; the process is closed after it. What
+        // names the prompt still has to agree with that result.
+        if !self.names_prompt(frame)
+            && (self.followed
+                || frame["type"] == "result" && super::provider_turns::of_background_work(frame))
+        {
             return Ok(true);
         }
         if frame.as_object().is_some_and(|record| !crate::run::run_usage::claude_top_level(record)) {
@@ -436,14 +440,10 @@ impl Turn {
         Ok(false)
     }
 
-    /// A result that background work caused and that does not name the prompt
-    /// is never the run's.
-    fn of_background_work(&self, frame: &Value) -> bool {
-        super::provider_turns::of_background_work(frame)
-            && self
-                .prompt
-                .as_deref()
-                .is_some_and(|id| codec::prompt_match(frame, id).is_none())
+    fn names_prompt(&self, frame: &Value) -> bool {
+        self.prompt
+            .as_deref()
+            .is_some_and(|id| codec::prompt_match(frame, id) == Some(true))
     }
 
     fn observe_assistant(&mut self, frame: &Value) -> Result<()> {

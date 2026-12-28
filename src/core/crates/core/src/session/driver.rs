@@ -1,10 +1,12 @@
 //! The session driver: its state and its loops.
 
 use super::*;
+use std::collections::VecDeque;
 
 pub(super) struct Turn {
     pub(super) id: u64,
-    pub(super) terminal: OwnedSemaphorePermit,
+    /// The place for its end. None is a turn the app does not see.
+    pub(super) terminal: Option<OwnedSemaphorePermit>,
     pub(super) deadline: Option<Instant>,
     pub(super) end: Option<(&'static str, Option<Failure>)>,
     pub(super) provider_failure: Option<Failure>,
@@ -17,7 +19,7 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    pub(super) fn new(id: u64, terminal: OwnedSemaphorePermit, deadline: Option<Instant>) -> Self {
+    pub(super) fn new(id: u64, terminal: Option<OwnedSemaphorePermit>, deadline: Option<Instant>) -> Self {
         Self {
             id,
             terminal,
@@ -67,7 +69,8 @@ pub(super) struct Session<'a> {
     pub(super) permission_modes: &'static [&'static str],
     pub(super) mode_changes_after: Option<u64>,
     pub(super) turn: Option<Turn>,
-    pub(super) cli: Option<Turn>,
+    /// Turns of the CLI's own whose end is not out yet, the oldest first.
+    pub(super) cli: VecDeque<Turn>,
     pub(super) turn_count: u64,
     pub(super) interrupt: Option<Interrupt>,
     /// Whether a sub-agent ran at the last read under the gate.
@@ -127,7 +130,7 @@ impl<'a> Session<'a> {
             permission_modes: transport.permission_modes,
             mode_changes_after: None,
             turn: None,
-            cli: None,
+            cli: VecDeque::new(),
             turn_count: 0,
             interrupt: None,
             agents_running: false,
@@ -331,7 +334,7 @@ impl<'a> Session<'a> {
             if events.is_closed() && events.is_empty() {
                 break;
             }
-            if [&self.turn, &self.cli].into_iter().flatten().any(|turn| turn.end.is_none()) && self.interrupt.is_none()
+            if self.turns().any(|turn| turn.end.is_none()) && self.interrupt.is_none()
             {
                 self.interrupt(None)?;
                 continue;
@@ -377,7 +380,7 @@ impl<'a> Session<'a> {
         !self.closing
             && self.startup.is_none()
             && if self.pending_mode.is_some() {
-                self.approvals.is_empty() && !self.agents_running && self.cli.is_none() && self.interrupt.is_none()
+                self.approvals.is_empty() && !self.agents_running && self.cli.is_empty() && self.interrupt.is_none()
             } else {
                 (self.pending_send.is_some()
                     // A new turn waits until a stop has reached every sub-agent.
@@ -449,7 +452,7 @@ impl<'a> Session<'a> {
         }
         // A mode change restarts the CLI, so running sub-agents stop first.
         if self.pending_mode.is_some()
-            && (self.agents_running || self.cli.is_some())
+            && (self.agents_running || !self.cli.is_empty())
             && self.interrupt.is_none()
             && !self.closing
         {
@@ -484,7 +487,7 @@ impl<'a> Session<'a> {
             if let Some(interrupt) = self.interrupt.as_mut().filter(|interrupt| !interrupt.sent) {
                 let turn = self.turn.as_ref().map(|turn| turn.id);
                 permit.send(Control::Interrupt(turn.unwrap_or(self.turn_count)));
-                let cli = self.cli.as_ref().map(|turn| turn.id);
+                let cli = self.cli.iter().map(|turn| turn.id);
                 for turn in turn.filter(|_| self.request.app_tools.is_none()).into_iter().chain(cli) {
                     state.stop_grants(turn);
                 }

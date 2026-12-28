@@ -167,5 +167,10 @@ fn a_turn_the_cli_starts_itself_neither_ends_nor_fails_a_configured_run() {
     let init = json!({"type":"system", "subtype":"init", "session_id":"s"});
     assert!(!observe(&init).unwrap());
     assert!(observe(&assistant("later")).unwrap());
-    assert!(observe(&result("later", origin)).unwrap());
+    assert!(observe(&result("later", origin.clone())).unwrap());
+    let mut other = origin;
+    other["user_message_uuid"] = json!("another");
+    assert!(observe(&result("later", other)).unwrap());
+    let late = result("changed", json!({"user_message_uuid":"prompt"}));
+    assert!(observe(&late).is_err(), "a second result of the prompt contradicts the first");
 }

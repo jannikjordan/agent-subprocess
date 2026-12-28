@@ -204,7 +204,7 @@ impl<'a> Session<'a> {
             SessionCapacity::TurnStart,
         );
         self.turn_count = id;
-        self.turn = Some(Turn::new(id, terminal, deadline));
+        self.turn = Some(Turn::new(id, Some(terminal), deadline));
     }
 
     pub(super) fn reset_idle(&mut self) {
@@ -230,7 +230,7 @@ impl<'a> Session<'a> {
 
     /// Stop the whole tree: the running turn and every running sub-agent.
     pub(super) fn interrupt(&mut self, command: Option<Command>) -> Result<()> {
-        if let Some(turn) = self.cli.as_mut() {
+        for turn in &mut self.cli {
             turn.deadline = None;
         }
         if let Some(turn) = self.turn.as_mut() {
@@ -240,7 +240,7 @@ impl<'a> Session<'a> {
                 "cancelled",
                 "The send was interrupted before dispatch.",
             ));
-            if !self.agents_running && self.cli.is_none() {
+            if !self.agents_running && self.cli.is_empty() {
                 if let Some(command) = command {
                     self.result(command, None);
                 }

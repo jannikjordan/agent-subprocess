@@ -66,9 +66,14 @@ class SessionResult:
     __setstate__ = _restore_slots
 
 
+# Fields added after a release, oldest first: the pickle state is positional.
+_ADDED_FIELDS = ("tags", "follows_turn_id")
+
+
 def _event_slots(event):
-    # Keep the new base field at the end of the pickle state for subclasses.
-    return sorted(fields(event), key=lambda definition: definition.name == "tags")
+    # Added fields go last, so that an older pickle still fills the others.
+    return sorted(fields(event), key=lambda definition:
+                  _ADDED_FIELDS.index(definition.name) + 1 if definition.name in _ADDED_FIELDS else 0)
 
 
 def _event_state(event):
@@ -268,9 +273,9 @@ class TurnFinished(SessionEvent):
     outcome: str
     error: SessionFailure | None
     next_mode: str | None = None
+    usage_summary: RunUsage | None = None
     # On a turn the CLI started by itself: the user turn whose background work caused it.
     follows_turn_id: str | None = None
-    usage_summary: RunUsage | None = None
 
 
 @_session_event

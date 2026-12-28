@@ -3643,7 +3643,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None, usage_summary: agent_subprocess.RunUsage | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None, usage_summary: agent_subprocess.RunUsage | None = None, follows_turn_id: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3714,18 +3714,25 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "follows_turn_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
     },
     "TurnStarted": {
       "kind": "class",
-      "doc": "A turn dispatched for the identified send command.",
+      "doc": "A turn dispatched for a send command, or started by the CLI itself.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, command_id: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, command_id: str | None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3771,7 +3778,7 @@
           },
           {
             "name": "command_id",
-            "type": "str",
+            "type": "str | None",
             "default": null,
             "default_factory": false,
             "repr": false
