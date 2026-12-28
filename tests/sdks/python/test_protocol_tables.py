@@ -129,7 +129,7 @@ class ProtocolTablesTest(unittest.TestCase):
             root = Path(directory)
             targets = {name: root / path.relative_to(generator.ROOT) for name, path in generator.TARGETS.items()}
             script = Path(generator.__file__)
-            for path in set(generator.INPUTS) | set(generator.TARGETS.values()) | {script}:
+            for path in set(generator.INPUTS) | set(generator.TARGETS.values()) | set(generator.SCRIPTS):
                 copied = root / path.relative_to(generator.ROOT)
                 copied.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, copied)

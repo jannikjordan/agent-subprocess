@@ -12,12 +12,14 @@ import functools
 import json
 import re
 import sys
-import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.append(str(Path(__file__).resolve().parent))
 import feature_tables  # noqa: E402
 import host_tables  # noqa: E402  (a sibling, also when a test loads this file by path)
+from protocol_writers import python as python_writer  # noqa: E402
+from protocol_writers import rust as rust_writer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMAS = ROOT / "src" / "protocol" / "schema"
@@ -26,6 +28,9 @@ RUN_EVIDENCE = ROOT / "src" / "protocol" / "run-evidence.json"
 CORE_FEATURES = ROOT / "tests" / "conformance" / "core-features.json"
 # All files read during generation, including the schema that is also an output.
 INPUTS = (*sorted(SCHEMAS.glob("*.schema.json")), RUNNER, RUN_EVIDENCE, CORE_FEATURES)
+# Every script file the generator is made of, for a copy of it.
+SCRIPTS = tuple(sorted(path for pattern in ("*_tables.py", "protocol_writers/*.py")
+                       for path in Path(__file__).resolve().parent.glob(pattern)))
 TARGETS = {
     "python": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py",
     "rust": ROOT / "src/core/crates/core/src/rules/run_rules/table.rs",
@@ -375,80 +380,6 @@ def run_mode() -> dict:
     }
 
 
-def wrap(line: str, width: int = 100) -> list[str]:
-    """Break a long assignment after commas, continuation lines indented."""
-    return textwrap.wrap(line, width, subsequent_indent="    ", break_long_words=False, break_on_hyphens=False)
-
-
-def render_python(data: dict) -> str:
-    """The Python module for `data`, deterministic and formatted."""
-    lines = [
-        '"""Generated from the protocol schemas and runner settings. Do not edit.',
-        "",
-        "Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
-        '"""',
-        "",
-    ]
-    for name, items in data.items():
-        if name in {"DROPPABLE", "RUN_MODE"}:
-            continue
-        if isinstance(items, int):
-            lines.append(f"{name} = {items}")
-        elif isinstance(items, tuple):
-            body = ", ".join(json.dumps(item) for item in items)
-            lines.append(f"{name} = ({body},)")
-        elif isinstance(items, dict):
-            lines.append(f"{name} = {{")
-            for kind, choices in sorted(items.items()):
-                body = ", ".join(json.dumps(item) for item in sorted(choices))
-                lines.append(f"    {json.dumps(kind)}: frozenset({{{body}}}),")
-            lines.append("}")
-        else:
-            body = ", ".join(json.dumps(item) for item in sorted(items))
-            lines.extend(wrap(f"{name} = frozenset({{{body}}})"))
-    lines.append(f"CONFIGURED_RUN = {load('run')['x-configured-run']!r}")
-    lines.append("# (kind, tool_call status or None): the frames a queue may drop.")
-    rules = ", ".join(f"({json.dumps(kind)}, {json.dumps(status) if status else None})" for kind, status in data["DROPPABLE"])
-    lines.append(f"DROPPABLE = frozenset({{{rules}}})")
-    lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
-    lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
-    lines.append(f"DISCOVERY_SCOPES = {feature_tables.discovery_scopes(load)!r}")
-    lines.append(f"NATIVE_TOOL_RULES = {feature_tables.native_tool_rules(load)!r}")
-    lines.append(f"APP_SERVER_RESERVED_NAMES = {app_server_reserved_names()!r}")
-    lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
-    app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
-    app_codes = {
-        reason: branch["properties"]["code"]["const"]
-        for branch in app_reasons for reason in branch["properties"]["reason"]["enum"]
-        if reason != "workspace_untrusted"
-    }
-    lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
-    lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
-    lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
-    lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(load, RUN_EVIDENCE)!r}")
-    lines += host_tables.python_lines(load, pointer)
-    lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
-    lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
-    lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
-    run = data["RUN_MODE"]
-    lines.append("# Run-mode rules and evidence (x-run-mode-rules, src/protocol/run-evidence.json).")
-    lines.append(f"RUN_LABELS = {run['labels']!r}")
-    lines.append(f"RUN_SELECTOR_DOMAINS = {run['selectors']!r}")
-    lines.append(f"RUN_VALIDATION_MESSAGES = {run['validation_messages']!r}")
-    lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
-    lines.append(f"RUN_USAGE_FEATURES = {run['usage_features']!r}")
-    lines.append(f"MAX_TURNS = {load('run')['properties']['max_turns']['maximum']}")
-    lines.append("RUN_RULES = (")
-    lines.extend(f"    {rule!r}," for rule in run["rules"])
-    lines.append(")")
-    lines.append(f"RUN_REMEDY = {run['remedy']!r}")
-    lines.append("# (feature, provider, os, permissions, retention) of each verified route.")
-    lines.append("RUN_EVIDENCE = frozenset({")
-    lines.extend(f"    {key!r}," for key in run["evidence"])
-    lines.append("})")
-    return "\n".join(lines) + "\n"
-
-
 def admission_routes() -> tuple:
     """Independent guard, image, and combined receipts."""
     rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["admission_routes"]
@@ -577,110 +508,17 @@ def app_server_reserved_names() -> tuple[str, ...]:
     return tuple(load("common")["$defs"]["app_server_name"]["not"]["enum"])
 
 
-def rust_str(text: str) -> str:
-    """A Rust string literal; the tables are ASCII, so JSON escapes are valid Rust."""
-    if not text.isascii():
-        raise ValueError(f"non-ASCII run-mode text: {text!r}")
-    return json.dumps(text)
-
-
-def rust_strs(items) -> str:
-    return "&[" + ", ".join(rust_str(item) for item in items) + "]"
-
-
-def rust_version(minimum) -> str:
-    return "None" if minimum is None else f"Some({list(minimum)})"
+def render_python(data: dict) -> str:
+    """The Python module for `data`."""
+    return python_writer.render(data, SimpleNamespace(**globals()))
 
 
 def render_rust(data: dict) -> str:
-    """The core's run-mode table module for `data`, deterministic and formatted."""
-    run = data["RUN_MODE"]
-    lines = [
-        "//! Generated from src/protocol/schema/run.schema.json and src/protocol/run-evidence.json.",
-        "//! Do not edit. Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
-        "",
-        "use super::{Feature, NativeToolRoute, Rule, Route};",
-        "",
-    ]
-    for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
-        lines.append(f"pub(crate) const {name}: usize = {data[name]};")
-    lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in load(schema)[table].items()]
-    common = load("common")
-    codes = [value for name in ("error_code", "run_error_code", "configured_run_only_error_code") for value in values(common["$defs"][name]["anyOf"][1] if name == "run_error_code" else common["$defs"][name])]
-    lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(items)};" for name, items in (("AUTH_PLANS", load("auth")["$defs"]["plan"]["enum"]), ("PERSISTENT_SESSION_COMMANDS", common["x-persistent-session-commands"]), ("APP_SERVER_RESERVED_NAMES", app_server_reserved_names()), ("DISCOVERY_FEATURES", common["x-discovery-features"]), ("AUTH_FEATURES", load("auth")["$defs"]["feature"]["enum"]), ("AUTH_LOGOUT_MESSAGES", load("auth")["x-auth-logout"].values()), ("ERROR_CODES", values(common["$defs"]["error_code"])), ("RUN_ERROR_CODES", codes), ("APPROVAL_MODES", values(common["$defs"]["approval_mode"])), ("AUTH_SOURCES", values(common["$defs"]["auth_source"])), ("AUTH_STATUSES", common["$defs"]["provider_info"]["properties"]["auth_status"]["enum"]), ("USAGE_STATUSES", common["$defs"]["provider_info"]["properties"]["usage_status"]["enum"]), ("APP_TOOLS_NATIVE", load("run")["$defs"]["app_tools_config"]["properties"]["native_tools"]["items"]["enum"]))]
-    scopes = ", ".join(f"({rust_str(name)}, {rust_str(scope)})" for name, scope in feature_tables.discovery_scopes(load).items())
-    lines.append(f"pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[{scopes}];")
-    for registry in ("app_tools_routes", "app_tools_session_routes",
-                     "app_tools_multi_server_routes", "app_tools_multi_server_session_routes",
-                     "app_tools_system_prompt_routes", "app_tools_system_prompt_session_routes"):
-        routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
-                           for os, arch, version in app_tools_routes(registry))
-        lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
-    chat = load("open-session")
-    lines.append(f"pub(crate) const MAX_ENV_NAMES: usize = {chat['properties']['env_passthrough']['maxItems']};")
-    required = [key for key in chat["required"] if key not in ("type", "session_ref", "provider", "cwd")]
-    lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(keys)};" for name, keys in (("CHAT_REQUIRED", required), ("CHAT_USER_REQUIRED", chat["else"]["required"]))]
-    lines.append('#[cfg(target_os = "macos")]')
-    lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
-    for constant, selection in (("CHECK_SETTINGS", "selection"), ("CHAT_SETTINGS", "chat_selection")):
-        settings = load("check")["$defs"][selection]["properties"].items()
-        pairs = ", ".join(f"({rust_str(name)}, {rust_str(json.dumps(entry['default']))})" for name, entry in settings)
-        lines.append(f"pub(crate) const {constant}: &[(&str, &str)] = &[{pairs}];")
-    lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
-    for *key, minimum in admission_routes():
-        lines.append(f"    ({', '.join(map(rust_str, key))}, {rust_version(minimum)}),")
-    lines.append("];")
-    native = feature_tables.native_tool_rules(load)
-    tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
-    lines.append(f"pub(crate) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")
-    candidates = ", ".join(
-        f"({', '.join(map(rust_str, row[:6]))}, {rust_version(row[6])}, {str(row[7]).lower()})"
-        for row in feature_tables.native_tool_candidates(load, RUN_EVIDENCE)
-    )
-    lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
-    lines += [f"pub({'crate' if name in ('remedy', 'worker') else 'super'}) const NATIVE_{name.upper()}: &str = {rust_str(message)};" for name, message in native["messages"].items()]
-    lines += host_tables.rust_lines(load, pointer, rust_str)
-    config = load("run")["x-approval-policy"]
-    lines += [f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};" for name in ("invalid", "elevated", "unavailable")]
-    lines += [f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};" for name in ("values", "modes")]
-    rows = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_evidence())
-    lines.append(f"pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[{rows}];")
-    disabled = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_tables()[1])
-    lines.append(f"pub(crate) const POLICY_DISABLED: &[(&str, &str, &str, &str, &str, &str, &str)] = &[{disabled}];")
-    for key in ROUTE_KEYS:
-        pairs = ", ".join(f"({rust_str(name)}, {rust_str(label)})" for name, label in run["labels"][key].items())
-        lines.append(f"pub(super) const {key.upper()}_LABELS: &[(&str, &str)] = &[{pairs}];")
-    lines.append("pub(super) const FEATURES: &[Feature] = &[")
-    for feature in run["features"]:
-        lines.extend([
-            "    Feature {",
-            *(f"        {key}: {rust_str(feature[key])}," for key in ("name", "label", "subject", "keep", "omit")),
-            "        future: &[" + ", ".join(f"({rust_str(provider)}, {rust_str(text)})" for provider, text in feature["future"].items()) + "],",
-            "    },",
-        ])
-    lines.append("];")
-    lines.append("pub(super) const RULES: &[Rule] = &[")
-    for rule in run["rules"]:
-        lines.extend([
-            f"    // {rule['id']}",
-            "    Rule {",
-            *(f"        {key}: {rust_strs(rule[key])}," for key in (*ROUTE_KEYS, "features")),
-            f"        min_features: {rule['min_features']},",
-            f"        fallback: {'true' if rule['fallback'] else 'false'},",
-            f"        code: {rust_str(rule['code'])},",
-            f"        reason: {rust_str(rule['reason'])},",
-            "    },",
-        ])
-    lines.append("];")
-    lines.append("pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["selectors"].items()) + "];")
-    lines.append("pub(super) const VALIDATION_MESSAGES: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["validation_messages"].items()) + "];")
-    lines += [f"pub(super) const {name.upper()}: {'&[&str] = ' + rust_strs(value) if isinstance(value, tuple) else '&str = ' + rust_str(value)};"
-              for name, value in run["remedy"].items()]
-    lines.append(f"pub(crate) const RUN_USAGE_FEATURES: &[&str] = {rust_strs(run['usage_features'])};")
-    lines.append("pub(crate) const EVIDENCE: &[Route] = &[")
-    lines.extend(f"    ({', '.join(rust_str(item) for item in key)})," for key in run["evidence"])
-    lines.append("];")
-    return "\n".join(lines) + "\n"
+    """The core's table module for `data`."""
+    return rust_writer.render(data, SimpleNamespace(**globals()))
+
+
+rust_str = rust_writer.rust_str
 
 
 def render_case_schema(_data: dict) -> str:
