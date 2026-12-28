@@ -31,6 +31,7 @@ Map core error codes and reason values into SDK errors.
 | `auth_terminal_required` | GUI sign-in cannot complete on this host |
 | `auth_cleanup_unsafe` | Claude GUI cleanup could not be confirmed |
 | `cli_too_old` | CLI below the required minimum |
+| `auth_code_rejected` | Claude Code did not accept the sign-in code |
 | `auth_busy` | Another operation is changing provider credentials |
 | `auth_superseded` | Codex account changed before sign-in completed |
 | `auth_port_conflict` | Codex browser callback port is in use |

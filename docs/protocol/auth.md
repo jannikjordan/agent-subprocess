@@ -16,7 +16,7 @@ Example device sign-in with synthetic challenge data:
 - The initial `auth` frame identifies its `auth_id`, `provider` and `action` (`status`,
   `sign_in` or `sign_out`).
 - The `auth` frame carries `deadline_seconds` and may override the executable.
-- Sign-in also requires `method` (`browser`, `device`, `gui` or `terminal`).
+- Sign-in also requires `method` (`browser`, `code`, `device`, `gui` or `terminal`).
 - Authentication rejects executable argument prefixes.
 - The route check can refuse a method before starting a CLI.
 
@@ -43,8 +43,8 @@ Example device sign-in with synthetic challenge data:
 
 - Progress frames have type `auth_event`, repeat the auth identity and carry a
   contiguous `sequence` starting at 1.
-- The core sends `started` before at most one `browser_challenge`, `device_challenge` or
-  `terminal_started`, or `gui_started`.
+- The core sends `started` before at most one `browser_challenge`, `code_challenge`,
+  `device_challenge`, `terminal_started` or `gui_started`, and one `code_answer` per submitted code.
 - Sensitive challenge values exist only in their event payloads.
 - Both Claude launch events carry an empty `data` object.
 - `gui_started` follows confirmed child launch.
@@ -66,6 +66,14 @@ The core can send a keepalive while waiting.
   timeout hint. It never carries CLI or provider text.
 - See the [request and result schema](../../src/protocol/schema/auth.schema.json) and the
   [event schema](../../src/protocol/schema/auth-event.schema.json).
+
+## Sign-in with a link and a code
+
+- `method="code"` answers with `code_challenge`, whose `data` is `{"url": ...}`. It follows once the CLI has printed both the link and its code prompt.
+- While the sign-in runs, the SDK may send `{"type":"auth_code","code":"..."}`.
+- The core answers each with `code_answer`: `error_code` and `message` are null if it wrote the code, and say why it did not otherwise. A refusal leaves the sign-in running.
+- The core trims the code, checks its length and characters and writes it once, as one line, to the CLI's stdin.
+- A core advertising `claude_code_sign_in` has this route.
 
 ## Cancellation and frame errors
 
