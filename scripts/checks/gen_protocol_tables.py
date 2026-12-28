@@ -149,10 +149,8 @@ def tables() -> dict:
     """Every table, from the schema files."""
     result = {name: values(pointer(load(schema), path)) for name, schema, path in ENUMS}
     result["RUN_ONLY_ERROR_CODES"].extend(result["CONFIGURED_RUN_ONLY_ERROR_CODES"])
-    result["DROPPABLE"] = [
-        (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
-    ]
     session_event = load("session-event")
+    result["DROPPABLE"] = [(rule["kind"], rule.get("status")) for rule in session_event["x-droppable"]]
     result["PROTECTED_KINDS"] = session_event["x-protected"]
     approval_rules = session_event["$defs"]["approval"]["allOf"]
     result["APPROVAL_DECISIONS"] = {
