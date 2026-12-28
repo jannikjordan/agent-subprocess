@@ -76,7 +76,6 @@ impl<'a> Session<'a> {
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
             }
-            ProviderEvent::Agent(turn, data, follows) => self.agent_event(turn, data, follows)?,
             ProviderEvent::Late(id, kind, data) if self.mode.one_turn().is_none() => {
                 self.late_event(id, kind, data)?
             }
@@ -174,7 +173,7 @@ impl<'a> Session<'a> {
             }
             event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
             | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
-            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent(_)) => self.turn_event(event)?,
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent(_) | ProviderEvent::Agent(..)) => self.turn_event(event)?,
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -263,6 +262,7 @@ impl<'a> Session<'a> {
     fn turn_event(&mut self, event: ProviderEvent) -> Result<()> {
         match event {
             ProviderEvent::UnwantedAgent(turn) => return self.unwanted_agent(turn),
+            ProviderEvent::Agent(turn, data, follows) => return self.agent_event(turn, data, follows),
             ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
             ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
             ProviderEvent::FinishedAfterInterrupt(turn, outcome) => {
