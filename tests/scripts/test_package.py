@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import importlib.util
 import io
@@ -672,6 +673,19 @@ class PackageTest(unittest.TestCase):
         self.assertTrue(started[0].stdin.closed)
         self.assertTrue(started[0].stdout.closed)
 
+    def test_argument_gate_ends_the_core_when_waiting_for_it_fails(self):
+        failure = OSError(24, "too many open files")
+        with (
+            patch.object(package, "await_exit", side_effect=failure),
+            patch.object(package, "reap", wraps=package.reap) as reap,
+            self.assertRaises(OSError) as raised,
+        ):
+            package.run_refused([str(self.stand_in_core({"read_stdin": {}}))], dict(os.environ), self.root)
+        self.assertIs(raised.exception, failure)
+        process = reap.call_args.args[0]
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
+
     def test_argument_gate_gives_exit_and_stdout_one_deadline(self):
         # The core exits in time, but its descendant holds stdout past the deadline.
         core = self.stand_in_core({"spawn": {"steps": [{"sleep_ms": 7000}]}}, {"sleep_ms": 3000}, {"exit": 2})
@@ -931,6 +945,17 @@ class GroupKillTest(unittest.TestCase):
         self.assertTrue(package.await_exit(leader, 30))
         self.assertIsNone(leader.returncode)
         self.assertEqual(os.waitpid(leader.pid, os.WNOHANG)[0], leader.pid)
+
+    @unittest.skipUnless(sys.platform == "darwin", "kqueue")
+    def test_a_failed_exit_registration_is_an_error_unless_the_process_is_gone(self):
+        for code in (errno.ESRCH, errno.ENOMEM):
+            event = MagicMock(flags=process_tree.select.KQ_EV_ERROR, data=code)
+            with self.subTest(code=code), patch.object(process_tree.select, "kqueue") as queue:
+                queue.return_value.control.return_value = [event]
+                if code == errno.ESRCH:
+                    self.assertTrue(package.await_exit(MagicMock(pid=1), 1))
+                else:
+                    self.assertRaises(OSError, package.await_exit, MagicMock(pid=1), 1)
 
     def test_a_ps_row_without_a_command_counts_and_an_unreadable_one_is_an_error(self):
         with patch.object(process_tree.subprocess, "run", return_value=MagicMock(stdout="8 7 S\n9 7 Z x\n")):

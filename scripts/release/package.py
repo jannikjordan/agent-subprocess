@@ -401,15 +401,17 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
-    ended = await_exit(process, max(0, deadline - time.monotonic()))
-    reader.join(timeout=max(0, deadline - time.monotonic()))
-    held = reader.is_alive()
     try:
-        # Whatever the core left behind goes with its group or job.
         try:
-            kill()
+            ended = await_exit(process, max(0, deadline - time.monotonic()))
+            reader.join(timeout=max(0, deadline - time.monotonic()))
+            held = reader.is_alive()
         finally:
-            reap(process)
+            # Whatever the core left behind goes with its group or job.
+            try:
+                kill()
+            finally:
+                reap(process)
     finally:
         reader.join(timeout=ARGUMENT_GATE_SECONDS)
         process.stdin.close()
