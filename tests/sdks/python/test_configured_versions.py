@@ -16,7 +16,8 @@ from unittest.mock import patch
 from _repository import OLDER_CORE
 from _binaries import fake_cli, fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, ANSWER, READ_PROMPT, codex_scenario, write_scenario, workspace_directory, install_sidecar, read_observations
-from agent_subprocess import Client, Prompt, RunRequest, _client, _core
+from agent_subprocess import Client, Prompt, RunRequest, _client
+from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
 
 # Run imports in a fresh interpreter, so the frozen SDK cannot reuse current modules.
 FROZEN_WORKER = '''
@@ -63,7 +64,7 @@ class ConfiguredVersionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
         candidate = real_core()
         async def frozen(operation, provider='codex', permissions='prompt_only'):
             settings = dict(operation=operation, provider=provider, permissions=permissions, cwd=str(self.root), argv=self.argv)
-            env = {**os.environ, 'PYTHONPATH': str(sdk), _core.CORE_PATH_VARIABLE: str(candidate), 'COMPAT_SETTINGS': json.dumps(settings)}
+            env = {**os.environ, 'PYTHONPATH': str(sdk), _locate.CORE_PATH_VARIABLE: str(candidate), 'COMPAT_SETTINGS': json.dumps(settings)}
             child = await asyncio.create_subprocess_exec(sys.executable, '-c', FROZEN_WORKER, env=env, cwd=self.root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             out, err = await asyncio.wait_for(child.communicate(), 30)
             self.assertEqual(child.returncode, 0, err.decode())
@@ -99,7 +100,7 @@ class ConfiguredVersionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
             self.no_launches()
 
     async def check_current(self, binary, *, baseline=True):
-        with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}):
+        with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}):
             client = Client(executables={'codex': self.argv, 'claude': self.argv})
             if baseline:
                 async with self.core_scope():
@@ -110,11 +111,11 @@ class ConfiguredVersionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
                 (self.root / "core.jsonl").unlink(missing_ok=True)
             for provider in ('claude', 'codex'):
                 writes = []
-                original = _core.CoreTransport._write
+                original = _core_transport.CoreTransport._write
                 def observe(owner, frame):
                     writes.append(frame)
                     return original(owner, frame)
-                with patch.object(_core.CoreTransport, '_write', observe):
+                with patch.object(_core_transport.CoreTransport, '_write', observe):
                     async with self.core_scope():
                         result = await client.run(RunRequest(provider, self.root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
                 self.assertEqual(result.error.code, 'core_error')

@@ -9,13 +9,16 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from . import _protocol_tables as tables
-from ._fields import _is_short_text
+from ._codec.fields import _is_short_text
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
-from ._wire import Finished, InboundFrames, _bad_frame, _encode
+from ._codec.errors import _bad_frame
+from ._codec.inbound import InboundFrames
+from ._codec.outbound import _encode
+from ._codec.results import Finished
 
 if TYPE_CHECKING:
-    from ._core import CoreLocation
+    from ._transport.locate import CoreLocation
 
 AuthMethod = Literal["browser", "device", "gui", "terminal"]
 AuthAction = Literal["status", "sign_in", "sign_out"]
@@ -292,7 +295,7 @@ class AuthSession:
 
     def __init__(self, core: "CoreLocation", provider: Provider, action: AuthAction,
                  method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None):
-        from ._core import CoreTransport
+        from ._transport.core_transport import CoreTransport
 
         self._deadline = asyncio.get_running_loop().time() + seconds
         self._events: asyncio.Queue[AuthEvent] = asyncio.Queue(maxsize=3)

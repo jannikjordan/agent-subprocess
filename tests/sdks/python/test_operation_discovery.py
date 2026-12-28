@@ -14,7 +14,8 @@ from _scenarios import ScopedCoreTestMixin
 
 from agent_subprocess import ProviderInfo, Client, _status
 from agent_subprocess._models import _Origin
-from agent_subprocess._wire import _provider_info, WireError
+from agent_subprocess._codec.providers import _provider_info
+from agent_subprocess._codec.errors import WireError
 from test_wire import info
 
 BITS = ('output_schema', 'reports', 'answer_deltas', 'session', 'interactive',
@@ -276,18 +277,18 @@ class OperationDiscoveryTest(unittest.TestCase):
                          ("unsupported_setting", "Needs a terminal.", None))
 
     def test_old_reader_skips_optional_facts_and_known_duplicates_refuse(self):
-        from agent_subprocess import _wire
+        from agent_subprocess._codec import frame_reader as _frame_reader, inbound as _inbound
         raw = info('codex', feature_checks={'future': {}})
         finished = {'type': 'finished', 'providers': [raw, info('claude')]}
         hello = json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.6.0', 'features': CURRENT},
                            separators=(',', ':')).encode()
-        fields = {k: v for k, v in _wire._PROVIDER_INFO.items() if k != 'feature_checks'}
-        with patch.dict(_wire._PROVIDER_INFO, fields, clear=True):
-            stream = _wire.InboundFrames()
+        fields = {k: v for k, v in _frame_reader._PROVIDER_INFO.items() if k != 'feature_checks'}
+        with patch.dict(_frame_reader._PROVIDER_INFO, fields, clear=True):
+            stream = _inbound.InboundFrames()
             stream.accept(hello)
             result = stream.accept(json.dumps(finished).encode())
             self.assertNotIn('feature_checks', result.result[0]._inventory.facts)
-        stream = _wire.InboundFrames()
+        stream = _inbound.InboundFrames()
         stream.accept(hello)
         duplicate = json.dumps(finished).replace('"future": {}', '"run": {}, "run": {}')
         with self.assertRaises(WireError):

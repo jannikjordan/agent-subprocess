@@ -1,38 +1,27 @@
-"""What one core process is asked to do: the operations and their request frame."""
+"""The operations and their request frame."""
 
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum, auto
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
-from ._auth import AuthEvent, AuthOperation
-from ._install import InstallOperation
-from ._models import (
-    ProviderInfo,
-    RunError,
-    RunEvent,
-    RunRequest,
-    RunResult,
-    SessionRequest,
-    _Inventory,
-)
-from ._session_events import SessionFailure, SessionResult
-from ._settings import Settings, read_chat, read_run
-from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
-from ._trust import TrustOperation
-from ._update import UpdateOperation
-from ._protocol_tables import STATUS_OF_CODE
-from ._wire import (
-    Finished,
-    InboundFrames,
-    WireError,
-    _PROVIDERS,
-    _deadline,
-    encode_list_providers,
-    prepare_run,
-)
+from .._auth import AuthEvent, AuthOperation
+from .._codec.errors import WireError
+from .._codec.inbound import InboundFrames
+from .._codec.outbound import _PROVIDERS, _deadline
+from .._codec.providers import encode_list_providers
+from .._codec.results import Finished
+from .._codec.run_request import prepare_run
+from .._codec.session import SessionFrames, SessionOpenEncodings, prepare_open_session
+from .._install import InstallOperation
+from .._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest, _Inventory
+from .._protocol_tables import STATUS_OF_CODE
+from .._session_events import SessionFailure, SessionResult
+from .._settings import Settings, read_chat, read_run
+from .._trust import TrustOperation
+from .._update import UpdateOperation
+
 
 # The request is encoded once, before the core starts, with this stand-in for
 # the deadline. Its JSON text is as wide as the longest positive float, and the
@@ -344,32 +333,3 @@ def _request_frame(
 def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
     """A copy of `frame` stamped with `seconds`."""
     return bytes(frame.stamp(seconds))
-
-
-class _StartupState(Enum):
-    PREPARING = auto()
-    SPAWNING = auto()
-    OFFERED = auto()
-    ATTACHING = auto()
-    ATTACHED = auto()
-    STOPPING = auto()
-    DONE = auto()
-
-
-class _StartupEnded(Exception):
-    """The owner expired the claim before the loop finished attaching pipes."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Prepared:
-    core: Path
-    request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | UpdateOperation
-
-
-@dataclass(frozen=True, slots=True)
-class _StartupFailure:
-    error: RunError
-    at: float
-    rejected: bool = False
-    internal: bool = False

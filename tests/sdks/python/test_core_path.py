@@ -17,8 +17,11 @@ import _scenarios
 import agent_subprocess
 from _binaries import EXPECT_CORE
 from _repository import PACKAGE_SCRIPT
-from agent_subprocess import Client, Prompt, RunRequest, Session, _core, _core_path
-from agent_subprocess._wire import MAX_OUTBOUND_FRAME_BYTES, WireError
+from agent_subprocess import Client, Prompt, RunRequest, Session, _core_path
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
+from agent_subprocess._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
+from agent_subprocess._codec.errors import WireError
 
 # The release scripts check a launched core the same way.
 SPEC = importlib.util.spec_from_file_location("package_script", PACKAGE_SCRIPT)
@@ -33,7 +36,7 @@ class CorePathTest(unittest.TestCase):
         environment = patch.dict(os.environ)
         environment.start()
         self.addCleanup(environment.stop)
-        os.environ.pop(_core.CORE_PATH_VARIABLE, None)
+        os.environ.pop(_locate.CORE_PATH_VARIABLE, None)
 
     def test_core_is_package_data_or_absent(self):
         path = _core_path()
@@ -43,7 +46,7 @@ class CorePathTest(unittest.TestCase):
         package = os.path.dirname(os.path.realpath(agent_subprocess.__file__))
         self.assertEqual(path, path.resolve())
         self.assertEqual(str(path.parent), os.path.join(package, "_core"))
-        self.assertEqual(path.name, _core.CORE_NAME)
+        self.assertEqual(path.name, _locate.CORE_NAME)
 
     def test_bundled_core_says_hello_with_the_package_version(self):
         if _core_path() is None:
@@ -57,13 +60,13 @@ class ResolveCoreTest(unittest.TestCase):
 
     def resolve(self, value):
         # A plain mapping, because os.environ itself refuses a NUL.
-        environment = {} if value is None else {_core.CORE_PATH_VARIABLE: value}
-        with patch.object(_core.os, "environ", environment):
-            return _core.resolve_core()
+        environment = {} if value is None else {_locate.CORE_PATH_VARIABLE: value}
+        with patch.object(_locate.os, "environ", environment):
+            return _locate.resolve_core()
 
     def test_without_an_override_the_package_data_core_is_chosen(self):
-        package = Path(_core.__file__).resolve().parent
-        self.assertEqual(self.resolve(None), package / "_core" / _core.CORE_NAME)
+        package = Path(_locate.__file__).resolve().parents[1]
+        self.assertEqual(self.resolve(None), package / "_core" / _locate.CORE_NAME)
 
     def test_an_absolute_override_is_taken_as_given(self):
         path = Path(tempfile.gettempdir()).resolve() / "core"
@@ -85,10 +88,10 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name).resolve()
 
     async def outcome(self, core):
-        operation = _core.RunOperation(
+        operation = _requests.RunOperation(
             "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=5), tags_fit=None)
         events = []
-        transport = _core.CoreTransport(core, operation, events.append)
+        transport = _core_transport.CoreTransport(core, operation, events.append)
         finished = await asyncio.wait_for(transport.result(), 5)
         await asyncio.wait_for(transport.closed(), 5)
         self.assertEqual(events, [])
@@ -103,11 +106,11 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_missing_override_is_a_core_error_even_with_a_core_on_path(self):
         decoys = self.root / "bin"
         decoys.mkdir()
-        decoy = decoys / _core.CORE_NAME
+        decoy = decoys / _locate.CORE_NAME
         decoy.write_bytes(Path(sys.executable).read_bytes() if os.name == "nt" else b"#!/bin/sh\n")
         decoy.chmod(0o755)
         with patch.dict(os.environ, {"PATH": f"{decoys}{os.pathsep}{os.environ.get('PATH', '')}"}):
-            await self.assert_core_error(self.root / "missing" / _core.CORE_NAME)
+            await self.assert_core_error(self.root / "missing" / _locate.CORE_NAME)
 
     async def test_a_directory_is_a_core_error(self):
         await self.assert_core_error(self.root)
@@ -120,22 +123,22 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_core_error(core)
 
     async def test_a_missing_package_data_core_is_a_core_error(self):
-        with patch.object(_core, "__file__", str(self.root / "agent_subprocess" / "_core.py")):
+        with patch.object(_locate, "__file__", str(self.root / "agent_subprocess" / "_transport" / "locate.py")):
             with patch.dict(os.environ):
-                os.environ.pop(_core.CORE_PATH_VARIABLE, None)
-                core = _core.resolve_core()
-        self.assertEqual(core, self.root / "agent_subprocess" / "_core" / _core.CORE_NAME)
+                os.environ.pop(_locate.CORE_PATH_VARIABLE, None)
+                core = _locate.resolve_core()
+        self.assertEqual(core, self.root / "agent_subprocess" / "_core" / _locate.CORE_NAME)
         await self.assert_core_error(core)
 
     async def test_a_file_the_os_cannot_launch_is_a_core_error(self):
-        core = self.root / _core.CORE_NAME
+        core = self.root / _locate.CORE_NAME
         core.write_bytes(b"\0not a program\0")
         core.chmod(0o755)
         await self.assert_core_error(core)
 
     async def blocked_launch(self, interrupt, deadline=5):
         """A launch that fails only after `interrupt` ran: the interruption wins."""
-        operation = _core.RunOperation(
+        operation = _requests.RunOperation(
             "run-1", RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=deadline), tags_fit=None)
         release = asyncio.Event()
 
@@ -143,8 +146,8 @@ class UnusableCoreTest(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             raise OSError("launch failed late")
 
-        with patch.object(_core.CoreTransport, "_open", blocked):
-            transport = _core.CoreTransport(Path(sys.executable), operation, lambda value: None)
+        with patch.object(_core_transport.CoreTransport, "_open", blocked):
+            transport = _core_transport.CoreTransport(Path(sys.executable), operation, lambda value: None)
             await interrupt(transport)
             release.set()
             finished = await asyncio.wait_for(transport.result(), 5)
@@ -172,7 +175,7 @@ class PublicWiringTest(unittest.IsolatedAsyncioTestCase):
         self.request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=5)
 
     def core(self, value: str):
-        return patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: value})
+        return patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: value})
 
     async def test_a_malformed_override_raises_from_both_constructors(self):
         for value in ("", "relative/core"):
@@ -183,7 +186,7 @@ class PublicWiringTest(unittest.IsolatedAsyncioTestCase):
                     Session(self.request, None)
 
     async def test_a_core_that_cannot_launch_is_a_core_error_from_both(self):
-        missing = str(self.root / "missing" / _core.CORE_NAME)
+        missing = str(self.root / "missing" / _locate.CORE_NAME)
         with self.core(missing):
             client = Client()
             session = Session(self.request, None)
@@ -259,9 +262,9 @@ class RequestFrameTest(unittest.TestCase):
     """The request is encoded once, and its size never changes with the deadline."""
 
     def request(self, text, executable=None):
-        operation = _core.RunOperation(
+        operation = _requests.RunOperation(
             "run-1", RunRequest("codex", Path(tempfile.gettempdir()), Prompt.text(text)), executable, tags_fit=None)
-        return _core.prepare(operation)
+        return _requests.prepare(operation)
 
     def test_a_frame_of_exactly_8_mib_is_sent_whatever_the_deadline(self):
         _, small = self.request("x")
@@ -269,7 +272,7 @@ class RequestFrameTest(unittest.TestCase):
         budget, frame = self.request(text)
         self.assertEqual(len(frame), MAX_OUTBOUND_FRAME_BYTES)
         for seconds in (budget, 0.1 + 0.2, 1e-300, 1.7976931348623157e308):
-            self.assertEqual(len(_core.with_deadline(frame, seconds)), MAX_OUTBOUND_FRAME_BYTES, seconds)
+            self.assertEqual(len(_requests.with_deadline(frame, seconds)), MAX_OUTBOUND_FRAME_BYTES, seconds)
         with self.assertRaises(WireError):
             self.request(text + "x")
 
@@ -284,7 +287,7 @@ class RequestFrameTest(unittest.TestCase):
 
         _, frame = self.request("Synthetic.", Changing())
         self.assertEqual(Changing.calls, 1)
-        executable = json.loads(_core.with_deadline(frame, 2.5))["executable"]
+        executable = json.loads(_requests.with_deadline(frame, 2.5))["executable"]
         self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
 

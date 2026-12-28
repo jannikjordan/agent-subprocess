@@ -35,9 +35,9 @@ from _scenarios import (
     workspace_directory,
 )
 from agent_subprocess import (
-    Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
-    SessionRequest, TaskReport, _client, _core, _protocol_tables,
+    Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError, SessionRequest, TaskReport, _client, _protocol_tables,
 )
+from agent_subprocess._transport import core_transport as _core_transport
 
 SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
 
@@ -302,7 +302,7 @@ class RunValidationTest(_FakeCodexTest):
         binary = self.root / fake.name
         release = self.root / "release"
         transport = None
-        closed = _core.CoreTransport.closed
+        closed = _core_transport.CoreTransport.closed
         drained = False
 
         def held_core(_, operation, sink, **options):
@@ -314,7 +314,7 @@ class RunValidationTest(_FakeCodexTest):
             ]
             scenario = with_run_id(allowing({"stdin": "on_demand", "steps": steps}, operation.run_id), operation.run_id)
             install_sidecar(fake, binary, scenario, "core.observations.jsonl")
-            transport = _core.CoreTransport(binary, operation, sink, **options)
+            transport = _core_transport.CoreTransport(binary, operation, sink, **options)
             return transport
 
         async def release_on_cleanup(owner):
@@ -327,7 +327,7 @@ class RunValidationTest(_FakeCodexTest):
         client = Client(executables={"codex": self.root / "missing-codex"})
         try:
             with chdir(self.workspace), patch.object(_client, "CoreTransport", held_core), patch.object(
-                _core.CoreTransport, "closed", release_on_cleanup,
+                _core_transport.CoreTransport, "closed", release_on_cleanup,
             ):
                 await self.assert_succeeds(client, self.request(cwd=""))
             self.assertTrue(drained, "the fixture returned while the core still held the workspace")

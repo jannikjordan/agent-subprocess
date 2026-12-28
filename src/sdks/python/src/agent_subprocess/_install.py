@@ -7,7 +7,10 @@ from uuid import uuid4
 from . import _protocol_frames as frames, _protocol_tables as tables
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
-from ._wire import Finished, _bad_frame, _decode_hello, _encode, _provider, _validate, parse_frame
+from ._codec.errors import _bad_frame
+from ._codec.frame_reader import _validate, parse_frame
+from ._codec.outbound import _encode, _provider
+from ._codec.results import Finished, _decode_hello
 
 # The core offers Windows recipes only to a request that names this feature.
 WINDOWS_INSTALL = "windows_install"

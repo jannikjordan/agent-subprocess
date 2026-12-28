@@ -227,9 +227,9 @@ class ScopedCoreTestMixin:
 
     def scoped_transport(self, *args, **kwargs):
         """Retain the fixture until its core and pipe handles have closed."""
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport
 
-        transport = _core.CoreTransport(*args, **kwargs)
+        transport = _core_transport.CoreTransport(*args, **kwargs)
         self.addAsyncCleanup(transport.closed)
         return transport
 

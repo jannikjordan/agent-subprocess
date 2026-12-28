@@ -19,17 +19,8 @@ from _rule_facts import _HELLO, _READ, _RUN_ID, _SENT, FakeCore, check_steps, co
 from _rule_older_core import CURRENT_HELLOS, REFUSED_RUNS
 from _rule_public import reduce
 from _rule_values import CASES, request_fields
-from agent_subprocess import (
-    Client,
-    RunRequest,
-    SessionRequest,
-    _auth,
-    _core,
-    _install,
-    _session_api,
-    _trust,
-    _update,
-)
+from agent_subprocess import Client, RunRequest, SessionRequest, _auth, _install, _session_api, _trust, _update
+from agent_subprocess._transport import core_process as _process, spawn as _spawn
 
 _CONFORMANCE = REPOSITORY / "tests" / "conformance"
 # Fake cores that answer side by side; each rewrites its own script.
@@ -267,8 +258,9 @@ async def record_replay(recorder) -> dict:
     """{route: {case: {"answer": number}}}."""
     bits = complete(CASES["facts"]["hello"])
     # A terminal sign-in asks for a Windows console, which a test host may lack.
-    console = patch.object(_core, "_windows_has_console", return_value=True)
-    with _fixed_ids(), console:
+    console = patch.object(_process, "_windows_has_console", return_value=True)
+    spawn_console = patch.object(_spawn, "_windows_has_console", return_value=True)
+    with _fixed_ids(), console, spawn_console:
         found = {
             route: await _replayed(recorder, cases, bits)
             for route, cases in (("auth", _auth_cases()), ("install", _install_cases()),

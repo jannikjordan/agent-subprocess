@@ -15,8 +15,8 @@ from _repository import CORE_FEATURES, CURRENT
 from _policy_cells import CODEX_OPEN, CODEX_REASON, close_codex, load_generator
 
 from agent_subprocess import _protocol_tables
-from agent_subprocess._session_wire import SessionFrames
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.session import SessionFrames
+from agent_subprocess._codec.errors import WireError
 
 generator = load_generator()
 

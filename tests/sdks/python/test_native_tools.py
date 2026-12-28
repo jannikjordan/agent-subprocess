@@ -17,7 +17,9 @@ from agent_subprocess import (
     SessionError,
     SessionRequest,
 )
-from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import MissingCoreFeature, WireError
+from agent_subprocess._codec.run_request import prepare_run
 
 
 def run_facts(info, version=None) -> dict:

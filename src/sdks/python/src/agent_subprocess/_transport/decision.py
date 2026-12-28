@@ -3,8 +3,8 @@
 import math
 from dataclasses import dataclass
 
-from ._models import RunError
-from ._wire import Finished
+from .._codec.results import Finished
+from .._models import RunError
 
 _INTERRUPTED = {
     "cancelled": "The run was cancelled.",

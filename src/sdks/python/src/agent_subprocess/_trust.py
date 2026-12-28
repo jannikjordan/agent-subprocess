@@ -8,7 +8,9 @@ from . import _protocol_frames as frames
 from ._install import accept_operation
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
-from ._wire import Finished, _bad_frame, _bad_request, _encode, _path_text, _provider
+from ._codec.errors import _bad_frame, _bad_request
+from ._codec.outbound import _encode, _path_text, _provider
+from ._codec.results import Finished
 
 
 @dataclass(frozen=True, slots=True)

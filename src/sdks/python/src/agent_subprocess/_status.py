@@ -10,12 +10,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import _core
 from . import _protocol_tables as tables
-from ._core_check import StatusFrames
+from ._codec.check import StatusFrames
 from ._models import FeatureStatus, ProviderInfo, RunError
 from ._run_check import ask_core, raise_refusal
-from ._wire import Hello, _encode
+from ._codec.outbound import _encode
+from ._codec.results import Hello
+from ._transport import core_transport, locate
 
 _STALE = "The core or the system differs from the one of this inventory. Call list_providers() again."
 # The most tool names a question carries; more is refused all the same.
@@ -127,7 +128,7 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
     if origin is not None and origin.system != sys.platform:
         return _closed(query, RunError("core_error", _STALE))
     try:
-        core = _core.configured_core() if origin is None else Path(origin.path)
+        core = locate.configured_core() if origin is None else Path(origin.path)
     except ValueError as error:
         return _closed(query, RunError("core_error", str(error)))
     request_id = uuid.uuid4().hex
@@ -145,7 +146,7 @@ def _fresh(info: ProviderInfo, query: dict) -> tuple[FeatureStatus, ...]:
         }
         return _encode(frame), StatusFrames(request_id)
 
-    answer = ask_core(core, question, _core.WATCHDOG_SECONDS)
+    answer = ask_core(core, question, core_transport.WATCHDOG_SECONDS)
     if isinstance(answer, RunError):
         return _closed(query, answer)
     raise_refusal(answer)

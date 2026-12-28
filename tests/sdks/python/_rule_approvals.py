@@ -13,7 +13,7 @@ from _rule_public import reduce
 from _rule_values import CASES, PROVIDERS, request_fields
 from agent_subprocess import RunRequest, SessionRequest
 from agent_subprocess._session_events import ApprovalRequest, SessionError
-from agent_subprocess._session_wire import _DATA
+from agent_subprocess._codec.session import _DATA
 
 _PAUSE = {"sleep_ms": 200}
 

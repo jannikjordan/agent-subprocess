@@ -22,9 +22,12 @@ from agent_subprocess import (
     AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
-from agent_subprocess._core import CORE_PATH_VARIABLE, SessionOperation
-from agent_subprocess._session_wire import encode_open_session
-from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from agent_subprocess._transport.locate import CORE_PATH_VARIABLE
+from agent_subprocess._operations.requests import SessionOperation
+from agent_subprocess._codec.session import encode_open_session
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.run_request import prepare_run
 
 
 class AppToolsTest(unittest.TestCase):

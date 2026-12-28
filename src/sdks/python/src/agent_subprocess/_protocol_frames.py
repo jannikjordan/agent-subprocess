@@ -5,7 +5,7 @@ Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 
 import re
 
-from ._fields import (
+from ._codec.fields import (
     ExactPayload,
     Field,
     PlainPayload,

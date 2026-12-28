@@ -16,7 +16,8 @@ from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
 from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, launches, workspace_directory
-from agent_subprocess import Client, Prompt, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess._transport import locate as _locate
 
 CLAUDE = {"version": "2.1.330 (Claude Code)"}
 
@@ -74,7 +75,7 @@ class CoreOnlyLaunchTest(unittest.IsolatedAsyncioTestCase):
 
     def assert_only_the_core(self, spy: LaunchSpy) -> None:
         (executable,) = spy.children.values()
-        self.assertTrue(os.path.samefile(executable, _core.resolve_core()), executable)
+        self.assertTrue(os.path.samefile(executable, _locate.resolve_core()), executable)
 
     async def test_a_run_starts_only_the_core(self):
         client = Client(executables={"codex": install_fake(self.root, "codex", codex_scenario(READ_PROMPT, *ANSWER))})

@@ -66,7 +66,7 @@ CANARY_VISIBLE = 19  # fake-cli --package-paths-absent
 CREATE_SUSPENDED = 0x4
 # How much of a core's stdout the gate reads at once; it keeps only the count.
 READ_CHUNK = 65536
-# The deployment override of the core (see agent_subprocess._core).
+# The deployment override of the core (see agent_subprocess._transport.locate).
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"

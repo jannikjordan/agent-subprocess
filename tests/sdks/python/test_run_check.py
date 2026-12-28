@@ -15,7 +15,8 @@ from unittest.mock import patch
 
 from _binaries import fake_core, real_core
 from _scenarios import install_fake, install_sidecar, observations, read_observations
-from agent_subprocess import (Client, Prompt, RunRequest, RunSettingError, Session, SessionError, _client, _core)
+from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, Session, SessionError, _client
+from agent_subprocess._transport import locate as _locate
 from test_core_check import _EOF, _HELLO, _LINE, _OBSERVED, BOUND, RUN_ID, checked, refusal
 
 
@@ -31,14 +32,14 @@ class CheckedRunTest(unittest.IsolatedAsyncioTestCase):
         self.core = self.root / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
         self.real = real_core()
         for patcher in (patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex=RUN_ID)),
-                        patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)})):
+                        patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)})):
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def script(self, *steps) -> None:
         # A file of its own: Windows keeps the last one while its core exits.
         self.core = Path(tempfile.mkdtemp(dir=self.root)) / self.core.name
-        os.environ[_core.CORE_PATH_VARIABLE] = str(self.core)
+        os.environ[_locate.CORE_PATH_VARIABLE] = str(self.core)
         install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
                         _OBSERVED)
 
@@ -123,7 +124,7 @@ class CheckedRunTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.error.code), ("failed", "core_error"))
 
     async def test_a_refused_run_starts_no_cli_from_any_thread(self):
-        confine = patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.real)})
+        confine = patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.real)})
         confine.start()
         self.addCleanup(confine.stop)
         executables = {"codex": install_fake(self.root, "codex", {"run": {"steps": []}})}

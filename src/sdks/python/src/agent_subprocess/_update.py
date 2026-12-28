@@ -7,7 +7,9 @@ from . import _protocol_frames as frames
 from ._install import InstalledCli, accept_operation, decode_artifact, known_setup
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
-from ._wire import Finished, _bad_frame, _encode, _provider
+from ._codec.errors import _bad_frame
+from ._codec.outbound import _encode, _provider
+from ._codec.results import Finished
 
 @dataclass(frozen=True, slots=True)
 class CliUpdateCheck:

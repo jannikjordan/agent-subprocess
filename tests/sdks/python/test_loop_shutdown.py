@@ -30,8 +30,18 @@ from unittest.mock import patch
 
 from _binaries import fake_core
 from _scenarios import install_sidecar, read_observations, workspace_directory, allowing
-from agent_subprocess import Client, Prompt, RunRequest, Session, _core, _client
-from agent_subprocess._core_check import Checked
+from agent_subprocess import Client, Prompt, RunRequest, Session, _client
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    deciding as _deciding,
+    decision as _decision,
+    exit_watch as _exit_watch,
+    locate as _locate,
+    core_process as _process,
+    spawn as _spawn,
+)
+from agent_subprocess._codec.check import Checked
 from test_sdk_conformance import HELLO, READY, with_run_id
 
 OBSERVATIONS = "core.observations.jsonl"
@@ -62,7 +72,7 @@ class LoopShutdownTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.core = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
-        override = patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(self.core)})
+        override = patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)})
         override.start()
         self.addCleanup(override.stop)
         self.request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=20)
@@ -186,7 +196,7 @@ class LoopShutdownTest(unittest.TestCase):
             ],
             asked=False,
         )
-        operation = _core.RunOperation(run_id, self.request, self.executable, tags_fit=None)
+        operation = _requests.RunOperation(run_id, self.request, self.executable, tags_fit=None)
 
         late_calls = []
 
@@ -200,7 +210,7 @@ class LoopShutdownTest(unittest.TestCase):
                 return call(*args, **kwargs)
 
             loop.call_soon_threadsafe = recorded
-            transport = _core.CoreTransport(self.core, operation, lambda value: None, watchdog_seconds=1)
+            transport = _core_transport.CoreTransport(self.core, operation, lambda value: None, watchdog_seconds=1)
             finished = await transport.result()
             for _ in range(int(READY_BOUND / 0.01)):  # the lifecycle ends at expiry or exit
                 if transport._task.done():
@@ -244,8 +254,8 @@ class LoopShutdownTest(unittest.TestCase):
         # Windows kills at expiry; when the OS refuses, the core must still be
         # reaped after the loop closed, with every handle closed.
         with (
-            patch.object(_core, "_KILL_AT_EXPIRY", True),
-            patch.object(_core._CoreProcess, "kill", side_effect=PermissionError("refused")),
+            patch.object(_deciding, "_KILL_AT_EXPIRY", True),
+            patch.object(_process._CoreProcess, "kill", side_effect=PermissionError("refused")),
         ):
             transport, result, process, confirmed, late_calls = self.expire("Ready.")
         self.assertEqual(result.status, "succeeded")
@@ -254,7 +264,7 @@ class LoopShutdownTest(unittest.TestCase):
         self.assert_left_to_its_owner(transport, process, late_calls)
 
     def test_shutdown_after_a_kill_at_expiry_waits_for_the_exit_and_the_pipes(self):
-        kill = _core._CoreProcess.kill
+        kill = _process._CoreProcess.kill
 
         def slow_kill(process):
             # The exit is reported well after the kill, as a busy host may.
@@ -262,8 +272,8 @@ class LoopShutdownTest(unittest.TestCase):
             kill(process)
 
         with (
-            patch.object(_core, "_KILL_AT_EXPIRY", True),
-            patch.object(_core._CoreProcess, "kill", slow_kill),
+            patch.object(_deciding, "_KILL_AT_EXPIRY", True),
+            patch.object(_process._CoreProcess, "kill", slow_kill),
         ):
             transport, result, process, confirmed, late_calls = self.expire("Ready.")
         self.assertEqual(result.status, "succeeded")
@@ -280,11 +290,11 @@ class LoopShutdownTest(unittest.TestCase):
         """
         run_id = uuid.uuid4().hex
         self.install(run_id, steps, asked=False)
-        operation = _core.RunOperation(run_id, self.request, self.executable, tags_fit=None)
+        operation = _requests.RunOperation(run_id, self.request, self.executable, tags_fit=None)
         loop = asyncio.new_event_loop()
 
         async def start():
-            transport = _core.CoreTransport(self.core, operation, lambda value: None)
+            transport = _core_transport.CoreTransport(self.core, operation, lambda value: None)
             await self.ready()
             return transport
 
@@ -297,7 +307,7 @@ class LoopShutdownTest(unittest.TestCase):
     def assert_released_by_the_owner(self, process, task) -> None:
         """Once the loop closed, the owner closed every pipe end and let the lifecycle go."""
         give_up = time.monotonic() + READY_BOUND
-        while not (all(_closed(process.pipe(fd)) for fd in (0, 1, 2)) and task not in _core._LIVE):
+        while not (all(_closed(process.pipe(fd)) for fd in (0, 1, 2)) and task not in _process._LIVE):
             self.assertLess(time.monotonic(), give_up, "the closed loop kept the pipes or the lifecycle")
             time.sleep(0.01)
 
@@ -394,7 +404,7 @@ class CoreProcessTest(unittest.TestCase):
         "native": lambda: contextlib.nullcontext(),
         "watch setup fails": lambda: _failing_watch_setup(),
         "watch fails while waiting": lambda: patch.object(
-            _core._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")
+            _exit_watch._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")
         ),
         "watch fails while waiting and closing": lambda: _failing_watch(),
     }
@@ -412,8 +422,8 @@ class CoreProcessTest(unittest.TestCase):
 
     def transport(self, core: Path, report=lambda *args, **kwargs: None):
         request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=READY_BOUND)
-        operation = _core.RunOperation("run-owner", request, tags_fit=None)
-        return _core.CoreTransport(core, operation, lambda _: None, trace=types.SimpleNamespace(record=report))
+        operation = _requests.RunOperation("run-owner", request, tags_fit=None)
+        return _core_transport.CoreTransport(core, operation, lambda _: None, trace=types.SimpleNamespace(record=report))
 
     def run_owned(self, core: Path, kill: bool):
         """Start `core` under its owner on a loop and wait for the exit report."""
@@ -456,21 +466,21 @@ class CoreProcessTest(unittest.TestCase):
         self.check_every_wait("exec sleep 30", -signal.SIGKILL, kill=True)
 
     def test_a_core_exiting_before_its_owner_is_published_is_reaped_once(self):
-        spawn = _core._spawn_core
+        spawn = _spawn._spawn_core
 
         def slow_spawn(core):
             launched = spawn(core)
             time.sleep(0.3)  # the core exits before the constructor finishes
             return launched
 
-        with patch.object(_core, "_spawn_core", slow_spawn):
+        with patch.object(_process, "_spawn_core", slow_spawn):
             _, exits = self.run_owned(self.script("exit 4"), kill=False)
         self.assertEqual(exits, [4])
 
     def test_a_poll_error_on_the_pidfd_is_no_exit(self):
         for flag in (select.POLLNVAL, select.POLLERR):
             with self.subTest(flag=flag):
-                watch = _core._ExitWatch()
+                watch = _exit_watch._ExitWatch()
                 watch._poll = types.SimpleNamespace(poll=lambda timeout, flag=flag: [(7, flag)])
                 with self.assertRaises(OSError):
                     watch.wait(0.01)
@@ -479,7 +489,7 @@ class CoreProcessTest(unittest.TestCase):
     def test_a_loop_closed_after_every_pipe_closed_still_releases_the_operation(self):
         loop = asyncio.new_event_loop()
         allow_exit = threading.Event()
-        await_exit = _core._CoreProcess._await_exit
+        await_exit = _process._CoreProcess._await_exit
 
         def held_exit(owner, **options):
             if not allow_exit.wait(READY_BOUND):
@@ -502,7 +512,7 @@ class CoreProcessTest(unittest.TestCase):
             transport._kill("test")
             return transport
 
-        with patch.object(_core._CoreProcess, "_await_exit", held_exit):
+        with patch.object(_process._CoreProcess, "_await_exit", held_exit):
             try:
                 transport = loop.run_until_complete(asyncio.wait_for(main(), READY_BOUND))
             finally:
@@ -511,7 +521,7 @@ class CoreProcessTest(unittest.TestCase):
             process = transport._process
             process._thread.join(READY_BOUND)
         self.assertFalse(process._thread.is_alive())
-        self.assertNotIn(transport._task, _core._LIVE)
+        self.assertNotIn(transport._task, _process._LIVE)
         self.assertIsNone(transport._facts.exited_at)
         self.assertEqual(process.returncode, -signal.SIGKILL)
         transport._task._log_destroy_pending = False
@@ -521,10 +531,10 @@ class CoreProcessTest(unittest.TestCase):
             transport = self.transport(self.script("exit 0"))
             error = (await asyncio.wait_for(transport.result(), READY_BOUND)).result.error
             await asyncio.wait_for(transport.closed(), READY_BOUND)
-            self.assertEqual((error.code, error.message), ("core_error", _core._INTERNAL))
+            self.assertEqual((error.code, error.message), ("core_error", _decision._INTERNAL))
 
         with (
-            patch.object(_core, "_spawn_core") as spawn,
+            patch.object(_process, "_spawn_core") as spawn,
             patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")),
             self.assertLogs("agent_subprocess", "ERROR"),
         ):
@@ -584,7 +594,7 @@ class OverlappedSpawnTest(unittest.TestCase):
                     patch.object(os, "close", closing_descriptor),
                 ):
                     with self.assertRaises(OSError):
-                        _core._spawn_overlapped(argv)
+                        _spawn._spawn_overlapped(argv)
                 self.assertTrue(made, "no pipe was made before the failure")
                 # PipeHandle.close uses the CloseHandle bound at import time.
                 closed.update(handle for handle, wrapper in wrapped.items() if wrapper.handle is None)
@@ -609,15 +619,15 @@ def _failing_watch_setup():
 
     stack = contextlib.ExitStack()
     stack.enter_context(_removed((os, "pidfd_open")))
-    stack.enter_context(patch.object(_core, "select", types.SimpleNamespace(kqueue=kqueue)))
+    stack.enter_context(patch.object(_exit_watch, "select", types.SimpleNamespace(kqueue=kqueue)))
     return stack
 
 
 def _failing_watch():
     """A watch that fails while waiting and again while being closed."""
     stack = contextlib.ExitStack()
-    stack.enter_context(patch.object(_core._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")))
-    stack.enter_context(patch.object(_core._ExitWatch, "close", side_effect=OSError(errno.EBADF, "already closed")))
+    stack.enter_context(patch.object(_exit_watch._ExitWatch, "wait", side_effect=OSError(errno.EBADF, "watch lost")))
+    stack.enter_context(patch.object(_exit_watch._ExitWatch, "close", side_effect=OSError(errno.EBADF, "already closed")))
     return stack
 
 

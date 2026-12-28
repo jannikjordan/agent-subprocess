@@ -1,4 +1,4 @@
-"""The public client: every operation runs on one core process through `_core`.
+"""The public client: every operation runs on one core process through `_transport`.
 
 The SDK keeps what docs/architecture/design.md assigns to it: the public types, the
 caller's event queue with its 128-event bound and the merged
@@ -23,7 +23,9 @@ from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_tags import _RunTags, _snapshot_tags
 from ._settings import snapshot
 from ._run_check import await_check, check_frame_of, check_now, raise_refusal, refusal_result
-from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
+from ._operations.requests import InventoryOperation, RunOperation
+from ._transport.core_transport import WATCHDOG_SECONDS, CoreTransport
+from ._transport.locate import CoreLocation, configured_core
 from ._models import (
     AppToolEvent,
     ToolInventory,
@@ -32,13 +34,15 @@ from ._models import (
 )
 from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
-from ._session_wire import encode_command, offered_decision
+from ._codec.session import encode_command, offered_decision
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._install import InstallOperation, InstallResult
 from ._update import CliUpdateCheck, CliUpdateResult, UpdateOperation
 from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
-from ._wire import Finished, WireError, _deadline
+from ._codec.errors import WireError
+from ._codec.outbound import _deadline
+from ._codec.results import Finished
 
 _BUFFERED_EVENTS = 128
 _BUFFERED_USAGE_EVENTS = 128

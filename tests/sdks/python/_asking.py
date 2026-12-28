@@ -9,7 +9,7 @@ from _repository import host_os
 from _run_fixture_rules import HOOK_PREFIX
 
 from agent_subprocess import RunError, RunRequest, SessionRequest
-from agent_subprocess._core_operations import RunOperation, SessionOperation
+from agent_subprocess._operations.requests import RunOperation, SessionOperation
 from agent_subprocess._run_check import check_now, raise_refusal, refusal_result
 
 

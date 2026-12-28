@@ -19,7 +19,7 @@ from _scenarios import wait_for_path, wait_until
 from _update_fixture import VERSIONS, FakeInstall, official_directory
 from agent_subprocess import Client
 from agent_subprocess._update import UpdateOperation
-from agent_subprocess._wire import MissingCoreFeature, WireError
+from agent_subprocess._codec.errors import MissingCoreFeature, WireError
 
 from test_install_unix import InstallerFixture, installer_host
 

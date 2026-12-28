@@ -11,8 +11,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from . import _protocol_tables as tables
-from ._models import MAX_PROMPT_BYTES
+from .. import _protocol_tables as tables
+from .._models import MAX_PROMPT_BYTES
 
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1

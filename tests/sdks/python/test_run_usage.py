@@ -17,8 +17,10 @@ from _binaries import fake_core
 from _refused import refused_run
 from _scenarios import checked_steps, ScopedCoreTestMixin, install_sidecar, read_observations
 from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunUsage
-from agent_subprocess import _client, _core
-from agent_subprocess._wire import InboundFrames, WireError
+from agent_subprocess import _client
+from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
 from test_operation_discovery import entry, statuses
 
 
@@ -136,7 +138,7 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             older = tuple(name for name in CURRENT if name != "run_usage")
             steps = [{"emit": {**HELLO, "features": older}}, {"read_stdin": {}}]
         install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
-        self.enterContext(patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}))
+        self.enterContext(patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}))
         self.enterContext(patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)))
         return Client()
 
@@ -204,7 +206,7 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             ]
             client = await self.simulate(root, frames)
             waiting = asyncio.Event()
-            read_chunk = _core.CoreTransport._chunk
+            read_chunk = _core_transport.CoreTransport._chunk
 
             async def buffered_chunk(transport):
                 if transport.answer is None:  # the hello and the check's answer
@@ -215,7 +217,7 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     data.extend(chunk)
                 return bytes(data)
 
-            with patch.object(_core.CoreTransport, "_chunk", buffered_chunk):
+            with patch.object(_core_transport.CoreTransport, "_chunk", buffered_chunk):
                 async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."))) as run:
                     wait_for_event = run._available.wait
 
@@ -286,7 +288,7 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             root = Path(directory).resolve()
             tags = {"é" * 32: "é" * 128}
             request = RunRequest("codex", root, Prompt.text("Synthetic."), tags=tags)
-            with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(root / "missing")}):
+            with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(root / "missing")}):
                 async with Client().start(request) as first:
                     tags["other"] = "second"
                     async with Client().start(request) as second:

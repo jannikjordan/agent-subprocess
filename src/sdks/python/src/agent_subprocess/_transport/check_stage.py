@@ -9,76 +9,21 @@ import logging
 import threading
 import weakref
 from contextvars import copy_context
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from . import _protocol_frames as frames
-from ._core_decide import _INTERNAL, Decision
-from ._core_operations import SessionOperation
-from ._models import FeatureStatus, RunError, RunEvent
-from ._protocol_tables import RUN_VALIDATION_MESSAGES
-from ._wire import Finished, Hello, WireError, parse_frame
-from ._wire import _bad_frame, _status_row, _status_rows, _validate
+from .._codec.check import CheckFrames, Checked
+from .._codec.errors import WireError, _bad_frame
+from .._codec.results import Finished, Hello
+from .._models import RunError, RunEvent
+from .._operations.requests import SessionOperation
+from .._protocol_tables import RUN_VALIDATION_MESSAGES
+from .decision import _INTERNAL, Decision
 
 if TYPE_CHECKING:
-    from ._core_operations import RunOperation
+    from .._operations.requests import RunOperation
+
 
 _LOG = logging.getLogger("agent_subprocess")
-
-
-@dataclass(frozen=True, slots=True)
-class Checked:
-    """The core's answer to a `check` frame, already checked."""
-
-    refusal: dict[str, Any] | None
-    control_lane: bool
-
-
-class CheckFrames:
-    """The decoder between `hello` and the request: one answer, to this request."""
-
-    def __init__(self, request_id: str):
-        self._request_id = request_id
-        self._answered = False
-
-    def accept(self, line: bytes | bytearray) -> Checked:
-        frame = parse_frame(line, tables={"checked": frames.CHECKED})
-        if self._answered or frame["type"] != "checked":
-            raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "checked", frames.CHECKED)
-        if frame["id"] != self._request_id:
-            raise _bad_frame("The core sent an invalid checked (id).")
-        self._answered = True
-        return Checked(frame["refusal"], frame["control_lane"])
-
-
-@dataclass(frozen=True, slots=True)
-class Reported:
-    """The core's answer to a `feature_status` frame, already checked."""
-
-    refusal: dict[str, Any] | None
-    features: tuple[FeatureStatus, ...]
-
-
-class StatusFrames:
-    """The decoder of the one answer to a `feature_status` frame."""
-
-    def __init__(self, request_id: str):
-        self._request_id = request_id
-
-    def accept(self, line: bytes | bytearray) -> Reported:
-        frame = parse_frame(line, tables={"status": frames.STATUS})
-        if frame["type"] != "status":
-            raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, "status", frames.STATUS)
-        if frame["id"] != self._request_id:
-            raise _bad_frame("The core sent an invalid status (id).")
-        rows = [_status_row(row) for row in frame["features"]]
-        if frame["refusal"] is None:
-            return Reported(None, _status_rows(rows))
-        if rows:  # a refusal answers instead of the rows
-            raise _bad_frame("The core sent an invalid status (features).")
-        return Reported(frame["refusal"], ())
 
 
 def _encode_payload(transport: weakref.ref, operation: "RunOperation", host_cwd: str | OSError | None,

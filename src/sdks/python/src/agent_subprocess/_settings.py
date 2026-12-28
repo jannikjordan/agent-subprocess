@@ -23,7 +23,7 @@ from typing import TypeVar
 
 from . import _protocol_tables as _tables
 from ._models import MAX_PROMPT_BYTES, AppToolsConfig, AppToolsServers, Prompt, ReportSpec, RunRequest, SessionRequest
-from ._wire import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
+from ._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _argv, _encode
 
 # Text beyond this goes as its length; the frame schema's `$long` minimum.
 _LONG_BYTES = 64 * 1024

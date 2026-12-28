@@ -173,7 +173,7 @@ def render(model) -> str:
         '"""',
         "",
         *(["import re", ""] if "re.compile(" in text else []),
-        "from ._fields import (",
+        "from ._codec.fields import (",
         *(f"    {name}," for name in helpers),
         ")",
         "",

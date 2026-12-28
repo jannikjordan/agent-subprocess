@@ -15,7 +15,7 @@ from _repository import REPOSITORY, SCHEMA_DIR
 
 from agent_subprocess import RunError, _auth, _install, _trust
 from agent_subprocess import _protocol_tables as tables
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 def _schema(name):
     return json.loads((SCHEMA_DIR / f"{name}.schema.json").read_text("utf-8"))
