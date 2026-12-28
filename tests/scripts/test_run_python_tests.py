@@ -1,5 +1,6 @@
 import contextlib
 import io
+import time
 import sys
 import tempfile
 import textwrap
@@ -32,20 +33,23 @@ def module(body: str) -> str:
 class RunTest(unittest.TestCase):
     """The runner over tiny synthetic suites."""
 
-    def setUp(self):
+    def run_suite(self, modules: dict[str, str], *, jobs: int = 2, **options) -> tuple[int, str]:
+        """Write `modules` into a new suite, run it and return the exit code and the output.
+
+        A new folder each time: two sources of equal length written within a
+        second would share one cached bytecode file.
+        """
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-
-    def run_suite(self, modules: dict[str, str], **options) -> tuple[int, str]:
-        """Write `modules` into a suite, run it and return the exit code and the output."""
         suite = self.root / "suite"
-        suite.mkdir(exist_ok=True)
+        suite.mkdir()
         for name, source in modules.items():
+            (suite / name).parent.mkdir(exist_ok=True)
             (suite / name).write_text(textwrap.dedent(source), "utf-8")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = run_python_tests.run(self.root, ("suite",), options.pop("jobs", 2), **options)
+            code = run_python_tests.run(self.root, ("suite",), jobs, **options)
         return code, output.getvalue()
 
     def test_passing_modules_report_their_counts(self):
@@ -56,11 +60,16 @@ class RunTest(unittest.TestCase):
         self.assertNotIn("test_one", output, "a passing module's output was printed")
 
     def test_a_broken_module_fails_the_run_with_its_output(self):
+        forged = "print('Ran 1 test in 0.000s\\n\\nOK', flush=True); os._exit(0)"
+        unexpected = module("self.fail()").replace("    def test_one", "    @unittest.expectedFailure\n    def test_one")
         for name, source, problem, evidence in (
             ("a failing test", module("self.fail('broken here')"), "exit code 1", "broken here"),
-            ("an import error", "import no_such_module\n", "exit code 1", "no_such_module"),
+            ("an unexpected success", unexpected.replace("self.fail()", "pass"), "exit code 1", "unexpected success"),
+            ("an import error", "import no_such_module\n", "discovery cannot load it", "no_such_module"),
+            ("a module without a test", "import unittest\n", "", "holds no test"),
             ("a crash", module("os._exit(3)"), "exit code 3", "test_one"),
-            ("a silent exit", module("os._exit(0)"), "ended without a test report", "test_one"),
+            ("a silent exit", module("os._exit(0)"), "ended without a test record", "test_one"),
+            ("a forged report", module(forged), "ended without a test record", "Ran 1 test"),
         ):
             with self.subTest(name):
                 code, output = self.run_suite({"test_a.py": PASS, "test_broken.py": source})
@@ -69,51 +78,102 @@ class RunTest(unittest.TestCase):
                 self.assertIn(evidence, output)
                 self.assertIn("FAILED: 2 modules, 1 failed", output)
 
-    def test_a_hung_module_fails_at_the_time_limit(self):
-        code, output = self.run_suite({"test_hang.py": module("__import__('time').sleep(60)")}, timeout=2)
-        self.assertEqual(code, 1, output)
-        self.assertIn("no end within 2 seconds", output)
-
-    def test_a_count_other_than_discovery_finds_fails(self):
-        counts = {"suite/test_a.py": 3}
-        with patch.object(run_python_tests, "discover", return_value=counts):
-            code, output = self.run_suite({"test_a.py": PASS})
-        self.assertEqual(code, 1, output)
-        self.assertIn("ran 2 of 3 tests", output)
-
-    def test_discovery_that_the_modules_do_not_add_up_to_fails(self):
-        package = self.root / "suite" / "nested"
-        package.mkdir(parents=True)
-        (package / "__init__.py").write_text("", "utf-8")
-        (package / "test_deep.py").write_text(textwrap.dedent(PASS), "utf-8")
-        with self.assertRaisesRegex(RuntimeError, "discovery finds 4 tests, its modules hold 2"):
-            self.run_suite({"test_a.py": PASS})
-
-    def test_a_suite_without_modules_fails(self):
-        self.assertEqual(self.run_suite({})[0], 1)
-
-    def test_modules_that_run_alone_end_before_the_others_start(self):
-        # Each module appends its name at its start and end.
-        record = """
-            import time, unittest
+    def test_a_hung_module_fails_at_the_time_limit_and_takes_its_processes_along(self):
+        hang = """
+            import subprocess, sys, time, unittest
             from pathlib import Path
-
-            def note(word):
-                with open(Path(__file__).parent / "order", "a", encoding="utf-8") as order:
-                    order.write(f"{Path(__file__).stem} {word}\\n")
 
             class One(unittest.TestCase):
                 def test_one(self):
-                    note("start")
-                    time.sleep(0.5)
-                    note("end")
+                    late = Path(__file__).parent / "survived"
+                    code = f"import time; time.sleep(8); open({str(late)!r}, 'w').close()"
+                    subprocess.Popen([sys.executable, "-c", code])
+                    (late.parent / "spawned").touch()
+                    time.sleep(60)
         """
-        modules = dict.fromkeys(("test_a.py", "test_b.py", "test_z.py"), record)
-        code, output = self.run_suite(modules, jobs=3, alone={"suite/test_z.py": "shares a file"})
+        started = time.monotonic()
+        code, output = self.run_suite({"test_hang.py": hang}, timeout=5)
+        self.assertEqual(code, 1, output)
+        self.assertIn("no end within 5 seconds", output)
+        self.assertTrue((self.root / "suite" / "spawned").is_file(), output)
+        time.sleep(max(0, started + 16 - time.monotonic()))
+        self.assertFalse((self.root / "suite" / "survived").exists(), "a child outlived its module")
+
+    def test_tests_other_than_discovery_finds_fail(self):
+        found = run_python_tests.discover
+        for name, change in (
+            ("missing from the run", lambda ids: ids + ["test_a.Passing.test_three"]),
+            ("started twice", lambda ids: ids[1:]),
+            ("another test", lambda ids: ["test_a.Passing.test_three", *ids[1:]]),
+        ):
+            def changed(root, suite, change=change):
+                modules = found(root, suite)
+                for details in modules.values():
+                    details["ids"] = change(details["ids"])
+                return modules
+
+            with self.subTest(name), patch.object(run_python_tests, "discover", changed):
+                code, output = self.run_suite({"test_a.py": PASS})
+                self.assertEqual(code, 1, output)
+                self.assertIn("suite/test_a.py: did not start", output)
+
+    def test_discovery_that_the_modules_do_not_add_up_to_fails(self):
+        modules = {"test_a.py": PASS, "nested/__init__.py": "", "nested/test_deep.py": PASS}
+        with self.assertRaisesRegex(RuntimeError, "discovery finds 4 tests, its modules hold 2"):
+            self.run_suite(modules)
+
+    def test_an_empty_suite_fails_beside_a_full_one(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for suite in ("full", "empty"):
+            (root / suite).mkdir()
+        (root / "full" / "test_a.py").write_text(textwrap.dedent(PASS), "utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(run_python_tests.run(root, ("full", "empty"), 2), 1)
+        self.assertIn("No test module found in empty.", output.getvalue())
+
+    def test_two_modules_run_at_the_same_time(self):
+        # Each waits for the other one's mark, which a serial run never shows it.
+        meet = """
+            import time, unittest
+            from pathlib import Path
+
+            class One(unittest.TestCase):
+                def test_one(self):
+                    folder, me = Path(__file__).parent, Path(__file__).stem
+                    (folder / f"{me}.here").touch()
+                    other = folder / ("test_b.here" if me == "test_a" else "test_a.here")
+                    deadline = time.monotonic() + 60
+                    while not other.exists():
+                        self.assertLess(time.monotonic(), deadline, "the other module never started")
+                        time.sleep(0.05)
+        """
+        code, output = self.run_suite({"test_a.py": meet, "test_b.py": meet})
         self.assertEqual(code, 0, output)
-        order = (self.root / "suite" / "order").read_text("utf-8").splitlines()
-        self.assertEqual(order[:2], ["test_z start", "test_z end"])
-        self.assertEqual(len(order), 6)
+
+    def test_modules_that_run_alone_go_first_one_by_one_in_their_declared_order(self):
+        # A file per mark: appends of two processes to one file lose lines on Windows.
+        def marking(*before: str) -> str:
+            return f"""
+                import unittest
+                from pathlib import Path
+
+                class One(unittest.TestCase):
+                    def test_one(self):
+                        folder = Path(__file__).parent
+                        self.assertEqual(sorted(path.stem for path in folder.glob("*.done")), {sorted(before)!r})
+                        (folder / f"{{Path(__file__).stem}}.done").touch()
+            """
+
+        modules = {
+            "test_z.py": marking(),
+            "test_y.py": marking("test_z"),
+            "test_a.py": marking("test_y", "test_z"),
+        }
+        code, output = self.run_suite(modules, alone={"suite/test_z.py": "first", "suite/test_y.py": "second"})
+        self.assertEqual(code, 0, output)
 
     def test_the_default_jobs_follow_the_platform_and_the_cpu_count(self):
         for platform, cpus, jobs in (
@@ -130,6 +190,7 @@ class RunTest(unittest.TestCase):
         for name, reason in run_python_tests.ALONE.items():
             self.assertTrue((run_python_tests.ROOT / name).is_file(), name)
             self.assertTrue(reason)
+        self.assertEqual(next(iter(run_python_tests.ALONE)), "tests/scripts/test_binaries.py")
 
 
 if __name__ == "__main__":

@@ -26,7 +26,14 @@ Set `AGENT_SUBPROCESS_REQUIRE_CASES=1`, as CI does, to fail instead of skip
 when a case or the core is missing.
 
 CI runs the three suites with `python scripts/ci/run_python_tests.py`, one process per module and
-several at a time; build the fixtures first (`python tests/sdks/python/_binaries.py fixtures`).
+several at a time. Locally, build the fixtures and export their paths and manifest first (POSIX shell):
+
+```sh
+exports="$(mktemp)"
+GITHUB_ENV="$exports" python tests/sdks/python/_binaries.py fixtures --github-env
+while IFS= read -r line; do export "$line"; done < "$exports"
+AGENT_SUBPROCESS_REQUIRE_CASES=1 python scripts/ci/run_python_tests.py
+```
 
 - The library suite includes the shared [conformance cases](../protocol/conformance.md#conformance-suite).
 - They need the Rust fake CLI: with `cargo` on `PATH` the suite builds it, otherwise set `AGENT_SUBPROCESS_FAKE_CLI` to a built binary or the process cases are skipped.
