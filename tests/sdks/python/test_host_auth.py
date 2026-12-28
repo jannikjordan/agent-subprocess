@@ -422,7 +422,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             (17, self.gui_account("free"), ("subscription_required", "signed_in_ineligible")),
             (0, {"raw": "invalid"}, ("auth_check_failed", "unknown")),
             # The core gives up on the check long before the CLI answers.
-            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 60000}]},
+            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 45000}]},
              ("auth_check_failed", "unknown")),
             (0, self.gui_account("pro", configDirectory=str(self.root)), ("auth_check_failed", "unknown")),
         ):
@@ -431,8 +431,14 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 if next_account is not None:
                     login["next_account"] = next_account
                 cli = self.install_claude(login=login)
-                async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
-                    result = await sign_in.wait()
+                # Without a bound, a lost core limit would only make the slow case pass later.
+                limit = 30 if "before" in (next_account or {}) else None
+                try:
+                    async with asyncio.timeout(limit):
+                        async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+                            result = await sign_in.wait()
+                except TimeoutError:
+                    self.fail(f"the core did not give up on the account check within {limit} s")
                 self.assertEqual((result.error.code, result.status), expected)
                 if expected[0] == "auth_terminal_required":
                     self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
@@ -2070,7 +2076,11 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                             result = await sign_in.wait()
                         finally:
                             (root / "release").touch()
-                        await asyncio.wait_for(sign_in._transport.closed(), 5)
+                            # Also after a failure: the folder must stay until the core has seen the file.
+                            # `wait` does not raise, so it cannot replace the error that led here.
+                            closing = asyncio.ensure_future(sign_in._transport.closed())
+                            await asyncio.wait([closing], timeout=5)
+                        closing.result()
                 self.assertEqual((result.error.code, result.status), (expected, "unknown"))
                 self.assertEqual(GUI_TERMINAL_HINT in result.error.message, fallback)
                 self.assertNotIn(secret, repr(result))
