@@ -449,3 +449,53 @@ fn the_largest_inventory_with_answers_fits_the_frames() {
     // Both catalogs are full, with their answers.
     assert!(size > 3_000_000 && size < MAX_CORE_FRAME, "{size}");
 }
+
+/// Only a sign-in can be cancelled on the provider's side.
+#[test]
+fn a_status_check_reports_no_cancellation() {
+    // A version below the minimum fails the check before any account is read.
+    for (version, outcome) in [("codex-cli 0.200.0", "succeeded"), ("codex-cli 0.1.0", "failed")] {
+        let answer = status_check(version);
+        let auth = answer["auth"].as_object().unwrap();
+        for (member, expected) in [
+            ("auth_id", json!("asked")),
+            ("provider", json!("codex")),
+            ("action", json!("status")),
+            ("outcome", json!(outcome)),
+            ("cancellation", Value::Null),
+        ] {
+            assert_eq!(auth.get(member), Some(&expected), "{member}: {answer}");
+        }
+    }
+}
+
+/// The finished frame of a Codex status check against a fake CLI of `version`.
+fn status_check(version: &str) -> Value {
+    let root = TempDir::new("auth-status");
+    let home = canonical(&root.path);
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let host = [
+        ("HOME".to_owned(), text(&home)),
+        ("USERPROFILE".to_owned(), text(&home)),
+        ("CODEX_HOME".to_owned(), text(&home.join(".codex"))),
+    ];
+    let executable = sidecar(&home, "codex", version, "auth");
+    let mut core = Core::start(Launch {
+        env: confined_env(&root.path, None, &host),
+        native_env: Vec::new(),
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    core.send(&json!({
+        "type": "auth", "auth_id": "asked", "provider": "codex", "action": "status",
+        "deadline_seconds": 60, "executable": [executable],
+    }));
+    loop {
+        let frame = frame_of(&core);
+        if frame["type"] == "finished" {
+            return frame;
+        }
+    }
+}

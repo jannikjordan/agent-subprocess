@@ -42,6 +42,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from ._protocol_tables import AUTH_NO_CONSOLE, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES
 from ._auth import AuthFrames, AuthOperation
 from ._core_operations import (
     InventoryOperation,
@@ -471,7 +472,7 @@ class _CoreProcess:
         needs_terminal = isinstance(operation, AuthOperation) and operation.needs_caller_terminal
         if os.name == "nt" and needs_terminal and not _windows_has_console():
             return self._failure(
-                RunError("unsupported_setting", "Terminal sign-in needs an existing Windows console."),
+                RunError("unsupported_setting", AUTH_NO_CONSOLE),
                 rejected=True,
             )
         try:
@@ -1393,7 +1394,6 @@ class CoreTransport(CheckStage):
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
             if enabled:
-                from ._protocol_tables import EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES
                 import json
                 self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
                 if len(self._request) > MAX_OUTBOUND_FRAME_BYTES:

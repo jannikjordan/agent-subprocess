@@ -37,7 +37,8 @@ def _addresses(load) -> tuple[dict, dict]:
     code = device["code"]
     return (
         {**url["x-address"], "max_length": url["maxLength"]},
-        {"url": device["url"]["const"], "code_min": code["minLength"], "code_max": code["maxLength"]},
+        {"url": device["url"]["const"], "code_min": code["minLength"], "code_max": code["maxLength"],
+         "code_punctuation": _device_code_punctuation(load)},
     )
 
 
@@ -57,6 +58,20 @@ def _install_sources(load, pointer) -> dict:
     return {
         provider: {name: pointer(schema, node["$ref"][1:])["const"] for name, node in entry.items()}
         for provider, entry in schema["x-install-sources"].items()
+    }
+
+
+def _installer_codes(load) -> dict:
+    """The codes and reasons a failed install or update can name, for the core's tests."""
+    definitions = load("install-cli")["$defs"]
+    update = []
+    for case in load("cli-update")["$defs"]["result"]["oneOf"]:
+        code = case["properties"].get("error", {}).get("properties", {}).get("code", {})
+        update += code.get("enum", [code["const"]] if "const" in code else [])
+    return {
+        "INSTALL_ERROR_CODES": definitions["result"]["properties"]["error"]["properties"]["code"]["enum"],
+        "INSTALL_REASONS": definitions["reason"]["enum"],
+        "UPDATE_ERROR_CODES": list(dict.fromkeys(update)),
     }
 
 
@@ -89,6 +104,8 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
     lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];"]
     codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
     lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
+    for name, values in _installer_codes(load).items():
+        lines += ["#[cfg(test)]", f"pub(crate) const {name}: &[&str] = &[{', '.join(map(rust_str, values))}];"]
     browser, device = _addresses(load)
     redirects = ", ".join(map(rust_str, browser["redirect_uris"]))
     lines += [f"pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &[{redirects}];"]
@@ -100,7 +117,7 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
         f"pub(crate) const AUTH_BROWSER_MAX_LENGTH: usize = {browser['max_length']};",
         f"pub(crate) const AUTH_DEVICE_URL: &str = {rust_str(device['url'])};",
         f"pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = ({device['code_min']}, {device['code_max']});",
-        f"pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = {rust_str(_device_code_punctuation(load))};",
+        f"pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = {rust_str(device['code_punctuation'])};",
     ]
     for name, entry in _install_sources(load, pointer).items():
         lines += [

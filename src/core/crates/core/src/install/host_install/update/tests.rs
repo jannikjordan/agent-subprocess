@@ -167,3 +167,107 @@ fn a_held_claim_makes_the_next_operation_busy() {
     drop(held);
     claim(home.path()).unwrap();
 }
+
+#[test]
+fn a_failed_update_result_carries_only_what_its_code_does() {
+    use crate::rules::run_rules::table;
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let artifact = json!({"executable": std::env::temp_dir().join("codex"), "version": "1.2.3"});
+    // Codes that both actions can end with.
+    let shared = [
+        "invalid_request",
+        "cancelled",
+        "timeout",
+        "core_error",
+        "cli_missing",
+        "installer_verification_failed",
+        "installer_unavailable",
+    ];
+    // A check takes no claim and runs no updater, so it cannot find one taken,
+    // fail to execute or mismatch. An update reads no release host, so only a
+    // check ends with `update_check_failed`. For a check,
+    // `package_managed_installation` is the reason of a success, not a refusal.
+    // No action ends with `permission_denied` or `provider_error`: the version
+    // probe absorbs a CLI that it cannot run.
+    let unreached = ["permission_denied", "provider_error"];
+    let actions: [(&str, &[&str], &[&str]); 2] = [
+        ("check", &["update_check_failed"], &["custom_executable"]),
+        (
+            "update",
+            &[
+                "installer_busy",
+                "installer_execution_failed",
+                "installer_selection_mismatch",
+            ],
+            &["custom_executable", "package_managed_installation"],
+        ),
+    ];
+    for &code in table::UPDATE_ERROR_CODES {
+        assert!(
+            shared.contains(&code)
+                || unreached.contains(&code)
+                || actions.iter().any(|(_, own, _)| own.contains(&code)),
+            "{code} has no action"
+        );
+    }
+    for (action, own, reasons) in actions {
+        for &code in shared.iter().chain(own) {
+            let errors: Vec<Failure> = match code {
+                "installer_unavailable" => reasons.iter().map(|&reason| refusal(reason)).collect(),
+                _ => vec![Failure::new(code, "Failed.")],
+            };
+            for error in errors {
+                // Every member the stages of an action set before they can fail.
+                // The claim is taken before any of them, and an update finds no
+                // usable CLI only before it reads the version it starts from.
+                let mut stages: Vec<&[&str]> = vec![match (action, code) {
+                    (_, "installer_busy") | ("update", "cli_missing") => &[],
+                    ("check", _) => &["installed", "available_version", "update_available"],
+                    _ => &["before", "after", "selected", "remedy"],
+                }];
+                // A package-managed check succeeds, so only the caller's stop can
+                // still end it after it names its reason and the manual route.
+                if action == "check" && matches!(code, "cancelled" | "invalid_request") {
+                    stages.push(&["installed", "reason"]);
+                }
+                for members in stages {
+                    let mut result =
+                        json!({"operation_id": "r1", "provider": "codex", "action": action});
+                    for &member in members {
+                        match member {
+                            "available_version" => result[member] = json!("1.2.4"),
+                            "update_available" => result[member] = json!(true),
+                            "remedy" => result[member] = json!("use_verified_executable"),
+                            "reason" => {
+                                let reason = "package_managed_installation";
+                                result[member] = json!(reason);
+                                offer_manual_route(&mut result, Provider::Codex, reason);
+                            }
+                            _ => result[member] = artifact.clone(),
+                        }
+                    }
+                    report_error(&mut result, Provider::Codex, &error);
+                    trim_failed(&mut result, error.code);
+                    let frame = json!({"type": "finished", "cli_update": result});
+                    assert!(validator.is_valid(&frame), "{frame}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_request_names_no_action_and_no_reason() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let (_handle, stop) = process::stop_channel();
+    let id = protocol::RunIdentity {
+        run_id: "r1".into(),
+        provider: Provider::Codex,
+    };
+    let result = run(id, None, &stop, Instant::now()).await;
+    assert_eq!(result["error"]["code"], "invalid_request");
+    assert!(result.get("action").is_none() && result["error"].get("reason").is_none());
+    assert!(validator.is_valid(&json!({"type": "finished", "cli_update": result})));
+}

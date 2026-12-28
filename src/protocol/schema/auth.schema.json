@@ -72,6 +72,7 @@
     "bad_frame": "The core sent an invalid authentication frame.",
     "browser_sign_in": "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.",
     "cancelled": "The authentication operation was cancelled.",
+    "claude_browser_sign_in": "Claude Code has no browser sign-in. Use the gui or terminal method.",
     "cli_too_old": "Upgrade Claude Code or select a compatible executable.",
     "core_error": "The core could not complete authentication.",
     "invalid_request": "The authentication request is invalid.",
@@ -301,7 +302,7 @@
                   "$ref": "auth.schema.json#/$defs/error_code"
                 },
                 "message": {
-                  "type": "string"
+                  "$ref": "install-cli.schema.json#/$defs/result/properties/error/properties/message"
                 }
               }
             },

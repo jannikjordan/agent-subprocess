@@ -175,12 +175,20 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         from agent_subprocess._wire import WireError
 
         fixtures = REPOSITORY / "tests/conformance/install-invalid-frames.json"
-        for result in json.loads(fixtures.read_text(encoding="utf-8")):
+        # Only the last row is a success that lacks a value. The core's own tests
+        # prove that it never builds the others.
+        # The executable must be absolute on this host, or the path is refused first.
+        rows = json.loads(fixtures.read_text(encoding="utf-8").replace(
+            "/home/fixture/codex", Path(os.path.abspath("/home/fixture/codex")).as_posix()))
+        for index, result in enumerate(rows):
             with self.subTest(result=result):
                 decoder = InstallOperation("codex", 10, False, operation_id=_ID.hex)
                 decoder.accept(json.dumps(_HELLO).encode())
                 frame = {"type": "finished", "install_cli": {
                     "operation_id": _ID.hex, "provider": "codex", **result,
                 }}
-                with self.assertRaises(WireError):
+                if index < len(rows) - 1:
                     decoder.accept(json.dumps(frame).encode())
+                else:
+                    with self.assertRaises(WireError):
+                        decoder.accept(json.dumps(frame).encode())

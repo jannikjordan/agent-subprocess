@@ -120,6 +120,7 @@ pub(crate) const AUTH_MESSAGE_AUTH_SUPERSEDED: &str = "The Codex account changed
 pub(crate) const AUTH_MESSAGE_BAD_FRAME: &str = "The core sent an invalid authentication frame.";
 pub(crate) const AUTH_MESSAGE_BROWSER_SIGN_IN: &str = "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.";
 pub(crate) const AUTH_MESSAGE_CANCELLED: &str = "The authentication operation was cancelled.";
+pub(crate) const AUTH_MESSAGE_CLAUDE_BROWSER_SIGN_IN: &str = "Claude Code has no browser sign-in. Use the gui or terminal method.";
 pub(crate) const AUTH_MESSAGE_CLI_TOO_OLD: &str = "Upgrade Claude Code or select a compatible executable.";
 pub(crate) const AUTH_MESSAGE_CORE_ERROR: &str = "The core could not complete authentication.";
 pub(crate) const AUTH_MESSAGE_INVALID_REQUEST: &str = "The authentication request is invalid.";
@@ -208,6 +209,12 @@ pub(crate) const NATIVE_WORKER: &str = "The core does not support native_tools. 
 pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security."), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.")];
 #[cfg(test)]
 pub(crate) const AUTH_ERROR_CODES: &[&str] = &["auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"];
+#[cfg(test)]
+pub(crate) const INSTALL_ERROR_CODES: &[&str] = &["invalid_request", "cancelled", "timeout", "core_error", "installer_unavailable", "installer_busy", "installer_download_failed", "installer_execution_failed", "installer_verification_failed", "installer_no_change", "installer_selection_mismatch"];
+#[cfg(test)]
+pub(crate) const INSTALL_REASONS: &[&str] = &["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"];
+#[cfg(test)]
+pub(crate) const UPDATE_ERROR_CODES: &[&str] = &["update_check_failed", "invalid_request", "cancelled", "timeout", "core_error", "cli_missing", "permission_denied", "provider_error", "installer_verification_failed", "installer_selection_mismatch", "installer_busy", "installer_execution_failed", "installer_unavailable"];
 pub(crate) const AUTH_BROWSER_REDIRECTS: &[&str] = &["http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback", "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"];
 pub(crate) const AUTH_BROWSER_PREFIX: &str = "https://auth.openai.com/oauth/authorize?";
 pub(crate) const AUTH_BROWSER_KEY_PUNCTUATION: &str = "_";
