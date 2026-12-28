@@ -11,6 +11,7 @@ from agent_subprocess import (
     SessionNotice, SubAgents, ToolCall, TurnFinished, TurnStarted,
 )
 from agent_subprocess._transport import handshake as _handshake
+from test_operation_discovery import entry
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CONTROL_TIMEOUT_HOOK, claude_control, claude_scenario, codex_completed, codex_notification,
     expected, native,
@@ -433,3 +434,13 @@ class SubAgentViewTest(sessions.NativeSessionCase):
                     if isinstance(event, SessionFinished):
                         break
         self.assertEqual((event.result.status, event.result.error.code), ("failed", "provider_error"))
+
+    def test_feature_status_answers_for_sub_agents_in_chats(self):
+        info = entry("claude", bits=("interactive", "agent_approvals", "provider_turns", "sub_agents"))
+        for selected, names in ((("sub_agents",), ["sub_agents"]), ((), [])):
+            with self.subTest(selected=selected):
+                statuses = info.feature_status(operation="interactive", permissions="user_cli", session="persistent",
+                                               selected=selected)
+                found = [status for status in statuses if status.name == "sub_agents"]
+                self.assertEqual([(status.name, status.available) for status in found],
+                                 [(name, True) for name in names])

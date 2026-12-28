@@ -9,6 +9,7 @@ mod native;
 
 pub(crate) use app::PROFILE as APP_PROFILE;
 
+use crate::rules::sub_agents;
 use super::Status;
 use super::facts::{Candidate, ChatFacts, Facts, RunFacts};
 use crate::providers::Provider;
@@ -208,7 +209,8 @@ fn listed(ask: &Ask, name: &str) -> bool {
 
 /// One registry feature; None where the question does not list it.
 fn feature(ask: &Ask, name: &'static str) -> Option<Status> {
-    if !listed(ask, name) {
+    // A run's `sub_agents` is its native tool, which `tool` answers for.
+    if !listed(ask, name) || (name == sub_agents::FEATURE && !ask.query.chat) {
         return None;
     }
     if let Some(part) = app::part_refusal(name) {
