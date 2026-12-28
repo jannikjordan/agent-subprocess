@@ -40,7 +40,7 @@ def encode_list_providers(
         frame["include_models"] = True
         operation = "run"
     if operation is not None:
-        if operation not in ("run", "interactive", "auth"):
+        if operation not in (*tables.QUERY_OPERATIONS, tables.AUTH_OPERATION):
             raise _bad_request("operation must be run, interactive or auth.")
         frame["operation"] = operation
     if executables is not None and not isinstance(executables, Mapping):

@@ -16,9 +16,10 @@ def _result_lines(common: dict) -> list[str]:
     """What a run or inventory result may say, by reason, provider and usage window."""
     origins = {name: (origin["opt_in"], origin["provider"]) for name, origin in common["x-error-reason-origins"].items()}
     branches = common["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
+    app_tools = ("app_tools", common["x-app-tools-error-provider"])
     reasons = {
-        reason: (*origins.get(reason, ("app_tools", common["x-app-tools-error-provider"])),
-                 branch["properties"]["code"]["const"])
+        reason: (*origins.get(reason, app_tools), branch["properties"]["code"]["const"],
+                 "configured-run" if reason in origins else app_tools[0])
         for branch in branches for reason in branch["properties"]["reason"]["enum"]
     }
     window = common["$defs"]["guard_reading"]
@@ -26,14 +27,23 @@ def _result_lines(common: dict) -> list[str]:
                "weekly": window["else"]["properties"]["window_minutes"]["const"]}
     cutoff = common["x-turn-cutoff"]
     return [
-        "# (opt-in field, provider, code) of each run error that carries a reason alone.",
+        "# (opt-in field, provider, code, label) of each run error that carries a reason alone.",
         f"ERROR_REASON_ORIGINS = {reasons!r}",
         f"TURN_CUTOFF = {(cutoff['code'], cutoff['provider'])!r}",
         f"USAGE_WINDOW_MINUTES = {minutes!r}",
         "# Sign-in reasons of an inventory entry that are public error codes.",
         f"PUBLIC_AUTH_REASONS = {tuple(common['x-public-auth-reasons'])!r}",
         f"IMAGE_CLEANUP_MESSAGE = {common['x-image-cleanup-message']!r}",
+        "# Facts of the frames that the SDK only passes on (x-sdk-facts).",
+        *(f"{name} = {_literal(value)!r}" for name, value in common["x-sdk-facts"].items()),
     ]
+
+
+def _literal(value: object) -> object:
+    """A JSON value with its lists as tuples."""
+    if isinstance(value, list):
+        return tuple(map(_literal, value))
+    return {key: _literal(item) for key, item in value.items()} if isinstance(value, dict) else value
 
 
 def wrap(line: str, width: int = 100) -> list[str]:

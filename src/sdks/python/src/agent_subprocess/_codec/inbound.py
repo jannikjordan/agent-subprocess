@@ -140,29 +140,29 @@ class InboundFrames:
             busy = error["code"] == "session_busy" and self._controls is not None  # which claims the CLI's ID
             self._solicited(None if busy else _protocol_tables.OPT_IN_ERROR_CODES.get(error["code"]))
             # Tool details of a quota failure exist only for the image limit.
-            if error["code"] == "quota_exceeded" and error.keys() & {"reason", "tool", "remedy", "resets_at"}:
-                self._solicited("artifact_dir")
+            opt_in, quota, tool = _protocol_tables.QUOTA_TOOL_ERROR
+            if error["code"] == quota and error.keys() & {"reason", "tool", "remedy", "resets_at"}:
+                self._solicited(opt_in)
             if "resets_at" in error and (
-                "artifact_dir" not in self._opt_ins or error["code"] != "quota_exceeded"
-                or error.get("tool") != "image_generation"
+                opt_in not in self._opt_ins or error["code"] != quota or error.get("tool") != tool
             ):
                 raise _bad_frame("The core sent an unsolicited reset time.")
             details = error.keys() & {"reason", "tool", "remedy"}
-            if error["code"] == "limit_unsupported":
-                if not {"max_turns", "max_used_percent"} & self._opt_ins:
+            limit_code, limits, remedy_only = _protocol_tables.LIMIT_REFUSAL
+            if error["code"] == limit_code:
+                if not self._opt_ins & set(limits):
                     raise _bad_frame("The core sent an unsolicited limit refusal.")
-                if details != {"remedy"}:
+                if details != set(remedy_only):
                     raise _bad_frame("The core sent an invalid turn-limit remedy.")
                 return
             if details == {"reason"}:
                 origin = _protocol_tables.ERROR_REASON_ORIGINS.get(error["reason"])
                 if origin is None:
                     raise _bad_frame("The core sent an invalid configured-run error reason.")
-                opt_in, provider, code = origin
+                opt_in, provider, code, label = origin
                 self._solicited(opt_in)
                 if self._run is None or self._run[1] != provider or error["code"] != code:
-                    kind = "app_tools" if opt_in == "app_tools" else "configured-run"
-                    raise _bad_frame(f"The core sent an invalid {kind} error reason.")
+                    raise _bad_frame(f"The core sent an invalid {label} error reason.")
             elif details:
                 if "artifact_dir" not in self._opt_ins:
                     self._solicited("native_tools")
@@ -176,7 +176,8 @@ class InboundFrames:
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
         self._solicited(_protocol_tables.OPT_IN_EVENT_KINDS.get(frame["kind"]))
-        if frame["kind"] == "answer_delta" and "workspace_trusted" in self._opt_ins and "answer_deltas" not in self._opt_ins:
+        needed = _protocol_tables.CONFIGURED_EVENT_KINDS.get(frame["kind"])
+        if needed and "workspace_trusted" in self._opt_ins and needed not in self._opt_ins:
             raise _bad_frame("The core sent configured deltas the request did not opt into.")
         for name in frame.keys() & _protocol_tables.OPT_IN_EVENT_MEMBERS.keys():
             self._solicited(_protocol_tables.OPT_IN_EVENT_MEMBERS[name])
@@ -245,10 +246,11 @@ class InboundFrames:
         code = (result["error"] or {}).get("code")
         over = any(item.used_percent > self._thresholds[item.kind] for item in readings)
         missing = len(readings) != len(self._thresholds)
-        if over != (code == "usage_headroom") or (
-            code == "usage_unavailable" and not missing
-        ) or (code is None and missing and self._on_unavailable == "refuse") or (
-            readings and code in ("usage_probe_failed", "limit_unsupported", "unsupported_input")
+        guard = _protocol_tables.USAGE_GUARD
+        if over != (code == guard["over"]) or (
+            code == guard["missing"] and not missing
+        ) or (code is None and missing and self._on_unavailable == guard["refuse"]) or (
+            readings and code in guard["never"]
         ):
             raise _bad_frame("The core sent a result that contradicts the usage guard.")
         return readings
@@ -265,11 +267,11 @@ class InboundFrames:
             for name in result.keys() & _protocol_tables.OPT_IN_RESULT_FIELDS.keys():
                 self._solicited(_protocol_tables.OPT_IN_RESULT_FIELDS[name])
             self._solicited_error(result["error"])
-            expects_output = "output_schema" in self._opt_ins and result["status"] == "succeeded"
-            if expects_output != ("structured_output" in result):
+            fields = _protocol_tables.OPT_IN_RESULT_FIELDS
+            succeeded = result["status"] == "succeeded"
+            if (succeeded and fields["structured_output"] in self._opt_ins) != ("structured_output" in result):
                 raise _bad_frame("The core sent a result with an invalid structured output presence.")
-            expects_artifacts = "artifact_dir" in self._opt_ins and result["status"] == "succeeded"
-            if expects_artifacts != ("artifacts" in result):
+            if (succeeded and fields["artifacts"] in self._opt_ins) != ("artifacts" in result):
                 raise _bad_frame("The core sent a result with an invalid artifact presence.")
             finished = Finished(
                 _run_result(result, *self._run, self._usage_readings(result)), frame.get("truncated") is True, self._opt_ins

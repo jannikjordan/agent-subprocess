@@ -110,14 +110,10 @@ def read_chat(request: SessionRequest) -> Settings:
     kept: dict = {}
     for name in _tables.CHECK_CHAT_SETTINGS:
         value = getattr(request, name)
-        if name == "env_passthrough":
-            value = _as_tuple(value)
-        if name == "sub_agents":
-            # Left out while unset, so that an older core still answers.
-            if value is not None:
-                selection[name], kept[name] = _sub_agents(value)
-        else:
-            selection[name], kept[name] = encode(value)
+        shape = _tables.SETTING_SHAPES.get(name)
+        # Limits are left out while unset, so that an older core still answers.
+        if shape != "limits" or value is not None:
+            selection[name], kept[name] = _SHAPES.get(shape, encode)(value)
     return Settings(selection, SessionRequest(**kept))
 
 
@@ -270,5 +266,7 @@ def _payload(kind: type):
     return marker
 
 
+# How a setting that is not written as it stands is read.
+_SHAPES = {"names": lambda value: encode(_as_tuple(value)), "limits": _sub_agents}
 # The settings whose contents only the request frame carries.
 _PAYLOADS = {"prompt": _prompt, "output_schema": _payload(Mapping), "reports": _payload(ReportSpec)}

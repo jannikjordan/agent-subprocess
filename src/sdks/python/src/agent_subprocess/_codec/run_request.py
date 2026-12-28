@@ -51,7 +51,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["max_used_percent"] = {key: float(value) for key, value in request.max_used_percent.items()}
         fields["on_unavailable"] = request.on_unavailable
     try:
-        if request.permissions == "app_tools":
+        if request.permissions == _protocol_tables.APP_TOOLS_PERMISSION:
             fields["app_tools"] = app_tools_fields(request.app_tools)
             if request.system_prompt is not None:
                 fields["system_prompt"] = request.system_prompt
@@ -65,7 +65,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["native_tools"] = list(tools)
     if request.artifact_dir is not None:
         fields["artifact_dir"] = _path_text(request.artifact_dir, "artifact directory")
-    if request.permissions == "user_cli":
+    if request.permissions == _protocol_tables.CONFIGURED_PERMISSION:
         fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
         if request.approval_policy not in _protocol_tables.APPROVAL_POLICY["values"]:
@@ -131,8 +131,9 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
     features = frozenset(opt_ins) - {"policy_decision"}  # required of every core
-    if "servers" in opt_ins.get("app_tools", {}):
-        features |= {APP_TOOLS_MULTI_SERVER}
+    for field, member, feature in _protocol_tables.NESTED_OPT_IN_FEATURES:
+        if member in opt_ins.get(field, {}):
+            features |= {feature}
     return line, features
 
 

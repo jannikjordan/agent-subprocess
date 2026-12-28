@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from pathlib import Path
 
+from .. import _protocol_tables as tables
 from .._auth import AuthEvent, AuthOperation
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import _PROVIDERS
@@ -186,7 +187,7 @@ class InventoryOperation:
                                      status_answers=True)
 
     def inbound(self) -> InboundFrames:
-        features = {"auth"} if self.operation == "auth" else set()
+        features = {tables.AUTH_OPERATION} & {self.operation}
         if self.include_models:
             features.add("model_catalog")
         return InboundFrames(opt_ins=frozenset(features))

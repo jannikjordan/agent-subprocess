@@ -61,7 +61,7 @@ def encode_open_session(
         "cwd": _working_directory(request.cwd),
         "permissions": request.permissions,
     }
-    app_only = request.permissions == "app_tools"
+    app_only = request.permissions == tables.APP_TOOLS_PERMISSION
     if app_only:
         servers = app_tools_fields(request.app_tools)
         del servers["native_tools"]  # a chat offers app tools only
