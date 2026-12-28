@@ -967,9 +967,13 @@ class RunTest(unittest.TestCase):
         run = self.create()
         with run.launch(self.path, self.env) as launch:
             provider = launch.start([str(self.path / "missing-provider")], self.path)
-            ready, _, _ = select.select([provider.stdout, provider.stderr], [], [], 10)
-            self.assertEqual(len(ready), 2)
-            self.assertEqual((provider.stdout.read(), provider.stderr.read()), (b"", b""))
+            pending, deadline = [provider.stdout, provider.stderr], time.monotonic() + 10
+            while pending:
+                ready, _, _ = select.select(pending, [], [], max(0, deadline - time.monotonic()))
+                self.assertTrue(ready, "an output did not end")
+                for stream in ready:
+                    self.assertEqual(os.read(stream.fileno(), 1), b"")
+                    pending.remove(stream)
             self.assertEqual(provider.wait(timeout=10), 127)
 
     def test_close_diagnostic_passes_the_opt_in_to_the_core(self):

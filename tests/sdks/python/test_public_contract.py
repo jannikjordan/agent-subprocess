@@ -12,12 +12,14 @@ import json
 import math
 import pickle
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
+import _scenarios
 from _binaries import fake_cli, fake_core
 from _process_fixture import RELEASE_BOUND
 from _repository import host_os
@@ -596,6 +598,41 @@ class PickledClientTest(unittest.TestCase):
                 b"X\x05\x00\x00\x00_coreq\x05cagent_subprocess._core\n_BundledCore\nq\x06K\x01\x85q\x07Rq\x08ub.")
         # The default core, whatever CORE_PATH the environment of this test sets.
         self.assertEqual(vars(pickle.loads(data)), {"_executables": {}, "_core": _BundledCore.DEFAULT})
+
+
+class CaseFolderTest(unittest.TestCase):
+    """The removal of a case folder that Windows still holds."""
+
+    def remove(self, windows: bool, locked: int) -> int:
+        """Remove a folder whose first `locked` removals are refused; return the attempts."""
+        real = tempfile.TemporaryDirectory.cleanup
+        attempts = []
+
+        def cleanup(folder):
+            attempts.append(folder)
+            if len(attempts) <= locked:
+                raise PermissionError(32, "in use")
+            real(folder)
+
+        folder = workspace_directory()
+        self.addCleanup(real, folder)
+        with (
+            patch.object(_scenarios, "WINDOWS", windows),
+            patch.object(_scenarios, "REMOVAL_SECONDS", 0.3),
+            patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup),
+        ):
+            folder.cleanup()
+        self.assertFalse(Path(folder.name).exists())
+        return len(attempts)
+
+    def test_windows_retries_a_short_lock_and_fails_a_lasting_one(self):
+        self.assertEqual(self.remove(True, 2), 3)
+        with self.assertRaises(PermissionError):
+            self.remove(True, 1000)
+
+    def test_other_systems_do_not_retry(self):
+        with self.assertRaises(PermissionError):
+            self.remove(False, 1)
 
 
 if __name__ == "__main__":
