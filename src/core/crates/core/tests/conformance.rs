@@ -60,6 +60,15 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 mod exact_json;
 
+#[path = "../src/base/limits.rs"]
+#[allow(dead_code)]
+mod limits;
+
+/// The parser reads its limits from the crate's `base`.
+mod base {
+    pub(crate) use super::limits;
+}
+
 /// Left by an unusable PATH entry if a shell ever runs it.
 const SHELL_RAN: &str = "shell-ran";
 
