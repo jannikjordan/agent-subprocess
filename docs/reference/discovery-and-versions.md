@@ -57,9 +57,9 @@ The Corduno reference app has separate runtime evidence for older versions.
 ## Model catalog
 
 - Run inventory can ask the installed CLIs for their picker entries without a prompt.
-- Codex reports its picker ID and native launch selector separately.
-- Claude reports the CLI's resolved ID when supplied and the CLI's own selector
-  separately.
+- The core names each entry from the shape of its ID. No model table or version is
+  built in. [Entry rules](../protocol/inventory.md#model-catalog-extensions)
+- Claude entries use the CLI's resolved ID when it supplies one, else its selector.
 - The current catalog replies omit numeric context windows.
 
 - Observed on macOS, Codex CLI `0.179.0` returned nine visible entries through App

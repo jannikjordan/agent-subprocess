@@ -10,7 +10,7 @@ Read the catalog from the installed CLI.
 providers = await client.list_providers(operation="run", include_models=True)
 for info in providers:
     for model in info.models or ():
-        print(model.id, model.display_name, model.effort_levels)
+        print(model.id, model.display_name, model.family, model.is_latest)
 ```
 
 Omitting `operation` selects run inventory when `include_models=True`.
@@ -18,11 +18,20 @@ Auth and interactive inventory ignore the flag.
 
 | Field | Meaning |
 | --- | --- |
-| `ModelInfo.id` | Model ID |
-| `model` | Native launch selector |
-| `display_name` | Display name |
+| `ModelInfo.id` | Launches this model |
+| `display_name` | Name for people, e.g. `GPT-<version> Sol` or `Claude Opus <version>` |
+| `family` | Short name such as `sol` or `opus`. `None` for an ID of another shape |
+| `is_latest` | The `family` name selects this model |
+| `is_default` | The CLI's own default |
 | `effort_levels` | CLI-reported effort levels |
 | `context_window` | `None` if CLI omits it |
+
+- Launch with `id`, or with `family` for the latest one. A Codex family name works in
+  [configured runs](#codex-family-selection) only.
+- Each model is listed once, in the CLI's order. A variant such as `[1m]` has its own ID.
+- Claude's `default` entry is not listed; `is_default` marks the model it stands for.
+- Older Claude CLIs do not say which model that is, so no model is marked. Omitting
+  `model` still takes the CLI's default.
 
 | Inventory state | Meaning |
 | --- | --- |
@@ -58,3 +67,15 @@ These failures return a typed `RunResult.error` before sending the prompt:
 | `resolved_model`, literal Codex or Claude name (e.g. `haiku`) | Supplied selector |
 | `resolved_model`, omitted or unresolved | `None` |
 | `actual_model` | Provider-observed model, when available |
+
+## Upgrade from 0.18
+
+`ModelInfo.model` and `ModelInfo.aliases` are gone.
+
+| Before | After |
+| --- | --- |
+| `entry.model` | `entry.id` |
+| `name in entry.aliases` | `entry.family == name and entry.is_latest` |
+| `"default" in entry.aliases` | `entry.is_default` |
+| Claude entry `Default (recommended)` | The entry with `is_default` set |
+| Display name as the CLI wrote it | Built from the ID, such as `Claude Opus <version>` |

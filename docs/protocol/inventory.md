@@ -10,7 +10,30 @@ Discover providers, read their model catalogs and request CLI installation.
 - Auth and interactive inventory ignore the flag.
 - Each provider entry in a requested inventory carries either `models` (possibly empty)
   or `model_catalog_error`.
-- Model entries include both picker `id` and launch selector `model`.
+- A core advertising `model_names` accepts `model_names: true` beside `include_models`.
+  The core never sends the members of this shape without it.
+
+| Request | Members of a model entry |
+| --- | --- |
+| `model_names: true` | `id`, `display_name`, `effort_levels`, `context_window`, `family`, `is_latest`, `is_default` |
+| Without it, kept for SDKs up to 0.18 | `id`, `model`, `display_name`, `effort_levels`, `context_window`, `aliases` |
+
+With `model_names`:
+
+- `id` launches the model and each ID is listed once, in the CLI's order. For Codex
+  it is the row's `model`.
+- `family` comes from the shape of the ID after `gpt-` or `claude-`:
+  - One lower-case word is the family.
+  - Numbers of one or two digits are the version.
+  - Eight digits are a date.
+  - Any other ID has a null `family` and keeps the CLI's own name.
+- `is_latest` marks the model that the family name selects.
+- `is_default` marks the CLI's default. A hidden Codex default marks nothing.
+- Claude's `default` row is not listed. Its resolved ID marks that model, and lists
+  it where no other row does. Without a resolved ID no model is marked.
+
+Without `model_names` every row is listed as the CLI sent it, Claude's `default` row
+included.
 
 - A Codex `run` may carry `"model_literal": false` beside `model`; the core then reads a lower-case word as a family. Without the member, and with `true`, `model` is an ID.
 - A core advertising `codex_model_aliases` accepts a Codex run with `"model_selector": {"family": "luna"}` in place of `model`.
