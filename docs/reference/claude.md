@@ -48,8 +48,9 @@ Claude reads such text as a command.
   native session and sends a second `SessionState` with the new
   `native_session_id`. Save that ID to resume the chat.
 - Nothing of the old session counts after it: its approval cards end, its
-  sub-agents can no longer ask, and a turn Claude started itself ends as
-  `interrupted`.
+  open tool calls end as `failed`, its sub-agents can no longer ask, and a turn
+  Claude started itself ends as `interrupted`.
+- Nothing of the new session shows before it is attested and claimed.
 - The chat follows a new ID only when Claude names your `/clear` message in its
   reset. Any other change of ID ends the chat.
 - The new ID is claimed before the old one is released. If another writer holds
