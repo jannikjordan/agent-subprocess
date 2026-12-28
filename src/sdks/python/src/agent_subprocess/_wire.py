@@ -1401,15 +1401,9 @@ _ROW_NAMES = (
     *(feature["name"] for feature in _protocol_tables.RUN_FEATURES),
     *_protocol_tables.NATIVE_TOOL_RULES["tools"],
 )
-# The values of each member of an answer's key, beside null:
-# (operation, permissions, session, resume, approval_mode).
-_KEY_VALUES = (
-    ("run", "interactive", "auth"),
-    (*_protocol_tables.RUN_LABELS["permissions"], "app_tools"),
-    ("ephemeral", "persistent"),
-    (False, True),
-    tuple(_protocol_tables.APPROVAL_MODES),
-)
+# The values of each member of an answer's key, beside null: (operation, permissions, session, resume, approval_mode).
+_KEY_VALUES = (("run", "interactive", "auth"), (*_protocol_tables.RUN_LABELS["permissions"], "app_tools"),
+               ("ephemeral", "persistent"), (False, True), tuple(_protocol_tables.APPROVAL_MODES))
 _STATUS_ROW = {
     "name": Field(_one_of(*_ROW_NAMES)),
     "available": Field(_is_bool),
@@ -1436,19 +1430,10 @@ def _status_rows(rows: list[FeatureStatus]) -> tuple[FeatureStatus, ...]:
 
 
 def _array(value: object, length: int | None = None) -> list:
-    """An array of a status answer, of `length` items where its shape fixes them.
-    Nothing else iterates like one: not an object, not text."""
+    """`value` if it is a JSON array, of `length` items where given; an object or text never passes."""
     if type(value) is not list or length is not None and len(value) != length:
         raise ValueError
     return value
-
-
-def _status_key(key: object) -> tuple:
-    """The question of an answer. The types are exact, so 0 never stands for False."""
-    if any(value is not None and (type(value) is not type(known[0]) or value not in known)
-           for value, known in zip(_array(key, len(_KEY_VALUES)), _KEY_VALUES)):
-        raise ValueError
-    return tuple(key)
 
 
 def _status_answers(value: Any) -> dict:
@@ -1463,7 +1448,11 @@ def _status_answers(value: Any) -> dict:
         found = {}
         for query in _array(value["queries"]):
             written, numbers = _array(query, 2)
-            key = _status_key(written)
+            # The types are exact, so 0 never stands for False.
+            if any(item is not None and (type(item) is not type(known[0]) or item not in known)
+                   for item, known in zip(_array(written, len(_KEY_VALUES)), _KEY_VALUES)):
+                raise ValueError
+            key = tuple(written)
             if key in found or any(
                     type(number) is not int or not 0 <= number < len(rows) for number in _array(numbers)):
                 raise ValueError
@@ -1474,9 +1463,8 @@ def _status_answers(value: Any) -> dict:
 
 
 def _json_number(number: Decimal) -> int | float:
-    """A decoded number as JSON writes it. A whole one stays whole: any written as
-    an integer, and one written another way up to the largest a field allows, so
-    that a huge exponent never builds a giant number."""
+    """A decoded number as JSON writes it: a whole one stays whole. Written another way than
+    as an integer, up to MAX_COUNT only, so a huge exponent builds no giant number."""
     whole = number.as_tuple().exponent == 0 or _whole(-MAX_COUNT)(number)
     return int(number) if whole else float(number)
 
