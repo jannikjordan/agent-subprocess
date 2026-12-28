@@ -8,6 +8,7 @@ CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
 AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
 AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
     "terminal_sign_in"})
+INVENTORY_OPERATIONS = frozenset({"auth", "interactive", "run"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})
 TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
 TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
@@ -78,6 +79,8 @@ SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
 AGENT_STATES = frozenset({"completed", "failed", "running", "stopped"})
+PROTECTED_KINDS = frozenset({"agent_update", "agents_finished", "command_result", "session",
+    "turn_finished"})
 APPROVAL_DECISIONS = {
     "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
     "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
@@ -119,6 +122,10 @@ EVENT_WINDOW_BYTES = 34603008
 RECEIPT_BYTES = 2048
 RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
+BUFFERED_EVENTS = 128
+BUFFERED_USAGE_EVENTS = 128
+WATCHDOG_SECONDS = 30
+SESSION_HANDSHAKE_SECONDS = 120
 CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
 CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt", "sub_agents",)
 REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)

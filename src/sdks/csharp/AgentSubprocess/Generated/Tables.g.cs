@@ -123,6 +123,14 @@ internal static class AuthFeatures
     public static readonly IReadOnlyList<string> All = [AuthStatus, BrowserSignIn, DeviceSignIn, TerminalSignIn, SignOut];
 }
 
+internal static class InventoryOperations
+{
+    public const string Run = "run";
+    public const string Interactive = "interactive";
+    public const string Auth = "auth";
+    public static readonly IReadOnlyList<string> All = [Run, Interactive, Auth];
+}
+
 internal static class TrustStored
 {
     public const string Absent = "absent";

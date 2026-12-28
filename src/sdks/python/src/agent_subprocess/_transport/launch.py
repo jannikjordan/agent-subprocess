@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 
+from .. import _protocol_tables as tables
 from .._codec.errors import WireError
 from .._codec.outbound import _deadline
 from .._operations.requests import RunOperation, SessionOperation, asks
@@ -14,7 +15,7 @@ from .core_process import _CorePipe, _CoreProcess
 from .spawn import _close_resource
 from .startup import _StartupEnded
 
-_SESSION_HANDSHAKE_SECONDS = 120.0
+_SESSION_HANDSHAKE_SECONDS = float(tables.SESSION_HANDSHAKE_SECONDS)
 
 
 _LOG = logging.getLogger("agent_subprocess")

@@ -157,7 +157,7 @@ class Handshake:
             for consent in (AGENT_APPROVALS_FEATURE, PROVIDER_TURNS_FEATURE):
                 if consent in hello.features:
                     selected = selected[:-2] + f',"{consent}":true}}\n'.encode()
-            if len(selected) > 8 * 1024 * 1024:
+            if len(selected) > MAX_OUTBOUND_FRAME_BYTES:
                 self.session_failed(WireError("invalid_request", "The session request is too large."))
                 return
             self._request = selected
