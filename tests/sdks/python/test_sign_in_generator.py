@@ -20,7 +20,7 @@ EXTRA = {"required": ["sample"]}
 CONSTRAINTS = {
     "allOf": {"allOf": [EXTRA]},
     "variant": {"allOf": [{"if": {"properties": {"kind": {"const": "started"}}},
-                           "then": {"properties": {"data": {"$ref": "#/oneOf/0/properties/data"}}}}]},
+                           "then": {"properties": {"data": {"$ref": "common.schema.json#/$defs/wire_id"}}}}]},
     "anyOf": {"anyOf": [EXTRA]},
     "oneOf": {"oneOf": [EXTRA]},
     "not": {"not": EXTRA},
@@ -28,6 +28,7 @@ CONSTRAINTS = {
     "dependentRequired": {"dependentRequired": {"sample": ["other"]}},
     "dependentSchemas": {"dependentSchemas": {"sample": {"required": ["other"]}}},
     "required": {"required": ["sample"]},
+    "required type": {"required": ["type"]},
 }
 
 
@@ -42,6 +43,19 @@ def changed(stem: str, path: tuple, keywords: dict):
     return patch.object(generator, "load", lambda name, load=generator.load: schema if name == stem else load(name))
 
 
+def objects(node: object, path: tuple = ()):
+    """The path of every object schema that describes a member, at any depth."""
+    if isinstance(node, dict):
+        if path[-2:-1] == ("properties",) or path[-2:-1] == ("anyOf",):
+            if node.get("type") == "object":
+                yield path
+        for key, value in node.items():
+            yield from objects(value, (*path, key))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from objects(value, (*path, index))
+
+
 def description() -> str:
     return repr(generator.describe_frames())
 
@@ -51,8 +65,16 @@ class SignInGeneratorTest(unittest.TestCase):
         original = description()
         events = generator.load("auth-event")["oneOf"]
         places = [("auth-event", ())] + [("auth-event", ("oneOf", index)) for index in range(len(events))]
+        result = ("$defs", "result")
+        places += [("auth", result)]
+        places += [("auth", (*result, *path)) for path in objects(generator.load("auth")["$defs"]["result"])]
+        places += [("auth-event", path) for path in objects(generator.load("auth-event"))]
+        # The root and its branches, `data` at the root and in each branch, the result, its error
+        # and the error that a condition of the result asks for.
+        self.assertEqual(len(places), 1 + len(events) + 1 + len(events) + 3)
         cases = [(stem, path, name) for stem, path in places for name in CONSTRAINTS
-                 if not (name == "oneOf" and not path)]  # the root's `oneOf` is the branches
+                 # The event's root has its branches as `oneOf`, and requires `type` already.
+                 if not (name in ("oneOf", "required type") and (stem, path) == ("auth-event", ()))]
         cases += [("finished", ("oneOf", index), "not")
                   for index, branch in enumerate(generator.load("finished")["oneOf"])
                   if branch.get("additionalProperties") is False]

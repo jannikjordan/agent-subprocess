@@ -43,7 +43,7 @@ def finished(walker: Walker) -> dict[str, Table]:
     check_forbidden(branches)
     tables = {}
     for name, branch in branches.items():
-        declared(branch)
+        declared(branch, read=("type",))  # the dispatch picks the branch by it
         if "x-table" not in branch:
             raise ValueError(f"finished has an operation without x-table: {name}")
         # The inventory's entries have their own table, so the walker passes them over.

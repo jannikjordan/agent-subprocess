@@ -52,9 +52,10 @@ def _narrower(first: object, then: object) -> object:
     raise ValueError(f"the tables do not join the types {first} and {then}")
 
 
-def declared(node: dict) -> dict:
-    """`node`, refused where it requires a member it does not declare: no table would hold it."""
-    unknown = set(node.get("required", ())) - node.get("properties", {}).keys() - {"type"}  # the dispatch reads it
+def declared(node: dict, read: tuple = ()) -> dict:
+    """`node`, refused where it requires a member it does not declare: no table would hold it.
+    `read` names the members that the caller reads itself."""
+    unknown = set(node.get("required", ())) - node.get("properties", {}).keys() - set(read)
     if unknown:
         raise ValueError(f"no table holds the required member {', '.join(sorted(unknown))}: {node}")
     return node
