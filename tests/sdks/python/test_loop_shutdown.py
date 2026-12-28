@@ -218,8 +218,7 @@ class LoopShutdownTest(unittest.TestCase):
         Nothing calls back into the closed loop, nothing logs, no handle is
         left open, and the operation's state is gone while the core runs.
         """
-        gc.collect()
-        self.assertIsNone(transport(), "the core kept the transport and its result alive")
+        self.assert_collected(transport)
         self.assertIsNone(process.returncode, "the SDK ended the core")
         self.assertTrue(all(_closed(process.pipe(fd)) for fd in (0, 1, 2)), "a pipe stayed open")
         with warnings.catch_warnings(record=True) as caught, self.assertNoLogs(level=logging.DEBUG):
@@ -229,6 +228,22 @@ class LoopShutdownTest(unittest.TestCase):
             gc.collect()
         self.assertEqual([str(warning.message) for warning in caught], [])
         self.assertEqual(late_calls, [], "a callback targeted the closed loop")
+
+    def assert_collected(self, transport) -> None:
+        """Nothing keeps the transport once the core's owner thread let go of it.
+
+        That thread holds it for a moment after the loop closed: while it
+        queues `_kill_failed`, and at each look for a closed loop, when it
+        releases the lifecycle. The bound ends before the core's own, so a
+        transport kept for as long as the core runs still fails.
+        """
+        give_up = time.monotonic() + READY_BOUND
+        while True:
+            gc.collect()
+            if transport() is None:
+                return
+            self.assertLess(time.monotonic(), give_up, "the core kept the transport and its result alive")
+            time.sleep(0.01)
 
     @unittest.skipIf(os.name == "nt", "Windows kills the core at expiry")
     def test_shutdown_after_expiry_leaves_a_live_core_to_its_owner_and_drops_the_operation(self):
