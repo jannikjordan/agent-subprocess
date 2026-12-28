@@ -1,27 +1,13 @@
 """Types and wire codec for checking and running the official CLI updates."""
 
-import re
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from . import _protocol_tables as tables
-from ._install import (
-    _REMEDIES, InstalledCli, _text, accept_operation, artifact_field, decode_artifact, error_field,
-    known_setup,
-)
+from . import _protocol_frames as frames
+from ._install import InstalledCli, accept_operation, decode_artifact, known_setup
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
-from ._wire import (
-    Field, Finished, _FORBIDDEN, _HELLO, _bad_frame, _encode, _is_bool, _is_object, _one_of, _provider,
-)
-
-_CODES = (
-    "invalid_request", "cancelled", "timeout", "core_error", "cli_missing", "permission_denied",
-    "provider_error", "installer_busy", "installer_unavailable", "installer_execution_failed",
-    "installer_verification_failed", "installer_selection_mismatch", "update_check_failed",
-)
-_VERSION = re.compile(r"(?=.{1,32}\Z)[0-9]+\.[0-9]+\.[0-9]+")
-
+from ._wire import Finished, _bad_frame, _encode, _provider
 
 @dataclass(frozen=True, slots=True)
 class CliUpdateCheck:
@@ -55,31 +41,7 @@ class CliUpdateResult:
     error: RunError | None = None
 
 
-def _member(check):
-    return Field(check, required=False, unique=True)
-
-
-_RESULT = {
-    "operation_id": Field(_text, unique=True),
-    "provider": Field(_one_of(*tables.INSTALL_SOURCES), unique=True),
-    "action": _member(_one_of("check", "update")),
-    "outcome": Field(_one_of("checked", "updated", "unchanged", "error"), unique=True),
-    "installed": artifact_field(),
-    "before": artifact_field(),
-    "after": artifact_field(),
-    "selected": artifact_field(),
-    "available_version": _member(lambda value: _text(value) and _VERSION.fullmatch(value) is not None),
-    "update_available": _member(_is_bool),
-    "reason": _member(_one_of("update_channel_unknown", "package_managed_installation")),
-    "remedy": _member(_one_of(*_REMEDIES)),
-    "setup_url": _member(_text),
-    "error": error_field(_CODES),
-}
-_FRAMES = {"hello": _HELLO, "finished": {
-    "cli_update": Field(_is_object, inner=_RESULT, unique=True),
-    "result": _FORBIDDEN, "providers": _FORBIDDEN, "session": _FORBIDDEN, "auth": _FORBIDDEN,
-    "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
-}}
+_FRAMES = {"hello": frames.HELLO, "finished": frames.UPDATE_FINISHED}
 
 
 @dataclass(slots=True)

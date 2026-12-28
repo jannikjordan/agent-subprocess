@@ -109,9 +109,9 @@ class CoreTextTests(TestCase):
         self.assertEqual(named(definitions["availability"]["properties"]["source"]), sources)
         self.assertEqual(named(definitions["setup_url"]),
                          {setup for _, setup in tables.INSTALL_SOURCES.values()})
-        self.assertEqual(set(_install._REASONS), set(definitions["reason"]["enum"]))
+        self.assertEqual(set(tables.INSTALL_REASONS), set(definitions["reason"]["enum"]))
         error = definitions["result"]["properties"]["error"]["properties"]
-        self.assertEqual(set(_install._CODES), set(error["code"]["enum"]))
+        self.assertEqual(set(tables.INSTALL_CODES), set(error["code"]["enum"]))
 
     def test_trust_requests_are_sent_and_the_core_words_the_refusal(self):
         # Each case also breaks a later rule, so the order shows too. The type
