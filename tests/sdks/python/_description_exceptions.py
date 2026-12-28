@@ -77,7 +77,8 @@ def _all(reason: str, kind: str, paths: str, changed, good, error: str | None = 
 
 EXCEPTIONS = [
     *[Allowed("x-integer token: written as an integer", kind, path, _written_as_float, lambda value, _: int(value))
-      for kind, path in (("hello", "protocol"), ("commands_done", "last_sequence"), ("commands_done", "ordinary_count"))],
+      for kind, path in (("hello", "protocol"), ("auth_event", "sequence"), ("commands_done", "last_sequence"),
+                         ("commands_done", "ordinary_count"))],
     *_all("x-check: an absolute path without control characters", "finished",
           "cli_update.installed.executable cli_update.before.executable cli_update.after.executable "
           "cli_update.selected.executable install_cli.destination.executable install_cli.selected.executable "

@@ -8,7 +8,7 @@ from dataclasses import replace
 import feature_tables
 import host_tables
 
-from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Table, Variants
+from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload, Rule, Table, Variants
 
 
 def wrap(line: str, width: int = 100) -> list[str]:
@@ -31,8 +31,6 @@ def sdk_lines(load) -> list[str]:
     lines.append(f"PERMISSIONS = {tuple(query['properties']['permissions']['enum'])!r}")
     lines.append(f"QUERY_OPERATIONS = {tuple(query['properties']['operation']['enum'])!r}")
     lines.append(f"QUERY_SESSIONS = {tuple(v for v in query['properties']['session']['enum'] if v is not None)!r}")
-    message = load("install-cli")["$defs"]["result"]["properties"]["error"]["properties"]["message"]
-    lines.append(f"AUTH_MESSAGE_LENGTH = {(message['minLength'], message['maxLength'])!r}")
     lines.append(f"MAX_COUNT = {load('common')['$defs']['usage_count']['maximum']}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     return lines
@@ -212,11 +210,34 @@ def table_source(table: object) -> Tree:
     return inner_source(table)
 
 
+# The rules of `model.Rule` that the SDK applies to sign-in frames, as `_codec/fields.py` spells them.
+RULE_KINDS = ("all", "one", "not", "if", "member", "in", "is")
+
+
+def rule_source(rule: Rule):
+    """The source of one rule across members; fails for a kind the SDK has no function for."""
+    if rule.kind not in RULE_KINDS:
+        raise ValueError(f"the Python SDK has no function for this rule: {rule.kind}")
+    return call(f"_{rule.kind}", *(rule_source(value) if isinstance(value, Rule) else repr(value)
+                                   for value in rule.args))
+
+
+def auth_rules(tables: dict) -> list[str]:
+    """The rules across the members of a sign-in event and result. The other frames' rules are
+    checked in the codec."""
+    event, finished = tables.get("AUTH_EVENT"), tables.get("AUTH_FINISHED")
+    if event is None or finished is None:
+        raise ValueError("the schemas name no sign-in event or result table")
+    rules = {"AUTH_EVENT_RULE": event.rules, "AUTH_RESULT_RULE": finished.members["auth"].inner.rules}
+    return [f"{name} = {rule_source(Rule('all', found)).render('', f'{name} = ')}" for name, found in rules.items()]
+
+
 def render_frames(tables: dict) -> str:
     """The module of the frame tables."""
     # The SDK compares the members of a cached status row itself (`_codec/providers.py`).
     tables = {**tables, "STATUS_ROW": replace(tables["STATUS_ROW"], closed=False)}
     bodies = [f"{name} = {table_source(table).render('', f'{name} = ')}" for name, table in tables.items()]
+    bodies += auth_rules(tables)
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
     lines = [

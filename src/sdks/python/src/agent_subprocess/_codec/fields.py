@@ -111,15 +111,23 @@ def _matches(pattern: re.Pattern[str]) -> Check:
     return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
 
 
+def _decimal_within(minimum: int, maximum: int) -> Check:
+    """Bounds as Decimals: a Python without the C `_decimal` compares a Decimal with an int
+    through `int`, which refuses a number of over 4300 digits."""
+    least, most = Decimal(minimum), Decimal(maximum)
+    return lambda value: least <= value <= most
+
+
 def _whole(minimum: int, maximum: int = MAX_COUNT) -> Check:
     """A mathematical integer between the given bounds, as JSON Schema
     counts them: 1.0 is one. The test is exact and runs before any conversion."""
+    within = _decimal_within(minimum, maximum)
 
     def check(value: object) -> bool:
         if type(value) is int:
             return minimum <= value <= maximum
         if type(value) is Decimal:
-            return minimum <= value <= maximum and value == value.to_integral_value()
+            return within(value) and value == value.to_integral_value()
         return False
 
     return check
@@ -161,7 +169,9 @@ def _text_map(value: object) -> bool:
 
 
 def _number(minimum: int, maximum: int) -> Check:
-    return lambda value: type(value) in (int, Decimal) and minimum <= value <= maximum  # type: ignore[operator]
+    within = _decimal_within(minimum, maximum)
+    return lambda value: (minimum <= value <= maximum if type(value) is int
+                          else type(value) is Decimal and within(value))
 
 
 class _EveryMember(dict):
@@ -215,6 +225,39 @@ def _array(each: Check | None = None, *, least: int = 0, most: int | None = None
     return lambda value: (isinstance(value, list) and least <= len(value) and (most is None or len(value) <= most)
                           and (each is None or all(map(each, value)))
                           and (not unique or len(set(value)) == len(value)))
+
+
+# The rules across the members of an object, with the applicability of JSON Schema.
+
+
+def _all(*rules: Check) -> Check:
+    return lambda value: all(rule(value) for rule in rules)
+
+
+def _one(*rules: Check) -> Check:
+    return lambda value: sum(rule(value) for rule in rules) == 1
+
+
+def _not(rule: Check) -> Check:
+    return lambda value: not rule(value)
+
+
+def _if(condition: Check, then: Check, otherwise: Check) -> Check:
+    return lambda value: (then if condition(value) else otherwise)(value)
+
+
+def _member(name: str, rule: Check) -> Check:
+    """Holds where the member is absent."""
+    return lambda value: not isinstance(value, dict) or name not in value or rule(value[name])
+
+
+def _in(*choices: object) -> Check:
+    return lambda value: value in choices
+
+
+def _is(kind: str) -> Check:
+    expected = {"null": type(None), "object": dict}[kind]
+    return lambda value: type(value) is expected
 
 
 class _ClosedMembers(dict[str, Field]):

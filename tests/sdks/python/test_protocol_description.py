@@ -24,20 +24,21 @@ from protocol_writers.model import FORBIDDEN, EveryMember, Items, Payload, Table
 
 # Members whose nested document the description does not hold: it has its own reader.
 OPAQUE = {"operation_facts_v1", "status_answers", "feature_checks"}
-# Open work of G2: the sign-in result `finished.auth` (`x-table: null`) is not described yet.
-AUTH_FRAME = {"type", "auth"}
+# By the frame type, the variants that read its `data` by its `kind`.
+DATA_OF_TYPE = {"session_event": "SESSION_DATA", "auth_event": "AUTH_DATA"}
 
 
 def schema_errors(frames: list[dict]) -> list[list[str]]:
     """The schema errors of each frame, asked in batches that run side by side."""
     pairs = [f'["{SCHEMA_OF_TYPE[frame["type"]]}.schema.json",{json.dumps(frame, ensure_ascii=False)}]'
              for frame in frames]
+    core = str(fake_core())  # once: parallel workers would race to build it
     workers = os.cpu_count() or 1
     size = max(1, len(pairs) // workers + 1)
     batches = [pairs[start:start + size] for start in range(0, len(pairs), size)]
 
     def ask(batch: list) -> list:
-        done = subprocess.run([str(fake_core()), "--check-frames"], input=f"[{','.join(batch)}]".encode(),
+        done = subprocess.run([core, "--check-frames"], input=f"[{','.join(batch)}]".encode(),
                               capture_output=True, check=True)
         answers = json.loads(done.stdout)
         if len(answers) != len(batch):
@@ -70,8 +71,7 @@ def barrier_frames() -> list[dict]:
 
 def _framed(frame: object) -> bool:
     """Whether a frame still names its schema and is one the description reads."""
-    return (isinstance(frame, dict) and isinstance(frame.get("type"), str) and frame["type"] in SCHEMA_OF_TYPE
-            and frame.keys() != AUTH_FRAME)
+    return isinstance(frame, dict) and isinstance(frame.get("type"), str) and frame["type"] in SCHEMA_OF_TYPE
 
 
 class Reader:
@@ -97,10 +97,11 @@ class Reader:
         self.description.twice = frame.twice
         value = frame.value
         verdicts = {reader: self.description.table(table, value) for reader, table in self.readers(value["type"]).items()}
-        if value["type"] == "session_event" and verdicts["session_event"]:
-            variants = self.description.tables["SESSION_DATA"]
+        kind = value["type"]
+        if kind in DATA_OF_TYPE and verdicts[kind]:
+            variants = self.description.tables[DATA_OF_TYPE[kind]]
             data = variants.tables.get(value.get(variants.by))
-            verdicts["session_event"] = data is not None and self.description.table(data, value.get("data"))
+            verdicts[kind] = data is not None and self.description.table(data, value.get("data"))
         return verdicts
 
     def expected(self, frame: dict, errors: list) -> dict[str, bool]:
@@ -180,13 +181,17 @@ class ProtocolDescriptionTest(unittest.TestCase):
                 if errors or not read[reader]:
                     continue
                 reached.add(f"SESSION_COMMANDS:{reader}" if SCHEMA_OF_TYPE[frame["type"]] == "session-command" else
-                            f"SESSION_DATA:{frame['kind']}" if frame["type"] == "session_event" else id(table))
+                            f"{DATA_OF_TYPE[frame['type']]}:{frame['kind']}" if frame["type"] in DATA_OF_TYPE else id(table))
+                if frame["type"] in DATA_OF_TYPE:
+                    reached.add(id(table))
                 if frame["type"] == "commands_done":
                     codes[reader].add(frame["error_code"])
         tables = self.reader.description.tables
-        expected = {id(table) for reader in ("hello", "event", "finished", "status", "checked", "commands_done")
+        expected = {id(table) for reader in ("hello", "event", "finished", "auth_event", "status", "checked",
+                                                  "commands_done")
                     for table in self.reader.readers(reader).values()}
-        expected |= {f"{name}:{kind}" for name in ("SESSION_DATA", "SESSION_COMMANDS") for kind in tables[name].tables}
+        expected |= {f"{name}:{kind}" for name in (*DATA_OF_TYPE.values(), "SESSION_COMMANDS")
+                     for kind in tables[name].tables}
         self.assertEqual(expected - reached, set())
         for reader, listed in self.reader.codes.items():
             self.assertEqual(set(listed) - codes[reader], set(), reader)
@@ -312,7 +317,7 @@ def member_differences(description: Description) -> list:
                 walk(shape, nodes, place)
             case _:
                 beneath = [*nodes, *_below(nodes, 0)]
-                if any("properties" in node for _, node in beneath) and place != "SESSION_EVENT.data":
+                if any("properties" in node for _, node in beneath) and place not in ("SESSION_EVENT.data", "AUTH_EVENT.data"):
                     found.append((place, "no table", None))
 
     for name, (stem, node) in table_schemas().items():
@@ -326,21 +331,28 @@ def discriminators() -> dict:
     """By each family of variants, the member whose constant every one of its schemas states."""
     commands = [branch["properties"] for branch in _schema("session-command")["oneOf"]]
     events = [rule["if"]["properties"] for rule in _schema("session-event")["allOf"] if "data" in rule["then"]["properties"]]
-    return {name: set.intersection(*({member for member, node in stated.items() if "const" in node} for stated in found))
-            for name, found in (("SESSION_COMMANDS", commands), ("SESSION_DATA", events))}
+    challenges = [branch["properties"] for branch in _schema("auth-event")["oneOf"]]
+    by = {name: set.intersection(*({member for member, node in stated.items() if "const" in node} for stated in found))
+          for name, found in (("SESSION_COMMANDS", commands), ("SESSION_DATA", events))}
+    # A sign-in event's sequence and action are constants too; its kind alone differs in each branch.
+    by["AUTH_DATA"] = {member for member in set.intersection(*(set(stated) for stated in challenges))
+                       if len({stated[member].get("const") for stated in challenges}) == len(challenges)}
+    return by
 
 
 def table_schemas() -> dict:
     """The schema of each dispatched table, by (table, variant)."""
     found = {(name, None): (stem, _schema(stem)) for name, stem in (
         ("HELLO", "hello"), ("EVENT", "event"), ("STATUS", "status"), ("CHECKED", "checked"),
-        ("SESSION_EVENT", "session-event"), ("COMMANDS_DONE", "commands-done"),
+        ("SESSION_EVENT", "session-event"), ("COMMANDS_DONE", "commands-done"), ("AUTH_EVENT", "auth-event"),
         ("RUN_COMMANDS_DONE", "commands-done"))}
     for branch in _schema("finished")["oneOf"]:
         if branch["x-table"]:
             found[f"{branch['x-table']}_FINISHED", None] = ("finished", branch)
     for branch in _schema("session-command")["oneOf"]:
         found["SESSION_COMMANDS", branch["properties"]["type"]["const"]] = ("session-command", branch)
+    for branch in _schema("auth-event")["oneOf"]:
+        found["AUTH_DATA", branch["properties"]["kind"]["const"]] = ("auth-event", branch["properties"]["data"])
     for rule in _schema("session-event")["allOf"]:
         data = rule["then"]["properties"].get("data")
         if data:

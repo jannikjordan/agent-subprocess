@@ -638,3 +638,16 @@ internal static class QueueRules
     /// The frames a queue may drop: kind, and the tool call status or null.
     public static readonly (string Kind, string? Status)[] Droppable = [("answer_delta", null), ("tool_call", "updated"), ("approval_review_started", null)];
 }
+
+internal static class AuthRoutes
+{
+    /// The routes that run in the caller's own terminal.
+    public static readonly (string Provider, string Method)[] CallerTerminal = [("claude", "terminal")];
+    public const string NoWindowsConsole = "Terminal sign-in needs an existing Windows console.";
+    public static readonly IReadOnlyDictionary<(string Provider, string Method), string> TimeoutHints =
+    new Dictionary<(string Provider, string Method), string>
+    {
+        [("codex", "device")] = "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
+        [("claude", "gui")] = "Run `claude auth login` once in a terminal on this host, then try again.",
+    };
+}

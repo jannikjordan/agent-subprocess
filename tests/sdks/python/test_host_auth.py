@@ -2106,8 +2106,6 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
 
 def test_shared_auth_contradictions_violate_the_sdk_contract():
     frames = json.loads((REPOSITORY / "tests/conformance/auth-invalid-frames.json").read_text())
-    # Rows that only the core can rule out, which its own tests prove it never builds.
-    core_only = {2, 3}
     for index, frame in enumerate(frames):
         identity = frame.get("auth", frame)
         operation = AuthOperation("id", "codex", identity["action"],
@@ -2127,7 +2125,7 @@ def test_shared_auth_contradictions_violate_the_sdk_contract():
             refused = True
         else:
             refused = False
-        assert refused is (index not in core_only), (index, frame["type"])
+        assert refused, (index, frame["type"])
 
 
 def test_a_sign_in_error_message_beyond_the_shared_limit_is_a_bad_frame():

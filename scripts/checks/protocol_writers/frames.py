@@ -4,7 +4,7 @@ the core may send, and for every member of a session command."""
 from dataclasses import replace
 
 from . import rules, schema_rules
-from .model import FORBIDDEN, Check, Choices, Field, Items, Table, Variants
+from .model import FORBIDDEN, Check, Choices, Field, Items, Rule, Table, Variants
 from .schema_fields import Walker
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
@@ -45,8 +45,6 @@ def finished(walker: Walker) -> dict[str, Table]:
     for name, branch in branches.items():
         if "x-table" not in branch:
             raise ValueError(f"finished has an operation without x-table: {name}")
-        if branch["x-table"] is None:  # decoded by its own reader
-            continue
         # The inventory's entries have their own table, so the walker passes them over.
         shared = {**branch, "properties": {key: node for key, node in branch["properties"].items() if key != "providers"}}
         entries = walker.members("finished", shared, branch.get("x-unique", False))
@@ -174,12 +172,26 @@ def session_data(walker: Walker) -> Variants:
     return Variants("kind", tables)
 
 
+def auth_events(walker: Walker) -> dict:
+    """A sign-in event and, by its kind, what its `data` holds."""
+    node = walker.node("auth-event", "")[1]
+    rows, data = [], {}
+    for branch in node["oneOf"]:
+        stated = dict(branch["properties"])
+        data[stated["kind"]["const"]] = walker.record("auth-event", stated.pop("data"))
+        rows.append(rules.condition(walker, "auth-event", {"properties": stated}))
+    shared = {key: value for key, value in node.items() if key != "oneOf"}
+    members = walker.members("auth-event", shared, node.get("x-unique", False))
+    event = Table(members, walker.closed(node), (Rule("one", tuple(rows)),), walker.head(node))
+    return {"AUTH_EVENT": event, "AUTH_DATA": Variants("kind", data)}
+
+
 def dispatch(load) -> dict:
     """The table of each frame type the core sends: by its member for `finished`, by the reader
     for `commands_done`. `session_event` also reads `data` with `SESSION_DATA`."""
     finished_tables = {next(name for name in branch["required"] if name != "type"): f"{branch['x-table']}_FINISHED"
-                       for branch in load("finished")["oneOf"] if branch.get("x-table")}
-    return {"hello": "HELLO", "event": "EVENT", "finished": finished_tables, "status": "STATUS",
+                       for branch in load("finished")["oneOf"]}
+    return {"hello": "HELLO", "event": "EVENT", "finished": finished_tables, "auth_event": "AUTH_EVENT", "status": "STATUS",
             "checked": "CHECKED", "session_event": "SESSION_EVENT", "commands_done": dict(BARRIERS)}
 
 
@@ -201,4 +213,5 @@ def describe(load, stems: list[str]) -> dict:
         "SESSION_DATA": session_data(walker),
         **commands_done(walker),
         "SESSION_COMMANDS": commands(walker),
+        **auth_events(walker),
     }

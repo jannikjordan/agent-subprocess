@@ -177,6 +177,45 @@ internal static class Frames
         ["status_answers"] = new(new("is_object"), Required: false, Inner: new Payload(true, 33554432)),
     });
 
+    public static readonly Table AuthFinished = new Table(new Dictionary<string, Field>
+    {
+        ["auth"] = new(new("is_object"), Inner: new Table(new Dictionary<string, Field>
+        {
+            ["auth_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Unique: true),
+            ["provider"] = new(new("one_of", "codex", "claude"), Unique: true),
+            ["action"] = new(new("one_of", "status", "sign_in", "sign_out"), Unique: true),
+            ["outcome"] = new(new("one_of", "succeeded", "failed", "cancelled", "timed_out"), Unique: true),
+            ["status"] = new(new("one_of", "signed_out", "signed_in_eligible", "signed_in_ineligible", "unknown"), Unique: true),
+            ["plan"] = new(new("optional", new Check("one_of", "free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown")), Unique: true),
+            ["cancellation"] = new(new("optional", new Check("one_of", "accepted", "missing_attempt", "missing_acknowledgment")), Unique: true),
+            ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
+            {
+                ["code"] = new(new("one_of", "auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"), Unique: true),
+                ["message"] = new(new("text", 1m, 256m, null), Unique: true),
+            }, Closed: true), Unique: true),
+        }, Closed: true, Rules:
+        [
+            new Rule("if", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("all", new Rule("member", "error", new Rule("is", "null")), new Rule("member", "cancellation", new Rule("is", "null"))), new Rule("member", "error", new Rule("is", "object"))),
+            new Rule("if", new Rule("all", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("member", "action", new Rule("in", "sign_in"))), new Rule("member", "status", new Rule("in", "signed_in_eligible")), new Rule("all")),
+            new Rule("if", new Rule("all", new Rule("member", "outcome", new Rule("in", "succeeded")), new Rule("member", "action", new Rule("in", "sign_out"))), new Rule("member", "status", new Rule("in", "signed_out")), new Rule("all")),
+            new Rule("if", new Rule("member", "action", new Rule("not", new Rule("in", "sign_in"))), new Rule("member", "cancellation", new Rule("is", "null")), new Rule("all")),
+            new Rule("if", new Rule("member", "status", new Rule("in", "unknown", "signed_out")), new Rule("member", "plan", new Rule("is", "null")), new Rule("all")),
+            new Rule("if", new Rule("member", "outcome", new Rule("in", "timed_out")), new Rule("member", "error", new Rule("member", "code", new Rule("in", "timeout"))), new Rule("all")),
+            new Rule("if", new Rule("member", "outcome", new Rule("in", "cancelled")), new Rule("member", "error", new Rule("member", "code", new Rule("in", "cancelled"))), new Rule("all")),
+            new Rule("if", new Rule("member", "outcome", new Rule("in", "failed")), new Rule("member", "error", new Rule("member", "code", new Rule("not", new Rule("in", "timeout", "cancelled")))), new Rule("all")),
+        ]), Unique: true),
+        ["result"] = Field.Forbidden,
+        ["providers"] = Field.Forbidden,
+        ["session"] = Field.Forbidden,
+        ["workspace_trust"] = Field.Forbidden,
+        ["install_cli"] = Field.Forbidden,
+        ["cli_update"] = Field.Forbidden,
+    }, Closed: true, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
+    });
+
     public static readonly Table RunFinished = new Table(new Dictionary<string, Field>
     {
         ["result"] = new(new("is_object"), Inner: new Table(new Dictionary<string, Field>
@@ -1010,10 +1049,51 @@ internal static class Frames
         }),
     });
 
+    public static readonly Table AuthEvent = new Table(new Dictionary<string, Field>
+    {
+        ["auth_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Unique: true),
+        ["provider"] = new(new("one_of", "codex", "claude"), Unique: true),
+        ["action"] = new(new("one_of", "status", "sign_in", "sign_out"), Unique: true),
+        ["sequence"] = new(new("uint", 1m, 2m), Unique: true, Unsigned: true),
+        ["kind"] = new(new("one_of", "started", "browser_challenge", "device_challenge", "terminal_started", "gui_started"), Unique: true),
+        ["data"] = new(new("is_object"), Unique: true),
+    }, Closed: true, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "auth_event")),
+    }, Rules:
+    [
+        new Rule("one", new Rule("all", new Rule("member", "sequence", new Rule("in", 1m)), new Rule("member", "kind", new Rule("in", "started"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "browser_challenge"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "device_challenge"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "terminal_started"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "gui_started")))),
+    ]);
+
+    public static readonly Variants AuthData = new(
+        "kind", new Dictionary<string, Table>
+    {
+        ["started"] = new Table(new Dictionary<string, Field>
+        {
+        }, Closed: true),
+        ["browser_challenge"] = new Table(new Dictionary<string, Field>
+        {
+            ["url"] = new(new("text", 0m, 4096m, null), Unique: true),
+        }, Closed: true),
+        ["device_challenge"] = new Table(new Dictionary<string, Field>
+        {
+            ["url"] = new(new("one_of", "https://auth.openai.com/codex/device"), Unique: true),
+            ["code"] = new(new("text", 4m, 32m, "[A-Za-z0-9-]*(?![\\s\\S])"), Unique: true),
+        }, Closed: true),
+        ["terminal_started"] = new Table(new Dictionary<string, Field>
+        {
+        }, Closed: true),
+        ["gui_started"] = new Table(new Dictionary<string, Field>
+        {
+        }, Closed: true),
+    });
+
     public static readonly IReadOnlyDictionary<string, Table> ByType = new Dictionary<string, Table>
     {
         ["hello"] = Hello,
         ["event"] = Event,
+        ["auth_event"] = AuthEvent,
         ["status"] = Status,
         ["checked"] = Checked,
         ["session_event"] = SessionEvent,
@@ -1021,6 +1101,7 @@ internal static class Frames
 
     public static readonly IReadOnlyDictionary<string, Table> FinishedByMember = new Dictionary<string, Table>
     {
+        ["auth"] = AuthFinished,
         ["result"] = RunFinished,
         ["providers"] = InventoryFinished,
         ["session"] = SessionFinished,
