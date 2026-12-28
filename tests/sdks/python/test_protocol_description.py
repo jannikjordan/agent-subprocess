@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from _binaries import fake_core
 from _description import Description, Frame
 from _description_exceptions import EXCEPTIONS, repaired
-from _description_frames import SCHEMA_OF_TYPE, Changes, _below, _expand, _schema, pruned, root, shared_frames
+from _description_frames import (SCHEMA_OF_TYPE, Changes, _below, _expand, _schema, closed, pruned, root,
+                                 shared_frames, unique_members)
 from _policy_cells import load_generator
 
 generator = load_generator()
@@ -85,7 +86,8 @@ class Reader:
         """The table of each reader of a frame type."""
         tables = self.description.tables
         if SCHEMA_OF_TYPE[kind] == "session-command":
-            return {kind: tables["SESSION_COMMANDS"].tables[kind]}
+            commands = tables["SESSION_COMMANDS"]
+            return {kind: commands.tables.get(kind if commands.by == "type" else None, Table({}, closed=True))}
         chosen = self.dispatch[kind]
         chosen = chosen if isinstance(chosen, dict) else {kind: chosen}
         return {reader: tables[name] for reader, name in chosen.items()}
@@ -96,7 +98,8 @@ class Reader:
         value = frame.value
         verdicts = {reader: self.description.table(table, value) for reader, table in self.readers(value["type"]).items()}
         if value["type"] == "session_event" and verdicts["session_event"]:
-            data = self.description.tables["SESSION_DATA"].tables.get(value["kind"])
+            variants = self.description.tables["SESSION_DATA"]
+            data = variants.tables.get(value.get(variants.by))
             verdicts["session_event"] = data is not None and self.description.table(data, value.get("data"))
         return verdicts
 
@@ -191,6 +194,37 @@ class ProtocolDescriptionTest(unittest.TestCase):
     def test_each_table_knows_the_members_of_its_schema(self):
         self.assertEqual(member_differences(self.reader.description), [])
 
+    def test_each_variant_is_picked_by_the_discriminator_of_its_schemas(self):
+        tables = self.reader.description.tables
+        self.assertEqual({name: {tables[name].by} for name, table in tables.items() if isinstance(table, Variants)},
+                         discriminators())
+
+    def test_a_table_read_on_its_own_refuses_another_frame_type(self):
+        for name in ("STATUS", "CHECKED"):
+            table = self.reader.description.tables[name]
+            frame = next(frame for frame in self.frames if frame["type"] == name.lower()
+                         and self.reader.description.table(table, frame))
+            self.assertTrue(self.reader.description.table(table, frame), name)
+            self.assertFalse(self.reader.description.table(table, {**frame, "type": "hello"}), name)
+
+    def test_a_member_the_schemas_call_unique_is_refused_when_written_twice(self):
+        unrefused = []
+        frames = [frame for frame in self.frames if _framed(frame)]
+        places = {}
+        for frame, (_, errors, read) in zip(frames, self.reader.judged(frames)):
+            if not errors:
+                for reader in (reader for reader in read if read[reader]):
+                    for path in unique_members(frame, root(frame)):
+                        key = (frame["type"], reader, tuple("*" if type(part) is int else part for part in path))
+                        places.setdefault(key, (frame, path))
+        for (_, reader, shown), (frame, path) in places.items():
+            # A reader of `finished` or of the barrier reads its own member only.
+            if frame["type"] == "finished" and shown[0] != "type" and reader not in (shown[0], "type"):
+                continue
+            if self.reader.admits(Frame(written_twice(frame, path)))[reader]:
+                unrefused.append((reader, shown))
+        self.assertEqual(unrefused, [])
+
     def test_the_tables_without_a_frame_of_their_own_equal_the_ones_inside_others(self):
         tables = self.reader.description.tables
         rows = tables["STATUS"].members["features"].inner.each
@@ -231,6 +265,19 @@ class ProtocolDescriptionTest(unittest.TestCase):
             self.assertEqual(description.field(report, frame.value), admitted, text[:80])
 
 
+def written_twice(value: object, path: tuple) -> str:
+    """The JSON text of `value` with the member at `path` written twice."""
+    head, rest = path[0], path[1:]
+    if isinstance(value, list):
+        return "[%s]" % ",".join(written_twice(item, rest) if index == head else json.dumps(item)
+                                 for index, item in enumerate(value))
+    members = [f"{json.dumps(name)}:{written_twice(item, rest) if rest and name == head else json.dumps(item)}"
+               for name, item in value.items()]
+    if not rest:
+        members.append(f"{json.dumps(head)}:{json.dumps(value[head])}")
+    return "{%s}" % ",".join(members)
+
+
 def _percent(description):
     return description.tables["WINDOW"].members["used_percent"]
 
@@ -245,6 +292,8 @@ def member_differences(description: Description) -> list:
                   if not (isinstance(child, dict) and child.get("x-forbidden"))}
         known = {name for name, field in {**table.head, **table.members}.items() if field != FORBIDDEN}
         listed -= {name for _, node in nodes for name in node.get("x-inventory", {}).get("forbidden", ())}
+        if table.closed != closed(nodes):
+            found.append((place, "closed", table.closed))
         if listed != known:
             found.append((place, sorted(listed), sorted(known)))
         for name, field in table.members.items():
@@ -271,6 +320,14 @@ def member_differences(description: Description) -> list:
         walk(table.tables[name[1]] if isinstance(table, Variants) else table, list(_expand(stem, node)),
              name[0] if name[1] is None else f"{name[0]}:{name[1]}")
     return found
+
+
+def discriminators() -> dict:
+    """By each family of variants, the member whose constant every one of its schemas states."""
+    commands = [branch["properties"] for branch in _schema("session-command")["oneOf"]]
+    events = [rule["if"]["properties"] for rule in _schema("session-event")["allOf"] if "data" in rule["then"]["properties"]]
+    return {name: set.intersection(*({member for member, node in stated.items() if "const" in node} for stated in found))
+            for name, found in (("SESSION_COMMANDS", commands), ("SESSION_DATA", events))}
 
 
 def table_schemas() -> dict:

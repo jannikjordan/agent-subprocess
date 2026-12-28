@@ -59,6 +59,8 @@ _RESULTS = [
     {**_DONE, "usage_readings": _WINDOWS},
     {**_DONE, "error": _ERRORS[1]},
     {**_DONE, "image_cleanup_error": {"code": "image_cleanup_failed", "reason": "private_residue"}},
+    {**_RUN, "auth_source": "subscription", "error": {"code": "image_cleanup_failed", "message": "m"},
+     "image_cleanup_error": {"code": "image_cleanup_failed", "reason": "private_residue"}},
     {**_RUN, "provider": "claude", "error": {"code": "limit_turns", "message": "m"}, "limits_hit": ["max_turns"],
      "partial_text": "a"},
     {**_RUN, "provider": "claude", "error": {**_ERRORS[1], "tool": "web_search", "remedy": "r"}},
@@ -115,12 +117,16 @@ for _error in (_BACKLOG, _CONFIGURED):
         {**_TURN, "kind": "command_result", "turn_id": None,
          "data": {"command_id": "c1", "outcome": "rejected", "error": _error}},
     ]
-_STATE = {"stored": "absent", "effective": "undecided"}
-EXTRA_FRAMES.append({"type": "finished", "workspace_trust": {
-    "operation_id": "o1", "provider": "codex", "outcome": "success", "mutation_state": "verified_unchanged",
-    "helper_state": "stopped", "error": {"code": "timeout", "reason": "workspace_trust_timeout", "message": "m"},
-    "report": {"workspace": "/work", "profile": "/work", "disposition": "inspected", "prior": _STATE,
-               "current": _STATE}}})
+EXTRA_FRAMES.append({**_TURN, "kind": "approval_request", "turn_id": "t1", "data": {
+    "request_id": "a1", "kind": "command", "decisions": ["accept", "cancel"], "preview_complete": True,
+    "action": {"command": "ls", "cwd": "/w"}, "policy_decision": None}})
+_STATE = {"stored": "absent", "effective": "undecided", "inherited_from": "/work"}
+_TRUST = {"operation_id": "o1", "provider": "codex", "mutation_state": "verified_unchanged",
+          "helper_state": "stopped"}
+_REPORT = {"workspace": "/work", "profile": "/work", "disposition": "inspected", "prior": _STATE, "current": _STATE}
+_STOPPED = {"code": "timeout", "reason": "workspace_trust_timeout", "message": "m", "effective_root": "/work"}
+EXTRA_FRAMES += [{"type": "finished", "workspace_trust": {**_TRUST, **result}} for result in (
+    {"outcome": "success", "report": _REPORT}, {"outcome": "error", "error": _STOPPED})]
 
 
 def _strings(value: object):
@@ -282,11 +288,33 @@ def stated_names(nodes: list) -> set:
     return names
 
 
+def closed(nodes: list) -> bool:
+    """Whether the schemas of one object refuse a member they do not know."""
+    said = [node["x-closed"] for _, node in nodes if "x-closed" in node]
+    return all(said) if said else any(node.get("additionalProperties") is False for _, node in nodes)
+
+
+def unique_members(value: object, nodes: list, path: tuple = (), items: bool = False):
+    """The path of each member that the schemas annotate as written once."""
+    if isinstance(value, dict):
+        whole = items or any(node.get("x-unique") for _, node in nodes)
+        for name, item in value.items():
+            below = _below(nodes, name)
+            stated = any(name in node.get("properties", {}) for _, node in nodes)
+            if stated and (whole or any(node.get("x-unique") for _, node in below)):
+                yield (*path, name)
+            yield from unique_members(item, below, (*path, name), any(node.get("x-unique-items") for _, node in below))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from unique_members(item, _below(nodes, index), (*path, index), items)
+
+
 def pruned(value: object, nodes: list) -> object:
-    """`value` without the members that no schema knows, which a reader may ignore."""
+    """`value` without the members that no schema knows, where an open object may ignore them."""
     if isinstance(value, dict):
         names = stated_names(nodes)
-        return {name: pruned(item, _below(nodes, name)) for name, item in value.items() if not names or name in names}
+        kept = not names or closed(nodes)
+        return {name: pruned(item, _below(nodes, name)) for name, item in value.items() if kept or name in names}
     if isinstance(value, list):
         return [pruned(item, _below(nodes, index)) for index, item in enumerate(value)]
     return value

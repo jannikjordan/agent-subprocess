@@ -25,9 +25,11 @@ def merged_node(referred: object, own: object) -> object:
     if not isinstance(referred, dict) or not isinstance(own, dict):
         raise ValueError(f"the tables do not join {referred} and {own}")
     merged = {**referred, **own}
-    for key in referred.keys() & own.keys() - _PROSE - {"allOf"}:  # `allOf` entries are joined by the caller
+    for key in referred.keys() & own.keys() - _PROSE:
         first, then = referred[key], own[key]
-        if key == "required":
+        if key == "allOf":
+            merged[key] = [*first, *then]
+        elif key == "required":
             merged[key] = list(dict.fromkeys([*then, *first]))
         elif key == "properties":
             merged[key] = {**first, **then, **{name: merged_node(first[name], then[name]) for name in first.keys() & then.keys()}}

@@ -85,7 +85,7 @@ EXCEPTIONS = [
           "workspace_trust.report.current.inherited_from workspace_trust.error.effective_root",
           _not_a_path, lambda value, _: "/work"),
     *_all("x-max-bytes: a byte limit that the schema does not state", "session_event",
-          "data.text data.action.changes.*.diff data.action.plan data.action.rule.text data.entries.*.text",
+          "data.text data.action.command data.action.changes.*.diff data.action.plan data.action.rule.text data.entries.*.text",
           _too_long, lambda value, _: "x"),
     Allowed("x-integer whole: at most the unsigned 64-bit maximum", "finished", "providers.*.models.*.context_window",
             lambda value, _: isinstance(value, int) and value >= 2**64, lambda value, _: 1, None),
@@ -104,7 +104,8 @@ EXCEPTIONS = [
           lambda value, _: isinstance(value, str) and 0 < len(value) <= 256 and not _WIRE_ID.fullmatch(value),
           lambda value, _: "o1", ONE_OF),
     Allowed("x-frame: a setup page is any short string", "finished", "install_cli.setup_url",
-            lambda value, parent: isinstance(value, str) and value != _setup_of(value, parent), _setup_of, ONE_OF),
+            lambda value, parent: isinstance(value, str) and 0 < len(value) <= 256
+            and value != _setup_of(value, parent), _setup_of, ONE_OF),
     *_all("x-payload: a nested document has its own reader", "finished",
           "providers.*.operation_facts_v1 providers.*.status_answers",
           lambda value, _: value == {}, lambda value, _: REMOVE, ONE_OF),

@@ -61,7 +61,7 @@ def finished(walker: Walker) -> dict[str, Table]:
         stated = {key: value for key, value in shared.items() if key != "not"}  # the members forbid it
         listed = {name: node for name, node in branch["properties"].items() if name == "providers"}
         across = (*rules.across(walker, "finished", stated), *rules.beyond(walker, "finished", listed))
-        tables[f"{branch['x-table']}_FINISHED"] = Table(entries, rules=across, head=walker.head(branch))
+        tables[f"{branch['x-table']}_FINISHED"] = Table(entries, walker.closed(branch), across, walker.head(branch))
     return tables
 
 

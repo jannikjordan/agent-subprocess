@@ -277,6 +277,8 @@ class ProtocolTablesTest(unittest.TestCase):
         for own in ({"type": "integer"}, {"format": "uri"}):
             with self.assertRaisesRegex(ValueError, "do not join"):
                 merged_node(referred, own)
+        nested = [{"properties": {"a": {"allOf": [{"required": [name]}]}}} for name in ("b", "c")]
+        self.assertEqual(merged_node(*nested)["properties"]["a"]["allOf"], [{"required": ["b"]}, {"required": ["c"]}])
 
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:

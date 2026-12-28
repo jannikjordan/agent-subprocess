@@ -522,7 +522,7 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
-    }, Head:
+    }, Closed: true, Head:
     new Dictionary<string, Field>
     {
         ["type"] = new(new("one_of", "finished")),
