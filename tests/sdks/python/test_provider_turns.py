@@ -1,5 +1,6 @@
 """Turns the CLI starts by itself after background work ended, with a fake CLI."""
 
+from collections import deque
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
@@ -42,6 +43,19 @@ def notified():
 
 def origin(run=RUN):
     return {"origin": {"kind": "task-notification", "producer": "session-task", "runId": run}}
+
+
+class Kept:
+    """The events of a session, with what a reader put back for the next one."""
+
+    def __init__(self, events):
+        self.events, self.back = events, deque()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return self.back.popleft() if self.back else await anext(self.events)
 
 
 class ProviderTurnCase(sessions.NativeSessionCase):
@@ -92,8 +106,20 @@ class ProviderTurnCase(sessions.NativeSessionCase):
         await self.terminal(events, "closed", error=None)
 
     async def first_turn(self, session, events):
+        """End the first turn. A turn of the CLI can start before that end is
+        out, so what is not the first turn's stays for the next reader."""
         await self.accepted(session.send("First"))
-        [(first, texts, _)] = await self.turns(events)
+        first, texts, later = None, [], []
+        async for event in events:
+            if first is None and isinstance(event, TurnStarted) and event.command_id is not None:
+                first = event
+            elif first is None or getattr(event, "turn_id", None) != first.turn_id:
+                later.append(event)
+            elif isinstance(event, AnswerSnapshot):
+                texts.append(event.text)
+            elif isinstance(event, TurnFinished):
+                break
+        events.back.extend(later)
         self.assertEqual(texts, ["waits"])
         return first
 
@@ -104,7 +130,7 @@ class ProviderTurnTest(ProviderTurnCase):
     @needs_debug_core
     async def test_an_extra_turn_never_closes_the_users_turn(self):
         async with self.opened(self.c5()) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.accepted(session.send("First"))
             [(first, texts, _)] = await self.turns(events)
             self.assertEqual(texts, ["waits"])
@@ -123,7 +149,7 @@ class ProviderTurnTest(ProviderTurnCase):
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.accepted(session.send("Second"))
             done = await self.turns(events, 2)
@@ -139,7 +165,7 @@ class ProviderTurnTest(ProviderTurnCase):
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.accepted(session.send("Second"))
             done = await self.turns(events, 2, lambda card: session.reply(card.request_id, "allow"))
@@ -155,7 +181,7 @@ class ProviderTurnTest(ProviderTurnCase):
             ended("third", 3, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.accepted(session.send("Second"))
             done = await self.turns(events, 1 if reason is None else 2)
@@ -177,7 +203,7 @@ class ProviderTurnTest(ProviderTurnCase):
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE, **origin()),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             first = await self.first_turn(session, events)
             started_by_cli = await self.until(events, TurnStarted, command_id=None)
             await self.accepted(session.send("Second"))
@@ -200,7 +226,7 @@ class ProviderTurnTest(ProviderTurnCase):
             said("done"), ended("done", 2, **origin("unknown-run")),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             [(start, texts, finished)] = await self.turns(
                 events, answer=lambda card: session.reply(card.request_id, "allow"))
@@ -216,7 +242,7 @@ class ProviderTurnTest(ProviderTurnCase):
             native("claude.result_interrupted", **origin()),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             first = await self.first_turn(session, events)
             await self.until(events, AnswerSnapshot, text="busy")
             await self.accepted(session.interrupt())
@@ -228,7 +254,7 @@ class ProviderTurnTest(ProviderTurnCase):
     async def test_an_older_sdk_sees_no_cli_turn_and_keeps_its_own_answer(self):
         with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
             async with self.opened(self.c5()) as session:
-                events = session.events()
+                events = Kept(session.events())
                 await self.first_turn(session, events)
                 await self.accepted(session.send("Second"))
                 [(_, texts, finished)] = await self.turns(events)
@@ -248,7 +274,7 @@ class ProviderTurnTest(ProviderTurnCase):
             said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.accepted(session.send("Second"))
             await self.until(events, AnswerSnapshot, text="early")
@@ -270,7 +296,7 @@ class ProviderTurnTest(ProviderTurnCase):
             ended(refusal, 2, num_turns=0, user_message_uuid=MINE),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.accepted(session.send("/compact"))
             [(start, texts, finished)] = await self.turns(events)

@@ -13,6 +13,7 @@ from test_native_sessions import CONTROL_TIMEOUT_HOOK, claude_approval, claude_c
 from test_session_agents import claude_child_approval, task
 
 WAITS = turns.WAITS
+Kept = turns.Kept
 MINE, origin, said, ended, user, notified = (
     turns.MINE, turns.origin, turns.said, turns.ended, turns.user, turns.notified)
 # A hold that outlasts the test: whatever happens earlier did not wait for it.
@@ -36,7 +37,7 @@ def denied(request_id):
 
 class ProviderTurnOrderTest(turns.ProviderTurnCase):
     async def second(self, session):
-        events = session.events()
+        events = Kept(session.events())
         await self.first_turn(session, events)
         await self.accepted(session.send("Second"))
         return events
@@ -108,7 +109,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             INIT, said("two"), ended("two", 3, **origin()),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             done = await self.turns(events, 2)
             self.assertEqual(self.whose(done), [(True, ["one"], "completed"), (True, ["two"], "completed")])
@@ -121,7 +122,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             *claude_approval("same", "Write", WRITE)[:1], {"wait_for_file": "never"},
         )
         async with self.opened(script, **HELD) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.accepted(session.send("First"))
             card = await self.until(events, ApprovalRequest)
             await self.accepted(session.send("Second"))
@@ -210,7 +211,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
         )
         async with self.client("claude", script, **WAITS) as client:
             async with await self.open(client, "claude", turn_deadline_seconds=2) as session:
-                events = session.events()
+                events = Kept(session.events())
                 await self.first_turn(session, events)
                 await self.accepted(session.send("Second"))
                 done = await self.turns_of(events, 2)
@@ -229,7 +230,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
     async def test_a_process_exit_ends_both_open_turns(self):
         script = self.script(*notified(), INIT, said("cli"), user("Second"))
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             await self.until(events, AnswerSnapshot, text="cli")
             await self.accepted(session.send("Second"))
@@ -251,7 +252,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
             ended("cli", 4, **origin()), ended("stale", 5),
         )
         async with self.opened(script) as session:
-            events = session.events()
+            events = Kept(session.events())
             await self.first_turn(session, events)
             started = await self.until(events, turns.TurnStarted, command_id=None)
             await self.accepted(session.send("Second"))
@@ -276,7 +277,7 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
         )
         with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
             async with self.opened(script) as session:
-                events = session.events()
+                events = Kept(session.events())
                 await self.first_turn(session, events)
                 await self.written("working")
                 await asyncio.sleep(0.2)
