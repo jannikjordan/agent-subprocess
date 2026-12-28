@@ -15,7 +15,7 @@ from . import _protocol_tables as tables
 from ._models import MAX_PROMPT_BYTES
 
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
-MAX_COUNT = 2**64 - 1
+MAX_COUNT = tables.MAX_COUNT
 _BIDI = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
 Check = Callable[[object], bool]
@@ -129,8 +129,12 @@ def _excluding(check: Check, names: tuple[str, ...]) -> Check:
     return lambda value: check(value) and value not in names
 
 
-def _network_host(value: object) -> bool:
-    return isinstance(value, str) and value != "" and not re.search(r"[\s\x00-\x20\x7f-\x9f]", value)
+def _lacking(check: Check, pattern: re.Pattern[str]) -> Check:
+    return lambda value: check(value) and pattern.search(value) is None
+
+
+def _both(first: Check, then: Check) -> Check:
+    return lambda value: first(value) and then(value)
 
 
 def _display_path(value: object) -> bool:
@@ -139,19 +143,8 @@ def _display_path(value: object) -> bool:
     )
 
 
-def _executable_path(value: object) -> bool:
-    return (isinstance(value, str) and 0 < len(value) <= 4096
-            and not any(ord(char) < 32 or ord(char) == 127 for char in value)
-            and Path(value).is_absolute())
-
-
-_WIRE_ID = re.compile(tables.WIRE_ID_PATTERN)
-_REVIEW_ID_PREFIX = "review:"
-
-
-def _approval_id(value: object) -> bool:
-    return (isinstance(value, str) and _WIRE_ID.fullmatch(value) is not None
-            and not value.startswith(_REVIEW_ID_PREFIX))
+def _executable_path(value: str) -> bool:
+    return not any(ord(char) < 32 or ord(char) == 127 for char in value) and Path(value).is_absolute()
 
 
 def _prompt_text(value: object) -> bool:
@@ -167,8 +160,8 @@ def _text_map(value: object) -> bool:
     return isinstance(value, dict) and all(_is_str(key) and _is_str(item) for key, item in value.items())
 
 
-def _is_percent(value: object) -> bool:
-    return type(value) in (int, Decimal) and 0 <= value <= 100  # type: ignore[operator]
+def _number(minimum: int, maximum: int) -> Check:
+    return lambda value: type(value) in (int, Decimal) and minimum <= value <= maximum  # type: ignore[operator]
 
 
 class _EveryMember(dict):
@@ -210,9 +203,6 @@ def _text(least: int, most: int, pattern: str | None = None) -> Check:
     matches = None if pattern is None else re.compile(pattern)
     return lambda value: (isinstance(value, str) and least <= len(value) <= most
                           and (matches is None or matches.fullmatch(value) is not None))
-
-
-_is_short_text = _text(1, 256)
 
 
 def _content(limit: int) -> Check:

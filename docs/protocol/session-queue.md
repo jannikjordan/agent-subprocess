@@ -14,8 +14,10 @@ Check a language SDK's queue, control reserve and generated protocol tables.
   - `x-max-bytes`: a byte limit.
   - `x-check`: a named check of the SDK.
   - `x-table`: the table of a `finished` member.
-- The generator refuses an integer without `x-integer` and a `finished` member
-  without `x-table`.
+- The generator refuses:
+  - an integer without `x-integer` and a `finished` member without `x-table`;
+  - an unknown annotation, and an unknown value of a frame annotation;
+  - a constraint it does not translate.
 - The run-mode rules (`x-run-mode-rules` in `run.schema.json`) and the static run
   evidence (`src/protocol/run-evidence.json`) go through the same generator into each SDK
   and into the core (`rules/run_rules/table.rs`).

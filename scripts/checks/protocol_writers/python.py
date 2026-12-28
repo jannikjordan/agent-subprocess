@@ -25,6 +25,11 @@ def sdk_lines(load) -> list[str]:
     lines.append(f"STATUS_OF_CODE = {common['x-status-of-code']!r}")
     query = load("feature-status")["$defs"]["run_query"]
     lines.append(f"PERMISSIONS = {tuple(query['properties']['permissions']['enum'])!r}")
+    lines.append(f"QUERY_OPERATIONS = {tuple(query['properties']['operation']['enum'])!r}")
+    lines.append(f"QUERY_SESSIONS = {tuple(v for v in query['properties']['session']['enum'] if v is not None)!r}")
+    message = load("install-cli")["$defs"]["result"]["properties"]["error"]["properties"]["message"]
+    lines.append(f"AUTH_MESSAGE_LENGTH = {(message['minLength'], message['maxLength'])!r}")
+    lines.append(f"MAX_COUNT = {load('common')['$defs']['usage_count']['maximum']}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     return lines
 

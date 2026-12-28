@@ -530,7 +530,7 @@
           ]
         },
         "used_percent": {
-          "x-check": "is_percent", "type": "number",
+          "type": "number",
           "minimum": 0,
           "maximum": 100
         },

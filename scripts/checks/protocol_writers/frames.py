@@ -3,6 +3,7 @@ and for every member of a session command."""
 
 import re
 
+from . import annotations
 from .schema_fields import Tree, Walker, call, mapping
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
@@ -21,10 +22,31 @@ def update_error(walker: Walker, entries: dict) -> None:
     entries["error"] = call("Field", "_is_object", required="False", inner=mapping(error), unique="True")
 
 
+def prohibited(branch: dict) -> set | None:
+    """The members a finished branch forbids itself; None where `oneOf` alone does."""
+    if branch.get("additionalProperties") is False:
+        return set()  # closed: no other member at all
+    rules = branch.get("not", {}).get("anyOf")
+    return None if rules is None else {name for rule in rules for name in rule["required"]}
+
+
+def check_forbidden(branches: dict) -> None:
+    """The tables forbid every other operation's member. What a branch states itself has to agree:
+    no member of its own, and every operation whose branch states its prohibitions too."""
+    stating = {name for name, branch in branches.items() if prohibited(branch) is not None}
+    for name, branch in branches.items():
+        stated = prohibited(branch)
+        if stated is None or branch.get("additionalProperties") is False:
+            continue
+        if not stating - {name} <= stated <= branches.keys() - {name}:
+            raise ValueError(f"the finished branch of {name} does not forbid the other operations: {sorted(stated)}")
+
+
 def finished(walker: Walker) -> dict[str, Tree]:
     """One `finished` table per operation: its own member, and every other forbidden."""
     branches = {next(name for name in branch["required"] if name != "type"): branch
                 for branch in walker.load("finished")["oneOf"]}
+    check_forbidden(branches)
     tables = {}
     for name, branch in branches.items():
         if "x-table" not in branch:
@@ -87,12 +109,14 @@ def status(walker: Walker) -> Tree:
     """A status answer, whose rows are checked as the rows of an inventory are."""
     stem, node = walker.node("status", "")
     entries = walker.members(stem, node)
-    entries["features"] = call("Field", "_is_list", inner=Tree("(", [("", status_row(walker, "True"))], ")"), unique="True")
+    unique = "True" if node["properties"]["features"].get("x-unique-items") else None
+    rows = Tree("(", [("", mapping(row_members(walker, unique), "_ClosedMembers"))], ")")
+    entries["features"] = call("Field", "_is_list", inner=rows, unique="True")
     return mapping(entries, "_ClosedMembers")
 
 
-def status_row(walker: Walker, unique: str | None = None) -> Tree:
-    """A status row, whose name is one of those every registry knows."""
+def row_members(walker: Walker, unique: str | None = None) -> dict:
+    """The members of a status row, whose name is one of those every registry knows."""
     stem, node = walker.node("status", "/$defs/row")
     entries = walker.members(stem, node)
     common = walker.load("common")
@@ -101,11 +125,10 @@ def status_row(walker: Walker, unique: str | None = None) -> Tree:
              *(feature["name"] for feature in walker.load("run")["x-run-mode-rules"]["features"]),
              *common["x-native-tool-rules"]["tools"]]
     entries["name"] = call("Field", call("_one_of", *map(repr, dict.fromkeys(names))))
-    if unique is None:
-        return mapping(entries)
-    for name, entry in entries.items():
-        entry.entries.append(("unique=", unique))
-    return mapping(entries, "_ClosedMembers")
+    if unique:
+        for entry in entries.values():
+            entry.entries.append(("unique=", unique))
+    return entries
 
 
 def key_values(walker: Walker) -> Tree:
@@ -127,6 +150,9 @@ def commands(walker: Walker) -> Tree:
         kind = branch["properties"]["type"]["const"]
         entries = walker.members("session-command", branch)
         del entries["command_id"]
+        forbidden = {name for name, entry in entries.items() if entry == "_FORBIDDEN"}
+        if forbidden != set(branch.get("not", {}).get("required", ())):
+            raise ValueError(f"the {kind} command does not forbid what its table forbids: {sorted(forbidden)}")
         tables[kind] = mapping(entries)
     return mapping(tables)
 
@@ -150,7 +176,7 @@ def tables(load) -> dict[str, Tree]:
         "PROVIDER_INFO": provider_info(walker),  # before the frame that lists it
         **finished(walker),
         "WINDOW": walker.table("common", "/$defs/rate_limit_window"),
-        "STATUS_ROW": status_row(walker),
+        "STATUS_ROW": mapping(row_members(walker)),
         "STATUS_KEY_VALUES": key_values(walker),
         "STATUS": status(walker),
         "CHECKED": walker.table("checked", "", "_ClosedMembers"),
@@ -163,6 +189,9 @@ def tables(load) -> dict[str, Tree]:
 
 def render(model) -> str:
     """The module of the frame tables."""
+    for path in sorted(model.SCHEMAS.glob("*.schema.json")):
+        stem = path.name.removesuffix(".schema.json")
+        annotations.check(model.load(stem), stem)
     bodies = [f"{name} = {tree.render('', f'{name} = ')}" for name, tree in tables(model.load).items()]
     text = "\n".join(bodies)
     helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
