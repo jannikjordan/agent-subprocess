@@ -117,9 +117,6 @@ These rules apply to the core, every SDK and `scripts/`.
 - Reviewers search for an existing home of new logic, a rule or copy inside an SDK,
   dead code and new size exceptions. An avoidable duplicate blocks the PR.
 
-Until the core rules plan is finished, the existing Python checks may stay, but no new one
-is added.
-
 ## Git
 
 - Use `dev` for integration and `main` for owner-controlled promotion and
