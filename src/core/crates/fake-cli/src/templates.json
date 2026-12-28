@@ -42,6 +42,19 @@
     "claude_code_version": "2.1.340",
     "uuid": "00000000-0000-4000-8000-000000000001"
   },
+  "claude.command_refused": {
+    "type": "assistant",
+    "session_id": {"$var": "session_id"},
+    "parent_tool_use_id": null,
+    "uuid": "00000000-0000-4000-8000-000000000005",
+    "local_command_source": "<local-command-stdout>/compact isn't available in this environment.</local-command-stdout>",
+    "local_command_outcome": {"kind": "unavailable_headless"},
+    "message": {
+      "role": "assistant",
+      "model": "<synthetic>",
+      "content": [{"type": "text", "text": "/compact isn't available in this environment."}]
+    }
+  },
   "claude.system_status": {
     "type": "system",
     "subtype": "status",

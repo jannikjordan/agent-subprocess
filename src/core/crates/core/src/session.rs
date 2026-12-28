@@ -728,6 +728,7 @@ mod tests {
             deadline: None,
             end: None,
             provider_failure: None,
+            turn_failure: None,
             usage_summary: None,
             next_mode: None,
         });
@@ -2310,6 +2311,56 @@ mod tests {
                 });
             });
         }
+    }
+
+    /// Deliver a refusal and then `end` to one open turn, of a chat and of
+    /// a configured run. Returns the chat's `turn_finished` data and the code
+    /// of the failure the run recorded.
+    fn refused_turn(end: impl Fn() -> ProviderEvent, backlog: bool) -> (Value, Option<&'static str>) {
+        let deliver = |mode: Mode<'_>| {
+            let mut data = Value::Null;
+            with_mode_turn(mode, None, false, None, |mut session, _controls, provider, mut queued, _| {
+                runtime().block_on(async {
+                    let (_, close) = watch::channel(None);
+                    let refusal = ProviderEvent::TurnFailure(1, Failure::command_refused());
+                    provider.send(refusal).await.unwrap();
+                    session.pump(&mut queued, &close, false).unwrap();
+                    session.backlog = backlog;
+                    provider.send(end()).await.unwrap();
+                    session.pump(&mut queued, &close, false).unwrap();
+                    session.finish_turn().unwrap();
+                    while let Some(frame) = session.writer.take_session_event() {
+                        if frame["kind"] == "turn_finished" {
+                            data = frame["data"].clone();
+                        }
+                    }
+                });
+            });
+            data
+        };
+        let mut run = one_turn::State::for_test(Provider::Claude);
+        deliver(Mode::OneTurn(&mut run));
+        (deliver(Mode::Chat), run.failure_code())
+    }
+
+    #[test]
+    fn a_refused_turn_ends_invalid_request_unless_something_stronger_ends_it() {
+        for native in ["completed", "failed"] {
+            let (data, run) = refused_turn(|| ProviderEvent::Finished(1, native), false);
+            assert_eq!(data["error"]["code"], "invalid_request", "{native}: {data}");
+            assert_eq!(run, Some("invalid_request"), "{native}");
+        }
+        let (data, run) = refused_turn(|| ProviderEvent::Finished(1, "interrupted"), false);
+        assert_eq!((data["outcome"].as_str(), run), (Some("interrupted"), None), "{data}");
+        let (data, run) = refused_turn(|| ProviderEvent::FinishedAfterInterrupt(1, "failed"), false);
+        assert_eq!(data["error"]["code"], "provider_error", "{data}");
+        assert_eq!(run, None);
+        let (data, run) = refused_turn(|| ProviderEvent::FinishedAfterInterrupt(1, "completed"), false);
+        assert_eq!((data["outcome"].as_str(), run), (Some("completed"), None), "{data}");
+        assert!(data["error"].is_null(), "{data}");
+        let (data, run) = refused_turn(|| ProviderEvent::Finished(1, "completed"), true);
+        assert_eq!(data["error"]["code"], event_backlog().code, "{data}");
+        assert_eq!(run, None);
     }
 
     #[test]

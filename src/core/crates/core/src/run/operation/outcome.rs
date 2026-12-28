@@ -285,7 +285,11 @@ pub(super) fn settle_provider(
     answer: std::result::Result<(), Failure>,
     order: FailureOrder,
 ) -> std::result::Result<(), Failure> {
-    let native = decoder.error.as_ref();
+    // A refusal stands only beside an accepted terminal result. Without one,
+    // the run ends as it would without the refusal.
+    let native = decoder.error.as_ref().filter(|_| {
+        !decoder.refused() || decoder.terminal && terminal_problem.is_none()
+    });
     if native.is_none() && exit.code == 0 && terminal_problem.is_none() && answer.is_ok() {
         return Ok(());
     }

@@ -7,7 +7,9 @@ use crate::base::failure::Failure;
 use crate::run::image_input::{Image, refused, unsupported, validator::Media};
 use crate::system::process::{MAX_RECORD, Reply, Stop, check_deadline};
 use crate::providers::session_events::PromptIds;
-use crate::providers::{Launch, Permission, Session, claude_launch, recognized_error};
+use crate::providers::{
+    Launch, Permission, Session, claude_launch, recognized_error, refused_command,
+};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -66,6 +68,8 @@ pub(crate) struct HeldTurn {
     /// The turn after the release has reported its `init`.
     initialized: bool,
     trigger_replayed: bool,
+    /// A refused command runs no model, so its result counts no turn.
+    command_refused: bool,
     record_limit: usize,
     delivered: Arc<AtomicBool>,
 }
@@ -155,6 +159,7 @@ impl HeldTurn {
             stage: Stage::Initialize,
             initialized: false,
             trigger_replayed: false,
+            command_refused: false,
             record_limit: largest + ENVELOPE_BYTES,
             delivered: Arc::new(AtomicBool::new(false)),
         }
@@ -373,16 +378,29 @@ impl HeldTurn {
             }
             self.initialized = true;
         }
+        if !names_other(&value, &self.trigger_id)
+            && value.as_object().is_some_and(|record| {
+                refused_command(record, self.session.as_str(), self.initialized, false).is_some()
+            })
+        {
+            self.command_refused = true;
+        }
         if value["type"] != "result" {
             return provider_record(record);
         }
         let ran = self.initialized
             && self.trigger_replayed
             && value["num_turns"].as_u64().is_some_and(|turns| turns > 0);
-        if names_other(&value, &self.trigger_id) || value["is_error"] == false && !ran {
+        let idle = value["is_error"] == false && !ran;
+        if names_other(&value, &self.trigger_id) || idle && !self.command_refused {
             return Err(unordered());
         }
         provider_record(record)?;
+        // Only a refusal excuses a missing turn, so such a run cannot succeed,
+        // whatever the run decoder made of the refusal.
+        if idle {
+            return Err(Failure::command_refused());
+        }
         // The result is terminal for this isolated, one-turn process.
         self.stage = Stage::Finished;
         Ok(Reply::Close)
@@ -426,6 +444,7 @@ pub(crate) mod native {
 mod tests {
     use super::native::{MODEL, SESSION, init, lifecycle, ready, replay, result};
     use super::*;
+    use crate::providers::Decoder;
     use crate::run::image_input::{TEST_ACCEPTANCE_LIMIT, within_acceptance};
     use crate::system::process::{Invocation, RecordMode, run_child, start_test_spawner, stop_channel};
     use std::path::PathBuf;
@@ -491,6 +510,7 @@ mod tests {
         media: &[Media],
         prompt: &str,
         admission: Option<Failure>,
+        mut decoder: Option<&mut Decoder>,
     ) -> (Result<(), String>, bool, Vec<String>) {
         start_test_spawner();
         let root = crate::system::platform::TemporaryDirectory::new().unwrap();
@@ -518,6 +538,9 @@ mod tests {
                 |record| {
                     let value: Value = serde_json::from_slice(record).unwrap();
                     decoded.push(value["type"].as_str().unwrap().to_owned());
+                    if let Some(decoder) = decoder.as_deref_mut() {
+                        decoder.decode(record)?;
+                    }
                     Ok(Reply::Nothing)
                 },
             )
@@ -550,11 +573,86 @@ mod tests {
 
     async fn witness(script: Vec<Value>, admission: Option<Failure>) -> (Result<(), String>, bool, Vec<String>) {
         let images = DATA.map(|data| Image { data: data.to_owned() });
-        drive(script, &images, &MEDIA, PROMPT, admission).await
+        drive(script, &images, &MEDIA, PROMPT, admission, None).await
     }
 
     fn refused(code: &str, released: bool) -> (Result<(), String>, bool, Vec<String>) {
         (Err(code.to_owned()), released, Vec::new())
+    }
+
+    fn command_refusal() -> Value {
+        json!({"$template":"claude.command_refused", "session_id":SESSION})
+    }
+
+    /// Run a released turn through the run decoder. Returns the outcome, the
+    /// records the decoder received and its failure code.
+    async fn refused_turn(records: Vec<Value>) -> (Result<(), String>, Vec<String>, Option<&'static str>) {
+        let mut script = start(acceptance());
+        script.push(json!({"expect":user(TRIGGER_ID, true, &prompt()), "exact":true}));
+        script.extend(records);
+        let images = DATA.map(|data| Image { data: data.to_owned() });
+        let mut decoder = Decoder::new(crate::providers::Provider::Claude, Permission::PromptOnly);
+        let (outcome, _, decoded) =
+            drive(script, &images, &MEDIA, PROMPT, None, Some(&mut decoder)).await;
+        (outcome, decoded, decoder.error.map(|error| error.code))
+    }
+
+    fn zero_turns() -> Value {
+        result(json!(TRIGGER_ID), 0, "Synthetic refusal.")
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_fails_the_run_after_the_decoder_read_its_result() {
+        let records = sends([
+            lifecycle(json!(HELD_ID), "completed"),
+            init(),
+            replay(json!(TRIGGER_ID), prompt()),
+            command_refusal(),
+            zero_turns(),
+        ]);
+        let (outcome, decoded, failure) = refused_turn(records).await;
+        assert_eq!(outcome, Err("invalid_request".to_owned()));
+        assert_eq!(decoded, ["command_lifecycle", "system", "assistant", "result"]);
+        assert_eq!(failure, Some("invalid_request"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_fails_without_a_trigger_replay_or_a_clear_replay_mark() {
+        let plain = refused_turn(sends([init(), command_refusal(), zero_turns()])).await;
+        // The guard reads the last of two members, the run decoder neither.
+        let line = json!({"type":"assistant", "session_id":SESSION, "message":{"model":"<synthetic>"},
+            "local_command_outcome":{"kind":"unavailable_headless"}}).to_string();
+        let mut records = sends([init()]);
+        records.push(json!({"send_raw":format!("{{\"isReplay\":true,\"isReplay\":false,{}", &line[1..])}));
+        records.extend(sends([zero_turns()]));
+        let ambiguous = refused_turn(records).await;
+        for (outcome, _, _) in [plain, ambiguous] {
+            assert_eq!(outcome, Err("invalid_request".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_another_prompt_or_a_broken_result_is_no_refusal() {
+        let mut foreign = command_refusal();
+        foreign["user_message_uuid"] = json!("other");
+        let mut broken = zero_turns();
+        broken["result"] = json!(1);
+        for records in [[init(), foreign, zero_turns()], [init(), command_refusal(), broken]] {
+            let (outcome, _, _) = refused_turn(sends(records)).await;
+            assert_eq!(outcome, Err("protocol_error".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_the_turns_init_relaxes_no_result_check() {
+        let script = turn([
+            lifecycle(json!(HELD_ID), "completed"),
+            json!({"$template":"claude.command_refused", "session_id":SESSION}),
+            init(),
+            result(json!(TRIGGER_ID), 0, "Synthetic refusal."),
+        ]);
+        let (outcome, _, _) = witness(script, None).await;
+        assert_eq!(outcome, Err("protocol_error".to_owned()));
     }
 
     #[tokio::test]
@@ -712,7 +810,7 @@ mod tests {
             replay(json!(TRIGGER_ID), json!([{"type":"text","text":long}])),
             result(json!(TRIGGER_ID), 1, "Synthetic answer."),
         ]));
-        let (outcome, released, _) = drive(script, &images, &media, &long, None).await;
+        let (outcome, released, _) = drive(script, &images, &media, &long, None, None).await;
         assert_eq!((outcome, released), (Ok(()), true));
     }
 }
