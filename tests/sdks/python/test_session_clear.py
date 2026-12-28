@@ -44,7 +44,9 @@ def message(text, session, number):
             ended(text.lower(), number, user_message_uuid=MINE, session_id=session)]
 
 
-class ClearTest(sessions.NativeSessionCase):
+class ClearCase(sessions.NativeSessionCase):
+    """How a chat with a `/clear` is scripted and read."""
+
     def script(self, *steps, first="First"):
         opening = [user(first, "default"), *message(first, CLAUDE_ID, 90)[1:]] if first else []
         return claude_scenario(self.workspace, "manual", *opening, *steps)
@@ -77,6 +79,18 @@ class ClearTest(sessions.NativeSessionCase):
         await self.accepted(session.close())
         await self.terminal(events, "closed", error=None, native_session_id=native_session_id)
 
+    def old_agent(self, script_tail, *, background_card=False):
+        """A first turn that leaves a background agent, then `/clear`."""
+        card = [claude_child_approval("held", **DENIED)[0]] if background_card else []
+        script = claude_scenario(
+            self.workspace, "manual", user("First", "default"), init(CLAUDE_ID), *started(),
+            said("first", user_message_uuid=MINE), ended("first", 90, user_message_uuid=MINE), *card,
+            *script_tail,
+        )
+        return self.opened(script)
+
+
+class ClearTest(ClearCase):
     async def ends_as_today(self, *steps, code="unsupported_setting"):
         async with self.opened(self.script(*steps)) as (_, session):
             events = session.events()
@@ -262,10 +276,10 @@ class ClearTest(sessions.NativeSessionCase):
     async def test_an_open_tool_call_of_the_old_session_ends_at_the_reset(self):
         async with self.old_agent([user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID)]) as (_, session):
             events = session.events()
-            await self.turn(session, events, "First")
+            first = await self.turn(session, events, "First")
             seen = await self.turn(session, events, "/clear")
-            ends = [(event.call_id, event.status) for event in seen if isinstance(event, ToolCall)]
-            self.assertEqual(ends, [("toolu-1", "failed")])
+            ends = [(event.call_id, event.status, event.turn_id) for event in seen if isinstance(event, ToolCall)]
+            self.assertEqual(ends, [("toolu-1", "failed", first[-1].turn_id)])
             await self.close(session, events)
 
     @needs_debug_core
@@ -281,24 +295,16 @@ class ClearTest(sessions.NativeSessionCase):
                 self.assertEqual(reported.native_session_id, NEW_ID)
                 await self.accepted(other.close())
 
-    def old_agent(self, script_tail, *, background_card=False):
-        """A first turn that leaves a background agent, then `/clear`."""
-        card = [claude_child_approval("held", **DENIED)[0]] if background_card else []
-        script = claude_scenario(
-            self.workspace, "manual", user("First", "default"), init(CLAUDE_ID), *started(),
-            said("first", user_message_uuid=MINE), ended("first", 90, user_message_uuid=MINE), *card,
-            *script_tail,
-        )
-        return self.opened(script)
-
     @needs_debug_core
     async def test_a_shown_card_of_an_old_agent_ends_at_the_reset(self):
         denied = expected(claude_response("held", DENIED))
         async with self.old_agent([user("/clear"), reset(), denied, init(NEW_ID), cleared_result(NEW_ID)],
                                         background_card=True) as (_, session):
             events = session.events()
-            await self.turn(session, events, "First")
-            await self.until(events, ApprovalRequest)
+            # The card may come before or after the end of its turn.
+            first = await self.turn(session, events, "First")
+            if not any(isinstance(event, ApprovalRequest) for event in first):
+                await self.until(events, ApprovalRequest)
             seen = await self.turn(session, events, "/clear")
             self.assertEqual((self.states(seen), seen[-1].outcome), ([NEW_ID], "completed"))
             await self.close(session, events)

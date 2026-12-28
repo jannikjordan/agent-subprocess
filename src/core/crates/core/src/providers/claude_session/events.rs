@@ -4,7 +4,7 @@ use crate::base::failure::Result;
 use crate::providers::session_events::{
     DATA, TEXT, TextPrefix, deltas, emit, file_changes, plan, prefix, tool, tool_text, tool_value,
 };
-use crate::session::ProviderEvents;
+use crate::session::{ProviderEvent, ProviderEvents};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -21,12 +21,16 @@ pub(super) struct Events {
     seen_calls: ReplayWindow<String, TURN_CALL_IDS>,
     tool_frames: ReplayWindow<(String, String), TOOL_FRAME_IDS>,
     tasks: BTreeMap<String, (String, &'static str)>,
+    /// A call is open that nothing tracks, so its end is never reported.
+    cut: bool,
     task_snapshot_complete: bool,
     /// The relay of an app-only session reports calls itself.
     tool_calls_omitted: bool,
 }
 
 struct Call {
+    /// The turn that published the start.
+    turn: u64,
     name: String,
     parent: Option<String>,
 }
@@ -61,15 +65,22 @@ impl Events {
 
     pub(super) fn start_turn(&mut self) {
         let room = CALLS - self.earlier.len();
+        self.cut |= self.calls.len() > room;
         self.earlier.extend(self.calls.drain().take(room));
         self.seen_calls.clear();
     }
 
-    /// End every published call that has no end, as an interrupted call ends.
-    pub(super) async fn end_calls(&mut self, events: &ProviderEvents, turn: u64) -> Result<()> {
+    /// End every published call that has no end, in its own turn, as an
+    /// interrupted call ends. The ends are marked truncated when calls beyond
+    /// the tracking limit get none.
+    pub(super) async fn end_calls(&mut self, events: &ProviderEvents) -> Result<()> {
         let open = std::mem::take(&mut self.calls).into_iter();
         for (id, call) in open.chain(std::mem::take(&mut self.earlier)) {
-            emit(events, turn, "tool_call", call.event(&id, "failed")).await?;
+            let mut data = call.event(&id, "failed");
+            if self.cut {
+                data["truncated"] = json!(true);
+            }
+            events.send(ProviderEvent::Late(call.turn, "tool_call", data)).await?;
         }
         Ok(())
     }
@@ -185,6 +196,7 @@ impl Events {
             return Ok(());
         }
         let call = Call {
+            turn,
             name: name.to_owned(),
             parent: parent.map(str::to_owned),
         };
@@ -192,6 +204,7 @@ impl Events {
         if self.calls.len() < CALLS {
             self.calls.insert(id.to_owned(), call);
         } else {
+            self.cut = true;
             data["truncated"] = json!(true);
         }
         let input = &block["input"];
@@ -496,4 +509,26 @@ fn structured_patch(value: &Value) -> Option<TextPrefix> {
         }
     }
     Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ends_of_a_reset_say_when_calls_went_untracked() {
+        let (events, mut received) = ProviderEvents::for_test();
+        let mut output = Events::default();
+        for number in 0..=CALLS {
+            let block = json!({"id":format!("c{number}"), "name":"Read"});
+            let id = format!("c{number}");
+            output.start_call(&events, 1, None, &id, &block).await.unwrap();
+            received.try_recv().unwrap();
+        }
+        output.end_calls(&events).await.unwrap();
+        let Ok(ProviderEvent::Late(1, "tool_call", data)) = received.try_recv() else {
+            panic!("an end of the first turn")
+        };
+        assert_eq!(data["truncated"], true);
+    }
 }

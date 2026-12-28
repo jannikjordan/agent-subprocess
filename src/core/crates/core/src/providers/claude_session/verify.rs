@@ -111,7 +111,9 @@ impl<'a> Connection<'a> {
             let pinned = self.pinned;
             // A reset keeps the old claim until the new identity is published.
             let cleared = self.cleared.awaits_init();
-            let left = cleared.then(|| self.cleared.attesting()).flatten();
+            if cleared {
+                self.cleared.attesting();
+            }
             self.verification = Some(Box::pin(async move {
                 let bind = store.clone();
                 process::bounded_fs(
@@ -122,10 +124,6 @@ impl<'a> Connection<'a> {
                 )
                 .await?;
                 if cleared {
-                    // A reset before any `init` leaves a session nobody claimed yet.
-                    if let Some(left) = left {
-                        events.claim_left_session(&left, deadline).await?;
-                    }
                     events.switch_writer_claim(&claim_id, deadline).await?;
                 } else {
                     events.confirm_writer_claim(&claim_id, deadline).await?;
@@ -179,8 +177,13 @@ impl<'a> Connection<'a> {
         if cleared {
             self.events.send_cleared(self.report("attested"), self.can_reopen()).await?;
         }
+        // Frames of the new session are read only now, as any other frame.
         for frame in std::mem::take(&mut self.deferred) {
-            Box::pin(self.receive(frame, false)).await?;
+            if cleared {
+                Box::pin(self.take_frame(frame, false)).await?;
+            } else {
+                Box::pin(self.receive(frame, false)).await?;
+            }
         }
         if !self.ready {
             self.report_ready().await?;

@@ -1,13 +1,15 @@
 //! `/clear` in a chat: the CLI goes on in a new session. Every native session is
-//! one generation. A reset opens the next one, which counts once its `init`
-//! passes the whole attestation and the claim; nothing of an earlier one acts
-//! or shows again. A frame is checked for its generation here, before anything
-//! else reads it.
+//! one generation. Accepting the reset is one step: the old claim is held, the
+//! old identity is withdrawn and everything of it ends. The new session counts
+//! once its `init` passes the whole attestation and the claim; until then its
+//! frames wait. A frame is checked for its generation here, before anything
+//! else reads it, and agent activity counts only with proof from the current
+//! generation.
 
-use super::replay::ReplayWindow;
 use super::*;
 
-/// Sub-agents kept by name in one generation and as retired.
+/// Sub-agents and their spawning calls kept by name in one generation, and the
+/// retired ones of the whole chat.
 const AGENTS: usize = 4096;
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -35,12 +37,12 @@ pub(super) struct Cleared {
     phase: Phase,
     /// The native sessions a reset left. None of them is current again.
     sessions: HashSet<String>,
-    /// The last one left, whose claim the new one replaces.
-    left: Option<String>,
-    /// The sub-agents with a start record in this generation.
+    /// The tasks with a start record in this generation.
     started: HashSet<String>,
-    /// Those of earlier generations.
-    retired: ReplayWindow<String, AGENTS>,
+    /// The calls of this generation that can start a sub-agent.
+    calls: HashSet<String>,
+    /// The tasks of earlier generations. None of them counts again.
+    retired: HashSet<String>,
 }
 
 impl Cleared {
@@ -49,11 +51,9 @@ impl Cleared {
         self.phase == Phase::AwaitingInit
     }
 
-    /// The `init` of the new session is being attested. Returns the session
-    /// that was left.
-    pub(super) fn attesting(&mut self) -> Option<String> {
+    /// The `init` of the new session is being attested.
+    pub(super) fn attesting(&mut self) {
         self.phase = Phase::Attesting;
-        self.left.clone()
     }
 
     /// The attestation is complete. True when it followed a reset.
@@ -65,61 +65,105 @@ impl Cleared {
         id.is_some_and(|id| self.sessions.contains(id))
     }
 
-    /// After a reset an agent counts only with a start record of its generation.
-    fn is_current_agent(&self, id: &str) -> bool {
-        self.sessions.is_empty() || self.started.contains(id)
+    /// Whether the frame is agent activity that no start of this generation
+    /// proves. Before the first reset everything is of this generation.
+    fn is_unproven(&self, frame: &Value) -> bool {
+        if self.sessions.is_empty() {
+            return false;
+        }
+        let request = &frame["request"];
+        let asker = request["agent_id"]
+            .as_str()
+            .filter(|_| request["subtype"] == "can_use_tool");
+        let task = frame["task_id"].as_str().filter(|_| frame["type"] == "system");
+        let parent = frame["parent_tool_use_id"].as_str();
+        asker.is_some_and(|agent| !self.started.contains(agent))
+            || task.is_some_and(|task| {
+                self.retired.contains(task)
+                    || frame["subtype"] != "task_started" && !self.started.contains(task)
+            })
+            || parent.is_some_and(|call| !self.calls.contains(call))
     }
 
-    /// What `frame` may do; `native` is the ID of the current session.
-    fn admit(&mut self, frame: &Value, native: Option<&str>, closing: bool) -> Admission {
-        let session = frame["session_id"].as_str();
+    /// Remember the starts that this frame of the current session proves.
+    fn record(&mut self, frame: &Value, native: Option<&str>) {
+        if native.is_none() || frame["session_id"].as_str() != native {
+            return;
+        }
+        let mut keep = |calls: bool, id: &Value| {
+            let set = if calls { &mut self.calls } else { &mut self.started };
+            if let Some(id) = id.as_str().filter(|_| set.len() < AGENTS) {
+                set.insert(id.to_owned());
+            }
+        };
+        if frame["subtype"] == "task_started" {
+            keep(false, &frame["task_id"]);
+            keep(true, &frame["tool_use_id"]);
+        }
+        let blocks = frame["message"]["content"].as_array();
+        for block in blocks.into_iter().flatten() {
+            if block["type"] == "tool_use"
+                && block["name"].as_str().is_some_and(agents::is_spawn_tool)
+            {
+                keep(true, &block["id"]);
+            }
+        }
+    }
+
+    /// What `frame` may do; `native` is the ID of the current session. Entries
+    /// of a task list that nothing proves are taken out.
+    fn admit(&mut self, frame: &mut Value, native: Option<&str>, closing: bool) -> Admission {
         let kind = frame["type"].as_str();
         let request = kind == Some("control_request");
-        let asks = request && frame["request"]["subtype"] == "can_use_tool";
-        let task = frame["task_id"].as_str().filter(|_| kind == Some("system"));
-        let unknown = frame["request"]["agent_id"]
-            .as_str()
-            .is_some_and(|agent| asks && !self.is_current_agent(agent));
-        if self.is_retired_session(session)
-            || unknown
-            || task.is_some_and(|task| self.retired.contains(task))
+        let refused = if request { Admission::Deny } else { Admission::Drop };
+        if self.is_retired_session(frame["session_id"].as_str()) {
+            return refused;
+        }
+        if self.phase != Phase::Settled {
+            return match kind {
+                Some("control_response" | "control_cancel_request") => Admission::Pass,
+                _ if request => Admission::Deny,
+                _ if closing => Admission::Drop,
+                _ => Admission::Hold,
+            };
+        }
+        if self.is_unproven(frame) {
+            return refused;
+        }
+        self.record(frame, native);
+        if !self.sessions.is_empty()
+            && let Some(tasks) = frame.get_mut("tasks").and_then(Value::as_array_mut)
         {
-            return if request { Admission::Deny } else { Admission::Drop };
+            tasks.retain(|task| {
+                task["task_id"]
+                    .as_str()
+                    .is_some_and(|id| self.started.contains(id))
+            });
         }
-        if frame["subtype"] == "task_started"
-            && frame["task_type"] == "local_agent"
-            && session.is_some()
-            && session == native
-            && self.started.len() < AGENTS
-            && let Some(task) = task
-        {
-            self.started.insert(task.to_owned());
-        }
-        match (self.phase, kind) {
-            (Phase::Settled, _) | (_, Some("control_response" | "control_cancel_request")) => {
-                Admission::Pass
-            }
-            (_, Some("control_request")) => Admission::Deny,
-            (_, Some("system")) if frame["subtype"] == "commands_changed" => Admission::Pass,
-            (Phase::Attesting, _) if !closing => Admission::Hold,
-            _ => Admission::Drop,
-        }
+        Admission::Pass
     }
 
-    fn accept(&mut self, old: &str) {
+    /// Open the next generation. Fails when the retired agents could not all
+    /// be remembered.
+    fn accept(&mut self, old: &str) -> Result<()> {
+        if self.retired.len() + self.started.len() > AGENTS {
+            return Err(Failure::unsupported(
+                "The chat started too many sub-agents to be cleared.",
+            )
+            .into());
+        }
         self.phase = Phase::AwaitingInit;
         self.sessions.insert(old.to_owned());
-        self.left = Some(old.to_owned());
-        for agent in self.started.drain() {
-            self.retired.insert(agent);
-        }
+        self.retired.extend(self.started.drain());
+        self.calls.clear();
+        Ok(())
     }
 }
 
 impl Connection<'_> {
     /// Take a frame that its generation decides about. True when nothing else
     /// may see it now.
-    pub(super) async fn observe_clear(&mut self, frame: &Value, closing: bool) -> Result<bool> {
+    pub(super) async fn observe_clear(&mut self, frame: &mut Value, closing: bool) -> Result<bool> {
         let kind = frame["type"].as_str();
         if kind == Some("conversation_reset") && !closing && !self.failed {
             // Which session follows two resets is not known.
@@ -150,7 +194,15 @@ impl Connection<'_> {
         }
         match self.cleared.admit(frame, self.native_id.as_deref(), closing) {
             Admission::Pass => return Ok(false),
-            Admission::Hold => self.hold(frame.clone())?,
+            Admission::Hold => {
+                if self.deferred.len() >= CONTROL_QUEUE {
+                    return Err(Failure::protocol(
+                        "Claude sent too much before the new session was attested.",
+                    )
+                    .into());
+                }
+                self.hold(frame.clone())?;
+            }
             Admission::Deny => {
                 self.send(codec::deny(codec::id(&frame["request_id"])?, None, false))?
             }
@@ -179,14 +231,19 @@ impl Connection<'_> {
             && current.is_some()
     }
 
-    /// End everything of the old session: its requests and cards, its agents,
-    /// its tool calls, its held frames and a turn the CLI started itself. The
-    /// turn of the command stays open.
+    /// Accept the reset: withdraw the old identity, hold its claim and end
+    /// everything of it: its requests and cards, its agents, its tool calls,
+    /// its held frames and a turn the CLI started itself. The turn of the
+    /// command stays open.
     pub(super) async fn revoke_old_session(&mut self, old: &str) -> Result<()> {
-        self.cleared.accept(old);
+        self.cleared.accept(old)?;
         self.native_id = None;
         self.title = None;
-        self.attest_by = Some(control_deadline(hook_label!("claude-attestation")));
+        let deadline = control_deadline(hook_label!("claude-attestation"));
+        self.attest_by = Some(deadline);
+        self.events.send(ProviderEvent::Resetting).await?;
+        // A reset before any `init` leaves a session nobody claimed yet.
+        self.events.claim_left_session(old, deadline).await?;
         self.events.ledger(|ledger| {
             ledger.verifying();
             ledger.new_generation();
@@ -198,10 +255,7 @@ impl Connection<'_> {
         if let Some(turn) = cli {
             self.events.stop_grants(turn);
         }
-        // The turn of the command still takes events.
-        if let Some(turn) = &self.turn {
-            self.output.end_calls(self.events, turn.id).await?;
-        }
+        self.output.end_calls(self.events).await?;
         self.output = events::Events::default();
         self.sweep().await?;
         if let Some(turn) = cli {
@@ -222,36 +276,78 @@ mod tests {
 
     fn started(task: &str, session: &str) -> Value {
         json!({"type":"system", "subtype":"task_started", "task_type":"local_agent",
-            "task_id":task, "session_id":session})
+            "task_id":task, "session_id":session, "tool_use_id":format!("call-{task}")})
+    }
+
+    fn admit(cleared: &mut Cleared, frame: Value) -> Admission {
+        cleared.admit(&mut frame.clone(), Some("new"), false)
+    }
+
+    fn cleared_once() -> Cleared {
+        let mut cleared = Cleared::default();
+        cleared.admit(&mut started("before", "old"), Some("old"), false);
+        cleared.accept("old").unwrap();
+        cleared.attesting();
+        cleared.settled();
+        cleared
     }
 
     #[test]
     fn an_agent_counts_only_with_a_start_of_its_generation() {
         let mut cleared = Cleared::default();
-        let admit = |cleared: &mut Cleared, frame: &Value| cleared.admit(frame, Some("new"), false);
-        assert_eq!(admit(&mut cleared, &asked("early")), Admission::Pass);
-        cleared.admit(&started("before", "old"), Some("old"), false);
-        cleared.accept("old");
-        cleared.settled();
+        assert_eq!(admit(&mut cleared, asked("early")), Admission::Pass);
+        let mut cleared = cleared_once();
         for agent in ["before", "early", "unseen"] {
-            assert_eq!(admit(&mut cleared, &asked(agent)), Admission::Deny);
+            assert_eq!(admit(&mut cleared, asked(agent)), Admission::Deny);
         }
-        assert_eq!(admit(&mut cleared, &started("before", "new")), Admission::Drop);
-        assert_eq!(admit(&mut cleared, &started("after", "new")), Admission::Pass);
-        assert_eq!(admit(&mut cleared, &asked("after")), Admission::Pass);
+        assert_eq!(admit(&mut cleared, started("before", "new")), Admission::Drop);
+        assert_eq!(admit(&mut cleared, started("after", "new")), Admission::Pass);
+        assert_eq!(admit(&mut cleared, asked("after")), Admission::Pass);
     }
 
     #[test]
-    fn a_candidate_session_passes_only_control_traffic() {
+    fn every_kind_of_agent_activity_needs_that_proof() {
+        let mut cleared = cleared_once();
+        let notified = |task| json!({"type":"system", "subtype":"task_notification",
+            "task_id":task, "session_id":"new"});
+        let child = |call| json!({"type":"assistant", "session_id":"new", "parent_tool_use_id":call});
+        assert_eq!(admit(&mut cleared, notified("ghost")), Admission::Drop);
+        assert_eq!(admit(&mut cleared, child("call-ghost")), Admission::Drop);
+        admit(&mut cleared, started("live", "new"));
+        assert_eq!(admit(&mut cleared, notified("live")), Admission::Pass);
+        assert_eq!(admit(&mut cleared, child("call-live")), Admission::Pass);
+        let mut listed = json!({"type":"system", "subtype":"background_tasks_changed",
+            "session_id":"new", "tasks":[{"task_id":"ghost"}, {"task_id":"live"}]});
+        assert_eq!(cleared.admit(&mut listed, Some("new"), false), Admission::Pass);
+        assert_eq!(listed["tasks"], json!([{"task_id":"live"}]));
+    }
+
+    #[test]
+    fn a_candidate_session_waits_and_only_control_traffic_passes() {
         let mut cleared = Cleared::default();
-        cleared.accept("old");
+        cleared.accept("old").unwrap();
         let text = json!({"type":"assistant", "session_id":"new"});
+        let listed = json!({"type":"system", "subtype":"commands_changed"});
         let answered = json!({"type":"control_response"});
-        assert_eq!(cleared.admit(&text, None, false), Admission::Drop);
-        cleared.attesting();
-        assert_eq!(cleared.admit(&text, Some("new"), false), Admission::Hold);
-        assert_eq!(cleared.admit(&text, Some("new"), true), Admission::Drop);
-        assert_eq!(cleared.admit(&asked("any"), Some("new"), false), Admission::Deny);
-        assert_eq!(cleared.admit(&answered, Some("new"), false), Admission::Pass);
+        let stale = json!({"type":"assistant", "session_id":"old"});
+        for frame in [&text, &listed] {
+            assert_eq!(admit(&mut cleared, frame.clone()), Admission::Hold);
+        }
+        assert_eq!(admit(&mut cleared, stale), Admission::Drop);
+        assert_eq!(cleared.admit(&mut text.clone(), None, true), Admission::Drop);
+        assert_eq!(admit(&mut cleared, asked("any")), Admission::Deny);
+        assert_eq!(admit(&mut cleared, answered), Admission::Pass);
+    }
+
+    #[test]
+    fn a_reset_that_cannot_remember_every_retired_agent_ends_the_chat() {
+        let mut cleared = Cleared::default();
+        for number in 0..AGENTS {
+            admit(&mut cleared, started(&number.to_string(), "new"));
+        }
+        cleared.accept("old").unwrap();
+        cleared.settled();
+        admit(&mut cleared, started("next", "new"));
+        assert!(cleared.accept("newer").is_err());
     }
 }

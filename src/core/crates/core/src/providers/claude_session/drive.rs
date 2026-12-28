@@ -189,11 +189,11 @@ impl<'a> Connection<'a> {
     }
 
     /// Hand a frame to what decides about it: a reset, the app relay, the turn.
-    async fn take_frame(&mut self, frame: Value, closing: bool) -> Result<()> {
+    pub(super) async fn take_frame(&mut self, mut frame: Value, closing: bool) -> Result<()> {
         let ours = if self.app.is_some() {
             self.app_frame(&frame).await?
         } else {
-            !self.observe_clear(&frame, closing).await?
+            !self.observe_clear(&mut frame, closing).await?
         };
         if ours {
             self.receive(frame, closing).await?;

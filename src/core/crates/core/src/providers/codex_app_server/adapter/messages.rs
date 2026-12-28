@@ -103,7 +103,7 @@ impl<'a> Connection<'a> {
             if let Some(summary) = summary {
                 data["usage_summary"] = json!(summary);
             }
-            self.events.send(ProviderEvent::LateUsage(id, data)).await?;
+            self.events.send(ProviderEvent::Late(id, "usage", data)).await?;
         } else if let Some(turn) = active {
             let summary = self.interactive_usage.summary(false);
             self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;

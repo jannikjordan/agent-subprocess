@@ -70,14 +70,14 @@ impl<'a> Session<'a> {
                 self.startup_controls.clear();
                 self.reset_idle();
             }
-            event @ (ProviderEvent::Attested(..) | ProviderEvent::Cleared(..)) => {
-                self.attested(event)?
-            }
+            event @ (ProviderEvent::Attested(..)
+            | ProviderEvent::Cleared(..)
+            | ProviderEvent::Resetting) => self.identity(event)?,
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
             }
-            ProviderEvent::LateUsage(id, data) if !self.closing && self.mode.one_turn().is_none() => {
-                self.emit("usage", Some(id), data, SessionCapacity::Event);
+            ProviderEvent::Late(id, kind, data) if self.mode.one_turn().is_none() => {
+                self.late_event(id, kind, data)?
             }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
                 if kind == "usage" && let Some(usage) = self.turn.as_ref().and_then(|turn| turn.usage_summary) {
@@ -212,9 +212,27 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// The CLI attested its session, also the one after a reset.
-    fn attested(&mut self, event: ProviderEvent) -> Result<()> {
+    /// An update of a turn that may have ended. Usage is optional at the end of
+    /// a session; the end of a tool call is not.
+    fn late_event(&mut self, id: u64, kind: &str, data: Value) -> Result<()> {
+        let optional = kind == "usage";
+        if !(optional && self.closing)
+            && !self.emit(kind, Some(id), data, SessionCapacity::Event)
+            && !optional
+            && self.any_turn()
+        {
+            self.fail_turn_for_backlog()?;
+        }
+        Ok(())
+    }
+
+    /// The CLI left its session, or attested one, also the one after a reset.
+    fn identity(&mut self, event: ProviderEvent) -> Result<()> {
         let (report, mode_changes_after, replaced) = match event {
+            ProviderEvent::Resetting => {
+                self.native_id = Value::Null;
+                return Ok(());
+            }
             ProviderEvent::Attested(report, after) => (report, after, None),
             ProviderEvent::Cleared(report, after, replaced) => (report, after, Some(replaced)),
             _ => unreachable!("only attestations come here"),

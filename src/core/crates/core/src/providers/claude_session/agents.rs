@@ -8,6 +8,11 @@ use crate::session::authority::{Action, Origin};
 /// The tools that start or resume a sub-agent.
 const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", "SendMessage"];
 
+/// Whether a call of this tool can start or resume a sub-agent.
+pub(super) fn is_spawn_tool(name: &str) -> bool {
+    SPAWN_TOOLS.contains(&name)
+}
+
 impl Connection<'_> {
     pub(super) fn tracks_agents(&self) -> bool {
         self.settings.configured.is_none() && self.app.is_none()
@@ -20,9 +25,7 @@ impl Connection<'_> {
         };
         let spawning = blocks.iter().filter(|block| {
             block["type"] == "tool_use"
-                && block["name"]
-                    .as_str()
-                    .is_some_and(|name| SPAWN_TOOLS.contains(&name))
+                && block["name"].as_str().is_some_and(is_spawn_tool)
         });
         for id in spawning.filter_map(|block| block["id"].as_str()) {
             let by_call = frame["parent_tool_use_id"].as_str();

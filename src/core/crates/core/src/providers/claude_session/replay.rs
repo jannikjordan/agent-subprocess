@@ -22,13 +22,6 @@ impl<T: Clone + Eq + Hash, const LIMIT: usize> ReplayWindow<T, LIMIT> {
         self.order.clear();
     }
 
-    pub(super) fn contains<Q: Eq + Hash + ?Sized>(&self, id: &Q) -> bool
-    where
-        T: std::borrow::Borrow<Q>,
-    {
-        self.ids.contains(id)
-    }
-
     pub(super) fn insert(&mut self, id: T) -> bool {
         if !self.ids.insert(id.clone()) {
             return false;

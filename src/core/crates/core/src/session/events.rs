@@ -18,10 +18,13 @@ pub(crate) enum ProviderEvent {
     Attested(Value, Option<u64>),
     /// The session after a reset is attested; this report is never merged.
     Cleared(Value, Option<u64>, gate::Replaced),
+    /// The CLI left the session: its ID is no longer the chat's.
+    Resetting,
     Event(u64, String, Value),
+    /// An update of a turn that may have ended.
+    Late(u64, &'static str, Value),
     RunUsage(crate::run::run_usage::UsageObservation),
     TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
-    LateUsage(u64, Value),
     RunToolInventory(crate::rules::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     /// A sub-agent changed in the ledger; the driver reads it again.
