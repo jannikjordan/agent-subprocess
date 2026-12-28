@@ -15,20 +15,78 @@ _TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
 def across(walker, stem: str, node: dict) -> tuple:
     """The rules of an object node beside its members."""
     stated = {key: node[key] for key in (*ACROSS, "then", "else") if key in node}
-    if "allOf" in stated:  # a `$ref` there is merged into the members by the walker
-        stated["allOf"] = [entry for entry in stated["allOf"] if "$ref" not in entry and not _variant(entry)]
+    if "allOf" in stated:  # which variant tables say
+        stated["allOf"] = [entry for entry in stated["allOf"] if not variant(entry)]
         if not stated["allOf"]:
             del stated["allOf"]
+    extra = beyond(walker, stem, node.get("properties", {}))
     if not stated:
-        return ()
+        return extra
     rule = condition(walker, stem, stated)
-    return rule.args if rule.kind == "all" else (rule,)
+    return (*(rule.args if rule.kind == "all" else (rule,)), *extra)
 
 
-def _variant(entry: dict) -> bool:
-    """Whether a condition only picks the shape of `data`, which the variant tables say."""
-    data = entry.get("then", {}).get("properties", {})
-    return data.keys() == {"data"} and "$ref" in data["data"]
+def variant(entry: dict) -> bool:
+    """Whether a condition only picks the shape of `data`, which the variant tables say:
+    exactly `if` one `kind` `then` `data` is one `$ref`. Any other shape becomes a rule."""
+    if entry.keys() != {"if", "then"} or entry["if"].keys() != {"properties"} or entry["then"].keys() != {"properties"}:
+        return False
+    chosen, data = entry["if"]["properties"], entry["then"]["properties"]
+    return (chosen.keys() == {"kind"} and chosen["kind"].keys() == {"const"}
+            and data.keys() == {"data"} and data["data"].keys() == {"$ref"})
+
+
+# A named check of these reads any such value; what its schema says more is a rule.
+_LOOSE_CHECKS = {"is_str", "is_nonempty_str", "is_protocol_token"}
+_ARRAY_RULES = ("minItems", "maxItems", "prefixItems", "if", "then")
+
+
+def beyond(walker, stem: str, properties: dict) -> tuple:
+    """The rules of members whose schema says more than their `Field`."""
+    parts = []
+    for name, node in properties.items():
+        if name == "type" and "x-check" not in node:
+            continue  # the head says it
+        home, merged = walker.resolve(stem, node)
+        rule = _loose(walker, stem, node) if merged.get("x-check") in _LOOSE_CHECKS else None
+        if merged.get("type") == "array" and "x-check" not in merged:
+            rule = _array(walker, home, merged)
+        if rule is not None:
+            parts.append(Rule("member", (name, rule)))
+    return tuple(parts)
+
+
+def _loose(walker, stem: str, node: dict) -> Rule | None:
+    """The values a schema allows where the named check reads more."""
+    stated = {key: node[key] for key in ("$ref", "allOf", "oneOf", "anyOf", "const", "enum", "not") if key in node}
+    return condition(walker, stem, stated) if stated else None
+
+
+def _array(walker, stem: str, node: dict) -> Rule | None:
+    """What an array states beside its length, its item table and distinct scalars."""
+    stated = {key: node[key] for key in _ARRAY_RULES if key in node}
+    prefix = stated.get("prefixItems", [])
+    if prefix:  # the item table reads each entry, so only what a position adds is left
+        stated["prefixItems"] = [{key: value for key, value in entry.items() if key != "$ref"} for entry in prefix]
+    if "if" not in stated and not prefix:  # the `array` check or the item table holds the length
+        stated = {}
+    parts = [condition(walker, stem, stated)] if stated else []
+    items = node.get("items", {})
+    if "x-frame" in items:
+        parts.append(_replaced_items(walker, stem, items))
+    return _all(parts) if parts else None
+
+
+def _replaced_items(walker, stem: str, items: dict) -> Rule:
+    """What the schema of an item says beside the shape the frame takes instead."""
+    frame = items["x-frame"]
+    target, _, path = items["$ref"].partition("#")
+    stem = target.removesuffix(".schema.json") or stem
+    node = walker.stated(stem, path)
+    if node.get("unevaluatedProperties") is False and not walker.closed(frame):
+        raise ValueError(f"the frame shape of these items is not closed: {items}")
+    own = {key: node[key] for key in ("properties", "if", "then", "else") if key in node}
+    return Rule("items", (condition(walker, stem, own),))
 
 
 def condition(walker, stem: str, node: object) -> Rule:
@@ -70,9 +128,8 @@ def _keyword(walker, stem: str, node: dict, key: str, value) -> Rule | None:
     if key == "dependentSchemas":
         return _all([Rule("if", (Rule("requires", (name,)), rule(child), Rule("all")))
                      for name, child in value.items()])
-    if key == "type" and value in _TYPES:
-        # A member list beside `type: object` needs no rule of its own.
-        return None if value == "object" and "properties" in node else Rule("is", (value,))
+    if key == "type" and value in _TYPES:  # kept beside a member list: the others pass any value
+        return Rule("is", (value,))
     if key == "required":
         return Rule("requires", tuple(value))
     if key == "const":
@@ -82,7 +139,10 @@ def _keyword(walker, stem: str, node: dict, key: str, value) -> Rule | None:
     plain = {"not": "not", "contains": "contains", "items": "items", "propertyNames": "names"}
     if key in plain:
         return Rule(plain[key], (rule(value),))
-    counts = {"minLength": "min_length", "maxProperties": "max_members"}
+    if key == "prefixItems":
+        return Rule("prefix", tuple(rule(child) for child in value))
+    counts = {"minLength": "min_length", "maxProperties": "max_members",
+              "minItems": "min_items", "maxItems": "max_items"}
     if key in counts:
         return Rule(counts[key], (value,))
     raise ValueError(f"no rule stands for {key}: {node}")

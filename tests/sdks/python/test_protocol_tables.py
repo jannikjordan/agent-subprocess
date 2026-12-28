@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _repository import CORE_FEATURES, CURRENT
+from _description import Description
 from _policy_cells import CODEX_OPEN, CODEX_REASON, close_codex, load_generator
 
 from agent_subprocess import _protocol_tables
@@ -228,17 +229,44 @@ class ProtocolTablesTest(unittest.TestCase):
 
     def test_constraints_across_members_reach_the_description_and_the_csharp_tables(self):
         described = generator.describe_frames()
+        rule = generator.frames_writer.rules.Rule
         approval = described["SESSION_DATA"].tables["approval_request"]
-        self.assertTrue(approval.rules)
+        grant = rule("if", (
+            rule("member", ("decisions", rule("all", (
+                rule("is", ("array",)), rule("contains", (rule("in", ("allow_for_session",)),)))))),
+            rule("member", ("action", rule("requires", ("rule",)))), rule("all")))
+        self.assertIn(grant.args[1], [each.args[1] for each in approval.rules if each.kind == "if"])
         source = generator.RENDERERS["csharp_frames"]({})
         for decision in ("allow_for_session", "accept_for_session", "grant_root", "preview_complete"):
             self.assertIn(json.dumps(decision), source)
         # A keyword that no rule stands for must not be dropped.
         changed = deepcopy(generator.load("session-event"))
-        changed["$defs"]["notice"]["allOf"][0]["then"]["minItems"] = 1
+        changed["$defs"]["notice"]["allOf"][0]["then"]["multipleOf"] = 1
         with patch.object(generator, "load", lambda name, load=generator.load: (
-                changed if name == "session-event" else load(name))), self.assertRaisesRegex(ValueError, "minItems"):
+                changed if name == "session-event" else load(name))), self.assertRaisesRegex(ValueError, "multipleOf"):
             generator.describe_frames()
+
+    def test_a_successful_run_with_a_null_error_needs_no_failure_member(self):
+        """A condition on the members of `error` holds only for an object."""
+        description = Description(generator.describe_frames())
+        result = {"run_id": "r1", "provider": "claude", "status": "succeeded", "text": "x", "error": None}
+        frame = {"type": "finished", "result": result}
+        self.assertTrue(description.table("RUN_FINISHED", frame))
+        frame["result"] = {**result, "status": "failed", "text": None,
+                           "error": {"code": "usage_headroom", "message": "x"}}
+        self.assertFalse(description.table("RUN_FINISHED", frame))  # no usage readings
+
+    def test_a_structure_whose_constraints_would_be_dropped_is_refused(self):
+        session = generator.load("session-event")
+        other_shape, own_value = deepcopy(session), deepcopy(session)
+        other_shape["allOf"][0]["then"]["required"] = ["turn_id"]
+        own_value["$defs"]["approval_request_id"]["pattern"] = "^a$"
+        walker = generator.frames_writer.Walker(generator.load)
+        # A variant that states more than which `data` it takes becomes a rule.
+        self.assertFalse(generator.frames_writer.rules.variant(other_shape["allOf"][0]))
+        self.assertTrue(generator.frames_writer.rules.variant(session["allOf"][0]))
+        with self.assertRaisesRegex(ValueError, "do not join pattern"):
+            walker.resolve("session-event", {"$ref": "common.schema.json#/$defs/wire_id", "pattern": "^a$"})
 
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:

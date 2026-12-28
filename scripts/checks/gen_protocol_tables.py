@@ -524,6 +524,11 @@ def describe_frames() -> dict:
     return frames_writer.describe(load, sorted(path.name.removesuffix(".schema.json") for path in SCHEMAS.glob("*.schema.json")))
 
 
+def describe_dispatch() -> dict:
+    """The table each frame type takes, from the schemas."""
+    return frames_writer.dispatch(load)
+
+
 def render_frames(_data: dict) -> str:
     """The Python SDK's frame tables."""
     return python_writer.render_frames(describe_frames())
@@ -551,7 +556,7 @@ def render_case_schema(_data: dict) -> str:
 
 RENDERERS = {"python": render_python, "python_frames": render_frames, "rust": render_rust, "case_schema": render_case_schema,
              "csharp_tables": lambda data: csharp_writer.render_tables(data, SimpleNamespace(**globals())),
-             "csharp_frames": lambda _data: csharp_writer.render_frames(describe_frames())}
+             "csharp_frames": lambda _data: csharp_writer.render_frames(describe_frames(), describe_dispatch())}
 
 
 class ArgumentParser(argparse.ArgumentParser):

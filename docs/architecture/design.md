@@ -48,7 +48,7 @@ src/core/              Rust workspace
 src/protocol/
   schema/              JSON Schema 2020-12 for every message
 src/sdks/python/       agent_subprocess
-src/sdks/nodejs/       planned: TypeScript ESM package and platform packages
+src/sdks/nodejs/       planned: TypeScript ESM, one tarball for all systems
 src/sdks/csharp/       planned: AgentSubprocess, net10.0
 tests/conformance/     cases: request, fake CLI script, expected events and result
 tests/sdks/python/     tests of the Python SDK

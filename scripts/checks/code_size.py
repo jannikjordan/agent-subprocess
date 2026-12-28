@@ -41,11 +41,17 @@ CSHARP_FN = re.compile(
     r"(?!(?:record|class|struct|interface|delegate) )(?:\([^()]*\)\??|[\w.]+(?:<.*>)?[\[\]?]*) "
     r"(?!(?:if|for|foreach|while|switch|catch|lock|using)\b)(\w+)(?:<[^<>()]*>)?\(|"
     r"( *)(?:public|private|protected|internal) (?:static )?(\w+)\(")
+# The rest of a parameter list that this line does not close.
+_OPEN_LIST = r"(?:[^()]|\([^()]*\))*"
 TYPESCRIPT_FN = re.compile(
     r"( *)(?:export )?(?:default )?(?:async )?function\*? *(\w+)|"
-    r"( *)(?:export )?(?:const|let) (\w+)(?: *:[^=]+)? = (?:async )?(?:function\b|(?:<[^>]*>)?\(|\w+ =>)|"
+    # An arrow, not a value in parentheses: `=>` follows the list, or the line leaves it open.
+    r"( *)(?:export )?(?:const|let) (\w+)(?: *:[^=]+)? = (?:async )?(?:function\b|\w+ =>|(?:<[^>]*>)?\("
+    rf"(?={_OPEN_LIST}\)(?: *:[^=]+)? =>|{_OPEN_LIST}(?<=[(,{{])$))|"
     r"( +)(?:(?:public|private|protected|static|async|override|get|set) )*[*#]?"
-    r"(?!(?:if|for|while|switch|catch|function)\b)(\w+)(?:<[^<>()]*>)?\((?=.*\)(?: *:[^=;]+)? *\{$|$)")
+    r"(?!(?:if|for|while|switch|catch|function)\b)(\w+)(?:<[^<>()]*>)?\("
+    # A method: its body opens here, or a typed parameter list goes on below.
+    r"(?=.*\)(?: *:[^=;]+)? *\{$|$|(?:(?:public|private|protected|readonly) )*(?:\.\.\.)?\w+\??: .*,$)")
 
 
 def generated(text: str) -> bool:

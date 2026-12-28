@@ -3,14 +3,39 @@
 A `Check` is a named test of one value with its arguments. A `Field` is one member
 of an object, a `Table` the members of an object with the constraints that hold
 across them, and the other shapes say what a value holds inside.
+
+How a reader judges a value; `tests/sdks/python/_description.py` does exactly this
+and is compared with the protocol schemas.
+
+- Numbers are exact: no rounding, an unsigned 64-bit count stays whole. A whole or
+  integer value is mathematical (1.0 and 1e0 are 1); a token is one written without
+  fraction or exponent. A boolean is never a number.
+- Text lengths count Unicode scalars, not UTF-16 units. A pattern matches the whole
+  text (`\\A` and `\\z`), except the one of `lacking`, which is searched for.
+- Values are equal as JSON: 1 equals 1.0, 1 does not equal true.
+- A table admits an object only. Each member of `head` and `members` is checked;
+  a required one must be there. A closed table refuses every other member, an open
+  one ignores it, and no rule of it sees an ignored member, at any depth.
+- A member written twice is refused where its field is `unique`, and inside a
+  `Payload`; elsewhere the last one counts.
+- A member passes its check and then what it holds `inner`; null holds nothing.
+- Every rule must hold.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class Check:
     """The test `kind` of one value. A None, False or zero argument is left unset.
+
+    `is_protocol_token` is an integer token; `whole` without a most is bounded by the
+    unsigned 64-bit maximum; `uint` wants a token; `number` any number; `equals` JSON
+    equality; `array` distinct items by JSON equality; `content` characters and UTF-8
+    bytes; `optional` also admits null. `display_path` is an absolute path without a
+    control or bidirectional character, `executable_path` an absolute path without a
+    control character, `prompt_text` nonempty text without NUL of at most 1,048,576
+    characters and UTF-8 bytes, `text_map` an object of strings.
 
     Arguments: `one_of` the values; `matches` and `lacking` a pattern (whole match and
     search; `lacking` after its check); `whole` and `number` (least, most); `uint` (least,
@@ -40,11 +65,15 @@ FORBIDDEN = Field(Check("forbidden"), required=False)
 
 @dataclass(frozen=True)
 class Table:
-    """The members of an object. A closed one refuses every other member."""
+    """The members of an object. A closed one refuses every other member.
+
+    `head` holds the members a reader picks the table by, or an encoder writes itself.
+    """
 
     members: dict
     closed: bool = False
     rules: tuple = ()  # `Rule`s across the members
+    head: dict = field(default_factory=dict)  # members the reader picks the table by
 
 
 @dataclass(frozen=True)
@@ -73,11 +102,20 @@ class Payload:
 class Rule:
     """A condition on one value, as `rules.condition` reads it from a schema.
 
-    `all`, `any`, `one` and `not` combine rules; `if` is (condition, then, else);
-    `requires` names members; `member` is (name, rule) and holds where the member is
-    absent; `is` a JSON type; `in` the values; `contains` and `items` a rule on the
-    items; `min_length` and `max_members` a count; `never` refuses the value;
-    `matches` is (Field,) for a value that must pass a whole schema of its own.
+    A rule about objects, arrays or text holds for a value of another type; only `is`
+    asks for the type.
+
+    - `all`, `any`, `one` (exactly one) and `not` combine rules; `if` is
+      (condition, then, else).
+    - `requires` names members an object has; `member` is (name, rule), and holds
+      where the member is absent; `names` is a rule on every member name;
+      `max_members` counts them.
+    - `items` is a rule every item passes, `contains` one that some item passes (none
+      does in an empty array); `prefix` one rule per position, as far as both go;
+      `min_items` and `max_items` count them.
+    - `min_length` counts text; `is` a JSON type (`integer` and `number` as above);
+      `in` the values, by JSON equality; `never` refuses every value.
+    - `matches` is (Field,): the value passes its check and what it holds inside.
     """
 
     kind: str

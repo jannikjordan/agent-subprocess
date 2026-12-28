@@ -1,0 +1,286 @@
+"""The frames the description is compared on: every protocol frame the shared
+conformance files and the protocol pages hold, and systematic changes of each.
+
+The changes read the schemas, never the description, so a limit or a value the
+description lost is still tried.
+"""
+
+import json
+import re
+from functools import lru_cache
+
+from _repository import REPOSITORY, SCHEMA_DIR
+
+# The schema of each frame the core sends and of each session command.
+SCHEMA_OF_TYPE = {
+    "hello": "hello", "event": "event", "finished": "finished", "status": "status",
+    "checked": "checked", "session_event": "session-event", "commands_done": "commands-done",
+    **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "close"), "session-command"),
+}
+# Above this length a limit is tried at one place only, not in every frame.
+LARGE = 5000
+
+
+_INSTALL = {"operation_id": "o1", "provider": "codex"}
+_ARTIFACT = {"executable": "/opt/codex", "version": "codex-cli 1.2.3"}
+_ROW = {"name": "text", "available": True, "code": None, "message": None, "minimum_version": None,
+        "deferred_checks": [], "reason": None, "remedy": None, "live_verified": None, "eligible_native_tools": []}
+# Frames of the tables that no shared file holds.
+EXTRA_FRAMES = [
+    {"type": "status", "id": "run1", "refusal": None, "features": [_ROW]},
+    {"type": "status", "id": "run1", "features": [], "refusal": {
+        "raise_as": "setting", "code": "unsupported_setting", "message": "Refused.", "reason": None, "tool": None,
+        "remedy": None}},
+    {"type": "finished", "install_cli": {**_INSTALL, "outcome": "installed", "destination": _ARTIFACT,
+                                          "selected": _ARTIFACT}},
+    {"type": "finished", "install_cli": {
+        **_INSTALL, "outcome": "error", "remedy": "manual_install",
+        "setup_url": "https://developers.openai.com/codex/cli/",
+        "error": {"code": "installer_unavailable", "message": "Outcome.", "reason": "unsafe_home"}}},
+]
+
+
+def _strings(value: object):
+    """Every string of a parsed file, which may hold a frame as JSON text."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _objects(value: object):
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _objects(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _objects(item)
+
+
+def _parsed(text: str) -> object:
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _wrapped(found: dict):
+    """The frame of a fixture that holds only a result."""
+    if "action" in found and "outcome" in found:
+        result = {"operation_id": "o1", "provider": "codex", **found}
+        yield {"type": "finished", "cli_update": result}
+    if "mutation_state" in found and "helper_state" in found:
+        result = {"operation_id": "o1", "provider": "codex", **found}
+        yield {"type": "finished", "workspace_trust": result}
+
+
+def _values(path):
+    # The runners put a real directory where a file says `{cwd}` or `$cwd`.
+    text = path.read_text("utf-8").replace("{cwd}", "/work").replace("$cwd", "/work").replace("{run_id}", "run1")
+    if path.suffix == ".md":
+        return [_parsed(line) for block in re.findall(r"```jsonl\n(.*?)```", text, re.S)
+                for line in block.splitlines()]
+    return [_parsed(text)]
+
+
+def _sendable(frame: dict) -> bool:
+    """Whether the frame is JSON a validator can read: no infinite number, no lone surrogate."""
+    try:
+        json.dumps(frame, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+# The members whose value picks the rules of a frame.
+DISCRIMINATORS = {"type", "kind", "status", "outcome", "action", "reason", "phase", "preview_complete", "code"}
+
+
+def _shape(value: object, path: tuple = ()):
+    """The members of a frame with their types, and the values of the discriminators."""
+    if isinstance(value, dict):
+        for name, item in value.items():
+            yield from _shape(item, (*path, name))
+    elif isinstance(value, list):
+        for item in value:
+            yield from _shape(item, (*path, "*"))
+    named = path and path[-1] in DISCRIMINATORS and not isinstance(value, (dict, list))
+    yield path, type(value).__name__, value if named else None
+
+
+def seeds(frames: list[dict]) -> list[dict]:
+    """One frame of each shape: the changes of a second one would try the same."""
+    found = {}
+    for frame in frames:
+        found.setdefault(frozenset(_shape(frame)), frame)
+    return list(found.values())
+
+
+def shared_frames() -> list[dict]:
+    """Every distinct frame of the shared files, in file order."""
+    paths = sorted((REPOSITORY / "tests" / "conformance").rglob("*.json"))
+    paths += sorted((REPOSITORY / "docs" / "protocol").glob("*.md"))
+    frames = {}
+    for path in paths:
+        for value in _values(path):
+            candidates = list(_objects(value))
+            for text in _strings(value):
+                if text.startswith("{") and len(text) < LARGE:
+                    candidates += _objects(_parsed(text))
+            for found in candidates:
+                for frame in (found, *_wrapped(found)):
+                    if isinstance(frame.get("type"), str) and frame["type"] in SCHEMA_OF_TYPE:
+                        frames.setdefault(json.dumps(frame, sort_keys=True), frame)
+    return [frame for frame in frames.values() if _sendable(frame)] + EXTRA_FRAMES
+
+
+@lru_cache(maxsize=None)
+def _schema(stem: str) -> dict:
+    return json.loads((SCHEMA_DIR / f"{stem}.schema.json").read_text("utf-8"))
+
+
+def _expand(stem: str, node: object, seen: tuple = ()):
+    """`node` and every schema that applies to the same value, whatever the condition."""
+    if not isinstance(node, dict):
+        return
+    yield stem, node
+    if "$ref" in node:
+        target, _, path = node["$ref"].partition("#")
+        other = target.removesuffix(".schema.json") or stem
+        found = _schema(other)
+        for part in path.strip("/").split("/") if path else ():
+            found = found[int(part)] if isinstance(found, list) else found[part]
+        if (other, path) not in seen:
+            yield from _expand(other, found, (*seen, (other, path)))
+    for key in ("allOf", "anyOf", "oneOf"):
+        for child in node.get(key, ()):
+            yield from _expand(stem, child, seen)
+    for key in ("if", "then", "else", "not", "x-frame"):
+        yield from _expand(stem, node.get(key), seen)
+
+
+def _below(nodes: list, key) -> list:
+    """The schemas of one member or item of a value that `nodes` apply to."""
+    found = []
+    for stem, node in nodes:
+        if isinstance(key, str):
+            children = [node.get("properties", {}).get(key), node.get("additionalProperties")]
+        else:
+            prefix = node.get("prefixItems", [])
+            children = [node.get("items"), node.get("contains"), prefix[key] if key < len(prefix) else None]
+        for child in children:
+            found += _expand(stem, child)
+    return found
+
+
+def _facts(nodes: list) -> tuple[list, list, list]:
+    """(values named, limits, member names) the schemas state for one value."""
+    values, limits, names = [], [], []
+    for _, node in nodes:
+        values += node.get("enum", [])
+        values += [node["const"]] if "const" in node else []
+        limits += [(key, node[key]) for key in ("minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum")
+                   if key in node]
+        if "x-max-bytes" in node:
+            limit = _schema("common")["x-limits"][node["x-max-bytes"]]
+            limits.append(("maxBytes", limit))
+        names += [*node.get("properties", {}), *node.get("required", [])]
+    return values, limits, list(dict.fromkeys(names))
+
+
+def _other_types(value: object) -> list:
+    others = ["7", 7, 1.5, True, [], {}, None]
+    return [other for other in others if type(other) is not type(value)]
+
+
+def _text_changes(value: str) -> list:
+    return ["", "zzz unknown!", value + "\n", "x" * 129, "a\u0000b", "review:r1", "/abs", "rel", "1.2.3",
+            "workspace"]
+
+
+def _limit_changes(value: object, limits: list) -> list:
+    changes = []
+    for key, limit in limits:
+        if isinstance(value, str) and key in ("minLength", "maxLength", "maxBytes"):
+            changes += [(key, limit, "x" * max(0, limit - 1 if key == "minLength" else limit + 1))]
+            if key == "maxBytes" or key == "maxLength":
+                changes += [(key, limit, "é" * (limit // 2 + 1))]
+        elif isinstance(value, list) and key in ("minItems", "maxItems"):
+            items = value or ["a"]
+            size = max(0, limit - 1) if key == "minItems" else limit + 1
+            changes += [(key, limit, (items * (size // len(items) + 1))[:size])]
+        elif type(value) in (int, float) and key in ("minimum", "maximum"):
+            past = limit - 1 if key == "minimum" else max(limit + 1, limit * 2)
+            changes += [(key, limit, past), (key, limit, limit)]
+    return changes
+
+
+class Changes:
+    """Each changed copy of the frames, as (change, path, frame)."""
+
+    def __init__(self, frames: list[dict]):
+        self.frames = seeds(frames)
+        self.samples: dict[tuple, list] = {}
+        self.large: set = set()
+        for frame in frames:
+            for found in _objects(frame):
+                for name, item in found.items():
+                    known = self.samples.setdefault((name, type(item)), [])
+                    if item not in known and len(known) < 2 and len(json.dumps(item)) < 500:
+                        known.append(item)
+
+    def __iter__(self):
+        for frame in self.frames:
+            nodes = list(_expand(SCHEMA_OF_TYPE[frame["type"]], _schema(SCHEMA_OF_TYPE[frame["type"]])))
+            yield from ((change, path, changed) for change, path, changed in self._walk(frame, nodes, ()))
+
+    def _walk(self, value: object, nodes: list, path: tuple):
+        """The changed copies of `value`, each as (change, path, value)."""
+        values, limits, names = _facts(nodes)
+        for other in _other_types(value):
+            yield ("type", path, other)
+        for named in [*values, *([not value] if isinstance(value, bool) else [])]:
+            if named != value or type(named) is not type(value):
+                yield ("value", path, named)
+        if isinstance(value, str):
+            yield from (("text", path, other) for other in _text_changes(value) if other != value)
+        if type(value) is int:
+            yield from (("number", path, other) for other in (float(value), -1, 2**70))
+        for key, limit, other in _limit_changes(value, limits):
+            place = (tuple("*" if isinstance(part, int) else part for part in path), key, limit)
+            if limit <= LARGE or place not in self.large:
+                self.large.add(place)
+                yield ("limit", path, other)
+        if isinstance(value, dict):
+            yield from self._members(value, nodes, path, names)
+        if isinstance(value, list):
+            yield from self._items(value, nodes, path, values)
+
+    def _members(self, value: dict, nodes: list, path: tuple, names: list):
+        yield ("unknown member", path, {**value, "x_unknown": 1})
+        for name, item in value.items():
+            yield ("removed", (*path, name), {key: other for key, other in value.items() if key != name})
+            for change, place, other in self._walk(item, _below(nodes, name), (*path, name)):
+                yield (change, place, {**value, name: other})
+        for name in names:
+            if name not in value:
+                below = _below(nodes, name)
+                named = _facts(below)[0][:2]
+                samples = [sample for key, found in self.samples.items() if key[0] == name for sample in found]
+                for sample in [*named, *samples, None, "a", 1, True, {}, []]:
+                    yield ("added", (*path, name), {**value, name: sample})
+
+    def _items(self, value: list, nodes: list, path: tuple, values: list):
+        if value:
+            yield ("repeated", path, [*value, value[0]])
+            yield ("reversed", path, value[::-1])
+        named = _facts(_below(nodes, 0))[0]
+        yield from (("item", path, [*value, other]) for other in named if other not in value)
+        for index, item in enumerate(value[:3]):
+            for change, place, other in self._walk(item, _below(nodes, index), (*path, index)):
+                yield (change, place, [*value[:index], other, *value[index + 1:]])

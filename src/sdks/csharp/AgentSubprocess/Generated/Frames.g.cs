@@ -20,7 +20,8 @@ internal sealed record Field(
 }
 
 internal sealed record Table(
-    IReadOnlyDictionary<string, Field> Members, bool Closed = false, Rule[]? Rules = null) : Shape;
+    IReadOnlyDictionary<string, Field> Members, bool Closed = false, Rule[]? Rules = null,
+    IReadOnlyDictionary<string, Field>? Head = null) : Shape;
 
 internal sealed record Items(Table? Each) : Shape;
 
@@ -39,7 +40,14 @@ internal static class Frames
         ["protocol"] = new(new("is_protocol_token")),
         ["core_version"] = new(new("matches", "[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")),
         ["features"] = new(new("array", new Check("matches", "[a-z][a-z0-9_]*"), 0m, null, true), Required: false, Inner: new Items(null)),
-    });
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "hello")),
+    }, Rules:
+    [
+        new Rule("member", "protocol", new Rule("in", 1m)),
+    ]);
 
     public static readonly Table Event = new Table(new Dictionary<string, Field>
     {
@@ -82,6 +90,10 @@ internal static class Frames
             ["tool_calls"] = new(new("optional", new Check("whole", 0m, null)), Required: false),
         }, Closed: true)),
         ["report"] = new(new("is_object"), Required: false, Inner: new Payload(false, 16384)),
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "event")),
     }, Rules:
     [
         new Rule("if", new Rule("member", "kind", new Rule("in", "app_tool")), new Rule("all", new Rule("requires", "app_tool"), new Rule("not", new Rule("any", new Rule("requires", "text"), new Rule("requires", "activity"), new Rule("requires", "report"), new Rule("requires", "usage_summary")))), new Rule("not", new Rule("requires", "app_tool"))),
@@ -90,6 +102,7 @@ internal static class Frames
         new Rule("if", new Rule("member", "kind", new Rule("in", "answer_delta", "answer_snapshot")), new Rule("all", new Rule("requires", "text"), new Rule("member", "text", new Rule("is", "string"))), new Rule("all")),
         new Rule("if", new Rule("member", "kind", new Rule("in", "report")), new Rule("all", new Rule("requires", "report"), new Rule("member", "text", new Rule("is", "null")), new Rule("member", "activity", new Rule("is", "null"))), new Rule("not", new Rule("requires", "report"))),
         new Rule("if", new Rule("member", "kind", new Rule("in", "activity")), new Rule("all", new Rule("requires", "activity"), new Rule("member", "activity", new Rule("all", new Rule("is", "string"), new Rule("min_length", 1m)))), new Rule("all")),
+        new Rule("member", "activity", new Rule("one", new Rule("is", "null"), new Rule("all", new Rule("is", "string"), new Rule("min_length", 1m), new Rule("not", new Rule("matches", new Field(new("one_of", "stream_truncated"))))))),
     ]);
 
     public static readonly Table ProviderInfo = new Table(new Dictionary<string, Field>
@@ -229,11 +242,11 @@ internal static class Frames
             ["structured_output"] = new(new("is_object"), Required: false, Inner: new Payload(false, 1048576)),
         }, Rules:
         [
-            new Rule("if", new Rule("member", "error", new Rule("member", "code", new Rule("in", "usage_headroom"))), new Rule("requires", "usage_readings"), new Rule("all")),
+            new Rule("if", new Rule("member", "error", new Rule("all", new Rule("is", "object"), new Rule("member", "code", new Rule("in", "usage_headroom")))), new Rule("requires", "usage_readings"), new Rule("all")),
             new Rule("if", new Rule("requires", "image_cleanup_error"), new Rule("member", "status", new Rule("in", "failed", "timed_out", "cancelled")), new Rule("all")),
-            new Rule("if", new Rule("member", "error", new Rule("member", "code", new Rule("in", "image_cleanup_failed"))), new Rule("requires", "image_cleanup_error"), new Rule("all")),
-            new Rule("if", new Rule("member", "error", new Rule("member", "code", new Rule("in", "limit_turns"))), new Rule("all", new Rule("requires", "limits_hit", "partial_text"), new Rule("member", "status", new Rule("in", "failed")), new Rule("member", "provider", new Rule("in", "claude"))), new Rule("not", new Rule("any", new Rule("requires", "limits_hit"), new Rule("requires", "partial_text")))),
-            new Rule("if", new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "error", new Rule("not", new Rule("all", new Rule("requires", "reason"), new Rule("not", new Rule("requires", "tool")), new Rule("member", "reason", new Rule("in", "workspace_untrusted"))))), new Rule("all")),
+            new Rule("if", new Rule("member", "error", new Rule("all", new Rule("is", "object"), new Rule("member", "code", new Rule("in", "image_cleanup_failed")))), new Rule("requires", "image_cleanup_error"), new Rule("all")),
+            new Rule("if", new Rule("member", "error", new Rule("all", new Rule("is", "object"), new Rule("member", "code", new Rule("in", "limit_turns")))), new Rule("all", new Rule("requires", "limits_hit", "partial_text"), new Rule("member", "status", new Rule("in", "failed")), new Rule("member", "provider", new Rule("in", "claude"))), new Rule("not", new Rule("any", new Rule("requires", "limits_hit"), new Rule("requires", "partial_text")))),
+            new Rule("if", new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "error", new Rule("not", new Rule("all", new Rule("is", "object"), new Rule("requires", "reason"), new Rule("not", new Rule("requires", "tool")), new Rule("member", "reason", new Rule("in", "workspace_untrusted"))))), new Rule("all")),
             new Rule("if", new Rule("member", "status", new Rule("in", "succeeded")), new Rule("all", new Rule("member", "text", new Rule("is", "string")), new Rule("member", "error", new Rule("is", "null"))), new Rule("all", new Rule("not", new Rule("any", new Rule("requires", "structured_output"), new Rule("requires", "artifacts"))), new Rule("member", "text", new Rule("is", "null")), new Rule("member", "error", new Rule("matches", new Field(new("is_object"), Inner: new Table(new Dictionary<string, Field>
         {
             ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
@@ -249,6 +262,7 @@ internal static class Frames
             new Rule("if", new Rule("requires", "resets_at"), new Rule("requires", "tool"), new Rule("all")),
             new Rule("if", new Rule("requires", "resets_at"), new Rule("all", new Rule("member", "code", new Rule("in", "quota_exceeded")), new Rule("member", "tool", new Rule("in", "image_generation"))), new Rule("all")),
         ])))))),
+            new Rule("member", "usage_readings", new Rule("all", new Rule("min_items", 1m), new Rule("max_items", 2m), new Rule("if", new Rule("min_items", 2m), new Rule("prefix", new Rule("member", "kind", new Rule("in", "session")), new Rule("member", "kind", new Rule("in", "weekly"))), new Rule("all")), new Rule("items", new Rule("all", new Rule("if", new Rule("member", "kind", new Rule("in", "session")), new Rule("member", "window_minutes", new Rule("in", 300m)), new Rule("member", "window_minutes", new Rule("in", 10080m))), new Rule("member", "resets_at", new Rule("is", "string")))))),
         ])),
         ["truncated"] = new(new("is_bool"), Required: false),
         ["auth"] = Field.Forbidden,
@@ -257,6 +271,10 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
     });
 
     public static readonly Table InventoryFinished = new Table(new Dictionary<string, Field>
@@ -268,7 +286,14 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
-    });
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
+    }, Rules:
+    [
+        new Rule("member", "providers", new Rule("all", new Rule("min_items", 2m), new Rule("max_items", 2m), new Rule("prefix", new Rule("member", "provider", new Rule("in", "codex")), new Rule("member", "provider", new Rule("in", "claude"))))),
+    ]);
 
     public static readonly Table SessionFinished = new Table(new Dictionary<string, Field>
     {
@@ -293,6 +318,7 @@ internal static class Frames
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
                 new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
                 new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
+                new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
             ])),
             ["native_session_id"] = new(new("is_optional_str")),
             ["auth_source"] = new(new("one_of", "subscription", "api_key"), Required: false, Unique: true),
@@ -314,6 +340,7 @@ internal static class Frames
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
             new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
             new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
+            new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
         ]))))),
         ])),
         ["auth"] = Field.Forbidden,
@@ -322,6 +349,10 @@ internal static class Frames
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
     });
 
     public static readonly Table TrustFinished = new Table(new Dictionary<string, Field>
@@ -369,6 +400,7 @@ internal static class Frames
         }, Rules:
         [
             new Rule("if", new Rule("member", "outcome", new Rule("in", "success")), new Rule("all", new Rule("requires", "report"), new Rule("not", new Rule("requires", "error")), new Rule("if", new Rule("member", "report", new Rule("member", "disposition", new Rule("in", "changed"))), new Rule("member", "mutation_state", new Rule("in", "verified_changed")), new Rule("member", "mutation_state", new Rule("in", "verified_unchanged"))), new Rule("member", "helper_state", new Rule("in", "stopped"))), new Rule("all", new Rule("requires", "error"), new Rule("not", new Rule("requires", "report")))),
+            new Rule("member", "operation_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))),
         ]), Unique: true),
         ["auth"] = Field.Forbidden,
         ["result"] = Field.Forbidden,
@@ -376,6 +408,10 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
     });
 
     public static readonly Table InstallFinished = new Table(new Dictionary<string, Field>
@@ -413,6 +449,10 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["workspace_trust"] = Field.Forbidden,
         ["cli_update"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
     });
 
     public static readonly Table UpdateFinished = new Table(new Dictionary<string, Field>
@@ -466,6 +506,10 @@ internal static class Frames
         ["session"] = Field.Forbidden,
         ["workspace_trust"] = Field.Forbidden,
         ["install_cli"] = Field.Forbidden,
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "finished")),
     });
 
     public static readonly Table Window = new Table(new Dictionary<string, Field>
@@ -524,7 +568,11 @@ internal static class Frames
             ["deferred_checks"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null), Unique: true),
             ["eligible_native_tools"] = new(new("array", new Check("is_str"), 0m, null, false), Inner: new Items(null), Unique: true),
         }, Closed: true)), Unique: true),
-    }, Closed: true);
+    }, Closed: true, Rules:
+    [
+        new Rule("member", "type", new Rule("in", "status")),
+        new Rule("member", "id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))),
+    ]);
 
     public static readonly Table Checked = new Table(new Dictionary<string, Field>
     {
@@ -540,7 +588,11 @@ internal static class Frames
             ["remedy"] = new(new("is_optional_str"), Unique: true),
         }, Closed: true), Unique: true),
         ["control_lane"] = new(new("is_bool"), Unique: true),
-    }, Closed: true);
+    }, Closed: true, Rules:
+    [
+        new Rule("member", "type", new Rule("in", "checked")),
+        new Rule("member", "id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))),
+    ]);
 
     public static readonly Table SessionEvent = new Table(new Dictionary<string, Field>
     {
@@ -550,6 +602,10 @@ internal static class Frames
         ["kind"] = new(new("one_of", "session", "turn_started", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "plan", "usage", "title", "notice", "command_result", "turn_finished")),
         ["turn_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}"))),
         ["data"] = new(new("is_object")),
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "session_event")),
     }, Rules:
     [
         new Rule("if", new Rule("member", "kind", new Rule("in", "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed")), new Rule("member", "turn_id", new Rule("matches", new Field(new("matches", "[A-Za-z0-9._:-]{1,128}")))), new Rule("all")),
@@ -670,6 +726,7 @@ internal static class Frames
             new Rule("if", new Rule("all", new Rule("member", "kind", new Rule("in", "permissions")), new Rule("member", "preview_complete", new Rule("in", true))), new Rule("member", "action", new Rule("requires", "permissions")), new Rule("all")),
             new Rule("if", new Rule("member", "preview_complete", new Rule("in", false)), new Rule("member", "decisions", new Rule("items", new Rule("in", "deny", "decline", "cancel"))), new Rule("all")),
             new Rule("if", new Rule("all", new Rule("requires", "truncated"), new Rule("member", "truncated", new Rule("in", true))), new Rule("member", "preview_complete", new Rule("in", false)), new Rule("all")),
+            new Rule("member", "policy_decision", new Rule("one", new Rule("is", "null"), new Rule("matches", new Field(new("one_of", "allow", "allow_for_session", "deny", "cancel", "answer", "accept", "accept_for_session", "decline", "grant"))))),
         ]),
         ["approval_resolved"] = new Table(new Dictionary<string, Field>
         {
@@ -749,6 +806,7 @@ internal static class Frames
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
                 new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
                 new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
+                new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
             ])),
         }, Rules:
         [
@@ -768,6 +826,7 @@ internal static class Frames
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
             new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
             new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
+            new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
         ]))))),
         ]),
         ["turn_finished"] = new Table(new Dictionary<string, Field>
@@ -799,6 +858,7 @@ internal static class Frames
                 new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
                 new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
                 new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
+                new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
             ])),
             ["next_mode"] = new(new("one_of", "ask", "accept_edits"), Required: false),
         }, Rules:
@@ -819,6 +879,7 @@ internal static class Frames
             new Rule("if", new Rule("all", new Rule("requires", "reason"), new Rule("member", "reason", new Rule("in", "request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"))), new Rule("member", "code", new Rule("in", "invalid_request")), new Rule("all")),
             new Rule("if", new Rule("requires", "tool"), new Rule("requires", "reason", "remedy"), new Rule("all")),
             new Rule("if", new Rule("requires", "remedy"), new Rule("requires", "reason", "tool"), new Rule("all")),
+            new Rule("member", "tool", new Rule("matches", new Field(new("matches", "[A-Za-z][A-Za-z0-9_]{0,63}")))),
         ])))), new Rule("member", "error", new Rule("is", "null"))),
             new Rule("if", new Rule("member", "outcome", new Rule("in", "plan_accepted")), new Rule("requires", "next_mode"), new Rule("not", new Rule("requires", "next_mode"))),
         ]),
@@ -833,6 +894,10 @@ internal static class Frames
         ["close_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Unique: true),
         ["status"] = new(new("one_of", "closed", "failed", "timed_out", "cancelled"), Unique: true),
         ["error_code"] = new(new("optional", new Check("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "turn_active", "session_closing", "unsupported_operation", "command_limit")), Unique: true),
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "commands_done")),
     }, Rules:
     [
         new Rule("if", new Rule("member", "status", new Rule("in", "closed")), new Rule("member", "error_code", new Rule("is", "null")), new Rule("member", "error_code", new Rule("is", "string"))),
@@ -847,6 +912,10 @@ internal static class Frames
         ["close_id"] = new(new("optional", new Check("matches", "[A-Za-z0-9._:-]{1,128}")), Unique: true),
         ["status"] = new(new("one_of", "closed", "failed", "timed_out", "cancelled"), Unique: true),
         ["error_code"] = new(new("optional", new Check("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")), Unique: true),
+    }, Head:
+    new Dictionary<string, Field>
+    {
+        ["type"] = new(new("one_of", "commands_done")),
     }, Rules:
     [
         new Rule("if", new Rule("member", "status", new Rule("in", "closed")), new Rule("member", "error_code", new Rule("is", "null")), new Rule("member", "error_code", new Rule("is", "string"))),
@@ -858,6 +927,11 @@ internal static class Frames
         ["send"] = new Table(new Dictionary<string, Field>
         {
             ["text"] = new(new("prompt_text")),
+        }, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "send")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
         ["approval_reply"] = new Table(new Dictionary<string, Field>
         {
@@ -877,21 +951,71 @@ internal static class Frames
                 ["tool_calls"] = new(new("optional", new Check("whole", 0m, null)), Required: false),
             }, Closed: true)),
             ["next_mode"] = new(new("matches", "-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}"), Required: false),
+        }, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "approval_reply")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
         ["interrupt"] = new Table(new Dictionary<string, Field>
         {
+        }, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "interrupt")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
         ["set_mode"] = new Table(new Dictionary<string, Field>
         {
             ["approval_mode"] = new(new("matches", "-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}")),
             ["acknowledge_unrestricted"] = new(new("is_bool"), Required: false),
+        }, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "set_mode")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
         ["set_title"] = new Table(new Dictionary<string, Field>
         {
             ["title"] = new(new("is_nonempty_str")),
+        }, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "set_title")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
         ["close"] = new Table(new Dictionary<string, Field>
         {
+        }, Head:
+        new Dictionary<string, Field>
+        {
+            ["type"] = new(new("one_of", "close")),
+            ["command_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}")),
         }),
     });
+
+    public static readonly IReadOnlyDictionary<string, Table> ByType = new Dictionary<string, Table>
+    {
+        ["hello"] = Hello,
+        ["event"] = Event,
+        ["status"] = Status,
+        ["checked"] = Checked,
+        ["session_event"] = SessionEvent,
+    };
+
+    public static readonly IReadOnlyDictionary<string, Table> FinishedByMember = new Dictionary<string, Table>
+    {
+        ["result"] = RunFinished,
+        ["providers"] = InventoryFinished,
+        ["session"] = SessionFinished,
+        ["workspace_trust"] = TrustFinished,
+        ["install_cli"] = InstallFinished,
+        ["cli_update"] = UpdateFinished,
+    };
+
+    public static readonly IReadOnlyDictionary<string, Table> CommandsDoneByReader = new Dictionary<string, Table>
+    {
+        ["interactive"] = CommandsDone,
+        ["configured_run"] = RunCommandsDone,
+    };
 }

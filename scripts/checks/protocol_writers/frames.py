@@ -59,7 +59,9 @@ def finished(walker: Walker) -> dict[str, Table]:
             entries[name] = Field(Check("is_list"), inner=Items("PROVIDER_INFO"))
         entries.update({other: FORBIDDEN for other in branches if other != name})
         stated = {key: value for key, value in shared.items() if key != "not"}  # the members forbid it
-        tables[f"{branch['x-table']}_FINISHED"] = Table(entries, rules=rules.across(walker, "finished", stated))
+        listed = {name: node for name, node in branch["properties"].items() if name == "providers"}
+        across = (*rules.across(walker, "finished", stated), *rules.beyond(walker, "finished", listed))
+        tables[f"{branch['x-table']}_FINISHED"] = Table(entries, rules=across, head=walker.head(branch))
     return tables
 
 
@@ -76,7 +78,7 @@ def commands_done(walker: Walker) -> dict[str, Table]:
         allowed = [value for code in codes[reader] for value in enum_of(walker, code)]
         check = Check("optional", (Check("one_of", tuple(dict.fromkeys(allowed))),))
         entries["error_code"] = Field(check, unique=True)
-        tables[name] = Table(entries, rules=rules.across(walker, "commands-done", shared))
+        tables[name] = Table(entries, rules=rules.across(walker, "commands-done", shared), head=walker.head(shared))
     return tables
 
 
@@ -145,13 +147,16 @@ def commands(walker: Walker) -> Variants:
     for branch in walker.load("session-command")["oneOf"]:
         kind = branch["properties"]["type"]["const"]
         entries = walker.members("session-command", branch)
-        del entries["command_id"]
+        command_id = entries.pop("command_id")
         forbidden = [name for name, entry in entries.items() if entry == FORBIDDEN]
         # One member: two in one `required` would only forbid them together.
         if len(forbidden) > 1 or branch.get("not") != ({"required": forbidden} if forbidden else None):
             raise ValueError(f"the {kind} command does not forbid what its table forbids: {forbidden}")
         stated = {key: value for key, value in branch.items() if key != "not"}  # its members say it
-        tables[kind] = Table(entries, rules=rules.across(walker, "session-command", stated))
+        # The encoder writes these two itself, so they are no members of the table.
+        head = {**walker.head(branch), "command_id": command_id}
+        stated["properties"] = {name: node for name, node in branch["properties"].items() if name not in head}
+        tables[kind] = Table(entries, rules=rules.across(walker, "session-command", stated), head=head)
     return Variants("type", tables)
 
 
@@ -159,10 +164,19 @@ def session_data(walker: Walker) -> Variants:
     """The `data` of each session event kind."""
     tables = {}
     for rule in walker.load("session-event")["allOf"]:
-        data = rule["then"]["properties"].get("data")
-        if data is not None:
-            tables[rule["if"]["properties"]["kind"]["const"]] = walker.table("session-event", data["$ref"][1:])
+        if rules.variant(rule):
+            reference = rule["then"]["properties"]["data"]["$ref"]
+            tables[rule["if"]["properties"]["kind"]["const"]] = walker.table("session-event", reference[1:])
     return Variants("kind", tables)
+
+
+def dispatch(load) -> dict:
+    """The table of each frame type the core sends: by its member for `finished`, by the reader
+    for `commands_done`. `session_event` also reads `data` with `SESSION_DATA`."""
+    finished_tables = {next(name for name in branch["required"] if name != "type"): f"{branch['x-table']}_FINISHED"
+                       for branch in load("finished")["oneOf"] if branch.get("x-table")}
+    return {"hello": "HELLO", "event": "EVENT", "finished": finished_tables, "status": "STATUS",
+            "checked": "CHECKED", "session_event": "SESSION_EVENT", "commands_done": dict(BARRIERS)}
 
 
 def describe(load, stems: list[str]) -> dict:

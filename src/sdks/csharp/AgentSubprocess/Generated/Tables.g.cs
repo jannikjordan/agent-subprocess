@@ -555,41 +555,85 @@ internal static class Limits
     public const long ProtocolVersion = 1;
 }
 
-internal static class DecisionRules
+internal static class Features
 {
-    public static readonly IReadOnlySet<string> IncompleteApprovalDecisions = new HashSet<string> { "deny", "decline", "cancel" };
-    public static readonly IReadOnlySet<string> RequiredTurnKinds = new HashSet<string> { "turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed" };
-    public static readonly IReadOnlySet<string> NullTurnKinds = new HashSet<string> { "session", "command_result" };
-    public static readonly IReadOnlyDictionary<string, string[]> ApprovalDecisions = new Dictionary<string, string[]>
+    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status"];
+}
+
+internal static class CheckSettings
+{
+    public static readonly IReadOnlyList<string> Run = ["provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal"];
+    public static readonly IReadOnlyList<string> Chat = ["provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt"];
+}
+
+internal static class OptIn
+{
+    public static readonly IReadOnlyDictionary<string, string> EventKinds = new Dictionary<string, string>
     {
-        ["tool"] = ["allow", "allow_for_session", "deny", "cancel"],
-        ["question"] = ["answer", "deny"],
-        ["plan_exit"] = ["accept", "deny"],
-        ["command"] = ["accept", "accept_for_session", "decline", "cancel"],
-        ["file_change"] = ["accept", "accept_for_session", "decline", "cancel"],
-        ["permissions"] = ["grant", "deny"],
+        ["report"] = "reports",
+        ["usage"] = "run_usage",
+        ["tool_inventory"] = "tool_inventory",
+        ["app_tool"] = "app_tools",
     };
-    public static readonly IReadOnlyDictionary<string, string[]> ApprovalRequiredAction = new Dictionary<string, string[]>
+    public static readonly IReadOnlyDictionary<string, string> EventMembers = new Dictionary<string, string>
     {
-        ["tool"] = ["tool", "input", "paths"],
-        ["question"] = ["questions"],
-        ["plan_exit"] = ["plan", "next_modes"],
-        ["command"] = [],
-        ["file_change"] = ["changes", "grant_root"],
-        ["permissions"] = ["permissions"],
+        ["report"] = "reports",
+        ["usage_summary"] = "run_usage",
+        ["tool_inventory"] = "tool_inventory",
+        ["app_tool"] = "app_tools",
     };
+    public static readonly IReadOnlyDictionary<string, string> ErrorCodes = new Dictionary<string, string>
+    {
+        ["model_catalog_unavailable"] = "model_selector",
+        ["unknown_model_family"] = "model_selector",
+        ["model_family_unverifiable"] = "model_selector",
+        ["model_effort_unsupported"] = "model_selector",
+        ["model_selection_mismatch"] = "model_selector",
+        ["output_invalid"] = "output_schema",
+        ["session_not_found"] = "resume_session_id",
+        ["session_busy"] = "resume_session_id",
+        ["limit_turns"] = "max_turns",
+        ["usage_headroom"] = "max_used_percent",
+        ["usage_unavailable"] = "max_used_percent",
+        ["usage_probe_failed"] = "max_used_percent",
+        ["unsupported_input"] = "images",
+        ["image_validation_failed"] = "images",
+        ["image_cleanup_failed"] = "images",
+        ["image_generation_failed"] = "artifact_dir",
+    };
+    public static readonly IReadOnlyDictionary<string, string> ResultFields = new Dictionary<string, string>
+    {
+        ["structured_output"] = "output_schema",
+        ["artifacts"] = "artifact_dir",
+        ["usage_summary"] = "run_usage",
+        ["limits_hit"] = "max_turns",
+        ["partial_text"] = "max_turns",
+        ["tool_inventory"] = "tool_inventory",
+        ["usage_readings"] = "max_used_percent",
+        ["image_cleanup_error"] = "images",
+    };
+}
+
+internal static class StatusOfCode
+{
+    public static readonly IReadOnlyDictionary<string, string> ByCode = new Dictionary<string, string>
+    {
+        ["timeout"] = "timed_out",
+        ["cancelled"] = "cancelled",
+    };
+}
+
+internal static class SdkReserved
+{
+    public const string Activity = "stream_truncated";
+}
+
+internal static class QueueRules
+{
     public static readonly IReadOnlyDictionary<string, string[]> ToolDataFields = new Dictionary<string, string[]>
     {
         ["tool_call"] = ["input", "command", "output", "diff"],
         ["approval_request"] = ["action.input", "action.rule.text", "action.questions.*.header", "action.questions.*.question", "action.questions.*.options.*.label", "action.questions.*.options.*.description", "action.plan", "action.command", "action.reason", "action.command_actions", "action.network.host", "action.network.protocol", "action.changes.*.diff", "action.permissions"],
-    };
-    public static readonly IReadOnlyDictionary<string, string[]> ErrorReasonsByCode = new Dictionary<string, string[]>
-    {
-        ["unsupported_setting"] = ["workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"],
-        ["provider_error"] = ["app_server_startup", "app_server_lost", "app_mcp_timeout"],
-        ["cancelled"] = ["event_backlog_full"],
-        ["permission_denied"] = ["unrestricted_ack_required"],
-        ["invalid_request"] = ["request_not_pending", "wrong_kind", "field_not_allowed", "decision_not_offered", "invalid"],
     };
     /// The frames a queue may drop: kind, and the tool call status or null.
     public static readonly (string Kind, string? Status)[] Droppable = [("answer_delta", null), ("tool_call", "updated"), ("approval_review_started", null)];

@@ -1,4 +1,4 @@
-"""The C# SDK's tables: enumerations, limits, decision sets, and the frame tables of
+"""The C# SDK's tables: enumerations, limits, negotiation tables, and the frame tables of
 `frames.describe`, with the few record types they are written in."""
 
 import json
@@ -32,7 +32,8 @@ internal sealed record Field(
 }
 
 internal sealed record Table(
-    IReadOnlyDictionary<string, Field> Members, bool Closed = false, Rule[]? Rules = null) : Shape;
+    IReadOnlyDictionary<string, Field> Members, bool Closed = false, Rule[]? Rules = null,
+    IReadOnlyDictionary<string, Field>? Head = null) : Shape;
 
 internal sealed record Items(Table? Each) : Shape;
 
@@ -118,9 +119,16 @@ def block(opening: str, entries: list, closing: str) -> str:
     return f"{opening}\n{{{body}\n}}{closing}"
 
 
+def fields(entries: dict) -> str:
+    rows = [f"[{literal(name)}] = {field(entry)}" for name, entry in entries.items()]
+    return block("new Dictionary<string, Field>", rows, "")
+
+
 def table(value: Table) -> str:
     members = [f"[{literal(name)}] = {field(entry)}" for name, entry in value.members.items()]
     tail = ", Closed: true" if value.closed else ""
+    if value.head:
+        tail += ", Head:\n" + fields(value.head)
     if value.rules:
         tail += ", Rules:\n[" + "".join(f"\n    {rule(item)}," for item in value.rules) + "\n]"
     return block("new Table(new Dictionary<string, Field>", members, tail + ")")
@@ -158,21 +166,49 @@ def declaration(name: str, value: object) -> str:
     return f"public static readonly {kind} {pascal(name)} = {source};".replace("\n", "\n    ")
 
 
-def render_frames(tables: dict) -> str:
-    """The frame tables. A table stands before any table that names it."""
-    body = "\n\n".join("    " + declaration(name, value) for name, value in tables.items())
+def dispatch_table(name: str, entries: dict) -> str:
+    """The table a value picks, under `name`."""
+    rows = [f"[{literal(key)}] = {pascal(table_name)}" for key, table_name in entries.items()]
+    kind = "IReadOnlyDictionary<string, Table>"
+    return f"public static readonly {kind} {name} = " + block("new Dictionary<string, Table>", rows, ";")
+
+
+def render_frames(tables: dict, dispatch: dict) -> str:
+    """The frame tables and which one a frame takes. A table stands before any table that names it."""
+    single = {kind: name for kind, name in dispatch.items() if isinstance(name, str)}
+    picks = [dispatch_table("ByType", single), dispatch_table("FinishedByMember", dispatch["finished"]),
+             dispatch_table("CommandsDoneByReader", dispatch["commands_done"])]
+    declared = [declaration(name, value) for name, value in tables.items()] + picks
+    distinct([pascal(name) for name in tables] + ["ByType", "FinishedByMember", "CommandsDoneByReader"], "Frames")
+    body = "\n\n".join("    " + source.replace("\n", "\n    ") if source in picks else "    " + source
+                       for source in declared)
     return f"{HEADER}{SHAPES}\ninternal static class Frames\n{{\n{body}\n}}\n"
+
+
+def distinct(names: list, where: str) -> list:
+    """`names`, refused where two of them or one and the class itself are the same."""
+    if len(set(names)) != len(names) or where in names:
+        raise ValueError(f"{where} would declare these C# names twice: {names}")
+    return names
 
 
 def constants(name: str, values) -> str:
     """A class of one string constant per value of an enumeration, and all of them."""
     owner = pascal(name)
     names = [pascal(value) for value in values]
-    if len(set(names)) != len(names) or {"All", owner} & set(names):
-        raise ValueError(f"the values of {name} give no distinct C# names: {names}")
+    distinct([*names, "All"], owner)
     lines = [f"    public const string {each} = {literal(value)};" for each, value in zip(names, values)]
     lines.append(f"    public static readonly IReadOnlyList<string> All = [{', '.join(names)}];")
-    return "\n".join([f"internal static class {owner}", "{", *lines, "}"])
+    return static_class(owner, lines)
+
+
+def static_class(name: str, lines: list) -> str:
+    return "\n".join([f"internal static class {name}", "{", *lines, "}"])
+
+
+def member(source: str) -> str:
+    """A declaration indented as a member of its class."""
+    return "    " + source.replace("\n", "\n    ")
 
 
 def number(name: str, value: int) -> str:
@@ -180,36 +216,64 @@ def number(name: str, value: int) -> str:
     return f"    public const {kind} {pascal(name)} = {value};"
 
 
+def texts(name: str, values) -> str:
+    kind = "IReadOnlyList<string>"
+    return f"    public static readonly {kind} {pascal(name)} = {strings(values)};"
+
+
+def mapping(name: str, entries: dict) -> str:
+    """A dictionary from a value to one text."""
+    rows = [f"[{literal(key)}] = {literal(value)}" for key, value in entries.items()]
+    head = f"public static readonly IReadOnlyDictionary<string, string> {pascal(name)} = "
+    return member(head + block("new Dictionary<string, string>", rows, ";"))
+
+
 def lookup(name: str, entries: dict) -> str:
     """A dictionary from a value to the values that go with it."""
     rows = [f"[{literal(key)}] = {strings(value)}" for key, value in entries.items()]
-    kind = "Dictionary<string, string[]>"
-    return f"public static readonly IReadOnlyDictionary<string, string[]> {pascal(name)} = " + block(f"new {kind}", rows, ";")
+    kind = "IReadOnlyDictionary<string, string[]>"
+    head = f"public static readonly {kind} {pascal(name)} = "
+    return member(head + block("new Dictionary<string, string[]>", rows, ";"))
 
 
-# The data of `model.tables()` that is neither an enumeration nor a limit.
-DECISION_SETS = ("INCOMPLETE_APPROVAL_DECISIONS", "REQUIRED_TURN_KINDS", "NULL_TURN_KINDS")
-DECISION_MAPS = ("APPROVAL_DECISIONS", "APPROVAL_REQUIRED_ACTION", "TOOL_DATA_FIELDS", "ERROR_REASONS_BY_CODE")
 QUEUE_LIMITS = ("SESSION_QUEUE_FRAMES", "CONTROL_RESERVE_BYTES", "EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES",
                 "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS", "TOOL_DATA_BYTES")
 
 
-def render_tables(data: dict, model) -> str:
-    """Enumerations, limits and decision sets; `model` is the generator."""
+def limit_class(data: dict, model) -> str:
     common = model.load("common")
     limits = {f"MAX_{name.upper()}": value for name, value in common["x-limits"].items()}
     limits |= {name: data[name] for name in QUEUE_LIMITS}
     limits["MAX_COUNT"] = common["$defs"]["usage_count"]["maximum"]
     limits["PROTOCOL_VERSION"] = model.load("hello")["properties"]["protocol"]["const"]
-    sets = [f"    public static readonly IReadOnlySet<string> {pascal(name)} = new HashSet<string> {{ "
-            f"{', '.join(map(literal, data[name]))} }};" for name in DECISION_SETS]
+    return static_class("Limits", [number(name, value) for name, value in limits.items()])
+
+
+def negotiation_classes(data: dict, model) -> list[str]:
+    """What an SDK sends and accepts by what the core's `hello` lists."""
+    common = model.load("common")
+    opt_in = [mapping(name, entries) for name, entries in common["x-opt-in"].items()]
+    features = [texts("REQUIRED", data["REQUIRED_FEATURES"])]
+    settings = [texts("RUN", data["CHECK_RUN_SETTINGS"]), texts("CHAT", data["CHECK_CHAT_SETTINGS"])]
+    reserved = [f"    public const string Activity = {literal(common['$defs']['sdk_activity']['const'])};"]
+    status = [mapping("BY_CODE", common["x-status-of-code"])]
+    return [static_class("Features", features), static_class("CheckSettings", settings),
+            static_class("OptIn", opt_in), static_class("StatusOfCode", status),
+            static_class("SdkReserved", reserved)]
+
+
+def queue_class(data: dict) -> str:
+    """What the frame tables do not say: the tool data members and the droppable frames."""
     droppable = ", ".join(f"({literal(kind)}, {literal(status)})" for kind, status in data["DROPPABLE"])
-    maps = ["    " + lookup(name, data[name]).replace("\n", "\n    ")
-            for name in DECISION_MAPS]
-    rules = [*sets, *maps,
-             "    /// The frames a queue may drop: kind, and the tool call status or null.",
-             f"    public static readonly (string Kind, string? Status)[] Droppable = [{droppable}];"]
+    return static_class("QueueRules", [
+        lookup("TOOL_DATA_FIELDS", data["TOOL_DATA_FIELDS"]),
+        "    /// The frames a queue may drop: kind, and the tool call status or null.",
+        f"    public static readonly (string Kind, string? Status)[] Droppable = [{droppable}];"])
+
+
+def render_tables(data: dict, model) -> str:
+    """Enumerations, limits and what negotiation and queues read; `model` is the generator."""
     blocks = [constants(name, data[name]) for name, _schema, _path in model.ENUMS]
-    blocks.append("internal static class Limits\n{\n" + "\n".join(number(n, v) for n, v in limits.items()) + "\n}")
-    blocks.append("internal static class DecisionRules\n{\n" + "\n".join(rules) + "\n}")
+    blocks += [limit_class(data, model), *negotiation_classes(data, model), queue_class(data)]
+    distinct([block.split("\n", 1)[0].rsplit(" ", 1)[1] for block in blocks], "Generated")
     return HEADER + "\n" + "\n\n".join(blocks) + "\n"

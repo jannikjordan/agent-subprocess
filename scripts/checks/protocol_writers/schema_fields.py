@@ -14,6 +14,20 @@ from .model import FORBIDDEN, Check, EveryMember, Field, Items, Payload, Table
 from .schema_rules import FRAME_SCHEMAS
 
 NULL = {"type": "null"}
+def _joined(referred: dict, own: dict) -> dict:
+    """The constraints both a referred node and the node beside it state: both hold."""
+    joined = {}
+    for key in (referred.keys() & own.keys()) - {"title", "description", "$comment", "properties", "type"}:
+        first, then = referred[key], own[key]
+        if key == "required":
+            joined[key] = list(dict.fromkeys([*then, *first]))
+        elif key in ("dependentRequired", "dependentSchemas") and not first.keys() & then.keys():
+            joined[key] = {**first, **then}
+        elif key != "allOf" and first != then:  # `allOf` entries are joined by the caller
+            raise ValueError(f"the tables do not join {key} of a reference and its own: {then}")
+    return joined
+
+
 class Walker:
     """Reads schema nodes, following `$ref`, with `load(stem)` as the reader."""
 
@@ -21,22 +35,29 @@ class Walker:
         self.load = load
 
     def node(self, stem: str, path: str) -> tuple[str, dict]:
+        return self.resolve(stem, self.stated(stem, path))
+
+    def stated(self, stem: str, path: str) -> dict:
+        """The node at `path` as its schema writes it, with no reference followed."""
         if stem not in FRAME_SCHEMAS:
             raise ValueError(f"add {stem} to FRAME_SCHEMAS, whose constraints are checked")
         found = self.load(stem)
         for part in path.strip("/").split("/") if path else ():
             found = found[int(part)] if isinstance(found, list) else found[part]
-        return self.resolve(stem, found)
+        return found
 
     def resolve(self, stem: str, node: dict) -> tuple[str, dict]:
         """`node` with what it refers to merged in: its own members come first, and its own word wins."""
-        ref = next((entry["$ref"] for entry in (node, *node.get("allOf", ())) if "$ref" in entry), None)
-        if ref is None:
+        refs = [entry["$ref"] for entry in (node, *node.get("allOf", ())) if "$ref" in entry]
+        if not refs:
             return stem, node
+        if len(refs) > 1 or any("$ref" in entry and len(entry) > 1 for entry in node.get("allOf", ())):
+            raise ValueError(f"the tables merge one plain reference only: {node}")
+        ref = refs[0]
         target, _, path = ref.partition("#")
         target_stem, referred = self.node(target.removesuffix(".schema.json") or stem, path)
         own = {key: value for key, value in node.items() if key not in ("$ref", "allOf")}
-        merged = {**referred, **own}
+        merged = {**referred, **own, **_joined(referred, own)}
         conditions = [*referred.get("allOf", ()), *(entry for entry in node.get("allOf", ()) if "$ref" not in entry)]
         if conditions:
             merged["allOf"] = conditions
@@ -44,9 +65,15 @@ class Walker:
             # A member beside `$ref` follows the referred ones; beside `allOf` it precedes them.
             first, then = (referred, own) if "$ref" in node else (own, referred)
             merged["properties"] = {**first["properties"], **then["properties"], **own["properties"]}
-            merged["required"] = list(dict.fromkeys([*own.get("required", ()), *referred.get("required", ())]))
         # The home of the references inside what is left.
         return (stem if "properties" in own else target_stem), merged
+
+    def head(self, node: dict) -> dict:
+        """The member `type` by whose constant a reader picks the table."""
+        stated = node.get("properties", {}).get("type", {})
+        if "const" not in stated or "x-check" in stated:
+            return {}
+        return {"type": Field(Check("one_of", (stated["const"],)))}
 
     def members(self, stem: str, node: dict, unique: bool = False) -> dict:
         """The member name and `Field` of every property of an object node."""
@@ -64,7 +91,7 @@ class Walker:
     def record(self, stem: str, node: dict, entries: dict | None = None, closed: bool | None = None) -> Table:
         """The `Table` of an object node, with `entries` where a caller built them."""
         return Table(self.members(stem, node) if entries is None else entries,
-                     self.closed(node) if closed is None else closed, rules.across(self, stem, node))
+                     self.closed(node) if closed is None else closed, rules.across(self, stem, node), self.head(node))
 
     def table(self, stem: str, path: str, closed: bool = False) -> Table:
         stem, node = self.node(stem, path)
@@ -174,6 +201,8 @@ class Walker:
     def object(self, stem: str, node: dict) -> tuple:
         if "properties" in node:
             return Check("is_object"), self.record(stem, node), {}
+        if any(key in node for key in rules.ACROSS):
+            raise ValueError(f"the tables do not translate rules on an object without members: {node}")
         if isinstance(node.get("additionalProperties"), dict):
             every = self.field(stem, node["additionalProperties"])
             return Check("is_object"), EveryMember(every), {}
