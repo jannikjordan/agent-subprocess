@@ -136,7 +136,11 @@ impl<'a> Connection<'a> {
     async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
         loop {
+            // Startup records pass the same check as every later one.
             let frame = self.read().await?;
+            let Some(frame) = self.admit(frame).await? else {
+                continue;
+            };
             match frame["type"].as_str() {
                 Some("control_response") => {
                     let response = &frame["response"];
@@ -164,9 +168,7 @@ impl<'a> Connection<'a> {
                     return Ok(());
                 }
                 Some("control_request") => {
-                    if let Some(request) = self.admit(frame).await? {
-                        self.approval(request, false).await?;
-                    }
+                    self.approval(frame, false).await?;
                 }
                 Some("system") if frame["subtype"] == "commands_changed" => {
                     self.observe_commands(&frame)

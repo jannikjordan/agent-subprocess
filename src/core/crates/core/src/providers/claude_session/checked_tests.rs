@@ -162,6 +162,29 @@ fn ticket(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> u64 {
         .expect("the request is published at once")
 }
 
+/// A replayed record read before the answer to `initialize` changes nothing.
+#[tokio::test]
+async fn startup_records_pass_the_same_check() {
+    let mut settings = chat();
+    settings.resume = Some(ID.into());
+    let status = json!({"type":"system", "subtype":"status", "permissionMode":"auto",
+        "session_id":ID, "isReplay":true});
+    let answer = json!({"type":"control_response",
+        "response":{"request_id":"initialize", "subtype":"success", "response":{}}});
+    let output = std::io::Cursor::new(format!("{status}\n{answer}\n").into_bytes());
+    let (input, _peer) = tokio::io::duplex(8192);
+    let (events, mut received) = ProviderEvents::for_test();
+    let store = Store::new(Provider::Claude, None);
+    let (_control, mut controls) = tokio::sync::mpsc::channel(1);
+    let _ = Connection::new(&settings, &events, &store, false, input, Box::new(output))
+        .exchange(&mut controls, Instant::now() + CONTROL_TIMEOUT, &AtomicBool::new(false))
+        .await;
+    let refused = std::iter::from_fn(|| received.try_recv().ok()).any(|event| {
+        matches!(event, ProviderEvent::Failed(error) if error.code == "unsupported_setting")
+    });
+    assert!(!refused);
+}
+
 #[tokio::test]
 async fn a_cli_turn_without_a_place_for_its_end_shows_and_grants_nothing() {
     let settings = chat();
