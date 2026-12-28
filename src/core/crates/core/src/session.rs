@@ -682,6 +682,7 @@ mod tests {
             approval_policy: policy.map(str::to_owned),
             policy_decision,
             child_requests: authority::ChildRequests::Detached,
+            provider_turns: false,
             app_tools,
             idle: None,
         };
@@ -723,15 +724,7 @@ mod tests {
         );
         session.startup = None;
         provider.ledger(|ledger| ledger.turn_opened(1));
-        session.turn = Some(Turn {
-            id: 1,
-            terminal: writer.turn_slot().unwrap(),
-            deadline: None,
-            end: None,
-            provider_failure: None,
-            usage_summary: None,
-            next_mode: None,
-        });
+        session.turn = Some(Turn::new(1, writer.turn_slot().unwrap(), None));
         test(session, controls, provider, rx, signal);
     }
 
@@ -769,6 +762,7 @@ mod tests {
             with_request_turn(None, config.clone(), |mut session, mut controls, provider, _, _| {
                 runtime().block_on(async {
                     tokio::time::pause();
+                    // The fixture opened turn 1, so the next one is turn 2.
                     session.turn = None;
                     session.pending_send = Some((
                         Command {
@@ -779,7 +773,7 @@ mod tests {
                     ));
                     let control = session.control.clone();
                     session.begin_turn(control.try_reserve().unwrap(), &mut provider.gate.lock().unwrap());
-                    assert!(provider.while_active(Some(1), || ()).is_some());
+                    assert!(provider.while_active(Some(2), || ()).is_some());
                     if expires {
                         tokio::time::advance(Duration::from_secs(5)).await;
                     } else {
@@ -791,9 +785,9 @@ mod tests {
                     }
                     // The native send still occupies the queue. Neither the alarm
                     // nor the interrupt command can have run the adapter yet.
-                    assert!(provider.while_active(Some(1), || ()).is_none());
+                    assert!(provider.while_active(Some(2), || ()).is_none());
                     assert!(provider.while_active(None, || ()).is_some());
-                    assert!(matches!(controls.try_recv(), Ok(Control::Send { turn: 1, .. })));
+                    assert!(matches!(controls.try_recv(), Ok(Control::Send { turn: 2, .. })));
                     assert!(controls.try_recv().is_err());
                 });
             });

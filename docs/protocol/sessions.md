@@ -171,7 +171,7 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - A reused ID is a frame error.
   - The next new ID after the limit is rejected with `command_limit` and the session
     ends `failed` with the same code.
-- Turns run one at a time.
+- Turns of the app run one at a time. A turn the CLI starts by itself can run beside one ([below](#turns-the-cli-starts-by-itself)).
   - An accepted `send` yields `turn_started` with the core's `turn_id` and the command's
     ID; every event of the turn carries the `turn_id`, and `turn_finished` closes it
     exactly once with `completed`, `interrupted`, `failed` (with an error) or
@@ -210,3 +210,17 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 - Values such as `approval_mode`, `decision` and `next_mode` are open
   identifiers in commands: the SDK forwards them unchanged and the core
   decides. In core frames every enumeration is closed.
+
+## Turns the CLI starts by itself
+
+After a background agent or shell task ended, Claude can answer on its own, also while a message waits for its answer. A Codex child's result does not wake its parent.
+
+- A core that shows such turns lists `provider_turns` in `hello.features`. An SDK then sends `provider_turns: true` in `open_session`. The app sets nothing.
+- `turn_started` of such a turn has `command_id: null`. Its `turn_finished` names in `follows_turn_id` the user turn whose background work caused it, or null when unknown.
+- At most one turn of the app and one of the CLI are open. `interrupt` and `turn_deadline_seconds` apply to both.
+- A result with the CLI's `task-notification` origin and no message ID never ends a turn of the app.
+- A missing message ID proves nothing. While background work ran or ended since the last result, the core holds the main agent's frames until the CLI names the message or the result names its cause, at most 5 s, 64 frames or 1 MiB. Approvals under an automatic policy are not held.
+- At a bound the frames are shown as a turn of their own: an answer that cannot be placed. It ends when the message is named; the user turn then continues.
+- A result without any sign ends that turn. Without a new `init` within 10 s the core interrupts the CLI and ends the user turn as `failed` with `provider_error` and reason `answer_unassigned`. `send` is refused until then.
+- Without `provider_turns` none of this is shown, requests inside such a turn are refused, and the failure carries no reason. The user turn still never ends with another answer.
+- One-turn runs end with their own result. A later turn of the CLI does not fail them.

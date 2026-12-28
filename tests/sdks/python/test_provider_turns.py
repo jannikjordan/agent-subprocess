@@ -5,14 +5,19 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
-from agent_subprocess import AnswerSnapshot, SessionFinished, TurnFinished, TurnStarted
+from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, TurnFinished, TurnStarted
 from agent_subprocess._transport import handshake as _handshake
-from test_native_sessions import CLAUDE_ID, claude_scenario, expected, native
+from test_native_sessions import (
+    CLAUDE_ID, CONTROL_TIMEOUT_HOOK, claude_approval, claude_control, claude_scenario, expected, native,
+)
 from test_session_agents import started, task
 
 # The uuid of the user message the fake read last.
 MINE = {"$var": "prompt"}
 RUN = "run-1"
+# Short waits for a sign, so that a test need not sit out the real bounds.
+WAITS = {CONTROL_TIMEOUT_HOOK: "claude-hold:300,claude-own-init:300"}
+WRITE = {"file_path": "made.txt", "content": "Synthetic"}
 
 
 def user(text, session=CLAUDE_ID):
@@ -47,17 +52,21 @@ class ProviderTurnTest(sessions.NativeSessionCase):
         )
 
     @asynccontextmanager
-    async def opened(self, script):
-        async with self.client("claude", script) as client:
+    async def opened(self, script, **hooks):
+        async with self.client("claude", script, **(WAITS | hooks)) as client:
             async with await self.open(client, "claude") as session:
                 yield session
 
-    async def turns(self, events, count=1):
+    async def turns(self, events, count=1, answer=None):
         """The next `count` turns as (start, answer texts, end), in the order they end."""
         started, texts, ended_turns = {}, {}, []
         async for event in events:
             if isinstance(event, TurnStarted):
                 started[event.turn_id], texts[event.turn_id] = event, []
+            elif isinstance(event, ApprovalRequest):
+                texts[event.turn_id].append("card")
+                if answer:
+                    await self.accepted(answer(event))
             elif isinstance(event, AnswerSnapshot):
                 texts[event.turn_id].append(event.text)
             elif isinstance(event, TurnFinished):
@@ -94,3 +103,136 @@ class ProviderTurnTest(sessions.NativeSessionCase):
             self.assertIsNotNone(mine[0].command_id)
             self.assertEqual((mine[1], mine[2].outcome, mine[2].follows_turn_id), (["second"], "completed", None))
             await self.close(session, events)
+
+    async def first_turn(self, session, events):
+        await self.accepted(session.send("First"))
+        [(first, texts, _)] = await self.turns(events)
+        self.assertEqual(texts, ["waits"])
+        return first
+
+    def whose(self, finished):
+        return [(start.command_id is None, texts, end.outcome) for start, texts, end in finished]
+
+    @needs_debug_core
+    async def test_frames_before_the_message_is_named_are_an_answer_of_their_own(self):
+        script = self.script(
+            user("Second"), native("claude.system_init"), said("early"),
+            said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            await self.first_turn(session, events)
+            await self.accepted(session.send("Second"))
+            done = await self.turns(events, 2)
+            self.assertEqual(self.whose(done), [(True, ["early"], "completed"), (False, ["mine"], "completed")])
+            self.assertIsNone(done[0][2].follows_turn_id)
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_an_approval_without_a_sign_is_shown_after_the_bound(self):
+        allow = {"behavior": "allow", "updatedInput": WRITE}
+        script = self.script(
+            user("Second"), native("claude.system_init"), *claude_approval("ask", "Write", WRITE, **allow),
+            said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            await self.first_turn(session, events)
+            await self.accepted(session.send("Second"))
+            done = await self.turns(events, 2, lambda card: session.reply(card.request_id, "allow"))
+            self.assertEqual(self.whose(done), [(True, ["card"], "completed"), (False, ["mine"], "completed")])
+            await self.close(session, events)
+
+    async def unassigned(self, reason):
+        script = self.script(
+            user("Second"), native("claude.system_init"), said("whose"), ended("whose", 2),
+            claude_control("interrupt", "unassigned-2"),
+            native("claude.control_success", response={"request_id": "unassigned-2"}),
+            user("Third"), native("claude.system_init"), said("third", user_message_uuid=MINE),
+            ended("third", 3, user_message_uuid=MINE),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            await self.first_turn(session, events)
+            await self.accepted(session.send("Second"))
+            done = await self.turns(events, 1 if reason is None else 2)
+            _, texts, finished = done[-1]
+            self.assertEqual((texts, finished.outcome, finished.error.reason), ([], "failed", reason))
+            await self.accepted(session.send("Third"))
+            [(_, texts, finished)] = await self.turns(events)
+            self.assertEqual((texts, finished.outcome), (["third"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_result_without_any_sign_fails_the_turn_and_not_the_next_message(self):
+        await self.unassigned("answer_unassigned")
+
+    @needs_debug_core
+    async def test_a_message_picked_up_in_a_cli_turn_gets_the_rest(self):
+        script = self.script(
+            *notified(), native("claude.system_init"), said("cli"), user("Second"),
+            said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE, **origin()),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            first = await self.first_turn(session, events)
+            started_by_cli = await self.until(events, TurnStarted, command_id=None)
+            await self.accepted(session.send("Second"))
+            texts = {}
+            async for event in events:
+                if isinstance(event, AnswerSnapshot):
+                    texts.setdefault(event.turn_id, []).append(event.text)
+                elif isinstance(event, TurnFinished) and event.turn_id != started_by_cli.turn_id:
+                    self.assertEqual((texts[event.turn_id], event.outcome), (["mine"], "completed"))
+                    break
+            self.assertEqual(texts[started_by_cli.turn_id], ["cli"])
+            self.assertNotEqual(first.turn_id, started_by_cli.turn_id)
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_cli_turn_without_a_message_takes_approvals_and_an_unknown_cause(self):
+        allow = {"behavior": "allow", "updatedInput": WRITE}
+        script = self.script(
+            *notified(), native("claude.system_init"), *claude_approval("ask", "Write", WRITE, **allow),
+            said("done"), ended("done", 2, **origin("unknown-run")),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            await self.first_turn(session, events)
+            [(start, texts, finished)] = await self.turns(
+                events, answer=lambda card: session.reply(card.request_id, "allow"))
+            self.assertEqual((start.command_id, texts, finished.follows_turn_id), (None, ["card", "done"], None))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_interrupt_stops_a_cli_turn_while_no_message_is_open(self):
+        script = self.script(
+            *notified(), native("claude.system_init"), said("busy"),
+            claude_control("interrupt", "interrupt-1"),
+            native("claude.control_success", response={"request_id": "interrupt-1"}),
+            native("claude.result_interrupted", **origin()),
+        )
+        async with self.opened(script) as session:
+            events = session.events()
+            first = await self.first_turn(session, events)
+            await self.until(events, AnswerSnapshot, text="busy")
+            await self.accepted(session.interrupt())
+            finished = await self.until(events, TurnFinished, outcome="interrupted")
+            self.assertEqual(finished.follows_turn_id, first.turn_id)
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_an_older_sdk_sees_no_cli_turn_and_keeps_its_own_answer(self):
+        with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
+            async with self.opened(self.c5()) as session:
+                events = session.events()
+                await self.first_turn(session, events)
+                await self.accepted(session.send("Second"))
+                [(_, texts, finished)] = await self.turns(events)
+                self.assertEqual((texts, finished.outcome), (["second"], "completed"))
+                await self.close(session, events)
+
+    @needs_debug_core
+    async def test_an_older_sdk_gets_the_unassigned_failure_without_its_reason(self):
+        with patch.object(_handshake, "PROVIDER_TURNS_FEATURE", "absent"):
+            await self.unassigned(None)

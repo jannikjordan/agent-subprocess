@@ -15,6 +15,7 @@ fn settings() -> Settings {
     let environment = crate::system::platform::Environment::default();
     Settings {
         child_requests: ChildRequests::AsBefore,
+        provider_turns: false,
         configured: Some(configured::Policy::new(
             None,
             Arc::new(Screen::new(

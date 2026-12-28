@@ -143,3 +143,29 @@ fn macscreen_overlay_keeps_main_model_and_team_lifecycle() {
     assert!(launch.args.iter().any(|v| v == "--no-session-persistence"));
     assert!(init_metadata(&serde_json::json!({"tools":["TeamCreate"],"mcp_servers":[]})).is_err());
 }
+
+#[test]
+fn a_turn_the_cli_starts_itself_neither_ends_nor_fails_a_configured_run() {
+    let result = |text: &str, extra: serde_json::Value| {
+        let mut frame = json!({"type":"result", "session_id":"s", "subtype":"success",
+            "is_error":false, "result":text});
+        frame.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        frame
+    };
+    let assistant = |text: &str| {
+        json!({"type":"assistant", "session_id":"s",
+            "message":{"model":"claude-haiku-5-5", "content":[{"type":"text", "text":text}]}})
+    };
+    let mut turn = super::configured::Turn::default();
+    turn.prompt = Some("prompt".into());
+    let mut observe = |frame: &serde_json::Value| turn.observe(frame, Some("s"), Some("haiku"));
+    let origin = json!({"origin":{"kind":"task-notification"}});
+    // Before the run's result, it is not the run's.
+    assert!(observe(&result("early", origin.clone())).unwrap());
+    assert!(!observe(&assistant("mine")).unwrap());
+    assert!(!observe(&result("mine", json!({"user_message_uuid":"prompt"}))).unwrap());
+    let init = json!({"type":"system", "subtype":"init", "session_id":"s"});
+    assert!(!observe(&init).unwrap());
+    assert!(observe(&assistant("later")).unwrap());
+    assert!(observe(&result("later", origin)).unwrap());
+}

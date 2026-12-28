@@ -26,6 +26,33 @@ fn outcome(frame: &Value) -> &'static str {
 }
 
 impl Connection<'_> {
+    /// A start, change or end of the CLI's own tasks.
+    pub(super) fn is_task_record(&self, frame: &Value) -> bool {
+        matches!(
+            frame["subtype"].as_str(),
+            Some("task_started" | "task_updated" | "task_notification" | "background_tasks_changed")
+        ) && self.tracks_agents()
+            && self.native_id.is_some()
+            && frame["session_id"].as_str() == self.native_id.as_deref()
+    }
+
+    pub(super) async fn task_record(&mut self, frame: &Value) -> Result<()> {
+        let turn = self.turn.as_ref().map(|turn| turn.id);
+        self.turns.task(frame, turn);
+        self.observe_task(frame).await
+    }
+
+    /// Whether a result ends the open turn of the app. Background work's result
+    /// never does so by itself.
+    pub(super) fn settles_turn(&self, frame: &Value) -> bool {
+        self.turn.as_ref().is_some_and(|turn| {
+            let named = codec::prompt_match(frame, &turn.prompt_id);
+            turn.outcome.is_none()
+                && named != Some(false)
+                && (named.is_some() || !of_background_work(frame))
+        })
+    }
+
     /// The open user turn that has no result yet, and its message ID.
     fn open_turn(&self) -> Option<&Turn> {
         self.turn.as_ref().filter(|turn| turn.outcome.is_none())

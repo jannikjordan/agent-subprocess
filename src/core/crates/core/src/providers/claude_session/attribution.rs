@@ -210,3 +210,47 @@ impl Attribution {
         [held, self.init_by, failing].into_iter().flatten().min()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn frames_are_held_until_a_bound_is_reached() {
+        let mut counted = Attribution::default();
+        for _ in 1..HOLD_FRAMES {
+            assert!(!counted.hold(json!({"type":"assistant"})));
+        }
+        assert!(counted.hold(json!({"type":"assistant"})));
+        let mut large = Attribution::default();
+        assert!(large.hold(json!({"type":"user", "text":"x".repeat(HOLD_BYTES)})));
+    }
+
+    #[test]
+    fn background_work_leaves_a_frame_unclear_until_the_next_result() {
+        let mut turns = Attribution::default();
+        turns.task(&json!({"subtype":"task_started", "task_id":"shell", "run_id":"r0",
+            "is_backgrounded":false}), Some(1));
+        assert!(!turns.unclear());
+        turns.task(&json!({"subtype":"task_started", "task_id":"agent", "run_id":"r1"}), Some(1));
+        turns.result();
+        assert!(turns.unclear());
+        turns.task(&json!({"subtype":"background_tasks_changed", "tasks":[]}), None);
+        assert!(turns.unclear());
+        turns.result();
+        assert!(!turns.unclear());
+        assert_eq!(turns.cause(&json!("r1")), Some(1));
+        assert_eq!(turns.cause(&json!("unknown")), None);
+    }
+
+    #[test]
+    fn only_a_models_reply_or_question_makes_held_frames_an_answer() {
+        let mut turns = Attribution::default();
+        turns.hold(json!({"type":"assistant", "message":{"model":"<synthetic>"}}));
+        let answers = |turns: &Attribution| matches!(&turns.lane, Lane::Held(held) if held.answers());
+        assert!(!answers(&turns));
+        turns.hold(json!({"type":"assistant", "message":{"model":"claude-haiku"}}));
+        assert!(answers(&turns));
+    }
+}

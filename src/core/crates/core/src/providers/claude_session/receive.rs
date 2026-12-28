@@ -50,18 +50,7 @@ impl<'a> Connection<'a> {
             {
                 self.observe_title(&frame);
             }
-            Some("system")
-                if matches!(
-                    frame["subtype"].as_str(),
-                    Some("task_started" | "task_updated" | "task_notification" | "background_tasks_changed")
-                ) && self.tracks_agents()
-                    && self.native_id.is_some()
-                    && frame["session_id"].as_str() == self.native_id.as_deref() =>
-            {
-                let turn = self.turn.as_ref().map(|turn| turn.id);
-                self.turns.task(&frame, turn);
-                self.observe_task(&frame).await?;
-            }
+            Some("system") if self.is_task_record(&frame) => self.task_record(&frame).await?,
             Some("control_request") => self.approval(frame, closing).await?,
             Some("control_cancel_request") => {
                 let id = codec::id(&frame["request_id"])?;
@@ -104,14 +93,7 @@ impl<'a> Connection<'a> {
                         || self.settings.configured.is_none()
                             && frame.as_object().is_some_and(|result| !crate::run::run_usage::claude_invocation(result))) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
-            Some("result")
-                if self.turn.as_ref().is_some_and(|turn| {
-                    let named = codec::prompt_match(&frame, &turn.prompt_id);
-                    // Background work's result never ends a turn of the app by itself.
-                    turn.outcome.is_none()
-                        && named != Some(false)
-                        && (named.is_some() || !provider_turns::of_background_work(&frame))
-                }) => self.end_turn(&frame, closing).await?,
+            Some("result") if self.settles_turn(&frame) => self.end_turn(&frame, closing).await?,
             _ if !closing
                 && !self.failed
                 && let Some(turn) = self.turn.as_ref().filter(|turn| turn.outcome.is_none())
