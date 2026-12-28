@@ -1474,8 +1474,11 @@ def _status_answers(value: Any) -> dict:
 
 
 def _json_number(number: Decimal) -> int | float:
-    """A decoded number as JSON writes it: a whole one stays whole, at any size."""
-    return int(number) if number.as_tuple().exponent == 0 else float(number)
+    """A decoded number as JSON writes it. A whole one stays whole: any written as
+    an integer, and one written another way up to the largest a field allows, so
+    that a huge exponent never builds a giant number."""
+    whole = number.as_tuple().exponent == 0 or _whole(-MAX_COUNT)(number)
+    return int(number) if whole else float(number)
 
 
 def _inventory_facts(raw: dict[str, Any]) -> dict:

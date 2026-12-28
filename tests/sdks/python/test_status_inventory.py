@@ -376,6 +376,19 @@ class InventoryFactsTest(unittest.TestCase):
         facts = _wire._inventory_facts({"version": parsed["version"], "limits": parsed["used"]})
         self.assertEqual(json.dumps(facts), '{"version": [10000000000000000000, -18446744073709551616], "limits": 0.5}')
 
+    def test_a_whole_number_written_as_a_decimal_stays_whole(self):
+        line = '{"version": 9007199254740993.0, "plan": 1E+3, "limits": [-9007199254740993.00, 0.5, 100.0]}'
+        facts = _wire._inventory_facts(_wire._DECODER.decode(line))
+        self.assertEqual(json.dumps(facts),
+                         '{"version": 9007199254740993, "plan": 1000, "limits": [-9007199254740993, 0.5, 100]}')
+
+    def test_a_huge_exponent_builds_no_giant_number(self):
+        parsed = _wire._DECODER.decode('{"window_minutes": 1E+999999999}')
+        # No field allows it, and as a fact it would not be written out digit by digit.
+        with self.assertRaisesRegex(_wire.WireError, "window_minutes"):
+            _wire._validate(dict(parsed, kind="session", used_percent=1, resets_at=None), "limits", _wire._WINDOW)
+        self.assertEqual(_wire._inventory_facts({"limits": parsed["window_minutes"]}), {"limits": float("inf")})
+
 
 class DeliveredAnswersTest(unittest.TestCase):
     """The default answers as a core sends them: a wrong shape is a bad frame."""
