@@ -60,8 +60,30 @@ SessionRequest(..., sub_agents=False)        # switch them off
 - `AgentUpdate` reports when an agent starts a task and when it ends, with the
   name, task and result where the CLI gives them. Codex reports no task text.
 - `SubAgents(max_active=3, max_starts=12, max_depth=1)` shows the defaults.
-  Only the settings of the CLI itself limit agents today: `max_active` and
-  `max_depth`. The library does not stop agents that exceed a limit.
+  `max_active` counts the tasks that run at once, `max_starts` the tasks one
+  turn of yours starts (a resumed agent counts again) and `max_depth` how far
+  below the main agent an agent may be.
+- Over a limit, the whole tree of the session is stopped. Every turn the stop
+  interrupts fails with `agent_limit`. With no turn open, you get one
+  `SessionNotice` with reason `agent_limit`, the agents end as `stopped` and
+  `AgentsFinished.complete` is `False`. A session also keeps places for the
+  ends of 32 tasks and 8 turns with agents at once; past that it stops the
+  same way.
+- `AgentsFinished` follows `TurnFinished` once, only for a turn that had
+  agents. By then every one of its tasks has ended, each with exactly one end,
+  also when the session closes or fails. After a background Claude agent,
+  Claude usually answers in a turn of its own. The tree waits for that turn for
+  30 seconds in which no turn runs, at most 5 minutes; then `complete` is
+  `False`.
+- `turn_deadline_seconds` holds until the tree is final, also when only an
+  agent still runs. `idle_close_seconds` counts only while no agent runs.
+- A slow reader loses deltas per agent and task: the `stream_truncated` notice
+  then names `agent_id` and `execution`. Ends are never dropped, and an agent
+  never shortens the main answer.
+- A Codex chat reads each shown agent once. An agent on another model provider
+  than OpenAI ends the chat; a failed read is only a notice.
+- `feature_status(operation="interactive", selected=("sub_agents",))` on a
+  `ProviderInfo` says whether a chat can have this view.
 - `False` switches sub-agents off. If one starts anyway, the turn fails with
   `unsupported_setting`.
 - `None`, the default, leaves them to the CLI and shows no more than their

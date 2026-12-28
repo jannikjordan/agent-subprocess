@@ -275,7 +275,11 @@ class RunRequest(_ModelSelection, _RunInput):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SubAgents:
-    """Show a chat's sub-agents, within these limits. None takes the core's default."""
+    """Show a chat's sub-agents, within these limits. None takes the core's default.
+
+    `ProviderInfo.feature_status(operation="interactive", selected=("sub_agents",))`
+    says whether a chat can have this view.
+    """
 
     max_active: int | None = None
     max_starts: int | None = None

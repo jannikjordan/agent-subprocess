@@ -76,6 +76,7 @@
     "ToolCall",
     "TurnFinished",
     "AgentUpdate",
+    "AgentsFinished",
     "TurnStarted",
     "UsageUpdate"
   ],
@@ -3055,7 +3056,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3140,6 +3141,20 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3312,7 +3327,7 @@
     },
     "SubAgents": {
       "kind": "class",
-      "doc": "Show a chat's sub-agents, within these limits. None takes the core's default.",
+      "doc": "Show a chat's sub-agents, within these limits. None takes the core's default.\n\n`ProviderInfo.feature_status(operation=\"interactive\", selected=(\"sub_agents\",))`\nsays whether a chat can have this view.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -3941,6 +3956,67 @@
             "name": "truncated",
             "type": "bool",
             "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AgentsFinished": {
+      "kind": "class",
+      "doc": "Every sub-agent of the turn has ended. Once, after its TurnFinished.\n\ncomplete is False when a turn of the CLI that was expected for one of them\nnever came.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, complete: bool) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['agents_finished']",
+            "default": "'agents_finished'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "complete",
+            "type": "bool",
+            "default": null,
             "default_factory": false,
             "repr": true
           }
