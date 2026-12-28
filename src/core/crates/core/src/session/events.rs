@@ -33,6 +33,8 @@ pub(crate) enum ProviderEvent {
     ApprovalDispatched(u64, approval::Outcome),
     Finished(u64, &'static str),
     FinishedAfterInterrupt(u64, &'static str),
+    /// Why the open turn fails, sent before its end. The chat stays usable.
+    TurnFailure(u64, Failure),
     Interrupted(u64),
     InputClosed,
     RunCloseConfirmed(Instant),

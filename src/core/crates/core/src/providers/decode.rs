@@ -15,6 +15,7 @@ mod claude;
 mod claude_result;
 mod codex;
 pub(super) mod codex_items;
+pub(super) use claude::refused_command;
 pub(crate) use codex::{foreign_tool, turn_failed};
 pub(super) mod diagnostics;
 pub(super) mod reports;
@@ -64,6 +65,8 @@ pub struct Decoder {
     app_tools: bool,
     native_web_search: bool,
     output_schema: bool,
+    /// Claude refused the prompt as a command, so the run has no answer.
+    refused: bool,
     codex_authority: Option<CodexAuthority>,
     reports: Option<ReportAdapter>,
     report_record: ReportRecord,
@@ -158,6 +161,7 @@ impl Decoder {
             app_tools: false,
             native_web_search: false,
             output_schema: false,
+            refused: false,
             codex_authority: None,
             reports: None,
             report_record: ReportRecord::default(),
@@ -323,6 +327,9 @@ impl Decoder {
                 "unexpected_tool",
             ));
         }
+        if self.provider == Provider::Claude && kind == "assistant" {
+            self.note_refused_command(text);
+        }
         let attributed = self.provider != Provider::Claude
             || !(self.output_schema || self.reports.is_some())
             || self.is_own_record(&event);
@@ -330,6 +337,9 @@ impl Decoder {
             Provider::Codex => self.codex(&kind, &event),
             Provider::Claude => self.claude(&kind, &event, attributed),
         }?;
+        if self.refused {
+            return Ok(None);
+        }
         if self.reports.is_some() && attributed {
             return self.report_event(&kind, &event, decoded, remaining);
         }

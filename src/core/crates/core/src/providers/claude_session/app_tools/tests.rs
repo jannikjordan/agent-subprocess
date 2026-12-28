@@ -1827,3 +1827,13 @@ fn each_part_of_a_route_opens_only_with_its_own_evidence() {
         }
     }
 }
+
+#[tokio::test]
+async fn app_tools_run_fails_a_refused_command() {
+    let fake = Fake::new(released());
+    let refused = json!({"send":{"$template":"claude.command_refused", "session_id":ID}});
+    play(&fake, [init(&fake, &[]), refused, result()]);
+    let (finished, _) = fake.run().await;
+    assert_eq!(finished["error"]["code"], "invalid_request", "{finished}");
+    assert!(finished["text"].is_null(), "{finished}");
+}

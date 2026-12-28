@@ -140,6 +140,7 @@ impl<'a> Connection<'a> {
             interrupt_ack: false,
             outcome: None,
             pending_usage: None,
+            refused: None,
         });
         Ok(())
     }

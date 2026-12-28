@@ -14,6 +14,7 @@ mod session_events;
 #[cfg(test)]
 mod tests;
 
+use decode::refused_command;
 pub(crate) use decode::{foreign_tool, turn_failed};
 pub(crate) use decode::codex_items::{CodexTurnAnswer, other_turn};
 pub use decode::diagnostics::recognized_error;

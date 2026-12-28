@@ -1,0 +1,55 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex takes text that starts with a slash as text.",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "/compact"
+    }
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.180.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "plus"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "/compact"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready."
+    }
+  }
+}

@@ -38,6 +38,14 @@ impl Failure {
         Self::new("invalid_request", message)
     }
 
+    /// Claude answered the text itself, as a command it does not run here.
+    pub(crate) fn command_refused() -> Self {
+        Self::invalid_request(
+            "Claude Code took this text as a command it does not run here. \
+             The model did not see it. Put a word before the slash to send it as text.",
+        )
+    }
+
     /// No usable CLI of the requested provider was found.
     pub(crate) fn cli_missing() -> Self {
         Self::new("cli_missing", "Install the requested official provider CLI.")

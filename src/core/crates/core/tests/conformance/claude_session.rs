@@ -7,6 +7,8 @@ use super::{
 mod i2b;
 #[path = "claude_session/policies.rs"]
 mod policies;
+#[path = "claude_session/slash_text.rs"]
+mod slash_text;
 
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 const SECRET: &str = "synthetic-secret-value";
