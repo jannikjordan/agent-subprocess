@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from . import _protocol_tables as tables
+from ._install import _text
 from ._models import Provider, RunError
 from ._outcome import outcome_holds
 from ._wire import Finished, InboundFrames, _bad_frame, _encode
@@ -271,7 +272,7 @@ class AuthFrames(InboundFrames):
                 or (cancellation is not None and (type(cancellation) is not str or cancellation not in tables.AUTH_CANCELLATIONS))):
             return None
         if error is not None:
-            if (type(error) is not dict or set(error) != {"code", "message"} or type(error["message"]) is not str
+            if (type(error) is not dict or set(error) != {"code", "message"} or not _text(error["message"])
                     or type(error["code"]) is not str or error["code"] not in tables.AUTH_ERROR_CODES):
                 return None
             error = RunError(error["code"], error["message"])

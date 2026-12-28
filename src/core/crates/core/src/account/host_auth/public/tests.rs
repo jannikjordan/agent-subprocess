@@ -82,3 +82,32 @@ fn a_logout_message_with_more_text_is_replaced() {
         assert_eq!(public.message, table::AUTH_MESSAGE_AUTH_FLOW_FAILED);
     }
 }
+
+#[test]
+fn every_sentence_fits_the_shared_message_limit() {
+    let kept = [
+        table::AUTH_MESSAGE_TERMINAL_RESTORE,
+        table::AUTH_MESSAGE_AUTH_CLEANUP_UNSAFE,
+    ];
+    let routes = [Provider::Codex, Provider::Claude].into_iter().flat_map(|provider| {
+        [Action::Status, Action::SignIn, Action::SignOut].into_iter().flat_map(move |action| {
+            let methods = [Method::Browser, Method::Device, Method::Gui, Method::Terminal];
+            std::iter::once(None).chain(methods.map(Some)).flat_map(move |method| {
+                [false, true].map(|gui_started| Route { provider, action, method, gui_started })
+            })
+        })
+    });
+    for route in routes {
+        for status in [Status::Out, Status::Eligible, Status::Ineligible, Status::Unknown] {
+            let own = table::AUTH_ERROR_CODES.iter().map(|&code| Failure::new(code, "Own."));
+            let kept = kept
+                .iter()
+                .chain(table::AUTH_LOGOUT_MESSAGES)
+                .map(|&message| Failure::new("auth_flow_failed", message));
+            for error in own.chain(kept) {
+                let message = failure(&route, &status, error).message;
+                assert!((1..=256).contains(&message.chars().count()), "{message}");
+            }
+        }
+    }
+}

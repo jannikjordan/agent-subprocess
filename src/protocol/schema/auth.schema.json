@@ -302,7 +302,7 @@
                   "$ref": "auth.schema.json#/$defs/error_code"
                 },
                 "message": {
-                  "type": "string"
+                  "$ref": "install-cli.schema.json#/$defs/result/properties/error/properties/message"
                 }
               }
             },

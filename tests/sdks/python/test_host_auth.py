@@ -2127,3 +2127,19 @@ def test_shared_auth_contradictions_violate_the_sdk_contract():
         else:
             refused = False
         assert refused is (index not in core_only), (index, frame["type"])
+
+
+def test_a_sign_in_error_message_beyond_the_shared_limit_is_a_bad_frame():
+    for length, kept in ((256, True), (257, False), (0, False)):
+        operation = AuthOperation("id", "codex", "status", None, 10, None)
+        decoder = operation.inbound()
+        decoder.accept(_HELLO)
+        frame = {"type": "finished", "auth": {
+            **operation.identity(), "outcome": "failed", "status": "unknown", "plan": None, "cancellation": None,
+            "error": {"code": "auth_flow_failed", "message": "x" * length}}}
+        try:
+            result = decoder.accept(json.dumps(frame).encode()).result
+        except WireError:
+            assert not kept, length
+        else:
+            assert kept and result.error.message == "x" * length, length

@@ -174,36 +174,72 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
     let registry = fake_cli::schemas::registry().unwrap();
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     let artifact = json!({"executable": std::env::temp_dir().join("codex"), "version": "1.2.3"});
-    // Every member the stages of an action set before they can fail.
-    let stages: [(&str, &[&str]); 2] = [
-        ("check", &["installed", "available_version", "update_available"]),
-        ("update", &["before", "after", "selected", "remedy"]),
+    // Codes that both actions can end with.
+    let shared = [
+        "invalid_request",
+        "cancelled",
+        "timeout",
+        "core_error",
+        "cli_missing",
+        "permission_denied",
+        "provider_error",
+        "installer_verification_failed",
+        "installer_unavailable",
+    ];
+    // A check takes no claim and runs no updater, so it cannot find one taken,
+    // fail to execute or mismatch. An update reads no release host, so only a
+    // check ends with `update_check_failed`. For a check,
+    // `package_managed_installation` is the reason of a success, not a refusal.
+    let actions: [(&str, &[&str], &[&str]); 2] = [
+        ("check", &["update_check_failed"], &["custom_executable"]),
+        (
+            "update",
+            &[
+                "installer_busy",
+                "installer_execution_failed",
+                "installer_selection_mismatch",
+            ],
+            &["custom_executable", "package_managed_installation"],
+        ),
     ];
     for &code in table::UPDATE_ERROR_CODES {
-        let error = match code {
-            "installer_unavailable" => refusal("custom_executable"),
-            _ => Failure::new(code, "Failed."),
-        };
-        // The claim raises this one before any stage sets a member.
-        let set: &[(&str, &[&str])] = match code {
-            "installer_busy" => &[("update", &[])],
-            _ => &stages,
-        };
-        let valid = set.iter().any(|(action, members)| {
-            let mut result = json!({"operation_id": "r1", "provider": "codex", "action": action});
-            for &member in *members {
-                result[member] = match member {
-                    "available_version" => json!("1.2.4"),
-                    "update_available" => json!(true),
-                    "remedy" => json!("use_verified_executable"),
-                    _ => artifact.clone(),
+        assert!(
+            shared.contains(&code) || actions.iter().any(|(_, own, _)| own.contains(&code)),
+            "{code} has no action"
+        );
+    }
+    for (action, own, reasons) in actions {
+        for &code in shared.iter().chain(own) {
+            let errors: Vec<Failure> = match code {
+                "installer_unavailable" => reasons.iter().map(|&reason| refusal(reason)).collect(),
+                _ => vec![Failure::new(code, "Failed.")],
+            };
+            for error in errors {
+                // Every member the stages of an action set before they can fail.
+                // The claim is taken before any of them, and an update finds no
+                // usable CLI only before it reads the version it starts from.
+                let members: &[&str] = match (action, code) {
+                    (_, "installer_busy")
+                    | ("update", "cli_missing" | "permission_denied" | "provider_error") => &[],
+                    ("check", _) => &["installed", "available_version", "update_available"],
+                    _ => &["before", "after", "selected", "remedy"],
                 };
+                let mut result =
+                    json!({"operation_id": "r1", "provider": "codex", "action": action});
+                for &member in members {
+                    result[member] = match member {
+                        "available_version" => json!("1.2.4"),
+                        "update_available" => json!(true),
+                        "remedy" => json!("use_verified_executable"),
+                        _ => artifact.clone(),
+                    };
+                }
+                report_error(&mut result, Provider::Codex, &error);
+                trim_failed(&mut result, error.code);
+                let frame = json!({"type": "finished", "cli_update": result});
+                assert!(validator.is_valid(&frame), "{frame}");
             }
-            report_error(&mut result, Provider::Codex, &error);
-            trim_failed(&mut result, error.code);
-            validator.is_valid(&json!({"type": "finished", "cli_update": result}))
-        });
-        assert!(valid, "{code}");
+        }
     }
 }
 
