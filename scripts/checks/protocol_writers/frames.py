@@ -1,10 +1,11 @@
-"""The Python SDK's frame tables: one `Field` for every member the core may send,
-and for every member of a session command."""
+"""The frame tables of every SDK, without any language: one `Field` for every member
+the core may send, and for every member of a session command."""
 
-import re
+from dataclasses import replace
 
-from . import schema_rules
-from .schema_fields import Tree, Walker, call, mapping
+from . import rules, schema_rules
+from .model import FORBIDDEN, Check, Choices, Field, Items, Table, Variants
+from .schema_fields import Walker
 
 # Who reads a `commands_done`: an interactive session, or a configured run.
 BARRIERS = {"interactive": "COMMANDS_DONE", "configured_run": "RUN_COMMANDS_DONE"}
@@ -12,15 +13,15 @@ BARRIERS = {"interactive": "COMMANDS_DONE", "configured_run": "RUN_COMMANDS_DONE
 
 def update_error(walker: Walker, entries: dict) -> None:
     """A failed update names a code that one of the result cases admits."""
-    result = walker.node("cli-update", "/$defs/result")[1]
+    stem, result = walker.node("cli-update", "/$defs/result")
     error = walker.members("cli-update", result["properties"]["error"])
     codes = []
     for case in result["oneOf"]:
         code = case["properties"].get("error", {}).get("properties", {}).get("code", {})
         codes += code.get("enum", [code["const"]] if "const" in code else [])
-    error["code"] = call("Field", call("_one_of", *map(repr, dict.fromkeys(codes))), unique="True")
-    inner = mapping(error, walker.wrapper(result["properties"]["error"]))
-    entries["error"] = call("Field", "_is_object", required="False", inner=inner, unique="True")
+    error["code"] = Field(Check("one_of", tuple(dict.fromkeys(codes))), unique=True)
+    inner = walker.record(stem, result["properties"]["error"], error)
+    entries["error"] = Field(Check("is_object"), False, inner, unique=True)
 
 
 def check_forbidden(branches: dict) -> None:
@@ -35,7 +36,7 @@ def check_forbidden(branches: dict) -> None:
             raise ValueError(f"the finished branch of {name} does not forbid the other operations: {stated}")
 
 
-def finished(walker: Walker) -> dict[str, Tree]:
+def finished(walker: Walker) -> dict[str, Table]:
     """One `finished` table per operation: its own member, and every other forbidden."""
     branches = {next(name for name in branch["required"] if name != "type"): branch
                 for branch in walker.load("finished")["oneOf"]}
@@ -53,15 +54,16 @@ def finished(walker: Walker) -> dict[str, Tree]:
             stem, member = walker.resolve("finished", branch["properties"][name])
             result = walker.members(stem, member)
             update_error(walker, result)
-            entries[name] = call("Field", "_is_object", inner=mapping(result, walker.wrapper(member)), unique="True")
+            entries[name] = Field(Check("is_object"), inner=walker.record(stem, member, result), unique=True)
         if name == "providers":
-            entries[name] = call("Field", "_is_list", inner=Tree("(", [("", "PROVIDER_INFO")], ")"))
-        entries.update({other: "_FORBIDDEN" for other in branches if other != name})
-        tables[f"{branch['x-table']}_FINISHED"] = mapping(entries)
+            entries[name] = Field(Check("is_list"), inner=Items("PROVIDER_INFO"))
+        entries.update({other: FORBIDDEN for other in branches if other != name})
+        stated = {key: value for key, value in shared.items() if key != "not"}  # the members forbid it
+        tables[f"{branch['x-table']}_FINISHED"] = Table(entries, rules=rules.across(walker, "finished", stated))
     return tables
 
 
-def commands_done(walker: Walker) -> dict[str, Tree]:
+def commands_done(walker: Walker) -> dict[str, Table]:
     """The barrier of each reader: the codes it admits differ."""
     schema = walker.load("commands-done")
     codes = schema["properties"]["error_code"].get("x-codes")
@@ -72,9 +74,9 @@ def commands_done(walker: Walker) -> dict[str, Tree]:
     for reader, name in BARRIERS.items():
         entries = walker.members("commands-done", shared)
         allowed = [value for code in codes[reader] for value in enum_of(walker, code)]
-        check = call("_optional", call("_one_of", *map(repr, dict.fromkeys(allowed))))
-        entries["error_code"] = call("Field", check, unique="True")
-        tables[name] = mapping(entries)
+        check = Check("optional", (Check("one_of", tuple(dict.fromkeys(allowed))),))
+        entries["error_code"] = Field(check, unique=True)
+        tables[name] = Table(entries, rules=rules.across(walker, "commands-done", shared))
     return tables
 
 
@@ -84,31 +86,33 @@ def enum_of(walker: Walker, definition: str) -> list:
     return node.get("enum") or [value for entry in node["anyOf"] for value in walker.resolve("common", entry)[1]["enum"]]
 
 
-def provider_info(walker: Walker) -> Tree:
+def provider_info(walker: Walker) -> Table:
     """An inventory entry, whose own error admits no opt-in code and no further detail."""
     stem, node = walker.node("common", "/$defs/provider_info")
     entries = walker.members(stem, node)
     rule = node["properties"]["error"]["x-inventory"]
     opt_in = walker.load("common")["x-opt-in"]["error_codes"]
-    error = walker.members("common", walker.node("common", "/$defs/run_error")[1])
-    error.update({name: "_FORBIDDEN" for name in rule["forbidden"]})
+    failure_stem, failure = walker.node("common", "/$defs/run_error")
+    error = walker.members("common", failure)
+    error.update({name: FORBIDDEN for name in rule["forbidden"]})
     codes = [code for code in enum_of(walker, "error_code") if code not in opt_in]
-    error["code"] = call("Field", call("_one_of", *map(repr, codes)))
-    entries["error"] = call("Field", "_is_optional_object", inner=mapping(error))
-    return mapping(entries)
+    error["code"] = Field(Check("one_of", tuple(codes)))
+    inner = walker.record(failure_stem, failure, error, closed=False)
+    entries["error"] = Field(Check("is_optional_object"), inner=inner)
+    return walker.record(stem, node, entries, closed=False)
 
 
-def status(walker: Walker) -> Tree:
+def status(walker: Walker) -> Table:
     """A status answer, whose rows are checked as the rows of an inventory are."""
     stem, node = walker.node("status", "")
     entries = walker.members(stem, node)
-    unique = "True" if node["properties"]["features"].get("x-unique-items") else None
-    rows = Tree("(", [("", mapping(row_members(walker, unique), "_ClosedMembers"))], ")")
-    entries["features"] = call("Field", "_is_list", inner=rows, unique="True")
-    return mapping(entries, "_ClosedMembers")
+    unique = bool(node["properties"]["features"].get("x-unique-items"))
+    rows = walker.record(*walker.node("status", "/$defs/row"), row_members(walker, unique), closed=True)
+    entries["features"] = Field(Check("is_list"), inner=Items(rows), unique=True)
+    return walker.record(stem, node, entries, closed=True)
 
 
-def row_members(walker: Walker, unique: str | None = None) -> dict:
+def row_members(walker: Walker, unique: bool = False) -> dict:
     """The members of a status row, whose name is one of those every registry knows."""
     stem, node = walker.node("status", "/$defs/row")
     entries = walker.members(stem, node)
@@ -117,14 +121,13 @@ def row_members(walker: Walker, unique: str | None = None) -> dict:
     names = [*walker.load("auth")["$defs"]["feature"]["enum"], *extra, *common["x-discovery-features"],
              *(feature["name"] for feature in walker.load("run")["x-run-mode-rules"]["features"]),
              *common["x-native-tool-rules"]["tools"]]
-    entries["name"] = call("Field", call("_one_of", *map(repr, dict.fromkeys(names))))
+    entries["name"] = Field(Check("one_of", tuple(dict.fromkeys(names))))
     if unique:
-        for entry in entries.values():
-            entry.entries.append(("unique=", unique))
+        entries = {name: replace(entry, unique=True) for name, entry in entries.items()}
     return entries
 
 
-def key_values(walker: Walker) -> Tree:
+def key_values(walker: Walker) -> Choices:
     """The values of each member of a status answer's key, beside null."""
     queries = walker.load("status")["$defs"]["status_answers"]["properties"]["queries"]
     members = queries["items"]["prefixItems"][0]["prefixItems"]
@@ -132,37 +135,39 @@ def key_values(walker: Walker) -> Tree:
     for member in members:
         if "anyOf" in member:
             member = walker.resolve("status", member["anyOf"][0])[1]
-        rows.append(repr(tuple(value for value in member["enum"] if value is not None)))
-    return Tree("(", [("", row) for row in rows], ")")
+        rows.append(tuple(value for value in member["enum"] if value is not None))
+    return Choices(tuple(rows))
 
 
-def commands(walker: Walker) -> Tree:
+def commands(walker: Walker) -> Variants:
     """The members of each session command beside its type and ID."""
     tables = {}
     for branch in walker.load("session-command")["oneOf"]:
         kind = branch["properties"]["type"]["const"]
         entries = walker.members("session-command", branch)
         del entries["command_id"]
-        forbidden = [name for name, entry in entries.items() if entry == "_FORBIDDEN"]
+        forbidden = [name for name, entry in entries.items() if entry == FORBIDDEN]
         # One member: two in one `required` would only forbid them together.
         if len(forbidden) > 1 or branch.get("not") != ({"required": forbidden} if forbidden else None):
             raise ValueError(f"the {kind} command does not forbid what its table forbids: {forbidden}")
-        tables[kind] = mapping(entries)
-    return mapping(tables)
+        stated = {key: value for key, value in branch.items() if key != "not"}  # its members say it
+        tables[kind] = Table(entries, rules=rules.across(walker, "session-command", stated))
+    return Variants("type", tables)
 
 
-def session_data(walker: Walker) -> Tree:
+def session_data(walker: Walker) -> Variants:
     """The `data` of each session event kind."""
     tables = {}
     for rule in walker.load("session-event")["allOf"]:
         data = rule["then"]["properties"].get("data")
         if data is not None:
             tables[rule["if"]["properties"]["kind"]["const"]] = walker.table("session-event", data["$ref"][1:])
-    return mapping(tables)
+    return Variants("kind", tables)
 
 
-def tables(load) -> dict[str, Tree]:
-    """Every table, by its name in the generated module."""
+def describe(load, stems: list[str]) -> dict:
+    """Every table by name, in the order in which one may name another."""
+    schema_rules.check_schemas(load, stems)
     walker = Walker(load)
     return {
         "HELLO": walker.table("hello", ""),
@@ -170,34 +175,12 @@ def tables(load) -> dict[str, Tree]:
         "PROVIDER_INFO": provider_info(walker),  # before the frame that lists it
         **finished(walker),
         "WINDOW": walker.table("common", "/$defs/rate_limit_window"),
-        "STATUS_ROW": mapping(row_members(walker)),
+        "STATUS_ROW": Table(row_members(walker)),
         "STATUS_KEY_VALUES": key_values(walker),
         "STATUS": status(walker),
-        "CHECKED": walker.table("checked", "", "_ClosedMembers"),
+        "CHECKED": walker.table("checked", "", closed=True),
         "SESSION_EVENT": walker.table("session-event", ""),
         "SESSION_DATA": session_data(walker),
         **commands_done(walker),
         "SESSION_COMMANDS": commands(walker),
     }
-
-
-def render(model) -> str:
-    """The module of the frame tables."""
-    schema_rules.check_schemas(model.load, sorted(path.name.removesuffix(".schema.json") for path in model.SCHEMAS.glob("*.schema.json")))
-    bodies = [f"{name} = {tree.render('', f'{name} = ')}" for name, tree in tables(model.load).items()]
-    text = "\n".join(bodies)
-    helpers = sorted(set(re.findall(r"(?<![\w.'\"])(_[A-Za-z_]+|Field|ExactPayload|PlainPayload)\b", text)))
-    lines = [
-        '"""Generated from the protocol schemas. Do not edit.',
-        "",
-        "Regenerate with `python scripts/checks/gen_protocol_tables.py write`.",
-        '"""',
-        "",
-        *(["import re", ""] if "re.compile(" in text else []),
-        "from ._codec.fields import (",
-        *(f"    {name}," for name in helpers),
-        ")",
-        "",
-        *bodies,
-    ]
-    return "\n".join(lines) + "\n"
