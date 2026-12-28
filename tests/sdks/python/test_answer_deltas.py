@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import _report_timing
-from _asking import own_rows, preflight
+from _asking import encode_run, own_rows, preflight
 from _binaries import needs_debug_core, real_core
 from _repository import host_os
 from _scenarios import install_fake, observations
@@ -130,7 +130,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(os=os_name, fields=fields):
                     request = RunRequest(**fields, cwd='.', prompt=Prompt.text('Synthetic.'))
                     preflight(request)
-                    self.assertIs(json.loads(_run_request.encode_run('r', request))['answer_deltas'], True)
+                    self.assertIs(json.loads(encode_run('r', request))['answer_deltas'], True)
 
     async def test_attributed_wire_refuses_unverified_host_cells_without_any_cli_launch(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -223,7 +223,7 @@ class EncodingTest(unittest.TestCase):
         with patch.dict(_protocol_tables.RUN_SELECTOR_DOMAINS, answer_deltas='a true or false selector'):
             request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=1)
             with self.assertRaises(_errors.WireError) as encoder:
-                _run_request.encode_run('r', request)
+                encode_run('r', request)
             self.assertEqual((encoder.exception.code, encoder.exception.message), expected)
         # The entry's answer is the core's, with the domain both were built with.
         with self.assertRaises(RunSettingError) as refused:
@@ -235,9 +235,9 @@ class EncodingTest(unittest.TestCase):
     def test_false_keeps_baseline_bytes_and_old_slots_default_to_false(self):
         old = RunRequest('claude', '.', Prompt.text('Synthetic.'))
         self.assertFalse(old.answer_deltas)
-        self.assertNotIn(b'answer_deltas', _run_request.encode_run('r', old))
+        self.assertNotIn(b'answer_deltas', encode_run('r', old))
         explicit = dataclasses.replace(old, answer_deltas=False)
-        self.assertEqual(_run_request.encode_run('r', old), _run_request.encode_run('r', explicit))
+        self.assertEqual(encode_run('r', old), encode_run('r', explicit))
         restored = RunRequest.__new__(RunRequest)
         restored.__setstate__(old.__getstate__()[:-1])
         self.assertEqual(restored, old)

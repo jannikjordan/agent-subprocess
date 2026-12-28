@@ -10,14 +10,13 @@ from decimal import Decimal
 from pathlib import Path
 
 from _repository import CURRENT
-from _asking import chat_refusal
+from _asking import chat_refusal, encode_run
 from agent_subprocess import Prompt, RunRequest, RunUsage, _protocol_tables
 from agent_subprocess._operations.requests import SessionOperation
 from agent_subprocess._session_events import SessionResult, public_event
 from agent_subprocess._models import SessionRequest
 from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._codec.errors import WireError
-from agent_subprocess._codec.run_request import encode_run
 
 _HELLO = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT},
                     separators=(",", ":")).encode()

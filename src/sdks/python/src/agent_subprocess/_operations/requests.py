@@ -7,9 +7,8 @@ from typing import Any
 from pathlib import Path
 
 from .._auth import AuthEvent, AuthOperation
-from .._codec.errors import WireError
 from .._codec.inbound import InboundFrames
-from .._codec.outbound import _PROVIDERS, _deadline
+from .._codec.outbound import _PROVIDERS
 from .._codec.providers import encode_list_providers
 from .._codec.results import Finished
 from .._codec.run_request import prepare_run
@@ -312,23 +311,9 @@ def first_request(
     return request, operation.inbound()
 
 
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation) -> tuple[float, RequestFrame]:
-    """Validate the budget and encode the request once, deadline left open.
-
-    Raises `WireError` (`invalid_request`) for anything that cannot be sent.
-    """
-    budget = _deadline(operation.budget)
-    return budget, _request_frame(operation)
-
-
 def _request_frame(
     operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation | UpdateOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
     return RequestFrame(operation.frame(_DEADLINE_TOKEN))
-
-
-def with_deadline(frame: RequestFrame, seconds: float) -> bytes:
-    """A copy of `frame` stamped with `seconds`."""
-    return bytes(frame.stamp(seconds))

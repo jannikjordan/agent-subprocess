@@ -20,7 +20,7 @@ from _repository import PACKAGE_SCRIPT
 from agent_subprocess import Client, Prompt, RunRequest, Session, _core_path
 from agent_subprocess._operations import requests as _requests
 from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
-from agent_subprocess._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
+from agent_subprocess._codec.outbound import MAX_OUTBOUND_FRAME_BYTES, _deadline
 from agent_subprocess._codec.errors import WireError
 
 # The release scripts check a launched core the same way.
@@ -264,7 +264,7 @@ class RequestFrameTest(unittest.TestCase):
     def request(self, text, executable=None):
         operation = _requests.RunOperation(
             "run-1", RunRequest("codex", Path(tempfile.gettempdir()), Prompt.text(text)), executable, tags_fit=None)
-        return _requests.prepare(operation)
+        return _deadline(operation.budget), _requests._request_frame(operation)
 
     def test_a_frame_of_exactly_8_mib_is_sent_whatever_the_deadline(self):
         _, small = self.request("x")
@@ -272,7 +272,7 @@ class RequestFrameTest(unittest.TestCase):
         budget, frame = self.request(text)
         self.assertEqual(len(frame), MAX_OUTBOUND_FRAME_BYTES)
         for seconds in (budget, 0.1 + 0.2, 1e-300, 1.7976931348623157e308):
-            self.assertEqual(len(_requests.with_deadline(frame, seconds)), MAX_OUTBOUND_FRAME_BYTES, seconds)
+            self.assertEqual(len(frame.stamp(seconds)), MAX_OUTBOUND_FRAME_BYTES, seconds)
         with self.assertRaises(WireError):
             self.request(text + "x")
 
@@ -287,7 +287,7 @@ class RequestFrameTest(unittest.TestCase):
 
         _, frame = self.request("Synthetic.", Changing())
         self.assertEqual(Changing.calls, 1)
-        executable = json.loads(_requests.with_deadline(frame, 2.5))["executable"]
+        executable = json.loads(frame.stamp(2.5))["executable"]
         self.assertEqual(executable, [os.path.join(os.path.abspath(os.sep), "opt", "codex-1")])
 
 

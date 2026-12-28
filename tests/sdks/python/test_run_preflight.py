@@ -14,6 +14,7 @@ from _binaries import real_core
 from _refused import assert_hides_run_id, refused_run
 from _repository import host_os
 from _scenarios import install_fake, observations
+from _asking import encode_run
 from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
 from agent_subprocess import _client
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH, expected_alternative
@@ -136,13 +137,12 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
 
     def test_python_encodes_recognized_run_fields_once(self):
         from agent_subprocess import ReportSpec, ReportType
-        from agent_subprocess._codec import run_request as _run_request
         schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
                   "required": ["ok"], "additionalProperties": False}
         reports = ReportSpec((ReportType("done", {"ok": "boolean"}),))
         for features in ({"output_schema": schema}, {"reports": reports}):
             selection = request(session="persistent", resume_session_id=ID, **features)
-            pairs = json.loads(_run_request.encode_run("preflight", selection), object_pairs_hook=list)
+            pairs = json.loads(encode_run("preflight", selection), object_pairs_hook=list)
             keys = [name for name, value in pairs]
             self.assertEqual(len(keys), len(set(keys)))
             for name in ("permissions", "deadline_seconds", "session", "resume_session_id", *features):

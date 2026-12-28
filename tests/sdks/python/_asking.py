@@ -9,8 +9,14 @@ from _repository import host_os
 from _run_fixture_rules import HOOK_PREFIX
 
 from agent_subprocess import RunError, RunRequest, SessionRequest
+from agent_subprocess._codec.run_request import prepare_run
 from agent_subprocess._operations.requests import RunOperation, SessionOperation
 from agent_subprocess._run_check import check_now, raise_refusal, refusal_result
+
+
+def encode_run(run_id: str, request: RunRequest, executable: object = None) -> bytes:
+    """The run frame of a request, without the features it records."""
+    return prepare_run(run_id, request, executable)[0]
 
 
 def own_rows(*systems: str) -> tuple[str]:

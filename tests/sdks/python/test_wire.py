@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from _repository import REPOSITORY, CURRENT
-
+from _asking import encode_run
 from agent_subprocess import (
     Prompt,
     ProviderInfo,
@@ -43,7 +43,6 @@ from agent_subprocess._codec.inbound import InboundFrames
 from agent_subprocess._codec.line_reader import LineReader
 from agent_subprocess._codec.errors import WireError
 from agent_subprocess._codec.providers import encode_list_providers
-from agent_subprocess._codec.run_request import encode_run
 from agent_subprocess._codec.frame_reader import parse_frame
 
 

@@ -87,11 +87,6 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     return fields
 
 
-def encode_run(run_id: str, request: RunRequest, executable: object = None) -> bytes:
-    """Encode one complete run frame."""
-    return prepare_run(run_id, request, executable)[0]
-
-
 def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[bytes, frozenset[str]]:
     """Encode a run and record the opt-ins carried by those exact bytes."""
     schema = request.output_schema
