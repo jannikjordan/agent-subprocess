@@ -21,6 +21,7 @@ SDK_COMMON = (
     "tests/sdks/python/_binaries.py",
     "tests/sdks/python/public_api_snapshot.json",
     "scripts/release/package.py",
+    "scripts/release/process_tree.py",
     "scripts/release/release.py",
     "scripts/ci/ci_changes.py",
     "scripts/ci/ci_validation.py",
@@ -39,7 +40,8 @@ FLAGS = {
         "**/packages.lock.json", "**/buildTransitive/**",
     ),
     "packaging": (
-        "scripts/release/package.py", "scripts/release/release.py", "scripts/release/build-requirements.txt",
+        "scripts/release/package.py", "scripts/release/process_tree.py", "scripts/release/release.py",
+        "scripts/release/build-requirements.txt",
         ".github/**", "scripts/ci/ci_changes.py", "scripts/ci/ci_validation.py",
         "src/core/Cargo.toml", "src/core/Cargo.lock",
         "src/sdks/python/pyproject.toml", "src/sdks/python/supported-features.json",

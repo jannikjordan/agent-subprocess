@@ -119,14 +119,13 @@ def run_tree(command: list[str], root: Path, log, timeout: float) -> int | None:
     )
     kill = package.windows_job(process) if os.name == "nt" else lambda: package.group_kill(process)
     try:
-        return process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
+        ended = package.await_exit(process, timeout)
     finally:
         try:
             kill()
         finally:
             package.reap(process)
+    return process.returncode if ended else None
 
 
 def judge(code: int | None, record: dict | None, expected: dict, timeout: float) -> str:
@@ -146,7 +145,7 @@ def judge(code: int | None, record: dict | None, expected: dict, timeout: float)
     missing = Counter(expected["ids"]) - Counter(record["ids"])
     extra = Counter(record["ids"]) - Counter(expected["ids"])
     if missing or extra:
-        return f"did not finish {sorted(missing.elements())}, started beyond discovery {sorted(extra.elements())}"
+        return f"did not finish {sorted(missing.elements())}, finished beyond discovery {sorted(extra.elements())}"
     return ""
 
 
@@ -158,7 +157,12 @@ def run_module(root: Path, module: str, expected: dict, timeout: float) -> Resul
     with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as log:
         target = Path(temporary) / "record.json"
         command = [sys.executable, "-c", WORKER, path.parent.as_posix(), path.name, str(target), str(PASSED)]
-        code = run_tree(command, root, log, timeout)
+        code, broken = None, ""
+        try:
+            code = run_tree(command, root, log, timeout)
+        except (OSError, subprocess.SubprocessError) as error:
+            # A group or job that cannot be ended fails this module, not the whole run.
+            broken = f"could not run or clean up: {error}"
         seconds = time.monotonic() - started
         try:
             record = json.loads(target.read_text("utf-8"))
@@ -166,7 +170,7 @@ def run_module(root: Path, module: str, expected: dict, timeout: float) -> Resul
             record = None
         log.seek(0)
         output = log.read().decode("utf-8", "replace")
-    problem = judge(code, record, expected, timeout)
+    problem = broken or judge(code, record, expected, timeout)
     ran, skipped = (len(record["ids"]), record["skipped"]) if record else (0, 0)
     return Result(module, ran, skipped, seconds, problem, output)
 

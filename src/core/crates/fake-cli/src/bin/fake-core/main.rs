@@ -38,6 +38,8 @@
 //! it reads one JSON array of cases on stdin and prints one JSON array with
 //! the `sdk-case.schema.json` errors of each, in order, so an SDK runner
 //! checks every case it discovers by the same validator as the Rust tests.
+//! `fake-core --check-frames` does the same for a JSON array of
+//! `[schema file name, frame]` pairs.
 //!
 //! What stays undetectable: with a running reader, bytes that arrive after
 //! the `write` record and before the output is flushed cannot be told from a
@@ -49,7 +51,7 @@ mod holder;
 mod reader;
 mod steps;
 
-use check::{CHECK_SDK_CASES_FLAG, check_sdk_cases};
+use check::{CHECK_FRAMES_FLAG, CHECK_SDK_CASES_FLAG, check_frames, check_sdk_cases};
 use fake_cli::scenario::{self, Observer};
 use fake_cli::stdio;
 use fake_cli::steps::ASSERTION_EXIT;
@@ -60,15 +62,20 @@ use std::process;
 use std::sync::Arc;
 use steps::run_steps;
 
-const USAGE: &str = "fake-core <scenario.json> | fake-core --check-sdk-cases";
+const USAGE: &str = "fake-core <scenario.json> | fake-core --check-sdk-cases | --check-frames";
 
 fn main() {
     let args = scenario::arguments();
     if args.first().map(String::as_str) == Some(HOLDER_FLAG) {
         process::exit(hold(&args[1..]));
     }
-    if args == [CHECK_SDK_CASES_FLAG] {
-        process::exit(match check_sdk_cases() {
+    let check = match args.as_slice() {
+        [flag] if flag == CHECK_SDK_CASES_FLAG => Some(check_sdk_cases()),
+        [flag] if flag == CHECK_FRAMES_FLAG => Some(check_frames()),
+        _ => None,
+    };
+    if let Some(outcome) = check {
+        process::exit(match outcome {
             Ok(()) => 0,
             Err(message) => {
                 eprintln!("fake-core: {message}");

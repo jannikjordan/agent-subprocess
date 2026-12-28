@@ -18,6 +18,7 @@ from types import SimpleNamespace
 sys.path.append(str(Path(__file__).resolve().parent))
 import feature_tables  # noqa: E402
 import host_tables  # noqa: E402  (a sibling, also when a test loads this file by path)
+from protocol_writers import csharp as csharp_writer  # noqa: E402
 from protocol_writers import frames as frames_writer  # noqa: E402
 from protocol_writers import python as python_writer  # noqa: E402
 from protocol_writers import rust as rust_writer  # noqa: E402
@@ -32,11 +33,14 @@ INPUTS = (*sorted(SCHEMAS.glob("*.schema.json")), RUNNER, RUN_EVIDENCE, CORE_FEA
 # Every script file the generator is made of, for a copy of it.
 SCRIPTS = tuple(sorted(path for pattern in ("*_tables.py", "protocol_writers/*.py")
                        for path in Path(__file__).resolve().parent.glob(pattern)))
+CSHARP = ROOT / "src/sdks/csharp/AgentSubprocess/Generated"
 TARGETS = {
     "python": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_tables.py",
     "python_frames": ROOT / "src/sdks/python/src/agent_subprocess/_protocol_frames.py",
     "rust": ROOT / "src/core/crates/core/src/rules/run_rules/table.rs",
     "case_schema": SCHEMAS / "conformance-case.schema.json",
+    "csharp_tables": CSHARP / "Tables.g.cs",
+    "csharp_frames": CSHARP / "Frames.g.cs",
 }
 
 # Table name, schema file and JSON pointer of an enum or const.
@@ -515,9 +519,19 @@ def render_python(data: dict) -> str:
     return python_writer.render(data, SimpleNamespace(**globals()))
 
 
+def describe_frames() -> dict:
+    """The frame tables of every SDK, from the schemas."""
+    return frames_writer.describe(load, sorted(path.name.removesuffix(".schema.json") for path in SCHEMAS.glob("*.schema.json")))
+
+
+def describe_dispatch() -> dict:
+    """The table each frame type takes, from the schemas."""
+    return frames_writer.dispatch(load)
+
+
 def render_frames(_data: dict) -> str:
     """The Python SDK's frame tables."""
-    return frames_writer.render(SimpleNamespace(**globals()))
+    return python_writer.render_frames(describe_frames())
 
 
 def render_rust(data: dict) -> str:
@@ -540,7 +554,9 @@ def render_case_schema(_data: dict) -> str:
     return result
 
 
-RENDERERS = {"python": render_python, "python_frames": render_frames, "rust": render_rust, "case_schema": render_case_schema}
+RENDERERS = {"python": render_python, "python_frames": render_frames, "rust": render_rust, "case_schema": render_case_schema,
+             "csharp_tables": lambda data: csharp_writer.render_tables(data, SimpleNamespace(**globals())),
+             "csharp_frames": lambda _data: csharp_writer.render_frames(describe_frames(), describe_dispatch())}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -570,6 +586,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.dry_run:
             print(f"# {target.relative_to(ROOT).as_posix()}\n{text}")
         else:
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8", newline="\n")
     if stale:
         print(f"Stale generated tables: {', '.join(stale)}. Run gen_protocol_tables.py write.", file=sys.stderr)
