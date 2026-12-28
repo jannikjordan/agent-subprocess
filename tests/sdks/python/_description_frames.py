@@ -84,7 +84,7 @@ EXTRA_FRAMES += [
           ("permission_denied", "unrestricted_ack_required", {}), ("invalid_request", "invalid", {}))),
     {**_EVENT, "kind": "app_tool", "app_tool": {"name": "a", "call_id": "c", "phase": "result", "is_error": True}},
     {**_EVENT, "kind": "app_tool", "app_tool": {"name": "a", "server": "s", "call_id": "c", "phase": "call"}},
-    {**_EVENT, "kind": "tool_inventory", "tool_inventory": {"native_tools": None, "mcp_servers": []}},
+    {**_EVENT, "kind": "tool_inventory", "tool_inventory": {"native_tools": None, "mcp_servers": [{"name": "a", "status": "ready", "source": None, "tools": ["b"]}]}},
     {**_EVENT, "kind": "usage", "usage_summary": {"turns": 1}},
     {**_EVENT, "kind": "started", "activity": "working"},
 ]
