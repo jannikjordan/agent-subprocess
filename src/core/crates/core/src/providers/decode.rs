@@ -223,6 +223,11 @@ impl Decoder {
         std::mem::take(&mut self.report_record)
     }
 
+    /// Claude refused the prompt as a command.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused
+    }
+
     /// Preserve pending prose when the runner stops processing native records.
     pub(crate) fn interrupt_reports(&mut self) -> Vec<ReportOutput> {
         match &mut self.reports {
@@ -294,7 +299,9 @@ impl Decoder {
         };
         let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
             // Always read, so that a replayed or nested record is never the run's own.
-            (false, Provider::Claude) => &[("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf)],
+            (false, Provider::Claude) => &[
+                ("agent_id", Shape::Tolerant(&Shape::Leaf)), ("isReplay", Shape::Tolerant(&Shape::Leaf)),
+            ],
             (false, Provider::Codex) => &[],
             (true, Provider::Codex) if self.codex_authority.is_none() =>
                 &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],

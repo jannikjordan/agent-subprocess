@@ -15,11 +15,7 @@ impl<'a> Connection<'a> {
                 Some("system" | "control_request" | "control_response" | "control_cancel_request")
             )
         {
-            if self.deferred.len() >= CONTROL_QUEUE {
-                return Err(codec::invalid().into());
-            }
-            self.deferred.push(frame);
-            return Ok(());
+            return self.hold(frame);
         }
         if self.settings.configured.is_some() {
             if let Some(usage) = configured::UsageAuthority::new(
@@ -107,6 +103,21 @@ impl<'a> Connection<'a> {
             _ => {}
         }
         self.finish_turn().await
+    }
+
+    /// Keep a frame until the startup is verified. It is read after the
+    /// turn's init then, so a refusal that came before it loses its mark here.
+    fn hold(&mut self, mut frame: Value) -> Result<()> {
+        if self.deferred.len() >= CONTROL_QUEUE {
+            return Err(codec::invalid().into());
+        }
+        if !self.turn.as_ref().is_some_and(|turn| turn.initialized)
+            && let Some(record) = frame.as_object_mut()
+        {
+            record.remove("local_command_outcome");
+        }
+        self.deferred.push(frame);
+        Ok(())
     }
 
     fn is_turn_record(&self, frame: &Value) -> bool {

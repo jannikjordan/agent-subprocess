@@ -378,9 +378,11 @@ impl HeldTurn {
             }
             self.initialized = true;
         }
-        if value.as_object().is_some_and(|record| {
-            refused_command(record, self.session.as_str(), self.initialized, false).is_some()
-        }) {
+        if !names_other(&value, &self.trigger_id)
+            && value.as_object().is_some_and(|record| {
+                refused_command(record, self.session.as_str(), self.initialized, false).is_some()
+            })
+        {
             self.command_refused = true;
         }
         if value["type"] != "result" {
@@ -389,12 +391,16 @@ impl HeldTurn {
         let ran = self.initialized
             && self.trigger_replayed
             && value["num_turns"].as_u64().is_some_and(|turns| turns > 0);
-        if names_other(&value, &self.trigger_id)
-            || value["is_error"] == false && !ran && !self.command_refused
-        {
+        let idle = value["is_error"] == false && !ran;
+        if names_other(&value, &self.trigger_id) || idle && !self.command_refused {
             return Err(unordered());
         }
         provider_record(record)?;
+        // Only a refusal excuses a missing turn, so such a run cannot succeed,
+        // whatever the run decoder made of the refusal.
+        if idle {
+            return Err(Failure::command_refused());
+        }
         // The result is terminal for this isolated, one-turn process.
         self.stage = Stage::Finished;
         Ok(Reply::Close)
@@ -574,24 +580,67 @@ mod tests {
         (Err(code.to_owned()), released, Vec::new())
     }
 
+    fn command_refusal() -> Value {
+        json!({"$template":"claude.command_refused", "session_id":SESSION})
+    }
+
+    /// Run a released turn through the run decoder. Returns the outcome, the
+    /// records the decoder received and its failure code.
+    async fn refused_turn(records: Vec<Value>) -> (Result<(), String>, Vec<String>, Option<&'static str>) {
+        let mut script = start(acceptance());
+        script.push(json!({"expect":user(TRIGGER_ID, true, &prompt()), "exact":true}));
+        script.extend(records);
+        let images = DATA.map(|data| Image { data: data.to_owned() });
+        let mut decoder = Decoder::new(crate::providers::Provider::Claude, Permission::PromptOnly);
+        let (outcome, _, decoded) =
+            drive(script, &images, &MEDIA, PROMPT, None, Some(&mut decoder)).await;
+        (outcome, decoded, decoder.error.map(|error| error.code))
+    }
+
+    fn zero_turns() -> Value {
+        result(json!(TRIGGER_ID), 0, "Synthetic refusal.")
+    }
+
     #[tokio::test]
-    async fn a_refused_command_reaches_the_run_decoder_with_its_zero_turn_result() {
-        let mut script = turn([
+    async fn a_refused_command_fails_the_run_after_the_decoder_read_its_result() {
+        let records = sends([
             lifecycle(json!(HELD_ID), "completed"),
             init(),
             replay(json!(TRIGGER_ID), prompt()),
-            json!({"$template":"claude.command_refused", "session_id":SESSION}),
-            result(json!(TRIGGER_ID), 0, "Synthetic refusal."),
+            command_refusal(),
+            zero_turns(),
         ]);
-        script.push(json!({"expect_eof":true}));
-        let images = DATA.map(|data| Image { data: data.to_owned() });
-        let mut decoder = Decoder::new(crate::providers::Provider::Claude, Permission::PromptOnly);
-        let (outcome, released, decoded) =
-            drive(script, &images, &MEDIA, PROMPT, None, Some(&mut decoder)).await;
-        assert_eq!((outcome, released), (Ok(()), true));
+        let (outcome, decoded, failure) = refused_turn(records).await;
+        assert_eq!(outcome, Err("invalid_request".to_owned()));
         assert_eq!(decoded, ["command_lifecycle", "system", "assistant", "result"]);
-        assert_eq!(decoder.error.unwrap().code, "invalid_request");
-        assert!(decoder.text.is_none());
+        assert_eq!(failure, Some("invalid_request"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_fails_without_a_trigger_replay_or_a_clear_replay_mark() {
+        let plain = refused_turn(sends([init(), command_refusal(), zero_turns()])).await;
+        // The guard reads the last of two members, the run decoder neither.
+        let line = json!({"type":"assistant", "session_id":SESSION, "message":{"model":"<synthetic>"},
+            "local_command_outcome":{"kind":"unavailable_headless"}}).to_string();
+        let mut records = sends([init()]);
+        records.push(json!({"send_raw":format!("{{\"isReplay\":true,\"isReplay\":false,{}", &line[1..])}));
+        records.extend(sends([zero_turns()]));
+        let ambiguous = refused_turn(records).await;
+        for (outcome, _, _) in [plain, ambiguous] {
+            assert_eq!(outcome, Err("invalid_request".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_another_prompt_or_a_broken_result_is_no_refusal() {
+        let mut foreign = command_refusal();
+        foreign["user_message_uuid"] = json!("other");
+        let mut broken = zero_turns();
+        broken["result"] = json!(1);
+        for records in [[init(), foreign, zero_turns()], [init(), command_refusal(), broken]] {
+            let (outcome, _, _) = refused_turn(sends(records)).await;
+            assert_eq!(outcome, Err("protocol_error".to_owned()));
+        }
     }
 
     #[tokio::test]

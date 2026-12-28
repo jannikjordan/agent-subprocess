@@ -604,3 +604,73 @@ fn the_result_of_a_refused_command_passes_the_usual_checks() {
     malformed["result"] = json!(1);
     assert_eq!(feed(&mut claude, &malformed).unwrap_err().code, "protocol_error");
 }
+
+/// One decoder per Claude route, with its init read.
+fn routes() -> [(&'static str, Decoder); 5] {
+    let mut schema = plain();
+    schema.enable_output_schema();
+    let mut reports = plain();
+    reports.enable_reports(
+        crate::run::reports::ReportSpec::read(
+            br#"{"reports":[{"name":"checked","fields":{"name":"string"}}]}"#,
+        )
+        .unwrap(),
+    );
+    let mut native = plain();
+    native.require_web_search();
+    [
+        ("plain", plain()),
+        ("max_turns", plain().expect_max_turns(Some(2))),
+        ("schema", schema),
+        ("reports", reports),
+        ("native", native),
+    ]
+    .map(|(route, mut claude)| {
+        let mut init = refusal_init();
+        if route == "native" {
+            init["tools"] = json!(["WebSearch"]);
+            init["permissionMode"] = json!("dontAsk");
+        }
+        feed(&mut claude, &init).unwrap();
+        (route, claude)
+    })
+}
+
+/// The refusal record with `members` written in front of its own.
+fn refusal_with(members: &str) -> String {
+    format!("{{{members},{}", &refusal().to_string()[1..])
+}
+
+#[test]
+fn odd_or_repeated_refusal_members_fail_no_record() {
+    let repeated = [
+        r#""local_command_outcome":{"kind":"other"}"#,
+        r#""local_command_outcome":1e999"#,
+    ];
+    let unrelated = [
+        r#""local_command_outcome":1,"local_command_outcome":2"#,
+        r#""local_command_outcome":{"kind":"a","kind":"b"}"#,
+        r#""local_command_outcome":{"kind":1e999}"#,
+        r#""message":{"model":"a","model":"b"}"#,
+        r#""message":{"model":1e999}"#,
+    ];
+    for (route, mut claude) in routes() {
+        for members in unrelated {
+            // These routes read the model before there was a refusal to find.
+            if ["reports", "max_turns"].contains(&route) && members.starts_with(r#""message""#) {
+                continue;
+            }
+            let record = format!(r#"{{"type":"rate_limit_event",{members}}}"#);
+            assert!(claude.decode(record.as_bytes()).is_ok(), "{route}: {members}");
+        }
+        for members in repeated {
+            claude.decode(refusal_with(members).as_bytes()).unwrap();
+            assert!(claude.error.is_none(), "{route}: {members}");
+        }
+    }
+    for members in [r#""isReplay":1e999"#, r#""agent_id":1e999"#] {
+        let mut claude = opened(plain());
+        claude.decode(refusal_with(members).as_bytes()).unwrap();
+        assert!(claude.error.is_none(), "{members}");
+    }
+}

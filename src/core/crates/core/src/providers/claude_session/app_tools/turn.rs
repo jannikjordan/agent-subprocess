@@ -233,6 +233,7 @@ impl Turn<'_> {
                 .decoder
                 .error
                 .clone()
+                .filter(|_| !self.decoder.refused() || self.decoder.terminal)
                 .unwrap_or_else(|| {
                     Failure::protocol("Claude ended without an app_tools terminal result.")
                 })

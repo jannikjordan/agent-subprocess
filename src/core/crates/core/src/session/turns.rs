@@ -238,7 +238,7 @@ impl<'a> Session<'a> {
         }
         self.deny("turn_ended", |pending| !pending.request.key.detached());
         let refusal = self.turn.as_mut().unwrap().turn_failure.take()
-            .filter(|_| outcome == "completed" || outcome == "failed" && !interrupted);
+            .filter(|_| !interrupted && outcome != "interrupted");
         let (outcome, error) = if self.backlog {
             ("failed", Some(event_backlog()))
         } else if let Some(failure) = refusal {
