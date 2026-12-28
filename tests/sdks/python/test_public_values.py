@@ -63,12 +63,17 @@ def state(value) -> dict:
     return {"repr": repr(value), "hidden": hidden}
 
 
+# What an older pickle meant where that is not today's default.
+RESTORED = {"SessionRequest": {"model_literal": True}}
+
+
 def older(cls: type, added: list[str]):
     """The sample as a release without the `added` fields loads here: with their defaults."""
     value = sample(cls)
     for field in dataclasses.fields(cls):
         if field.name in added:
-            object.__setattr__(value, field.name, field.default)
+            restored = RESTORED.get(cls.__name__, {}).get(field.name, field.default)
+            object.__setattr__(value, field.name, restored)
     return value
 
 

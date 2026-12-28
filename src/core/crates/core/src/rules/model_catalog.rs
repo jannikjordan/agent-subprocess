@@ -256,8 +256,14 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => efforts(value, Value::as_str)?,
             };
+            // A selector suffix such as `[1m]` picks another variant of the model.
+            let suffix = model.ends_with(']').then(|| model.find('[')).flatten().map(|at| &model[at..]);
+            let id = match (resolved, suffix) {
+                (Some(resolved), Some(suffix)) if !resolved.ends_with(suffix) => format!("{resolved}{suffix}"),
+                _ => resolved.unwrap_or(model).to_owned(),
+            };
             Ok(Model {
-                id: resolved.unwrap_or(model).into(),
+                id,
                 model: model.into(),
                 display_name: field(row, "displayName")?.into(),
                 effort_levels,
@@ -299,6 +305,16 @@ mod tests {
     }
 
     mod lists;
+
+    #[test]
+    fn a_selector_suffix_stays_on_the_launch_id() {
+        let rows = json!({"models":[
+            {"value":"opus","resolvedModel":"claude-opus-5","displayName":"Opus"},
+            {"value":"opus[1m]","resolvedModel":"claude-opus-5","displayName":"Opus 1M"},
+        ]});
+        let ids: Vec<_> = claude_models(&rows).unwrap().into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, ["claude-opus-5", "claude-opus-5[1m]"]);
+    }
 
     #[test]
     fn model_family_checks_numeric_order_and_effort() {

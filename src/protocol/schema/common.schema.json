@@ -570,6 +570,7 @@
           "items": {
             "type": "object", "additionalProperties": false,
             "required": ["id", "display_name", "effort_levels", "context_window"],
+            "anyOf": [{"required": ["model", "aliases"]}, {"required": ["family", "is_latest", "is_default"]}],
             "properties": {
               "id": {"type": "string", "minLength": 1},
               "model": {"description": "Only without model_names, as are aliases.", "type": "string", "minLength": 1},

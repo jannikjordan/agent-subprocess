@@ -209,28 +209,20 @@ class RunRequest(_ModelSelection, _RunInput):
 
     Use `model_literal=True` to send a bare Codex model ID without family selection.
 
-    `session="persistent"` lets the CLI keep the session; the result's
-    `native_session_id` names it. `resume_session_id` continues such a
-    session and needs `persistent`. Resume only an ID your application
-    stored for the same provider, account and workspace.
-    Pass `output_schema` to request a final object validated against a
-    supported JSON Schema, or `reports` to receive typed milestone events.
-    Use `answer_deltas=True` to require verified native live text.
-    Pass `max_turns` to require native turn enforcement on a qualified route.
-    Use `max_used_percent` to request thresholds for the session or weekly
-    subscription windows. Unavailable readings refuse by default. Choose
-    `on_unavailable="allow"` to permit independently verified inference
-    with missing readings.
-    Configured ordinary text uses `permissions="user_cli"` with keyword-only
-    `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
-    Only qualified ephemeral routes can launch. Optional approval policies and
-    native deltas require their own qualification; request deltas explicitly with
-    answer_deltas=True. Use events and reply for manual cards.
-    The app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.
-    It also accepts `system_prompt`, up to 16 KiB of text that replaces
-    Claude's default system prompt.
-    An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
-    starts, before a handle or event exists. Catch around `client.run`,
+    `session="persistent"` lets the CLI keep the session; the result's `native_session_id` names it.
+    `resume_session_id` continues such a session and needs `persistent`. Resume only an ID your application stored
+    for the same provider, account and workspace.
+    Pass `output_schema` to request a final object validated against a supported JSON Schema, or `reports` to
+    receive typed milestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns`
+    to require native turn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the
+    session or weekly subscription windows. Unavailable readings refuse by default. Choose `on_unavailable="allow"`
+    to permit independently verified inference with missing readings. Configured ordinary text uses
+    `permissions="user_cli"` with keyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI
+    setup. Only qualified ephemeral routes can launch. Optional approval policies and native deltas require their
+    own qualification; request deltas explicitly with answer_deltas=True. Use events and reply for manual cards. The
+    app_tools profile takes an AppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to
+    16 KiB of text that replaces Claude's default system prompt. An excluded schema, report, delta or turn limit
+    raises `RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
     """
 
@@ -291,9 +283,8 @@ class SubAgents:
 class SessionRequest(_ModelSelection, _ProviderTarget):
     """Settings for opening or resuming an interactive session.
 
-    The default user_cli profile requires workspace_trusted=True. A fresh
-    ephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.
-    That profile also accepts `system_prompt`, up to 16 KiB of text that
+    The default user_cli profile requires workspace_trusted=True. A fresh ephemeral Claude session can use app_tools
+    with AppToolsConfig or AppToolsServers. That profile also accepts `system_prompt`, up to 16 KiB of text that
     replaces Claude's default system prompt for the whole session.
     """
 
@@ -321,7 +312,11 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        # Releases up to 0.18.0 sent a bare Codex ID as written.
+        _restore_slots(self, state)
+        if len(state) < len(fields(self)):
+            object.__setattr__(self, "model_literal", True)
 
 
 @dataclass(frozen=True, slots=True)

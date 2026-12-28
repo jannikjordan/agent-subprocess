@@ -141,7 +141,7 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         features=tuple(raw.get("features", ())),
         models=None if "models" not in raw else tuple(
             ModelInfo(row["id"], row["display_name"], tuple(row["effort_levels"]), row["context_window"],
-                      row.get("family"), row.get("is_latest", False), row.get("is_default", False))
+                      row["family"], row["is_latest"], row["is_default"])
             for row in raw["models"]
         ),
         model_catalog_error=_run_error(raw.get("model_catalog_error")),

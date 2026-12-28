@@ -341,6 +341,10 @@ async fn a_short_name_takes_its_model_from_the_catalog_of_the_image_turn() {
     let outcome = unknown.run().await;
     assert_eq!(outcome.result["error"]["code"], "unknown_model_family", "{}", outcome.result);
     assert_eq!(outcome.sent("thread/start"), 0);
+
+    let broken = Server { models: json!({"nextCursor":null}), ..unknown };
+    let outcome = broken.run().await;
+    assert_eq!(outcome.result["error"]["code"], "model_catalog_unavailable", "{}", outcome.result);
 }
 
 #[tokio::test]

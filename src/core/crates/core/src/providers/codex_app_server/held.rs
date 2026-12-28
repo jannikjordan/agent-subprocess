@@ -319,7 +319,11 @@ impl<R: Route> HeldTurn<R> {
             }
             Stage::Config => Err(self.route.unrouted()),
             Stage::Models => {
-                let next = self.catalog.page(result).map_err(|_| self.route.bad_catalog())?;
+                // A short name fails as on the other routes; a named ID as before.
+                let next = self.catalog.page(result).map_err(|_| match &self.family {
+                    Some(_) => crate::rules::model_catalog::unavailable(),
+                    None => self.route.bad_catalog(),
+                })?;
                 if next.is_some() {
                     let params = CodexCatalog::params(next.as_deref(), true);
                     return Ok(self.advance(Stage::Models, "model/list", params));

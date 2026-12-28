@@ -129,7 +129,10 @@ internal static class Frames
             ["family"] = new(new("optional", new Check("is_nonempty_str")), Required: false),
             ["is_latest"] = new(new("is_bool"), Required: false),
             ["is_default"] = new(new("is_bool"), Required: false),
-        }, Closed: true))),
+        }, Closed: true, Rules:
+        [
+            new Rule("any", new Rule("requires", "model", "aliases"), new Rule("requires", "family", "is_latest", "is_default")),
+        ]))),
         ["model_catalog_error"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
         {
             ["code"] = new(new("one_of", "cli_missing", "invalid_request", "unsupported_setting", "permission_denied", "auth_required", "subscription_required", "auth_check_failed", "quota_exceeded", "provider_error", "protocol_error", "timeout", "cancelled", "core_error", "session_not_found", "session_busy", "agent_limit", "output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "image_generation_failed", "limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch")),
