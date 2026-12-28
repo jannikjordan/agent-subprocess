@@ -34,8 +34,11 @@ _OTHER_FRAME = ("expected a frame", "method was")
 # The Codex probe of the slot dialogue ends at the usage read. A run that reaches it
 # is configured after all: images and image generation read the configuration next,
 # a usage guard the sign-in state. The answer the SDK gives then is recorded.
-_EXPECTED_FRAMES = tuple(f'method was "{method}", expected "account/rateLimits/read"'
-                         for method in ("config/read", "getAuthStatus"))
+# A restricted run with a short name asks for the model list on a second App Server
+# start, which the account dialogue meets instead.
+_EXPECTED_FRAMES = (*(f'method was "{method}", expected "account/rateLimits/read"'
+                      for method in ("config/read", "getAuthStatus")),
+                    'method was "model/list", expected "account/read"')
 # Concurrent launches; refusals are instant and only accepted requests start processes.
 _SLOTS = 8
 _KEPT_ENVIRONMENT = ("PATHEXT", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG")

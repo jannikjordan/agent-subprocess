@@ -24,18 +24,18 @@ def line(value):
 class ModelCatalogTests(unittest.TestCase):
     def test_literal_and_family_encodings(self):
         for provider, model, literal, expected in (
-            ("codex", "sol", False, {"model_selector": {"family": "sol"}}),
+            # The core alone decides whether the word is a short name.
+            ("codex", "sol", False, {"model": "sol", "model_literal": False}),
             ("codex", "sol", True, {"model": "sol"}),
-            ("codex", "o3", False, {"model": "o3"}),
-            ("codex", "unknown", False, {"model_selector": {"family": "unknown"}}),
-            ("claude", "haiku", False, {"model": "haiku"}),
+            ("codex", "o3", False, {"model": "o3", "model_literal": False}),
+            ("claude", "haiku", False, {"model": "haiku", "model_literal": False}),
         ):
             with self.subTest(provider=provider, model=model, literal=literal):
                 request = RunRequest(provider=provider, prompt=Prompt.text("Hello"), cwd=".", model=model, model_literal=literal)
                 data, opt_ins = prepare_run("run", request, None)
                 frame = json.loads(data)
-                self.assertEqual({key: frame[key] for key in ("model", "model_selector") if key in frame}, expected)
-                self.assertEqual("model_selector" in opt_ins, "model_selector" in expected)
+                self.assertEqual({key: frame[key] for key in ("model", "model_literal") if key in frame}, expected)
+                self.assertEqual("model_literal" in opt_ins, "model_literal" in expected)
 
     def test_old_core_refuses_explicit_catalog_opt_in(self):
         reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
@@ -71,7 +71,7 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertIsNone(claude.models)
         self.assertEqual(claude.model_catalog_error.code, "model_catalog_unavailable")
 
-    def test_restricted_run_reports_alias_unavailable(self):
+    def test_without_an_inventory_no_short_name_is_promised(self):
         info = ProviderInfo("codex")
         status = next(check for check in info.feature_status(operation="run") if check.name == "codex_model_aliases")
         self.assertFalse(status.available)
@@ -108,18 +108,6 @@ class ModelCatalogCoreTests(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
                   "aliases": ["default"]},
                  {**row, "id": "claude-opus-9-6", "model": "opus", "display_name": "Opus", "aliases": ["opus"]}],
             ])
-
-    async def test_restricted_family_refuses_before_cli_discovery(self):
-        real_core()
-        missing = str(Path.cwd() / "not-an-installed-cli")
-        client = Client(executables={"codex": (missing,)})
-        for options in ({}, {"session": "persistent", "resume_session_id": SESSION_ID}):
-            with self.subTest(options=options):
-                result = await client.run(RunRequest("codex", ".", Prompt.text("Example"), model="luna", **options))
-                self.assertEqual(result.status, "failed")
-                self.assertEqual(result.error.code, "model_catalog_unavailable")
-                self.assertIsNone(result.resolved_model)
-
 
     async def test_configured_catalog_refusals_survive_event_credit(self):
         for case, effort, code, resolved in (

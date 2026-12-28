@@ -281,6 +281,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     ephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.
     That profile also accepts `system_prompt`, up to 16 KiB of text that
     replaces Claude's default system prompt for the whole session.
+    Use `model_literal=True` to send a bare Codex model ID without family selection.
     """
 
     workspace_trusted: bool = False
@@ -300,6 +301,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     native_tools: tuple[str, ...] | list[str] = ()
     app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False)
     system_prompt: str | None = field(default=None, repr=False)
+    model_literal: bool = False
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)

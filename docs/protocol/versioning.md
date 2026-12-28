@@ -36,6 +36,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `model_catalog` | `include_models: true` | Models or catalog error | [Inventory](inventory.md) |
 | `model_names` | `model_names: true` on `list_providers` | Model entries with `family`, `is_latest`, `is_default` | [Inventory](inventory.md#model-catalog-extensions) |
 | `codex_model_aliases` | `model_selector`, `model_literal` | `resolved_model`, model errors | [Inventory](inventory.md) |
+| `chat_model_names` | `model_literal` on `open_session` | Model reasons on session errors | [Sessions](sessions.md) |
 | `settings_check` | `check` | `checked` | [Settings check](run.md#settings-check) |
 | `feature_status` | `feature_status` | `status` | [Status questions](run.md#status-questions) |
 | `policy_decision` | `policy_decision: true` | `policy_decision` on approval events | [Approvals](approvals.md#approval-policy) |

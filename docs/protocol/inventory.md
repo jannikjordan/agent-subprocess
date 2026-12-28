@@ -38,8 +38,9 @@ included.
 - A Codex `run` may carry `"model_literal": false` beside `model`; the core then reads a lower-case word as a family. Without the member, and with `true`, `model` is an ID.
 - A core advertising `codex_model_aliases` accepts a Codex run with `"model_selector": {"family": "luna"}` in place of `model`.
 - The two fields are mutually exclusive.
-- Plain `model` always selects a literal.
-- Catalog refusal codes are carried in the terminal run error.
+- Without `model_literal`, `model` is a literal.
+- A core advertising `chat_model_names` takes `"model_literal": false` on a Codex `open_session` too. It resolves the word once per open or resume.
+- Catalog refusal codes are carried in the terminal run error. A session error has the code `unsupported_setting` and the refusal code as `reason`.
 - The optional `resolved_model` reports the selected family ID or the supplied literal.
 - An omitted field is valid for older cores and unresolved selections.
 

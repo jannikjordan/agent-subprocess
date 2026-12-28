@@ -19,6 +19,7 @@ pub(in crate::wire) const OPEN_SESSION: &[Field] = &[
     consent("approval_mode"),
     consent("acknowledge_unrestricted"),
     plain("model"),
+    plain("model_literal"),
     plain("effort"),
     consent("session"),
     plain("resume_session_id"),

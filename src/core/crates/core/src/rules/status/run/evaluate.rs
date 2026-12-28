@@ -126,14 +126,17 @@ fn turn_limit(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
 
 fn model_families(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     let name = crate::rules::model_catalog::ALIASES;
-    if !selected.has(name)
-        || !ask.query.chat
-            && ask.facts.provider == Provider::Codex
-            && selected.profile == "user_cli"
-            && selected.keep == "ephemeral"
-            && ask.facts.has_core(name)
-            && ask.facts.features.iter().any(|feature| feature == name)
-    {
+    let open = || {
+        ask.facts.provider == Provider::Codex
+            && if ask.query.chat {
+                ask.facts.has_core(crate::rules::model_catalog::CHAT_NAMES)
+            } else {
+                (selected.profile != "user_cli" || selected.keep == "ephemeral")
+                    && ask.facts.has_core(name)
+                    && ask.facts.features.iter().any(|feature| feature == name)
+            }
+    };
+    if !selected.has(name) || open() {
         return Ok(());
     }
     Err(closed("model_catalog_unavailable", table::STATUS_ALIAS_ROUTE))

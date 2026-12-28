@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import os
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -104,10 +103,9 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
     model_fields = _model_fields(request)
     if type(request.model_literal) is not bool:
         raise _bad_request("model_literal must be a boolean.")
-    model = model_fields["model"]
-    if request.provider == "codex" and not request.model_literal and model and re.fullmatch(r"[a-z]+", model):
-        model_fields.pop("model")
-        opt_ins["model_selector"] = {"family": model}
+    # The core alone decides whether the word is a short name.
+    if model_fields["model"] is not None and not request.model_literal:
+        opt_ins["model_literal"] = False
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,

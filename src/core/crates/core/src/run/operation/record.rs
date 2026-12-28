@@ -39,6 +39,8 @@ pub(super) struct RunState<'a> {
     pub(super) auth_source: Option<AuthSource>,
     /// Checked images that the outcome may publish.
     pub(super) staging: Option<Staging>,
+    /// The ID a Codex short name stood for.
+    pub(super) resolved_model: Option<String>,
 }
 
 pub(super) struct SchemaRun {

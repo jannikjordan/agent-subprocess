@@ -3109,12 +3109,12 @@
     },
     "SessionRequest": {
       "kind": "class",
-      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh\nephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.\nThat profile also accepts `system_prompt`, up to 16 KiB of text that\nreplaces Claude's default system prompt for the whole session.",
+      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh\nephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.\nThat profile also accepts `system_prompt`, up to 16 KiB of text that\nreplaces Claude's default system prompt for the whole session.\nUse `model_literal=True` to send a bare Codex model ID without family selection.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None, model_literal: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -3262,6 +3262,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "model_literal",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }

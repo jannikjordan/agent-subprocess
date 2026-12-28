@@ -72,19 +72,15 @@ The Corduno reference app has separate runtime evidence for older versions.
 
 ### Family selectors
 
-- Configured Codex runs can select a family with a bare lowercase word such as `luna`.
-- The core reads the same App Server connection's catalog before opening the thread.
-- It checks the newest numeric version against the CLI's order, validates any explicit
-  effort, and verifies the effective thread model before sending the prompt.
+- A bare lowercase word such as `luna` selects a Codex family in runs and chats.
+- The core checks the newest numeric version against the CLI's order and validates any
+  explicit effort. Configured runs and chats also verify the effective thread model
+  before sending the prompt.
 - Catalog contents depend on the worker's CLI and account.
-
 - Restricted Codex runs use `codex exec --json`, whose answer events are completed
   snapshots.
 - Configured runs and [chat](chat-sessions.md#interactive-compatibility) can
   stream deltas.
-- Restricted family selection requires a catalog read with the same config isolation as
-  `exec` and an effective model to attest.
-- Use a literal model ID with restricted runs while those checks are pending.
 - See [configured runs](../guides/configured-runs.md) and the [integration
   guide](../guides/model-catalog.md#model-catalog-and-family-selectors).
 

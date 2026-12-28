@@ -101,6 +101,7 @@ async fn stalled(provider: Provider) {
             scenario.to_str().unwrap().into(),
         ]),
         mode: "ask".into(),
+        family: None,
         selection: ModelSelection {
             model: Some(
                 if provider == Provider::Claude {

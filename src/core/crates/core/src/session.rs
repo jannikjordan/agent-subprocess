@@ -667,6 +667,7 @@ mod tests {
             cwd: ".".into(),
             executable: None,
             mode: "ask".into(),
+            family: None,
             selection: ModelSelection {
                 model: None,
                 effort: None,

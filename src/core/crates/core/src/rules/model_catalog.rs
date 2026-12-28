@@ -13,6 +13,8 @@ pub(crate) const FEATURE: &str = "model_catalog";
 pub(crate) const ALIASES: &str = "codex_model_aliases";
 /// A list request may ask for entries with families instead of launch selectors.
 pub(crate) const NAMES: &str = "model_names";
+/// A chat may name a Codex family with `model_literal` in `open_session`.
+pub(crate) const CHAT_NAMES: &str = "chat_model_names";
 pub(crate) const UNAVAILABLE: &str = "model_catalog_unavailable";
 pub(crate) const MISMATCH: &str = "model_selection_mismatch";
 
@@ -25,6 +27,15 @@ pub(crate) fn is_error(code: &str) -> bool {
             | "model_family_unverifiable"
             | "model_effort_unsupported"
     )
+}
+
+/// Sessions have no model codes: the code becomes the reason of a setting error.
+pub(crate) fn session_failure(failure: Failure) -> Failure {
+    if is_error(failure.code) {
+        Failure::unsupported(failure.message).with_reason(failure.code)
+    } else {
+        failure
+    }
 }
 
 pub(crate) fn unavailable() -> Failure {

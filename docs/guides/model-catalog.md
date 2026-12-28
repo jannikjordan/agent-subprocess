@@ -26,8 +26,8 @@ Auth and interactive inventory ignore the flag.
 | `effort_levels` | CLI-reported effort levels |
 | `context_window` | `None` if CLI omits it |
 
-- Launch with `id`, or with `family` for the latest one. A Codex family name works in
-  [configured runs](#codex-family-selection) only.
+- Launch with `id`, or with `family` for the latest one. See
+  [where Codex short names work](#codex-family-selection).
 - Each model is listed once, in the CLI's order. A variant such as `[1m]` has its own ID.
 - Claude's `default` entry is not listed; `is_default` marks the model it stands for.
 - Older Claude CLIs do not say which model that is, so no model is marked. Omitting
@@ -41,23 +41,34 @@ Auth and interactive inventory ignore the flag.
 
 ## Codex family selection
 
-Use `feature_status(operation="run", permissions="user_cli")` to check
-eligibility for [configured runs](configured-runs.md). Each run checks its own catalog.
-
-| Selector in configured Codex `RunRequest` | Meaning |
+| Selector in a Codex `RunRequest` or `SessionRequest` | Meaning |
 | --- | --- |
 | Bare lowercase word, e.g. `model="luna"` | Newest eligible family ID |
 | Alphabetic ID with `model_literal=True` | Literal |
 | ID with digits, dots or hyphens | Literal |
 
-Restricted runs accept literal IDs and refuse family selectors.
+| Where short names work | Catalog read |
+| --- | --- |
+| Restricted runs (`prompt_only`, `workspace_read`) | After the account check, before `exec` |
+| [Configured runs](configured-runs.md), ephemeral only | Before the thread opens |
+| Image input and image generation | With the catalog the run reads |
+| Chats (`open_session`) | Once per open or resume |
 
-These failures return a typed `RunResult.error` before sending the prompt:
+- Each use reads its own catalog. A mode change or an accepted plan keeps the ID.
+- For restricted runs the user's Codex configuration can shape the list, although the run
+  itself ignores it. A model the run does not know then fails with Codex's own error.
+- `app_tools` is Claude only.
+- Use `feature_status` to check eligibility.
+
+These failures arrive before the prompt is sent:
 
 - Unreadable catalog
 - Missing family
 - Ambiguous order
 - Unsupported effort
+
+A run reports them as `RunResult.error`. A chat reports `unsupported_setting` with the
+same word as `reason`.
 
 ## Result fields
 

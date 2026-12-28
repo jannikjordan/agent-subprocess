@@ -50,6 +50,8 @@ pub(crate) struct OpenSession {
     pub(crate) executable: Option<Vec<String>>,
     pub(crate) mode: String,
     pub(crate) selection: ModelSelection,
+    /// The Codex short name the connection resolves before the thread opens.
+    pub(crate) family: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) resume: Option<String>,
     pub(crate) ephemeral: bool,
@@ -148,7 +150,7 @@ impl OpenSession {
         } else {
             user_cli::launch_environment(&crate::system::platform::environment(), &names)?
         };
-        let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
+        let (selection, family) = protocol::model_choice(&frame, provider).map_err(|()| invalid())?;
         let cwd = frame
             .get("cwd")
             .and_then(Value::as_str)
@@ -160,6 +162,7 @@ impl OpenSession {
             executable,
             mode: mode.to_owned(),
             selection,
+            family,
             title,
             resume,
             ephemeral,

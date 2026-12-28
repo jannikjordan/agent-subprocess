@@ -3,10 +3,10 @@
 //! usage check. `Admitted` and `Cleared` are the proofs the later steps take.
 
 use crate::rules::shape::Shape;
-use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, usage_launches};
+use crate::account::auth::{AuthSource, Window, account_launch, check_subscription, codex_family_id, usage_launches};
 use crate::account::auth::guard::{claude_state, preflight};
 use crate::base::failure::{Failure, Result};
-use crate::providers::{Provider, Session, claude_session, codex_app_server};
+use crate::providers::{Provider, Session, claude_session, codex_app_server, validate_model_effort};
 use crate::rules::run_rules::{admission_evidence, image_floor};
 use crate::rules::turn_limit;
 use crate::rules::usage_headroom::{self, Guard, Route as GuardRoute, Snapshot};
@@ -195,7 +195,7 @@ impl Admitted<'_> {
     ) -> Result<Cleared> {
         let Run { request, stop, deadline, cleanup } = run;
         let Admitted { argv, plan, guard } = self;
-        let command = command_line(run, checked, prepared, &argv, state).await?;
+        let mut command = command_line(run, checked, prepared, &argv, state).await?;
         let probe = prepared.probe.path();
         let usage = match guard {
             Some((guard, route)) if reads_own_usage(request) => {
@@ -221,6 +221,7 @@ impl Admitted<'_> {
                     }
                     None => None,
                 };
+                name_model(run, prepared, &argv, &mut command, state).await?;
                 let readings = Arc::new(Mutex::new(std::mem::take(&mut state.usage_readings)));
                 Usage::Open(Settled { command, gate, readings })
             }
@@ -258,6 +259,27 @@ async fn command_line(
         operand.bind(&mut command[argv.len()..], value);
     }
     Ok(command)
+}
+
+/// Resolve a Codex short name after the account check and put its ID on the
+/// command line. An ID starts nothing extra.
+async fn name_model(
+    run: Run<'_>,
+    prepared: &mut Prepared<'_>,
+    argv: &[OsString],
+    command: &mut [OsString],
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let Run { request, stop, deadline, .. } = run;
+    let (Some(operand), Some(family)) = (prepared.model_operand.take(), request.model_family.as_deref()) else {
+        return Ok(());
+    };
+    let name = (family, request.selection.effort.as_deref());
+    let id = codex_family_id(argv, prepared.probe.path(), name, stop, deadline).await?;
+    validate_model_effort(Provider::Codex, Some(&id), None)?;
+    operand.bind(&mut command[argv.len()..], std::ffi::OsStr::new(&id));
+    state.resolved_model = Some(id);
+    Ok(())
 }
 
 /// Claude reports its usage in the process that answers the prompt.

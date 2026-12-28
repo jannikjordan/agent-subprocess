@@ -13,7 +13,7 @@ pub use super::events::failed_result;
 pub(crate) use super::fields::{
     ModelSelection, deadline, executable, is_wire_id, string_if_present,
 };
-pub(crate) use super::frames::REMOVED_ATTESTATION;
+pub(crate) use super::frames::{REMOVED_ATTESTATION, model_choice};
 pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity};
 #[cfg(test)]
 pub(crate) use super::frames::StatusFrame;
@@ -67,6 +67,7 @@ pub const FEATURES: &[&str] = &[
     crate::rules::model_catalog::FEATURE,
     crate::rules::model_catalog::ALIASES,
     crate::rules::model_catalog::NAMES,
+    crate::rules::model_catalog::CHAT_NAMES,
     crate::rules::check::FEATURE,
     crate::session::approval::POLICY_DECISION,
     crate::rules::status::FEATURE,

@@ -224,10 +224,11 @@ pub(super) async fn send_images(
             let held = codex_app_server::images::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
                 (settings.model, settings.effort), prompt, &request.images, media,
-            );
+            ).naming(request.model_family.as_deref());
             let (held, exit) = run_image_turn(run, held, (&command, probe), &readings, state, |held, line, state| {
                 held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
             }).await;
+            state.resolved_model = held.resolved_model().map(str::to_owned);
             (held.released(), exit)
         }
     };
@@ -247,6 +248,7 @@ pub(super) async fn send_generation(
     let (mut held, exit) = run_image_turn(run, held, (&command, probe), &readings, state, |held, line, state| {
         held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
     }).await;
+    state.resolved_model = held.resolved_model().map(str::to_owned);
     // Whatever fails from here on also removes the staged images.
     let staging = held.route.take_staging();
     let checked = async {

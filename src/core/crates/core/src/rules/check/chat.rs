@@ -150,6 +150,9 @@ fn encodable(chat: &Selection) -> Checked {
             return Err(invalid(message));
         }
     }
+    if !matches!(chat.get("model_literal"), Setting::Bool(_)) {
+        return Err(invalid(table::CHECK_MODEL_LITERAL));
+    }
     deadlines(chat)?;
     env_names(chat.get("env_passthrough"))?;
     if !app_only(chat) && !matches!(chat.get("acknowledge_unrestricted"), Setting::Bool(_)) {

@@ -365,7 +365,7 @@ mod tests {
             (Provider::Claude, 1, br#"{"type":"control_response","response":{"request_id":"other","request_id":"catalog","subtype":"success","response":{"models":[]}}}"#.as_slice()),
         ] {
             let mut probe = CatalogProbe {
-                provider, bytes: 0, request_id: id, catalog: Default::default(), models: None,
+                provider, bytes: 0, request_id: id, catalog: Default::default(), models: None, complete: false,
             };
             assert!(matches!(probe.handle(record), Err(error) if error.code == crate::rules::model_catalog::UNAVAILABLE));
         }

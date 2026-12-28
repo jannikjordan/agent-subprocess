@@ -90,6 +90,8 @@ struct Server {
     data: Vec<&'static str>,
     model: Option<&'static str>,
     effort: Option<&'static str>,
+    /// A short name instead of `model`.
+    family: Option<&'static str>,
     account: Vec<Value>,
     config: Value,
     models: Value,
@@ -125,6 +127,7 @@ impl Default for Server {
             data: vec!["AAAA", "AAAB"],
             model: Some("gpt-vision"),
             effort: Some("low"),
+            family: None,
             account: vec![respond(2, json!({"account":{"type":"chatgpt", "planType":"plus", "email":SECRET},
                 "requiresOpenaiAuth":true}))],
             config: json!({"config":{"model_provider":"openai", "chatgpt_base_url":"https://chatgpt.com/backend-api/",
@@ -211,6 +214,7 @@ impl Server {
             model: self.model.map(str::to_owned),
             effort: self.effort.map(str::to_owned),
         };
+        request.model_family = self.family.map(str::to_owned);
         request.images = self.data.iter().map(|data| Image { data: (*data).to_owned() }).collect();
         request.run_usage = true;
         (fake, request)
@@ -316,6 +320,27 @@ impl Outcome {
         assert_eq!(self.result["text"], Value::Null, "{name}");
         assert!(!self.frames.iter().any(|frame| frame.to_string().contains(ANSWER)), "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_short_name_takes_its_model_from_the_catalog_of_the_image_turn() {
+    let named = "gpt-9.1-vision";
+    let server = Server {
+        family: Some("vision"),
+        model: None,
+        models: json!({"nextCursor":null, "data":[model(named, false, json!(["text", "image"]))]}),
+        selected: (named, "low"),
+        opened: vec![respond(5, opened(named, "low"))],
+        ..Server::default()
+    };
+    let outcome = server.run().await;
+    assert_eq!(outcome.result["status"], "succeeded", "{}", outcome.result);
+    assert_eq!(outcome.result["resolved_model"], named);
+
+    let unknown = Server { family: Some("luna"), ..server };
+    let outcome = unknown.run().await;
+    assert_eq!(outcome.result["error"]["code"], "unknown_model_family", "{}", outcome.result);
+    assert_eq!(outcome.sent("thread/start"), 0);
 }
 
 #[tokio::test]
