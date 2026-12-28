@@ -31,8 +31,9 @@ pub(crate) enum ProviderEvent {
     /// The ledger takes back the card of this ticket.
     Refused(u64),
     ApprovalDispatched(u64, approval::Outcome),
-    /// The CLI started a turn of its own, under this number.
-    CliStarted(u64),
+    /// The CLI started a turn of its own, under this number. Without a place
+    /// for its end the app does not see it.
+    CliStarted(u64, Option<tokio::sync::OwnedSemaphorePermit>),
     /// Its result, and the user turn whose background work caused it.
     CliFinished(u64, &'static str, Option<u64>),
     /// The answer of a user turn could not be told apart.
@@ -56,6 +57,8 @@ pub(crate) struct ProviderEvents {
     pub(super) events: mpsc::Sender<ProviderEvent>,
     pub(super) gate: Arc<Mutex<ProviderState>>,
     pub(super) approvals: Arc<Semaphore>,
+    /// The writer's places for the ends of turns the CLI starts.
+    pub(super) cli_places: Arc<Semaphore>,
     pub(super) stop: Stop,
     pub(super) close: watch::Receiver<Option<String>>,
 }
@@ -76,10 +79,16 @@ impl ProviderEvents {
             events,
             gate: Arc::new(Mutex::new(ProviderState::with_open_turns(8))),
             approvals: Arc::new(Semaphore::new(4)),
+            cli_places: Arc::new(Semaphore::new(4)),
             stop: crate::system::process::stop_channel().1,
             close: watch::channel(None).1,
         };
         (Arc::new(provider), rx)
+    }
+
+    /// A place for the end of a turn the CLI started; None shows it to nobody.
+    pub(crate) fn cli_place(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.cli_places).try_acquire_owned().ok()
     }
 
     /// Whether an automatic policy decides the approvals.

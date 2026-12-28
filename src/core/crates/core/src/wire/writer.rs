@@ -296,9 +296,9 @@ impl Writer {
         Arc::clone(&self.turn_slots).try_acquire_owned().ok()
     }
 
-    /// The place for the end of a turn the CLI started by itself.
-    pub(crate) fn cli_slot(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.cli_slots).try_acquire_owned().ok()
+    /// The places for the ends of turns the CLI started by itself.
+    pub(crate) fn cli_places(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.cli_slots)
     }
 
     pub(crate) fn approval_slot(&self) -> Option<OwnedSemaphorePermit> {

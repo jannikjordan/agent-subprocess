@@ -1,0 +1,159 @@
+//! Whose a result is, and what happens to a user turn whose answer cannot be
+//! told from one of the CLI's own.
+
+use super::attribution::{Failing, Lane};
+use super::provider_turns::of_background_work;
+use super::*;
+
+fn aborted(frame: &Value) -> bool {
+    matches!(
+        frame["terminal_reason"].as_str(),
+        Some("aborted_tools" | "aborted_streaming")
+    )
+}
+
+/// The outcome a result reports.
+fn outcome(frame: &Value) -> &'static str {
+    match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
+        (Some("success"), Some(false)) => "completed",
+        _ if aborted(frame) => "interrupted",
+        _ => "failed",
+    }
+}
+
+impl Connection<'_> {
+    /// True when the result is not the open user turn's to end.
+    pub(super) async fn settle_result(&mut self, frame: &Value, closing: bool) -> Result<bool> {
+        if self.rename.is_some() && !of_background_work(frame) {
+            // The segment the rename's `init` opened is over.
+            self.turns.fresh = false;
+            return Ok(false);
+        }
+        if self.turns.failing.is_some() {
+            return self.failing_result(frame, closing).await;
+        }
+        let unclear = self.turns.unclear() || !matches!(self.turns.lane, Lane::Direct);
+        self.turns.result();
+        if self.names_open_turn(frame) {
+            let split = self.claim(true, closing).await?;
+            if let Some(turn) = self.open_turn().map(|turn| turn.id)
+                && split
+                && outcome(frame) == "completed"
+            {
+                // Nothing of the reply reached this turn.
+                self.result_answer(turn, frame).await?;
+            }
+            return Ok(false);
+        }
+        if of_background_work(frame) {
+            self.finish_cli(frame, closing).await?;
+            return Ok(true);
+        }
+        let open = self.open_turn();
+        if open.is_some_and(|turn| codec::prompt_match(frame, &turn.prompt_id) == Some(false)) {
+            return Ok(true);
+        }
+        // An unnamed result while it is unclear is nobody's proven answer.
+        if open.is_some() && !self.turns.named && unclear {
+            if open.is_some_and(|turn| turn.interrupt.is_some()) && aborted(frame) {
+                // The app's own stop covers every turn.
+                self.claim(true, closing).await?;
+                return Ok(false);
+            }
+            self.unplaced(closing).await?;
+            self.end_cli(outcome(frame), None, Some(frame)).await?;
+            if !closing {
+                self.turns.await_init();
+            }
+            return Ok(true);
+        }
+        if matches!(self.turns.lane, Lane::Cli(_)) {
+            self.end_cli(outcome(frame), None, Some(frame)).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// A result that background work caused ends a turn of the CLI's own.
+    async fn finish_cli(&mut self, frame: &Value, closing: bool) -> Result<()> {
+        match &self.turns.lane {
+            Lane::Held(_) => self.unplaced(closing).await?,
+            Lane::Direct => self.open_cli(closing).await?,
+            Lane::Cli(_) => {}
+        }
+        let cause = self.turns.cause(&frame["origin"]["runId"]);
+        self.end_cli(outcome(frame), cause, Some(frame)).await
+    }
+
+    /// No result ends the interrupted turn except as the proof that it ended.
+    async fn failing_result(&mut self, frame: &Value, closing: bool) -> Result<bool> {
+        if self.names_open_turn(frame) {
+            if let Ok(id) = codec::id(&frame["uuid"]) {
+                self.result_ids.insert(id.to_owned());
+            }
+            if let Some(failing) = &mut self.turns.failing {
+                failing.ended = true;
+            }
+            self.release_unassigned().await?;
+        } else if of_background_work(frame) {
+            self.finish_cli(frame, closing).await?;
+        }
+        Ok(true)
+    }
+
+    /// Run out the waits for a sign.
+    pub(super) async fn expire_attribution(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if self.turns.held_due(now) {
+            self.unplaced(false).await?;
+        }
+        if self.turns.init_by.is_some_and(|by| by <= now) {
+            self.turns.init_by = None;
+            if let Some(turn) = self.open_turn().map(|turn| turn.id) {
+                // A late answer must not reach the next message.
+                let request = format!("unassigned-{turn}");
+                self.send(codec::control(&request, "interrupt"))?;
+                self.turns.failing = Some(Failing {
+                    request,
+                    by: control_deadline(hook_label!("claude-unassigned")),
+                    turn,
+                    answered: false,
+                    ended: false,
+                });
+            }
+        }
+        if self.turns.failing.as_ref().is_some_and(|failing| failing.by <= now) {
+            return Err(Failure::new("provider_error", "Claude did not end the interrupted turn.").into());
+        }
+        Ok(())
+    }
+
+    /// The answer to the interrupt of an unassigned turn.
+    pub(super) async fn unassigned_settled(&mut self, frame: &Value) -> Result<bool> {
+        let Some(failing) = &mut self.turns.failing else {
+            return Ok(false);
+        };
+        if frame["response"]["request_id"].as_str() != Some(&failing.request) {
+            return Ok(false);
+        }
+        if frame["response"]["subtype"] != "success" {
+            return Err(Failure::new("provider_error", "Claude rejected the interrupt.").into());
+        }
+        failing.answered = true;
+        self.release_unassigned().await?;
+        Ok(true)
+    }
+
+    /// Fail the user turn once the CLI has both answered and ended it.
+    async fn release_unassigned(&mut self) -> Result<()> {
+        let Some(failing) = self.turns.failing.take_if(|failing| failing.answered && failing.ended)
+        else {
+            return Ok(());
+        };
+        if let Some(turn) = self.turn.take_if(|turn| turn.id == failing.turn) {
+            self.events.ledger(|ledger| ledger.turn_closed(turn.id));
+            self.events.send(ProviderEvent::Unassigned(turn.id)).await?;
+        }
+        Ok(())
+    }
+}

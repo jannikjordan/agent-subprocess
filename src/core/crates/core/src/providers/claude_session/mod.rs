@@ -20,6 +20,8 @@ mod handoff;
 pub(crate) mod images;
 mod prompt;
 mod provider_turns;
+mod cli_lane;
+mod turn_results;
 mod receive;
 mod replay;
 mod title;

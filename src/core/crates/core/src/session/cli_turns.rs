@@ -1,49 +1,47 @@
-//! Turns of the driver: the app's and, beside it, one the CLI started itself.
+//! Turns of the driver: the app's and, beside it, those the CLI started itself.
 
 use super::*;
+use tokio::sync::OwnedSemaphorePermit;
 
 impl<'a> Session<'a> {
+    pub(super) fn turns(&self) -> impl Iterator<Item = &Turn> {
+        self.turn.iter().chain(&self.cli)
+    }
+
     pub(super) fn any_turn(&self) -> bool {
-        self.turn.is_some() || self.cli.is_some()
+        self.turns().next().is_some()
     }
 
     pub(super) fn turn_deadline(&self) -> Option<Instant> {
-        [&self.turn, &self.cli]
-            .into_iter()
-            .flatten()
-            .filter_map(|turn| turn.deadline)
-            .min()
+        self.turns().filter_map(|turn| turn.deadline).min()
     }
 
     fn turn_mut(&mut self, id: u64) -> Option<&mut Turn> {
-        [&mut self.turn, &mut self.cli]
-            .into_iter()
-            .flatten()
+        self.turn
+            .iter_mut()
+            .chain(&mut self.cli)
             .find(|turn| turn.id == id)
     }
 
     /// An open turn of either kind that has no result yet.
     pub(super) fn is_active_turn(&self, id: u64) -> bool {
-        [&self.turn, &self.cli]
-            .into_iter()
-            .flatten()
-            .any(|turn| turn.id == id && turn.end.is_none())
+        self.turns().any(|turn| turn.id == id && turn.end.is_none())
     }
 
-    /// Show a turn the CLI started by itself. Without a free place for its
-    /// end it stays unknown to the app, and its requests are refused.
-    pub(super) fn open_cli_turn(&mut self, id: u64) {
-        let Some(terminal) = self.writer.cli_slot().filter(|_| !self.closing) else {
-            return;
-        };
+    /// A turn the CLI started by itself. Every one is kept until its end is
+    /// out; the adapter decides with the place whether the app sees it.
+    pub(super) fn open_cli_turn(&mut self, id: u64, place: Option<OwnedSemaphorePermit>) {
+        let place = place.filter(|_| !self.closing);
         self.idle = None;
-        self.emit(
-            "turn_started",
-            Some(id),
-            json!({"command_id": Value::Null}),
-            SessionCapacity::TurnStart,
-        );
-        self.cli = Some(Turn::new(id, terminal, self.turn_end_by()));
+        if place.is_some() {
+            self.emit(
+                "turn_started",
+                Some(id),
+                json!({"command_id": Value::Null}),
+                SessionCapacity::TurnStart,
+            );
+        }
+        self.cli.push_back(Turn::new(id, place, self.turn_end_by()));
     }
 
     pub(super) fn turn_end_by(&self) -> Option<Instant> {
@@ -54,6 +52,9 @@ impl<'a> Session<'a> {
 
     /// The result of a turn arrived.
     pub(super) fn turn_result(&mut self, id: u64, outcome: &'static str, follows: Option<u64>) {
+        if !self.is_active_turn(id) {
+            return;
+        }
         self.deny("turn_ended", |pending| {
             !pending.request.key.detached() && pending.request.key.turn == id
         });
@@ -72,6 +73,9 @@ impl<'a> Session<'a> {
 
     /// The user turn has no answer that can be told from one of the CLI's own.
     pub(super) fn answer_unassigned(&mut self, id: u64) {
+        if !self.is_active_turn(id) {
+            return;
+        }
         let mut failure = Failure::new(
             "provider_error",
             "The answer could not be told from a turn the CLI started by itself.",
@@ -85,16 +89,22 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// End the turn of the CLI's own once its requests are settled.
-    pub(super) fn finish_cli_turn(&mut self) {
-        let Some(id) = self.cli.as_ref().map(|turn| turn.id) else {
-            return;
-        };
-        if self.has_own_approval(id) {
-            return;
-        }
-        if let Some((outcome, error)) = self.cli.as_mut().and_then(|turn| turn.end.take()) {
-            self.end_cli_turn(outcome, error.as_ref());
+    /// End every turn of the CLI's own whose requests are settled.
+    pub(super) fn finish_cli_turns(&mut self) {
+        let done: Vec<u64> = self
+            .cli
+            .iter()
+            .filter(|turn| turn.end.is_some() && !self.has_own_approval(turn.id))
+            .map(|turn| turn.id)
+            .collect();
+        for id in done {
+            let Some(index) = self.cli.iter().position(|turn| turn.id == id) else {
+                continue;
+            };
+            let mut turn = self.cli.remove(index).expect("found above");
+            if let Some((outcome, error)) = turn.end.take() {
+                self.end_cli_turn(turn, outcome, error.as_ref());
+            }
         }
     }
 
@@ -105,25 +115,35 @@ impl<'a> Session<'a> {
             .any(|pending| !pending.request.key.detached() && pending.request.key.turn == id)
     }
 
-    pub(super) fn end_cli_turn(&mut self, outcome: &str, error: Option<&Failure>) {
-        let Some(turn) = self.cli.take() else {
-            return;
-        };
-        let data = json!({
-            "outcome": outcome,
-            "error": if outcome == "failed" { error.map(Failure::to_json) } else { None },
-            "follows_turn_id": turn.follows.map(|id| format!("t{id}")),
-        });
-        self.emit(
-            "turn_finished",
-            Some(turn.id),
-            data,
-            SessionCapacity::TurnEnd(turn.terminal),
-        );
-        if self.turn.is_none() {
+    /// The session ends: close every turn of the CLI's own.
+    pub(super) fn end_cli_turns(&mut self, outcome: &str, error: &Failure) {
+        while let Some(turn) = self.cli.pop_front() {
+            self.end_cli_turn(turn, outcome, Some(error));
+        }
+    }
+
+    fn end_cli_turn(&mut self, turn: Turn, outcome: &str, error: Option<&Failure>) {
+        if let Some(terminal) = turn.terminal {
+            let data = json!({
+                "outcome": outcome,
+                "error": if outcome == "failed" { error.map(Failure::to_json) } else { None },
+                "follows_turn_id": turn.follows.map(|id| format!("t{id}")),
+            });
+            self.emit(
+                "turn_finished",
+                Some(turn.id),
+                data,
+                SessionCapacity::TurnEnd(terminal),
+            );
+        }
+        if !self.any_turn() {
             self.backlog = false;
             self.resolve_interrupt(error);
         }
         self.reset_idle();
     }
 }
+
+#[cfg(test)]
+#[path = "cli_turns/tests.rs"]
+mod tests;

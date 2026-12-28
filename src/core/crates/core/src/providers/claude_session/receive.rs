@@ -29,11 +29,12 @@ impl<'a> Connection<'a> {
                 return Ok(());
             }
         }
+        if self.attribute(&frame, closing).await? {
+            return self.finish_turn().await;
+        }
+        // After the attribution, which says whose turn a spawning call is.
         if self.tracks_agents() && frame["type"] == "assistant" {
             self.observe_spawns(&frame);
-        }
-        if !closing && !self.failed && self.attribute(&frame).await? {
-            return self.finish_turn().await;
         }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {

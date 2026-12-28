@@ -285,6 +285,7 @@ async fn run_open(
                     events: events_tx,
                     gate: gate.clone(),
                     approvals: Arc::new(Semaphore::new(protocol::WRITER_QUEUE + 1)),
+                    cli_places: writer.cli_places(),
                     stop: stop.clone(),
                     close: close.clone(),
                 },
@@ -295,8 +296,7 @@ async fn run_open(
             if transport.trace_cleanup {
                 writer.observe_session_cleanup(false);
             }
-            let (arm, deadlines) = watch::channel(None);
-            let (elapsed, mut alarms) = mpsc::channel(1);
+            let ((arm, deadlines), (elapsed, mut alarms)) = (watch::channel(None), mpsc::channel(1));
             let timer = tokio::spawn(run_timer(deadlines, elapsed));
             let mut session = Session::new(&id, writer, &request, &transport, gate, stop, startup, mode.reborrow());
             let outcome = session
@@ -591,7 +591,7 @@ mod tests {
         }
     }
 
-    fn with_turn(
+    pub(super) fn with_turn(
         test: impl FnOnce(
             Session<'_>,
             mpsc::Receiver<Control>,
@@ -709,6 +709,7 @@ mod tests {
             events,
             gate: gate.clone(),
             approvals: Arc::new(Semaphore::new(4)),
+            cli_places: writer.cli_places(),
             stop: stop.clone(),
             close: watch::channel(None).1,
         };
@@ -724,7 +725,7 @@ mod tests {
         );
         session.startup = None;
         provider.ledger(|ledger| ledger.turn_opened(1));
-        session.turn = Some(Turn::new(1, writer.turn_slot().unwrap(), None));
+        session.turn = Some(Turn::new(1, writer.turn_slot(), None));
         test(session, controls, provider, rx, signal);
     }
 

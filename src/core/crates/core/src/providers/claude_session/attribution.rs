@@ -37,23 +37,13 @@ pub(super) struct Held {
     by: Instant,
 }
 
-impl Held {
-    fn full(&self) -> bool {
-        self.frames.len() >= HOLD_FRAMES || self.bytes >= HOLD_BYTES
-    }
-
-    /// Whether a model answered or asked here, so these frames may be an
-    /// answer of the CLI's own. What the CLI says about the input is not.
-    pub(super) fn answers(&self) -> bool {
-        self.frames.iter().any(super::provider_turns::is_reply)
-    }
-}
 
 /// A turn of the CLI's own.
 #[derive(Default)]
 pub(super) struct Cli {
-    /// None for an SDK without provider turns: nothing of it is shown.
-    pub(super) turn: Option<u64>,
+    pub(super) turn: u64,
+    /// False when the SDK did not ask for such turns or has no place for one.
+    pub(super) shown: bool,
     pub(super) answered: bool,
     /// Background records started in it, which take its cause.
     pub(super) runs: Vec<String>,
@@ -74,8 +64,18 @@ pub(super) struct Attribution {
     causes: BTreeMap<String, Option<u64>>,
     /// Until when the user turn's own `init` may still follow.
     pub(super) init_by: Option<Instant>,
-    /// The interrupt before an unassigned user turn fails, and its limit.
-    pub(super) failing: Option<(String, Instant)>,
+    /// The interrupt before an unassigned user turn fails.
+    pub(super) failing: Option<Failing>,
+}
+
+pub(super) struct Failing {
+    pub(super) request: String,
+    pub(super) by: Instant,
+    pub(super) turn: u64,
+    /// The CLI accepted the interrupt.
+    pub(super) answered: bool,
+    /// The result that names the turn's message arrived.
+    pub(super) ended: bool,
 }
 
 impl Attribution {
@@ -87,7 +87,7 @@ impl Attribution {
 
     pub(super) fn cli_turn(&self) -> Option<u64> {
         match &self.lane {
-            Lane::Cli(cli) => cli.turn,
+            Lane::Cli(cli) => Some(cli.turn),
             _ => None,
         }
     }
@@ -147,16 +147,22 @@ impl Attribution {
             let turn = match (&mut self.lane, inherited) {
                 (_, Some(turn)) => Some(turn),
                 (Lane::Cli(cli), None) => {
-                    cli.runs.push(id.to_owned());
+                    if cli.runs.len() < CAUSES {
+                        cli.runs.push(id.to_owned());
+                    }
                     None
                 }
                 (_, None) => turn,
             };
-            if self.causes.len() >= CAUSES {
-                self.causes.pop_first();
-            }
-            self.causes.insert(id.to_owned(), turn);
+            self.remember(id.to_owned(), turn);
         }
+    }
+
+    fn remember(&mut self, id: String, turn: Option<u64>) {
+        if self.causes.len() >= CAUSES && !self.causes.contains_key(&id) {
+            self.causes.pop_first();
+        }
+        self.causes.insert(id, turn);
     }
 
     /// The user turn behind the run a result names.
@@ -167,12 +173,13 @@ impl Attribution {
     /// The records a CLI turn started belong to its cause.
     pub(super) fn inherit(&mut self, cli: Cli, cause: Option<u64>) {
         for run in cli.runs {
-            self.causes.insert(run, cause);
+            self.remember(run, cause);
         }
     }
 
-    /// Hold a frame; true once a bound is reached.
-    pub(super) fn hold(&mut self, frame: Value) -> bool {
+    /// Hold a frame. One that would pass a bound is handed back instead.
+    pub(super) fn hold(&mut self, frame: Value) -> Option<Value> {
+        let size = frame.to_string().len();
         if !matches!(self.lane, Lane::Held(_)) {
             self.lane = Lane::Held(Held {
                 frames: Vec::new(),
@@ -183,9 +190,12 @@ impl Attribution {
         let Lane::Held(held) = &mut self.lane else {
             unreachable!("set above");
         };
-        held.bytes += frame.to_string().len();
+        if held.frames.len() >= HOLD_FRAMES || held.bytes + size > HOLD_BYTES {
+            return Some(frame);
+        }
+        held.bytes += size;
         held.frames.push(frame);
-        held.full()
+        None
     }
 
     pub(super) fn held_due(&self, now: Instant) -> bool {
@@ -202,7 +212,7 @@ impl Attribution {
             Lane::Held(held) => Some(held.by),
             _ => None,
         };
-        let failing = self.failing.as_ref().map(|(_, by)| *by);
+        let failing = self.failing.as_ref().map(|failing| failing.by);
         [held, self.init_by, failing].into_iter().flatten().min()
     }
 }
@@ -213,14 +223,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn frames_are_held_until_a_bound_is_reached() {
+    fn nothing_past_a_bound_is_held() {
         let mut counted = Attribution::default();
-        for _ in 1..HOLD_FRAMES {
-            assert!(!counted.hold(json!({"type":"assistant"})));
+        for _ in 0..HOLD_FRAMES {
+            assert!(counted.hold(json!({"type":"assistant"})).is_none());
         }
-        assert!(counted.hold(json!({"type":"assistant"})));
+        assert!(counted.hold(json!({"type":"assistant"})).is_some());
+        assert!(matches!(&counted.lane, Lane::Held(held) if held.frames.len() == HOLD_FRAMES));
         let mut large = Attribution::default();
-        assert!(large.hold(json!({"type":"user", "text":"x".repeat(HOLD_BYTES)})));
+        assert!(large.hold(json!({"type":"user", "text":"x".repeat(HOLD_BYTES)})).is_some());
+        assert!(matches!(&large.lane, Lane::Held(held) if held.frames.is_empty()));
+    }
+
+    #[test]
+    fn causes_stay_bounded_when_a_cli_turn_hands_them_on() {
+        let mut turns = Attribution::default();
+        let runs = (0..CAUSES + 8).map(|number| format!("r{number:05}")).collect();
+        turns.inherit(Cli { runs, ..Cli::default() }, Some(1));
+        assert_eq!(turns.causes.len(), CAUSES);
     }
 
     #[test]
@@ -238,15 +258,5 @@ mod tests {
         assert!(!turns.unclear());
         assert_eq!(turns.cause(&json!("r1")), Some(1));
         assert_eq!(turns.cause(&json!("unknown")), None);
-    }
-
-    #[test]
-    fn only_a_models_reply_or_question_makes_held_frames_an_answer() {
-        let mut turns = Attribution::default();
-        turns.hold(json!({"type":"assistant", "message":{"model":"<synthetic>"}}));
-        let answers = |turns: &Attribution| matches!(&turns.lane, Lane::Held(held) if held.answers());
-        assert!(!answers(&turns));
-        turns.hold(json!({"type":"assistant", "message":{"model":"claude-haiku"}}));
-        assert!(answers(&turns));
     }
 }

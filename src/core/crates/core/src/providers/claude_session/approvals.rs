@@ -126,17 +126,23 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    /// The CLI uses this ID anew: no earlier request of it may be answered.
+    pub(super) async fn retire_request(&mut self, id: &str) -> Result<Replacement> {
+        let replacement = self
+            .events
+            .replace_request(self.settings.generation, id)
+            .await?;
+        self.pending.remove(id);
+        self.events.ledger(|ledger| ledger.dropped(id));
+        Ok(replacement)
+    }
+
     /// Check a new request and hand it to the ledger; the next sweep shows or
     /// refuses it.
     pub(super) async fn approval(&mut self, mut frame: Value, closing: bool) -> Result<()> {
         let id = codec::id(&frame["request_id"])?.to_owned();
-        let replacement = self
-            .events
-            .replace_request(self.settings.generation, &id)
-            .await?;
-        self.pending.remove(&id);
         // Before any refusal below: no earlier request of this ID is left.
-        self.events.ledger(|ledger| ledger.dropped(&id));
+        let replacement = self.retire_request(&id).await?;
         let data = &mut frame["request"];
         let method = data["subtype"]
             .as_str()
