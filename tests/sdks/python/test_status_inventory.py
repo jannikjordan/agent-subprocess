@@ -207,6 +207,19 @@ class InventoryTest(unittest.TestCase):
                                  self.info.feature_status(**plain, **extra))
         self.assertEqual(self.info.feature_status(operation=Text("auth")), self.info.feature_status(operation="auth"))
 
+    def test_a_replaced_entry_carries_no_facts_of_the_one_it_was_made_from(self):
+        client = Client()
+        client._core = Path(self.folder.name) / "absent-core"
+        failed = asyncio.run(client.list_providers())[0]
+        for name, info in (("listed", self.info), ("failed", failed)):
+            changed = dataclasses.replace(info)
+            for operation in ("run", "interactive", "auth"):
+                with self.subTest(entry=name, operation=operation), \
+                        patch.object(_core, "configured_core", return_value=real_core()):
+                    rows = changed.feature_status(operation=operation)
+                    self.assertTrue(rows)
+                    self.assertEqual([row.name for row in rows if row.available], [])
+
     def test_a_copy_and_a_pickle_answer_alike(self):
         expected = [self.info.feature_status(), self.info.feature_status(**_QUERY)]
         for name, info in (("copy", copy.copy(self.info)), ("deep copy", copy.deepcopy(self.info)),

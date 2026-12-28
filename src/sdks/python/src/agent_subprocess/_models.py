@@ -459,7 +459,7 @@ class ProviderInfo:
 
         A question without selected features or native tools is answered from
         the inventory. Every other one, and any about a `ProviderInfo` built by
-        hand, blocks for one start of the core.
+        hand or changed with dataclasses.replace, blocks for one start of the core.
         """
         from ._status import feature_status
 

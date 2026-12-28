@@ -25,7 +25,7 @@ Default `list_providers()` keeps its probe sequence and results. An explicit ope
 Replies are cached per inventory and candidate, with one version and help reply per needed surface.
 
 `feature_status()` is synchronous. A question without `selected` or `native_tools` is answered from the inventory and starts no process.
-Every other question, and every question about a `ProviderInfo` built by hand, blocks for one start of the core.
+Every other question, and every question about a `ProviderInfo` built by hand or changed with `dataclasses.replace`, blocks for one start of the core.
 
 If that core is missing, silent, outdated or not the one of the inventory, every row is unavailable with `core_error`.
 After a failed `list_providers()`, every row of its entries is unavailable with the error of the listing, and no core is asked.
