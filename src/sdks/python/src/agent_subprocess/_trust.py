@@ -102,7 +102,7 @@ class TrustOperation:
         return self
 
     def accept(self, line):
-        hello, data = accept_operation(self, line, "workspace_trust", _FRAMES, "workspace trust")
+        hello, data = accept_operation(self, line, "workspace_trust", _FRAMES, "workspace trust", order_first=True)
         if hello is not None:
             return hello
         report, error = data.pop("report", None), data.pop("error", None)

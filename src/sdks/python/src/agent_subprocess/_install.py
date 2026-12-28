@@ -70,19 +70,23 @@ def decode_artifact(raw):
     return InstalledCli(Path(raw["executable"]), raw["version"]) if raw is not None else None
 
 
-def accept_operation(operation, line, member, frames, label="installer"):
+def accept_operation(operation, line, member, frames, label="installer", order_first=False):
     """Admit the hello, then the one `finished` frame that answers `operation`.
 
     Returns `(hello, None)` for the handshake and `(None, result)` after it.
+    With `order_first` a frame out of order is refused before its members are read.
     """
     frame = parse_frame(line, tables=frames)
     kind = frame["type"]
-    _validate(frame, kind, frames[kind])
-    if not operation.greeted and kind == "hello":
-        hello = _decode_hello(frame)
+    hello = not operation.greeted and kind == "hello"
+    expected = hello or operation.greeted and not operation.terminal and kind == "finished"
+    if expected or not order_first:
+        _validate(frame, kind, frames[kind])
+    if hello:
+        decoded = _decode_hello(frame)
         operation.greeted = True
-        return hello, None
-    if not operation.greeted or operation.terminal or kind != "finished":
+        return decoded, None
+    if not expected:
         raise _bad_frame(f"Unexpected {label} frame.")
     data = frame[member]
     if (data["operation_id"], data["provider"]) != (operation.operation_id, operation.provider):
