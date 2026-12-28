@@ -68,7 +68,5 @@ jobs:
       - run: python -m venv .venv
       - run: .\.venv\Scripts\python.exe -m pip install --require-hashes -r scripts\release\build-requirements.txt
       - run: .\.venv\Scripts\python.exe -m pip install .\src\sdks\python
-      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests/sdks/python -v
-      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests/scripts -v
-      - run: .\.venv\Scripts\python.exe -m unittest discover -s tests/live -v
+      - run: .\.venv\Scripts\python.exe scripts\ci\run_python_tests.py
       - run: .\.venv\Scripts\python.exe scripts\checks\check_examples.py --verbose
