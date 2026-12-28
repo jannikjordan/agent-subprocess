@@ -45,6 +45,29 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - A Claude agent without a start record, such as a workflow agent, asks like the main agent, without `agent_id`.
 - When a request ends, what an automatic policy may grant and what a stop covers: [sub-agent requests](../protocol/approvals.md#sub-agent-requests).
 
+#### Watching sub-agents
+
+`SessionRequest.sub_agents` decides what a chat shows of them.
+
+```python
+SessionRequest(..., sub_agents=SubAgents())  # show them
+SessionRequest(..., sub_agents=False)        # switch them off
+```
+
+- With `SubAgents`, their text and tool calls arrive as the usual events with
+  `agent_id` and `execution`. The main answer is what has no `agent_id`, so
+  filter on it before you join text.
+- `AgentUpdate` reports when an agent starts a task and when it ends, with the
+  name, task and result where the CLI gives them. Codex reports no task text.
+- `SubAgents(max_active=3, max_starts=12, max_depth=1)` shows the defaults.
+  Only the settings of the CLI itself limit agents today: `max_active` and
+  `max_depth`. The library does not stop agents that exceed a limit.
+- `False` switches sub-agents off. If one starts anyway, the turn fails with
+  `unsupported_setting`.
+- `None`, the default, leaves them to the CLI and shows no more than their
+  approval requests.
+- A chat with app tools cannot use `sub_agents`.
+
 ### Turns Claude starts by itself
 
 After a background agent or shell command ended, Claude can write a new answer without a message from you.

@@ -12,7 +12,8 @@ See the [example session](sessions.md#example-session) for real event frames in 
   never in diagnostics.
 - `turn_id` is required on `turn_started`, `turn_finished` and the kinds that only occur
   in a turn (`answer_delta`, `answer_snapshot`, `tool_call`, `approval_request`,
-  `approval_resolved`, `approval_review_started`, `approval_review_completed`), null on
+  `approval_resolved`, `approval_review_started`, `approval_review_completed`, `agent_update`),
+  null on
   `session` and `command_result`; `plan`, `usage`, `title` and `notice` carry their turn
   or null.
 
@@ -20,7 +21,7 @@ See the [example session](sessions.md#example-session) for real event frames in 
 
 - Caps: 256 KiB per text field and 1 MiB of tool data per frame.
 - The kinds that carry capped provider content (`answer_snapshot`, `tool_call`,
-  `approval_request`, `plan`) say `truncated: true` when a field hit its cap.
+  `approval_request`, `plan`, `agent_update`) say `truncated: true` when a field hit its cap.
 - `answer_delta` is never truncated: the core splits a longer text into consecutive
   deltas, and the turn's `answer_snapshot` carries the marker.
 - Frame limits apply to identifiers, paths, titles and messages.
@@ -51,9 +52,40 @@ See the [example session](sessions.md#example-session) for real event frames in 
 | `notice` | no | `reason`, with `count` for accounting, `method` for unsupported requests, or `message` for `guardian_warning` |
 | `command_result` | no | `command_id`, `outcome`, `error` |
 | `turn_finished` | no | `outcome`, `error`, `next_mode` |
+| `agent_update` | no | see [sub-agents](#sub-agents) |
 
 The droppable set is the schema annotation `x-droppable`; each SDK
 generates its table from it with `scripts/checks/gen_protocol_tables.py`.
+
+## Sub-agents
+
+A chat decides with `sub_agents` in `open_session` what happens with sub-agents.
+
+| `sub_agents` | Behavior |
+| --- | --- |
+| absent | The CLI decides. Only the approvals of sub-agents are shown. |
+| `false` | Sub-agents are switched off in the CLI. An agent that starts anyway interrupts the turn, which fails with `unsupported_setting`. |
+| object | Their text and tools are shown. `max_active` (default 3), `max_starts` (12) and `max_depth` (1) are whole numbers of 1 or more. |
+
+- A core with this view lists `sub_agents` in `hello.features`. It needs
+  `agent_approvals` and `provider_turns` in the same `open_session`, else
+  `invalid_request`. App tools and `sub_agents` exclude each other.
+- The limits go to the CLI where it has a setting: Claude gets `max_active` and
+  `max_depth`, Codex gets both as `agents.*` settings. The core does not count
+  or enforce them itself yet, and `max_starts` has no effect yet.
+- Claude workflows are off while `sub_agents` is set.
+- `answer_delta`, `answer_snapshot`, `tool_call`, `approval_request` and
+  `approval_resolved` of a sub-agent carry `agent_id` and `execution`. The
+  answer of the turn is what has no `agent_id`.
+- `agent_update` reports each execution twice: `running`, then `completed`,
+  `failed` or `stopped`. It carries `agent_id`, `execution`, `state`,
+  `parent_agent_id`, `call_id`, `name`, `task`, `model`, `result` and
+  `truncated`. A field the CLI does not report is null.
+- `execution` counts the tasks of one agent from 1.
+- Events of a sub-agent can come after the `turn_finished` of the turn they
+  belong to. A `/clear` ends the old agents before the new session is reported.
+- Provider IDs never appear. Without the object, no frame carries `execution`
+  or `agent_update`.
 
 ## Automatic review events
 
