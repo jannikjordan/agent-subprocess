@@ -918,12 +918,28 @@ class GroupKillTest(unittest.TestCase):
 
     def test_a_living_process_that_cannot_be_killed_is_an_error_that_names_it(self):
         leader = self.start("import time; time.sleep(60)")
+        member = self.start("import time; time.sleep(60)", leader.pid)
         with (
             patch.object(package.os, "killpg", side_effect=PermissionError(1, "not permitted")),
-            patch.object(process_tree, "END_SECONDS", 0.2),
-            self.assertRaisesRegex(PermissionError, rf"\b{leader.pid}\b" if sys.platform == "darwin" else "not permitted"),
+            patch.object(process_tree, "END_SECONDS", 1),
+            self.assertRaisesRegex(OSError, rf"\b{member.pid}\b" if sys.platform == "darwin" else "not permitted"),
         ):
             package.group_kill(leader)
+
+    def test_waiting_for_the_leader_leaves_it_unreaped(self):
+        leader = self.start("")
+        self.assertTrue(package.await_exit(leader, 30))
+        self.assertIsNone(leader.returncode)
+        self.assertEqual(os.waitpid(leader.pid, os.WNOHANG)[0], leader.pid)
+
+    def test_a_ps_row_without_a_command_counts_and_an_unreadable_one_is_an_error(self):
+        with patch.object(process_tree.subprocess, "run", return_value=MagicMock(stdout="8 7 S\n9 7 Z x\n")):
+            self.assertEqual(process_tree.living_members(7, 1), ["8"])
+        with (
+            patch.object(process_tree.subprocess, "run", return_value=MagicMock(stdout="8 ?\n")),
+            self.assertRaisesRegex(OSError, "8 \\?"),
+        ):
+            process_tree.living_members(7, 1)
 
     def test_a_refused_kill_stays_an_error_outside_macos(self):
         refusal = PermissionError(1, "not permitted")

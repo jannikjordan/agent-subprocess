@@ -32,6 +32,7 @@ TABLE = (
     (".github/dependabot.yml", {**NONE, "packaging": True}),
     (".github/CODEOWNERS", {**NONE, "packaging": True}),
     ("scripts/release/package.py", {**SDKS, "packaging": True}),
+    ("scripts/release/process_tree.py", {**SDKS, "packaging": True}),
     ("scripts/release/release.py", {**SDKS, "packaging": True}),
     (".github/workflows/release-checks.yml", {**SDKS, "packaging": True}),
     (".github/workflows/build-artifacts.yml", {**SDKS, "packaging": True}),

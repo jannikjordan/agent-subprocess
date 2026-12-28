@@ -25,7 +25,7 @@ from pathlib import Path, PurePath, PurePosixPath
 
 # -I keeps the script's own folder off the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from process_tree import CREATE_SUSPENDED, group_kill, reap, windows_job  # noqa: E402
+from process_tree import CREATE_SUSPENDED, await_exit, group_kill, reap, windows_job  # noqa: E402
 
 SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[2]
@@ -387,7 +387,7 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
     )
     try:
         kill = windows_job(process) if os.name == "nt" else lambda: group_kill(process)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         process.stdin.close()
         process.stdout.close()
         raise
@@ -401,10 +401,7 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
-    try:
-        status = process.wait(timeout=max(0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        status = None
+    ended = await_exit(process, max(0, deadline - time.monotonic()))
     reader.join(timeout=max(0, deadline - time.monotonic()))
     held = reader.is_alive()
     try:
@@ -420,7 +417,7 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
             process.stdout.close()
     if failures:
         raise failures[0]
-    return status, sum(written), held
+    return process.returncode if ended else None, sum(written), held
 
 
 def count_bytes(stream) -> int:

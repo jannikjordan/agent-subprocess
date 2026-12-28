@@ -119,14 +119,13 @@ def run_tree(command: list[str], root: Path, log, timeout: float) -> int | None:
     )
     kill = package.windows_job(process) if os.name == "nt" else lambda: package.group_kill(process)
     try:
-        return process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
+        ended = package.await_exit(process, timeout)
     finally:
         try:
             kill()
         finally:
             package.reap(process)
+    return process.returncode if ended else None
 
 
 def judge(code: int | None, record: dict | None, expected: dict, timeout: float) -> str:
@@ -161,7 +160,7 @@ def run_module(root: Path, module: str, expected: dict, timeout: float) -> Resul
         code, broken = None, ""
         try:
             code = run_tree(command, root, log, timeout)
-        except OSError as error:
+        except (OSError, subprocess.SubprocessError) as error:
             # A group or job that cannot be ended fails this module, not the whole run.
             broken = f"could not run or clean up: {error}"
         seconds = time.monotonic() - started
