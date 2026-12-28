@@ -109,7 +109,7 @@ class InboundFrames:
                 raise _bad_frame("The core sent an unsolicited run control frame.")
             assert self._controls is not None
             self._controls._sequence = self._last_sequence
-            control = self._controls.accept(line)
+            control = self._controls.accept_frame(frame, len(line))
             if kind == "commands_done":
                 return control
             if control["kind"] not in ("approval_request", "approval_resolved", "command_result", "notice"):

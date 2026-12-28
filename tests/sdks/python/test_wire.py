@@ -28,10 +28,12 @@ from agent_subprocess._codec import (
     exact_payload as _exact_payload,
     fields as _fields,
     frame_reader as _frame_reader,
+    inbound as _inbound,
     json_syntax as _json_syntax,
     line_reader as _line_reader,
     outbound as _outbound,
     results as _results,
+    session as _session,
 )
 from agent_subprocess._operations import requests as _requests
 from agent_subprocess._codec.outbound import CANCEL_FRAME, MAX_OUTBOUND_FRAME_BYTES
@@ -1050,6 +1052,17 @@ class FeatureTest(unittest.TestCase):
                 stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted", field}))
                 stream.accept(dump(HELLO))
                 self.assert_core_error(stream, frame)
+
+    def test_a_configured_control_frame_is_parsed_once(self):
+        stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
+        stream.accept(dump(HELLO))
+        stream.select_credit(False)
+        notice = {"type": "session_event", "session_ref": "r1", "provider": "claude", "sequence": 1,
+                  "turn_id": None, "kind": "notice", "data": {"reason": "events_discarded", "count": 1}}
+        with mock.patch.object(_inbound, "parse_frame", wraps=parse_frame) as first, \
+                mock.patch.object(_session, "parse_frame", wraps=parse_frame) as second:
+            stream.accept(dump(notice))
+        self.assertEqual((first.call_count, second.call_count), (1, 0))
 
 
 class RunFramesTest(unittest.TestCase):

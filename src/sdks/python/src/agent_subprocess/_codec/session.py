@@ -266,7 +266,10 @@ class SessionFrames:
 
     def accept(self, line: bytes | bytearray) -> Hello | dict[str, Any]:
         """Accept a complete line without its newline and validate it."""
-        frame = parse_frame(line, tables=self._tables)
+        return self.accept_frame(parse_frame(line, tables=self._tables), len(line))
+
+    def accept_frame(self, frame: dict[str, Any], size: int) -> Hello | dict[str, Any]:
+        """Validate one decoded frame whose line had `size` bytes."""
         kind = frame["type"]
         expected = ("session_event", "finished", "commands_done") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
@@ -308,7 +311,7 @@ class SessionFrames:
             _validate_event(frame)
             if self.credited and frame["kind"] == "command_result":
                 command_id = frame["data"]["command_id"]
-                if (len(line) + 1 > tables.RECEIPT_BYTES or self.barrier is not None or command_id in self._receipts
+                if (size + 1 > tables.RECEIPT_BYTES or self.barrier is not None or command_id in self._receipts
                     or (command_id not in self._ordinary and command_id != self._close_id)):
                     raise _bad_frame("The core sent an invalid command receipt.")
                 self._receipts.add(command_id)
