@@ -179,19 +179,26 @@ impl<'a> Connection<'a> {
                         }
                         return self.stdout_closed().await;
                     };
-                    let received = async {
-                        if self.app.is_none() || self.app_frame(&frame).await? {
-                            self.receive(frame, closing).await?;
-                        }
-                        Ok(())
-                    };
-                    if let Err(error) = received.await {
+                    if let Err(error) = self.take_frame(frame, closing).await {
                         self.fail(error).await?;
                     }
                     }
                 },
             }
         }
+    }
+
+    /// Hand a frame to what decides about it: a reset, the app relay, the turn.
+    async fn take_frame(&mut self, frame: Value, closing: bool) -> Result<()> {
+        let ours = if self.app.is_some() {
+            self.app_frame(&frame).await?
+        } else {
+            !self.observe_clear(&frame, closing).await?
+        };
+        if ours {
+            self.receive(frame, closing).await?;
+        }
+        Ok(())
     }
 
     /// The next time at which the ledger or a wait for a sign needs a sweep.

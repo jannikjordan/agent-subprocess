@@ -16,6 +16,8 @@ pub(crate) enum ProviderEvent {
     StartupControl { id: u64, pending: bool },
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
+    /// The session after a reset is attested; this report is never merged.
+    Cleared(Value, Option<u64>),
     Event(u64, String, Value),
     RunUsage(crate::run::run_usage::UsageObservation),
     TurnUsage(u64, Option<crate::run::run_usage::RunUsage>),
@@ -93,6 +95,14 @@ impl ProviderEvents {
             .await
     }
 
+    pub(crate) async fn switch_writer_claim(&self, id: &str, deadline: Instant) -> Result<()> {
+        self.claim.switch(id, &self.stop, deadline).await
+    }
+
+    pub(crate) fn release_previous_claims(&self) -> Result<()> {
+        self.claim.release_previous()
+    }
+
     pub(crate) async fn confirm_run_close(&self) -> Result<()> {
         let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
         permit.send(ProviderEvent::RunCloseConfirmed(Instant::now()));
@@ -125,7 +135,10 @@ impl ProviderEvents {
         }
         // A report carrying a native ID is acknowledged only after the driver
         // owns that ID. A provider may otherwise write before the report is consumed.
-        if let ProviderEvent::Ready(report, _) | ProviderEvent::Attested(report, _) = &event {
+        if let ProviderEvent::Ready(report, _)
+        | ProviderEvent::Attested(report, _)
+        | ProviderEvent::Cleared(report, _) = &event
+        {
             self.claim
                 .confirm(report["native_session_id"].as_str(), &self.stop, None)
                 .await?;

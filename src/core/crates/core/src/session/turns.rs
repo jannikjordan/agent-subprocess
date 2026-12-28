@@ -70,12 +70,8 @@ impl<'a> Session<'a> {
                 self.startup_controls.clear();
                 self.reset_idle();
             }
-            ProviderEvent::Attested(report, mode_changes_after) => {
-                self.native_id = report["native_session_id"].clone();
-                if !self.closing {
-                    self.mode_changes_after = mode_changes_after;
-                    self.emit("session", None, report, SessionCapacity::Report);
-                }
+            event @ (ProviderEvent::Attested(..) | ProviderEvent::Cleared(..)) => {
+                self.attested(event)
             }
             ProviderEvent::TurnUsage(id, usage) if self.is_active_turn(id) => {
                 self.turn.as_mut().unwrap().usage_summary = usage;
@@ -214,6 +210,20 @@ impl<'a> Session<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The CLI attested its session, also the one after a reset.
+    fn attested(&mut self, event: ProviderEvent) {
+        let (report, mode_changes_after, capacity) = match event {
+            ProviderEvent::Attested(report, after) => (report, after, SessionCapacity::Report),
+            ProviderEvent::Cleared(report, after) => (report, after, SessionCapacity::Identity),
+            _ => unreachable!("only attestations come here"),
+        };
+        self.native_id = report["native_session_id"].clone();
+        if !self.closing {
+            self.mode_changes_after = mode_changes_after;
+            self.emit("session", None, report, capacity);
+        }
     }
 
     /// Why the provider says the open turn fails; its end still follows.

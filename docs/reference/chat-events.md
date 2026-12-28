@@ -63,6 +63,8 @@ After a background agent or shell command ended, Claude can write a new answer w
 - Opening the handle does not imply the provider is ready.
 - `SessionState` reports readiness and attestation, and `SessionFinished.result` is the
   authoritative terminal outcome.
+- After `/clear` in a Claude chat, a new `SessionState` carries the new
+  `native_session_id`.
 - Handle `SessionError` around commands that may race startup or settlement.
 
 ### Command admission

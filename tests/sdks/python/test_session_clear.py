@@ -1,0 +1,245 @@
+"""`/clear` in a chat: the conversation goes on in a new native session."""
+
+from contextlib import asynccontextmanager
+
+import test_native_sessions as sessions
+from _binaries import needs_debug_core
+from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, SessionState, TurnFinished
+from test_native_sessions import (
+    CLAUDE_ID, claude_approval, claude_response, claude_scenario, expected, native,
+)
+from test_provider_turns import MINE, ended, notified, said, user
+from test_session_agents import claude_child_approval, started, task
+
+NEW_ID = "00000000-0000-4000-8000-000000000c2b"
+THIRD_ID = "00000000-0000-4000-8000-000000000c3c"
+# The real CLI names another ID here than the one its next `init` reports.
+CONVERSATION_ID = "00000000-0000-4000-8000-000000000d0d"
+WRITE = {"file_path": "made.txt", "content": "Synthetic"}
+DENIED = {"behavior": "deny"}
+
+
+def reset(session=CLAUDE_ID, prompt=None):
+    return {"send": {"type": "conversation_reset", "trigger": "clear", "session_id": session,
+                     "new_conversation_id": CONVERSATION_ID, "uuid": CONVERSATION_ID,
+                     "user_message_uuid": MINE if prompt is None else prompt}}
+
+
+def init(session):
+    return native("claude.system_init", session_id=session)
+
+
+def cleared_result(session, number=1):
+    return ended("", number, user_message_uuid=MINE, session_id=session, num_turns=0)
+
+
+def clear(old=CLAUDE_ID, new=NEW_ID, before=(), number=1):
+    """What the CLI sends for `/clear` while `old` is its session."""
+    return [user("/clear", old), reset(old), *before, init(new), cleared_result(new, number)]
+
+
+def message(text, session, number):
+    return [user(text, session), init(session), said(text.lower(), user_message_uuid=MINE, session_id=session),
+            ended(text.lower(), number, user_message_uuid=MINE, session_id=session)]
+
+
+class ClearTest(sessions.NativeSessionCase):
+    def script(self, *steps, first="First"):
+        opening = [user(first, "default"), *message(first, CLAUDE_ID, 90)[1:]] if first else []
+        return claude_scenario(self.workspace, "manual", *opening, *steps)
+
+    @asynccontextmanager
+    async def opened(self, script, **values):
+        async with self.client("claude", script) as client:
+            async with await self.open(client, "claude", **values) as session:
+                yield client, session
+
+    async def turn(self, session, events, text, answer=None):
+        """Send `text` and read to the end of its turn: the states, texts, cards and the end."""
+        await self.accepted(session.send(text))
+        seen = []
+        async for event in events:
+            seen.append(event)
+            if isinstance(event, ApprovalRequest) and answer:
+                await self.accepted(session.reply(event.request_id, answer))
+            if isinstance(event, TurnFinished):
+                return seen
+            self.assertNotIsInstance(event, SessionFinished, f"{event!r}")
+
+    def states(self, seen):
+        return [event.native_session_id for event in seen if isinstance(event, SessionState)]
+
+    def texts(self, seen):
+        return [event.text for event in seen if isinstance(event, AnswerSnapshot)]
+
+    async def close(self, session, events, native_session_id=NEW_ID):
+        await self.accepted(session.close())
+        await self.terminal(events, "closed", error=None, native_session_id=native_session_id)
+
+    async def ends_as_today(self, *steps, code="unsupported_setting"):
+        async with self.opened(self.script(*steps)) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.accepted(session.send("/clear"))
+            result = (await self.until(events, SessionFinished)).result
+            self.assertEqual((result.status, result.error.code), ("failed", code))
+
+    @needs_debug_core
+    async def test_clear_goes_on_in_the_new_session(self):
+        script = self.script(*clear(), *message("Next", NEW_ID, 2))
+        async with self.opened(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            seen = await self.turn(session, events, "/clear")
+            self.assertEqual((self.states(seen), self.texts(seen), seen[-1].outcome), ([NEW_ID], [], "completed"))
+            seen = await self.turn(session, events, "Next")
+            self.assertEqual((self.texts(seen), seen[-1].outcome), (["next"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_clear_as_the_first_message(self):
+        script = self.script(user("/clear", "default"), reset(), init(NEW_ID), cleared_result(NEW_ID),
+                             *message("Next", NEW_ID, 2), first=None)
+        async with self.opened(script) as (_, session):
+            events = session.events()
+            seen = await self.turn(session, events, "/clear")
+            self.assertEqual((self.states(seen)[-1], seen[-1].outcome), (NEW_ID, "completed"))
+            seen = await self.turn(session, events, "Next")
+            self.assertEqual(seen[-1].outcome, "completed")
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_two_resets_in_a_row_report_both_identities(self):
+        script = self.script(*clear(), *clear(NEW_ID, THIRD_ID, number=2))
+        async with self.opened(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            first = await self.turn(session, events, "/clear")
+            second = await self.turn(session, events, "/clear")
+            self.assertEqual((self.states(first), self.states(second)), ([NEW_ID], [THIRD_ID]))
+            await self.close(session, events, THIRD_ID)
+
+    @needs_debug_core
+    async def test_the_old_session_is_free_and_the_new_one_is_claimed(self):
+        script = self.script(*clear())
+        async with self.opened(script) as (client, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.turn(session, events, "/clear")
+            async with await self.open(client, "claude", resume_session_id=NEW_ID) as other:
+                result = (await self.until(other.events(), SessionFinished)).result
+                self.assertEqual(result.error.code, "session_busy")
+            async with await self.open(client, "claude", resume_session_id=CLAUDE_ID) as other:
+                reported = await self.until(other.events(), SessionState)
+                self.assertEqual(reported.native_session_id, CLAUDE_ID)
+                await self.accepted(other.close())
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_new_id_that_another_writer_holds_ends_the_chat(self):
+        script = self.script(*clear())
+        async with self.opened(script) as (client, session):
+            async with await self.open(client, "claude", resume_session_id=NEW_ID) as holder:
+                events = session.events()
+                await self.turn(session, events, "First")
+                await self.accepted(session.send("/clear"))
+                result = (await self.until(events, SessionFinished)).result
+                self.assertEqual((result.status, result.error.code), ("failed", "session_busy"))
+                await self.accepted(holder.close())
+
+    @needs_debug_core
+    async def test_a_reset_for_a_foreign_prompt_ends_the_chat(self):
+        foreign = "00000000-0000-4000-8000-00000000f00d"
+        await self.ends_as_today(user("/clear", CLAUDE_ID), reset(prompt=foreign), init(NEW_ID))
+
+    @needs_debug_core
+    async def test_a_stale_reset_ends_the_chat(self):
+        await self.ends_as_today(user("/clear", CLAUDE_ID), reset(session=THIRD_ID), init(NEW_ID))
+
+    @needs_debug_core
+    async def test_a_changed_id_without_a_reset_ends_the_chat(self):
+        await self.ends_as_today(user("/clear", CLAUDE_ID), init(NEW_ID))
+
+    @needs_debug_core
+    async def test_a_result_without_the_new_init_ends_the_chat(self):
+        await self.ends_as_today(user("/clear", CLAUDE_ID), reset(), cleared_result(NEW_ID), code="protocol_error")
+
+    @needs_debug_core
+    async def test_an_approval_between_reset_and_init_is_denied(self):
+        request = claude_approval("late", "Write", WRITE, **DENIED)
+        request[1] = expected(claude_response("late", DENIED))
+        script = self.script(*clear(before=request))
+        async with self.opened(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            seen = await self.turn(session, events, "/clear", answer="allow")
+            self.assertEqual([event for event in seen if isinstance(event, ApprovalRequest)], [])
+            await self.close(session, events)
+
+    def old_agent(self, script_tail, *, background_card=False):
+        """A first turn that leaves a background agent, then `/clear`."""
+        card = [claude_child_approval("held", **DENIED)[0]] if background_card else []
+        script = claude_scenario(
+            self.workspace, "manual", user("First", "default"), init(CLAUDE_ID), *started(),
+            said("first", user_message_uuid=MINE), ended("first", 90, user_message_uuid=MINE), *card,
+            *script_tail,
+        )
+        return self.opened(script)
+
+    @needs_debug_core
+    async def test_a_shown_card_of_an_old_agent_ends_at_the_reset(self):
+        denied = expected(claude_response("held", DENIED))
+        async with self.old_agent([user("/clear"), reset(), denied, init(NEW_ID), cleared_result(NEW_ID)],
+                                        background_card=True) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.until(events, ApprovalRequest)
+            seen = await self.turn(session, events, "/clear")
+            self.assertEqual((self.states(seen), seen[-1].outcome), ([NEW_ID], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_late_request_of_an_old_agent_is_denied(self):
+        request = claude_child_approval("late", **DENIED)
+        request[1] = expected(claude_response("late", DENIED))
+        stale = task("task_started", task_type="local_agent", tool_use_id="toolu-1")
+        async with self.old_agent([user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID),
+                                         user("Next", NEW_ID), init(NEW_ID), stale, *request,
+                                         said("next", user_message_uuid=MINE, session_id=NEW_ID),
+                                         ended("next", 3, user_message_uuid=MINE, session_id=NEW_ID)]) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.turn(session, events, "/clear")
+            seen = await self.turn(session, events, "Next", answer="allow")
+            self.assertEqual([event for event in seen if isinstance(event, ApprovalRequest)], [])
+            self.assertEqual((self.texts(seen), seen[-1].outcome), (["next"], "completed"))
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_nothing_held_of_the_old_session_shows_again(self):
+        # An answer without the message's ID is held while background work runs.
+        async with self.old_agent([user("/clear"), said("stale"), reset(), init(NEW_ID),
+                                         cleared_result(NEW_ID), *message("Next", NEW_ID, 3)]) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            seen = await self.turn(session, events, "/clear")
+            seen += await self.turn(session, events, "Next")
+            self.assertEqual(self.texts(seen), ["next"])
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_cli_turn_open_at_the_reset_ends_as_interrupted(self):
+        script = [*notified(), init(CLAUDE_ID), said("busy"), user("/clear"), reset(), init(NEW_ID),
+                  cleared_result(NEW_ID), *message("Next", NEW_ID, 3)]
+        async with self.old_agent(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.until(events, AnswerSnapshot, text="busy")
+            # The CLI's own turn ends at the reset, before the turn of the command.
+            seen = await self.turn(session, events, "/clear")
+            self.assertEqual((seen[-1].outcome, seen[-1].follows_turn_id), ("interrupted", None))
+            end = await self.until(events, TurnFinished)
+            self.assertEqual(end.outcome, "completed")
+            seen = await self.turn(session, events, "Next")
+            self.assertEqual(self.texts(seen), ["next"])
+            await self.close(session, events)

@@ -5,6 +5,7 @@ mod agents;
 pub(crate) mod app_tools;
 mod approvals;
 mod attribution;
+mod clear;
 pub(crate) mod codec;
 mod command;
 pub(crate) mod configured;
@@ -240,6 +241,7 @@ struct Connection<'a> {
     effort: Option<String>,
     turn: Option<Turn>,
     turns: attribution::Attribution,
+    cleared: clear::Cleared,
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,
     output: events::Events,

@@ -127,17 +127,19 @@ impl ProviderState {
     }
 }
 
-/// The driver owns the claim until the adapter and its process tree have stopped.
+/// The driver owns the claims until the adapter and its process tree have
+/// stopped. The last one is the current session's; an earlier one is only left
+/// while a new session is being published.
 pub(super) struct WriterClaim {
     pub(super) store: Store,
-    pub(super) held: Mutex<Option<Claim>>,
+    pub(super) held: Mutex<Vec<Claim>>,
 }
 
 impl WriterClaim {
     pub(super) fn new(store: Store, held: Option<Claim>) -> Self {
         Self {
             store,
-            held: Mutex::new(held),
+            held: Mutex::new(held.into_iter().collect()),
         }
     }
 
@@ -147,35 +149,57 @@ impl WriterClaim {
         stop: &Stop,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        if let Some(held) = self.held.lock().unwrap().as_ref() {
-            return held.verify_id(id);
+        if let Some(current) = self.held.lock().unwrap().last() {
+            return current.verify_id(id);
         }
-        if let Some(id) = id {
-            let budget = crate::base::hooks::session_control_timeout(hook_label!("session-writer-claim"))
-                .unwrap_or(CONTROL_TIMEOUT);
-            let claim_by = Instant::now() + budget;
-            let claim = self
-                .store
-                .claim(
-                    id,
-                    false,
-                    stop,
-                    deadline.map_or(claim_by, |due| due.min(claim_by)),
-                )
-                .await
-                .map_err(crate::base::failure::Error::into_failure)?;
-            let mut held = self.held.lock().unwrap();
-            if let Some(current) = held.as_ref() {
-                current.verify_id(Some(id))?;
-            } else {
-                *held = Some(claim);
-            }
+        match id {
+            Some(id) => self.take(id, stop, deadline).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Claim the session the CLI went on in, and keep the earlier claim.
+    pub(super) async fn switch(&self, id: &str, stop: &Stop, deadline: Instant) -> Result<()> {
+        let same = self.held.lock().unwrap().last().is_some_and(|held| held.verify_id(Some(id)).is_ok());
+        if same {
+            return Ok(());
+        }
+        self.take(id, stop, Some(deadline)).await
+    }
+
+    async fn take(&self, id: &str, stop: &Stop, deadline: Option<Instant>) -> Result<()> {
+        let budget = crate::base::hooks::session_control_timeout(hook_label!("session-writer-claim"))
+            .unwrap_or(CONTROL_TIMEOUT);
+        let claim_by = Instant::now() + budget;
+        let claim = self
+            .store
+            .claim(
+                id,
+                false,
+                stop,
+                deadline.map_or(claim_by, |due| due.min(claim_by)),
+            )
+            .await
+            .map_err(crate::base::failure::Error::into_failure)?;
+        self.held.lock().unwrap().push(claim);
+        Ok(())
+    }
+
+    /// Release every claim but the current one.
+    pub(super) fn release_previous(&self) -> Result<()> {
+        let mut held = self.held.lock().unwrap();
+        let earlier = held.len().saturating_sub(1);
+        for claim in held.drain(..earlier) {
+            Claim::release(Some(claim))?;
         }
         Ok(())
     }
 
     pub(super) fn release(&self) -> Result<()> {
-        let claim = self.held.lock().unwrap().take();
-        Claim::release(claim)
+        let held = std::mem::take(&mut *self.held.lock().unwrap());
+        for claim in held {
+            Claim::release(Some(claim))?;
+        }
+        Ok(())
     }
 }
