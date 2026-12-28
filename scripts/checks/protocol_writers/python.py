@@ -12,6 +12,30 @@ from .model import FORBIDDEN, Check, Choices, EveryMember, Field, Items, Payload
 from .rules import TYPES
 
 
+def _result_lines(common: dict) -> list[str]:
+    """What a run or inventory result may say, by reason, provider and usage window."""
+    origins = {name: (origin["opt_in"], origin["provider"]) for name, origin in common["x-error-reason-origins"].items()}
+    branches = common["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
+    reasons = {
+        reason: (*origins.get(reason, ("app_tools", common["x-app-tools-error-provider"])),
+                 branch["properties"]["code"]["const"])
+        for branch in branches for reason in branch["properties"]["reason"]["enum"]
+    }
+    window = common["$defs"]["guard_reading"]
+    minutes = {window["if"]["properties"]["kind"]["const"]: window["then"]["properties"]["window_minutes"]["const"],
+               "weekly": window["else"]["properties"]["window_minutes"]["const"]}
+    cutoff = common["x-turn-cutoff"]
+    return [
+        "# (opt-in field, provider, code) of each run error that carries a reason alone.",
+        f"ERROR_REASON_ORIGINS = {reasons!r}",
+        f"TURN_CUTOFF = {(cutoff['code'], cutoff['provider'])!r}",
+        f"USAGE_WINDOW_MINUTES = {minutes!r}",
+        "# Sign-in reasons of an inventory entry that are public error codes.",
+        f"PUBLIC_AUTH_REASONS = {tuple(common['x-public-auth-reasons'])!r}",
+        f"IMAGE_CLEANUP_MESSAGE = {common['x-image-cleanup-message']!r}",
+    ]
+
+
 def wrap(line: str, width: int = 100) -> list[str]:
     """Break a long assignment after commas, continuation lines indented."""
     return textwrap.wrap(line, width, subsequent_indent="    ", break_long_words=False, break_on_hyphens=False)
@@ -73,13 +97,7 @@ def render(data: dict, model) -> str:
     lines.append(f"NATIVE_TOOL_RULES = {feature_tables.native_tool_rules(model.load)!r}")
     lines.append(f"APP_SERVER_RESERVED_NAMES = {model.app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(model.load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
-    app_reasons = model.load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
-    app_codes = {
-        reason: branch["properties"]["code"]["const"]
-        for branch in app_reasons for reason in branch["properties"]["reason"]["enum"]
-        if reason != "workspace_untrusted"
-    }
-    lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
+    lines += _result_lines(model.load("common"))
     lines.append(f"ADMISSION_ROUTES = {model.admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(model.load, model.RUN_EVIDENCE)!r}")

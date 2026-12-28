@@ -123,10 +123,11 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
     )
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
-    cutoff = error is not None and error["code"] == "limit_turns"
+    cutoff_code, cutoff_provider = _protocol_tables.TURN_CUTOFF
+    cutoff = error is not None and error["code"] == cutoff_code
     expected_limit_fields = {"limits_hit", "partial_text"} if cutoff else set()
     if (expected_limit_fields != raw.keys() & {"limits_hit", "partial_text"}
-            or cutoff and provider != "claude"):
+            or cutoff and provider != cutoff_provider):
         raise _bad_frame("The core sent an inconsistent native turn cutoff.")
     cleanup = raw.get("image_cleanup_error")
     if (cleanup is not None and error is None) or (
@@ -165,7 +166,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
         tool_inventory=_tool_inventory(raw["tool_inventory"]) if "tool_inventory" in raw else None,
         usage_readings=readings,
         image_cleanup_error=None if cleanup is None else RunError(
-            "image_cleanup_failed", "Image processing could not be fully cleaned up.", reason=cleanup["reason"],
+            "image_cleanup_failed", _protocol_tables.IMAGE_CLEANUP_MESSAGE, reason=cleanup["reason"],
         ),
     )
 

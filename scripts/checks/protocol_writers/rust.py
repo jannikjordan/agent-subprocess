@@ -33,6 +33,7 @@ def render(data: dict, model) -> str:
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
+    lines.append(f"pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = {rust_str(model.load('common')['x-image-cleanup-message'])};")
     lines += [f"pub(crate) const {prefix}_{name.upper()}: &str = {rust_str(message)};" for prefix, schema, table in (("CONFIGURED", "run", "x-configured-run"), ("CHECK", "run", "x-run-check"), ("CHAT", "open-session", "x-chat-check"), ("STATUS", "run", "x-run-status"), ("AUTH_STATUS", "auth", "x-auth-status"), ("AUTH_MESSAGE", "auth", "x-auth-messages"), ("AUTH_LOGOUT", "auth", "x-auth-logout")) for name, message in model.load(schema)[table].items()]
     common = model.load("common")
     codes = [value for name in ("error_code", "run_error_code", "configured_run_only_error_code") for value in model.values(common["$defs"][name]["anyOf"][1] if name == "run_error_code" else common["$defs"][name])]

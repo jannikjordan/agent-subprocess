@@ -177,7 +177,7 @@ class AuthOperation:
 
     @property
     def is_gui(self) -> bool:
-        return self.provider == "claude" and self.method == "gui"
+        return (self.provider, self.method) == tables.AUTH_GUI_ROUTE
 
     @property
     def needs_caller_terminal(self) -> bool:

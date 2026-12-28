@@ -155,17 +155,14 @@ class InboundFrames:
                     raise _bad_frame("The core sent an invalid turn-limit remedy.")
                 return
             if details == {"reason"}:
-                code = _protocol_tables.APP_TOOLS_ERROR_REASONS.get(error["reason"])
-                if code is not None:
-                    self._solicited("app_tools")
-                    if self._run is None or self._run[1] != "claude" or error["code"] != code:
-                        raise _bad_frame("The core sent an invalid app_tools error reason.")
-                    return
-                self._solicited("workspace_trusted")
-                if (self._run is None or self._run[1] != "codex"
-                        or error["code"] != "unsupported_setting"
-                        or error["reason"] != "workspace_untrusted"):
+                origin = _protocol_tables.ERROR_REASON_ORIGINS.get(error["reason"])
+                if origin is None:
                     raise _bad_frame("The core sent an invalid configured-run error reason.")
+                opt_in, provider, code = origin
+                self._solicited(opt_in)
+                if self._run is None or self._run[1] != provider or error["code"] != code:
+                    kind = "app_tools" if opt_in == "app_tools" else "configured-run"
+                    raise _bad_frame(f"The core sent an invalid {kind} error reason.")
             elif details:
                 if "artifact_dir" not in self._opt_ins:
                     self._solicited("native_tools")
@@ -239,7 +236,7 @@ class InboundFrames:
     def _usage_readings(self, result: dict) -> tuple[RateLimitWindow, ...]:
         readings = tuple(_rate_limit(item) for item in result.get("usage_readings", ()))
         kinds = tuple(item.kind for item in readings)
-        durations = {"session": 300, "weekly": 10_080}
+        durations = _protocol_tables.USAGE_WINDOW_MINUTES
         if kinds != tuple(kind for kind in durations if kind in kinds) or any(
             item.kind not in self._thresholds or item.window_minutes != durations[item.kind]
             or item.resets_at is None for item in readings

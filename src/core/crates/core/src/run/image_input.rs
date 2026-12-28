@@ -109,7 +109,7 @@ pub(crate) fn parse(raw: Option<&Value>) -> Result<Vec<Image>, ()> {
 pub(crate) fn cleanup_failed() -> Failure {
     Failure::new(
         "image_cleanup_failed",
-        "Image processing could not be fully cleaned up.",
+        crate::rules::run_rules::table::IMAGE_CLEANUP_MESSAGE,
     )
 }
 
