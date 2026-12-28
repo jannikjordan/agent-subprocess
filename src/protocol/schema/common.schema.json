@@ -568,14 +568,17 @@
           "type": "array", "maxItems": 512,
           "items": {
             "type": "object", "additionalProperties": false,
-            "required": ["id", "model", "display_name", "effort_levels", "context_window", "aliases"],
+            "required": ["id", "display_name", "effort_levels", "context_window"],
             "properties": {
               "id": {"type": "string", "minLength": 1},
-              "model": {"type": "string", "minLength": 1},
+              "model": {"description": "Only without model_names, as are aliases.", "type": "string", "minLength": 1},
               "display_name": {"type": "string", "minLength": 1},
               "effort_levels": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "context_window": {"type": ["integer", "null"], "minimum": 1, "x-integer": "whole"},
-              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}
+              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "family": {"description": "Only with model_names, as are is_latest and is_default.", "type": ["string", "null"], "minLength": 1},
+              "is_latest": {"type": "boolean"},
+              "is_default": {"type": "boolean"}
             }
           }
         },

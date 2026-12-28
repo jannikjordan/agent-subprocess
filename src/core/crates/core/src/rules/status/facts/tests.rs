@@ -92,6 +92,15 @@ fn what_the_core_accepts_from_a_cli_stays_readable() {
     assert!(readable(&changed("/models", model("x".repeat(budget), vec!["low"]))));
     assert!(readable(&changed("/models", model("m".to_owned(), vec!["low"; budget / 8]))));
     assert!(!readable(&changed("/models", model("x".repeat(budget + 1), vec!["low"]))));
+    // A listing with names has another shape, and no mix of the two is one.
+    let named = json!({
+        "id": "m", "display_name": "M", "effort_levels": ["low"], "context_window": null,
+        "family": null, "is_latest": false, "is_default": true,
+    });
+    assert!(readable(&changed("/models", json!([named.clone()]))));
+    let mut mixed = named;
+    mixed["model"] = json!("m");
+    assert!(!readable(&changed("/models", json!([mixed]))));
     // The longest path Windows starts, in characters of three bytes each.
     assert!(readable(&changed("/executable", json!("\u{20ac}".repeat(32_767)))));
     assert!(!readable(&changed("/executable", json!("x".repeat(super::MAX_PATH + 1)))));

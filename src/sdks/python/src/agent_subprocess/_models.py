@@ -389,16 +389,21 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class ModelInfo:
-    """A CLI catalog entry with its model ID and native launch selector."""
+    """A model of a CLI's catalog. Launch with `id`, or with `family` for the latest one."""
 
     id: str
-    model: str
     display_name: str
     effort_levels: tuple[str, ...] = ()
     context_window: int | None = None
-    aliases: tuple[str, ...] = ()
+    family: str | None = None
+    is_latest: bool = False
+    is_default: bool = False
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        # Releases up to 0.18.0 had `model` after `id` and `aliases` at the end.
+        if len(state) == 6:
+            state = [state[0], *state[2:5]]
+        _restore_slots(self, state)
 
 
 @dataclass(frozen=True, slots=True)

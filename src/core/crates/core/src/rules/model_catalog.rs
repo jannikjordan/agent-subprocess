@@ -1,13 +1,18 @@
 //! Model metadata from the installed provider CLIs.
 use crate::base::failure::Failure;
 use crate::providers::{Provider, is_model_token, is_token};
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+
+mod listing;
+mod names;
+pub(crate) use listing::listing;
 
 pub(crate) const REPLY_BUDGET: usize = 2 * 1024 * 1024;
 pub(crate) const FEATURE: &str = "model_catalog";
 pub(crate) const ALIASES: &str = "codex_model_aliases";
+/// A list request may ask for entries with families instead of launch selectors.
+pub(crate) const NAMES: &str = "model_names";
 pub(crate) const UNAVAILABLE: &str = "model_catalog_unavailable";
 pub(crate) const MISMATCH: &str = "model_selection_mismatch";
 
@@ -33,14 +38,21 @@ pub(crate) fn family_token(value: &str) -> bool {
     is_token(value) && value.bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
-#[derive(Serialize)]
+/// One row of a CLI catalog, as read. `listing` turns rows into wire entries.
 pub(crate) struct Model {
+    /// Codex's picker ID, or Claude's resolved ID with the selector as fallback.
     id: String,
+    /// The launch name or selector the CLI listed.
     model: String,
     display_name: String,
     effort_levels: Vec<String>,
     context_window: Option<u64>,
-    aliases: Vec<String>,
+    /// Claude named the ID its selector resolves to.
+    resolved: bool,
+    /// Codex's own default mark.
+    is_default: bool,
+    /// The short name that `resolve` answers with this Codex row.
+    latest: Option<String>,
 }
 
 fn invalid_family() -> Failure {
@@ -56,12 +68,7 @@ fn version(id: &str, family: &str) -> Option<(u64, u64)> {
         return None;
     }
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    let number = |part: &str| {
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        part.parse::<u64>().ok()
-    };
+    let number = |part: &str| names::digits(part).then(|| part.parse::<u64>().ok()).flatten();
     Some((number(major)?, number(minor)?))
 }
 
@@ -149,7 +156,9 @@ impl CodexCatalog {
                     display_name,
                     effort_levels,
                     context_window: None,
-                    aliases: Vec::new(),
+                    resolved: false,
+                    is_default: row["isDefault"] == true,
+                    latest: None,
                 });
             }
         }
@@ -197,27 +206,20 @@ impl CodexCatalog {
         Ok(first.id.clone())
     }
 
+    /// The visible rows, each with the short name that selects it.
     pub(crate) fn inventory(mut self) -> Vec<Model> {
-        let aliases: Vec<_> = self
+        let latest: Vec<_> = self
             .models
             .iter()
-            .filter_map(|row| {
+            .map(|row| {
                 let (_, family) = row.id.rsplit_once('-')?;
-                if !family_token(family)
-                    || self.resolve(family, None).ok().as_deref() != Some(&row.id)
-                {
-                    return None;
-                }
-                Some((row.id.clone(), family.to_owned()))
+                (family_token(family)
+                    && self.resolve(family, None).ok().as_ref() == Some(&row.id))
+                .then(|| family.to_owned())
             })
             .collect();
-        for row in &mut self.models {
-            row.aliases.extend(
-                aliases
-                    .iter()
-                    .filter(|(id, _)| id == &row.id)
-                    .map(|(_, family)| family.clone()),
-            );
+        for (row, latest) in self.models.iter_mut().zip(latest) {
+            row.latest = latest;
         }
         self.models
     }
@@ -235,24 +237,23 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
                 is_model_token(Provider::Claude, value).then_some(value).ok_or_else(unavailable)
             };
             let model = selector("value")?;
-            let id = match row.get("resolvedModel") {
-                None | Some(Value::Null) => model,
-                _ => selector("resolvedModel")?,
+            let resolved = match row.get("resolvedModel") {
+                None | Some(Value::Null) => None,
+                _ => Some(selector("resolvedModel")?),
             };
             let effort_levels = match row.get("supportedEffortLevels") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => efforts(value, Value::as_str)?,
             };
             Ok(Model {
-                id: id.into(),
+                id: resolved.unwrap_or(model).into(),
                 model: model.into(),
                 display_name: field(row, "displayName")?.into(),
                 effort_levels,
                 context_window: None,
-                aliases: (model != id)
-                    .then(|| model.to_owned())
-                    .into_iter()
-                    .collect(),
+                resolved: resolved.is_some(),
+                is_default: false,
+                latest: None,
             })
         })
         .collect()
@@ -285,6 +286,8 @@ mod tests {
         );
         catalog
     }
+
+    mod lists;
 
     #[test]
     fn model_family_checks_numeric_order_and_effort() {

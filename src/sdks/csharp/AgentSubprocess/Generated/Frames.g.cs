@@ -121,11 +121,14 @@ internal static class Frames
         ["models"] = new(new("array", null, 0m, 512m, false), Required: false, Inner: new Items(new Table(new Dictionary<string, Field>
         {
             ["id"] = new(new("is_nonempty_str")),
-            ["model"] = new(new("is_nonempty_str")),
+            ["model"] = new(new("is_nonempty_str"), Required: false),
             ["display_name"] = new(new("is_nonempty_str")),
             ["effort_levels"] = new(new("array", new Check("is_nonempty_str"), 0m, null, false), Inner: new Items(null)),
             ["context_window"] = new(new("optional", new Check("whole", 1m, null))),
-            ["aliases"] = new(new("array", new Check("is_nonempty_str"), 0m, null, false), Inner: new Items(null)),
+            ["aliases"] = new(new("array", new Check("is_nonempty_str"), 0m, null, false), Required: false, Inner: new Items(null)),
+            ["family"] = new(new("optional", new Check("is_nonempty_str")), Required: false),
+            ["is_latest"] = new(new("is_bool"), Required: false),
+            ["is_default"] = new(new("is_bool"), Required: false),
         }, Closed: true))),
         ["model_catalog_error"] = new(new("is_object"), Required: false, Inner: new Table(new Dictionary<string, Field>
         {

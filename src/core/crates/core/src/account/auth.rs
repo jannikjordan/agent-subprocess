@@ -401,7 +401,7 @@ mod tests {
             let (_cancel, stop) = crate::system::process::stop_channel();
             let models = inventory_models(provider, &argv, directory.path(), &stop,
                 Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
-            let models = json!(models);
+            let models = crate::rules::model_catalog::listing(provider, &models, false);
             assert_eq!(models[0]["id"], expected);
             assert_eq!(models[0]["effort_levels"], json!(["low"]));
             assert!(models[0]["context_window"].is_null());

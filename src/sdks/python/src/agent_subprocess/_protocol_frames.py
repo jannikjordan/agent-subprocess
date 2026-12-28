@@ -135,11 +135,14 @@ PROVIDER_INFO = {
         inner=(
             _ClosedMembers({
                 'id': Field(_is_nonempty_str),
-                'model': Field(_is_nonempty_str),
+                'model': Field(_is_nonempty_str, required=False),
                 'display_name': Field(_is_nonempty_str),
                 'effort_levels': Field(_array(_is_nonempty_str), inner=(None,)),
                 'context_window': Field(_optional(_whole(1))),
-                'aliases': Field(_array(_is_nonempty_str), inner=(None,)),
+                'aliases': Field(_array(_is_nonempty_str), required=False, inner=(None,)),
+                'family': Field(_optional(_is_nonempty_str), required=False),
+                'is_latest': Field(_is_bool, required=False),
+                'is_default': Field(_is_bool, required=False),
             }),
         ),
     ),

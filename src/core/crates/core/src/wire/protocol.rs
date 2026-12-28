@@ -66,6 +66,7 @@ pub const FEATURES: &[&str] = &[
     crate::account::auth::AUTH_SOURCE,
     crate::rules::model_catalog::FEATURE,
     crate::rules::model_catalog::ALIASES,
+    crate::rules::model_catalog::NAMES,
     crate::rules::check::FEATURE,
     crate::session::approval::POLICY_DECISION,
     crate::rules::status::FEATURE,
