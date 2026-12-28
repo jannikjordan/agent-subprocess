@@ -161,10 +161,26 @@ _MAX_DECIMAL_ADJUSTED = 999_999_999_999_999_999
 _MIN_DECIMAL_EXPONENT = -1_999_999_999_999_999_997
 
 
+def _long_decimal(token: str) -> Decimal:
+    """The number of a JSON token that a Python without the C `_decimal` cannot read as text:
+    that one goes through `int`, which refuses more than 4300 digits. Digits given one by one
+    do not. An exponent past every bound is clamped, so that the range check refuses it."""
+    mantissa, _, exponent = token.lower().partition("e")
+    whole, _, fraction = mantissa.lstrip("-").partition(".")
+    size = exponent.lstrip("+-").lstrip("0")
+    scale = min(int(size[:20] or 0), 10**19)
+    scale = -scale if exponent.startswith("-") else scale
+    digits = tuple(map(int, whole + fraction))
+    return Decimal((int(mantissa.startswith("-")), digits, scale - len(fraction)))
+
+
 def _parse_decimal(token: str) -> Decimal:
     """An exact Decimal, or ValueError for a number outside the wire range."""
     with decimal.localcontext(_QUIET):
-        value = Decimal(token)
+        try:
+            value = Decimal(token)
+        except ValueError:
+            value = _long_decimal(token)
     # The pure Python backend accepts exponents the C constructor rejects.
     # Check the stored exponent before trailing-zero normalization, including
     # for zero, and the upper exponent after accounting for precision.

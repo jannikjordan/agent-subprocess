@@ -3,6 +3,9 @@
 import decimal
 import _pydecimal
 import json
+import os
+import subprocess
+import sys
 import time
 import traceback
 import tracemalloc
@@ -2021,6 +2024,24 @@ class RoundTwoTest(unittest.TestCase):
                     )
 
 
+# Prints each long number as its exact parts or its refusal, then what a whole field makes of one.
+LONG_NUMBERS = """
+from agent_subprocess._codec import json_syntax
+from agent_subprocess._codec.inbound import InboundFrames
+from test_wire import RoundThreeTest
+
+ones, zeros = "1" * 5000, "0" * 5000
+for number in (ones, "-" + ones + "e-4999", "0." + zeros + "1", ones + "E+0007", "5." + zeros,
+               "1e" + zeros + "1", "1e-" + zeros + "1", "-0." + zeros, ones + "e" + "9" * 5000, "0e-" + "9" * 5000):
+    try:
+        print(tuple(json_syntax._parse_decimal(number).as_tuple()))
+    except ValueError as error:
+        print(error)
+stream, line = RoundThreeTest().frames("5." + zeros)["minutes"]
+print("window", stream.accept(line).result[0].limits[0].window_minutes)
+"""
+
+
 class RoundThreeTest(unittest.TestCase):
     TRAPS = [
         decimal.InvalidOperation,
@@ -2076,6 +2097,15 @@ class RoundThreeTest(unittest.TestCase):
                         value, end = _json_syntax._scalar_value(number, 0)
                         self.assertEqual(end, len(number))
                         self.assertEqual(value.as_tuple(), backend.Decimal(number).as_tuple())
+
+    def test_a_number_of_over_4300_digits_reads_the_same_without_the_c_decimal(self):
+        """That backend refuses such a text in `int`; the field check has to decide on both."""
+        blocked = "import sys; sys.modules['_decimal'] = None\n" + LONG_NUMBERS
+        answers = [subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                                  env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}).stdout
+                   for script in (LONG_NUMBERS, blocked)]
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(answers[0].splitlines()[-3:], ["number out of range"] * 2 + ["window 5"])
 
     def frames(self, number: str) -> dict[str, tuple[InboundFrames, bytes]]:
         usage = (
