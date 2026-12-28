@@ -1654,8 +1654,8 @@ AUTH_DATA = {
         'url': Field(_text(0, 4096), unique=True),
     }),
     'code_answer': _ClosedMembers({
-        'error_code': Field(_is_optional_str),
-        'message': Field(_is_optional_str),
+        'error_code': Field(_is_optional_str, unique=True),
+        'message': Field(_is_optional_str, unique=True),
     }),
 }
 AUTH_EVENT_RULE = _all(

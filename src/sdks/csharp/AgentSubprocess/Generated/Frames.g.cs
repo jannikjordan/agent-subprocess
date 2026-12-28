@@ -1119,8 +1119,8 @@ internal static class Frames
         }, Closed: true),
         ["code_answer"] = new Table(new Dictionary<string, Field>
         {
-            ["error_code"] = new(new("is_optional_str")),
-            ["message"] = new(new("is_optional_str")),
+            ["error_code"] = new(new("is_optional_str"), Unique: true),
+            ["message"] = new(new("is_optional_str"), Unique: true),
         }, Closed: true),
     });
 

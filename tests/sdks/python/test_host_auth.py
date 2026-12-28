@@ -1657,7 +1657,7 @@ asyncio.run(main())
             self.assertNotIn("operation_facts_v1", entry)
             checks = entry["feature_checks"]["auth"]
             self.assertEqual(set(checks), {"auth_status", "device_sign_in", "browser_sign_in",
-                                           "terminal_sign_in", "sign_out"})
+                                           "terminal_sign_in", "code_sign_in", "sign_out"})
             self.assertTrue(all(value is None or isinstance(value, str) for value in checks.values()))
 
     async def test_missing_incompatible_and_prefixed_candidates(self):

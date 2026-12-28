@@ -31,7 +31,8 @@
     "sequence": {
       "type": "integer",
       "x-integer": "unsigned",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 18446744073709551615
     },
     "kind": {
       "enum": [
@@ -181,6 +182,7 @@
         "data": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true,
           "required": ["error_code", "message"],
           "properties": {
             "error_code": {"type": ["string", "null"]},

@@ -124,7 +124,7 @@ refusal = await sign_in.submit_code(code)
 - The library points `BROWSER` at a program that does not exist, so nothing
   opens on the host. This is tested on macOS only.
 
-## Claude Code desktop sign-in
+## Claude Code sign-in
 
 1. Before offering sign-in on Linux, macOS and Windows, check `gui_sign_in` in `ProviderInfo.feature_status(operation="auth")`.
 2. Ensure the user can access the CLI host desktop, where Claude opens its browser.
