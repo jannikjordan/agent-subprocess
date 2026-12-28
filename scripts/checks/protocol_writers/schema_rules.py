@@ -32,6 +32,8 @@ PROMPT_TEXT = {"minLength": 1, "maxLength": 1_048_576, "pattern": "^[^\\x00]*$"}
 # What the frame tables read, each with the values it takes.
 FRAME_ANNOTATIONS = {
     "x-integer": _word("whole", "token", "unsigned"),
+    "x-decoded-bytes": lambda value: type(value) is int and value > 0,
+    "x-aggregate-encoded-bytes": lambda value: type(value) is int and value > 0,
     "x-payload": _word("json", "exact", "plain"),
     "x-check": _word(*CHECKS),
     "x-unique": _flag, "x-unique-items": _flag, "x-distinct": _flag, "x-closed": _flag,

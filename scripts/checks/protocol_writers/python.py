@@ -33,6 +33,10 @@ def sdk_lines(load) -> list[str]:
     lines.append(f"QUERY_OPERATIONS = {tuple(query['properties']['operation']['enum'])!r}")
     lines.append(f"QUERY_SESSIONS = {tuple(v for v in query['properties']['session']['enum'] if v is not None)!r}")
     lines.append(f"MAX_COUNT = {load('common')['$defs']['usage_count']['maximum']}")
+    images = load("run")["properties"]["images"]
+    for name, key in (("MAX_IMAGE_BYTES", "x-decoded-bytes"), ("MAX_IMAGE_COUNT", "maxItems"),
+                      ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
+        lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     return lines
 

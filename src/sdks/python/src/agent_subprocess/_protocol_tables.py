@@ -165,6 +165,9 @@ PERMISSIONS = ('prompt_only', 'workspace_read', 'user_cli', 'app_tools')
 QUERY_OPERATIONS = ('run', 'interactive')
 QUERY_SESSIONS = ('ephemeral', 'persistent')
 MAX_COUNT = 18446744073709551615
+MAX_IMAGE_BYTES = 1048576
+MAX_IMAGE_COUNT = 4
+MAX_IMAGE_BASE64_BYTES = 1572864
 APP_TOOLS_PERMISSION = 'app_tools'
 # What a sign-in address must look like before an app may show or open it.
 AUTH_BROWSER_ADDRESS = {'prefix': 'https://auth.openai.com/oauth/authorize?', 'redirect_uris': ['http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback', 'http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback'], 'key_punctuation': '_', 'value_punctuation': '-._~+', 'refused': '#\\', 'refused_escaped': '%#\\', 'max_length': 4096}
