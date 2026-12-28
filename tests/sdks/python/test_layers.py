@@ -14,7 +14,7 @@ import agent_subprocess
 PACKAGE = Path(agent_subprocess.__file__).parent
 # __init__ sits above every layer and is not listed.
 LAYERS = (
-    "_protocol_tables _codec.__init__ _codec.json_syntax _operations.__init__ _transport.__init__",
+    "_core _protocol_tables _codec.__init__ _codec.json_syntax _operations.__init__ _transport.__init__",
     "_models _outcome _image_input _image_path_windows _session_events _run_tags", "_codec.fields", "_protocol_frames",
     "_codec.errors _codec.outbound _codec.line_reader _codec.exact_payload _codec.frame_reader _codec.results "
     "_codec.run_request _codec.providers _codec.check _codec.inbound _codec.session",

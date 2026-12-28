@@ -589,5 +589,12 @@ class PromptFromFileTest(unittest.TestCase):
             Prompt.from_file(invalid)
 
 
+class PickledClientTest(unittest.TestCase):
+    def test_a_client_pickled_before_the_module_split_still_loads(self):
+        data = (b"\x80\x02cagent_subprocess._client\nClient\nq\x00)\x81q\x01}q\x02(X\x0c\x00\x00\x00_executablesq\x03}q\x04"
+                b"X\x05\x00\x00\x00_coreq\x05cagent_subprocess._core\n_BundledCore\nq\x06K\x01\x85q\x07Rq\x08ub.")
+        self.assertEqual(vars(pickle.loads(data)), vars(Client()))
+
+
 if __name__ == "__main__":
     unittest.main()
