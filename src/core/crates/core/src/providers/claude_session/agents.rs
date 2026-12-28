@@ -2,7 +2,7 @@
 //! ledger asks for in return. Only a `local_agent` start creates an agent;
 //! other tasks, like shell commands, stay tool calls.
 
-use super::checked::Checked;
+use super::checked::{Checked, Kind};
 use super::*;
 use crate::session::authority::{Action, Origin};
 
@@ -16,7 +16,7 @@ impl Connection<'_> {
 
     /// Record the spawning calls of an assistant record.
     pub(super) fn observe_spawns(&mut self, frame: &Checked) {
-        if frame["type"] != "assistant" {
+        if frame["type"] != "assistant" || !self.spawns_have_an_owner(frame) {
             return;
         }
         let Some(blocks) = frame["message"]["content"].as_array() else {
@@ -34,6 +34,26 @@ impl Connection<'_> {
             self.events
                 .ledger(|ledger| ledger.call(id, by_call, by_agent));
         }
+    }
+
+    /// A sub-agent's record names its parent, from which the ledger takes the
+    /// owner. The main agent's belongs to the turn it works in: the CLI's own,
+    /// which no message names, else the open user turn.
+    fn spawns_have_an_owner(&self, frame: &Checked) -> bool {
+        if !frame.own() {
+            return false;
+        }
+        if frame.kind() == Kind::Child {
+            return frame["parent_tool_use_id"].is_string() || frame["agent_id"].is_string();
+        }
+        let prompt = match self.turns.cli_turn() {
+            Some(_) => "",
+            None => match self.open_turn() {
+                Some(turn) => &turn.prompt_id,
+                None => return false,
+            },
+        };
+        codec::prompt_match(frame, prompt) != Some(false)
     }
 
     pub(super) async fn observe_task(&mut self, frame: &Checked) -> Result<()> {

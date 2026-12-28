@@ -144,6 +144,27 @@ async fn a_replayed_or_foreign_control_request_replaces_nothing() {
 }
 
 #[tokio::test]
+async fn a_spawn_needs_a_known_session_and_a_known_owning_turn() {
+    let settings = chat();
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test();
+    let (mut connection, _peer) = open(&settings, &events, &store);
+    let other = json!({"user_message_uuid":"prompt-0"});
+    connection.receive(spawn("other", other), false).await.unwrap();
+    connection.native_id = None;
+    connection.receive(spawn("unknown", json!({})), false).await.unwrap();
+    connection.native_id = Some(ID.into());
+    connection.turn = None;
+    connection.receive(spawn("after", json!({})), false).await.unwrap();
+    // A sub-agent's record names its parent, from which its owner follows.
+    let nested = json!({"parent_tool_use_id":"parent"});
+    connection.receive(spawn("nested", nested), false).await.unwrap();
+    let known = ["other", "unknown", "after", "nested"]
+        .map(|call| events.ledger(|ledger| ledger.has_call(call)));
+    assert_eq!(known, [false, false, false, true]);
+}
+
+#[tokio::test]
 async fn a_cli_turn_without_a_place_for_its_end_shows_and_grants_nothing() {
     let settings = chat();
     let store = Store::new(Provider::Claude, None);
