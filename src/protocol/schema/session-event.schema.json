@@ -197,7 +197,6 @@
       "$ref": "common.schema.json#/$defs/wire_id"
     },
     "approval_request_id": {
-      "x-check": "approval_id",
       "$ref": "common.schema.json#/$defs/wire_id",
       "not": {"pattern": "^review:"}
     },
@@ -461,7 +460,7 @@
               "type": "object",
               "required": ["host", "protocol"],
               "properties": {
-                "host": {"x-check": "network_host", "type": "string", "minLength": 1, "not": {"pattern": "[\\s\\u0000-\\u0020\\u007F-\\u009F]"}},
+                "host": {"type": "string", "minLength": 1, "not": {"pattern": "[\\s\\u0000-\\u0020\\u007F-\\u009F]"}},
                 "protocol": {"enum": ["http", "https", "socks5Tcp", "socks5Udp"]}
               }
             }

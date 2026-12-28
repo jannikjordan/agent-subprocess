@@ -135,10 +135,85 @@ class ProtocolTablesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "x-table"):
             generator.frames_writer.finished(walker)
 
+    def test_every_frame_annotation_counts_at_every_place(self):
+        changes = {
+            "x-integer": lambda value: "token" if value != "token" else "whole",
+            "x-payload": lambda value: "plain" if value != "plain" else "json",
+            "x-check": lambda value: "is_str" if value != "is_str" else "text_map",
+            "x-unique": lambda value: not value, "x-unique-items": lambda value: not value,
+            "x-distinct": lambda value: not value, "x-closed": lambda value: not value,
+            "x-forbidden": lambda value: 1, "x-max-bytes": lambda value: "other_bytes",
+            "x-frame": lambda value: {"type": "boolean"}, "x-codes": lambda value: {},
+            "x-inventory": lambda value: {"forbidden": []}, "x-names": lambda value: ["sample"],
+            "x-table": lambda value: "SAMPLE",
+        }
+        self.assertEqual(set(changes), set(generator.frames_writer.schema_rules.FRAME_ANNOTATIONS))
+        schemas = {path.name.removesuffix(".schema.json"): generator.load(path.name.removesuffix(".schema.json"))
+                   for path in generator.SCHEMAS.glob("*.schema.json")}
+        places = [(stem, path, name) for stem, schema in schemas.items()
+                  for path, node in self.nodes(schema) for name in node if name in changes]
+        self.assertEqual({name for _, _, name in places}, set(changes))
+        original = generator.render_frames({})
+        for stem, path, name in places:
+            for how in ("changed", "misspelled"):
+                schema = deepcopy(schemas[stem])
+                node = self.node_at(schema, path)
+                value = node.pop(name)
+                node[name if how == "changed" else name + "s"] = changes[name](value) if how == "changed" else value
+                with self.subTest(place=(stem, *path, name), how=how), patch.object(
+                        generator, "load", lambda other: schema if other == stem else schemas[other]):
+                    try:
+                        self.assertNotEqual(generator.render_frames({}), original)
+                    except ValueError:
+                        pass
+
+    def nodes(self, node, path=()):
+        """Every object of a schema, with its path."""
+        if isinstance(node, dict):
+            yield path, node
+        for key, value in node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ():
+            yield from self.nodes(value, (*path, key))
+
+    def node_at(self, schema, path):
+        for key in path:
+            schema = schema[key]
+        return schema
+
+    def test_a_constraint_the_tables_do_not_translate_is_refused(self):
+        rules = generator.frames_writer.schema_rules
+        # One real node of each kind, and the two places a specialized builder reads.
+        kinds = {
+            "object": lambda node: node.get("type") == "object", "array": lambda node: node.get("type") == "array",
+            "string": lambda node: node.get("type") == "string", "integer": lambda node: node.get("type") == "integer",
+            "number": lambda node: node.get("type") == "number", "boolean": lambda node: node.get("type") == "boolean",
+            "check": lambda node: "x-check" in node, "payload": lambda node: "x-payload" in node,
+            "bytes": lambda node: "x-max-bytes" in node,
+        }
+        common = generator.load("common")
+        places = {kind: next((stem, path) for stem in rules.FRAME_SCHEMAS
+                             for path, node in self.nodes(generator.load(stem))
+                             if fits(node) and "/".join((stem, *map(str, path))) not in rules.SPECIAL)
+                  for kind, fits in kinds.items()}
+        places |= {"status row": ("status", ("$defs", "row")),
+                   "status features": ("status", ("properties", "features"))}
+        for kind, (stem, path) in places.items():
+            schema = deepcopy(generator.load(stem))
+            self.node_at(schema, path)["multipleOf"] = 2
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "multipleOf"):
+                rules.check_schemas(lambda name: schema if name == stem else common, [stem])
+        for node in ({"type": "integer", "x-integer": 1}, {"x-forbidden": 1}, {"x-droppable": {"x-uniqe": True}},
+                     {"type": "string", "minLength": 1, "x-check": "executable_path"},
+                     {"oneOf": [{"x-table": "A"}, {"x-table": "A"}]}):
+            with self.subTest(node=node), self.assertRaises(ValueError):
+                rules.check_schemas(lambda name: node if name == "hello" else common, ["hello"])
+
     def test_a_new_operation_needs_a_schema_change_only(self):
         finished = deepcopy(generator.load("finished"))
+        for branch in finished["oneOf"]:
+            if "not" in branch:
+                branch["not"]["anyOf"].append({"required": ["sample"]})
         finished["oneOf"].append({
-            "x-table": "SAMPLE", "required": ["type", "sample"],
+            "x-table": "SAMPLE", "required": ["type", "sample"], "additionalProperties": False,
             "properties": {"sample": {"type": "object", "required": ["count"], "properties": {
                 "count": {"type": "integer", "minimum": 0, "x-integer": "whole"}}}},
         })

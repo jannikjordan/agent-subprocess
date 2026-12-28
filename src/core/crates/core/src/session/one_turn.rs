@@ -144,6 +144,11 @@ impl State {
         self.provider == Provider::Codex
     }
 
+    #[cfg(test)]
+    pub(super) fn failure_code(&self) -> Option<&'static str> {
+        self.failure.as_ref().map(|failure| failure.code)
+    }
+
     pub(super) fn collect_usage(&self) -> bool {
         self.collect_usage
     }

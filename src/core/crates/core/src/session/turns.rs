@@ -175,23 +175,9 @@ impl<'a> Session<'a> {
                     self.resolve_approval(index, outcome);
                 }
             }
-            ProviderEvent::Finished(turn, outcome)
-            | ProviderEvent::FinishedAfterInterrupt(turn, outcome)
-                if self.is_active_turn(turn) =>
-            {
-                if matches!(event, ProviderEvent::FinishedAfterInterrupt(..)) {
-                    self.interrupt_ack = true;
-                    self.resolve_interrupt(None);
-                }
-                self.turn_result(turn, outcome, None);
-            }
-            ProviderEvent::CliStarted(turn) => self.open_cli_turn(turn),
-            ProviderEvent::CliFinished(turn, outcome, follows) if self.is_active_turn(turn) => {
-                self.turn_result(turn, outcome, follows);
-            }
-            ProviderEvent::Unassigned(turn) if self.is_active_turn(turn) => {
-                self.answer_unassigned(turn);
-            }
+            event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
+            | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(_)
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_)) => self.turn_event(event),
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -228,6 +214,64 @@ impl<'a> Session<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Why the provider says the open turn fails; its end still follows.
+    /// What the adapter reports about the start and end of a turn.
+    fn turn_event(&mut self, event: ProviderEvent) {
+        match event {
+            ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),
+            ProviderEvent::Finished(turn, outcome) => self.provider_finished(turn, outcome, false),
+            ProviderEvent::FinishedAfterInterrupt(turn, outcome) => {
+                self.provider_finished(turn, outcome, true)
+            }
+            ProviderEvent::CliStarted(turn) => self.open_cli_turn(turn),
+            ProviderEvent::CliFinished(turn, outcome, follows) if self.is_active_turn(turn) => {
+                self.turn_result(turn, outcome, follows);
+            }
+            ProviderEvent::Unassigned(turn) if self.is_active_turn(turn) => {
+                self.answer_unassigned(turn);
+            }
+            _ => unreachable!("only turn events come here"),
+        }
+    }
+
+    fn note_turn_failure(&mut self, id: u64, failure: Failure) {
+        if self.is_current(id) && self.is_active_turn(id) {
+            self.turn.as_mut().unwrap().turn_failure = Some(failure);
+        }
+    }
+
+    /// The provider ended the turn. A failure of this turn alone replaces a
+    /// native success or failure; a backlog or an interrupt outranks it.
+    fn provider_finished(&mut self, id: u64, outcome: &'static str, after_interrupt: bool) {
+        if !self.is_current(id) || !self.is_active_turn(id) {
+            return;
+        }
+        let interrupted = after_interrupt || self.interrupt.is_some();
+        if after_interrupt {
+            self.interrupt_ack = true;
+            self.resolve_interrupt(None);
+        }
+        self.deny("turn_ended", |pending| {
+            !pending.request.key.detached() && pending.request.key.turn == id
+        });
+        let refusal = self.turn.as_mut().unwrap().turn_failure.take()
+            .filter(|_| !interrupted && outcome != "interrupted");
+        let (outcome, error) = if self.backlog {
+            ("failed", Some(event_backlog()))
+        } else if let Some(failure) = refusal {
+            if let Some(run) = self.mode.one_turn_mut() {
+                run.record_failure(&failure);
+            }
+            ("failed", Some(failure))
+        } else {
+            (
+                outcome,
+                (outcome == "failed").then(|| Failure::new("provider_error", "The turn failed.")),
+            )
+        };
+        self.turn.as_mut().unwrap().end = Some((outcome, error));
     }
 
     fn is_current(&self, id: u64) -> bool {

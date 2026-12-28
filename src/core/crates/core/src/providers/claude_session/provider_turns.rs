@@ -183,7 +183,7 @@ impl Connection<'_> {
         if let Lane::Cli(cli) = &mut self.turns.lane {
             cli.answered |= frame["type"] == "assistant" && frame["parent_tool_use_id"].is_null();
         }
-        self.output.receive(self.events, turn, "", frame).await
+        self.output.receive(self.events, turn, "", frame, true).await
     }
 
     /// The user turn's message is named: what came before is not its answer.

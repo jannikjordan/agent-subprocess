@@ -38,6 +38,23 @@ Print mode takes text input, `--model` and `--effort`. Available effort levels d
   [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
 - Chats follow sub-agents from `local_agent` task records. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
 
+### Text that starts with "/"
+
+Claude reads such text as a command.
+
+- In interactive `user_cli` sessions and configured runs, commands run as in the
+  CLI, with the user's setup. ⚠️ Treat text sent there as trusted input.
+- `/clear` in a `user_cli` chat ends the chat with an error today.
+- When Claude does not run the command here, the run or turn fails with
+  `invalid_request`. The model did not see the text.
+- A chat stays usable. Answer text sent before the refusal cannot be taken back.
+  Restricted routes refuse known commands this way.
+- The core reads Claude's structured mark, not its sentence. A CLI without the
+  mark behaves as before.
+- An unknown command name reaches the model. The library never changes the
+  prompt, so put a word before the slash to send a known name as text.
+- Codex takes such text as plain text.
+
 ### Retention
 
 | Session | Native flags |

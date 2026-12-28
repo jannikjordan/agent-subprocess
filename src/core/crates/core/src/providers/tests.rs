@@ -2,7 +2,8 @@ use super::decode::codex_items::{AssistantItem, CodexAuthority, CodexObservation
 use super::decode::reports::{ClaudeReports, ClaudeSlot, ClaudeText};
 use super::*;
 use crate::run::reports::{BlockId, Parser as ReportParser};
-use serde_json::Value;
+use crate::base::failure::Failure;
+use serde_json::{Value, json};
 
 #[test]
 fn claude_block_index_keeps_distinct_messages_out_of_lookup() {
@@ -460,4 +461,216 @@ fn recognized_errors_are_classified() {
         "quota_exceeded"
     );
     assert!(recognized_error("something else").is_none());
+}
+
+const REFUSAL_ID: &str = "00000000-0000-4000-8000-000000000399";
+
+fn refusal_init() -> Value {
+    json!({"type":"system","subtype":"init","session_id":REFUSAL_ID,"tools":[],"mcp_servers":[]})
+}
+
+fn refusal() -> Value {
+    json!({"type":"assistant","session_id":REFUSAL_ID,"message":{"model":"<synthetic>"},
+        "local_command_outcome":{"kind":"unavailable_headless"}})
+}
+
+fn zero_turn_result() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,"session_id":REFUSAL_ID,
+        "num_turns":0,"result":"/compact isn't available in this environment."})
+}
+
+fn feed(claude: &mut Decoder, record: &Value) -> Result<Decoded, Failure> {
+    claude.decode(record.to_string().as_bytes())
+}
+
+/// A decoder that has read the init of its session.
+fn opened(mut claude: Decoder) -> Decoder {
+    feed(&mut claude, &refusal_init()).unwrap();
+    claude
+}
+
+fn plain() -> Decoder {
+    Decoder::new(Provider::Claude, Permission::PromptOnly)
+}
+
+#[test]
+fn only_an_own_live_top_level_record_refuses_a_command() {
+    for (member, value, refused) in [
+        ("uuid", json!("any"), true),
+        ("session_id", json!("other"), false),
+        ("isReplay", json!(true), false),
+        ("parent_tool_use_id", json!("parent"), false),
+        ("agent_id", json!("agent"), false),
+        ("message", json!({"model":"claude-haiku-5-5"}), false),
+        ("local_command_outcome", json!({"kind":"other"}), false),
+    ] {
+        let mut record = refusal();
+        record[member] = value;
+        let mut claude = opened(plain());
+        feed(&mut claude, &record).unwrap();
+        assert_eq!(claude.error.is_some(), refused, "{member}");
+    }
+}
+
+#[test]
+fn a_refusal_counts_only_while_the_turn_is_open() {
+    let mut early = plain();
+    feed(&mut early, &refusal()).unwrap();
+    assert!(early.error.is_none());
+
+    let mut late = opened(plain());
+    let mut answered = zero_turn_result();
+    answered["result"] = json!("Ready.");
+    feed(&mut late, &answered).unwrap();
+    feed(&mut late, &refusal()).unwrap();
+    assert!(late.error.is_none());
+    assert_eq!(late.text.as_deref(), Some("Ready."));
+}
+
+#[test]
+fn no_answer_event_follows_a_refused_command() {
+    let delta = json!({"type":"stream_event","session_id":REFUSAL_ID,
+        "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}});
+    let message = json!({"type":"assistant","session_id":REFUSAL_ID,
+        "message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"late"}]}});
+    let mut claude = opened(plain());
+    feed(&mut claude, &refusal()).unwrap();
+    for record in [delta, message, zero_turn_result()] {
+        assert_eq!(feed(&mut claude, &record).unwrap(), None, "{record}");
+    }
+    assert!(claude.text.is_none());
+    assert_eq!(claude.error.as_ref().unwrap().code, "invalid_request");
+}
+
+#[test]
+fn a_refusal_drops_the_pending_report_text() {
+    let delta = |text: &str| json!({"type":"stream_event","session_id":REFUSAL_ID,
+        "event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}});
+    for before in [true, false] {
+        let mut claude = plain();
+        claude.enable_reports(
+            crate::run::reports::ReportSpec::read(
+                br#"{"reports":[{"name":"checked","fields":{"name":"string"}}]}"#,
+            )
+            .unwrap(),
+        );
+        feed(&mut claude, &refusal_init()).unwrap();
+        let records = [delta("@@report {\"name\":"), refusal()];
+        let records = if before { records } else { [records[1].clone(), records[0].clone()] };
+        for record in records {
+            feed(&mut claude, &record).unwrap();
+        }
+        claude.take_report_record();
+        assert!(claude.interrupt_reports().is_empty(), "before: {before}");
+    }
+}
+
+#[test]
+fn a_foreign_result_after_a_refusal_changes_nothing() {
+    let mut claude = opened(plain());
+    feed(&mut claude, &refusal()).unwrap();
+    let mut foreign = zero_turn_result();
+    foreign["session_id"] = json!("foreign");
+    foreign["usage"] = json!({"input_tokens":7});
+    feed(&mut claude, &foreign).unwrap();
+    assert_eq!(claude.native_session_id.as_deref(), Some(REFUSAL_ID));
+    assert!(claude.usage.is_none() && !claude.terminal);
+    assert_eq!(claude.error.as_ref().unwrap().code, "invalid_request");
+}
+
+#[test]
+fn the_result_of_a_refused_command_passes_the_usual_checks() {
+    let turns = |limit, count: u64| {
+        let mut claude = opened(plain().expect_max_turns(Some(limit)));
+        feed(&mut claude, &refusal()).unwrap();
+        let mut result = zero_turn_result();
+        result["num_turns"] = json!(count);
+        feed(&mut claude, &result).map(|_| claude.error.map(|error| error.code))
+    };
+    assert_eq!(turns(1, 0).unwrap(), Some("invalid_request"));
+    assert_eq!(turns(1, 3).unwrap_err().code, "protocol_error");
+
+    let mut failed = zero_turn_result();
+    failed["subtype"] = json!("error_during_execution");
+    failed["is_error"] = json!(true);
+    let mut claude = opened(plain());
+    feed(&mut claude, &refusal()).unwrap();
+    feed(&mut claude, &failed).unwrap();
+    assert_eq!(claude.error.as_ref().unwrap().code, "invalid_request");
+
+    let mut claude = opened(plain());
+    feed(&mut claude, &refusal()).unwrap();
+    let mut malformed = zero_turn_result();
+    malformed["result"] = json!(1);
+    assert_eq!(feed(&mut claude, &malformed).unwrap_err().code, "protocol_error");
+}
+
+/// One decoder per Claude route, with its init read.
+fn routes() -> [(&'static str, Decoder); 5] {
+    let mut schema = plain();
+    schema.enable_output_schema();
+    let mut reports = plain();
+    reports.enable_reports(
+        crate::run::reports::ReportSpec::read(
+            br#"{"reports":[{"name":"checked","fields":{"name":"string"}}]}"#,
+        )
+        .unwrap(),
+    );
+    let mut native = plain();
+    native.require_web_search();
+    [
+        ("plain", plain()),
+        ("max_turns", plain().expect_max_turns(Some(2))),
+        ("schema", schema),
+        ("reports", reports),
+        ("native", native),
+    ]
+    .map(|(route, mut claude)| {
+        let mut init = refusal_init();
+        if route == "native" {
+            init["tools"] = json!(["WebSearch"]);
+            init["permissionMode"] = json!("dontAsk");
+        }
+        feed(&mut claude, &init).unwrap();
+        (route, claude)
+    })
+}
+
+/// The refusal record with `members` written in front of its own.
+fn refusal_with(members: &str) -> String {
+    format!("{{{members},{}", &refusal().to_string()[1..])
+}
+
+#[test]
+fn odd_or_repeated_refusal_members_fail_no_record() {
+    let repeated = [
+        r#""local_command_outcome":{"kind":"other"}"#,
+        r#""local_command_outcome":1e999"#,
+    ];
+    let unrelated = [
+        r#""local_command_outcome":1,"local_command_outcome":2"#,
+        r#""local_command_outcome":{"kind":"a","kind":"b"}"#,
+        r#""local_command_outcome":{"kind":1e999}"#,
+        r#""message":{"model":"a","model":"b"}"#,
+        r#""message":{"model":1e999}"#,
+    ];
+    for (route, mut claude) in routes() {
+        for members in unrelated {
+            // These routes read the model before there was a refusal to find.
+            if ["reports", "max_turns"].contains(&route) && members.starts_with(r#""message""#) {
+                continue;
+            }
+            let record = format!(r#"{{"type":"rate_limit_event",{members}}}"#);
+            assert!(claude.decode(record.as_bytes()).is_ok(), "{route}: {members}");
+        }
+        for members in repeated {
+            claude.decode(refusal_with(members).as_bytes()).unwrap();
+            assert!(claude.error.is_none(), "{route}: {members}");
+        }
+    }
+    for members in [r#""isReplay":1e999"#, r#""agent_id":1e999"#] {
+        let mut claude = opened(plain());
+        claude.decode(refusal_with(members).as_bytes()).unwrap();
+        assert!(claude.error.is_none(), "{members}");
+    }
 }

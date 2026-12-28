@@ -7,7 +7,39 @@ use crate::providers::{Permission, Provider, is_model_token, is_session_id};
 use crate::run::run_usage;
 use serde_json::{Map, Value};
 
+/// The failure of a turn whose text Claude took as a command it does not run
+/// here. It counts only while the prompt's own turn is open (after its init,
+/// before its result), for a live top-level synthetic message of its session
+/// that carries the structural mark, never for the sentence.
+pub(in crate::providers) fn refused_command(
+    record: &Map<String, Value>,
+    session: Option<&str>,
+    initialized: bool,
+    ended: bool,
+) -> Option<Failure> {
+    let refused = initialized
+        && !ended
+        && record.str_at("type") == Some("assistant")
+        && record.get("local_command_outcome").and_then(|outcome| outcome.str_at("kind"))
+            == Some("unavailable_headless")
+        && record.get("message").and_then(|message| message.str_at("model")) == Some("<synthetic>")
+        && session.is_some()
+        && record.str_at("session_id") == session
+        && run_usage::claude_invocation(record);
+    refused.then(Failure::command_refused)
+}
+
 impl Decoder {
+    /// Take a refused command as the run's failure.
+    pub(super) fn note_refused_command(&mut self, event: &Map<String, Value>) {
+        let session = self.native_session_id.as_deref()
+            .filter(|id| self.resume.as_deref().is_none_or(|resume| resume == *id));
+        if let Some(failure) = refused_command(event, session, self.claude_initialized, self.terminal) {
+            self.refused = true;
+            self.error = Some(failure);
+        }
+    }
+
     pub(super) fn restricted_tool_failure(
         &self,
         message: &'static str,

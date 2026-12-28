@@ -37,6 +37,7 @@ from _scenarios import (
 from agent_subprocess import (
     Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError, SessionRequest, TaskReport, _client, _protocol_tables,
 )
+from agent_subprocess._core import _BundledCore
 from agent_subprocess._transport import core_transport as _core_transport
 
 SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
@@ -587,6 +588,14 @@ class PromptFromFileTest(unittest.TestCase):
         # The old assertion names the decoding error itself, not any ValueError.
         with self.assertRaises(UnicodeError):
             Prompt.from_file(invalid)
+
+
+class PickledClientTest(unittest.TestCase):
+    def test_a_client_pickled_before_the_module_split_still_loads(self):
+        data = (b"\x80\x02cagent_subprocess._client\nClient\nq\x00)\x81q\x01}q\x02(X\x0c\x00\x00\x00_executablesq\x03}q\x04"
+                b"X\x05\x00\x00\x00_coreq\x05cagent_subprocess._core\n_BundledCore\nq\x06K\x01\x85q\x07Rq\x08ub.")
+        # The default core, whatever CORE_PATH the environment of this test sets.
+        self.assertEqual(vars(pickle.loads(data)), {"_executables": {}, "_core": _BundledCore.DEFAULT})
 
 
 if __name__ == "__main__":

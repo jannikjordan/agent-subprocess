@@ -15,11 +15,7 @@ impl<'a> Connection<'a> {
                 Some("system" | "control_request" | "control_response" | "control_cancel_request")
             )
         {
-            if self.deferred.len() >= CONTROL_QUEUE {
-                return Err(codec::invalid().into());
-            }
-            self.deferred.push(frame);
-            return Ok(());
+            return self.hold(frame);
         }
         if self.settings.configured.is_some() {
             if let Some(usage) = configured::UsageAuthority::new(
@@ -94,19 +90,51 @@ impl<'a> Connection<'a> {
                             && frame.as_object().is_some_and(|result| !crate::run::run_usage::claude_invocation(result))) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result") if self.settles_turn(&frame) => self.end_turn(&frame, closing).await?,
-            _ if !closing
-                && !self.failed
-                && let Some(turn) = self.turn.as_ref().filter(|turn| turn.outcome.is_none())
-                && self.native_id.is_some()
-                && frame["session_id"].as_str() == self.native_id.as_deref() =>
-            {
-                self.output
-                    .receive(self.events, turn.id, &turn.prompt_id, &frame)
-                    .await?;
+            _ if !closing && !self.failed && self.is_turn_record(&frame) => {
+                self.turn_record(&frame).await?;
             }
             _ => {}
         }
         self.finish_turn().await
+    }
+
+    /// Keep a frame until the startup is verified. It is read after the
+    /// turn's init then, so a refusal that came before it loses its mark here.
+    fn hold(&mut self, mut frame: Value) -> Result<()> {
+        if self.deferred.len() >= CONTROL_QUEUE {
+            return Err(codec::invalid().into());
+        }
+        if !self.turn.as_ref().is_some_and(|turn| turn.initialized)
+            && let Some(record) = frame.as_object_mut()
+        {
+            record.remove("local_command_outcome");
+        }
+        self.deferred.push(frame);
+        Ok(())
+    }
+
+    fn is_turn_record(&self, frame: &Value) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.outcome.is_none())
+            && self.native_id.is_some()
+            && frame["session_id"].as_str() == self.native_id.as_deref()
+    }
+
+    /// A record of the open turn: what it shows, and whether Claude took the
+    /// text as a command it does not run.
+    async fn turn_record(&mut self, frame: &Value) -> Result<()> {
+        let turn = self.turn.as_mut().expect("open turn");
+        if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
+            && let Some(failure) = frame.as_object().and_then(|record| {
+                let ended = turn.outcome.is_some();
+                let session = self.native_id.as_deref();
+                crate::providers::refused_command(record, session, turn.initialized, ended)
+            })
+        {
+            turn.refused = true;
+            self.events.send(ProviderEvent::TurnFailure(turn.id, failure)).await?;
+        }
+        let answers = !turn.refused;
+        self.output.receive(self.events, turn.id, &turn.prompt_id, frame, answers).await
     }
 
     /// The result of the open turn decides its outcome and usage.
@@ -188,6 +216,7 @@ impl<'a> Connection<'a> {
             let outcome = turn.outcome.unwrap();
             if outcome == "completed"
                 && let Some(text) = self.configured_turn.answer_update.take()
+                && !turn.refused
             {
                 super::session_events::emit(
                     self.events,

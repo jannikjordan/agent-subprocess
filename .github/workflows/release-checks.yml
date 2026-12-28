@@ -147,7 +147,7 @@ jobs:
     name: Fixtures (${{ matrix.os }}, Python ${{ matrix.python }})
     needs: candidate
     runs-on: ${{ matrix.os }}
-    # These jobs run 18-27 minutes on shared runners, macOS and Windows the
+    # These jobs run 8-18 minutes on shared runners, macOS and Windows the
     # longest. Release waits 47 minutes for these checks, so stay well below that.
     timeout-minutes: 35
     strategy:
@@ -200,10 +200,9 @@ jobs:
       - run: python -m pip install ./src/sdks/python
       # A source or Git install ships no core and must fail closed.
       - run: python scripts/release/package.py check-source
-      # Includes the conformance cases, which run against the fake CLI built above.
-      - run: python -m unittest discover -s tests/sdks/python -v
-      - run: python -m unittest discover -s tests/scripts -v
-      - run: python -m unittest discover -s tests/live -v
+      # Every Python suite, its modules side by side. Includes the conformance
+      # cases, which run against the fake CLI built above.
+      - run: python scripts/ci/run_python_tests.py
       - run: python scripts/checks/check_examples.py --verbose
       - run: python scripts/checks/code_size.py check
       # After the test steps, so they always run and report; the

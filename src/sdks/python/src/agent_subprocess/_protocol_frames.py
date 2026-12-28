@@ -13,8 +13,8 @@ from ._codec.fields import (
     _EveryMember,
     _FORBIDDEN,
     _anything,
-    _approval_id,
     _array,
+    _both,
     _content,
     _display_path,
     _equals,
@@ -26,12 +26,12 @@ from ._codec.fields import (
     _is_object,
     _is_optional_object,
     _is_optional_str,
-    _is_percent,
     _is_protocol_token,
     _is_str,
     _is_true,
+    _lacking,
     _matches,
-    _network_host,
+    _number,
     _one_of,
     _optional,
     _prompt_text,
@@ -47,13 +47,7 @@ HELLO = {
     'features': Field(_array(_matches(re.compile('[a-z][a-z0-9_]*')), unique=True), required=False, inner=(None,)),
 }
 EVENT = {
-    'run_id': Field(
-        _matches(
-            re.compile(
-                '[A-Za-z0-9._:-]{1,128}',
-            ),
-        ),
-    ),
+    'run_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
     'provider': Field(_one_of('codex', 'claude')),
     'sequence': Field(_whole(1)),
     'kind': Field(
@@ -98,13 +92,7 @@ EVENT = {
         _is_object,
         required=False,
         inner=_ClosedMembers({
-            'name': Field(
-                _matches(
-                    re.compile(
-                        '[a-z][a-z0-9_]{0,63}',
-                    ),
-                ),
-            ),
+            'name': Field(_matches(re.compile('[a-z][a-z0-9_]{0,63}'))),
             'server': Field(
                 _excluding(
                     _text(1, 32, pattern='[a-z0-9]+(?:[-_][a-z0-9]+)*'),
@@ -186,14 +174,7 @@ PROVIDER_INFO = {
                     'model_selection_mismatch',
                 ),
             ),
-            'tool': Field(
-                _matches(
-                    re.compile(
-                        '[A-Za-z][A-Za-z0-9_]{0,63}',
-                    ),
-                ),
-                required=False,
-            ),
+            'tool': Field(_matches(re.compile('[A-Za-z][A-Za-z0-9_]{0,63}')), required=False),
             'reason': Field(_is_nonempty_str, required=False),
             'remedy': Field(_is_nonempty_str, required=False),
             'resets_at': Field(_is_nonempty_str, required=False),
@@ -211,7 +192,7 @@ PROVIDER_INFO = {
         inner=(
             {
                 'kind': Field(_one_of('session', 'weekly')),
-                'used_percent': Field(_is_percent),
+                'used_percent': Field(_number(0, 100)),
                 'resets_at': Field(_is_optional_str),
                 'window_minutes': Field(_whole(1)),
             },
@@ -261,7 +242,7 @@ RUN_FINISHED = {
                 inner=(
                     _ClosedMembers({
                         'kind': Field(_one_of('session', 'weekly'), unique=True),
-                        'used_percent': Field(_is_percent, unique=True),
+                        'used_percent': Field(_number(0, 100), unique=True),
                         'resets_at': Field(_is_optional_str, unique=True),
                         'window_minutes': Field(_whole(1), unique=True),
                     }),
@@ -308,13 +289,7 @@ RUN_FINISHED = {
                     ),
                 }),
             ),
-            'run_id': Field(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
+            'run_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
             'provider': Field(_one_of('codex', 'claude')),
             'status': Field(_one_of('succeeded', 'failed', 'timed_out', 'cancelled')),
             'text': Field(_is_optional_str),
@@ -355,14 +330,7 @@ RUN_FINISHED = {
                             'model_selection_mismatch',
                         ),
                     ),
-                    'tool': Field(
-                        _matches(
-                            re.compile(
-                                '[A-Za-z][A-Za-z0-9_]{0,63}',
-                            ),
-                        ),
-                        required=False,
-                    ),
+                    'tool': Field(_matches(re.compile('[A-Za-z][A-Za-z0-9_]{0,63}')), required=False),
                     'reason': Field(_is_nonempty_str, required=False),
                     'remedy': Field(_is_nonempty_str, required=False),
                     'resets_at': Field(_is_nonempty_str, required=False),
@@ -423,13 +391,7 @@ SESSION_FINISHED = {
     'session': Field(
         _is_object,
         inner={
-            'session_ref': Field(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
+            'session_ref': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
             'provider': Field(_one_of('codex', 'claude')),
             'status': Field(_one_of('closed', 'failed', 'timed_out', 'cancelled')),
             'error': Field(
@@ -534,15 +496,7 @@ TRUST_FINISHED = {
                         },
                         unique=True,
                     ),
-                    'preview_token': Field(
-                        _matches(
-                            re.compile(
-                                'v1:[a-f0-9]{64}',
-                            ),
-                        ),
-                        required=False,
-                        unique=True,
-                    ),
+                    'preview_token': Field(_matches(re.compile('v1:[a-f0-9]{64}')), required=False, unique=True),
                     'splits_hard_links': Field(_is_true, required=False, unique=True),
                     'preview_note': Field(_text(1, 256), required=False, unique=True),
                     'future_linked_checkouts': Field(
@@ -619,7 +573,7 @@ INSTALL_FINISHED = {
                 _is_object,
                 required=False,
                 inner={
-                    'executable': Field(_executable_path, unique=True),
+                    'executable': Field(_both(_text(1, 4096), _executable_path), unique=True),
                     'version': Field(_text(1, 256), unique=True),
                 },
                 unique=True,
@@ -628,7 +582,7 @@ INSTALL_FINISHED = {
                 _is_object,
                 required=False,
                 inner={
-                    'executable': Field(_executable_path, unique=True),
+                    'executable': Field(_both(_text(1, 4096), _executable_path), unique=True),
                     'version': Field(_text(1, 256), unique=True),
                 },
                 unique=True,
@@ -698,7 +652,7 @@ UPDATE_FINISHED = {
                 _is_object,
                 required=False,
                 inner={
-                    'executable': Field(_executable_path, unique=True),
+                    'executable': Field(_both(_text(1, 4096), _executable_path), unique=True),
                     'version': Field(_text(1, 256), unique=True),
                 },
                 unique=True,
@@ -707,7 +661,7 @@ UPDATE_FINISHED = {
                 _is_object,
                 required=False,
                 inner={
-                    'executable': Field(_executable_path, unique=True),
+                    'executable': Field(_both(_text(1, 4096), _executable_path), unique=True),
                     'version': Field(_text(1, 256), unique=True),
                 },
                 unique=True,
@@ -716,7 +670,7 @@ UPDATE_FINISHED = {
                 _is_object,
                 required=False,
                 inner={
-                    'executable': Field(_executable_path, unique=True),
+                    'executable': Field(_both(_text(1, 4096), _executable_path), unique=True),
                     'version': Field(_text(1, 256), unique=True),
                 },
                 unique=True,
@@ -725,7 +679,7 @@ UPDATE_FINISHED = {
                 _is_object,
                 required=False,
                 inner={
-                    'executable': Field(_executable_path, unique=True),
+                    'executable': Field(_both(_text(1, 4096), _executable_path), unique=True),
                     'version': Field(_text(1, 256), unique=True),
                 },
                 unique=True,
@@ -794,7 +748,7 @@ UPDATE_FINISHED = {
 }
 WINDOW = {
     'kind': Field(_one_of('session', 'weekly')),
-    'used_percent': Field(_is_percent),
+    'used_percent': Field(_number(0, 100)),
     'resets_at': Field(_is_optional_str),
     'window_minutes': Field(_whole(1)),
 }
@@ -1038,13 +992,7 @@ CHECKED = _ClosedMembers({
     'control_lane': Field(_is_bool, unique=True),
 })
 SESSION_EVENT = {
-    'session_ref': Field(
-        _matches(
-            re.compile(
-                '[A-Za-z0-9._:-]{1,128}',
-            ),
-        ),
-    ),
+    'session_ref': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
     'provider': Field(_one_of('codex', 'claude')),
     'sequence': Field(_whole(1)),
     'kind': Field(
@@ -1066,15 +1014,7 @@ SESSION_EVENT = {
             'turn_finished',
         ),
     ),
-    'turn_id': Field(
-        _optional(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-        ),
-    ),
+    'turn_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')))),
     'data': Field(_is_object),
 }
 SESSION_DATA = {
@@ -1088,15 +1028,7 @@ SESSION_DATA = {
         'title_source': Field(_one_of('set', 'provider', 'unknown')),
     },
     'turn_started': {
-        'command_id': Field(
-            _optional(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
-        ),
+        'command_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')))),
     },
     'answer_delta': {
         'text': Field(_content(262144)),
@@ -1106,13 +1038,7 @@ SESSION_DATA = {
         'truncated': Field(_is_bool, required=False),
     },
     'tool_call': {
-        'call_id': Field(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-        ),
+        'call_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
         'tool': Field(_is_str),
         'server': Field(
             _excluding(
@@ -1146,40 +1072,15 @@ SESSION_DATA = {
         'output': Field(_optional(_content(262144)), required=False),
         'exit_code': Field(_optional(_whole(-9223372036854775808, 9223372036854775807)), required=False),
         'diff': Field(_optional(_content(262144)), required=False),
-        'parent_call_id': Field(
-            _optional(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
-            required=False,
-        ),
+        'parent_call_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
         'truncated': Field(_is_bool, required=False),
     },
     'approval_request': {
-        'request_id': Field(_approval_id),
-        'agent_id': Field(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-            required=False,
-        ),
+        'request_id': Field(_lacking(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), re.compile('^review:'))),
+        'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
         'policy_decision': Field(_is_optional_str, required=False, unique=True),
         'kind': Field(_one_of('tool', 'question', 'plan_exit', 'command', 'file_change', 'permissions')),
-        'call_id': Field(
-            _optional(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
-            required=False,
-        ),
+        'call_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
         'decisions': Field(
             _array(
                 _one_of(
@@ -1248,7 +1149,7 @@ SESSION_DATA = {
                     _is_optional_object,
                     required=False,
                     inner={
-                        'host': Field(_network_host),
+                        'host': Field(_lacking(_is_nonempty_str, re.compile('[\\s\\u0000-\\u0020\\u007F-\\u009F]'))),
                         'protocol': Field(_one_of('http', 'https', 'socks5Tcp', 'socks5Udp')),
                     },
                 ),
@@ -1271,7 +1172,7 @@ SESSION_DATA = {
         'truncated': Field(_is_bool, required=False),
     },
     'approval_resolved': {
-        'request_id': Field(_approval_id),
+        'request_id': Field(_lacking(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), re.compile('^review:'))),
         'reason': Field(
             _one_of('answered', 'provider_withdrawn', 'timed_out', 'turn_ended', 'draining', 'attestation_failed'),
         ),
@@ -1290,52 +1191,15 @@ SESSION_DATA = {
                 ),
             ),
         ),
-        'agent_id': Field(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-            required=False,
-        ),
+        'agent_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), required=False),
     },
     'approval_review_started': {
-        'review_id': Field(
-            _matches(
-                re.compile(
-                    'review:[A-Za-z0-9._:-]{1,121}',
-                ),
-            ),
-        ),
-        'call_id': Field(
-            _optional(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
-            required=False,
-        ),
+        'review_id': Field(_matches(re.compile('review:[A-Za-z0-9._:-]{1,121}'))),
+        'call_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
     },
     'approval_review_completed': {
-        'review_id': Field(
-            _matches(
-                re.compile(
-                    'review:[A-Za-z0-9._:-]{1,121}',
-                ),
-            ),
-        ),
-        'call_id': Field(
-            _optional(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
-            required=False,
-        ),
+        'review_id': Field(_matches(re.compile('review:[A-Za-z0-9._:-]{1,121}'))),
+        'call_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
         'status': Field(_one_of('approved', 'denied', 'timed_out', 'aborted')),
     },
     'plan': {
@@ -1385,13 +1249,7 @@ SESSION_DATA = {
         'message': Field(_content(4096), required=False),
     },
     'command_result': {
-        'command_id': Field(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-        ),
+        'command_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))),
         'outcome': Field(_one_of('accepted', 'rejected')),
         'error': Field(
             _is_optional_object,
@@ -1517,41 +1375,16 @@ SESSION_DATA = {
                 ),
             },
         ),
-        'follows_turn_id': Field(
-            _optional(
-                _matches(
-                    re.compile(
-                        '[A-Za-z0-9._:-]{1,128}',
-                    ),
-                ),
-            ),
-            required=False,
-        ),
+        'follows_turn_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), required=False),
         'next_mode': Field(_one_of('ask', 'accept_edits'), required=False),
     },
 }
 COMMANDS_DONE = {
-    'session_ref': Field(
-        _matches(
-            re.compile(
-                '[A-Za-z0-9._:-]{1,128}',
-            ),
-        ),
-        unique=True,
-    ),
+    'session_ref': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), unique=True),
     'provider': Field(_one_of('codex', 'claude'), unique=True),
     'last_sequence': Field(_uint(0, 18446744073709551615), unsigned=True, unique=True),
     'ordinary_count': Field(_uint(0, 16385), unsigned=True, unique=True),
-    'close_id': Field(
-        _optional(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-        ),
-        unique=True,
-    ),
+    'close_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), unique=True),
     'status': Field(_one_of('closed', 'failed', 'timed_out', 'cancelled'), unique=True),
     'error_code': Field(
         _optional(
@@ -1581,27 +1414,11 @@ COMMANDS_DONE = {
     ),
 }
 RUN_COMMANDS_DONE = {
-    'session_ref': Field(
-        _matches(
-            re.compile(
-                '[A-Za-z0-9._:-]{1,128}',
-            ),
-        ),
-        unique=True,
-    ),
+    'session_ref': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), unique=True),
     'provider': Field(_one_of('codex', 'claude'), unique=True),
     'last_sequence': Field(_uint(0, 18446744073709551615), unsigned=True, unique=True),
     'ordinary_count': Field(_uint(0, 16385), unsigned=True, unique=True),
-    'close_id': Field(
-        _optional(
-            _matches(
-                re.compile(
-                    '[A-Za-z0-9._:-]{1,128}',
-                ),
-            ),
-        ),
-        unique=True,
-    ),
+    'close_id': Field(_optional(_matches(re.compile('[A-Za-z0-9._:-]{1,128}'))), unique=True),
     'status': Field(_one_of('closed', 'failed', 'timed_out', 'cancelled'), unique=True),
     'error_code': Field(
         _optional(
@@ -1637,15 +1454,9 @@ SESSION_COMMANDS = {
         'text': Field(_prompt_text),
     },
     'approval_reply': {
-        'request_id': Field(_approval_id),
+        'request_id': Field(_lacking(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), re.compile('^review:'))),
         'review_id': _FORBIDDEN,
-        'decision': Field(
-            _matches(
-                re.compile(
-                    '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}',
-                ),
-            ),
-        ),
+        'decision': Field(_matches(re.compile('-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'))),
         'message': Field(_is_str, required=False),
         'answers': Field(_text_map, required=False),
         'usage_summary': Field(
@@ -1661,24 +1472,11 @@ SESSION_COMMANDS = {
                 'tool_calls': Field(_optional(_whole(0)), required=False),
             }),
         ),
-        'next_mode': Field(
-            _matches(
-                re.compile(
-                    '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}',
-                ),
-            ),
-            required=False,
-        ),
+        'next_mode': Field(_matches(re.compile('-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}')), required=False),
     },
     'interrupt': {},
     'set_mode': {
-        'approval_mode': Field(
-            _matches(
-                re.compile(
-                    '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}',
-                ),
-            ),
-        ),
+        'approval_mode': Field(_matches(re.compile('-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'))),
         'acknowledge_unrestricted': Field(_is_bool, required=False),
     },
     'set_title': {

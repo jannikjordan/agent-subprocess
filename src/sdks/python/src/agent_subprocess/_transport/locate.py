@@ -2,16 +2,12 @@
 
 import os
 import stat
-from enum import Enum, auto
 from pathlib import Path
 
+from .._core import _BundledCore
 
 CORE_NAME = "agent-subprocess-core.exe" if os.name == "nt" else "agent-subprocess-core"
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
-
-
-class _BundledCore(Enum):
-    DEFAULT = auto()
 
 
 CoreLocation = Path | _BundledCore
