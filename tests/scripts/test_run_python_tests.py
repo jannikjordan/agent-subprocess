@@ -115,6 +115,17 @@ class RunTest(unittest.TestCase):
         self.assertEqual(order[:2], ["test_z start", "test_z end"])
         self.assertEqual(len(order), 6)
 
+    def test_the_default_jobs_follow_the_platform_and_the_cpu_count(self):
+        for platform, cpus, jobs in (
+            ("win32", 8, 2), ("darwin", 8, 3), ("linux", 8, 4), ("linux", 2, 2), ("win32", None, 1),
+        ):  # fmt: skip
+            with (
+                self.subTest(platform=platform, cpus=cpus),
+                patch.object(run_python_tests.sys, "platform", platform),
+                patch.object(run_python_tests.os, "cpu_count", return_value=cpus),
+            ):
+                self.assertEqual(run_python_tests.default_jobs(), jobs)
+
     def test_every_alone_module_exists(self):
         for name, reason in run_python_tests.ALONE.items():
             self.assertTrue((run_python_tests.ROOT / name).is_file(), name)

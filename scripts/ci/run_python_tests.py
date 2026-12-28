@@ -33,8 +33,10 @@ ALONE = {
 }
 # A hung module must fail here, with its output, before the job's time limit ends the run.
 MODULE_TIMEOUT = 20 * 60
-# More processes than this made timing-sensitive tests time out.
-MOST_JOBS = 4
+# More processes than this made timing-sensitive tests time out, soonest on
+# Windows and then on macOS. Other platforms take LINUX_JOBS.
+PLATFORM_JOBS = {"win32": 2, "darwin": 3}
+LINUX_JOBS = 4
 # Prints no result itself: imported test modules may write to stdout.
 DISCOVERY = """
 import json, sys, unittest
@@ -144,6 +146,11 @@ def run(root: Path, suites: tuple[str, ...], jobs: int, alone=ALONE, timeout: fl
     return 1 if failed else 0
 
 
+def default_jobs() -> int:
+    """One module per CPU, up to what the platform's timing tests bear."""
+    return min(os.cpu_count() or 1, PLATFORM_JOBS.get(sys.platform, LINUX_JOBS))
+
+
 class ArgumentParser(package.ArgumentParser):
     """The shared help format with this script's summary."""
 
@@ -154,9 +161,9 @@ def main() -> int:
     """Run the three suites of this repository."""
     parser = ArgumentParser()
     parser.add_argument(
-        "--jobs", type=int, default=min(os.cpu_count() or 1, MOST_JOBS),
-        help=f"modules that run at the same time (default: the CPU count, at most {MOST_JOBS})",
-    )  # fmt: skip
+        "--jobs", type=int, default=default_jobs(),
+        help="modules that run at the same time (default on this machine: %(default)s)",
+    )
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
