@@ -91,13 +91,15 @@ class ClearCase(sessions.NativeSessionCase):
 
 
 class ClearTest(ClearCase):
-    async def ends_as_today(self, *steps, code="unsupported_setting"):
+    async def ends_as_today(self, *steps, code="unsupported_setting", **expected_result):
         async with self.opened(self.script(*steps)) as (_, session):
             events = session.events()
             await self.turn(session, events, "First")
             await self.accepted(session.send("/clear"))
             result = (await self.until(events, SessionFinished)).result
             self.assertEqual((result.status, result.error.code), ("failed", code))
+            for name, value in expected_result.items():
+                self.assertEqual(getattr(result, name), value, name)
 
     @needs_debug_core
     async def test_clear_goes_on_in_the_new_session(self):
@@ -162,6 +164,13 @@ class ClearTest(ClearCase):
                 self.assertEqual((result.status, result.error.code, result.native_session_id),
                                  ("failed", "session_busy", None))
                 await self.accepted(holder.close())
+
+    @needs_debug_core
+    async def test_a_reset_after_too_many_calls_ends_the_chat_without_the_old_id(self):
+        blocks = [{"type": "tool_use", "id": f"call-{number}", "name": "Agent"} for number in range(4097)]
+        said_calls = {"send": {"type": "assistant", "session_id": CLAUDE_ID, "message": {"content": blocks}}}
+        await self.ends_as_today(said_calls, user("/clear", CLAUDE_ID), reset(), init(NEW_ID),
+                                 native_session_id=None)
 
     @needs_debug_core
     async def test_a_reset_for_a_foreign_prompt_ends_the_chat(self):

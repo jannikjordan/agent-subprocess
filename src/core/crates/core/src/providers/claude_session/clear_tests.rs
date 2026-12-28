@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 
 const NEW: &str = "00000000-0000-4000-8000-000000000c2b";
+/// Long enough to see that a future waits.
+const SHORT: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn reset() -> Value {
     json!({"type":"conversation_reset", "trigger":"clear", "session_id":ID,
@@ -154,4 +156,47 @@ async fn a_turn_being_stopped_as_unassigned_follows_no_reset() {
     connection.receive(reset(), false).await.unwrap();
     assert_eq!(connection.native_id.as_deref(), Some(ID));
     assert!(connection.turns.failing.is_some());
+}
+
+/// An answer to an old card must not win against a reset that still waits.
+#[tokio::test]
+async fn a_reset_withdraws_the_old_approvals_before_it_waits() {
+    chat_connection!(settings, events, received, connection, _peer);
+    connection.receive(question("ask"), false).await.unwrap();
+    let old = ticket(&mut received);
+    let own = events.ledger(|ledger| ledger.cli_turn_opened());
+    connection.turns.lane = attribution::Lane::Cli(attribution::Cli { turn: own, ..Default::default() });
+    while tokio::time::timeout(SHORT, events.send(ProviderEvent::AgentsChanged)).await.is_ok() {}
+    let waiting = tokio::time::timeout(SHORT, connection.receive(reset(), false)).await;
+    assert!(waiting.is_err(), "the reset waits for the event queue");
+    assert!(!events.ledger(|ledger| ledger.verdict(old, Instant::now())));
+    assert!(events.grants_stopped(own));
+}
+
+/// A reset after more agents or calls than are kept by name ends the chat, and
+/// the app keeps no ID of the session that was left.
+#[tokio::test]
+async fn an_overflow_of_the_tracked_agents_or_calls_ends_the_chat_at_a_reset() {
+    for tasks in [true, false] {
+        chat_connection!(settings, events, received, connection, _peer);
+        if tasks {
+            for number in 0..=4096 {
+                let mut frame = background("task_started");
+                frame["task_id"] = json!(format!("task-{number}"));
+                connection.receive(frame, false).await.unwrap();
+                while received.try_recv().is_ok() {}
+            }
+        } else {
+            let blocks: Vec<Value> = (0..=4096)
+                .map(|number| json!({"type":"tool_use", "id":format!("call-{number}"), "name":"Agent"}))
+                .collect();
+            let said = json!({"type":"assistant", "session_id":ID, "message":{"content":blocks}});
+            connection.receive(said, false).await.unwrap();
+        }
+        while received.try_recv().is_ok() {}
+        assert!(connection.receive(reset(), false).await.is_err(), "tasks: {tasks}");
+        assert_eq!(connection.native_id, None);
+        assert!(std::iter::from_fn(|| received.try_recv().ok())
+            .any(|event| matches!(event, ProviderEvent::Resetting)));
+    }
 }

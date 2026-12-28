@@ -249,14 +249,11 @@ impl Events {
         block: &Value,
         structured: &Value,
     ) -> Result<()> {
-        if !self
-            .calls
-            .get(id)
-            .is_some_and(|call| call.parent.as_deref() == parent)
-        {
+        let calls = if self.calls.contains_key(id) { &mut self.calls } else { &mut self.earlier };
+        if !calls.get(id).is_some_and(|call| call.parent.as_deref() == parent) {
             return Ok(());
         }
-        let call = self.calls.remove(id).expect("matched call");
+        let call = calls.remove(id).expect("matched call");
         let failed =
             block["is_error"] == true || (call.name == "Bash" && structured["interrupted"] == true);
         let mut data = call.event(id, if failed { "failed" } else { "completed" });
@@ -299,7 +296,12 @@ impl Events {
         {
             data["truncated"] = json!(true);
         }
-        emit(events, from, "tool_call", data).await?;
+        // A child's voice already names its own turn.
+        if from.agent.is_some() || call.turn == from.turn {
+            emit(events, from, "tool_call", data).await?;
+        } else {
+            events.send(ProviderEvent::Late(call.turn, "tool_call", data)).await?;
+        }
         if !failed && parent.is_none() {
             if from.agent.is_some() {
                 // The plan is the main agent's.
@@ -547,4 +549,23 @@ mod tests {
         };
         assert_eq!(data["truncated"], true);
     }
+
+    #[tokio::test]
+    async fn a_call_of_an_earlier_turn_ends_in_its_own_turn_and_only_once() {
+        let (events, mut received) = ProviderEvents::for_test();
+        let mut output = Events::default();
+        let block = json!({"id":"old", "name":"Read"});
+        output.start_call(&events, 1, None, "old", &block).await.unwrap();
+        received.try_recv().unwrap();
+        output.start_turn();
+        let done = json!({"tool_use_id":"old", "content":"read"});
+        output.complete_call(&events, 2, None, "old", &done, &Value::Null).await.unwrap();
+        let Ok(ProviderEvent::Late(1, "tool_call", data)) = received.try_recv() else {
+            panic!("the end of the first turn's call")
+        };
+        assert_eq!(data["status"], "completed");
+        output.end_calls(&events).await.unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
 }

@@ -285,7 +285,56 @@ class ProviderTurnOrderTest(turns.ProviderTurnCase):
                 await self.written("stopped")
                 await self.close(session, events)
 
+    async def refused(self, script, count, **options):
+        """A question that names another message gets one refusal and no card."""
+        async with self.client("claude", script, **HELD) as client:
+            async with await self.open(client, "claude", **options) as session:
+                events = await self.second(session)
+                done = await self.turns(events, count)
+                await self.close(session, events)
+        self.assertNotIn("card", [text for _, texts, _ in done for text in texts])
 
+    def other_ask(self):
+        """A question that names a message which is not the open turn's, and its refusal."""
+        sent = claude_approval("ask", "Write", WRITE)[0]["send"]
+        return [{"send": {**sent, "user_message_uuid": "00000000-0000-4000-8000-00000000dead"}}, denied("ask")]
+
+    def named(self):
+        return [said("mine", user_message_uuid=MINE), ended("mine", 2, user_message_uuid=MINE)]
+
+    @needs_debug_core
+    async def test_a_question_of_another_message_is_refused_in_the_open_turn(self):
+        first, end = self.named()
+        await self.refused(self.script(user("Second"), INIT, first, *self.other_ask(), end), 1)
+
+    @needs_debug_core
+    async def test_a_question_of_another_message_is_refused_behind_held_frames(self):
+        await self.refused(self.script(user("Second"), INIT, said("early"), *self.other_ask(), *self.named()), 2)
+
+    @needs_debug_core
+    async def test_a_question_of_another_message_is_refused_in_a_cli_turn(self):
+        script = self.script(
+            *notified(), INIT, said("cli"), user("Second"), *self.other_ask(), ended("cli", 3, **origin()),
+            INIT, *self.named(),
+        )
+        async with self.opened(script, **HELD) as session:
+            events = Kept(session.events())
+            await self.first_turn(session, events)
+            await self.until(events, turns.TurnStarted, command_id=None)
+            await self.accepted(session.send("Second"))
+            seen = []
+            async for event in events:
+                seen.append(event)
+                if isinstance(event, TurnFinished) and len([e for e in seen if isinstance(e, TurnFinished)]) == 2:
+                    break
+            self.assertFalse([event for event in seen if isinstance(event, ApprovalRequest)])
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_policy_does_not_decide_a_question_of_another_message(self):
+        script = self.script(user("Second"), INIT, said("early"), *self.other_ask(), *self.named())
+        script["version"] = "2.1.347 (Claude Code)"
+        await self.refused(script, 2, session="ephemeral", effort=None, approval_policy="auto_deny")
 
 
 class CheckedFrameTest(turns.ProviderTurnCase):

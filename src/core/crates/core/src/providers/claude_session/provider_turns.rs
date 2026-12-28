@@ -65,6 +65,15 @@ impl Connection<'_> {
         self.settings.child_requests == ChildRequests::AsBefore && !self.events.has_policy()
     }
 
+    /// A question that would be the running turn's, but names another message.
+    /// An unmarked one stays, as the CLI sends none with a message ID.
+    fn asks_for_another_turn(&self, frame: &Checked) -> bool {
+        let as_before = self.settings.child_requests == ChildRequests::AsBefore;
+        matches!(frame.kind(), Kind::Question { child } if !child || as_before)
+            && codec::prompt_match(frame, "").is_some()
+            && !self.names_open_turn(frame)
+    }
+
     /// Take a frame that is not the open user turn's to show now; one that is
     /// comes back for the usual handling.
     pub(super) async fn attribute(
@@ -74,6 +83,11 @@ impl Connection<'_> {
     ) -> Result<Option<Checked>> {
         if !self.tracks_agents() || self.failed {
             return Ok(Some(frame));
+        }
+        // Before anything places, holds or decides it.
+        if self.asks_for_another_turn(&frame) {
+            self.refuse(&frame)?;
+            return Ok(None);
         }
         let (asks, child) = match frame.kind() {
             Kind::Question { child } if !child || self.presents_as_main() => (true, child),
