@@ -69,11 +69,14 @@
     "auth_flow_failed": "The authentication operation could not be verified. Check the CLI and try again.",
     "auth_port_conflict": "Codex's browser callback port is in use.",
     "auth_superseded": "The Codex account changed before sign-in completed.",
+    "auth_code_rejected": "Claude Code did not accept the code. Start the sign-in again for a new link.",
     "bad_frame": "The core sent an invalid authentication frame.",
     "browser_sign_in": "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.",
     "cancelled": "The authentication operation was cancelled.",
-    "claude_browser_sign_in": "Claude Code has no browser sign-in. Use the gui or terminal method.",
+    "claude_browser_sign_in": "Claude Code has no browser sign-in. Use the code, gui or terminal method.",
     "cli_too_old": "Upgrade Claude Code or select a compatible executable.",
+    "code_format": "The code does not have the format of a sign-in code.",
+    "code_not_awaited": "No sign-in code is awaited now.",
     "core_error": "The core could not complete authentication.",
     "invalid_request": "The authentication request is invalid.",
     "subscription_required": "Sign in with an eligible Claude subscription.",
@@ -114,7 +117,8 @@
         "browser",
         "device",
         "gui",
-        "terminal"
+        "terminal",
+        "code"
       ]
     },
     "state": {
@@ -174,6 +178,7 @@
         "auth_busy",
         "auth_check_failed",
         "auth_cleanup_unsafe",
+        "auth_code_rejected",
         "auth_device_disabled",
         "auth_flow_failed",
         "auth_port_conflict",
@@ -199,6 +204,7 @@
         "browser_sign_in",
         "device_sign_in",
         "terminal_sign_in",
+        "code_sign_in",
         "sign_out"
       ]
     },
@@ -231,6 +237,12 @@
             "null"
           ]
         },
+        "code_sign_in": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sign_out": {
           "type": [
             "string",
@@ -238,6 +250,17 @@
           ]
         }
       }
+    },
+    "code_frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "code"],
+      "properties": {
+        "type": {"const": "auth_code"},
+        "code": {"type": "string"}
+      },
+      "x-code": {"min_length": 8, "max_length": 2048, "punctuation": "-._~#+/="},
+      "x-cli-output": {"prompt": "Paste code here if prompted > ", "rejected": "That code wasn't accepted"}
     },
     "result": {
       "type": "object",

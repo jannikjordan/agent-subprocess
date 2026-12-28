@@ -49,6 +49,15 @@ def addresses(load) -> tuple[dict, dict]:
     )
 
 
+def code_sign_in(load) -> dict:
+    """The addresses, code format and CLI sentences of the sign-in with link and code."""
+    (address,) = [frame["properties"]["data"]["properties"]["url"] for frame in load("auth-event")["oneOf"]
+                  if frame["properties"]["kind"]["const"] == "code_challenge"]
+    frame = load("auth")["$defs"]["code_frame"]
+    return {**address["x-address"], "max_length": address["maxLength"], "code": frame["x-code"],
+            "output": frame["x-cli-output"]}
+
+
 def _device_code_punctuation(load) -> str:
     """The punctuation a device code may hold, read from the pattern of the event frame."""
     frames = [frame["properties"]["data"].get("properties", {}) for frame in load("auth-event")["oneOf"]]
@@ -118,6 +127,7 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_TERMINAL_ROUTES = frozenset(({routes},))",
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
+        f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
         f"INSTALL_SOURCES = {sources!r}",
         *_member_lines(load),
@@ -144,6 +154,18 @@ def rust_lines(load, pointer, rust_str) -> list[str]:
         f"pub(crate) const AUTH_DEVICE_URL: &str = {rust_str(device['url'])};",
         f"pub(crate) const AUTH_DEVICE_CODE_LENGTH: (usize, usize) = ({device['code_min']}, {device['code_max']});",
         f"pub(crate) const AUTH_DEVICE_CODE_PUNCTUATION: &str = {rust_str(device['code_punctuation'])};",
+    ]
+    route = code_sign_in(load)
+    for name in ("prefixes", "redirect_uris"):
+        lines.append(f"pub(crate) const AUTH_CODE_{name.upper()}: &[&str] = &[{', '.join(map(rust_str, route[name]))}];")
+    code, output = route["code"], route["output"]
+    lines += [
+        f"pub(crate) const AUTH_CODE_SHORT_QUERY: &str = {rust_str(route['short_query'])};",
+        f"pub(crate) const AUTH_CODE_URL_MAX_LENGTH: usize = {route['max_length']};",
+        f"pub(crate) const AUTH_CODE_LENGTH: (usize, usize) = ({code['min_length']}, {code['max_length']});",
+        f"pub(crate) const AUTH_CODE_PUNCTUATION: &str = {rust_str(code['punctuation'])};",
+        f"pub(crate) const AUTH_CODE_PROMPT: &str = {rust_str(output['prompt'])};",
+        f"pub(crate) const AUTH_CODE_REJECTED_OUTPUT: &str = {rust_str(output['rejected'])};",
     ]
     for name, entry in _install_sources(load, pointer).items():
         lines += [

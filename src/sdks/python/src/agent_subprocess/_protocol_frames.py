@@ -296,6 +296,7 @@ AUTH_FINISHED = _ClosedMembers({
                             'auth_busy',
                             'auth_check_failed',
                             'auth_cleanup_unsafe',
+                            'auth_code_rejected',
                             'auth_device_disabled',
                             'auth_flow_failed',
                             'auth_port_conflict',
@@ -860,6 +861,7 @@ STATUS_ROW = {
             'browser_sign_in',
             'device_sign_in',
             'terminal_sign_in',
+            'code_sign_in',
             'sign_out',
             'gui_sign_in',
             'app_tools',
@@ -982,6 +984,7 @@ STATUS = _ClosedMembers({
                         'browser_sign_in',
                         'device_sign_in',
                         'terminal_sign_in',
+                        'code_sign_in',
                         'sign_out',
                         'gui_sign_in',
                         'app_tools',
@@ -1621,9 +1624,17 @@ AUTH_EVENT = _ClosedMembers({
     'auth_id': Field(_matches(re.compile('[A-Za-z0-9._:-]{1,128}')), unique=True),
     'provider': Field(_one_of('codex', 'claude'), unique=True),
     'action': Field(_one_of('status', 'sign_in', 'sign_out'), unique=True),
-    'sequence': Field(_uint(1, 2), unsigned=True, unique=True),
+    'sequence': Field(_uint(1, 18446744073709551615), unsigned=True, unique=True),
     'kind': Field(
-        _one_of('started', 'browser_challenge', 'device_challenge', 'terminal_started', 'gui_started'),
+        _one_of(
+            'started',
+            'browser_challenge',
+            'device_challenge',
+            'terminal_started',
+            'gui_started',
+            'code_challenge',
+            'code_answer',
+        ),
         unique=True,
     ),
     'data': Field(_is_object, unique=True),
@@ -1639,6 +1650,13 @@ AUTH_DATA = {
     }),
     'terminal_started': _ClosedMembers({}),
     'gui_started': _ClosedMembers({}),
+    'code_challenge': _ClosedMembers({
+        'url': Field(_text(0, 4096), unique=True),
+    }),
+    'code_answer': _ClosedMembers({
+        'error_code': Field(_is_optional_str),
+        'message': Field(_is_optional_str),
+    }),
 }
 AUTH_EVENT_RULE = _all(
     _one(
@@ -1664,6 +1682,12 @@ AUTH_EVENT_RULE = _all(
             _member('action', _in('sign_in')),
             _member('kind', _in('gui_started')),
         ),
+        _all(
+            _member('provider', _in('claude')),
+            _member('action', _in('sign_in')),
+            _member('kind', _in('code_challenge')),
+        ),
+        _all(_member('action', _in('sign_in')), _member('kind', _in('code_answer'))),
     ),
 )
 AUTH_RESULT_RULE = _all(

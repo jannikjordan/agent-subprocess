@@ -29,7 +29,8 @@ internal static class AuthMethods
     public const string Device = "device";
     public const string Gui = "gui";
     public const string Terminal = "terminal";
-    public static readonly IReadOnlyList<string> All = [Browser, Device, Gui, Terminal];
+    public const string Code = "code";
+    public static readonly IReadOnlyList<string> All = [Browser, Device, Gui, Terminal, Code];
 }
 
 internal static class AuthStates
@@ -93,6 +94,7 @@ internal static class AuthErrorCodes
     public const string AuthBusy = "auth_busy";
     public const string AuthCheckFailed = "auth_check_failed";
     public const string AuthCleanupUnsafe = "auth_cleanup_unsafe";
+    public const string AuthCodeRejected = "auth_code_rejected";
     public const string AuthDeviceDisabled = "auth_device_disabled";
     public const string AuthFlowFailed = "auth_flow_failed";
     public const string AuthPortConflict = "auth_port_conflict";
@@ -110,7 +112,7 @@ internal static class AuthErrorCodes
     public const string Timeout = "timeout";
     public const string UnqualifiedPlatform = "unqualified_platform";
     public const string UnsupportedSetting = "unsupported_setting";
-    public static readonly IReadOnlyList<string> All = [AuthBusy, AuthCheckFailed, AuthCleanupUnsafe, AuthDeviceDisabled, AuthFlowFailed, AuthPortConflict, AuthSuperseded, AuthTerminalRequired, Cancelled, CliMissing, CliTooOld, CoreError, InvalidRequest, PermissionDenied, ProtocolError, ProviderError, SubscriptionRequired, Timeout, UnqualifiedPlatform, UnsupportedSetting];
+    public static readonly IReadOnlyList<string> All = [AuthBusy, AuthCheckFailed, AuthCleanupUnsafe, AuthCodeRejected, AuthDeviceDisabled, AuthFlowFailed, AuthPortConflict, AuthSuperseded, AuthTerminalRequired, Cancelled, CliMissing, CliTooOld, CoreError, InvalidRequest, PermissionDenied, ProtocolError, ProviderError, SubscriptionRequired, Timeout, UnqualifiedPlatform, UnsupportedSetting];
 }
 
 internal static class AuthFeatures
@@ -119,8 +121,9 @@ internal static class AuthFeatures
     public const string BrowserSignIn = "browser_sign_in";
     public const string DeviceSignIn = "device_sign_in";
     public const string TerminalSignIn = "terminal_sign_in";
+    public const string CodeSignIn = "code_sign_in";
     public const string SignOut = "sign_out";
-    public static readonly IReadOnlyList<string> All = [AuthStatus, BrowserSignIn, DeviceSignIn, TerminalSignIn, SignOut];
+    public static readonly IReadOnlyList<string> All = [AuthStatus, BrowserSignIn, DeviceSignIn, TerminalSignIn, CodeSignIn, SignOut];
 }
 
 internal static class TrustStored
@@ -571,7 +574,7 @@ internal static class Limits
 
 internal static class Features
 {
-    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status"];
+    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "claude_code_sign_in", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status"];
 }
 
 internal static class CheckSettings
@@ -667,6 +670,7 @@ internal static class AuthRoutes
     /// The event kind of the challenge that each method answers with.
     public static readonly IReadOnlyDictionary<string, string> SignInKinds = new Dictionary<string, string>
     {
+        ["code"] = "code_challenge",
         ["browser"] = "browser_challenge",
         ["device"] = "device_challenge",
         ["terminal"] = "terminal_started",

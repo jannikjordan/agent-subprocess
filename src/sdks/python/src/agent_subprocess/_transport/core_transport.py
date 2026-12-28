@@ -134,6 +134,13 @@ class CoreTransport(SessionFlow, Lifecycle, Launch, Handshake, Reader, Deciding,
         await asyncio.shield(self._cleaned)
 
 
+    def send_input(self, frame: bytes) -> bool:
+        """Write a frame the running operation reads; False when the request is not out or no longer runs."""
+        if self._settled.done() or not self._greeted or self._request is not None or self._stdin_closed():
+            return False
+        self._write(frame)
+        return True
+
     def cancel(self) -> None:
         """Ask the core to stop; the result says `cancelled` unless it settled first."""
         if self._settled.done():

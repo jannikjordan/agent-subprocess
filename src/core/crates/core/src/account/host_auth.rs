@@ -33,6 +33,7 @@ enum Method {
     Device,
     Gui,
     Terminal,
+    Code,
 }
 
 impl Method {
@@ -42,6 +43,7 @@ impl Method {
             Self::Device => "device",
             Self::Gui => "gui",
             Self::Terminal => "terminal",
+            Self::Code => "code",
         }
     }
 }
@@ -102,6 +104,7 @@ impl Request {
                 "device" => Method::Device,
                 "gui" => Method::Gui,
                 "terminal" => Method::Terminal,
+                "code" => Method::Code,
                 _ => return None,
             }),
             (Action::SignIn, None) | (_, Some(_)) => return None,
@@ -122,6 +125,9 @@ pub(crate) enum Progress {
     Device(String, String),
     Terminal,
     Gui,
+    Code(String),
+    /// What became of a submitted code: the sentence of a refusal, if any.
+    CodeAnswer(Option<&'static str>),
 }
 
 pub(crate) struct Event<'a> {
@@ -191,6 +197,11 @@ impl Progress {
             Self::Started => ("started", json!({})),
             Self::Browser(url) => ("browser_challenge", json!({"url":url})),
             Self::Device(url, code) => ("device_challenge", json!({"url":url, "code":code})),
+            Self::Code(url) => ("code_challenge", json!({"url":url})),
+            Self::CodeAnswer(refusal) => (
+                "code_answer",
+                json!({"error_code":refusal.map(|_| "invalid_request"), "message":refusal}),
+            ),
         };
         envelope["type"] = json!("auth_event");
         envelope["kind"] = json!(kind);
@@ -204,7 +215,7 @@ impl Progress {
     }
 
     pub(crate) fn is_challenge(&self) -> bool {
-        !matches!(self, Self::Started | Self::Gui)
+        !matches!(self, Self::Started | Self::Gui | Self::CodeAnswer(_))
     }
 }
 
@@ -274,6 +285,7 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     start: Instant,
+    mut codes: Codes,
 ) {
     let events = Event {
         identity: &id,
@@ -295,7 +307,12 @@ pub(crate) async fn run(
     let result = match request {
         Some(request) => {
             let deadline = deadline.expect("parsed requests have a deadline");
-            match id.provider {
+            // Only the code route reads codes; every other one refuses them.
+            let (mut awaited, unawaited) = match (id.provider, request.method) {
+                (Provider::Claude, Some(Method::Code)) => (Some(&mut codes), None),
+                _ => (None, Some(&mut codes)),
+            };
+            let operation = async { match id.provider {
                 Provider::Codex => {
                     codex::execute(
                         &id,
@@ -308,8 +325,13 @@ pub(crate) async fn run(
                     .await
                 }
                 Provider::Claude => {
-                    claude::execute(&id, request, &events, deadline, &mut snapshot).await
+                    claude::execute(&id, request, &events, deadline, &mut snapshot, awaited.take())
+                        .await
                 }
+            } };
+            tokio::select! {
+                result = operation => result,
+                () = refuse_codes(unawaited, &events, deadline) => unreachable!(),
             }
         }
         None => Err(Failure::invalid_frame().into()),
@@ -322,6 +344,18 @@ pub(crate) async fn run(
     );
     let error = error.map(|error| if gui { error } else { legacy_failure(error) });
     events.finish(snapshot, cancellation, error);
+}
+
+/// Answer every code a route without a prompt is handed. Never returns.
+async fn refuse_codes(codes: Option<&mut Codes>, events: &Event<'_>, deadline: Instant) {
+    if let Some(codes) = codes {
+        while codes.recv().await.is_some() {
+            let refusal = Some(table::AUTH_MESSAGE_CODE_NOT_AWAITED);
+            // A sign-in that no longer delivers events ends on its own.
+            let _ = events.emit(Progress::CodeAnswer(refusal), deadline);
+        }
+    }
+    std::future::pending().await
 }
 
 fn finish_error(
@@ -356,9 +390,13 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
     result["error"] = error.map_or(Value::Null, |error| error.to_json());
 }
 
+mod address;
 mod claude;
 mod codex;
 pub(crate) mod public;
+
+/// The codes the app submits, in the order they arrive.
+pub(crate) type Codes = tokio::sync::mpsc::UnboundedReceiver<crate::wire::protocol::SignInCode>;
 
 /// The reasons of a failed CLI detection, then those only the GUI route has.
 pub(crate) const DETECTION_REASONS: [&str; 4] =
@@ -495,12 +533,11 @@ async fn select<'a, T>(
 }
 
 /// The sign-in routes that rest on the CLI probe; the others refuse on their own.
-pub(crate) fn probe_routes(provider: Provider) -> [&'static str; 3] {
-    let sign_in = match provider {
-        Provider::Codex => "device_sign_in",
-        Provider::Claude => "terminal_sign_in",
-    };
-    ["auth_status", "sign_out", sign_in]
+pub(crate) fn probe_routes(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Codex => &["auth_status", "sign_out", "device_sign_in"],
+        Provider::Claude => &["auth_status", "sign_out", "terminal_sign_in", "code_sign_in"],
+    }
 }
 
 pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {

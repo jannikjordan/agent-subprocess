@@ -45,7 +45,7 @@ pub(super) async fn execute(
     snapshot: &mut Snapshot,
     cancellation: &mut Option<&'static str>,
 ) -> Result<()> {
-    if matches!(request.method, Some(Method::Terminal | Method::Gui)) {
+    if matches!(request.method, Some(Method::Terminal | Method::Gui | Method::Code)) {
         return Err(Failure::unsupported("This provider authentication route is unavailable.").into());
     }
     if request.method == Some(Method::Browser) {
@@ -325,6 +325,7 @@ pub(crate) async fn inventory(
         "browser_sign_in":BROWSER_REFUSAL,
         "device_sign_in":unavailable.unwrap_or("not live-verified"),
         "terminal_sign_in":"This provider has no terminal sign-in route.",
+        "code_sign_in":"This provider has no code sign-in route.",
         "sign_out":unavailable.unwrap_or("not live-verified"),
     }}));
     info.auth_status = snapshot.status.inventory_name();

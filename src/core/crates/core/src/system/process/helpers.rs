@@ -10,7 +10,7 @@ use super::POLL;
 #[cfg(all(target_os = "linux", not(test)))]
 use super::sys;
 use super::{
-    ChildInput, ChildOutput, GRACE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, discard, end_discard,
+    Child, ChildInput, ChildOutput, GRACE, Pipes, Spec, StdioMode, Stop, before_stop, cleanup, discard, end_discard,
     settle_orphans, start,
 };
 
@@ -25,23 +25,9 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    #[cfg(all(target_os = "linux", not(test)))]
-    if !sys::orphan_adoption_available() {
-        return (
-            Err(
-                Failure::protocol("The core cannot observe reparented configuration helpers.")
-                    .into(),
-            ),
-            true,
-        );
-    }
-    #[cfg(target_os = "macos")]
-    let mode = StdioMode::ObservedPipes;
-    #[cfg(not(target_os = "macos"))]
-    let mode = StdioMode::Pipes;
-    let mut child = match start(spec, stop, deadline, mode, None, None).await {
+    let mut child = match start_observed(spec, stop, deadline).await {
         Ok(child) => child,
-        Err(failure) => return (Err(failure.error), !failure.child_may_have_started),
+        Err((error, settled)) => return (Err(error), settled),
     };
     let Pipes { input, output, stderr } = Pipes::take(&mut child);
     let drain = discard(stderr);
@@ -65,25 +51,93 @@ where
     };
     #[cfg(not(target_os = "macos"))]
     let outcome = outcome.await;
+    let settled = settle_observed(child, deadline).await;
+    end_discard(drain);
+    (
+        outcome.map_err(Error::from).and_then(|result| result),
+        settled,
+    )
+}
+
+/// Run a login that talks over pipes and ends with the CLI's exit. `talk`
+/// reads until both outputs end. None for the exit code: the CLI's processes
+/// could not be confirmed gone.
+pub(crate) async fn with_login_child<F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    talk: F,
+) -> Result<Option<i32>>
+where
+    F: FnOnce(ChildInput, ChildOutput, Option<ChildOutput>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut child = start_observed(spec, stop, deadline)
+        .await
+        .map_err(|(error, _)| error)?;
+    let Pipes { input, output, stderr } = Pipes::take(&mut child);
+    let exchange = async {
+        let mut talk = std::pin::pin!(talk(input, output, stderr));
+        tokio::select! {
+            biased;
+            done = &mut talk => {
+                done?;
+                Ok::<_, Error>(child.tree.wait().await)
+            }
+            code = child.tree.wait() => {
+                // What the CLI printed last is still in the pipes.
+                if let Ok(done) = tokio::time::timeout(GRACE, &mut talk).await {
+                    done?;
+                }
+                Ok(code)
+            }
+        }
+    };
+    let outcome = before_stop(exchange, stop, deadline).await;
+    let settled = settle_observed(child, deadline).await;
+    let code = outcome??;
+    Ok(settled.then_some(code))
+}
+
+/// Start a child whose descendants are followed. The flag of a failure says
+/// that nothing may be left running.
+async fn start_observed(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+) -> std::result::Result<Child, (Error, bool)> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if !sys::orphan_adoption_available() {
+        return Err((
+            Failure::protocol("The core cannot observe reparented helper processes.").into(),
+            true,
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let mode = StdioMode::ObservedPipes;
+    #[cfg(not(target_os = "macos"))]
+    let mode = StdioMode::Pipes;
+    start(spec, stop, deadline, mode, None, None)
+        .await
+        .map_err(|failure| (failure.error, !failure.child_may_have_started))
+}
+
+/// Stop an observed child and confirm that nothing of it is left.
+async fn settle_observed(mut child: Child, deadline: Instant) -> bool {
     let grace = deadline
         .saturating_duration_since(Instant::now())
         .min(GRACE);
     child.tree.wait_settled(grace).await;
     cleanup(&mut child).await;
-    end_discard(drain);
     #[cfg(target_os = "macos")]
     let descendants_settled = child.tree.wait_for_observed_descendants(deadline).await;
     #[cfg(not(target_os = "macos"))]
     let descendants_settled = true;
-    let settled = descendants_settled
+    descendants_settled
         && matches!(
             timeout_at(deadline, settle_orphans(deadline)).await,
             Ok(Ok(()))
-        );
-    (
-        outcome.map_err(Error::from).and_then(|result| result),
-        settled,
-    )
+        )
 }
 
 /// Keep the auth exchange in control of cancellation until its RPC cleanup ends.

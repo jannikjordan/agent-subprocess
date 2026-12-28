@@ -26,6 +26,19 @@ pub(crate) fn read_stdin(context: &Context) -> Result<String, String> {
     Ok(text)
 }
 
+/// One line of stdin, without its end, while the pipe stays open.
+pub(crate) fn read_line(context: &Context) -> Result<String, String> {
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .take(MAX_MESSAGE_BYTES)
+        .read_line(&mut line)
+        .map_err(|error| format!("reading stdin failed: {error}"))?;
+    let line = line.strip_suffix('\n').unwrap_or(&line).to_owned();
+    context.record(json!({ "line": line }))?;
+    Ok(line)
+}
+
 pub(crate) fn read_optional_message(input: &mut impl BufRead) -> Result<Option<Value>, String> {
     let mut line = String::new();
     let size = input

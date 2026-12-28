@@ -6640,7 +6640,7 @@
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"signed_out","plan":null,"error":{"class":"RunError","code":"core_error","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
 ["raise","ValueError","provider must be codex or claude."],
 ["raise","ValueError","The deadline must be a finite number of seconds above zero."],
-["raise","ValueError","method must be browser, device, gui or terminal."],
+["raise","ValueError","method must be browser, code, device, gui or terminal."],
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"unknown","plan":null,"error":{"class":"RunError","code":"invalid_request","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"signed_out","plan":null,"error":{"class":"RunError","code":"invalid_request","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"unknown","plan":null,"error":{"class":"RunError","code":"permission_denied","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},

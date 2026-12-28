@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -21,7 +22,7 @@ from ._codec.results import Finished
 if TYPE_CHECKING:
     from ._transport.locate import CoreLocation
 
-AuthMethod = Literal["browser", "device", "gui", "terminal"]
+AuthMethod = Literal["browser", "code", "device", "gui", "terminal"]
 AuthAction = Literal["status", "sign_in", "sign_out"]
 AuthState = Literal["signed_out", "signed_in_eligible", "signed_in_ineligible", "unknown"]
 AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
@@ -107,6 +108,19 @@ class AuthDeviceChallenge(_Challenge):
         return self._code
 
 
+class AuthCodeChallenge(_Challenge):
+    """A transient sign-in link; pass the code its page shows to `AuthSession.submit_code`."""
+
+    __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _CodeAnswer:
+    """What the core did with one submitted code."""
+
+    error: RunError | None
+
+
 @dataclass(frozen=True, slots=True)
 class AuthFinished:
     """The terminal result. The core retains ownership if cleanup is unverified."""
@@ -114,7 +128,12 @@ class AuthFinished:
     result: AuthResult
 
 
-AuthEvent = AuthStarted | AuthBrowserChallenge | AuthDeviceChallenge | AuthTerminalStarted | AuthGuiStarted | AuthFinished
+AuthEvent = (AuthStarted | AuthBrowserChallenge | AuthCodeChallenge | AuthDeviceChallenge | AuthTerminalStarted
+             | AuthGuiStarted | AuthFinished)
+
+
+def _not_awaited() -> RunError:
+    return RunError("invalid_request", tables.AUTH_CODE_NOT_AWAITED)
 
 
 def _unique(pairs):
@@ -244,13 +263,18 @@ class AuthFrames(InboundFrames):
         kind, data, sequence = members["kind"], members["data"], members["sequence"]
         # The order over time and the challenge the requested method answers with.
         if (sequence != self.sequence + 1
-                or kind not in ("started", tables.AUTH_SIGN_IN_KINDS.get(self.operation.method))
+                or kind not in ("started", "code_answer", tables.AUTH_SIGN_IN_KINDS.get(self.operation.method))
                 or not _admitted(data, frames.AUTH_DATA[kind])):
             return None
         if kind == "browser_challenge":
             if not _browser_url(data["url"]):
                 return None
             event = AuthBrowserChallenge(sequence, data["url"])
+        elif kind == "code_challenge":
+            event = AuthCodeChallenge(sequence, data["url"])
+        elif kind == "code_answer":
+            code = data["error_code"]
+            event = _CodeAnswer(None if code is None else RunError(code, data["message"]))
         elif kind == "device_challenge":
             event = AuthDeviceChallenge(sequence, data["url"], data["code"])
         else:
@@ -292,14 +316,27 @@ class AuthSession:
             self._receive, on_settled=self._finished,
         )
         self._consumer = False
+        # One per written code, in the order the core answers them.
+        self._answers: deque[asyncio.Future[RunError | None]] = deque()
 
     def _finished(self, terminal: Finished) -> None:
         assert isinstance(terminal.result, AuthResult)
         if terminal.result.outcome == "timed_out":
             self._discard_challenges()
+        while self._answers:
+            self._answered(_not_awaited())
         self._receive(AuthFinished(terminal.result))
 
-    def _receive(self, event: AuthEvent | Finished) -> None:
+    def _answered(self, error: RunError | None) -> None:
+        if self._answers:
+            answer = self._answers.popleft()
+            if not answer.done():
+                answer.set_result(error)
+
+    def _receive(self, event: AuthEvent | _CodeAnswer | Finished) -> None:
+        if isinstance(event, _CodeAnswer):
+            self._answered(event.error)
+            return
         if isinstance(event, Finished) or (isinstance(event, _Challenge) and not self._challenge_live()):
             return
         self._events.put_nowait(event)
@@ -322,6 +359,25 @@ class AuthSession:
         result = (await self._transport.result()).result
         assert isinstance(result, AuthResult)
         return result
+
+    async def submit_code(self, code: str) -> RunError | None:
+        """Hand a `method="code"` sign-in the code the person got for its link.
+
+        None means the CLI has the code: `wait` says whether it accepted it.
+        Otherwise the error says why nothing was written, and the sign-in goes on.
+        """
+        if not isinstance(code, str):
+            raise TypeError("code must be a string.")
+        try:
+            frame = _encode({"type": "auth_code", "code": code})
+        except WireError as error:
+            return error.run_error()
+        answer = asyncio.get_running_loop().create_future()
+        self._answers.append(answer)
+        if not self._transport.send_input(frame):
+            self._answers.pop()
+            return _not_awaited()
+        return await asyncio.shield(answer)
 
     def _challenge_live(self) -> bool:
         return self._accept_challenges and asyncio.get_running_loop().time() < self._deadline

@@ -236,7 +236,7 @@
     ["claude", "sign_in", "browser", 2, "unknown", "protocol_error", "internal detail", "The core could not complete authentication."],
     ["claude", "sign_in", "browser", 2, "unknown", "provider_error", "internal detail", "The host could not run the provider CLI."],
     ["claude", "sign_in", "browser", 2, "unknown", "timeout", "internal detail", "The authentication operation exceeded its deadline."],
-    ["claude", "sign_in", "browser", 2, "unknown", "unsupported_setting", "internal detail", "Claude Code has no browser sign-in. Use the gui or terminal method."],
+    ["claude", "sign_in", "browser", 2, "unknown", "unsupported_setting", "internal detail", "Claude Code has no browser sign-in. Use the code, gui or terminal method."],
     ["claude", "sign_in", "device", 2, "unknown", "auth_busy", "internal detail", "Another operation is changing this provider's credentials."],
     ["claude", "sign_in", "device", 2, "unknown", "auth_device_disabled", "internal detail", "Enable device code authorization for Codex in ChatGPT Settings > Security."],
     ["claude", "sign_in", "device", 2, "unknown", "auth_flow_failed", "internal detail", "The authentication operation could not be verified. Check the CLI and try again."],

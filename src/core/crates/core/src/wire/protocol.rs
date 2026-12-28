@@ -14,7 +14,7 @@ pub(crate) use super::fields::{
     ModelSelection, deadline, executable, is_wire_id, string_if_present,
 };
 pub(crate) use super::frames::REMOVED_ATTESTATION;
-pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity};
+pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity, SignInCode};
 #[cfg(test)]
 pub(crate) use super::frames::StatusFrame;
 #[cfg(test)]
@@ -34,6 +34,7 @@ pub const PROTOCOL: u32 = 1;
 pub const FEATURES: &[&str] = &[
     "auth",
     "claude_gui_auth",
+    "claude_code_sign_in",
     "operation_facts_v1",
     "install_cli",
     "cli_update",

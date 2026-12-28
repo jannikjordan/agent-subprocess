@@ -1,7 +1,7 @@
 """Run and observe local Codex and Claude Code sessions."""
 
 from ._auth import (
-    AuthAction, AuthBrowserChallenge, AuthCancellation, AuthDeviceChallenge, AuthEvent,
+    AuthAction, AuthBrowserChallenge, AuthCancellation, AuthCodeChallenge, AuthDeviceChallenge, AuthEvent,
     AuthFinished, AuthMethod, AuthOutcome, AuthResult, AuthSession, AuthStarted,
     AuthGuiStarted, AuthState, AuthTerminalStarted,
 )
@@ -72,7 +72,7 @@ from ._session_events import (
 from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustResult
 
 __all__ = [
-    "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthDeviceChallenge", "AuthEvent",
+    "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthCodeChallenge", "AuthDeviceChallenge", "AuthEvent",
     "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
     "AuthGuiStarted", "AuthState", "AuthTerminalStarted",
     "InstalledCli",

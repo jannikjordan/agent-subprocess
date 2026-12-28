@@ -5,9 +5,9 @@ Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 
 AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
 CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
-AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
-AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
-    "terminal_sign_in"})
+AUTH_METHODS = frozenset({"browser", "code", "device", "gui", "terminal"})
+AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "code_sign_in", "device_sign_in",
+    "sign_out", "terminal_sign_in"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})
 TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
 TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
@@ -121,7 +121,7 @@ RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
 CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
 CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt", "sub_agents",)
-REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
+REQUIRED_FEATURES = ("auth", "claude_gui_auth", "claude_code_sign_in", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "settings_check", "policy_decision", "feature_status",)
 CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
@@ -166,9 +166,10 @@ AUTH_DEVICE_ADDRESS = {'url': 'https://auth.openai.com/codex/device', 'code_min'
 AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
 AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
+AUTH_CODE_NOT_AWAITED = 'No sign-in code is awaited now.'
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
-AUTH_SIGN_IN_KINDS = {'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
+AUTH_SIGN_IN_KINDS = {'code': 'code_challenge', 'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
 INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
 INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
 INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})

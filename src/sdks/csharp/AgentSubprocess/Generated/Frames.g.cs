@@ -190,7 +190,7 @@ internal static class Frames
             ["cancellation"] = new(new("optional", new Check("one_of", "accepted", "missing_attempt", "missing_acknowledgment")), Unique: true),
             ["error"] = new(new("is_optional_object"), Inner: new Table(new Dictionary<string, Field>
             {
-                ["code"] = new(new("one_of", "auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"), Unique: true),
+                ["code"] = new(new("one_of", "auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"), Unique: true),
                 ["message"] = new(new("text", 1m, 256m, null), Unique: true),
             }, Closed: true), Unique: true),
         }, Closed: true, Rules:
@@ -577,7 +577,7 @@ internal static class Frames
 
     public static readonly Table StatusRow = new Table(new Dictionary<string, Field>
     {
-        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
+        ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image")),
         ["available"] = new(new("is_bool")),
         ["code"] = new(new("is_optional_str")),
         ["message"] = new(new("is_optional_str")),
@@ -612,7 +612,7 @@ internal static class Frames
         }, Closed: true), Unique: true),
         ["features"] = new(new("is_list"), Inner: new Items(new Table(new Dictionary<string, Field>
         {
-            ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image"), Unique: true),
+            ["name"] = new(new("one_of", "auth_status", "browser_sign_in", "device_sign_in", "terminal_sign_in", "code_sign_in", "sign_out", "gui_sign_in", "app_tools", "text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents", "web_search", "web_fetch", "image_generation", "codex_browser_use", "codex_computer_use", "codex_memories", "codex_view_image"), Unique: true),
             ["available"] = new(new("is_bool"), Unique: true),
             ["code"] = new(new("is_optional_str"), Unique: true),
             ["message"] = new(new("is_optional_str"), Unique: true),
@@ -1080,8 +1080,8 @@ internal static class Frames
         ["auth_id"] = new(new("matches", "[A-Za-z0-9._:-]{1,128}"), Unique: true),
         ["provider"] = new(new("one_of", "codex", "claude"), Unique: true),
         ["action"] = new(new("one_of", "status", "sign_in", "sign_out"), Unique: true),
-        ["sequence"] = new(new("uint", 1m, 2m), Unique: true, Unsigned: true),
-        ["kind"] = new(new("one_of", "started", "browser_challenge", "device_challenge", "terminal_started", "gui_started"), Unique: true),
+        ["sequence"] = new(new("uint", 1m, 18446744073709551615m), Unique: true, Unsigned: true),
+        ["kind"] = new(new("one_of", "started", "browser_challenge", "device_challenge", "terminal_started", "gui_started", "code_challenge", "code_answer"), Unique: true),
         ["data"] = new(new("is_object"), Unique: true),
     }, Closed: true, Head:
     new Dictionary<string, Field>
@@ -1089,7 +1089,7 @@ internal static class Frames
         ["type"] = new(new("one_of", "auth_event")),
     }, Rules:
     [
-        new Rule("one", new Rule("all", new Rule("member", "sequence", new Rule("in", 1m)), new Rule("member", "kind", new Rule("in", "started"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "browser_challenge"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "device_challenge"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "terminal_started"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "gui_started")))),
+        new Rule("one", new Rule("all", new Rule("member", "sequence", new Rule("in", 1m)), new Rule("member", "kind", new Rule("in", "started"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "browser_challenge"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "device_challenge"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "terminal_started"))), new Rule("all", new Rule("member", "sequence", new Rule("in", 2m)), new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "gui_started"))), new Rule("all", new Rule("member", "provider", new Rule("in", "claude")), new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "code_challenge"))), new Rule("all", new Rule("member", "action", new Rule("in", "sign_in")), new Rule("member", "kind", new Rule("in", "code_answer")))),
     ]);
 
     public static readonly Variants AuthData = new(
@@ -1112,6 +1112,15 @@ internal static class Frames
         }, Closed: true),
         ["gui_started"] = new Table(new Dictionary<string, Field>
         {
+        }, Closed: true),
+        ["code_challenge"] = new Table(new Dictionary<string, Field>
+        {
+            ["url"] = new(new("text", 0m, 4096m, null), Unique: true),
+        }, Closed: true),
+        ["code_answer"] = new Table(new Dictionary<string, Field>
+        {
+            ["error_code"] = new(new("is_optional_str")),
+            ["message"] = new(new("is_optional_str")),
         }, Closed: true),
     });
 

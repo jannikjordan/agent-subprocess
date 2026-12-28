@@ -287,7 +287,7 @@ fn withdraw_checks(checks: &mut Value, provider: Provider, failure: &Failure) {
     // already refuses keeps its own text, so negotiated answers do not change.
     if let Some(routes) = checks.get_mut("auth").and_then(Value::as_object_mut) {
         for name in probe_routes(provider) {
-            if let Some(open @ Value::Null) = routes.get_mut(name) {
+            if let Some(open @ Value::Null) = routes.get_mut(*name) {
                 *open = json!(failure.message);
             }
         }

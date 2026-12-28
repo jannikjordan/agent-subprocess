@@ -4,7 +4,7 @@
   "title": "auth-event",
   "type": "object",
   "x-unique": true,
-  "x-sign-in-kinds": {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"},
+  "x-sign-in-kinds": {"code": "code_challenge", "browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"},
   "additionalProperties": false,
   "required": [
     "type",
@@ -31,8 +31,7 @@
     "sequence": {
       "type": "integer",
       "x-integer": "unsigned",
-      "minimum": 1,
-      "maximum": 2
+      "minimum": 1
     },
     "kind": {
       "enum": [
@@ -40,7 +39,9 @@
         "browser_challenge",
         "device_challenge",
         "terminal_started",
-        "gui_started"
+        "gui_started",
+        "code_challenge",
+        "code_answer"
       ]
     },
     "data": {
@@ -147,6 +148,45 @@
         "action": {"const": "sign_in"},
         "kind": {"const": "gui_started"},
         "data": {"type": "object", "additionalProperties": false, "properties": {}}
+      }
+    },
+    {
+      "properties": {
+        "provider": {"const": "claude"},
+        "action": {"const": "sign_in"},
+        "kind": {"const": "code_challenge"},
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "x-unique": true,
+          "required": ["url"],
+          "properties": {
+            "url": {
+              "type": "string",
+              "maxLength": 4096,
+              "x-address": {
+                "prefixes": ["https://claude.ai/oauth/authorize?", "https://claude.com/cai/oauth/authorize?"],
+                "short_query": "z-",
+                "redirect_uris": ["https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "action": {"const": "sign_in"},
+        "kind": {"const": "code_answer"},
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["error_code", "message"],
+          "properties": {
+            "error_code": {"type": ["string", "null"]},
+            "message": {"type": ["string", "null"]}
+          }
+        }
       }
     }
   ]

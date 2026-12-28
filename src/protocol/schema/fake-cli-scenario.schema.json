@@ -30,6 +30,24 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "read_line"
+          ],
+          "properties": {
+            "read_line": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "expect": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "hang"
           ],
           "properties": {
