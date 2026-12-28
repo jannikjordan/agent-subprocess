@@ -185,10 +185,7 @@ class InventoryOperation:
                                      status_answers=True)
 
     def inbound(self) -> InboundFrames:
-        features = {"auth"} if self.operation == "auth" else set()
-        if self.include_models:
-            features.add("model_catalog")
-        return InboundFrames(opt_ins=frozenset(features))
+        return InboundFrames()
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"

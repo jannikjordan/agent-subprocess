@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from .. import _protocol_tables
-from .._models import AppToolEvent, Provider, RateLimitWindow, ReportSpec, RunEvent, TaskReport
+from .._models import AppToolEvent, Provider, ReportSpec, RunEvent, TaskReport
 from .._protocol_tables import MAX_REPORT_STRING_BYTES
 from .errors import _bad_frame
 from .frame_reader import _TABLES, _validate, parse_frame
@@ -70,16 +70,6 @@ class InboundFrames:
             # Read each control frame with the table that checks it.
             self._tables = {**self._tables, **{kind: self._controls._tables[kind]
                                                for kind in ("session_event", "commands_done")}}
-
-    # The transport names what it negotiated; no check here depends on it.
-    def select_operation_facts(self) -> None:
-        pass
-
-    def select_tool_inventory(self) -> None:
-        pass
-
-    def select_run_usage(self) -> None:
-        pass
 
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""

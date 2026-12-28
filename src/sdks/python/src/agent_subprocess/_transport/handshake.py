@@ -109,11 +109,9 @@ class Handshake:
         self._greeted = True
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = hello
-            if self._operation.operation == "auth":
-                assert isinstance(self._inbound, InboundFrames)
-                if not self._opt_in(["operation_facts_v1", WINDOWS_INSTALL], "inventory"):
-                    return
-                self._inbound.select_operation_facts()
+            if (self._operation.operation == "auth"
+                    and not self._opt_in(["operation_facts_v1", WINDOWS_INSTALL], "inventory")):
+                return
         if (isinstance(self._operation, InstallOperation)
                 and not self._opt_in([WINDOWS_INSTALL], "installer")):
             return
@@ -128,13 +126,8 @@ class Handshake:
 
     def _write_request(self, hello: Hello, budget: float) -> None:
         """Add what the hello allows to the request frame and write it."""
-        if isinstance(self._operation, RunOperation):
-            assert isinstance(self._inbound, InboundFrames)
-            for feature, select in (("run_usage", self._inbound.select_run_usage),
-                                    ("tool_inventory", self._inbound.select_tool_inventory)):
-                if not self._opt_in([feature], "run"):
-                    return
-                select()
+        if isinstance(self._operation, RunOperation) and not self._opt_in(["run_usage", "tool_inventory"], "run"):
+            return
         if isinstance(self._operation, RunOperation) and self._lane:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)

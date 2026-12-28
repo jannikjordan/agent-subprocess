@@ -172,7 +172,6 @@ class AppToolsTest(unittest.TestCase):
         provider = "claude"
         inbound = InboundFrames("run", provider, frozenset({"app_tools"}))
         self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
-        inbound.select_tool_inventory()
         raw = {"native_tools": None, "mcp_servers": [
             {"name": "app", "status": "connected", "source": "dynamic", "tools": ["ping"]},
         ]}

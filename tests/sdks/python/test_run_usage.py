@@ -44,11 +44,9 @@ def request_read(root):
 
 
 class UsageWireTest(unittest.TestCase):
-    def decode(self, frame, negotiated=True):
+    def decode(self, frame):
         inbound = InboundFrames(RUN, "codex")
         inbound.accept(json.dumps(HELLO).encode())
-        if negotiated:
-            inbound.select_run_usage()
         return inbound.accept(json.dumps(frame).encode())
 
     def test_usage_requires_solicitation_and_its_own_payload(self):

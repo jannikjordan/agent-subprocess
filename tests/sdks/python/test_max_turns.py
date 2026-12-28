@@ -71,7 +71,6 @@ class TurnLimitWireTest(unittest.TestCase):
         inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
         hello = HELLO
         inbound.accept(json.dumps(hello).encode())
-        inbound.select_tool_inventory()
         frame = {"type": "finished", "result": {
             **cutoff(), "tool_inventory": {"native_tools": ["Read"], "mcp_servers": []},
         }}
