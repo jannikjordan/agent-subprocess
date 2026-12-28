@@ -7,7 +7,7 @@ use crate::session::authority::ChildRequests;
 use crate::system::process::ChildInput;
 use serde_json::{Value, json};
 use tokio::io::DuplexStream;
-use tokio::io::{AsyncBufReadExt, BufReader as Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as Lines};
 
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 
@@ -287,46 +287,80 @@ fn cards(received: &mut tokio::sync::mpsc::Receiver<ProviderEvent>) -> usize {
         .count()
 }
 
-/// A marked request counts only once the session is known to be the marked one.
+/// What was written to the CLI, one line for each answer.
+async fn answers(mut connection: Connection<'_>, mut peer: DuplexStream) -> Vec<String> {
+    connection.writer.finish().await.unwrap();
+    let mut written = String::new();
+    peer.read_to_string(&mut written).await.unwrap();
+    written.lines().map(str::to_owned).collect()
+}
+
+fn marked(mut frame: Value, session: &str) -> Value {
+    frame["session_id"] = json!(session);
+    frame
+}
+
+/// The session is not known yet when its mark arrives: it gets no card, and
+/// no turn that is open later.
 #[tokio::test]
-async fn a_marked_request_before_the_session_is_known_waits_for_it() {
-    for (mark, shown) in [(ID, 1), ("another", 0)] {
+async fn a_marked_request_before_the_session_is_known_is_refused_for_good() {
+    // `asked_in_a_turn`: it arrives in a turn that fails before `init`,
+    // or before the first prompt.
+    for (mark, asked_in_a_turn) in [(ID, true), ("another", true), (ID, false)] {
         let settings = chat();
         let store = Store::new(Provider::Claude, None);
         let (events, mut received) = ProviderEvents::for_test();
+        events.set_test_policy("auto_approve");
         events.ledger(|ledger| ledger.verified());
-        let (mut connection, _peer) = open(&settings, &events, &store);
+        let (mut connection, peer) = open(&settings, &events, &store);
         connection.native_id = None;
-        let mut marked = question("ask");
-        marked["session_id"] = json!(mark);
-        connection.receive(marked, false).await.unwrap();
-        assert_eq!(cards(&mut received), 0, "{mark}");
-        // A CLI that waits for this answer before `init` is ended in time.
-        assert!(connection.attest_by.is_some());
+        let mut next = connection.turn.take().unwrap();
+        if asked_in_a_turn {
+            connection.turn = Some(next);
+            connection.receive(marked(question("ask"), mark), false).await.unwrap();
+            let failed = json!({"type":"result", "session_id":ID, "uuid":"failed",
+                "subtype":"error_during_execution", "is_error":true});
+            connection.receive(failed, false).await.unwrap();
+            assert!(connection.turn.is_none());
+            next = open(&settings, &events, &store).0.turn.unwrap();
+        } else {
+            connection.receive(marked(question("ask"), mark), false).await.unwrap();
+        }
+        next.id = 2;
+        events.ledger(|ledger| ledger.turn_opened(2));
+        connection.turn = Some(next);
         connection.receive(init(), false).await.unwrap();
         connection.verification = None;
         events.ledger(|ledger| ledger.verified());
         connection.sweep().await.unwrap();
-        assert_eq!(cards(&mut received), shown, "{mark}");
+        assert_eq!(cards(&mut received), 0, "{mark} {asked_in_a_turn}");
+        let written = answers(connection, peer).await;
+        assert_eq!(written.len(), 1, "{mark} {asked_in_a_turn}: {written:?}");
+        assert!(written[0].contains(r#""behavior":"deny""#), "{written:?}");
     }
 }
 
+/// An unmarked request is shown before `init` as later. A marked frame of its
+/// ID ends it, unless it is a replay.
 #[tokio::test]
-async fn an_unmarked_request_before_init_is_shown_and_outlives_an_older_marked_one() {
-    let settings = chat();
-    let store = Store::new(Provider::Claude, None);
-    let (events, mut received) = ProviderEvents::for_test();
-    events.ledger(|ledger| ledger.verified());
-    let (mut connection, _peer) = open(&settings, &events, &store);
-    connection.native_id = None;
-    let mut marked = question("ask");
-    marked["session_id"] = json!(ID);
-    connection.receive(marked, false).await.unwrap();
-    connection.receive(question("ask"), false).await.unwrap();
-    let ticket = ticket(&mut received);
-    connection.receive(init(), false).await.unwrap();
-    assert_eq!(cards(&mut received), 0, "the older request is not replayed");
-    connection.verification = None;
-    events.ledger(|ledger| ledger.verified());
-    assert!(events.ledger(|ledger| ledger.verdict(ticket, Instant::now())));
+async fn a_marked_frame_before_init_ends_the_open_request_of_its_id() {
+    let cancel = json!({"type":"control_cancel_request", "request_id":"ask"});
+    let mut replay = question("ask");
+    replay["isReplay"] = json!(true);
+    for (frame, ends, denied) in [(question("ask"), true, 1), (cancel, true, 0), (replay, false, 0)] {
+        let settings = chat();
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        events.ledger(|ledger| ledger.verified());
+        let (mut connection, peer) = open(&settings, &events, &store);
+        connection.native_id = None;
+        connection.receive(question("ask"), false).await.unwrap();
+        let ticket = ticket(&mut received);
+        connection.receive(marked(frame.clone(), ID), false).await.unwrap();
+        let open = events.ledger(|ledger| ledger.verdict(ticket, Instant::now()));
+        assert_eq!(open, !ends, "{frame}");
+        assert!(connection.attest_by.is_none(), "nothing waits: {frame}");
+        assert_eq!(cards(&mut received), 0, "{frame}");
+        assert_eq!(answers(connection, peer).await.len(), denied, "{frame}");
+    }
 }

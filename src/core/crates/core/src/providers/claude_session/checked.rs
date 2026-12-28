@@ -109,53 +109,23 @@ impl Connection<'_> {
     /// The checked form of a received frame. A request replaces the earlier one
     /// of its ID here, before anything decides whose it is.
     pub(super) async fn admit(&mut self, frame: Value) -> Result<Option<Checked>> {
-        let control = matches!(
-            frame["type"].as_str(),
-            Some("control_request" | "control_cancel_request")
-        );
-        // Its mark cannot be checked yet: it replaces and grants nothing.
-        if control && self.native_id.is_none() && !frame["session_id"].is_null() {
-            return self.set_aside(frame).map(|()| None);
-        }
         let relayed = self.app.is_some();
         let native = self.native_id.as_deref();
         let Some(mut checked) = Checked::of(frame, native, &self.result_ids, relayed) else {
             return Ok(None);
         };
-        if control {
-            // What counts now is newer than what was set aside under its ID.
-            self.unidentified
-                .retain(|held| held["request_id"] != checked["request_id"]);
-        }
         if checked["type"] == "control_request" {
             let id = codec::id(&checked["request_id"])?.to_owned();
             checked.delivered = self.retire_request(&id).await? == Replacement::Delivered;
             self.drop_held(Some(&id));
             self.sweep().await?;
-        }
-        Ok(Some(checked))
-    }
-
-    /// Keep a frame until the session is known. A CLI that waits for its
-    /// answer before `init` runs into the attestation deadline.
-    fn set_aside(&mut self, frame: Value) -> Result<()> {
-        if self.unidentified.len() >= CONTROL_QUEUE {
-            return Err(codec::invalid().into());
-        }
-        self.attest_by
-            .get_or_insert_with(|| control_deadline(hook_label!("claude-attestation")));
-        self.unidentified.push(frame);
-        Ok(())
-    }
-
-    /// The session is known: what was set aside takes the usual check, in order.
-    pub(super) async fn admit_identified(&mut self, closing: bool) -> Result<()> {
-        if self.native_id.is_some() {
-            for frame in std::mem::take(&mut self.unidentified) {
-                Box::pin(self.receive(frame, closing)).await?;
+            // Its mark cannot be checked yet, and no later turn may get it.
+            if self.native_id.is_none() && !checked["session_id"].is_null() {
+                self.refuse(&checked)?;
+                return Ok(None);
             }
         }
-        Ok(())
+        Ok(Some(checked))
     }
 
     /// Record a result so that it counts once.

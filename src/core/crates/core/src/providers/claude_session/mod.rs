@@ -225,8 +225,6 @@ struct Connection<'a> {
     /// The relay checks of an app-only session.
     app: Option<app_tools::session::App<'a>>,
     deferred: Vec<Value>,
-    /// Requests and withdrawals that name a session which is not known yet.
-    unidentified: Vec<Value>,
     configured_turn: configured::Turn,
     settings: &'a Settings,
     events: &'a Arc<ProviderEvents>,
