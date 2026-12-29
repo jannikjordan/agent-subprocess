@@ -6,7 +6,7 @@ Provider account checks and native sign-in behavior.
 
 | Method | Provider | Host | Minimum CLI | Start event |
 | --- | --- | --- | --- | --- |
-| Code | Claude | Any, not tested with a real code | 2.1.351 | `AuthCodeChallenge` |
+| Code | Claude | macOS, Windows, or Linux with subreaper support; not tested with a real code | 2.1.351 | `AuthCodeChallenge` |
 | Device | Codex | Qualified routes | 0.178.0 | `AuthDeviceChallenge` |
 | GUI | Claude | Qualified Linux, macOS, Windows desktops | 2.1.351 | `AuthGuiStarted` |
 | Terminal | Claude | macOS, Linux with subreaper, Windows console | 2.1.351 | `AuthTerminalStarted` |
