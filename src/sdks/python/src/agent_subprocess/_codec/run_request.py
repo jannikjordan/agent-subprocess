@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import base64
 import os
-import re
 from collections.abc import Mapping
 from typing import Any
 
 from .. import _protocol_tables
-from .._models import (Prompt, ReportSpec, ReportType, RunRequest, RunSettingError,
-                       AppToolsServers, _as_error)
+from .._models import Prompt, ReportSpec, ReportType, RunRequest, AppToolsServers
 from .._protocol_tables import MAX_REPORT_SPEC_BYTES, MAX_SCHEMA_BYTES
 from .errors import WireError, _bad_request
 from .exact_payload import _snapshot_exact_object
@@ -32,17 +30,6 @@ def app_tools_fields(config: Any) -> dict[str, Any]:
     return {**server(config), "native_tools": config.native_tools}
 
 
-def native_tool_selection(value: object) -> tuple[str, ...]:
-    """The tool names a frame can carry: distinct names of the generated table."""
-    if type(value) not in (tuple, list) or any(
-        type(name) is not str or name not in _protocol_tables.NATIVE_TOOL_NAMES for name in value
-    ) or len(set(value)) != len(value):
-        messages = _protocol_tables.NATIVE_TOOL_RULES["messages"]
-        raise RunSettingError("invalid_request", messages["invalid"], "invalid", "native_tools",
-                              messages["invalid_remedy"])
-    return tuple(value)
-
-
 def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
@@ -50,26 +37,19 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     if request.max_used_percent:
         fields["max_used_percent"] = {key: float(value) for key, value in request.max_used_percent.items()}
         fields["on_unavailable"] = request.on_unavailable
-    try:
-        if request.permissions == "app_tools":
-            fields["app_tools"] = app_tools_fields(request.app_tools)
-            if request.system_prompt is not None:
-                fields["system_prompt"] = request.system_prompt
-            return fields
-        tools = native_tool_selection(request.native_tools)
-    except RunSettingError as error:
-        raise _as_error(WireError, error) from None
+    if request.app_tools is not None:
+        fields["app_tools"] = app_tools_fields(request.app_tools)
+    if request.system_prompt is not None:
+        fields["system_prompt"] = request.system_prompt
     if request.max_turns is not None:
         fields["max_turns"] = request.max_turns
-    if tools:
-        fields["native_tools"] = list(tools)
+    if request.native_tools:
+        fields["native_tools"] = list(request.native_tools)
     if request.artifact_dir is not None:
         fields["artifact_dir"] = _path_text(request.artifact_dir, "artifact directory")
-    if request.permissions == "user_cli":
+    if request.workspace_trusted is not False:
         fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
-        if request.approval_policy not in _protocol_tables.APPROVAL_POLICY["values"]:
-            raise WireError("invalid_request", _protocol_tables.APPROVAL_POLICY["invalid"])
         fields.update(approval_policy=request.approval_policy, policy_decision=True)
     if request.approval_timeout_seconds is not None:
         fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
@@ -79,7 +59,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     if request.answer_deltas:
         fields["answer_deltas"] = True
     if request.session != "ephemeral":
-        if request.session != "persistent":
+        if request.session not in _protocol_tables.QUERY_SESSIONS:  # the frame's own constraint
             raise _bad_request("Choose an ephemeral or persistent session.")
         fields["session"] = request.session
     if request.resume_session_id is not None:
@@ -104,10 +84,9 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
     model_fields = _model_fields(request)
     if type(request.model_literal) is not bool:
         raise _bad_request("model_literal must be a boolean.")
-    model = model_fields["model"]
-    if request.provider == "codex" and not request.model_literal and model and re.fullmatch(r"[a-z]+", model):
-        model_fields.pop("model")
-        opt_ins["model_selector"] = {"family": model}
+    # The core alone decides whether the word is a short name.
+    if model_fields["model"] is not None and not request.model_literal:
+        opt_ins["model_literal"] = False
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,

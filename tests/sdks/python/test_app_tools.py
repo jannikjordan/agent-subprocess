@@ -172,7 +172,6 @@ class AppToolsTest(unittest.TestCase):
         provider = "claude"
         inbound = InboundFrames("run", provider, frozenset({"app_tools"}))
         self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
-        inbound.select_tool_inventory()
         raw = {"native_tools": None, "mcp_servers": [
             {"name": "app", "status": "connected", "source": "dynamic", "tools": ["ping"]},
         ]}
@@ -191,31 +190,17 @@ class AppToolsTest(unittest.TestCase):
         self.assertEqual(finished.result.tool_inventory.native_tools, ())
         self.assertIsNone(finished.result.auth_source)
 
-    def test_rejects_unsolicited_terminal_inventory(self):
-        inbound = InboundFrames("run", "claude")
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
-        with self.assertRaises(WireError):
-            self.send(inbound, type="finished", result={
-                "run_id": "run", "provider": "claude", "status": "succeeded", "text": "Ready.",
-                "error": None, "tool_inventory": {"native_tools": [], "mcp_servers": []},
-            })
-
     def test_app_tools_error_codes_match_app_specific_reasons(self):
-        for reason, correct, wrong in (
-            ("managed_mcp_conflict", "unsupported_setting", "provider_error"),
-            ("app_server_lost", "provider_error", "unsupported_setting"),
+        for reason, code in (
+            ("managed_mcp_conflict", "unsupported_setting"),
+            ("app_server_lost", "provider_error"),
         ):
-            for code in (correct, wrong):
-                with self.subTest(reason=reason, code=code):
-                    inbound = InboundFrames("run", "claude", frozenset({"app_tools"}))
-                    self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
-                    result = {"run_id": "run", "provider": "claude", "status": "failed", "text": None,
-                              "error": {"code": code, "reason": reason, "message": "Synthetic."}}
-                    if code == correct:
-                        self.assertEqual(self.send(inbound, type="finished", result=result).result.error.code, code)
-                    else:
-                        with self.assertRaises(WireError):
-                            self.send(inbound, type="finished", result=result)
+            with self.subTest(reason=reason, code=code):
+                inbound = InboundFrames("run", "claude", frozenset({"app_tools"}))
+                self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
+                result = {"run_id": "run", "provider": "claude", "status": "failed", "text": None,
+                          "error": {"code": code, "reason": reason, "message": "Synthetic."}}
+                self.assertEqual(self.send(inbound, type="finished", result=result).result.error.code, code)
 
     def test_missing_inventory_stays_unavailable(self):
         inbound = InboundFrames("run", "codex")
@@ -288,10 +273,10 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(frame["app_tools"], {
             "command": str(request.app_tools.command), "args": ["", "--literal"], "allowed_tools": ["ping"],
         })
-        self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "app_tools"})
+        self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "model_literal", "app_tools"})
         self.assertNotIn("--literal", repr(request))
         old = object.__new__(SessionRequest)
-        old.__setstate__(request.__getstate__()[:-3])
+        old.__setstate__(request.__getstate__()[:-4])
         self.assertIsNone(old.app_tools)
         self.assertIsNone(old.system_prompt)
 

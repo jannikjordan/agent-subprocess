@@ -365,7 +365,7 @@ mod tests {
             (Provider::Claude, 1, br#"{"type":"control_response","response":{"request_id":"other","request_id":"catalog","subtype":"success","response":{"models":[]}}}"#.as_slice()),
         ] {
             let mut probe = CatalogProbe {
-                provider, bytes: 0, request_id: id, catalog: Default::default(), models: None,
+                provider, bytes: 0, request_id: id, catalog: Default::default(), models: None, complete: false,
             };
             assert!(matches!(probe.handle(record), Err(error) if error.code == crate::rules::model_catalog::UNAVAILABLE));
         }
@@ -401,7 +401,7 @@ mod tests {
             let (_cancel, stop) = crate::system::process::stop_channel();
             let models = inventory_models(provider, &argv, directory.path(), &stop,
                 Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
-            let models = json!(models);
+            let models = crate::rules::model_catalog::listing(provider, &models, false);
             assert_eq!(models[0]["id"], expected);
             assert_eq!(models[0]["effort_levels"], json!(["low"]));
             assert!(models[0]["context_window"].is_null());

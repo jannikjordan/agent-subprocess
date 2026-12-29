@@ -75,7 +75,7 @@ pub(super) async fn run_probe(
         } else {
             crate::system::process::check_deadline(deadline).err().unwrap_or_else(probe_failed)
         };
-        cleanup.probe_unsettled(failure);
+        cleanup.probe_unsettled(failure, Vec::new());
     };
     let outcome = run_child_with_settlement(
         invocation, collect, stop, deadline, None, &report,

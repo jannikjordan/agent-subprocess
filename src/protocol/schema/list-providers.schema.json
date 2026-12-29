@@ -18,10 +18,11 @@
     "type": {
       "const": "list_providers"
     },
-    "operation": {"type": "string", "pattern": "^(run|interactive|auth)$"},
+    "operation": {"type": "string", "enum": ["run", "interactive", "auth"]},
     "operation_facts_v1": {"type": "boolean"},
     "windows_install": {"type": "boolean"},
     "include_models": {"type": "boolean"},
+    "model_names": {"type": "boolean", "description": "With include_models: model entries with family, is_latest and is_default instead of model and aliases."},
     "status_answers": {"type": "boolean", "description": "Ask for the default feature status answers in each entry."},
     "include_usage": {
       "type": "boolean"

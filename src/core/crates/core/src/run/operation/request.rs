@@ -60,12 +60,6 @@ pub(super) fn check(request: &RunFrame) -> Result<Checked<'_>> {
     {
         return Err(failure.as_ref().clone().into());
     }
-    if request.model_family.is_some() {
-        return Err(Failure::new(
-            crate::rules::model_catalog::UNAVAILABLE,
-            "Codex family selectors require a configured ephemeral run. Use a literal model ID for restricted runs.",
-        ).into());
-    }
     let platform = check_platform()?;
     if request.max_turns.is_some() {
         crate::rules::turn_limit::check(&Shape::from(request), platform)?;

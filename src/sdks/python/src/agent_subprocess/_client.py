@@ -32,7 +32,9 @@ from ._models import (
     EventKind, Prompt, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunSettingError, RunUsage,
     SessionRequest, TaskReport,
 )
-from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
+from ._session_api import (
+    AssistantSession, _ReceiptDispatcher, offer_session_event, refuse_manual_reply, reply_members,
+)
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
 from ._codec.session import encode_command, offered_decision
 from ._session_queue import CreditedSessionQueue
@@ -44,8 +46,6 @@ from ._codec.errors import WireError
 from ._codec.outbound import _deadline
 from ._codec.results import Finished
 
-_BUFFERED_EVENTS = 128
-_BUFFERED_USAGE_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
 
 
@@ -94,7 +94,7 @@ class Session:
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
-            maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
+            maxsize=_protocol_tables.BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
         )
         self._usage_events: deque[RunEvent] = deque()
         self._available = asyncio.Event()
@@ -157,8 +157,7 @@ class Session:
     async def reply(self, request_id: str, decision: str, message: str | None = None,
                     answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
         """Reply to a pending configured run approval and await its receipt."""
-        if self._policy is not None:
-            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
+        refuse_manual_reply(self._policy)
         return replace(await self._reply(request_id, decision, message, answers, next_mode), tags=self._tags)
 
     async def _reply(self, request_id, decision, message=None, answers=None, next_mode=None):
@@ -167,7 +166,7 @@ class Session:
         command_id = uuid.uuid4().hex
         try:
             frame = encode_command("approval_reply", command_id, request_id=request_id, decision=decision,
-                **{key: value for key, value in {"message": message, "answers": answers if not isinstance(answers, Mapping) else dict(answers), "next_mode": next_mode}.items() if value is not None})
+                                   **reply_members(message, answers, next_mode))
         except WireError as error:
             raise SessionError(SessionFailure(error.code, error.message)) from None
         assert self._receipts is not None
@@ -307,7 +306,7 @@ class Session:
         required: bool = False,
     ) -> None:
         """Queue presentation and usage with independent bounds and one sequence."""
-        if kind != "usage" and not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
+        if kind != "usage" and not required and (self._overflow or self._ordinary >= _protocol_tables.BUFFERED_EVENTS):
             self._overflow = True
             return
         self._sequence += 1
@@ -316,7 +315,7 @@ class Session:
             report, usage_summary, tool_inventory=tool_inventory, app_tool=app_tool,
         )
         if kind == "usage":
-            if len(self._usage_events) == _BUFFERED_USAGE_EVENTS:
+            if len(self._usage_events) == _protocol_tables.BUFFERED_USAGE_EVENTS:
                 self._usage_events.pop()
             self._usage_events.append(event)
         else:
@@ -376,7 +375,7 @@ class Client:
         operation: Literal["run", "interactive", "auth"] | None = None, include_models: bool = False,
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
-        if operation is not None and operation not in ("run", "interactive", "auth"):
+        if operation is not None and operation not in tuple(_protocol_tables.INVENTORY_OPERATIONS):
             raise ValueError("operation must be run, interactive or auth.")
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")

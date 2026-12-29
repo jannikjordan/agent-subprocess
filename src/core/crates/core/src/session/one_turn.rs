@@ -353,6 +353,12 @@ pub(crate) struct FamilySelection {
     pub(crate) resolved: Arc<std::sync::OnceLock<String>>,
 }
 
+impl FamilySelection {
+    pub(crate) fn new(name: String) -> Self {
+        Self { name, resolved: Arc::default() }
+    }
+}
+
 /// A scripted fixture path keeps the scripted adapter; an empty path selects the
 /// Claude configured adapter. Codex always uses its configured App Server adapter.
 #[cfg(test)]
@@ -741,9 +747,7 @@ pub(crate) async fn run(
         let screen = Arc::new(screen);
         #[cfg(test)]
         let _ = crate::run_test_hooks::SCREENED.try_with(|probe| *probe.screen.borrow_mut() = Arc::downgrade(&screen));
-        state.family = request.model_family.clone().map(|name| FamilySelection {
-            name, resolved: Arc::new(std::sync::OnceLock::new()),
-        });
+        state.family = request.model_family.clone().map(FamilySelection::new);
         state.answer_deltas = request.answer_deltas;
         state.collect_usage = request.run_usage;
         state.inventory_events = request.inventory_events;

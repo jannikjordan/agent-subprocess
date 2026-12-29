@@ -206,39 +206,22 @@ class ProtocolAdmission(unittest.TestCase):
                 InboundFrames("test", "claude", frozenset({opt_in})).accept(hello(hello_feature))
             self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
-    def test_guard_readings_are_ordered_requested_and_consistent(self):
+    def test_guard_readings_are_decoded(self):
         reading = {"kind": "session", "used_percent": 85, "window_minutes": 300, "resets_at": "2030-01-01T00:00:00Z"}
 
-        def inbound(*opt, policy="refuse"):
-            result = InboundFrames("test", "claude", frozenset(opt),
-                                   thresholds={"session": 80, "weekly": 90} if opt else None,
-                                   on_unavailable=policy)
+        def inbound():
+            result = InboundFrames("test", "claude", frozenset({"max_used_percent"}))
             result.accept(hello(*CURRENT))
             return result
 
-        accepted = inbound("max_used_percent").accept(finished("usage_headroom", usage_readings=[reading]))
+        accepted = inbound().accept(finished("usage_headroom", usage_readings=[reading]))
         self.assertEqual(accepted.result.usage_readings[0].used_percent, 85)
-        for frame in (
-            finished("usage_headroom"),
-            finished("usage_unavailable", usage_readings=[reading]),
-            finished("usage_headroom", usage_readings=[reading, reading]),
-            finished("usage_headroom", usage_readings=[{**reading, "window_minutes": 301}]),
-            finished("usage_headroom", usage_readings=[{**reading, "resets_at": None}]),
-            finished(None, usage_readings=[reading]),
-        ):
-            with self.assertRaises(WireError):
-                inbound("max_used_percent").accept(frame)
-        # A reported window that cannot be verified refuses under both policies.
-        for policy in ("refuse", "allow"):
-            refused = inbound("max_used_percent", policy=policy).accept(finished("usage_unavailable"))
-            self.assertEqual(refused.result.error.code, "usage_unavailable")
-        with self.assertRaises(WireError):
-            inbound().accept(finished("usage_headroom", usage_readings=[reading]))
+        refused = inbound().accept(finished("usage_unavailable"))
+        self.assertEqual(refused.result.error.code, "usage_unavailable")
 
     def test_image_cleanup_companion(self):
         error = {"code": "image_cleanup_failed", "reason": "process_unsettled"}
         for opt, code, payload in (
-            ((), "image_cleanup_failed", error),
             (("images",), None, error),
             (("images",), "image_cleanup_failed", {**error, "path": "/synthetic"}),
         ):

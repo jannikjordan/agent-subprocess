@@ -32,6 +32,20 @@ _CLOSING = SessionFailure("session_closing", "The session is closing or has clos
 _Outcome = CommandResult | SessionFailure
 
 
+def refuse_manual_reply(policy: str | None) -> None:
+    """A policy answers the approvals of its run or chat alone."""
+    if policy is not None:
+        raise SessionError(SessionFailure(
+            "invalid_request", "Manual replies are unavailable while approval_policy is active."))
+
+
+def reply_members(message: str | None, answers: Mapping[str, str] | None, next_mode: str | None) -> dict:
+    """The optional members of an approval reply that the caller gave."""
+    members = {"message": message, "answers": dict(answers) if isinstance(answers, Mapping) else answers,
+               "next_mode": next_mode}
+    return {key: value for key, value in members.items() if value is not None}
+
+
 class _ReceiptDispatcher:
     """Register bounded commands and serialize writes independently of receipts."""
 
@@ -238,15 +252,9 @@ class AssistantSession:
         answers: Mapping[str, str] | None = None, next_mode: str | None = None,
     ) -> CommandResult:
         """Reply to the core-issued ID of a pending human approval."""
-        if self._policy is not None:
-            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
-        return await self._command("approval_reply", request_id=request_id, decision=decision, **{
-            key: value for key, value in {
-                "message": message,
-                "answers": answers if not isinstance(answers, Mapping) else dict(answers),
-                "next_mode": next_mode,
-            }.items() if value is not None
-        })
+        refuse_manual_reply(self._policy)
+        return await self._command("approval_reply", request_id=request_id, decision=decision,
+                                   **reply_members(message, answers, next_mode))
 
     async def interrupt(self) -> CommandResult:
         """Request interruption and await the core's acknowledgement."""

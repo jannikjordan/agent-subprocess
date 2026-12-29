@@ -44,6 +44,10 @@ mod wire;
 #[path = "../tests/common/child_test.rs"]
 mod child_test;
 #[cfg(test)]
+#[path = "../tests/conformance/consistency.rs"]
+mod consistency;
+
+#[cfg(test)]
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
 #[cfg(test)]

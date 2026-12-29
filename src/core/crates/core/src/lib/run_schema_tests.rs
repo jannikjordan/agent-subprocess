@@ -214,6 +214,47 @@ fn route(provider: Provider, permission: Permission, retention: Retention) -> Ru
     }
 }
 
+/// The members of a built request that its final frame is judged by.
+fn asked(request: &RunFrame) -> Value {
+    let guard = request.usage_guard.as_ref();
+    let thresholds = guard.map(|guard| {
+        let set = [("session", crate::account::auth::LimitKind::Session), ("weekly", crate::account::auth::LimitKind::Weekly)]
+            .into_iter()
+            .filter_map(|(name, kind)| Some((name.to_owned(), json!(guard.threshold(kind)?))));
+        Value::Object(set.collect())
+    });
+    let app_tools = request.app_tools.as_ref().map(|config| {
+        if config.named() { json!({"servers": {}}) } else { json!({}) }
+    });
+    let members = [
+        ("permissions", Some(json!(request.permissions))),
+        ("workspace_trusted", request.workspace_trusted.then(|| json!(true))),
+        ("model_selector", request.model_family.as_ref().map(|family| json!({"family": family}))),
+        ("session", request.persistent.then(|| json!("persistent"))),
+        ("resume_session_id", request.resume_session_id.as_ref().map(|id| json!(id))),
+        ("output_schema", request.output_schema.as_ref().map(|_| json!({}))),
+        ("reports", request.reports.as_ref().map(|_| json!({}))),
+        ("answer_deltas", request.answer_deltas.then(|| json!(true))),
+        ("run_usage", request.run_usage.then(|| json!(true))),
+        ("max_turns", request.max_turns.map(|turns| json!(turns))),
+        ("max_used_percent", thresholds),
+        ("on_unavailable", guard.filter(|guard| guard.allows_unavailable()).map(|_| json!("allow"))),
+        ("images", (!request.images.is_empty()).then(|| json!([]))),
+        ("tool_inventory", request.inventory_events.then(|| json!(true))),
+        ("app_tools", app_tools),
+        ("native_tools", request.native_web_search.then(|| json!(["web_search"]))),
+        ("artifact_dir", request.artifact_dir.as_ref().map(|dir| json!(dir))),
+    ];
+    let set = members.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?)));
+    Value::Object(set.collect())
+}
+
+/// Fail when a final frame does not fit the request it answers.
+fn judge(frame: &Value, asked: &Value, provider: &str) {
+    let opted = crate::consistency::opt_ins(asked);
+    crate::consistency::check_run_frame(frame, asked, &opted, provider).unwrap();
+}
+
 async fn drive<C: Future<Output = ()>>(
     request: RunFrame,
     routes: Vec<RunRoute>,
@@ -222,6 +263,7 @@ async fn drive<C: Future<Output = ()>>(
     process::start_test_spawner();
     let writer = Writer::new();
     let (opened, open) = oneshot::channel();
+    let (asked, provider) = (asked(&request), request.provider.name());
     let serve = super::serve(|_, sender: mpsc::Sender<Inbound>, _, _| {
         sender.try_send(Inbound::Run(request)).expect("send run");
         assert!(opened.send(sender).is_ok());
@@ -235,10 +277,9 @@ async fn drive<C: Future<Output = ()>>(
     .await
     .expect("run or control did not finish");
     assert_eq!(code, 0);
-    writer
-        .take_finished_for_test()
-        .expect("expected terminal frame")["result"]
-        .clone()
+    let frame = writer.take_finished_for_test().expect("expected terminal frame");
+    judge(&frame, &asked, provider);
+    frame["result"].clone()
 }
 
 fn only_route(provider: Provider) -> Vec<RunRoute> {
@@ -1608,8 +1649,10 @@ async fn image_run_keeps_the_run_deadline_when_validation_is_interrupted() {
     assert!(!fake.observations().iter().any(|row| row["kind"] == "session"));
 }
 
+/// `asked` holds the members of the request that its early result must fit.
 async fn result_during_cleanup(
     request: RunFrame,
+    asked: Value,
     label: &'static str,
     pending_spawn: bool,
 ) -> Value {
@@ -1647,6 +1690,8 @@ async fn result_during_cleanup(
     }).await.expect("the terminal frame must arrive while cleanup still owns the child");
     assert_eq!(code, 0);
     assert!(writer.take_finished_for_test().is_none());
+    let frame = json!({"type": "finished", "result": result});
+    judge(&frame, &asked, result["provider"].as_str().unwrap());
     result
 }
 
@@ -1671,7 +1716,7 @@ async fn delayed_image_cleanup_preserves_validation_and_native_errors() {
             helper_success()
         };
         let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper),
-            TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, label, false))).await;
+            TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, json!({"images": []}), label, false))).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
     }
@@ -1682,7 +1727,7 @@ async fn guarded_account_probe_reports_unsettled_before_releasing_ownership() {
     let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
     let mut request = fake.request(None, Permission::PromptOnly);
     request.usage_guard = crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-    let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
+    let result = with_guard_route(result_during_cleanup(request, json!({"max_used_percent": {"session": 80}}), "account", false)).await;
     assert_eq!(result["error"]["code"], "usage_probe_failed", "{result}");
     assert!(result.get("image_cleanup_error").is_none());
     assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
@@ -1708,7 +1753,7 @@ async fn guarded_account_probe_preserves_diagnosis_during_delayed_cleanup() {
         let mut request = fake.request(None, Permission::PromptOnly);
         request.usage_guard =
             crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-        let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
+        let result = with_guard_route(result_during_cleanup(request, json!({"max_used_percent": {"session": 80}}), "account", false)).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
     }
@@ -1722,7 +1767,7 @@ async fn image_run_reports_stalled_spawn_before_receiving_the_handle() {
     let root = fake.root.path();
     let helper = validator_fixture(root, vec![json!({"touch":"helper-ready"}), json!({"sleep_ms":10000})]);
     let result = TEST_VALIDATOR_ARGV.scope(helper, TEST_IMAGE_ROUTE.scope((),
-        result_during_cleanup(request, "image-validator", true))).await;
+        result_during_cleanup(request, json!({"images": []}), "image-validator", true))).await;
     assert_eq!(result["error"]["code"], "cancelled", "{result}");
     assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
 }
@@ -2021,6 +2066,23 @@ async fn guarded_claude_run_follows_its_own_usage_record() {
         assert_eq!(session["env"]["DO_NOT_TRACK"], "1", "{name}");
         assert_eq!(session["env"]["DISABLE_TELEMETRY"], "1", "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_guard_refusal_keeps_its_readings_when_cleanup_is_late() {
+    let (fake, mut request) = guarded_claude(|_| ());
+    request.usage_guard = guard(r#"{"weekly":39}"#, "refuse");
+    write_claude_state(&fake, |_| ());
+    let mut env = crate::providers::child_environment();
+    env.retain(|(key, _)| key != "HOME" && key != "USERPROFILE");
+    for name in ["HOME", "USERPROFILE"] {
+        env.push((name.into(), fake.root.path().into()));
+    }
+    let result = process::CHILD_ENVIRONMENT
+        .scope(env, with_guard_route(result_during_cleanup(request, json!({"max_used_percent": {"weekly": 39}}), "run", false)))
+        .await;
+    assert_eq!(result["error"]["code"], "usage_headroom", "{result}");
+    assert_eq!(result["usage_readings"][0]["used_percent"], 40.0, "{result}");
 }
 
 #[tokio::test]

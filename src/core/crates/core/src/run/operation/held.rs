@@ -40,11 +40,15 @@ trait HeldPrompt: Send {
         true
     }
 
-    fn unsettled(&self, run: Run<'_>, decoder: &Decoder, primary: Option<&Failure>, exit: Option<&Exit>) {
+    fn unsettled(
+        &self, run: Run<'_>, decoder: &Decoder, primary: Option<&Failure>, exit: Option<&Exit>,
+        readings: &Readings,
+    ) {
         if self.image_cleanup() {
             let expired = primary.and_then(|failure| self.limited(failure.code, decoder, run.stop));
             let classified = exit.and_then(|exit| image_run_result(decoder, self.released(), exit).err());
-            run.cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()));
+            let readings = readings.lock().unwrap().clone();
+            run.cleanup.image_unsettled(expired.as_ref().or(primary).or(classified.as_ref()), readings);
         }
     }
 }
@@ -120,9 +124,10 @@ impl HeldPrompt for claude_session::guarded::GuardedTurn {
         Self::expire(self)
     }
 
-    fn unsettled(&self, run: Run<'_>, _: &Decoder, primary: Option<&Failure>, _: Option<&Exit>) {
+    fn unsettled(&self, run: Run<'_>, _: &Decoder, primary: Option<&Failure>, _: Option<&Exit>, readings: &Readings) {
         if !self.released() {
-            run.cleanup.probe_unsettled(primary.cloned().unwrap_or_else(probe_failed));
+            let readings = readings.lock().unwrap().clone();
+            run.cleanup.probe_unsettled(primary.cloned().unwrap_or_else(probe_failed), readings);
         }
     }
 }
@@ -135,6 +140,7 @@ async fn run_held<H: HeldPrompt>(
     (argv, cwd): (&[OsString], &Path),
     state: &mut RunState<'_>,
     on_started: Option<&mut dyn FnMut()>,
+    readings: &Readings,
     mut record: impl FnMut(&mut H, &[u8], &mut RunState<'_>) -> std::result::Result<Reply, Failure>,
 ) -> Result<Exit> {
     let Run { stop, deadline, .. } = run;
@@ -154,7 +160,7 @@ async fn run_held<H: HeldPrompt>(
     };
     let settle = |primary: Option<&Failure>, exit: Option<&Exit>| {
         let turn = turn.lock().unwrap();
-        turn.0.unsettled(run, &turn.1.decoder, primary, exit);
+        turn.0.unsettled(run, &turn.1.decoder, primary, exit, readings);
     };
     let (hold, held_stop) = crate::system::process::stop_channel();
     let child = Box::pin(crate::system::process::run_child_with_settlement(
@@ -192,7 +198,7 @@ async fn run_image_turn<H: HeldPrompt>(
 ) -> (H, Result<Exit>) {
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let exit = run_held(run, &mut held, command, state, Some(&mut started), record).await;
+    let exit = run_held(run, &mut held, command, state, Some(&mut started), readings, record).await;
     state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
     let exit = exit.map_err(|error| {
         error.code().and_then(|code| held.limited(code, &state.decoder, run.stop)).map_or(error, Into::into)
@@ -224,10 +230,11 @@ pub(super) async fn send_images(
             let held = codex_app_server::images::held_turn(
                 plan.ok_or_else(image_input::unsupported)?,
                 (settings.model, settings.effort), prompt, &request.images, media,
-            );
+            ).naming(request.model_family.as_deref());
             let (held, exit) = run_image_turn(run, held, (&command, probe), &readings, state, |held, line, state| {
                 held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
             }).await;
+            state.resolved_model = held.resolved_model().map(str::to_owned);
             (held.released(), exit)
         }
     };
@@ -247,6 +254,7 @@ pub(super) async fn send_generation(
     let (mut held, exit) = run_image_turn(run, held, (&command, probe), &readings, state, |held, line, state| {
         held.record(line, stop, deadline, admit.clone(), |update| state.codex_turn(update))
     }).await;
+    state.resolved_model = held.resolved_model().map(str::to_owned);
     // Whatever fails from here on also removes the staged images.
     let staging = held.route.take_staging();
     let checked = async {
@@ -281,7 +289,7 @@ pub(super) async fn send_own_usage(
     let mut held = claude_session::guarded::GuardedTurn::new(policy, &run.request.prompt);
     let env = claude_session::guarded::environment(restricted_environment());
     let writer = state.writer.clone();
-    let turn = run_held(run, &mut held, (&command, cwd), state, None, |held, line, state| {
+    let turn = run_held(run, &mut held, (&command, cwd), state, None, &readings, |held, line, state| {
         let writer = writer.clone();
         held.record(
             line,

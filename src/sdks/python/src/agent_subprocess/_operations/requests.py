@@ -88,7 +88,6 @@ class RunOperation:
     def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
         return InboundFrames(
             self.run_id, self.request.provider, opt_ins, self.request.reports,
-            thresholds=self.request.max_used_percent, on_unavailable=self.request.on_unavailable,
         )
 
     def failure(self, error: RunError) -> Finished:
@@ -186,10 +185,7 @@ class InventoryOperation:
                                      status_answers=True)
 
     def inbound(self) -> InboundFrames:
-        features = {"auth"} if self.operation == "auth" else set()
-        if self.include_models:
-            features.add("model_catalog")
-        return InboundFrames(opt_ins=frozenset(features))
+        return InboundFrames()
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"

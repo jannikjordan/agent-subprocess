@@ -34,6 +34,7 @@ pub struct ProviderInfo {
     pub(super) usage_status: &'static str,
     pub(super) models: Option<Vec<crate::rules::model_catalog::Model>>,
     pub(super) model_catalog_error: Option<Failure>,
+    pub(super) model_names: bool,
     pub(super) model_aliases: bool,
     pub(crate) error: Option<Failure>,
 }
@@ -57,7 +58,7 @@ impl ProviderInfo {
         }
         let mut features = self.features.clone();
         if let Some(models) = &self.models {
-            entry["models"] = json!(models);
+            entry["models"] = crate::rules::model_catalog::listing(self.provider, models, self.model_names);
             features.push(crate::rules::model_catalog::FEATURE);
         }
         if let Some(error) = &self.model_catalog_error {
@@ -144,6 +145,7 @@ async fn provider_info_with_models(
         limits: Vec::new(),
         models: None,
         model_catalog_error: None,
+        model_names: false,
         model_aliases: false,
         usage_status: if include_usage {
             "unavailable"
@@ -276,7 +278,11 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
             deadline
         ),
     );
-    vec![codex, claude]
+    let mut entries = vec![codex, claude];
+    for entry in &mut entries {
+        entry.model_names = request.model_names;
+    }
+    entries
 }
 
 /// The probes ran before `failure`, so their success no longer holds. Every

@@ -35,7 +35,9 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `app_tools` | `permissions: "app_tools"` | App tool events | [App tools](app-tools.md) |
 | `auth_source` | No request option | Optional `auth_source` | [Inventory](inventory.md#provider-inventory) |
 | `model_catalog` | `include_models: true` | Models or catalog error | [Inventory](inventory.md) |
+| `model_names` | `model_names: true` on `list_providers` | Model entries with `family`, `is_latest`, `is_default` | [Inventory](inventory.md#model-catalog-extensions) |
 | `codex_model_aliases` | `model_selector`, `model_literal` | `resolved_model`, model errors | [Inventory](inventory.md) |
+| `chat_model_names` | `model_literal` on `open_session` | Model reasons on session errors | [Sessions](sessions.md) |
 | `settings_check` | `check` | `checked` | [Settings check](run.md#settings-check) |
 | `feature_status` | `feature_status` | `status` | [Status questions](run.md#status-questions) |
 | `policy_decision` | `policy_decision: true` | `policy_decision` on approval events | [Approvals](approvals.md#approval-policy) |
@@ -58,7 +60,8 @@ Check wire compatibility and gate opt-in fields on the core feature list.
   - The core lists the request features it implements on the wire in `hello.features`.
   - The SDK sends an opt-in request field only if `hello.features` lists its feature. The core sends opt-in values only when the request carried its field.
 
-- An SDK treats an unsolicited opt-in value as a frame error.
+- That is the core's guarantee, held by its conformance tests. SDKs pass frames on
+  and check their shape, run and order.
 - The core always sends `hello.features`.
 - Inventory `features` needs no request opt-in.
 - The core omits inventory `features` when the entry has no verified features.

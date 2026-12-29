@@ -61,17 +61,19 @@ def encode_open_session(
         "cwd": _working_directory(request.cwd),
         "permissions": request.permissions,
     }
-    app_only = request.permissions == "app_tools"
-    if app_only:
+    if request.app_tools is None:  # a chat with app tools carries no trust and no mode
+        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
+    else:
         servers = app_tools_fields(request.app_tools)
         del servers["native_tools"]  # a chat offers app tools only
         frame["app_tools"] = servers
-        if request.system_prompt is not None:
-            frame["system_prompt"] = request.system_prompt
-    else:
-        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
+    if request.system_prompt is not None:
+        frame["system_prompt"] = request.system_prompt
     if request.approval_policy is not None:
         frame["policy_decision"] = True  # every card then names the answer
+    # The core alone decides whether the word is a short name.
+    if request.model is not None and not request.model_literal:
+        frame["model_literal"] = False
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,

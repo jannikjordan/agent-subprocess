@@ -64,7 +64,7 @@
     "app_multi_server": "Named app servers require permissions=\"app_tools\".",
     "app_system_prompt": "A system prompt requires permissions=\"app_tools\".",
     "turn_upgrade": "Upgrade the SDK and bundled core together or omit max_turns.",
-    "alias_route": "Codex family selectors require a compatible configured ephemeral run.",
+    "alias_route": "Codex family selectors require a compatible Codex run or chat.",
     "usage_combination": "Run usage evidence covers default options for the selected profile and retention.",
     "workspace_read_os": "workspace_read requires a verified macOS worker. Use permissions=\"prompt_only\".",
     "chat_feature": "This feature is unavailable for run. Use operation=\"interactive\" for chat features.",
@@ -82,7 +82,7 @@
     "native_pending": "Requestable. Live verification is pending.",
     "model_upgrade": "Upgrade the SDK and bundled core together.",
     "model_include": "Request run inventory with include_models=True.",
-    "alias_shape": "Codex family selectors require a configured ephemeral run.",
+    "alias_shape": "Codex family selectors are for Codex, and a configured run has to be ephemeral.",
     "alias_inventory": "Request run inventory for a compatible configured Codex CLI.",
     "image_windows": "Windows trigger delivery has no verified quota deadline bound.",
     "image_upgrade": "Upgrade the SDK and bundled core together for {name}.",
@@ -172,6 +172,7 @@
     },
     "on_unavailable": {"enum": ["refuse", "allow"], "default": "refuse"},
     "images": {
+      "x-decoded-bytes": 1048576, "x-aggregate-encoded-bytes": 1572864,
       "description": "Ordered image_input opt-in. Canonical padded base64, at most 1 MiB decoded per image. The runtime checks the 1.5 MiB aggregate encoded limit.",
       "type": "array", "minItems": 1, "maxItems": 4,
       "items": {
@@ -193,7 +194,7 @@
     "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
     "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Exact integral JSON number within the wire range and shared exact decimal limits. The core checks the 64-byte number token limit before decoding. Requires max_turns in hello and a qualified native route."},
     "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
-    "model_literal": {"type": "boolean", "description": "With a provider model in `model`: the core reads a lower-case Codex word as a model family unless this is true. Older SDKs omit it and send model_selector."},
+    "model_literal": {"type": "boolean", "description": "With a provider model in `model`: the core reads a lower-case Codex word as a model family unless this is true. Absent means true. Older SDKs omit it and send model_selector."},
     "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
     "artifact_dir": {
       "description": "Caller-owned destination for published images. Requires image_generation in native_tools.",

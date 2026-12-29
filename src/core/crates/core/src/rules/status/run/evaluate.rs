@@ -1,8 +1,7 @@
 //! Whether a selection of features is open: the selection rules `check` uses,
 //! then what the worker and candidate reported.
 
-use super::{Ask, RunFacts, chat};
-use crate::providers::Provider;
+use super::{Ask, RunFacts, chat, model};
 use crate::rules::evidence::{self, RunOptIn};
 use crate::rules::run_rules::{self, table};
 use crate::rules::shape::Shape;
@@ -32,7 +31,7 @@ pub(super) struct Selected<'a> {
 }
 
 impl<'a> Selected<'a> {
-    fn new(ask: &'a Ask, names: &'a [&'a str]) -> Self {
+    pub(super) fn new(ask: &'a Ask, names: &'a [&'a str]) -> Self {
         let has = |name: &str| names.contains(&name);
         let (profile, keep) = ask.route_of(names);
         Self {
@@ -126,14 +125,16 @@ fn turn_limit(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
 
 fn model_families(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
     let name = crate::rules::model_catalog::ALIASES;
-    if !selected.has(name)
-        || !ask.query.chat
-            && ask.facts.provider == Provider::Codex
-            && selected.profile == "user_cli"
-            && selected.keep == "ephemeral"
-            && ask.facts.has_core(name)
-            && ask.facts.features.iter().any(|feature| feature == name)
-    {
+    let open = || {
+        model::alias_shape(ask, selected)
+            && if ask.query.chat {
+                ask.facts.has_core(crate::rules::model_catalog::CHAT_NAMES)
+            } else {
+                ask.facts.has_core(name)
+                    && ask.facts.features.iter().any(|feature| feature == name)
+            }
+    };
+    if !selected.has(name) || open() {
         return Ok(());
     }
     Err(closed("model_catalog_unavailable", table::STATUS_ALIAS_ROUTE))
@@ -204,13 +205,18 @@ fn profile(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
             return Err(unsupported(table::CONFIGURED_UNAVAILABLE));
         }
     }
-    if selected.profile == "workspace_read" && ask.platform.name() != "darwin" {
-        return Err(unsupported(table::STATUS_WORKSPACE_READ_OS));
-    }
+    workspace_read_os(ask, selected.profile)?;
     if selected.profile != "user_cli"
         && (selected.any(&INTERACTIVE_FEATURES) || selected.any(&POLICIES))
     {
         return Err(unsupported(table::STATUS_CHAT_FEATURE));
+    }
+    Ok(())
+}
+
+pub(super) fn workspace_read_os(ask: &Ask, profile: &str) -> Result<(), Closed> {
+    if profile == "workspace_read" && ask.platform.name() != "darwin" {
+        return Err(unsupported(table::STATUS_WORKSPACE_READ_OS));
     }
     Ok(())
 }

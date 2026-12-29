@@ -231,29 +231,28 @@ fn later(outcome: &[Value]) -> String {
 /// A rule that `check` loses moves a case into a kind and changes its count.
 const LEFT: &[(&str, [usize; 3])] = &[
     ("built by the SDK", [136, 120, 120]),
-    ("starts a CLI", [457, 419, 419]),
+    ("starts a CLI", [469, 429, 429]),
     ("A session ID must be a lowercase UUID.", [4, 4, 4]),
     ("An image is malformed or outside the supported media limits.", [9, 12, 12]),
-    ("Choose an existing working directory.", [32, 32, 32]),
+    ("Choose an existing working directory.", [34, 34, 34]),
     ("Claude user configuration discovery is ambiguous.", [7, 7, 7]),
-    ("Codex family selectors require a configured ephemeral run.", [20, 20, 20]),
     ("Codex user configuration discovery is ambiguous.", [7, 7, 7]),
     ("Image input has no live-qualified route for this request.", [6, 6, 0]),
     ("Model or effort is not a valid identifier.", [55, 55, 55]),
-    ("Resuming a session needs a persistent session.", [30, 22, 22]),
+    ("Resuming a session needs a persistent session.", [32, 24, 24]),
     ("Supply a nonempty prompt within the 1 MiB limit without NUL characters.", [2, 2, 2]),
     ("The SDK sent an invalid protocol frame.", [7, 7, 7]),
-    ("The output schema is outside the supported subset.", [24, 24, 24]),
+    ("The output schema is outside the supported subset.", [25, 25, 25]),
     ("The prompt exceeds the 1 MiB limit.", [4, 4, 4]),
     ("The request frame is invalid.", [14, 14, 14]),
-    ("The task report specification is invalid.", [11, 4, 4]),
+    ("The task report specification is invalid.", [12, 5, 5]),
     ("The terminal outcome does not match the command barrier.", [6, 6, 6]),
-    ("Unknown permission profile.", [38, 38, 38]),
-    ("Workspace-only reads are supported on macOS.", [0, 38, 38]),
+    ("Unknown permission profile.", [40, 40, 40]),
+    ("Workspace-only reads are supported on macOS.", [0, 40, 40]),
 ];
 
 /// The accepted runs recorded beside the grid, on macOS, Linux, Windows.
-const ACCEPTED: [usize; 3] = [214, 212, 212];
+const ACCEPTED: [usize; 3] = [216, 214, 214];
 
 struct Tally {
     system: String,

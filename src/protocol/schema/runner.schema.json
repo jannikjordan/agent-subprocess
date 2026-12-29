@@ -22,9 +22,33 @@
     "event_window_bytes",
     "receipt_bytes",
     "receipt_frames",
-    "title_permits"
+    "title_permits",
+    "buffered_events",
+    "buffered_usage_events",
+    "watchdog_seconds",
+    "session_handshake_seconds"
   ],
   "properties": {
+    "buffered_events": {
+      "description": "Ordinary events an SDK holds for a run's consumer.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "buffered_usage_events": {
+      "description": "Usage events an SDK holds for a run's consumer.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "watchdog_seconds": {
+      "description": "How long an SDK waits for a core that was told to end.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "session_handshake_seconds": {
+      "description": "How long an SDK waits for a session's handshake.",
+      "type": "integer",
+      "minimum": 1
+    },
     "$schema": {
       "type": "string"
     },

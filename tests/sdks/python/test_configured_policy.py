@@ -224,6 +224,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                     session = self.session(provider, choice, True)
                     transport = session._transport
                     decoder = InboundFrames(RUN, provider, frozenset({'workspace_trusted'}))
+                    decoder.use_control_lane()
                     decoder.accept(json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.18.0',
                                                'features': list(CURRENT)}).encode())
                     data = card('tool' if provider == 'claude' else 'command', policy_decision='allow_forever')

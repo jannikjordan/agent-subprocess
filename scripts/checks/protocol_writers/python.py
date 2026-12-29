@@ -21,7 +21,6 @@ def sdk_lines(load) -> list[str]:
     """Tables only the SDK's codec reads."""
     common = load("common")
     lines = [f"MAX_{name.upper()} = {value}" for name, value in common["x-limits"].items()]
-    lines += [f"OPT_IN_{name.upper()} = {value!r}" for name, value in common["x-opt-in"].items()]
     lines.append(f"PROTOCOL_VERSION = {load('hello')['properties']['protocol']['const']}")
     definitions = common["$defs"]
     for name, path in (("WIRE_ID_PATTERN", "wire_id"), ("IDENTIFIER_PATTERN", "open_identifier")):
@@ -33,6 +32,10 @@ def sdk_lines(load) -> list[str]:
     lines.append(f"QUERY_OPERATIONS = {tuple(query['properties']['operation']['enum'])!r}")
     lines.append(f"QUERY_SESSIONS = {tuple(v for v in query['properties']['session']['enum'] if v is not None)!r}")
     lines.append(f"MAX_COUNT = {load('common')['$defs']['usage_count']['maximum']}")
+    images = load("run")["properties"]["images"]
+    for name, key in (("MAX_IMAGE_BYTES", "x-decoded-bytes"), ("MAX_IMAGE_COUNT", "maxItems"),
+                      ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
+        lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
     return lines
 
@@ -73,13 +76,10 @@ def render(data: dict, model) -> str:
     lines.append(f"NATIVE_TOOL_RULES = {feature_tables.native_tool_rules(model.load)!r}")
     lines.append(f"APP_SERVER_RESERVED_NAMES = {model.app_server_reserved_names()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(model.load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
-    app_reasons = model.load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
-    app_codes = {
-        reason: branch["properties"]["code"]["const"]
-        for branch in app_reasons for reason in branch["properties"]["reason"]["enum"]
-        if reason != "workspace_untrusted"
-    }
-    lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
+    common = model.load("common")
+    lines.append("# Sign-in reasons of an inventory entry that are public error codes.")
+    lines.append(f"PUBLIC_AUTH_REASONS = {tuple(common['x-public-auth-reasons'])!r}")
+    lines.append(f"IMAGE_CLEANUP_MESSAGE = {common['x-image-cleanup-message']!r}")
     lines.append(f"ADMISSION_ROUTES = {model.admission_routes()!r}")
     lines.append("# (tool, provider, os, operation, permissions, retention, minimum, live_verified)")
     lines.append(f"NATIVE_TOOL_CANDIDATES = {feature_tables.native_tool_candidates(model.load, model.RUN_EVIDENCE)!r}")

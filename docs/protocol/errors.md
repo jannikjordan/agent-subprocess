@@ -64,6 +64,7 @@ An interactive session error may carry a `reason` that refines its code. Configu
 | Code | Reason | Meaning |
 | --- | --- | --- |
 | `unsupported_setting` | `workspace_untrusted`, `session_retention_mismatch`, `effort_mismatch` | Trust, retention or effort refusal. |
+| `unsupported_setting` | `model_catalog_unavailable`, `unknown_model_family`, `model_family_unverifiable`, `model_effort_unsupported`, `model_selection_mismatch` | Codex short name refusal. |
 | `permission_denied` | `unrestricted_ack_required` | Available `full_access` request omitted acknowledgement or supplied `false`. |
 | `cancelled` | `event_backlog_full` | Core ended a turn because SDK did not read events. |
 | `invalid_request` | `request_not_pending`, `wrong_kind`, `field_not_allowed`, `decision_not_offered` | Rejected `approval_reply`. |

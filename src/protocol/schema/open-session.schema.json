@@ -119,6 +119,7 @@
     "model": {
       "$ref": "common.schema.json#/$defs/optional_string"
     },
+    "model_literal": {"type": "boolean", "description": "With a provider model in `model`: the core reads a lower-case Codex word as a model family unless this is true. Absent means true. Requires chat_model_names in hello.features."},
     "effort": {
       "$ref": "common.schema.json#/$defs/optional_string"
     },
