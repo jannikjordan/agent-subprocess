@@ -122,6 +122,9 @@ EXTRA_FRAMES.append({**_TURN, "kind": "approval_request", "turn_id": "t1", "data
     "request_id": "a1", "kind": "command", "decisions": ["accept", "cancel"], "preview_complete": True,
     "action": {"command": "ls", "cwd": "/w"}, "policy_decision": None}})
 EXTRA_FRAMES.append({**_TURN, "kind": "agents_finished", "turn_id": "t1", "data": {"complete": True}})
+EXTRA_FRAMES.append({**_TURN, "kind": "context", "turn_id": None, "data": {"used_tokens": 1, "window_tokens": None}})
+EXTRA_FRAMES.append({**_TURN, "kind": "compaction", "turn_id": "t1", "data": {
+    "status": "failed", "trigger": None, "message": "m"}})
 EXTRA_FRAMES.append({**_TURN, "kind": "agent_update", "turn_id": "t1", "data": {
     "agent_id": "g1-1", "parent_agent_id": None, "execution": 1, "state": "completed", "task": "do", "result": "done",
     "truncated": False}})

@@ -17,6 +17,7 @@ pub(super) fn chat() -> Settings {
         configured: None,
         child_requests: ChildRequests::AsBefore,
         provider_turns: true,
+        context_events: false,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection { model: None, effort: None },
@@ -50,6 +51,8 @@ pub(super) fn open<'a>(
         initialized: true,
         refused: false,
         answered: false,
+        slash: false,
+        compaction: Default::default(),
     });
     events.ledger(|ledger| ledger.turn_opened(1));
     (connection, peer)
@@ -416,4 +419,31 @@ async fn a_configured_run_refuses_a_question_of_another_message() {
         assert_eq!(written.len(), 1, "{agent:?}: {written:?}");
         assert!(written[0].contains(r#""behavior":"deny""#), "{written:?}");
     }
+}
+
+#[tokio::test]
+async fn a_context_request_that_was_not_queued_was_never_asked() {
+    let settings = Settings { context_events: true, ..chat() };
+    let store = Store::new(Provider::Claude, None);
+    let (events, _received) = ProviderEvents::for_test_with_store(store.clone());
+    let (mut connection, peer) = open(&settings, &events, &store);
+    connection.attested = true;
+    let reply = |id: &str| {
+        json!({"type":"control_response",
+            "response":{"request_id":id, "subtype":"success", "response":{}}})
+    };
+    // Nothing yields, so the writer takes none of these.
+    while connection.send(json!({"type":"keep_alive"})).is_ok() {}
+    connection.ask_context();
+    assert!(!connection.context.expects(&reply("context-1")));
+    let mut lines = Lines::new(peer).lines();
+    let mut next = async || -> Value {
+        serde_json::from_str(&lines.next_line().await.unwrap().expect("a frame")).unwrap()
+    };
+    for _ in 0..WRITE_QUEUE {
+        assert_eq!(next().await["type"], "keep_alive");
+    }
+    connection.ask_context();
+    assert!(connection.context.expects(&reply("context-1")));
+    assert_eq!(next().await["request"]["subtype"], "get_context_usage");
 }

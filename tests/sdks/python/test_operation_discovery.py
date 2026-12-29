@@ -196,7 +196,7 @@ class OperationDiscoveryTest(unittest.TestCase):
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))
         chat = a.feature_status(operation='interactive', session='ephemeral')
-        self.assertEqual(tuple(x.name for x in chat), (*expected_names[:-1], "turn_usage", "max_turns", "codex_model_aliases"))
+        self.assertEqual(tuple(x.name for x in chat), (*expected_names[:-1], "turn_usage", "context_usage", "max_turns", "codex_model_aliases"))
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
@@ -209,6 +209,9 @@ class OperationDiscoveryTest(unittest.TestCase):
             status = next(item for item in a.feature_status(operation="interactive", session=retention)
                           if item.name == "turn_usage")
             self.assertEqual((status.available, status.live_verified), (retention == "persistent",) * 2)
+        for bits, available in (((), False), (("chat_context",), True)):
+            chat = entry(bits=(*BITS, *bits)).feature_status(operation="interactive", selected=("context_usage",))
+            self.assertEqual({item.available for item in chat if item.name == "context_usage"}, {available})
 
     def test_named_app_servers_require_the_app_tools_profile(self):
         for operation in ("run", "interactive"):

@@ -122,6 +122,7 @@ impl<'a> Connection<'a> {
             empty_baseline: Totals::default(),
             resume_usage: None,
             interactive_usage: InteractiveUsage::default(),
+            context: request.context_events.then(Default::default),
             agents: children::Children::default(),
         };
         for method in unsupported {

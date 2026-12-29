@@ -11,7 +11,11 @@ impl<'a> Connection<'a> {
         close_by: &std::sync::OnceLock<Instant>,
         diagnostic: Option<&process::CloseDiagnostic>,
     ) -> Result<Next> {
-        let next = self.serve(controls, store, close_by, diagnostic).await;
+        // Startup calls can have read the replay of a resumed thread.
+        let next = match self.report_context().await {
+            Ok(()) => self.serve(controls, store, close_by, diagnostic).await,
+            Err(error) => Err(error),
+        };
         // The one way an error leaves the session loop.
         if next.is_err() {
             self.abandon().await;

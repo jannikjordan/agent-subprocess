@@ -1,6 +1,7 @@
 //! What the driver does with provider events, and how a turn ends.
 
 use super::*;
+use crate::providers::context;
 
 fn is_review_event(kind: &str) -> bool {
     matches!(
@@ -79,6 +80,11 @@ impl<'a> Session<'a> {
             ProviderEvent::Late(id, kind, data) if self.mode.one_turn().is_none() => {
                 self.late_event(id, kind, data)?
             }
+            ProviderEvent::Event(turn, kind, data)
+                if kind == crate::providers::compaction::KIND && self.is_active_turn(turn) =>
+            {
+                self.compaction_event(turn, data)?
+            }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
                 if kind == "usage" && let Some(usage) = self.turn.as_ref().and_then(|turn| turn.usage_summary) {
                     data["usage_summary"] = json!(usage);
@@ -127,15 +133,7 @@ impl<'a> Session<'a> {
                     return Err(event_backlog());
                 }
             }
-            ProviderEvent::SessionEvent(kind, _) if is_review_event(kind) => {}
-            ProviderEvent::SessionEvent("title", data) => {
-                self.emit("title", None, data, SessionCapacity::TitleUpdate);
-            }
-            ProviderEvent::SessionEvent(kind, data) => {
-                if !self.emit(kind, None, data, SessionCapacity::Event) && self.turn.is_some() {
-                    self.fail_turn_for_backlog()?;
-                }
-            }
+            ProviderEvent::SessionEvent(kind, data) => self.session_wide(kind, data)?,
             ProviderEvent::TitleResult(outcome) => {
                 if let Some((command, _)) = self.pending_title.take() {
                     match outcome {
@@ -208,6 +206,21 @@ impl<'a> Session<'a> {
                 return Err(error);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// An event of the session that belongs to no turn.
+    fn session_wide(&mut self, kind: &'static str, data: Value) -> Result<()> {
+        if kind == "title" {
+            self.emit(kind, None, data, SessionCapacity::TitleUpdate);
+        } else if kind == context::KIND {
+            self.emit(kind, None, data, SessionCapacity::Context);
+        } else if !is_review_event(kind)
+            && !self.emit(kind, None, data, SessionCapacity::Event)
+            && self.turn.is_some()
+        {
+            self.fail_turn_for_backlog()?;
         }
         Ok(())
     }
@@ -386,7 +399,9 @@ impl<'a> Session<'a> {
         if !self.closing {
             self.interrupt_ack = false;
         }
-        if let Some(turn) = self.turn.take() {
+        if let Some(mut turn) = self.turn.take() {
+            let interrupted = outcome == "interrupted" || next_mode.is_some();
+            self.end_compaction(&mut turn, interrupted);
             let mut data = json!({
                 "outcome": outcome, "error": if outcome == "failed" { error.map(Failure::to_json) } else { None },
             });

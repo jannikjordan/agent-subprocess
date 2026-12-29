@@ -21,6 +21,7 @@ impl Adapter for Claude {
             configured: self.policy.clone(),
             child_requests: request.child_requests,
             provider_turns: request.provider_turns,
+            context_events: request.context_events,
             sub_agents: request.sub_agents,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),

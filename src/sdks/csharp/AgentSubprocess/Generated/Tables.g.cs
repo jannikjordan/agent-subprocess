@@ -400,7 +400,9 @@ internal static class SessionEventKinds
     public const string TurnFinished = "turn_finished";
     public const string AgentUpdate = "agent_update";
     public const string AgentsFinished = "agents_finished";
-    public static readonly IReadOnlyList<string> All = [Session, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest, ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, Plan, Usage, Title, Notice, CommandResult, TurnFinished, AgentUpdate, AgentsFinished];
+    public const string Context = "context";
+    public const string Compaction = "compaction";
+    public static readonly IReadOnlyList<string> All = [Session, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest, ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, Plan, Usage, Title, Notice, CommandResult, TurnFinished, AgentUpdate, AgentsFinished, Context, Compaction];
 }
 
 internal static class SessionStates
@@ -551,6 +553,22 @@ internal static class AgentStates
     public static readonly IReadOnlyList<string> All = [Running, Completed, Failed, Stopped];
 }
 
+internal static class CompactionStatuses
+{
+    public const string Started = "started";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
+    public const string Interrupted = "interrupted";
+    public static readonly IReadOnlyList<string> All = [Started, Completed, Failed, Interrupted];
+}
+
+internal static class CompactionTriggers
+{
+    public const string Requested = "requested";
+    public const string Automatic = "automatic";
+    public static readonly IReadOnlyList<string> All = [Requested, Automatic];
+}
+
 internal static class Limits
 {
     public const long MaxOutboundFrameBytes = 8388608;
@@ -567,6 +585,7 @@ internal static class Limits
     public const long MaxRunTagKeyBytes = 64;
     public const long MaxRunTagValueBytes = 256;
     public const long MaxRunTagsBytes = 2048;
+    public const long MaxCompactionPlaces = 32;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;
@@ -581,7 +600,7 @@ internal static class Limits
 
 internal static class Features
 {
-    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "claude_code_sign_in", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status"];
+    public static readonly IReadOnlyList<string> Required = ["auth", "claude_gui_auth", "claude_code_sign_in", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "chat_context", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status"];
 }
 
 internal static class CheckSettings

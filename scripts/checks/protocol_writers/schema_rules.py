@@ -44,7 +44,7 @@ OTHER_ANNOTATIONS = frozenset("""
     x-address x-aggregate-encoded-bytes x-app-profile x-approval-policy x-auth-caller-terminal
     x-auth-device-timeout-hint x-auth-logout x-auth-messages x-auth-status x-auth-timeout-hints x-chat-check
     x-cli-output x-code x-configured-run x-decoded-bytes x-discovery-features x-discovery-scopes x-droppable
-    x-image-cleanup-message x-install-sources x-limits x-native-tool-rules x-opt-in x-persistent-session-commands
+    x-image-cleanup-message x-install-sources x-limit-bytes x-limits x-native-tool-rules x-opt-in x-persistent-session-commands
     x-protected x-public-auth-reasons x-run-check x-run-mode-rules x-run-status x-sign-in-kinds x-status-of-code
     x-tool-data
 """.split())

@@ -13,6 +13,8 @@ pub(super) struct Prompt {
     pub(super) store_check: Option<StoreCheck>,
     pub(super) policy_check: Option<StoreCheck>,
     pub(super) write: Option<PromptWrite>,
+    /// The app's text starts with "/".
+    pub(super) slash: bool,
 }
 
 pub(super) struct PromptWrite {
@@ -44,7 +46,9 @@ impl<'a> Connection<'a> {
             STORE_FAILURE,
             move || verify_child_store(&store, pinned),
         ));
+        let slash = matches!(&input, Input::Turn(_, text) if text.starts_with('/'));
         self.prompt = Some(Prompt {
+            slash,
             input,
             deadline,
             store_check: Some(store_check),
@@ -102,6 +106,7 @@ impl<'a> Connection<'a> {
             input,
             deadline,
             write,
+            slash,
             ..
         } = self.prompt.take().expect("ready prompt");
         if !written {
@@ -149,6 +154,8 @@ impl<'a> Connection<'a> {
             initialized: false,
             refused: false,
             answered: false,
+            slash,
+            compaction: Default::default(),
         });
         Ok(())
     }

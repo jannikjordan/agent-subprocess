@@ -4,7 +4,7 @@
   "title": "session_event",
   "description": "Core to SDK, opt-in feature interactive. One update from an interactive session. Kinds and their data are listed in $defs; events of a turn carry its turn_id, others null.",
   "x-droppable": [{"kind": "answer_delta"}, {"kind": "tool_call", "status": "updated"}, {"kind": "approval_review_started"}],
-  "x-protected": ["command_result", "turn_finished", "session", "agent_update", "agents_finished"],
+  "x-protected": ["command_result", "turn_finished", "session", "agent_update", "agents_finished", "compaction"],
   "x-tool-data": {
     "limit_bytes": 1048576,
     "fields": {
@@ -50,11 +50,13 @@
         "command_result",
         "turn_finished",
         "agent_update",
-        "agents_finished"
+        "agents_finished",
+        "context",
+        "compaction"
       ]
     },
     "turn_id": {
-      "description": "Core-assigned. Required on turn_started, turn_finished, answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved, approval_review_started and approval_review_completed, agent_update and agents_finished. Null on session and command_result. Plan, usage, title and notice carry the turn they belong to or null.",
+      "description": "Core-assigned. Required on turn_started, turn_finished, answer_delta, answer_snapshot, tool_call, approval_request, approval_resolved, approval_review_started and approval_review_completed, agent_update, agents_finished and compaction. Null on session, command_result and context. Plan, usage, title and notice carry the turn they belong to or null.",
       "oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/wire_id"}]
     },
     "data": {"type": "object"}
@@ -77,17 +79,19 @@
     {"if": {"properties": {"kind": {"const": "turn_finished"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/turn_finished"}}}},
     {"if": {"properties": {"kind": {"const": "agent_update"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/agent_update"}}}},
     {"if": {"properties": {"kind": {"const": "agents_finished"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/agents_finished"}}}},
+    {"if": {"properties": {"kind": {"const": "context"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/context"}}}},
+    {"if": {"properties": {"kind": {"const": "compaction"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/compaction"}}}},
     {
       "if": {
         "properties": {
           "kind": {
-            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update", "agents_finished"]
+            "enum": ["turn_started", "turn_finished", "answer_delta", "answer_snapshot", "tool_call", "approval_request", "approval_resolved", "approval_review_started", "approval_review_completed", "agent_update", "agents_finished", "compaction"]
           }
         }
       },
       "then": {"properties": {"turn_id": {"$ref": "common.schema.json#/$defs/wire_id"}}}
     },
-    {"if": {"properties": {"kind": {"enum": ["session", "command_result"]}}}, "then": {"properties": {"turn_id": {"type": "null"}}}}
+    {"if": {"properties": {"kind": {"enum": ["session", "command_result", "context"]}}}, "then": {"properties": {"turn_id": {"type": "null"}}}}
   ],
   "$defs": {
     "session": {
@@ -236,6 +240,26 @@
         "state": {"enum": ["running", "completed", "failed", "stopped"]},
         "result": {"x-max-bytes": "content_bytes", "$ref": "common.schema.json#/$defs/optional_string"},
         "truncated": {"$ref": "#/$defs/truncated"}
+      }
+    },
+    "context": {
+      "description": "Only for a session opened with context_events: how full the chat is, as the CLI reported it. A missing or unusable number is null.",
+      "type": "object",
+      "required": ["used_tokens", "window_tokens"],
+      "properties": {
+        "used_tokens": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/token_count"}]},
+        "window_tokens": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/token_count"}]}
+      }
+    },
+    "token_count": {"type": "integer", "x-integer": "whole", "minimum": 0, "maximum": 9223372036854775807},
+    "compaction": {
+      "description": "Only for a session opened with context_events: one started and one end per compaction, before the turn_finished of its turn. trigger is null where the CLI does not name it. message is the CLI's own sentence for a failure.",
+      "type": "object",
+      "required": ["status", "trigger", "message"],
+      "properties": {
+        "status": {"enum": ["started", "completed", "failed", "interrupted"]},
+        "trigger": {"oneOf": [{"type": "null"}, {"type": "string", "enum": ["requested", "automatic"]}]},
+        "message": {"$ref": "common.schema.json#/$defs/optional_string", "x-limit-bytes": 4096, "description": "At most 4096 bytes of UTF-8."}
       }
     },
     "approval_request_id": {

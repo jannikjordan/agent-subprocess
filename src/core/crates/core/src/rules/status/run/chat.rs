@@ -3,6 +3,7 @@
 
 use super::Ask;
 use super::evaluate::{Closed, Selected, closed, policy_route, unsupported};
+use crate::providers::context;
 use crate::rules::check::chat::validate_mode;
 use crate::rules::evidence;
 use crate::rules::run_rules::table;
@@ -47,6 +48,9 @@ pub(super) fn worker_bits(ask: &Ask, selected: &Selected) -> Vec<&'static str> {
     bits.push(if selected.keep == "ephemeral" { EPHEMERAL } else { evidence::INTERACTIVE });
     if elevated(ask, selected).next().is_some() {
         bits.push(PERMISSION_MODES_BIT);
+    }
+    if selected.has(context::USAGE) {
+        bits.push(context::FEATURE);
     }
     // The view needs the fields and turns of both earlier features.
     if selected.has(sub_agents::FEATURE) {

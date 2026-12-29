@@ -23,6 +23,7 @@ pub(super) struct Turn {
     pub(super) early: Vec<Message>,
     pub(super) early_bytes: usize,
     pub(super) usage: Option<ThreadUsage>,
+    pub(super) compaction: compaction::Compaction,
 }
 
 impl Turn {

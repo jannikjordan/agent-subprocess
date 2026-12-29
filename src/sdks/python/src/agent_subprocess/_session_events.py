@@ -342,6 +342,33 @@ class AgentsFinished(SessionEvent):
 
 
 @_session_event
+class ContextUpdate(SessionEvent):
+    """How full the chat is, in tokens, as the CLI reported it.
+
+    A number the CLI did not report is None.
+    """
+
+    kind: Literal["context"] = field(default="context", init=False)
+    used_tokens: int | None
+    window_tokens: int | None
+
+
+@_session_event
+class CompactionUpdate(SessionEvent):
+    """A compaction of the conversation started or ended.
+
+    status is started, completed, failed or interrupted. trigger is requested
+    or automatic, or None where the CLI does not name it. message is the CLI's
+    own sentence for a failure.
+    """
+
+    kind: Literal["compaction"] = field(default="compaction", init=False)
+    status: str
+    trigger: str | None
+    message: str | None = field(default=None, repr=False)
+
+
+@_session_event
 class SessionFinished(SessionEvent):
     """The final event carrying the settled session outcome."""
 
@@ -354,6 +381,7 @@ _EVENT_TYPES: dict[str, type[SessionEvent]] = {
         SessionState, TurnStarted, AnswerDelta, AnswerSnapshot, ToolCall, ApprovalRequest,
         ApprovalResolved, ApprovalReviewStarted, ApprovalReviewCompleted, PlanUpdate,
         UsageUpdate, TitleChanged, SessionNotice, CommandResult, TurnFinished, AgentUpdate, AgentsFinished,
+        ContextUpdate, CompactionUpdate,
     )
 }
 

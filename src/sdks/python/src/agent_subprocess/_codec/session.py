@@ -27,6 +27,7 @@ _IDENTIFIER = _matches(re.compile(tables.IDENTIFIER_PATTERN))
 # Sent with every session the core lists it for; the app sets nothing.
 AGENT_APPROVALS_FEATURE = "agent_approvals"
 PROVIDER_TURNS_FEATURE = "provider_turns"
+CHAT_CONTEXT_FEATURE = "chat_context"
 
 
 @dataclass(frozen=True)

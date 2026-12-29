@@ -41,6 +41,7 @@ use crate::session::{
 use crate::system::claims::Store;
 use crate::system::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::wire::protocol::ModelSelection;
+use crate::providers::{compaction, context};
 use super::{
     AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, answer, approvals,
     attest_requirements, events, file_scope, launch, matches_cwd, openai_route, reviews, rpc, store,
@@ -191,6 +192,7 @@ struct NativeSession {
     /// Screened ordinary sources, rechecked immediately before the App Server spawn.
     screen: Option<Arc<crate::screening::user_cli::screen::Screen>>,
     close_diagnostic: Option<bool>,
+    context_events: bool,
 }
 
 enum Next {
@@ -232,6 +234,7 @@ impl Adapter for AppServer {
             ephemeral: request.ephemeral,
             screen: self.settings.screen.clone(),
             close_diagnostic: self.settings.close_diagnostic,
+            context_events: request.context_events,
         };
         transport::worker(
             events,
@@ -390,6 +393,8 @@ struct Connection<'a> {
     empty_baseline: Totals,
     resume_usage: Option<ResumeUsage>,
     interactive_usage: InteractiveUsage,
+    /// Present when the SDK accepts context and compaction events.
+    context: Option<context::Readings>,
     agents: children::Children,
 }
 

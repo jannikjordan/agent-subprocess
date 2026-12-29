@@ -78,6 +78,8 @@
     "TurnFinished",
     "AgentUpdate",
     "AgentsFinished",
+    "CompactionUpdate",
+    "ContextUpdate",
     "TurnStarted",
     "UsageUpdate"
   ],
@@ -4054,6 +4056,149 @@
           {
             "name": "complete",
             "type": "bool",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "CompactionUpdate": {
+      "kind": "class",
+      "doc": "A compaction of the conversation started or ended.\n\nstatus is started, completed, failed or interrupted. trigger is requested\nor automatic, or None where the CLI does not name it. message is the CLI's\nown sentence for a failure.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, status: str, trigger: str | None, message: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['compaction']",
+            "default": "'compaction'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "trigger",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "ContextUpdate": {
+      "kind": "class",
+      "doc": "How full the chat is, in tokens, as the CLI reported it.\n\nA number the CLI did not report is None.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, used_tokens: int | None, window_tokens: int | None) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['context']",
+            "default": "'context'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "used_tokens",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "window_tokens",
+            "type": "int | None",
             "default": null,
             "default_factory": false,
             "repr": true

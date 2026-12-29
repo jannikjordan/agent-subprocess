@@ -21,6 +21,11 @@ impl<'a> Connection<'a> {
         let Some(frame) = self.admit(frame, closing).await? else {
             return self.finish_turn().await;
         };
+        // Its mode and session are checked as it arrives, before anything holds,
+        // places or consumes the record.
+        if frame["type"] == "system" && frame["subtype"] == "status" && !self.failed && !closing {
+            self.observe_status(&frame)?;
+        }
         // In the order of arrival: a held frame is acted on later.
         Box::pin(self.observe_answers(&frame)).await?;
         if self.settings.configured.is_some() {
@@ -54,6 +59,7 @@ impl<'a> Connection<'a> {
         if self.tracks_agents() {
             self.observe_spawns(&frame);
         }
+        self.turn_compaction(&frame).await?;
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
                 self.observe_commands(&frame)
@@ -84,10 +90,8 @@ impl<'a> Connection<'a> {
                 self.observe_init(&frame, deadline)?;
                 self.publish_inventory(&frame).await?;
             }
-            Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
-                self.observe_status(&frame)?;
-            }
             Some("control_response") if self.unassigned_settled(&frame).await? => {}
+            Some("control_response") if self.context_reply(&frame).await? => {}
             Some("control_response") => {
                 if let Some(turn) = &mut self.turn
                     && turn.interrupt.is_some()
@@ -247,6 +251,10 @@ impl<'a> Connection<'a> {
             {
                 self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
             }
+            let (id, ask) = (turn.id, !turn.refused);
+            let settled = turn.compaction.settle(turn.interrupt_ack);
+            self.report_compaction(id, settled).await?;
+            let turn = self.turn.as_ref().expect("open turn");
             let event = if turn.interrupt_ack {
                 ProviderEvent::FinishedAfterInterrupt(turn.id, outcome)
             } else {
@@ -254,6 +262,9 @@ impl<'a> Connection<'a> {
             };
             self.turn = None;
             self.events.send(event).await?;
+            if ask {
+                self.ask_context();
+            }
         }
         Ok(())
     }

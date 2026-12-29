@@ -86,6 +86,8 @@ ENUMS = (
     ("COMMAND_OUTCOMES", "session-event", "/$defs/command_result/properties/outcome"),
     ("TURN_OUTCOMES", "session-event", "/$defs/turn_finished/properties/outcome"),
     ("AGENT_STATES", "session-event", "/$defs/agent_update/properties/state"),
+    ("COMPACTION_STATUSES", "session-event", "/$defs/compaction/properties/status"),
+    ("COMPACTION_TRIGGERS", "session-event", "/$defs/compaction/properties/trigger/oneOf/1"),
 )
 
 
