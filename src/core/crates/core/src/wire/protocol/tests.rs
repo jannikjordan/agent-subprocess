@@ -1092,3 +1092,17 @@ fn identity_reports_of_two_resets_are_never_merged() {
         .collect();
     assert_eq!(ids, [json!("first"), json!("second"), json!("latest")]);
 }
+
+#[test]
+fn compact_takes_no_other_member() {
+    let command = |members: &str| {
+        let frame = format!(r#"{{"type":"compact","command_id":"c"{members}}}"#);
+        let Inbound::Command(id, fields) = parse_session_frame(&frame) else {
+            panic!("no command: {frame}");
+        };
+        assert_eq!(id, "c");
+        fields
+    };
+    assert_eq!(command("")["type"], "compact");
+    assert!(command(r#","text":"focus on the tests""#).is_empty());
+}
