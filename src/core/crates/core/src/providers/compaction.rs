@@ -11,6 +11,8 @@ const USED_IDS: usize = 64;
 
 /// The kind of the event.
 pub(crate) const KIND: &str = "compaction";
+/// The core takes the `compact` command and the `context_window` setting.
+pub(crate) const FEATURE: &str = "chat_compact";
 /// The session command and feature that asks for a compaction.
 pub(crate) const COMMAND: &str = "compact";
 /// Claude's own command list has no `compact`, or not its own.
@@ -46,6 +48,15 @@ impl End {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// The end of the compaction `compact()` asked for: what its turn's end says.
+    pub(crate) fn of_outcome(outcome: &str) -> Self {
+        match outcome {
+            "completed" => Self::Completed,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Failed,
         }
     }
 
@@ -132,6 +143,11 @@ impl Compaction {
     pub(crate) fn end_item(&mut self, item: Option<&str>) -> Option<Value> {
         self.open.as_ref().filter(|open| open.item.as_deref() == item)?;
         self.end(End::Completed, None)
+    }
+
+    /// Whether `item` is the one that started. An item without an ID is none.
+    pub(crate) fn runs(&self, item: Option<&str>) -> bool {
+        item.is_some() && self.open.as_ref().is_some_and(|open| open.item.as_deref() == item)
     }
 
     /// The CLI reports success, and a record still follows.

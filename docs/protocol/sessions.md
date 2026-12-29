@@ -46,7 +46,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
 ### Example session
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.20.0","features":["auth","claude_gui_auth","claude_code_sign_in","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","provider_turns","sub_agents","chat_context","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names","settings_check","policy_decision","feature_status"]}
+{"type":"hello","protocol":1,"core_version":"0.20.0","features":["auth","claude_gui_auth","claude_code_sign_in","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","provider_turns","sub_agents","chat_context","chat_compact","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names","settings_check","policy_decision","feature_status"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -161,6 +161,7 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 | `interrupt` | During turn, pending send or idle | Provider acknowledgement; idle accepted; pending send rejected before dispatch |
 | `set_mode` | Between turns | Reopen same native session; `turn_active` during turn; `unsupported_operation` in ephemeral sessions and before a fresh Codex thread's first turn |
 | `set_title` | Provider supports official path | Otherwise `unsupported_operation` |
+| `compact` | Between turns | A turn of its own; `turn_active` during a turn; `unsupported_operation` where the CLI offers none |
 | `approval_reply` | Pending request, offered decision | [Approval results](approvals.md#reply-and-resolution) |
 | `close` | Any time | Drain; further commands rejected with `session_closing` |
 
@@ -212,6 +213,11 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 - Values such as `approval_mode`, `decision` and `next_mode` are open
   identifiers in commands: the SDK forwards them unchanged and the core
   decides. In core frames every enumeration is closed.
+- `compact` takes no other member; a frame with one is rejected.
+
+```jsonl
+{"type":"compact","command_id":"c7"}
+```
 
 ## Turns the CLI starts by itself
 

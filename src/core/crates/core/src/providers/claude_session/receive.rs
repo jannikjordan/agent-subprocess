@@ -2,6 +2,7 @@
 
 use super::checked::{Checked, Kind};
 use super::*;
+use crate::providers::compaction;
 
 impl<'a> Connection<'a> {
     pub(super) async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
@@ -198,10 +199,13 @@ impl<'a> Connection<'a> {
             _ if self.failed => "failed",
             _ => return Err(codec::invalid().into()),
         };
+        self.release_compaction().await?;
         let turn = self.turn.as_ref().expect("open turn");
         let requested = turn.requested.as_ref().filter(|_| !self.failed);
         let outcome = match requested {
-            Some(requested) => requested.outcome(turn.interrupt.is_some() || outcome == "interrupted"),
+            Some(requested) => {
+                requested.outcome(outcome, turn.interrupt.is_some())
+            }
             None => outcome,
         };
         // What waits for a record of this turn is shown or refused
@@ -266,7 +270,13 @@ impl<'a> Connection<'a> {
                 self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
             }
             let (id, ask) = (turn.id, !turn.refused);
-            let settled = turn.compaction.settle(turn.interrupt_ack);
+            // The requested compaction ends as its turn does: one decision.
+            let settled = match turn.requested {
+                Some(_) => turn.compaction.end(compaction::End::of_outcome(outcome), None),
+                None => turn.compaction.settle(turn.interrupt_ack),
+            }
+            .filter(|_| self.settings.context_events);
+            self.records.turn_ended(id);
             self.report_compaction(id, settled).await?;
             let turn = self.turn.as_ref().expect("open turn");
             let event = if turn.interrupt_ack {

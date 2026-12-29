@@ -13,6 +13,7 @@ mod clear;
 mod clear_tests;
 pub(crate) mod codec;
 mod command;
+mod compact_proof;
 mod compaction_records;
 pub(crate) mod configured;
 #[cfg(test)]
@@ -256,10 +257,12 @@ struct Connection<'a> {
     model: Option<String>,
     title: Option<String>,
     rename: Option<Rename>,
-    builtins: codec::Builtins,
+    rename_builtin: bool,
+    compact_proof: compact_proof::CompactProof,
     /// What the driver was last told about `compact`.
     compact_reported: Option<bool>,
-    pending_commands: Option<(Option<String>, codec::Builtins)>,
+    records: compaction_records::Records,
+    pending_commands: Option<(Option<String>, bool)>,
     prompt_ids: PromptIds,
     // At most one terminal result per admitted command.
     result_ids: HashSet<String>,

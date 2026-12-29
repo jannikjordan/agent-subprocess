@@ -123,6 +123,7 @@ impl Connection<'_> {
             cli.interrupted.then(|| cli.compaction.end(compaction::End::Interrupted, None))?
         });
         self.report_compaction(cli.turn, settled).await?;
+        self.records.turn_ended(cli.turn);
         let run = result.and_then(|result| result["origin"]["runId"].as_str());
         let ran = run.and_then(|run| self.events.ledger(|ledger| ledger.execution_by_run(run)));
         // What waits for a record of this turn is decided while it is open.

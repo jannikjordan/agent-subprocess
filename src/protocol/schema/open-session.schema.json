@@ -11,6 +11,7 @@
     "title": "The session title must be nonempty text.",
     "context_window": "The context window must be a positive whole number of tokens.",
     "context_window_small": "Claude needs a context window of at least 100,000 tokens.",
+    "context_window_refused": "Codex refused the context window. Choose another value or leave context_window unset.",
     "retention": "Select persistent or ephemeral session retention.",
     "resume_retention": "Resume and titles require a persistent interactive session.",
     "consent": "Set workspace_trusted=True to acknowledge the workspace for a user_cli session.",
@@ -63,7 +64,7 @@
       "type": "boolean"
     },
     "context_window": {
-      "description": "The context window, in tokens, that the CLI works with: Codex model_context_window, Claude --autocompact. Claude accepts no value below x-claude-minimum. Requires chat_context in hello.features.",
+      "description": "The context window, in tokens, that the CLI works with: Codex model_context_window, Claude --autocompact. Claude accepts no value below x-claude-minimum. Requires chat_compact in hello.features.",
       "type": "integer",
       "minimum": 1,
       "x-claude-minimum": 100000

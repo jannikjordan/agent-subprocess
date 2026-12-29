@@ -1653,7 +1653,7 @@ SESSION_COMMANDS = {
     'set_title': {
         'title': Field(_is_nonempty_str),
     },
-    'compact': {},
+    'compact': _ClosedMembers({}),
     'close': {},
 }
 AUTH_EVENT = _ClosedMembers({

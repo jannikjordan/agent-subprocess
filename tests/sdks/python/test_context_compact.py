@@ -66,6 +66,19 @@ def compaction(number, turn=COMPACT_TURN, *tail):
             *(tail or (codex_item("completed", turn), codex_completed(turn_id=turn)))]
 
 
+def codex_compaction_script(case, *steps, resume=False, replay=(), window=None):
+    """A Codex chat opened in `case`'s workspace, then `steps`."""
+    opened = codex_opened(case.workspace, resume=resume)
+    open_thread = codex_open(case.workspace, opened, resume=resume, mode="ask")
+    if window is not None:
+        open_thread[0]["expect"]["params"]["config"]["model_context_window"] = window
+    return codex_scenario(
+        case.workspace, *codex_preflight(case.home), *codex_config(case.workspace, 3, "trusted"),
+        *open_thread, *replay, *codex_ready(case.workspace),
+        *(codex_loaded(codex_thread(case.workspace)) if resume else []), *steps,
+    )
+
+
 class CompactCase(recorded.ContextCase):
     async def one(self, session, events, command=None, contexts=0):
         """Accept one command and read its turn."""
@@ -143,7 +156,7 @@ class ClaudeCompactTest(CompactCase):
                            "failed", None),
             "no record": (attested(), [], "failed", None),
             "no boundary": ([compacting(), verdict("success"), *attested()],
-                            [("started", "requested"), ("completed", "requested")], "completed", None),
+                            [("started", "requested"), ("failed", "requested")], "failed", None),
         }
         for name, (records, rows, outcome, message) in cases.items():
             script = claude_chat(self.workspace, command(), *records, answered(1), asked(1),
@@ -169,7 +182,7 @@ class ClaudeCompactTest(CompactCase):
     @needs_debug_core
     async def test_an_interrupt_ends_it_as_interrupted_and_nothing_runs_beside_it(self):
         script = claude_chat(
-            self.workspace, command(), compacting(), *claude_interrupt(1),
+            self.workspace, command(CLAUDE_ID), compacting(), *claude_interrupt(1),
             verdict("failed", compact_error="API Error: Request was aborted."), *attested(), answered(1), asked(1),
         )
 
@@ -185,7 +198,8 @@ class ClaudeCompactTest(CompactCase):
             self.assertEqual((await stop).outcome, "accepted")
             return seen
 
-        seen = await self.session("claude", script, use)
+        # A resumed chat: a fresh one shows nothing before Claude names its session.
+        seen = await self.session("claude", script, use, resume_session_id=CLAUDE_ID)
         self.assertEqual(shown(seen), [("started", "requested"), ("interrupted", "requested"),
                                        ("turn", "interrupted")])
         self.assertIsNone([e for e in seen if isinstance(e, CompactionUpdate)][-1].message)
@@ -269,15 +283,7 @@ class ClaudeCompactTest(CompactCase):
 
 class CodexCompactTest(CompactCase):
     def script(self, *steps, resume=False, replay=(), window=None):
-        opened = codex_opened(self.workspace, resume=resume)
-        open_thread = codex_open(self.workspace, opened, resume=resume, mode="ask")
-        if window is not None:
-            open_thread[0]["expect"]["params"]["config"]["model_context_window"] = window
-        return codex_scenario(
-            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
-            *open_thread, *replay, *codex_ready(self.workspace),
-            *(codex_loaded(codex_thread(self.workspace)) if resume else []), *steps,
-        )
+        return codex_compaction_script(self, *steps, resume=resume, replay=replay, window=window)
 
     async def compacted(self, script, **values):
         return await self.session("codex", script, lambda session, events: self.one(session, events), **values)

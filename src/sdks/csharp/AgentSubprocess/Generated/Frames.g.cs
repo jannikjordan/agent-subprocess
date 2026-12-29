@@ -1084,7 +1084,7 @@ internal static class Frames
         }),
         ["compact"] = new Table(new Dictionary<string, Field>
         {
-        }, Head:
+        }, Closed: true, Head:
         new Dictionary<string, Field>
         {
             ["type"] = new(new("one_of", "compact")),

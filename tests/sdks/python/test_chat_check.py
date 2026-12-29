@@ -58,8 +58,8 @@ class ChatFixture(unittest.TestCase):
                         patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)})):
             self.enterContext(patched)
 
-    def script(self, *steps):
-        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
+    def script(self, *steps, hello=_HELLO):
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": hello}, *steps]},
                         _OBSERVED)
         for name in (_OBSERVED, "asked"):
             self.core.with_name(name).unlink(missing_ok=True)

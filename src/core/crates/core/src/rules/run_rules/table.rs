@@ -57,6 +57,7 @@ pub(crate) const CHAT_NATIVE_ID: &str = "The native session ID must be a lowerca
 pub(crate) const CHAT_TITLE: &str = "The session title must be nonempty text.";
 pub(crate) const CHAT_CONTEXT_WINDOW: &str = "The context window must be a positive whole number of tokens.";
 pub(crate) const CHAT_CONTEXT_WINDOW_SMALL: &str = "Claude needs a context window of at least 100,000 tokens.";
+pub(crate) const CHAT_CONTEXT_WINDOW_REFUSED: &str = "Codex refused the context window. Choose another value or leave context_window unset.";
 pub(crate) const CHAT_RETENTION: &str = "Select persistent or ephemeral session retention.";
 pub(crate) const CHAT_RESUME_RETENTION: &str = "Resume and titles require a persistent interactive session.";
 pub(crate) const CHAT_CONSENT: &str = "Set workspace_trusted=True to acknowledge the workspace for a user_cli session.";

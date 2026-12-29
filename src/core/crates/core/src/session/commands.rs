@@ -1,11 +1,7 @@
 //! What the driver does with the commands of the app.
 
 use super::*;
-use crate::providers::compaction;
-
-fn turn_active() -> Failure {
-    Failure::new("turn_active", "A turn is already running.")
-}
+use crate::providers::{compaction, turn_active};
 
 pub(super) fn write_command_result(
     writer: &Writer,

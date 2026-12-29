@@ -35,39 +35,23 @@ pub(super) fn invalid_title() -> Failure {
 impl<'a> Connection<'a> {
     pub(super) fn observe_commands(&mut self, frame: &Value) {
         let id = frame["session_id"].as_str().filter(|id| is_session_id(id));
-        let builtins = codec::Builtins::of(&frame["commands"]);
+        let builtin = codec::supports_builtin(&frame["commands"], "rename");
+        let own = id.is_some() && (!self.attested || id == self.native_id.as_deref());
+        if own {
+            self.compact_proof.listed(id, &frame["commands"]);
+        }
         if self.attested {
-            if id.is_some() && id == self.native_id.as_deref() {
-                self.builtins = self.builtins.and(builtins);
+            if own {
+                self.rename_builtin &= builtin;
             }
         } else {
             // Reconcile the latest list at attestation and retain any conflict.
-            let builtins = match &self.pending_commands {
-                Some((previous, kept)) if previous.as_deref() == id => builtins.and(*kept),
-                Some(_) => Default::default(),
-                None => builtins,
-            };
-            self.pending_commands = Some((id.map(str::to_owned), builtins));
+            let consistent = self
+                .pending_commands
+                .as_ref()
+                .is_none_or(|(previous, builtin)| previous.as_deref() == id && *builtin);
+            self.pending_commands = Some((id.map(str::to_owned), builtin && consistent));
         }
-    }
-
-    /// The commands the latest lists advertise. A list that waits for the
-    /// attestation can already withdraw one, never add one.
-    pub(super) fn advertised(&self) -> codec::Builtins {
-        match &self.pending_commands {
-            Some((_, pending)) => self.builtins.and(*pending),
-            None => self.builtins,
-        }
-    }
-
-    /// Tell the driver whether `compact` is available, when that changes.
-    pub(super) async fn report_commands(&mut self) -> Result<()> {
-        let compact = self.advertised().compact;
-        if self.app.is_none() && self.compact_reported != Some(compact) {
-            self.compact_reported = Some(compact);
-            self.events.send(ProviderEvent::CompactCommand(compact)).await?;
-        }
-        Ok(())
     }
 
     pub(super) fn observe_title(&mut self, frame: &Value) {
@@ -82,7 +66,7 @@ impl<'a> Connection<'a> {
             self.rename_notice_ids.insert(id.to_owned());
         }
         // A full history cannot vouch for a later notice.
-        self.builtins.rename &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        self.rename_builtin &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
         if let Some(rename) = &mut self.rename
             && codec::prompt_match(frame, &rename.prompt_id) != Some(false)
         {
@@ -101,7 +85,7 @@ impl<'a> Connection<'a> {
                 "unsupported_operation",
                 "Claude has not attested the session.",
             )
-        } else if !self.builtins.rename {
+        } else if !self.rename_builtin {
             rename_unavailable()
         } else if !valid_title(&title) {
             invalid_title()

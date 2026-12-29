@@ -119,12 +119,12 @@ impl<'a> Connection<'a> {
                         return Ok(Next::Reopen { mode, deadline, thread });
                     }
                     Some(Control::Send { turn: id, text }) if turn.is_none() => {
-                        let (started, closed) = self.start_turn(id, Some(text), controls, store).await?;
+                        let (started, closed) = self.start_turn(id, Some(text), controls, store, &mut approval_changes).await?;
                         turn = started;
                         closing |= closed;
                     }
                     Some(Control::Compact { turn: id }) if turn.is_none() => {
-                        let (started, closed) = self.start_turn(id, None, controls, store).await?;
+                        let (started, closed) = self.start_turn(id, None, controls, store, &mut approval_changes).await?;
                         turn = started;
                         closing |= closed;
                     }
