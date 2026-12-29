@@ -116,9 +116,11 @@ def _app_script(workspace: Path) -> list:
         {"send": {"type": "system", "subtype": "init", "cwd": str(workspace), "model": "claude-haiku-5-5",
                   "permissionMode": "dontAsk", "apiKeySource": "none", "session_id": _APP_ID,
                   "tools": ["mcp__app__ping"], "mcp_servers": [{"name": "app", "source": "sdk", "status": "connected"}]}},
+        answered({"mcpServers": [server]}),
+        # The result goes last: after it the chat may close, and a later send would
+        # fail and end the fake before it read what the core still asked.
         {"send": {"type": "result", "subtype": "success", "session_id": _APP_ID, "is_error": False,
                   "result": "Synthetic answer", "num_turns": 1, "uuid": _APP_ID}},
-        answered({"mcpServers": [server]}),
     ]
 
 
