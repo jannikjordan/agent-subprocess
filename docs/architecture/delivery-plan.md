@@ -114,6 +114,12 @@ after `/clear` in Claude chats. The core checks settings for the Python SDK.
 [Model catalog](../guides/model-catalog.md),
 [sub-agents](../reference/chat-events.md#sub-agents)
 
+**0.20.0.** Claude sign-in works with a link and a pasted code, for servers
+without a browser. New Claude models and short suffixes of
+letters and digits such as `[2m]` work without a library update.
+[Sign-in guide](../guides/sign-in.md#claude-sign-in-with-a-link-and-a-code),
+[model catalog](../guides/model-catalog.md)
+
 Claude reports are supported on macOS for fresh ephemeral, fresh
 persistent and resumed `prompt_only` runs. Both providers support schemas
 on those routes on macOS, Linux x64 and Windows 11.
