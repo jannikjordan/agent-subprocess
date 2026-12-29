@@ -6,7 +6,10 @@ from contextlib import asynccontextmanager
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
 from _scenarios import install_fake
-from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished
+from agent_subprocess import (
+    AnswerSnapshot, ApprovalRequest, SessionFinished, SessionState, ToolCall, TurnFinished,
+    TurnStarted,
+)
 from test_native_sessions import (
     CLAUDE_ID, claude_approval, claude_response, claude_scenario, expected, native,
 )
@@ -90,6 +93,23 @@ class ClearCase(sessions.NativeSessionCase):
             if isinstance(event, TurnFinished):
                 return seen
             self.assertNotIsInstance(event, SessionFinished, f"{event!r}")
+
+    async def read(self, events, seen, *, ends, busy=False):
+        """Read on into `seen` until it has `ends` turn ends and, if asked, the text "busy". Turns overlap,
+        so their events come in no fixed order between them."""
+        while (sum(isinstance(event, TurnFinished) for event in seen) < ends
+               or busy and "busy" not in self.texts(seen)):
+            event = await anext(events)
+            self.assertNotIsInstance(event, SessionFinished, f"{event!r}")
+            seen.append(event)
+
+    def turns(self, seen):
+        """Each turn in the order it started: whether the CLI started it, its texts and its outcome."""
+        ends = {event.turn_id: event.outcome for event in seen if isinstance(event, TurnFinished)}
+        return [(started.command_id is None,
+                 self.texts([event for event in seen if getattr(event, "turn_id", None) == started.turn_id]),
+                 ends.get(started.turn_id))
+                for started in seen if isinstance(started, TurnStarted)]
 
     def states(self, seen):
         return [event.native_session_id for event in seen if isinstance(event, SessionState)]
@@ -392,10 +412,12 @@ class ClearTest(ClearCase):
                 script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), init(NEW_ID),
                           said("busy", session_id=NEW_ID), ended("late", 4, session_id=NEW_ID, **left)]
                 async with self.old_agent(script) as (_, session):
-                    events = session.events()
+                    events, seen = session.events(), []
                     await self.turn(session, events, "First")
-                    await self.turn(session, events, "/clear")
-                    self.assertEqual((await self.until(events, TurnFinished)).outcome, "interrupted")
+                    await self.accepted(session.send("/clear"))
+                    await self.read(events, seen, ends=2)
+                    self.assertEqual(self.turns(seen),
+                                     [(False, [], "completed"), (True, ["busy"], "interrupted")])
                     await self.close(session, events)
 
     @needs_debug_core
@@ -412,16 +434,16 @@ class ClearTest(ClearCase):
                           said("next", user_message_uuid=MINE, session_id=NEW_ID),
                           ended("next", 5, user_message_uuid=MINE, session_id=NEW_ID)]
                 async with self.old_agent(script) as (_, session):
-                    events = session.events()
+                    events, seen = session.events(), []
                     await self.turn(session, events, "First")
-                    await self.turn(session, events, "/clear")
+                    await self.accepted(session.send("/clear"))
+                    await self.read(events, seen, ends=1, busy=cli)
+                    await self.accepted(session.send("Next"))
+                    await self.read(events, seen, ends=2 + cli)
+                    own = [(False, [], "completed"), (False, ["next"], "completed")]
                     if cli:
-                        await self.until(events, AnswerSnapshot, text="busy")
-                    seen = await self.turn(session, events, "Next")
-                    if cli:
-                        self.assertEqual(seen[-1].outcome, "interrupted")
-                        seen = [await self.until(events, AnswerSnapshot), await self.until(events, TurnFinished)]
-                    self.assertEqual((self.texts(seen), seen[-1].outcome), (["next"], "completed"))
+                        own.insert(1, (True, ["busy"], "interrupted"))
+                    self.assertEqual(self.turns(seen), own)
                     await self.close(session, events)
 
     @needs_debug_core
@@ -435,16 +457,14 @@ class ClearTest(ClearCase):
                   said("next", user_message_uuid=MINE, session_id=NEW_ID),
                   ended("next", 6, user_message_uuid=MINE, session_id=NEW_ID)]
         async with self.old_agent(script) as (_, session):
-            events = session.events()
+            events, seen = session.events(), []
             await self.turn(session, events, "First")
-            await self.turn(session, events, "/clear")
-            seen = await self.turn(session, events, "Next")
-            shown = [(event.text, event.turn_id) for event in seen if isinstance(event, AnswerSnapshot)]
-            self.assertEqual(shown, [("other", seen[-1].turn_id)])
-            own = await self.until(events, AnswerSnapshot)
-            self.assertEqual(own.text, "next")
-            self.assertNotEqual(own.turn_id, seen[-1].turn_id)
-            await self.until(events, TurnFinished)
+            await self.accepted(session.send("/clear"))
+            await self.read(events, seen, ends=1)
+            await self.accepted(session.send("Next"))
+            await self.read(events, seen, ends=3)
+            self.assertEqual(self.turns(seen), [(False, [], "completed"), (False, ["next"], "completed"),
+                                                (True, ["other"], "completed")])
             await self.close(session, events)
 
     @needs_debug_core
@@ -456,11 +476,12 @@ class ClearTest(ClearCase):
                       ended("done", number, session_id=NEW_ID, **origin("run-9"))]
         script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), *turns]
         async with self.old_agent(script) as (_, session):
-            events = session.events()
+            events, seen = session.events(), []
             await self.turn(session, events, "First")
-            await self.turn(session, events, "/clear")
-            for _ in turns[::4]:
-                self.assertEqual((await self.until(events, TurnFinished)).outcome, "completed")
+            await self.accepted(session.send("/clear"))
+            await self.read(events, seen, ends=3)
+            self.assertEqual(self.turns(seen), [(False, [], "completed"), (True, ["busy 5"], "completed"),
+                                                (True, ["busy 6"], "completed")])
             await self.close(session, events)
 
     @needs_debug_core
