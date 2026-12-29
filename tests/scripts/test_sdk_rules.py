@@ -49,6 +49,30 @@ if set(REQUIRED_FEATURES) <= set(features): pass
             self.assertEqual(sdk_rules.python_lines(text, words), {1, 2})
             self.assertEqual(sdk_rules.brace_lines('if (provider === tables.CUTOFF_PROVIDER) {}', words), {1})
 
+    def test_policies_features_and_imported_constants(self):
+        words = sdk_rules.vocabulary()
+        for text in ('if policy == "auto_deny": pass', 'if name == "output_schema": pass',
+                     'if "interrupt" in wanted: pass',
+                     'from .._protocol_tables import CUTOFF_PROVIDER as CUT\nif provider == CUT: pass'):
+            with self.subTest(text), patch.object(sdk_rules, "constants", return_value={"CUTOFF_PROVIDER": {"claude"}}):
+                self.assertEqual(sdk_rules.python_lines(text, words), {text.count("\n") + 1})
+        text = "from .._protocol_tables import PROVIDERS\nif value not in PROVIDERS: pass"
+        self.assertEqual(sdk_rules.python_lines(text, words), set())
+
+    def test_generated_csharp_names(self):
+        words = sdk_rules.vocabulary()
+        self.assertEqual(sdk_rules.brace_lines("if (method == AuthMethods.Gui) {}", words), {1})
+
+    def test_an_event_kind_or_a_member_name_is_no_decision(self):
+        words = sdk_rules.vocabulary()
+        text = """if kind == "usage": pass
+if frame["kind"] == "sub_agents": pass
+if frame["text"] is None: pass
+if frame.keys() & {"text", "usage"}: pass
+"""
+        self.assertEqual(sdk_rules.python_lines(text, words), set())
+        self.assertEqual(sdk_rules.brace_lines('if (kind == "sub_agents") {}', words), set())
+
     def test_brace_languages(self):
         words = sdk_rules.vocabulary()
         for text in (

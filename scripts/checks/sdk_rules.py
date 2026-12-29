@@ -27,7 +27,7 @@ FLAGS = re.compile(r"(?i)^(_?is_?gui|needs_?caller_?terminal|(hello_?)?features|
 
 
 def vocabulary() -> frozenset[str]:
-    """The providers, permissions, modes and sign-in methods, from the protocol schemas."""
+    """The providers, permissions, modes, policies, sign-in methods and features, from the protocol."""
     return frozenset().union(*groups())
 
 
@@ -35,11 +35,13 @@ def vocabulary() -> frozenset[str]:
 def groups() -> list[set[str]]:
     """Protocol value groups eligible as lookup keys."""
     tables = generator.tables()
-    query = json.loads((ROOT / "src/protocol/schema/feature-status.schema.json").read_text())
+    query, common, run = (json.loads((ROOT / f"src/protocol/schema/{name}.schema.json").read_text())
+                          for name in ("feature-status", "common", "run"))
     permissions = query["$defs"]["run_query"]["properties"]["permissions"]["enum"]
     return [set(tables[name]) for name in ("PROVIDERS", "APPROVAL_MODES", "AUTH_METHODS",
             "AUTH_SOURCES", "AUTH_FEATURES", "NATIVE_TOOL_NAMES")] + [set(permissions),
-            set(tables["RUN_MODE"]["labels"]["retention"])]
+            set(tables["RUN_MODE"]["labels"]["retention"]), set(run["x-approval-policy"]["values"]),
+            set(common["x-discovery-features"])]
 
 
 def strings(value):
@@ -71,20 +73,53 @@ def constants() -> dict[str, set[str]]:
     return result
 
 
-def constant_decision(node: ast.AST, words: frozenset) -> bool:
+def imported(tree: ast.AST) -> dict[str, str]:
+    """The local names of the generated constants a module imports by name."""
+    return {alias.asname or alias.name: alias.name for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_protocol_tables")
+            for alias in node.names}
+
+
+def constant_name(node: ast.AST, names: dict[str, str]) -> str:
+    """The generated constant `node` reads, or nothing."""
+    if isinstance(node, ast.Name):
+        return names.get(node.id, "")
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in {"tables", "_protocol_tables"}:
+        return node.attr
+    return ""
+
+
+def constant_decision(node: ast.AST, words: frozenset, names: dict[str, str]) -> bool:
     """Recognize generated constants except complete-set membership validation."""
-    if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name) or node.value.id not in {"tables", "_protocol_tables"}:
-        return False
-    values = constants().get(node.attr, set())
-    return bool(values & words)
+    return bool(constants().get(constant_name(node, names), set()) & words)
 
 
-def validation(node: ast.AST) -> bool:
+def validation(node: ast.AST, names: dict[str, str]) -> bool:
     """Allow membership tests against a complete public value group."""
     if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.In, ast.NotIn)):
         return False
     target = node.comparators[0]
-    return isinstance(target, ast.Attribute) and constants().get(target.attr, set()) in groups()
+    if isinstance(target, ast.Call) and len(target.args) == 1:  # tuple(tables.NAME)
+        target = target.args[0]
+    name = target.attr if isinstance(target, ast.Attribute) else constant_name(target, names)
+    operations = [constants().get(table) for table in ("QUERY_OPERATIONS", "INVENTORY_OPERATIONS")]
+    return constants().get(name, set()) in [*groups(), *operations]
+
+
+def not_values(node: ast.AST) -> list[ast.AST]:
+    """The expressions inside `node` whose strings name a member or a kind of event,
+    which decides nothing."""
+    if isinstance(node, ast.Subscript):
+        return [node.slice]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
+        return [node.right] if "keys" in ast.dump(node.left) else []
+    if not isinstance(node, ast.Compare):
+        return []
+    subject = node.left
+    if isinstance(subject, ast.Subscript):
+        subject = subject.slice
+    name = subject.value if isinstance(subject, ast.Constant) else getattr(subject, "attr", getattr(subject, "id", ""))
+    return node.comparators if name == "kind" else []
 
 
 def _conditions(tree: ast.AST):
@@ -100,7 +135,8 @@ def _conditions(tree: ast.AST):
             yield node
         elif isinstance(node, ast.Dict):
             keys = [key.value for key in node.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)]
-            if keys and len(keys) == len(node.keys) and any(set(keys) <= group for group in groups()):
+            # Features also name frame members, so their keys alone are no lookup by value.
+            if keys and len(keys) == len(node.keys) and any(set(keys) <= group for group in groups()[:-1]):
                 yield from node.keys
 
 
@@ -114,30 +150,50 @@ def _decides(node: ast.AST, words: frozenset) -> bool:
 def python_lines(text: str, words: frozenset) -> set[int]:
     """The numbers of the lines that decide by one of `words` or by a feature."""
     lines = set()
-    for condition in _conditions(ast.parse(text)):
-        if validation(condition) or (isinstance(condition, ast.Compare) and validation(condition)):
+    tree = ast.parse(text)
+    local = imported(tree)
+    for condition in _conditions(tree):
+        if validation(condition, local):
             continue
+        skipped = {id(node) for parent in ast.walk(condition) for part in not_values(parent)
+                   for node in ast.walk(part) if isinstance(node, ast.Constant)}
         names = {node.id for node in ast.walk(condition) if isinstance(node, ast.Name)}
         attrs = {node.attr for node in ast.walk(condition) if isinstance(node, ast.Attribute)}
         if names & {"hello", "negotiated", "REQUIRED_FEATURES"} or "REQUIRED_FEATURES" in attrs:
             continue
         for node in ast.walk(condition):
-            if _decides(node, words) or (constant_decision(node, words) and not any(
-                validation(parent) and node in ast.walk(parent) for parent in ast.walk(condition))):
+            if id(node) in skipped:
+                continue
+            if _decides(node, words) or (constant_decision(node, words, local) and not any(
+                validation(parent, local) and node in ast.walk(parent) for parent in ast.walk(condition))):
                 lines.add(node.lineno)
     return lines
+
+
+@lru_cache(maxsize=1)
+def csharp_names() -> dict[str, str]:
+    """The value behind every constant of the generated C# tables, as `Class.Name`."""
+    result, owner = {}, ""
+    for line in (ROOT / "src/sdks/csharp/AgentSubprocess/Generated/Tables.g.cs").read_text("utf-8-sig").splitlines():
+        if found_class := re.search(r"\bclass (\w+)", line):
+            owner = found_class.group(1)
+        elif constant := re.search(r'\bconst string (\w+) = "([^"]*)"', line):
+            result[f"{owner}.{constant.group(1)}"] = constant.group(2)
+    return result
 
 
 def brace_lines(text: str, words: frozenset) -> set[int]:
     """The same for C# and TypeScript, read line by line."""
     literal = "|".join(sorted(map(re.escape, words)))
     table_names = "|".join(map(re.escape, (name for name, value in constants().items() if value & words)))
+    members = "|".join(re.escape(name) for name, value in csharp_names().items() if value in words)
     subject = re.compile(
-        rf"""["'](?:{literal})["']|\b(?:tables|ProtocolTables)\.(?:{table_names})\b|\b(?:Provider|Permissions?|ApprovalMode|AuthMethod|SignInMethod)\.[A-Z]\w*"""
+        rf"""\b(?:{members})\b|["'](?:{literal})["']|\b(?:tables|ProtocolTables)\.(?:{table_names})\b|\b(?:Provider|Permissions?|ApprovalMode|AuthMethod|SignInMethod)\.[A-Z]\w*"""
         r"|\b(?i:isgui|needscallerterminal)\b|\b[Ff]eatures\.(?:Contains|includes|has)\b")
+    kind = re.compile(r"""(?i)\bkind\b["'\]]*\s*(?:==|!=|===|!==|is\b)\s*["'][^"']*["']""")
     branch = re.compile(r'''==|!=|=>|\?\s|\b(?:if|switch|case|is|when|in)\b|\.(?:Contains|includes|has)\(|["\x27][^"\x27]+["\x27]\s*:|\[[^]]+\]\s*=''')
     return {number for number, line in enumerate(text.splitlines(), 1)
-            if not line.lstrip().startswith(("//", "*", "/*")) and not re.search(r"\b(?:hello|negotiated|REQUIRED_FEATURES)\b", line) and subject.search(line) and branch.search(line)}
+            if not line.lstrip().startswith(("//", "*", "/*")) and not re.search(r"\b(?:hello|negotiated|REQUIRED_FEATURES)\b", line) and subject.search(kind.sub("", line)) and branch.search(line)}
 
 
 def found(root: Path, words: frozenset) -> dict[str, list[int]]:
