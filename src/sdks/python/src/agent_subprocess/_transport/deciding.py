@@ -50,7 +50,7 @@ class Deciding:
             outcome = decision.outcome
             if isinstance(outcome, RunError):
                 if isinstance(self._operation, AuthOperation) and isinstance(self._inbound, AuthFrames):
-                    if self._operation.is_gui and decision.at == "expiry":
+                    if self._operation.gui_progress_sequence is not None and decision.at == "expiry":
                         # Preserve the GUI operation's interruption at the transport
                         # boundary. No synthetic result can verify provider cleanup.
                         if self._facts.session_failure is not None:

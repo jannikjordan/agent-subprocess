@@ -85,19 +85,24 @@ runs in its own process group:
     relies on the group scan alone.
   - On macOS a CLI that starts its own session still escapes cleanup.
 
+The SDK signals only the core process itself. It never signals provider groups, avoiding stale group IDs.
+
 ## If the core is killed
 
 On Linux the direct CLI child also receives SIGKILL through `PR_SET_PDEATHSIG` when the core dies.
 
+The Linux child arms the signal, then checks `getppid()` against the core PID. It exits before `exec` if the core already died.
+
 If the core alone is killed with SIGKILL, for example by the OOM killer, the CLI's
-descendants on Linux and the whole CLI group on macOS can outlive it. Version 0.3 has the
-same exposure when its Python host is killed.
+descendants on Linux and the whole CLI group on macOS can outlive it.
 
 The fault tests assert this residual so a change in behavior is noticed.
 
 ## Windows job containment
 
 On Windows each invocation starts inside a non-inheritable Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigned at creation through `PROC_THREAD_ATTRIBUTE_JOB_LIST`. No provider process runs outside the job, also under a parent job.
+
+Nested jobs are supported, including under a parent job that denies breakaway.
 
 When the core exits for any reason, Windows ends the provider tree. If the job cannot be created or assigned, the operation fails with `provider_error` and no provider starts.
 

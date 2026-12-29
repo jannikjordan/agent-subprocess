@@ -173,7 +173,6 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
     use crate::rules::run_rules::table;
     let registry = fake_cli::schemas::registry().unwrap();
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
-    let artifact = json!({"executable": std::env::temp_dir().join("codex"), "version": "1.2.3"});
     // Codes that both actions can end with.
     let shared = [
         "invalid_request",
@@ -218,43 +217,87 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
                 _ => vec![Failure::new(code, "Failed.")],
             };
             for error in errors {
-                // Every member the stages of an action set before they can fail.
-                // The claim is taken before any of them, and an update finds no
-                // usable CLI only before it reads the version it starts from.
-                let mut stages: Vec<&[&str]> = vec![match (action, code) {
-                    (_, "installer_busy") | ("update", "cli_missing") => &[],
-                    ("check", _) => &["installed", "available_version", "update_available"],
-                    _ => &["before", "after", "selected", "remedy"],
-                }];
-                // A package-managed check succeeds, so only the caller's stop can
-                // still end it after it names its reason and the manual route.
-                if action == "check" && matches!(code, "cancelled" | "invalid_request") {
-                    stages.push(&["installed", "reason"]);
-                }
-                for members in stages {
-                    let mut result =
-                        json!({"operation_id": "r1", "provider": "codex", "action": action});
-                    for &member in members {
-                        match member {
-                            "available_version" => result[member] = json!("1.2.4"),
-                            "update_available" => result[member] = json!(true),
-                            "remedy" => result[member] = json!("use_verified_executable"),
-                            "reason" => {
-                                let reason = "package_managed_installation";
-                                result[member] = json!(reason);
-                                offer_manual_route(&mut result, Provider::Codex, reason);
-                            }
-                            _ => result[member] = artifact.clone(),
-                        }
-                    }
-                    report_error(&mut result, Provider::Codex, &error);
+                for members in members_before_failure(action, code) {
+                    // Only the check of Claude reads a release channel.
+                    let provider = if members.contains(&"channel_unknown") {
+                        Provider::Claude
+                    } else {
+                        Provider::Codex
+                    };
+                    let mut result = result_with(provider, action, members);
+                    report_error(&mut result, provider, &error);
+                    let expected = members_kept(&result, code);
                     trim_failed(&mut result, error.code);
+                    assert_eq!(result, expected, "{action} {code} {members:?}");
                     let frame = json!({"type": "finished", "cli_update": result});
                     assert!(validator.is_valid(&frame), "{frame}");
                 }
             }
         }
     }
+}
+
+/// Every member set the stages of an action can have made before they fail.
+/// The claim is taken before any of them, and an update finds no usable CLI
+/// only before it reads the version it starts from.
+fn members_before_failure(action: &str, code: &str) -> Vec<&'static [&'static str]> {
+    const CHECKED: &[&str] = &["installed", "available_version", "update_available"];
+    const SELECTED: &[&str] = &["before", "after", "selected", "remedy"];
+    match (action, code) {
+        (_, "installer_busy") | ("update", "cli_missing") => vec![&[]],
+        // A check that names a reason succeeds, so only the caller's stop can
+        // still end it.
+        ("check", "cancelled" | "invalid_request") => vec![
+            CHECKED,
+            &["installed", "package_managed"],
+            &["installed", "channel_unknown"],
+        ],
+        ("check", _) => vec![CHECKED],
+        // The CLI that discovery offers afterwards can be gone.
+        (_, "installer_selection_mismatch") => vec![SELECTED, &["before", "after", "remedy"]],
+        // Only the update command ends like this: after `before`, ahead of `after`.
+        (_, "installer_execution_failed") => vec![&["before"]],
+        _ => vec![&[], &["before"], SELECTED, &["before", "after"]],
+    }
+}
+
+/// An unfinished result that holds these members.
+fn result_with(provider: Provider, action: &str, members: &[&str]) -> Value {
+    let name = provider.name();
+    let artifact = json!({"executable": std::env::temp_dir().join(name), "version": "1.2.3"});
+    let mut result = json!({"operation_id": "r1", "provider": name, "action": action});
+    for &member in members {
+        match member {
+            "available_version" => result[member] = json!("1.2.4"),
+            "update_available" => result[member] = json!(true),
+            "remedy" => result[member] = json!("use_verified_executable"),
+            "package_managed" => {
+                let reason = "package_managed_installation";
+                result["reason"] = json!(reason);
+                offer_manual_route(&mut result, provider, reason);
+            }
+            "channel_unknown" => result["reason"] = json!("update_channel_unknown"),
+            _ => result[member] = artifact.clone(),
+        }
+    }
+    result
+}
+
+/// What a failure with this code must leave of a result, written apart from the
+/// product's own table.
+fn members_kept(result: &Value, code: &str) -> Value {
+    let kept: &[&str] = match code {
+        "update_check_failed" => &["installed"],
+        "installer_selection_mismatch" => &["before", "after", "selected", "remedy"],
+        "installer_unavailable" => &["setup_url", "remedy"],
+        _ => &["before"],
+    };
+    let mut expected = result.clone();
+    expected.as_object_mut().unwrap().retain(|name, _| {
+        ["operation_id", "provider", "action", "outcome", "error"].contains(&name.as_str())
+            || kept.contains(&name.as_str())
+    });
+    expected
 }
 
 #[tokio::test]

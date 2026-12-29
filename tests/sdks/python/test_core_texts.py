@@ -92,9 +92,15 @@ class CoreTextTests(TestCase):
             for method in tables.AUTH_METHODS:
                 with self.subTest(provider=provider, method=method):
                     operation = _auth.AuthOperation(_ID, provider, "sign_in", method, 10.0, None)
-                    finished = operation.failure(RunError("timeout", "Late."), gui_started=operation.is_gui)
-                    hint = tables.AUTH_TIMEOUT_HINTS.get((provider, method))
-                    self.assertEqual(finished.result.error.message, f"Late. {hint}" if hint else "Late.")
+                    for started in (False, True):
+                        finished = operation.failure(RunError("timeout", "Late."), gui_started=started)
+                        hint = tables.AUTH_TIMEOUT_HINTS.get((provider, method))
+                        if not started and (provider, method) == ("claude", "gui"):
+                            hint = None
+                        self.assertEqual(finished.result.error.message, f"Late. {hint}" if hint else "Late.")
+                    route = (provider, method)
+                    self.assertEqual(operation.gui_progress_sequence, 2 if route == ("claude", "gui") else None)
+                    self.assertEqual(operation.needs_caller_terminal, route == ("claude", "terminal"))
 
     def test_installer_sources_and_codes_are_those_of_the_schemas(self):
         install = _schema("install-cli")

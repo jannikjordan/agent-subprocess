@@ -195,8 +195,8 @@ class AuthOperation:
         return self.deadline_seconds
 
     @property
-    def is_gui(self) -> bool:
-        return self.provider == "claude" and self.method == "gui"
+    def gui_progress_sequence(self) -> int | None:
+        return tables.AUTH_GUI_PROGRESS.get((self.provider, self.method))
 
     @property
     def needs_caller_terminal(self) -> bool:
@@ -219,7 +219,8 @@ class AuthOperation:
 
     def failure(self, error: RunError, *, gui_started: bool = False) -> Finished:
         """The result of a failure the SDK found itself, with the hint a core would have added."""
-        if error.code == "timeout" and (gui_started or not self.is_gui):
+        requires_progress = tables.AUTH_TIMEOUT_REQUIRES_GUI.get((self.provider, self.method), False)
+        if error.code == "timeout" and (gui_started or not requires_progress):
             hint = tables.AUTH_TIMEOUT_HINTS.get((self.provider, self.method))
             if hint:
                 error = RunError(error.code, f"{error.message} {hint}")
@@ -237,7 +238,7 @@ class AuthFrames(InboundFrames):
 
     @property
     def gui_started(self) -> bool:
-        return self.operation.is_gui and self.sequence == 2
+        return self.sequence == self.operation.gui_progress_sequence
 
     def accept(self, line):
         if not self._greeted:

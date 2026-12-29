@@ -14,7 +14,7 @@ Configured one-turn adapter startup and settlement checks.
   verification pass.
 - A mismatch interrupts the native turn and fails before publishing its answers.
 - The existing control deadline bounds this wait.
-- [Chat modes](chat-modes.md#workspace-and-modes) describes the early-init prompt gate and its timing limits.
+- [Chat modes](../reference/chat-modes.md#workspace-and-modes) describes the early-init prompt gate and its timing limits.
 - The init must report the expected model, workspace, manual mode, session ID, tool and
   MCP arrays, and `apiKeySource="none"`.
 - Missing or contradictory startup data refuses the run.
@@ -140,12 +140,12 @@ Configured one-turn adapter startup and settlement checks.
 - Claude auto-approve enables the bounded file-tool scope, Codex auto-approve new files
   and edits inside the workspace.
 - See [configured runs](../guides/configured-runs.md) for consent and discovery,
-  [approvals](auto-approve-scope.md#manual-approvals) for receipts and
-  [refusals](configured-run-behavior.md#compatibility-and-refusals) for remedies.
+  [approvals](../reference/auto-approve-scope.md#manual-approvals) for receipts and
+  [refusals](../reference/configured-run-behavior.md#compatibility-and-refusals) for remedies.
 
 ## Configured preference screening
 
-The [configuration screening contract](configuration-screening.md#ordinary-preferences-and-validation)
+The [configuration screening contract](../reference/configuration-screening.md#ordinary-preferences-and-validation)
 records Darwin system paths, Claude structural validation, effort-cap refusals,
 run-time team/model-switch overrides and Codex native tier preferences.
 These mappings need installed-version live qualification before enabling an OS
@@ -154,4 +154,4 @@ cell. Offline fixtures do not establish native override effectiveness.
 Automatic approval scope is evaluated only in Rust using retained native
 evidence. Missing proof leaves individual requests ineligible even when their
 provider's policy cell is qualified. See the
-[approval policy contract](approval-policies.md#optional-approval-policies).
+[approval policy contract](../reference/auto-approve-scope.md#optional-approval-policies).
