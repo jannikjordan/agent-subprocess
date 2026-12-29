@@ -1058,6 +1058,21 @@ fn outbound_frame_cap_counts_the_newline_before_writing() {
 }
 
 #[test]
+fn an_identity_after_a_reset_removes_the_waiting_context_reading() {
+    let writer = Writer::new();
+    writer.session_event(json!({"kind":"context"}), SessionCapacity::Context);
+    writer.session_event(json!({"kind":"session"}), SessionCapacity::Identity);
+    let mut queue = writer.shared.0.lock().unwrap();
+    let kinds: Vec<_> = std::iter::from_fn(|| queue.next())
+        .filter_map(|pending| match pending {
+            Pending::Session(frame, _) => Some(frame["kind"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [json!("session")]);
+}
+
+#[test]
 fn identity_reports_of_two_resets_are_never_merged() {
     let writer = Writer::new();
     for (id, capacity) in [

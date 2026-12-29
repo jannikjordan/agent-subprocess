@@ -359,7 +359,8 @@ impl Writer {
                 SessionCapacity::Report => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Report))
                 }),
-                SessionCapacity::Context => queue.frames.retain(|pending| {
+                // A new identity also ends what the old session still has to report.
+                SessionCapacity::Context | SessionCapacity::Identity => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Context))
                 }),
                 SessionCapacity::TitleUpdate => {
