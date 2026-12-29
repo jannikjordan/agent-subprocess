@@ -137,6 +137,31 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                     )
                     self.assertFalse((root / "provider.jsonl").exists())
 
+    async def test_a_trusted_restricted_run_decodes_no_control_frames(self):
+        finished = dict(type="finished", result=dict(
+            run_id=RUN, provider="codex", status="succeeded", text="Answer", error=None))
+        card = control("codex", 1, "approval_request", request_id="a1", kind="tool", decisions=["deny"],
+                       preview_complete=True, action={"tool": "Write", "input": {}, "paths": []})
+        for frames, expected in (((finished,), None), ((card, finished), "core_error")):
+            async with self.case_directory() as directory:
+                root = Path(directory).resolve()
+                binary = root / ("core.exe" if os.name == "nt" else "core")
+                steps = [
+                    {"emit": dict(type="hello", protocol=1, core_version="0.6.0", features=CURRENT)},
+                    *checked_steps(RUN),
+                    {"read_stdin": {"lines": 1}},
+                    *({"emit": frame} for frame in frames),
+                ]
+                install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "core.jsonl")
+                with (
+                    self.subTest(expected=expected),
+                    patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
+                    patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)),
+                ):
+                    result = await Client().run(RunRequest(
+                        "codex", root, Prompt.text("Synthetic"), workspace_trusted=True))
+                    self.assertEqual(result.error and result.error.code, expected, result)
+
     async def test_controls_preserve_all_ordinary_slots_and_overflow_notice(self):
         for count in (128, 129):
             with self.subTest(count=count):

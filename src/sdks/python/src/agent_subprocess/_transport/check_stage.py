@@ -155,6 +155,8 @@ class CheckStage:
             return
         assert isinstance(outcome, tuple) and self._hello is not None
         self._request, self._inbound = outcome
+        if self._lane:
+            self._inbound.use_control_lane()
         try:
             # What the request asks for is compared with the same hello again.
             self._inbound.accept(self._hello_line)

@@ -205,6 +205,7 @@ jobs:
       - run: python scripts/ci/run_python_tests.py
       - run: python scripts/checks/check_examples.py --verbose
       - run: python scripts/checks/code_size.py check
+      - run: python scripts/checks/sdk_rules.py check
       # After the test steps, so they always run and report; the
       # fixture exercises the candidate classifier. The packaging decision uses
       # the base classifier.

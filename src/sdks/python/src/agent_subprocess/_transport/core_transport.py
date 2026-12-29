@@ -4,6 +4,7 @@ import asyncio
 import itertools
 from collections.abc import Callable
 
+from .. import _protocol_tables as tables
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import CANCEL_FRAME
 from .._codec.results import Finished, Hello
@@ -23,7 +24,7 @@ from .locate import CoreLocation
 from .core_process import _CoreProcess
 from .reader import Reader
 
-WATCHDOG_SECONDS = 30.0
+WATCHDOG_SECONDS = float(tables.WATCHDOG_SECONDS)
 
 
 # The stdout reader pauses the pipe at twice this many unread bytes.

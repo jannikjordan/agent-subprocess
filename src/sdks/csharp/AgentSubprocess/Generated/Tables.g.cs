@@ -123,6 +123,14 @@ internal static class AuthFeatures
     public static readonly IReadOnlyList<string> All = [AuthStatus, BrowserSignIn, DeviceSignIn, TerminalSignIn, SignOut];
 }
 
+internal static class InventoryOperations
+{
+    public const string Run = "run";
+    public const string Interactive = "interactive";
+    public const string Auth = "auth";
+    public static readonly IReadOnlyList<string> All = [Run, Interactive, Auth];
+}
+
 internal static class TrustStored
 {
     public const string Absent = "absent";
@@ -212,16 +220,6 @@ internal static class TrustHelpers
     public const string Stopped = "stopped";
     public const string Unconfirmed = "unconfirmed";
     public static readonly IReadOnlyList<string> All = [Stopped, Unconfirmed];
-}
-
-internal static class NativeToolErrorCodes
-{
-    public const string InvalidRequest = "invalid_request";
-    public const string UnsupportedSetting = "unsupported_setting";
-    public const string PermissionDenied = "permission_denied";
-    public const string ImageGenerationFailed = "image_generation_failed";
-    public const string QuotaExceeded = "quota_exceeded";
-    public static readonly IReadOnlyList<string> All = [InvalidRequest, UnsupportedSetting, PermissionDenied, ImageGenerationFailed, QuotaExceeded];
 }
 
 internal static class NativeToolNames
@@ -557,6 +555,10 @@ internal static class Limits
     public const long MaxContentBytes = 262144;
     public const long MaxNoticeMessageBytes = 4096;
     public const long MaxQuestionTools = 1024;
+    public const long MaxRunTags = 16;
+    public const long MaxRunTagKeyBytes = 64;
+    public const long MaxRunTagValueBytes = 256;
+    public const long MaxRunTagsBytes = 2048;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;

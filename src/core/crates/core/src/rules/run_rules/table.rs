@@ -8,6 +8,7 @@ pub(crate) const EVENT_WINDOW_BYTES: usize = 34603008;
 pub(crate) const RECEIPT_BYTES: usize = 2048;
 pub(crate) const RECEIPT_FRAMES: usize = 16385;
 pub(crate) const TITLE_PERMITS: usize = 256;
+pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = "Image processing could not be fully cleaned up.";
 pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
@@ -137,6 +138,9 @@ pub(crate) const AUTH_LOGOUT_ENCRYPTED_LOAD: &str = "Codex logout failed to load
 pub(crate) const AUTH_LOGOUT_PARSE: &str = "Codex logout failed to parse stored authentication.";
 pub(crate) const AUTH_LOGOUT_DENIED: &str = "Codex logout was denied access to the authentication store.";
 pub(crate) const AUTH_LOGOUT_FAILED: &str = "The Codex App Server could not complete logout (JSON-RPC error -32603).";
+pub(crate) const MAX_IMAGE_BYTES: usize = 1048576;
+pub(crate) const MAX_IMAGE_COUNT: usize = 4;
+pub(crate) const MAX_IMAGE_BASE64_BYTES: usize = 1572864;
 pub(crate) const AUTH_PLANS: &[&str] = &["free", "go", "plus", "pro", "max", "ultra", "prolite", "promax", "team", "self_serve_business_prolite", "self_serve_business_usage_based", "business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus", "unknown"];
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
 pub(crate) const APP_SERVER_RESERVED_NAMES: &[&str] = &["workspace", "claude-in-chrome", "computer-use", "widgets"];
