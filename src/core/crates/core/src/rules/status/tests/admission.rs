@@ -243,3 +243,19 @@ fn images_with_a_usage_guard_need_their_own_receipt_on_windows() {
         (&json!(false), &json!("unsupported_input"))
     );
 }
+
+#[test]
+fn short_names_are_closed_where_workspace_reads_are() {
+    let asked = candidate("codex", &[]);
+    let arguments = json!({"operation": "run", "permissions": "workspace_read"});
+    for platform in [Platform::Linux, Platform::Win32] {
+        let closed = status(&asked, platform, Vec::new(), "codex_model_aliases", arguments.clone());
+        assert_eq!(
+            (&closed["reason"], &closed["message"]),
+            (
+                &json!("unsupported_route"),
+                &json!(crate::rules::run_rules::table::STATUS_WORKSPACE_READ_OS)
+            )
+        );
+    }
+}

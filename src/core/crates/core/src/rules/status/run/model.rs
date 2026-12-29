@@ -1,6 +1,6 @@
 //! The model catalog and the model families.
 
-use super::evaluate::Selected;
+use super::evaluate::{Selected, workspace_read_os};
 use super::{Ask, Status};
 use crate::providers::Provider;
 use crate::rules::model_catalog::{ALIASES, CHAT_NAMES, FEATURE as CATALOG};
@@ -48,6 +48,9 @@ fn alias_refusal(ask: &Ask, name: &str) -> Option<(&'static str, String)> {
     }
     if ask.query.chat && !facts.has_core(CHAT_NAMES) {
         return Some(("worker", table::STATUS_MODEL_UPGRADE.to_owned()));
+    }
+    if let Err((_, message)) = workspace_read_os(ask, profile) {
+        return Some(("unsupported_route", message));
     }
     let route = ask.route(&format!("{profile}/{keep}"));
     if let Some(Some(problem)) = route {

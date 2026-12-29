@@ -205,13 +205,18 @@ fn profile(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
             return Err(unsupported(table::CONFIGURED_UNAVAILABLE));
         }
     }
-    if selected.profile == "workspace_read" && ask.platform.name() != "darwin" {
-        return Err(unsupported(table::STATUS_WORKSPACE_READ_OS));
-    }
+    workspace_read_os(ask, selected.profile)?;
     if selected.profile != "user_cli"
         && (selected.any(&INTERACTIVE_FEATURES) || selected.any(&POLICIES))
     {
         return Err(unsupported(table::STATUS_CHAT_FEATURE));
+    }
+    Ok(())
+}
+
+pub(super) fn workspace_read_os(ask: &Ask, profile: &str) -> Result<(), Closed> {
+    if profile == "workspace_read" && ask.platform.name() != "darwin" {
+        return Err(unsupported(table::STATUS_WORKSPACE_READ_OS));
     }
     Ok(())
 }
