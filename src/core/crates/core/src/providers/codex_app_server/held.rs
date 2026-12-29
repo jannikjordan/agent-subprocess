@@ -136,6 +136,8 @@ pub(crate) struct HeldTurn<R> {
     /// The plan of the subscription check before this launch.
     plan: String,
     model: Option<String>,
+    /// The short name the catalog of this turn resolves into `model`.
+    family: Option<String>,
     effort: Option<String>,
     prompt: String,
     catalog: CodexCatalog,
@@ -166,6 +168,7 @@ impl<R: Route> HeldTurn<R> {
             route,
             plan,
             model: model.map(str::to_owned),
+            family: None,
             effort: effort.map(str::to_owned),
             prompt: prompt.to_owned(),
             catalog: CodexCatalog::default(),
@@ -181,6 +184,17 @@ impl<R: Route> HeldTurn<R> {
             usage: ThreadUsage::new(Totals::EMPTY_THREAD),
             turn_error: None,
         }
+    }
+
+    /// Take the model from the catalog by its family.
+    pub(crate) fn naming(mut self, family: Option<&str>) -> Self {
+        self.family = family.map(str::to_owned);
+        self
+    }
+
+    /// The ID a short name stood for, once the catalog has been read.
+    pub(crate) fn resolved_model(&self) -> Option<&str> {
+        self.family.as_ref().and(self.model.as_deref())
     }
 
     pub(crate) fn start() -> Vec<u8> {
@@ -305,7 +319,11 @@ impl<R: Route> HeldTurn<R> {
             }
             Stage::Config => Err(self.route.unrouted()),
             Stage::Models => {
-                let next = self.catalog.page(result).map_err(|_| self.route.bad_catalog())?;
+                // A short name fails as on the other routes; a named ID as before.
+                let next = self.catalog.page(result).map_err(|_| match &self.family {
+                    Some(_) => crate::rules::model_catalog::unavailable(),
+                    None => self.route.bad_catalog(),
+                })?;
                 if next.is_some() {
                     let params = CodexCatalog::params(next.as_deref(), true);
                     return Ok(self.advance(Stage::Models, "model/list", params));
@@ -333,6 +351,9 @@ impl<R: Route> HeldTurn<R> {
     /// Codex drops images for a model without image input after it reported
     /// them as kept, so the catalog decides before anything is sent.
     fn start_thread(&mut self) -> Result<Reply, Failure> {
+        if let Some(family) = &self.family {
+            self.model = Some(self.catalog.resolve(family, self.effort.as_deref())?);
+        }
         let Some(row) = self.catalog.input(self.model.as_deref()).filter(|row| row.images) else {
             return Err(self.route.refused(match &self.model {
                 Some(model) => format!("Codex does not list image input for the model {model}."),

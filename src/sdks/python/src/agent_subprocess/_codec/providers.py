@@ -38,6 +38,7 @@ def encode_list_providers(
         frame["status_answers"] = True
     if include_models and operation in (None, "run"):
         frame["include_models"] = True
+        frame["model_names"] = True
         operation = "run"
     if operation is not None:
         if operation not in ("run", "interactive", "auth"):
@@ -140,8 +141,9 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         error=error,
         features=tuple(raw.get("features", ())),
         models=None if "models" not in raw else tuple(
-            ModelInfo(row["id"], row["model"], row["display_name"], tuple(row["effort_levels"]),
-                      row["context_window"], tuple(row["aliases"])) for row in raw["models"]
+            ModelInfo(row["id"], row["display_name"], tuple(row["effort_levels"]), row["context_window"],
+                      row["family"], row["is_latest"], row["is_default"])
+            for row in raw["models"]
         ),
         model_catalog_error=_run_error(raw.get("model_catalog_error")),
     )

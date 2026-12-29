@@ -224,7 +224,7 @@ fn family_selection(frame: &Map<String, Value>, provider: Provider) -> Result<Op
 
 /// The model a run names: an ID, or a family. An SDK that sends
 /// `model_literal` leaves the difference to the core.
-fn model_choice(
+pub(crate) fn model_choice(
     frame: &Map<String, Value>,
     provider: Provider,
 ) -> Result<(ModelSelection, Option<String>), ()> {

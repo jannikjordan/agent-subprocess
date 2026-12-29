@@ -301,6 +301,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         usage_readings: Vec::new(),
         auth_source: None,
         staging: None,
+        resolved_model: None,
     };
     let guarded = request.artifact_dir.is_some()
             || request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
@@ -347,7 +348,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     });
     RunOutcome {
         run_id: request.run_id,
-        resolved_model: request.selection.model,
+        resolved_model: state.resolved_model.or(request.selection.model),
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
@@ -2003,6 +2004,7 @@ mod schema_tests {
             usage_readings: Vec::new(),
             auth_source: None,
             staging: None,
+            resolved_model: None,
         };
         for _ in 0..crate::wire::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();

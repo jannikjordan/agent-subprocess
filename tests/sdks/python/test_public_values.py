@@ -23,6 +23,11 @@ import agent_subprocess
 RECORDED = Path(__file__).with_name("public_values.json")
 
 
+# Classes whose fields changed since 0.17.0: the recorded repr is what that
+# release's pickle loads as now, which is not what a current value shows.
+CHANGED = {"ModelInfo"}
+
+
 def public_classes() -> dict[str, type]:
     return {
         name: value for name in agent_subprocess.__all__
@@ -58,12 +63,17 @@ def state(value) -> dict:
     return {"repr": repr(value), "hidden": hidden}
 
 
+# What an older pickle meant where that is not today's default.
+RESTORED = {"SessionRequest": {"model_literal": True}}
+
+
 def older(cls: type, added: list[str]):
     """The sample as a release without the `added` fields loads here: with their defaults."""
     value = sample(cls)
     for field in dataclasses.fields(cls):
         if field.name in added:
-            object.__setattr__(value, field.name, field.default)
+            restored = RESTORED.get(cls.__name__, {}).get(field.name, field.default)
+            object.__setattr__(value, field.name, restored)
     return value
 
 
@@ -98,8 +108,10 @@ class PublicValueTest(unittest.TestCase):
                     restored = pickle.loads(payload)
                     self.assertIs(type(restored), cls)
                     added = self.recorded[name].get("added")
+                    current = number and name in CHANGED
                     stored = number == 0 and added
-                    self.assertEqual(state(restored), state(older(cls, added)) if stored else expected)
+                    loaded = older(cls, added) if stored else sample(cls) if current else None
+                    self.assertEqual(state(restored), expected if loaded is None else state(loaded))
 
 
 def add_missing() -> None:

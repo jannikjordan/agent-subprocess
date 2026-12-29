@@ -34,6 +34,8 @@ pub(super) struct Prepared<'a> {
     pub(super) probe: TemporaryDirectory,
     pub(super) launch: Launch,
     pub(super) schema_operand: Option<FileOperand>,
+    /// Where `codex exec` takes the ID of a short name.
+    pub(super) model_operand: Option<FileOperand>,
 }
 
 pub(super) async fn execute(
@@ -127,7 +129,10 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand })
+    // Image turns resolve the name from the catalog they read themselves.
+    let model_operand = (request.model_family.is_some() && !generation && image_route.is_none())
+        .then(|| launch.add_model_operand());
+    Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand, model_operand })
 }
 
 /// Send the prompt the way the run holds it, and judge how the CLI ended.
@@ -152,7 +157,7 @@ async fn exchange(
                 plan.ok_or_else(image_input::unsupported)?,
                 (checked.settings().model, checked.settings().effort), &run.request.prompt, config_path(probe)?,
                 destination, prepared.templates.as_deref().zip(media),
-            );
+            ).naming(run.request.model_family.as_deref());
             Box::pin(send_generation(run, held, probe, settled, state)).await
         }
         (None, Some(media)) => {

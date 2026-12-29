@@ -57,9 +57,9 @@ The Corduno reference app has separate runtime evidence for older versions.
 ## Model catalog
 
 - Run inventory can ask the installed CLIs for their picker entries without a prompt.
-- Codex reports its picker ID and native launch selector separately.
-- Claude reports the CLI's resolved ID when supplied and the CLI's own selector
-  separately.
+- The core names each entry from the shape of its ID. No model table or version is
+  built in. [Entry rules](../protocol/inventory.md#model-catalog-extensions)
+- Claude entries use the CLI's resolved ID when it supplies one, else its selector.
 - The current catalog replies omit numeric context windows.
 
 - Observed on macOS, Codex CLI `0.179.0` returned nine visible entries through App
@@ -72,19 +72,15 @@ The Corduno reference app has separate runtime evidence for older versions.
 
 ### Family selectors
 
-- Configured Codex runs can select a family with a bare lowercase word such as `luna`.
-- The core reads the same App Server connection's catalog before opening the thread.
-- It checks the newest numeric version against the CLI's order, validates any explicit
-  effort, and verifies the effective thread model before sending the prompt.
+- A bare lowercase word such as `luna` selects a Codex family in runs and chats.
+- The core checks the newest numeric version against the CLI's order and validates any
+  explicit effort. Configured runs and chats also verify the effective thread model
+  before sending the prompt.
 - Catalog contents depend on the worker's CLI and account.
-
 - Restricted Codex runs use `codex exec --json`, whose answer events are completed
   snapshots.
 - Configured runs and [chat](chat-sessions.md#interactive-compatibility) can
   stream deltas.
-- Restricted family selection requires a catalog read with the same config isolation as
-  `exec` and an effective model to attest.
-- Use a literal model ID with restricted runs while those checks are pending.
 - See [configured runs](../guides/configured-runs.md) and the [integration
   guide](../guides/model-catalog.md#model-catalog-and-family-selectors).
 

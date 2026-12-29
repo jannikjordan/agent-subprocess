@@ -224,7 +224,9 @@ pub(super) struct CatalogProbe {
     pub(super) bytes: usize,
     pub(super) request_id: u64,
     pub(super) catalog: crate::rules::model_catalog::CodexCatalog,
+    /// Claude's rows. Codex rows stay in `catalog`, which also resolves names.
     pub(super) models: Option<Vec<crate::rules::model_catalog::Model>>,
+    pub(super) complete: bool,
 }
 
 impl ControlProbe for CatalogProbe {
@@ -242,7 +244,7 @@ impl ControlProbe for CatalogProbe {
             return Err(unavailable());
         }
         let message = object(record, &Shape::Unique).map_err(|_| unavailable())?;
-        if self.models.is_some() {
+        if self.complete {
             return Ok(Reply::Nothing);
         }
         if self.provider == Provider::Claude {
@@ -254,6 +256,7 @@ impl ControlProbe for CatalogProbe {
                 return Err(unavailable());
             }
             self.models = Some(claude_models(&response["response"])?);
+            self.complete = true;
             return Ok(Reply::Close);
         }
         if message.get("id").is_none() && message.get("method").is_some_and(Value::is_string) {
@@ -271,7 +274,7 @@ impl ControlProbe for CatalogProbe {
         } else if let Some(cursor) = self.catalog.page(&message["result"])? {
             Some(cursor)
         } else {
-            self.models = Some(std::mem::take(&mut self.catalog).inventory());
+            self.complete = true;
             return Ok(Reply::Close);
         };
         self.request_id += 1;
@@ -287,15 +290,44 @@ pub(crate) async fn inventory_models(
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Vec<crate::rules::model_catalog::Model>> {
+    let probe = read_catalog(provider, argv, cwd, stop, deadline).await?;
+    Ok(match provider {
+        Provider::Codex => probe.catalog.inventory(),
+        Provider::Claude => probe.models.ok_or_else(crate::rules::model_catalog::unavailable)?,
+    })
+}
+
+/// The ID that a Codex family name stands for, from the catalog of this CLI.
+pub(crate) async fn codex_family_id(
+    argv: &[OsString],
+    cwd: &Path,
+    (family, effort): (&str, Option<&str>),
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<String> {
+    let probe = read_catalog(Provider::Codex, argv, cwd, stop, deadline).await?;
+    Ok(probe.catalog.resolve(family, effort)?)
+}
+
+/// Read the whole catalog over the account launch, without a thread or prompt.
+async fn read_catalog(
+    provider: Provider,
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<CatalogProbe> {
     let launch = match provider {
         Provider::Codex => account_launch(provider, cwd)?,
         Provider::Claude => claude_usage_launch(),
     };
     let argv = command(argv, launch.argv());
-    let mut probe = CatalogProbe { provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None };
+    let mut probe = CatalogProbe {
+        provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None, complete: false,
+    };
     let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
     match run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget).await {
-        Ok(0) => probe.models.ok_or_else(|| crate::rules::model_catalog::unavailable().into()),
+        Ok(0) if probe.complete => Ok(probe),
         Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
         _ => Err(crate::rules::model_catalog::unavailable().into()),
     }

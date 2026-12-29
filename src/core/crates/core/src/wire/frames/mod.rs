@@ -8,7 +8,7 @@ mod status;
 
 pub use check::CheckFrame;
 pub use inventory::InventoryFrame;
-pub(crate) use run::REMOVED_ATTESTATION;
+pub(crate) use run::{REMOVED_ATTESTATION, model_choice};
 pub use run::RunFrame;
 pub use status::StatusFrame;
 #[cfg(test)]
