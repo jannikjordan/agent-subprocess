@@ -306,6 +306,7 @@ pub(crate) async fn run(
         && request
             .as_ref()
             .is_some_and(|request| request.method == Some(Method::Gui));
+    let takes_codes = request.as_ref().is_some_and(|request| request.reads_codes(&id));
     let deadline = request
         .as_ref()
         .map(|request| operation::deadline_after(request.seconds, start));
@@ -334,6 +335,7 @@ pub(crate) async fn run(
     let error = finish_error(
         result,
         gui,
+        takes_codes,
         stop.reason(),
         deadline.is_some_and(|end| Instant::now() >= end),
     );
@@ -344,11 +346,12 @@ pub(crate) async fn run(
 fn finish_error(
     result: Result<()>,
     gui: bool,
+    takes_codes: bool,
     reason: Option<StopReason>,
     expired: bool,
 ) -> Option<Failure> {
     match (result, reason) {
-        (Err(error), _) if gui && error.code() == Some("auth_cleanup_unsafe") => {
+        (Err(error), _) if (gui || takes_codes) && error.code() == Some("auth_cleanup_unsafe") => {
             Some(error.into_failure())
         }
         (_, Some(reason)) if gui => Some(match reason {
@@ -605,12 +608,23 @@ mod tests {
             let failure = finish_error(
                 Err(Failure::new(error, "synthetic").into()),
                 true,
+                false,
                 stop,
                 expired,
             );
             assert_eq!(failure.unwrap().code, expected);
         }
-        assert!(finish_error(Ok(()), true, None, false).is_none());
+        assert!(finish_error(Ok(()), true, false, None, false).is_none());
+    }
+
+    #[test]
+    fn unsafe_cleanup_wins_on_the_code_route_and_not_on_the_terminal_route() {
+        for (takes_codes, expected) in [(true, "auth_cleanup_unsafe"), (false, "invalid_request")] {
+            let result = Err(Failure::new("auth_cleanup_unsafe", "synthetic").into());
+            let stop = Some(StopReason::Invalid);
+            let failure = finish_error(result, false, takes_codes, stop, true);
+            assert_eq!(failure.unwrap().code, expected);
+        }
     }
 
     #[test]

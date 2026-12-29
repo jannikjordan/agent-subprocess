@@ -1,5 +1,6 @@
 //! The submissions that wait for a sign-in's prompt.
 
+use crate::rules::run_rules::table;
 use crate::wire::protocol::SignInCode;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,8 +16,11 @@ struct Waiting {
     refused: usize,
 }
 
-/// The codes the app submits, answered in the order they arrive. None stands
-/// for a submission whose code was not kept.
+/// One submission as it is answered: its code, or the sentence that refuses it.
+pub(super) type Submission = Result<SignInCode, &'static str>;
+
+/// The codes the app submits, answered in the order they arrive. A pushed None
+/// is a code the reader did not keep for its form.
 #[derive(Clone, Default)]
 pub(crate) struct Codes(Arc<(Mutex<Waiting>, Notify)>);
 
@@ -33,16 +37,16 @@ impl Codes {
     }
 
     /// The next submission. Cancel safe.
-    pub(super) async fn recv(&self) -> Option<SignInCode> {
+    pub(super) async fn recv(&self) -> Submission {
         loop {
             {
                 let mut waiting = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(code) = waiting.held.pop_front() {
-                    return code;
+                    return code.ok_or(table::AUTH_MESSAGE_CODE_FORMAT);
                 }
                 if waiting.refused > 0 {
                     waiting.refused -= 1;
-                    return None;
+                    return Err(table::AUTH_MESSAGE_CODE_NOT_AWAITED);
                 }
             }
             self.0.1.notified().await;
@@ -62,13 +66,20 @@ mod tests {
         }
         for turn in 0..WAITING + 2 {
             let code = codes.recv().await;
-            let expected = (turn < WAITING).then_some("synthetic-code");
-            assert_eq!(code.as_ref().map(SignInCode::expose), expected);
+            let expected = if turn < WAITING {
+                Ok("synthetic-code")
+            } else {
+                Err(table::AUTH_MESSAGE_CODE_NOT_AWAITED)
+            };
+            let code = code.as_ref().map(SignInCode::expose).map_err(|refusal| *refusal);
+            assert_eq!(code, expected);
         }
     }
 
-    #[test]
-    fn a_code_over_the_limit_is_not_kept() {
-        assert!(SignInCode::read(&"a".repeat(3000)).is_none());
+    #[tokio::test]
+    async fn a_code_over_the_limit_is_refused_for_its_format() {
+        let codes = Codes::default();
+        codes.push(SignInCode::read(&"a".repeat(3000)));
+        assert_eq!(codes.recv().await.err(), Some(table::AUTH_MESSAGE_CODE_FORMAT));
     }
 }
