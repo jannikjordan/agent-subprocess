@@ -1,7 +1,7 @@
 //! What the CLI's messages do to the turn.
 
 use super::*;
-use crate::providers::turn_failed;
+use crate::providers::{session_events, turn_failed};
 
 impl<'a> Connection<'a> {
     pub(super) async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
@@ -76,7 +76,25 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    /// Keep how full the thread is. A replay after a resume counts too.
+    fn observe_context(&mut self, method: &str, params: &Value) {
+        if method == "thread/tokenUsage/updated"
+            && params["threadId"] == self.thread
+            && let Some(readings) = &mut self.context
+        {
+            readings.observe(context::Reading::codex(params));
+        }
+    }
+
+    pub(super) async fn report_context(&mut self) -> Result<()> {
+        if let Some(data) = self.context.as_mut().and_then(context::Readings::take) {
+            self.events.send(ProviderEvent::SessionEvent(context::KIND, data)).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn observe_idle_usage(&mut self, method: &str, params: &Value) {
+        self.observe_context(method, params);
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);
         } else if !self.configured
@@ -171,6 +189,7 @@ impl<'a> Connection<'a> {
                     _ => {
                         let interactive_sample = !self.configured && method == "thread/tokenUsage/updated";
                         if interactive_sample && !self.drifted() {
+                            self.observe_context(&method, &params);
                             self.interactive_sample(turn.as_deref(), &params).await?;
                         }
                         if let Some(turn) = turn {
@@ -247,6 +266,7 @@ impl<'a> Connection<'a> {
                 }
             }
             turn.outcome = Some(outcome);
+            self.compaction_without_item(turn, &params["turn"]["error"]).await?;
             self.events.stop_grants(turn.id);
             if !self.configured {
                 let completed = outcome == "completed" && params["turn"]["error"].is_null();
@@ -297,11 +317,37 @@ impl<'a> Connection<'a> {
                 self.interactive_usage.ambiguous();
                 self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
             }
+            self.observe_compaction(turn, method, &params).await?;
             self.patch_notification(&mut turn.patches, None, method, &params)
                 .await?;
             turn.events
                 .notification(turn.id, method, &params, self.events)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Codex shows a compaction as an item of the turn that caused it.
+    async fn observe_compaction(&mut self, turn: &mut Turn, method: &str, params: &Value) -> Result<()> {
+        if self.context.is_none() || params["item"]["type"] != "contextCompaction" {
+            return Ok(());
+        }
+        let events = match method {
+            "item/started" => turn.compaction.start(Some(compaction::Trigger::Automatic)),
+            "item/completed" => turn.compaction.end(compaction::End::Completed, None).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        for data in events {
+            session_events::emit(self.events, turn.id, compaction::KIND, data).await?;
+        }
+        Ok(())
+    }
+
+    /// A turn that ends while a compaction is open reports no end of its item.
+    async fn compaction_without_item(&mut self, turn: &mut Turn, error: &Value) -> Result<()> {
+        let end = compaction::End::of_turn(turn.outcome == Some("interrupted"));
+        if let Some(data) = turn.compaction.end(end, error["message"].as_str()) {
+            session_events::emit(self.events, turn.id, compaction::KIND, data).await?;
         }
         Ok(())
     }
