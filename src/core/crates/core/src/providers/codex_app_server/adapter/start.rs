@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::base::time::at;
+use tokio::sync::watch;
 
 impl<'a> Connection<'a> {
     /// Start a message, or a compaction when there is none. Returns the turn,
@@ -13,12 +14,12 @@ impl<'a> Connection<'a> {
         text: Option<String>,
         controls: &mut mpsc::Receiver<Control>,
         store: &Store,
+        approval_changes: &mut watch::Receiver<()>,
     ) -> Result<(Option<Turn>, bool)> {
         let home = self.home.clone();
         let deadline = Instant::now() + CONTROL_TIMEOUT;
         let checked = Self::verify_store(&home, store, hook_label!("store-send"), deadline);
         tokio::pin!(checked);
-        let mut approval_changes = self.events.approval_changes();
         let mut closing = false;
         let mut title = None;
         let send = loop {
@@ -58,7 +59,17 @@ impl<'a> Connection<'a> {
             }
             self.sweep(None).await?;
         };
-        let turn = if send { Some(self.request_turn(id, text)?) } else { None };
+        // Asked at dispatch: the history can run out while the store is checked.
+        let forgotten = self.known.refusal().filter(|_| send && text.is_none());
+        let turn = match forgotten {
+            Some(refusal) => {
+                self.events.send(ProviderEvent::TurnFailure(id, refusal)).await?;
+                self.events.send(ProviderEvent::Finished(id, "failed")).await?;
+                None
+            }
+            None if send => Some(self.request_turn(id, text)?),
+            None => None,
+        };
         if let Some(title) = title.filter(|_| !closing && !self.drifted()) {
             self.rename(title)?;
         }

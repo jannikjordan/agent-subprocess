@@ -79,7 +79,8 @@ pub(crate) enum Outcome {
 }
 
 pub(super) struct Pending {
-    pub visible: Option<(String, OwnedSemaphorePermit)>,
+    /// The card the app has: its ID, the turn it names and the place for its end.
+    pub visible: Option<(String, u64, OwnedSemaphorePermit)>,
     pub request: Request,
     pub deadline: Option<tokio::time::Instant>,
     pub terminal: Option<&'static str>,

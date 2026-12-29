@@ -20,11 +20,11 @@ impl Input {
     }
 
     /// Whether the CLI no longer advertises the command this one sends.
-    fn withdrawn(&self, builtins: codec::Builtins) -> bool {
+    fn withdrawn(&self, compact: bool, rename: bool) -> bool {
         match self {
             Self::Turn(..) => false,
-            Self::Compact(_) => !builtins.compact,
-            Self::Rename(_) => !builtins.rename,
+            Self::Compact(_) => !compact,
+            Self::Rename(_) => !rename,
         }
     }
 }
@@ -80,10 +80,12 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn dispatch_prompt(&mut self) -> Result<()> {
-        let advertised = self.advertised();
+        let (compact, rename) = (self.can_compact(), self.rename_builtin);
+        let refused = self.queued_refusal().is_some();
         let prompt = self.prompt.as_mut().expect("checked prompt");
-        if prompt.input.withdrawn(advertised) {
-            // A commands-changed report can withdraw a command while it is queued.
+        if refused || prompt.input.withdrawn(compact, rename) {
+            // A commands-changed report can withdraw a command while it is queued,
+            // and what refuses a compaction can happen meanwhile.
             let started = prompt
                 .write
                 .as_mut()
@@ -112,6 +114,12 @@ impl<'a> Connection<'a> {
         }
         self.prompt_gate.set_deadline(prompt.deadline);
         Ok(())
+    }
+
+    /// Why the queued input, a compaction, must not be sent any more.
+    fn queued_refusal(&self) -> Option<Failure> {
+        let input = self.prompt.as_ref().map(|prompt| &prompt.input);
+        matches!(input, Some(Input::Compact(_))).then(|| self.compaction_refusal()).flatten()
     }
 
     /// The command of a queued input is gone: its caller learns why.
@@ -148,6 +156,7 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn input_written(&mut self, written: bool) -> Result<()> {
+        let refusal = self.queued_refusal();
         let Prompt {
             input,
             deadline,
@@ -156,7 +165,11 @@ impl<'a> Connection<'a> {
             ..
         } = self.prompt.take().expect("ready prompt");
         if !written {
-            if input.withdrawn(self.advertised()) {
+            if let Input::Compact(turn) = input
+                && let Some(refusal) = refusal
+            {
+                self.fail_compaction_request(turn, refusal).await?;
+            } else if input.withdrawn(self.can_compact(), self.rename_builtin) {
                 self.withdrawn(&input).await?;
             }
             return Ok(());

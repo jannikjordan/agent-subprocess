@@ -1,6 +1,7 @@
 //! Requests and replies of one connection, and what every message is checked for.
 
 use super::*;
+use crate::rules::run_rules::table;
 
 impl<'a> Connection<'a> {
     pub(super) async fn call(
@@ -12,6 +13,7 @@ impl<'a> Connection<'a> {
     ) -> Result<Value> {
         process::check_deadline(startup)?;
         let deadline = startup.min(Instant::now() + CONTROL_TIMEOUT);
+        let window = !params["config"]["model_context_window"].is_null();
         let pending = self.request(method, params)?;
         timeout_at(deadline, self.wait_for_response(method, &pending))
             .await
@@ -25,6 +27,8 @@ impl<'a> Connection<'a> {
             .map_err(|error| {
                 if method == "thread/read" {
                     AttestationRefusal::Locality.failure().into()
+                } else if window && error.message.contains("model_context_window") {
+                    Failure::unsupported(table::CHAT_CONTEXT_WINDOW_REFUSED).into()
                 } else {
                     remote_failure(&error, resume).into()
                 }

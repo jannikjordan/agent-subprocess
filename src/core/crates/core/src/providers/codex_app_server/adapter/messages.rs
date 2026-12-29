@@ -101,8 +101,13 @@ impl<'a> Connection<'a> {
 
     pub(super) fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         self.observe_context(method, params);
-        if let Some(id) = compact::named_turn(params).filter(|_| params["threadId"] == self.thread) {
-            self.known.remember(id);
+        // A replay at startup can start and end turns too.
+        if let Some(id) = compact::named_turn(params) {
+            if self.thread.is_empty() {
+                self.known.hold(params["threadId"].as_str().unwrap_or_default(), method, id);
+            } else if params["threadId"] == self.thread {
+                self.known.observe(method, id);
+            }
         }
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);
@@ -204,7 +209,7 @@ impl<'a> Connection<'a> {
                     }
                 }
                 if let Some(id) = named {
-                    self.known.remember(&id);
+                    self.known.observe(&method, &id);
                 }
                 Ok(())
             }
@@ -230,7 +235,7 @@ impl<'a> Connection<'a> {
             }
             message => {
                 let turn = turn.ok_or_else(unexpected_response)?;
-                turn.receive(message)
+                turn.receive(message, &self.known)
             }
         }
     }
@@ -244,6 +249,7 @@ impl<'a> Connection<'a> {
         if turn.requested.is_some() && turn.native.is_none() && !turn.ended() {
             return self.adopt(turn, method, &params).await;
         }
+        self.refuse_competing(turn, method, &params)?;
         if self.configured
             && turn.answer.is_none()
             && let Some(native) = turn.native.as_deref()
@@ -266,7 +272,7 @@ impl<'a> Connection<'a> {
             }
             let mut outcome = turn_outcome(&params)?;
             // Success of a compaction is what the CLI reported for it, never a guess.
-            if outcome == "completed" && turn.requested.as_ref().is_some_and(|requested| !requested.compacted) {
+            if outcome == "completed" && turn.requested.as_ref().is_some_and(|requested| !requested.done(&params)) {
                 outcome = "failed";
             }
             // Interactive turns keep their first outcome while an interrupt is pending.
@@ -280,7 +286,7 @@ impl<'a> Connection<'a> {
                 }
             }
             turn.outcome = Some(outcome);
-            self.compaction_without_item(turn, &params["turn"]["error"]).await?;
+            self.end_compaction(turn, &params["turn"]["error"]).await?;
             self.events.stop_grants(turn.id);
             if !self.configured && turn.requested.is_none() {
                 self.finish_usage(turn, outcome == "completed" && params["turn"]["error"].is_null()).await?;
@@ -359,32 +365,40 @@ impl<'a> Connection<'a> {
         if params["item"]["type"] != "contextCompaction" {
             return Ok(());
         }
-        let trigger = match &mut turn.requested {
-            Some(requested) => {
-                requested.compacted |= method == "item/completed";
-                compaction::Trigger::Requested
-            }
+        let trigger = match turn.requested {
+            Some(_) => compaction::Trigger::Requested,
+            None if self.context.is_none() => return Ok(()),
             None => compaction::Trigger::Automatic,
         };
-        if self.context.is_none() {
-            return Ok(());
-        }
         let item = params["item"]["id"].as_str();
-        let events = match method {
+        let events: Vec<Value> = match method {
             "item/started" => turn.compaction.start_item(item, Some(trigger)),
-            "item/completed" => turn.compaction.end_item(item).into_iter().collect(),
+            // The end of the requested one is decided with its turn.
+            "item/completed" => match &mut turn.requested {
+                Some(requested) => {
+                    requested.compacted |= turn.compaction.runs(item);
+                    Vec::new()
+                }
+                None => turn.compaction.end_item(item).into_iter().collect(),
+            },
             _ => Vec::new(),
         };
-        for data in events {
+        for data in events.into_iter().filter(|_| self.context.is_some()) {
             session_events::emit(self.events, turn.id, compaction::KIND, data).await?;
         }
         Ok(())
     }
 
-    /// A turn that ends while a compaction is open reports no end of its item.
-    async fn compaction_without_item(&mut self, turn: &mut Turn, error: &Value) -> Result<()> {
-        let end = compaction::End::of_turn(turn.outcome == Some("interrupted"));
-        if let Some(data) = turn.compaction.end(end, error["message"].as_str()) {
+    /// End what is still open with the turn: the requested compaction, or one
+    /// whose item never ended.
+    async fn end_compaction(&mut self, turn: &mut Turn, error: &Value) -> Result<()> {
+        let end = match (&turn.requested, turn.outcome) {
+            (Some(_), Some(outcome)) => compaction::End::of_outcome(outcome),
+            (_, outcome) => compaction::End::of_turn(outcome == Some("interrupted")),
+        };
+        if let Some(data) = turn.compaction.end(end, error["message"].as_str())
+            && self.context.is_some()
+        {
             session_events::emit(self.events, turn.id, compaction::KIND, data).await?;
         }
         Ok(())

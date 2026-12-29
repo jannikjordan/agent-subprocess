@@ -49,8 +49,11 @@ pub(super) fn worker_bits(ask: &Ask, selected: &Selected) -> Vec<&'static str> {
     if elevated(ask, selected).next().is_some() {
         bits.push(PERMISSION_MODES_BIT);
     }
-    if [context::USAGE, context::WINDOW, compaction::COMMAND].iter().any(|name| selected.has(name)) {
+    if selected.has(context::USAGE) {
         bits.push(context::FEATURE);
+    }
+    if [context::WINDOW, compaction::COMMAND].iter().any(|name| selected.has(name)) {
+        bits.push(compaction::FEATURE);
     }
     // The view needs the fields and turns of both earlier features.
     if selected.has(sub_agents::FEATURE) {

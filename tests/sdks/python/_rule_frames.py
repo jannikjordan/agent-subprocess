@@ -33,12 +33,13 @@ def _frames(name: str):
     return json.loads((_CONFORMANCE / f"{name}.json").read_text("utf-8"))
 
 
-async def _auth_call(client, provider: str, action: str, method: str | None, seen: Path | None = None):
+async def _auth_call(client, provider: str, action: str, method: str | None, seen: Path | None = None,
+                     **options):
     if action == "status":
         return await client.auth_status(provider)
     if action == "sign_out":
         return await client.sign_out(provider)
-    async with client.start_sign_in(provider, method=method) as session:
+    async with client.start_sign_in(provider, method=method, **options) as session:
         events = []
         async for event in session.events():
             events.append(event)

@@ -1740,7 +1740,7 @@ mod tests {
         }
     }
 
-    fn request(name: &str) -> approval::Request {
+    pub(super) fn request(name: &str) -> approval::Request {
         approval::Request {
             evidence: None,
             key: approval::Key {
@@ -1758,7 +1758,7 @@ mod tests {
         }
     }
 
-    fn runtime() -> tokio::runtime::Runtime {
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

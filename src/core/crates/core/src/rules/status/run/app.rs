@@ -75,7 +75,8 @@ fn bits(ask: &Ask, name: &'static str) -> Vec<&'static str> {
     let base = if ask.query.chat { CHAT_PROFILE } else { PROFILE };
     let bit = match name {
         PROFILE => base,
-        context::USAGE | context::WINDOW | compaction::COMMAND => context::FEATURE,
+        context::USAGE => context::FEATURE,
+        context::WINDOW | compaction::COMMAND => compaction::FEATURE,
         _ => name,
     };
     let session = ["interactive", "interactive_ephemeral", base];

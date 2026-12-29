@@ -39,6 +39,11 @@ pub use launch::select::{Settings, is_session_id, is_token};
 pub use launch::{Launch, Nested, Requirement};
 pub(crate) use launch::{CLAUDE_READ_TOOLS, FileOperand, SYSTEM_PROMPT_FILE_FLAG};
 
+/// Why a command that needs a free session is refused.
+pub(crate) fn turn_active() -> crate::base::failure::Failure {
+    crate::base::failure::Failure::new("turn_active", "A turn is already running.")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Codex,

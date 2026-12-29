@@ -2006,9 +2006,13 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     let slots = common::runner_seconds("session_queue_frames") as usize;
     let burst = slots * 2 - 1;
     let final_id = format!("burst-{}", burst - 1);
-    frames.extend((0..burst).map(
-        |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"}),
-    ));
+    // Stdin's queue holds one command per slot. A second slot's worth written
+    // before the first is admitted can overflow it, so wait in between.
+    let title =
+        |id| json!({"type":"set_title","command_id":format!("burst-{id}"),"title":"Synthetic"});
+    frames.extend((0..slots).map(title));
+    frames.push(json!({"wait_for_file":{"path":"slots-filled"}}));
+    frames.extend((slots..burst).map(title));
     frames.extend([
         json!({"touch":"burst-written"}),
         json!({"wait_for_file":{"path":"backpressure"}}),
@@ -2023,6 +2027,7 @@ fn a_paused_reader_burst_preserves_admitted_results_and_turn() {
     turn.extend([
         json!({"touch":"active"}),
         json!({"await_core":{"command_result":format!("burst-{}", slots - 1)}}),
+        json!({"touch":"slots-filled"}),
         json!({"wait_for_file":{"path":"burst-written"}}),
         json!({"assert_core_pending":{"command_result":final_id}}),
         json!({"touch":"backpressure"}),
