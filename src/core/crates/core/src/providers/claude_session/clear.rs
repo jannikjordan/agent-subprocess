@@ -309,7 +309,6 @@ impl Connection<'_> {
         // The new session offers nothing yet and owes no verdict.
         self.compact_proof.session_reset();
         self.records = Default::default();
-        self.report_commands().await?;
         self.native_id = None;
         self.title = None;
         let deadline = control_deadline(hook_label!("claude-attestation"));

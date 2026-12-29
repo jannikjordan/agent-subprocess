@@ -169,7 +169,7 @@ impl<'a> Connection<'a> {
                     if self.settings.requires_initialize_mode() || mode.is_some() {
                         check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
-                    let commands = &body["commands"];
+                    let commands = body.get("commands").unwrap_or(&Value::Null);
                     self.rename_builtin = codec::supports_builtin(commands, "rename");
                     self.compact_proof.initialized(commands);
                     return Ok(());
