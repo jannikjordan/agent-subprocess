@@ -67,6 +67,22 @@ class SessionQueue:
         self._core_discarded = 0
         self._sdk_discarded = 0
         self._finished = False
+        # Turns whose queued compaction start holds a place for its end.
+        self._owed: set[str | None] = set()
+
+    def _takes_reserved(self, event: _Event) -> bool:
+        """Whether the event is the end of a queued compaction start, which
+        fits even when nothing else does."""
+        if event["kind"] != "compaction" or event["data"]["status"] == "started":
+            return False
+        if event["turn_id"] not in self._owed:
+            return False
+        self._owed.discard(event["turn_id"])
+        return True
+
+    def _reserve_end(self, event: _Event) -> None:
+        if event["kind"] == "compaction" and event["data"]["status"] == "started":
+            self._owed.add(event["turn_id"])
 
     def begin_close(self, command_id: str) -> None:
         """Switch to close draining when the caller initiates close."""
@@ -103,6 +119,9 @@ class SessionQueue:
                 self._core_discarded += data["count"]
                 return True
         if _droppable(event) and _stream(event) in self._truncated:
+            return True
+        if self._takes_reserved(event):
+            self._append(event, wire_bytes)
             return True
 
         control = closing or awaiting_result or settled_result
@@ -156,6 +175,7 @@ class SessionQueue:
         return True
 
     def _append(self, event: _Event, wire_bytes: int) -> None:
+        self._reserve_end(event)
         if len(self._ready) < self._frames:
             self._ready.append(event)
         else:
@@ -294,7 +314,8 @@ class CreditedSessionQueue(SessionQueue):
         if not self._fits(wire_bytes) and _droppable(event):
             self._truncate(_stream(event))
             return True
-        while not self._fits(wire_bytes):
+        reserved = self._takes_reserved(event)
+        while not reserved and not self._fits(wire_bytes):
             victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
             if victim is None:
                 if self._closing and kind in PROTECTED_KINDS:
@@ -315,6 +336,7 @@ class CreditedSessionQueue(SessionQueue):
                     raise _bad_frame("The core exceeded its negotiated event window.")
                 raise WireError("consumer_stalled", "The session consumer did not drain events.")
             self._truncate(_stream(victim))
+        self._reserve_end(event)
         self._fifo.append((event, wire_bytes))
         self._used += wire_bytes
         return True

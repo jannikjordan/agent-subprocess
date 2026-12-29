@@ -53,6 +53,26 @@ class SessionQueueTest(unittest.TestCase):
                     delivered += event["kind"] == "session"
                 self.assertEqual(delivered, accepted)
 
+    def test_a_compaction_start_reserves_the_place_of_its_end(self):
+        start = {**_event("compaction", status="started"), "sequence": 1}
+        end = {**_event("compaction", status="interrupted"), "sequence": 3}
+        protected = {**_event("turn_finished", "t0"), "sequence": 2}
+        for queue in (SessionQueue("s1", "claude", frames=2, reserve_bytes=2),
+                      CreditedSessionQueue("s1", "claude", frames=2, window_bytes=8)):
+            with self.subTest(type(queue).__name__):
+                self.assertTrue(queue.offer(start, 4))
+                self.assertTrue(queue.offer(protected, 4))
+                queue.begin_close("c1")
+                self.assertTrue(queue.offer(end, 4))
+                # One place, for one end.
+                with self.assertRaises(WireError):
+                    queue.offer(end, 4)
+                queue.finish()
+                delivered = []
+                while (event := queue.pop()) is not None:
+                    delivered.append(event)
+                self.assertEqual(delivered, [start, protected, end])
+
     def test_runner_supplies_the_default_reserve_limits(self):
         runner = json.loads((REPOSITORY / "tests/conformance/runner.json").read_text("utf-8"))
         queue = SessionQueue("s1", "codex")
