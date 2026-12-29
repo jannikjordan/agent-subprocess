@@ -243,7 +243,7 @@ fn opt_ins(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
 }
 
 /// The message naming the worker bit a selection needs.
-fn needs(ask: &Ask, feature: &str, bit: &str) -> Closed {
+pub(super) fn needs(ask: &Ask, feature: &str, bit: &str) -> Closed {
     let text = table::STATUS_WORKER_BIT
         .replace("{label}", ask.label())
         .replace("{feature}", feature)
@@ -350,6 +350,7 @@ fn routes(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
         return Err(unsupported(problem.clone()));
     }
     if ask.query.chat {
+        chat::window(ask, selected)?;
         return chat::ephemeral(ask, selected);
     }
     let limit = selected.limit.then_some(turn_limit::FEATURE);

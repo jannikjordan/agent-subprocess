@@ -306,6 +306,9 @@ impl Connection<'_> {
     pub(super) async fn revoke_old_session(&mut self, old: &str) -> Result<()> {
         let accepted = self.cleared.accept(old);
         self.context.session_reset();
+        // The new session offers nothing yet and owes no verdict.
+        self.compact_proof.session_reset();
+        self.records = Default::default();
         self.native_id = None;
         self.title = None;
         let deadline = control_deadline(hook_label!("claude-attestation"));

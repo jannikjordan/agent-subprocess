@@ -1,6 +1,7 @@
 //! What the driver does with the commands of the app.
 
 use super::*;
+use crate::providers::{compaction, turn_active};
 
 pub(super) fn write_command_result(
     writer: &Writer,
@@ -90,20 +91,8 @@ impl<'a> Session<'a> {
                 unsupported()
             }
             "set_mode" if mode.as_ref().is_some_and(Result::is_err) => invalid(),
-            "send" | "set_mode" if self.turn.is_some() || self.pending_send.is_some() => {
-                Failure::new("turn_active", "A turn is already running.")
-            }
-            "send" => {
-                let text = frame.get("text").and_then(Value::as_str).filter(|text| {
-                    !text.is_empty() && text.len() <= TEXT_LIMIT && !text.contains('\0')
-                });
-                if let Some(text) = text {
-                    self.pending_send = Some((command, text.to_owned()));
-                    self.idle = None;
-                    return Ok(());
-                }
-                invalid()
-            }
+            "send" | "set_mode" if self.turn.is_some() || self.pending_send.is_some() => turn_active(),
+            "send" | compaction::COMMAND => return self.queue_turn(command, kind, &frame),
             "close" => {
                 self.writer
                     .discard_session_events_after(Instant::now() + CLOSE_GRACE);
@@ -181,8 +170,46 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    /// Hold a message or a compaction until the adapter can take it.
+    fn queue_turn(&mut self, command: Command, kind: &str, frame: &Map<String, Value>) -> Result<()> {
+        let text = frame.get("text").and_then(Value::as_str).filter(|text| {
+            !text.is_empty() && text.len() <= TEXT_LIMIT && !text.contains('\0')
+        });
+        let pending = if kind == "send" {
+            text.map(|text| Some(text.to_owned())).ok_or_else(invalid)
+        // A compaction also waits for the turns the CLI started by itself.
+        } else if self.any_turn() || self.pending_send.is_some() {
+            Err(turn_active())
+        } else {
+            Ok(None)
+        };
+        match pending {
+            Ok(text) => {
+                self.pending_send = Some((command, text));
+                self.idle = None;
+            }
+            Err(rejection) => {
+                self.reset_idle();
+                self.result(command, Some(&rejection));
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the waiting compaction cannot start: known only once the CLI has
+    /// named its commands, and a turn of its own can have opened since.
+    fn compaction_refusal(&self) -> Option<Failure> {
+        let unavailable = self.compact_refusal.map(|message| Failure::new("unsupported_operation", message));
+        unavailable.or_else(|| (!self.cli.is_empty()).then(turn_active))
+    }
+
     pub(super) fn begin_turn(&mut self, permit: mpsc::Permit<'_, Control>, state: &mut ProviderState) {
         let (command, text) = self.pending_send.take().expect("send is pending");
+        if text.is_none() && let Some(refusal) = self.compaction_refusal() {
+            self.result(command, Some(&refusal));
+            self.reset_idle();
+            return;
+        }
         let Some(terminal) = self.writer.turn_slot() else {
             self.result(command, Some(&event_backlog()));
             self.reset_idle();
@@ -194,7 +221,14 @@ impl<'a> Session<'a> {
         if self.request.app_tools.is_some() {
             state.app_turn_deadline = deadline.map(|by| (id, by));
         }
-        permit.send(Control::Send { turn: id, text });
+        // A compaction is no message: a mode change still needs one.
+        if text.is_some() {
+            self.turn_count = id;
+        }
+        permit.send(match text {
+            Some(text) => Control::Send { turn: id, text },
+            None => Control::Compact { turn: id },
+        });
         let command_id = command.id.clone();
         self.result(command, None);
         self.emit(
@@ -203,7 +237,6 @@ impl<'a> Session<'a> {
             json!({"command_id": command_id}),
             SessionCapacity::TurnStart,
         );
-        self.turn_count = id;
         self.trees.pause(Instant::now());
         self.turn = Some(Turn::new(id, Some(terminal), deadline));
     }

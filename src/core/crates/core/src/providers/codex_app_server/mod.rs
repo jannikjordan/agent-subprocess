@@ -245,6 +245,8 @@ struct ThreadSettings {
     mode: PermissionMode,
     resume_id: Option<String>,
     configured: bool,
+    /// The context window the app set; none leaves it to the CLI.
+    window: Option<u64>,
 }
 
 impl ThreadSettings {
@@ -259,6 +261,7 @@ impl ThreadSettings {
             mode,
             resume_id: resume_id.map(str::to_owned),
             configured: false,
+            window: None,
         })
     }
 
@@ -289,6 +292,9 @@ impl ThreadSettings {
         }
         if let Some(effort) = effort {
             params["config"]["model_reasoning_effort"] = json!(effort);
+        }
+        if let Some(window) = self.window {
+            params["config"]["model_context_window"] = json!(window);
         }
         if sandbox == Sandbox::WorkspaceWrite {
             // Override the single setting so Codex preserves other restrictions.

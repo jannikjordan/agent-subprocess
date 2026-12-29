@@ -35,9 +35,13 @@ pub(super) fn invalid_title() -> Failure {
 impl<'a> Connection<'a> {
     pub(super) fn observe_commands(&mut self, frame: &Value) {
         let id = frame["session_id"].as_str().filter(|id| is_session_id(id));
-        let builtin = codec::supports_rename(&frame["commands"]);
+        let builtin = codec::supports_builtin(&frame["commands"], "rename");
+        let own = id.is_some() && (!self.attested || id == self.native_id.as_deref());
+        if own {
+            self.compact_proof.listed(id, &frame["commands"]);
+        }
         if self.attested {
-            if id.is_some() && id == self.native_id.as_deref() {
+            if own {
                 self.rename_builtin &= builtin;
             }
         } else {

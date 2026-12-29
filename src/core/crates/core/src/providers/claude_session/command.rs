@@ -55,6 +55,13 @@ pub(crate) fn requirements() -> Launch {
     requirements_for(false, false)
 }
 
+/// Name the window the app set; the same flag at start, resume and reopen.
+pub(crate) fn add_window(launch: &mut Launch, window: Option<u64>) {
+    if let Some(tokens) = window {
+        launch.args.extend(["--autocompact".to_owned(), tokens.to_string()]);
+    }
+}
+
 /// Derive capability requirements from the same builder as the real launch.
 pub(crate) fn requirements_for(ephemeral: bool, title: bool) -> Launch {
     let selection = ModelSelection {

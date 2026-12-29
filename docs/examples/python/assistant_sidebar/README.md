@@ -36,6 +36,8 @@ The console declines questions, permission grants and incomplete previews.
 It reads provider events while waiting for input.
 On Ctrl-C the async context settles the session and the core declines pending approvals before ending the provider process.
 
+It skips [context and compaction events](../../../reference/chat-events.md#context-use-and-compaction).
+
 ## Sub-agents
 
 The chat asks to see sub-agents (`sub_agents=SubAgents()`).

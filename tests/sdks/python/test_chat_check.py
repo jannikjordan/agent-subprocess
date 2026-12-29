@@ -58,11 +58,11 @@ class ChatFixture(unittest.TestCase):
                         patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(self.core)})):
             self.enterContext(patched)
 
-    def script(self, *steps):
+    def script(self, *steps, hello=_HELLO):
         # A file of its own: Windows keeps the last one while its core exits.
         self.core = Path(tempfile.mkdtemp(dir=self.root)) / self.core.name
         os.environ[_locate.CORE_PATH_VARIABLE] = str(self.core)
-        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
+        install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": hello}, *steps]},
                         _OBSERVED)
         self.transports.clear()
 

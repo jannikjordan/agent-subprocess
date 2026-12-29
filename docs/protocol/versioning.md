@@ -15,6 +15,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `interactive_permission_modes` | Elevated approval mode | Mode attestation | [Modes](#interactive-feature-bits) |
 | `turn_usage` | Interactive operation | Optional `usage_summary` | [Events](session-events.md) |
 | `chat_context` | `context_events: true` | `context` and `compaction` events | [Events](session-events.md#context-and-compaction) |
+| `chat_compact` | `compact` command, `context_window` | A compaction turn | [Sessions](sessions.md#commands-and-turns) |
 | `auth` | `auth` or auth inventory | Auth progress and result | [Auth](auth.md) |
 | `claude_gui_auth` | `method: "gui"` | `gui_started`, GUI eligibility | [Auth](auth.md) |
 | `claude_code_sign_in` | `method: "code"`, `auth_code` | `code_challenge`, `code_answer` | [Auth](auth.md#sign-in-with-a-link-and-a-code) |

@@ -292,3 +292,28 @@ fn an_open_session_frame_is_judged_with_the_defaults_of_what_it_leaves_out() {
     let untrusted = json!({"cwd": cwd, "permissions": "user_cli"});
     assert_eq!(refusal(untrusted).as_deref(), Some(table::CHAT_CONSENT));
 }
+
+#[test]
+fn a_context_window_is_judged_before_any_start_with_the_same_text_everywhere() {
+    let cwd = std::env::temp_dir().display().to_string();
+    let refusal = |provider, window: Value| {
+        let frame = json!({"cwd": cwd, "permissions": "user_cli", "workspace_trusted": true,
+            "context_window": window});
+        check_open_session(provider, frame.as_object().unwrap())
+            .map(|refusal| (refusal.failure.code.to_string(), refusal.failure.message))
+    };
+    let refused = |code: &str, text: &str| Some((code.to_owned(), text.to_owned()));
+    for provider in [Provider::Claude, Provider::Codex] {
+        for window in [json!(0), json!(-1), json!(1.5), json!("200000"), json!(true)] {
+            let expected = refused("invalid_request", table::CHAT_CONTEXT_WINDOW);
+            assert_eq!(refusal(provider, window.clone()), expected, "{window}");
+        }
+    }
+    assert_eq!(
+        refusal(Provider::Claude, json!(99_999)),
+        refused("unsupported_setting", table::CHAT_CONTEXT_WINDOW_SMALL)
+    );
+    for (provider, window) in [(Provider::Claude, 100_000), (Provider::Codex, 1)] {
+        assert!(refusal(provider, json!(window)).is_none());
+    }
+}

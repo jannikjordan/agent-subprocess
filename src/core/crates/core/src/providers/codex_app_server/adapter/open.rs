@@ -69,7 +69,10 @@ impl<'a> Connection<'a> {
             ThreadSettings::configured(&request.cwd)?
         } else {
             let mode = PermissionMode::parse(&request.mode)?;
-            ThreadSettings::new(&request.cwd, mode, request.resume.as_deref())?
+            ThreadSettings {
+                window: request.context_window,
+                ..ThreadSettings::new(&request.cwd, mode, request.resume.as_deref())?
+            }
         };
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
@@ -123,6 +126,8 @@ impl<'a> Connection<'a> {
             resume_usage: None,
             interactive_usage: InteractiveUsage::default(),
             context: request.context_events.then(Default::default),
+            stale_window: request.context_window.is_some() && request.resume.is_some(),
+            known: KnownTurns::default(),
             agents: children::Children::default(),
         };
         for method in unsupported {
@@ -258,6 +263,11 @@ impl<'a> Connection<'a> {
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
         self.thread = thread.to_owned();
+        self.known.settle(thread);
+        let history = opened["thread"]["turns"].as_array().into_iter().flatten();
+        for id in history.filter_map(|turn| turn["id"].as_str()) {
+            self.known.remember(id);
+        }
         if let Some(baseline) = self.resume_usage.as_mut() {
             baseline.confirm(&opened["thread"]);
         } else if !self.configured && request.resume.is_some() {

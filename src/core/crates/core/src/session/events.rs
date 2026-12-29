@@ -4,6 +4,8 @@ use super::*;
 
 pub(crate) enum Control {
     Send { turn: u64, text: String },
+    /// A turn that only compacts the context.
+    Compact { turn: u64 },
     Interrupt(u64),
     SetMode { mode: String, deadline: Instant },
     SetTitle(String),
@@ -20,6 +22,8 @@ pub(crate) enum ProviderEvent {
     Cleared(Value, Option<u64>, gate::Replaced),
     /// The CLI left the session: its ID is no longer the chat's.
     Resetting,
+    /// Whether the CLI names a command of its own that compacts.
+    CompactCommand(bool),
     Event(u64, String, Value),
     /// An update of a turn that may have ended.
     Late(u64, &'static str, Value),
