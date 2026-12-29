@@ -13,7 +13,7 @@ from _binaries import real_core
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, observations, write_scenario
 from agent_subprocess._codec.inbound import InboundFrames
 from agent_subprocess._codec.providers import encode_list_providers
-from agent_subprocess._codec.errors import MissingCoreFeature
+from agent_subprocess._codec.errors import MissingCoreFeature, WireError
 from agent_subprocess._codec.run_request import prepare_run
 
 
@@ -70,6 +70,19 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(codex.models, (ModelInfo("gpt-9-sol", "GPT-9 Sol", ("low",), None, "sol", True),))
         self.assertIsNone(claude.models)
         self.assertEqual(claude.model_catalog_error.code, "model_catalog_unavailable")
+
+    def test_a_row_without_names_is_a_bad_frame(self):
+        row = {"id": "gpt-9-sol", "display_name": "GPT-9 Sol", "effort_levels": ["low"], "context_window": None}
+        base = dict(provider="codex", executable=None, version=None, compatible=True, auth_status="signed_in",
+                    plan=None, limits=[], usage_status="not_requested", error=None)
+        for extra in ({"model": "gpt-9-sol", "aliases": ["sol"]}, {"family": "sol", "is_latest": True}):
+            with self.subTest(extra=extra):
+                reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+                reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.19.0", "features": CURRENT}))
+                entries = [dict(base, models=[{**row, **extra}]), dict(base, provider="claude")]
+                with self.assertRaises(WireError) as raised:
+                    reader.accept(line({"type": "finished", "providers": entries}))
+                self.assertEqual(raised.exception.code, "core_error")
 
     def test_without_an_inventory_no_short_name_is_promised(self):
         info = ProviderInfo("codex")
