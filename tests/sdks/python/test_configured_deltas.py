@@ -83,6 +83,7 @@ class SelectionTest(unittest.TestCase):
     def test_configured_discard_notice_preserves_cancelled_terminal(self):
         from agent_subprocess._codec.inbound import InboundFrames
         decoder = InboundFrames('r', 'codex', opt_ins=frozenset({'workspace_trusted', 'answer_deltas'}))
+        decoder.use_control_lane()
         def accept(frame):
             return decoder.accept(json.dumps(frame).encode())
         accept(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT))

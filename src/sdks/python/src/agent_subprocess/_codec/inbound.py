@@ -64,12 +64,14 @@ class InboundFrames:
         self._last_sequence = 0
         self._controls = None
         self._tables = _TABLES[self._operation]
-        if "workspace_trusted" in opt_ins and not {"images", "max_used_percent"} & opt_ins:
-            self._controls = SessionFrames(*self._run, configured_run=True)
-            self._controls._greeted = True
-            # Read each control frame with the table that checks it.
-            self._tables = {**self._tables, **{kind: self._controls._tables[kind]
-                                               for kind in ("session_event", "commands_done")}}
+
+    def use_control_lane(self) -> None:
+        """Also read a run's control frames, as the core's answer to its check says."""
+        self._controls = SessionFrames(*self._run, configured_run=True)
+        self._controls._greeted = True
+        # Read each control frame with the table that checks it.
+        self._tables = {**self._tables, **{kind: self._controls._tables[kind]
+                                           for kind in ("session_event", "commands_done")}}
 
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""

@@ -1028,6 +1028,7 @@ class FeatureTest(unittest.TestCase):
 
     def test_a_configured_control_frame_is_parsed_once(self):
         stream = InboundFrames("r1", "claude", frozenset({"workspace_trusted"}))
+        stream.use_control_lane()
         stream.accept(dump(HELLO))
         stream.select_credit(False)
         notice = {"type": "session_event", "session_ref": "r1", "provider": "claude", "sequence": 1,
