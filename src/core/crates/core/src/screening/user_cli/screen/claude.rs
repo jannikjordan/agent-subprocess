@@ -1,7 +1,8 @@
 //! Claude ordinary sources. Managed policy is deliberately never opened.
 
 use super::*;
-use crate::providers::claude_context_selector;
+use crate::providers::split_variant;
+use crate::rules::model_catalog::{family_token, id_family};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -302,7 +303,7 @@ fn effort_rank(value: &Value, cap: bool) -> Option<usize> {
 // Native model settings match canonical IDs, aliases, context suffixes and dated
 // snapshots. Distinct known families/versions cannot impose caps on each other.
 fn model_key(model: &str) -> &str {
-    let (base, _) = claude_context_selector(model);
+    let (base, _) = split_variant(model);
     if let Some((base, date)) = base
         .rsplit_once('-')
         .filter(|_| base.starts_with("claude-"))
@@ -313,12 +314,18 @@ fn model_key(model: &str) -> &str {
     }
     base
 }
+/// Words the CLI takes as a model that name none, so a limit on any model may
+/// concern them: `default` is the account's choice, `best` the CLI's pick, and
+/// `opusplan` runs one model in plan mode and another outside it.
+const NOT_A_MODEL: [&str; 3] = ["default", "best", "opusplan"];
+
+/// The family a full ID names. A plain word is its own family, known here or not.
 fn family(model: &str) -> Option<&str> {
-    let (model, _) = claude_context_selector(model);
-    if let Some(id) = model.strip_prefix("claude-") {
-        return id.split('-').next();
+    let (model, _) = split_variant(model);
+    if model.starts_with("claude-") {
+        return id_family(Provider::Claude, model);
     }
-    matches!(model, "sonnet" | "haiku" | "opus" | "fable").then_some(model)
+    (family_token(model) && !NOT_A_MODEL.contains(&model)).then_some(model)
 }
 
 /// Refuse possible explicit-effort downgrades before any native process starts.
@@ -344,13 +351,15 @@ pub(crate) fn effort_caps(
         }) {
             exact.push(row);
         } else {
+            // Between two IDs, another version is as unrelated as another family.
+            // A word may be short for a longer one, so either start relates them.
             let unrelated = model.is_some_and(|model| match (family(model), family(key)) {
-                (Some(a), Some(b)) if a != b => true,
                 (Some(_), Some(_))
                     if model.starts_with("claude-") && key.starts_with("claude-") =>
                 {
                     true
                 }
+                (Some(a), Some(b)) => !a.starts_with(b) && !b.starts_with(a),
                 _ => false,
             });
             if !unrelated {

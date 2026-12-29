@@ -9,6 +9,7 @@ Authentication methods, events and outcomes in the Python SDK.
 | Device | Codex | Qualified routes | 0.178.0 | `AuthDeviceChallenge` |
 | GUI | Claude | Qualified Linux, macOS, Windows desktops | 2.1.351 | `AuthGuiStarted` |
 | Terminal | Claude | macOS, Linux with subreaper, Windows console | 2.1.351 | `AuthTerminalStarted` |
+| Code | Claude | No desktop or terminal needed | 2.1.351 | `AuthCodeChallenge` |
 
 See [authentication evidence](../evidence/accounts.md#authentication-route-observations).
 
@@ -40,6 +41,23 @@ On qualified Linux, macOS and Windows desktops, call `client.start_sign_in("clau
 Call `client.start_sign_in("claude", method="terminal")` from a foreground controlling terminal on macOS, Linux with child subreaper support, or an existing Windows console.
 
 `AuthTerminalStarted` signals launch with direct terminal handles. Complete sign-in there. Whoever provides the terminal, such as an IDE or SSH session, can see Claude's output as with `claude auth login`.
+
+### Claude sign-in with a link and a code
+
+Call `client.start_sign_in("claude", method="code")`. The core runs `claude auth login` over pipes.
+
+| Member | Effect |
+| --- | --- |
+| `AuthCodeChallenge.url` | The provider's sign-in link, usable on any device |
+| `await session.submit_code(code)` | Write the code once; returns `None`, `invalid_request` when nothing was written, or `auth_flow_failed` when the sign-in ended before the answer |
+
+| Ending | `error.code` |
+| --- | --- |
+| The CLI did not accept the code | `auth_code_rejected` |
+| No usable link within 30 seconds, or output the library cannot read | `unsupported_setting` |
+| The CLI failed otherwise | `auth_flow_failed` |
+
+Only the subscription sign-in is offered. See the [guide](../guides/sign-in.md#claude-sign-in-with-a-link-and-a-code).
 
 ### Codex device sign-in
 
@@ -75,18 +93,19 @@ async def sign_in(client: Client, show_device_challenge):
 - The snapshot can show an account that finished signing in during cleanup.
 - The terminal outcome still reflects the cancellation or timeout.
 
-For Claude GUI sign-in, `auth_cleanup_unsafe` takes precedence over
-cancellation or timeout. The account status is `unknown`. The core
+For Claude GUI and code sign-in, `auth_cleanup_unsafe` takes precedence over
+cancellation or timeout. The account status is `unknown`. For GUI, the core
 continues cleanup and retains the store claim after returning the result.
 
 ### Check sign-in availability
 
 - Use `list_providers(operation="auth")` and `entry.feature_status(operation="auth")`
   for the worker's candidate checks.
-- Both providers return entries for status, browser, device, GUI, terminal and sign-out.
+- Both providers return entries for status, browser, device, GUI, terminal, code and sign-out.
 - Codex offers device sign-in.
 - Claude offers GUI sign-in on qualified desktops and terminal sign-in when the caller
   provides supported handles.
+- Claude offers code sign-in when the CLI declares `auth login`. A real code is tested on Linux only.
 - On macOS, the GUI route requires graphics access in the caller's login session.
 - If that check fails, `gui_sign_in` reports `desktop_unavailable` and sign-in returns
   `auth_terminal_required` before launching login.

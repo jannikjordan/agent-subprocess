@@ -203,6 +203,8 @@ A checklist for coding agents that add this library to a project.
 2. Check which sign-in routes are available with an auth inventory.
 3. For Claude GUI sign-in on Linux, macOS and Windows desktops, check
    `gui_sign_in` with `ProviderInfo.feature_status(operation="auth")`.
+4. For servers without a desktop, check `code_sign_in` the same way and use
+   `method="code"`. A real code is tested on Linux only.
 
 **Tests**
 

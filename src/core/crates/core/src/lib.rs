@@ -258,9 +258,13 @@ async fn dispatch(
     if matches!(&first, Inbound::Auth(..)) {
         writer.monitor_auth_output(stop_handle.clone());
     }
+    let codes = account::host_auth::Codes::default();
+    let submitted = codes.clone();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
+                // Only the reader of a sign-in yields one.
+                Inbound::AuthCode(code) => submitted.push(code),
                 Inbound::Cancel | Inbound::Eof => stop_handle.request(StopReason::Cancel),
                 _ => stop_handle.request(StopReason::Invalid),
             }
@@ -273,7 +277,7 @@ async fn dispatch(
             let cleanup = outcome.settle(writer, &stop, deadline).await;
             outcome.finish(writer, &stop, cleanup, deadline);
         }
-        Inbound::Auth(id, request) => account::host_auth::run(id, request, writer, &stop, start).await,
+        Inbound::Auth(id, request) => account::host_auth::run(id, request, writer, &stop, start, codes).await,
         Inbound::WorkspaceTrust(id, request) => {
             writer.finish_trust(account::trust::run(id, request, &stop, start).await)
         }

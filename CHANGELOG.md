@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.20.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Use an allowed effort in configured runs. Limits on `haiku` and `claude-3-5-haiku-...` IDs now cover both.
+- Update a separately installed core together with the SDK. A 0.19 core is refused.
+- Read sign-in events while the sign-in runs. Unread challenges are now dropped once it ends.
+
+### Added
+
+- **Claude sign-in:** `method="code"` signs in with a link and a pasted code. `auth_code_rejected` means Claude refused the code. [Guide](docs/guides/sign-in.md)
+
+### Fixed
+
+- **Claude effort limits:** a limit on one model no longer refuses the new short name of an unrelated one.
+- **New Claude models:** suffixes of 1-16 ASCII letters or digits in brackets, such as `[2m]`, work. [Guide](docs/guides/model-catalog.md)
+- **Models:** reading Claude usage and the Claude model list no longer names `haiku` or an effort. Neither read sends a prompt.
+
 ## 0.19.0
 
 <!-- Generated from changes/ -->

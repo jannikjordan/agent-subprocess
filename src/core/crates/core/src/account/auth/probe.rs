@@ -340,8 +340,9 @@ pub(super) fn is_cancelled(error: &Error) -> bool {
 pub(super) fn claude_usage_launch() -> Launch {
     claude_launch(
         Permission::PromptOnly,
-        Some("haiku"),
-        Some("low"),
+        // No prompt is ever sent, so no model or effort is named.
+        None,
+        None,
         "stream-json",
         Session::Ephemeral,
     )

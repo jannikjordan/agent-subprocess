@@ -245,8 +245,10 @@ The error names `maxEffortLevel` or `modelSettings.maxEffortLevel`.
 | --- | --- |
 | Resolved per-model cap | Replaces source's global cap, including `max` exemption |
 | Known distinct model family/version | Ignore cap |
-| Ambiguous selection/matching version | Resolve aliases conservatively |
-| Canonical IDs, dated snapshots, documented `[1m]` suffix | Match |
+| Plain word such as `sonnet` or a new one | Its own family; a word that starts the other one stays related |
+| `default`, `best`, `opusplan` | Name no model: every cap applies |
+| Ambiguous selection/matching version | Refuse |
+| Canonical IDs, dated snapshots, suffixes such as `[1m]` | Match |
 | Bare family alias | Cannot prove version-specific exemption |
 
 - Check each source independently. An exemption cannot mask another source's cap.

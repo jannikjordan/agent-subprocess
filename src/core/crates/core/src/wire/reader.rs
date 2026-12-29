@@ -1,6 +1,6 @@
 //! The stdin reader thread and its bounded lines.
 
-use super::frames::{Inbound, parse_frame, parse_operation_frame};
+use super::frames::{Inbound, SignInCode, parse_frame, parse_operation_frame};
 use super::protocol::MAX_SDK_FRAME;
 use super::writer::Writer;
 use crate::base::failure::Failure;
@@ -51,34 +51,40 @@ pub fn spawn_reader(
 fn next_frame(
     input: &mut impl BufRead,
     session: bool,
-    auth: bool,
+    auth: Option<bool>,
     first: bool,
     stop: &StopHandle,
 ) -> Inbound {
     match read_line(input) {
         Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
-        Ok(Some(line)) if auth => {
-            if std::str::from_utf8(&line)
-                .ok()
-                .and_then(|text| {
-                    crate::providers::parse_object(text, &crate::providers::Shape::Unique)
-                })
-                .is_some_and(|frame| {
-                    frame.len() == 1
-                        && frame.get("type").and_then(Value::as_str) == Some("cancel")
-                })
-            {
-                stop.request(StopReason::Cancel);
-                Inbound::Cancel
-            } else {
-                stop.request(StopReason::Invalid);
-                Inbound::Invalid
-            }
-        }
+        Ok(Some(line)) if let Some(codes) = auth => auth_frame(&line, codes, stop),
         Ok(Some(line)) => parse_frame(&line, first),
         Ok(None) => Inbound::Eof,
         Err(()) => Inbound::Invalid,
     }
+}
+
+/// What may follow a sign-in request: a cancel, and where the sign-in `reads_codes`
+/// a code for its prompt.
+fn auth_frame(line: &[u8], reads_codes: bool, stop: &StopHandle) -> Inbound {
+    let mut frame = std::str::from_utf8(line)
+        .ok()
+        .and_then(|text| crate::providers::parse_object(text, &crate::providers::Shape::Unique))
+        .unwrap_or_default();
+    match (frame.get("type").and_then(Value::as_str), frame.len()) {
+        (Some("cancel"), 1) => {
+            stop.request(StopReason::Cancel);
+            return Inbound::Cancel;
+        }
+        (Some("auth_code"), 2) if reads_codes => {
+            if let Some(Value::String(code)) = frame.remove("code") {
+                return Inbound::AuthCode(SignInCode::read(&code));
+            }
+        }
+        _ => {}
+    }
+    stop.request(StopReason::Invalid);
+    Inbound::Invalid
 }
 
 /// The first request, and before it the `check` that may precede it: after
@@ -89,7 +95,7 @@ fn first_request(
     sender: &mpsc::Sender<Inbound>,
     stop: &StopHandle,
 ) -> Inbound {
-    let frame = next_frame(input, false, false, true, stop);
+    let frame = next_frame(input, false, None, true, stop);
     let Inbound::Check(check) = &frame else {
         return frame;
     };
@@ -97,7 +103,7 @@ fn first_request(
     if sender.blocking_send(frame).is_err() {
         return Inbound::Eof;
     }
-    let next = next_frame(input, false, false, true, stop);
+    let next = next_frame(input, false, None, true, stop);
     if asked.allows(&next) {
         next
     } else {
@@ -139,7 +145,8 @@ pub(crate) fn read_frames(
     let mut first = true;
     let mut session = false;
     let mut configured = false;
-    let mut auth = false;
+    // Set by a sign-in request: whether that sign-in reads codes.
+    let mut auth = None;
     let mut trust = false;
     let mut overflow = false;
     let mut pending = Some(first_request(input, &sender, &stop));
@@ -211,7 +218,9 @@ pub(crate) fn read_frames(
             Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..) | Inbound::CliUpdate(..)
         );
         first = false;
-        auth |= matches!(&frame, Inbound::Auth(..));
+        if let Inbound::Auth(id, request) = &frame {
+            auth = Some(request.as_ref().is_some_and(|request| request.reads_codes(id)));
+        }
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
         session |= matches!(frame, Inbound::OpenSession(..)) || configured;
         let last = matches!(
@@ -224,5 +233,18 @@ pub(crate) fn read_frames(
         if sender.blocking_send(frame).is_err() || last {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_frame_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sign_in_with_a_prompt_reads_a_code() {
+        let line = br#"{"type":"auth_code","code":"synthetic-code"}"#;
+        let (handle, _stop) = crate::system::process::stop_channel();
+        assert!(matches!(auth_frame(line, true, &handle), Inbound::AuthCode(Some(_))));
+        assert!(matches!(auth_frame(line, false, &handle), Inbound::Invalid));
     }
 }

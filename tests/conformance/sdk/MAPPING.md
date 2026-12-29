@@ -47,7 +47,7 @@ One stream consumer: B5 `test_a_second_event_iterator_raises`. Waiter independen
 | --- | --- |
 | typed_signed_in_inventory_excludes_identity_and_skips_default_usage | case inventory/signed_in_without_usage (no usage probe, no identity); instance type: NEW B5 `InventoryTypeTest.test_list_providers_returns_provider_info_for_both_providers_in_order` (plus the `test_public_api` snapshot) |
 | opt_in_usage_normalizes_zero_percent_and_utc_resets | case inventory/usage_opt_in |
-| usage_errors_leave_subscription_verified | cases inventory/usage_errors_keep_subscription, inventory/usage_options_missing |
+| usage_errors_leave_subscription_verified | cases inventory/usage_errors_keep_subscription, inventory/usage_without_effort_option |
 | inventory_reports_incompatible_and_missing_cli_without_probing_auth | case inventory/incompatible_and_missing |
 | usage_requires_subscription | case inventory/usage_requires_subscription (also the Codex probe sees stdin close); cases inventory/unreadable_status |
 

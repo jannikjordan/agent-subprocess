@@ -24,7 +24,7 @@ SOURCES = ("src/sdks/**/*.py", "src/sdks/**/*.cs", "src/sdks/**/*.ts")
 RULE = "SDKs are wrappers: the decision belongs in src/core/."
 # Names an SDK can only use to decide by what a CLI can do or how a sign-in runs.
 # The names the SDKs give a frame of the core and its parts.
-FRAMES = frozenset({"frame", "raw", "data", "result", "row", "entry"})
+FRAMES = frozenset({"frame", "raw", "data", "result", "row", "entry", "error", "record"})
 FLAGS = re.compile(r"(?i)^(_?is_?gui|needs_?caller_?terminal|(hello_?)?features|\w*_FEATURE)$")
 
 

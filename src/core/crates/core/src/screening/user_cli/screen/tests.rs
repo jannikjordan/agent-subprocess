@@ -839,6 +839,27 @@ fn macscreen_model_specific_caps_and_exemptions() {
 }
 
 #[test]
+fn a_plain_word_is_its_own_family() {
+    let allowed = |key: &str, model: &str| {
+        let value = json!({"modelSettings":{key:{"maxEffortLevel":"low"}}});
+        claude::effort_caps(value.as_object().unwrap(), Some(model), Some("high"), Source::User).is_ok()
+    };
+    for model in ["mythos", "mythos[2m]", "sonnet", "haiku", "fable"] {
+        assert!(allowed("claude-opus-5", model), "{model}");
+    }
+    for model in ["opus", "opus[2m]", "opusfuture", "opusplan", "default", "best", "Mythos"] {
+        assert!(!allowed("claude-opus-5", model), "{model}");
+    }
+    assert!(!allowed("claude-mythos-1", "mythos"));
+    assert!(!allowed("claude-1-mythos", "mythos"));
+    assert!(!allowed("claude-3-5-sonnet-20241022", "sonnet"));
+    assert!(!allowed("claude-sonnetnext-5", "sonnet"));
+    assert!(!allowed("claude-sonnet-5", "opusplan"));
+    assert!(!allowed("opus", "opusplan"));
+    assert!(allowed("sonnet", "claude-opus-5"));
+}
+
+#[test]
 fn git_config_distinguishes_comment_backslashes_from_continuation() {
     for comment in ["# comment", "; comment"] {
         let config = format!("[core] {comment}\\\n bare = \"false\" {comment}\\\n");

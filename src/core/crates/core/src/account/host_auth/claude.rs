@@ -1,6 +1,6 @@
 //! Claude authentication delegates sign-in to the native CLI.
 
-use super::{Action, Event, Identity, Method, Progress, Request, Snapshot, Status};
+use super::{Action, Codes, Event, Identity, Method, Progress, Request, Snapshot, Status};
 use crate::account::auth::{self, ClaudeAccount};
 use crate::system::claims::{self, Store};
 use crate::base::failure::{Failure, Result};
@@ -12,6 +12,8 @@ use serde_json::json;
 use std::ffi::OsString;
 use std::time::Duration;
 use tokio::time::Instant;
+
+mod code;
 
 const TERMINAL_REFUSAL: &str =
     "A foreground terminal with supported process containment is unavailable.";
@@ -277,6 +279,7 @@ pub(super) async fn execute(
     events: &Event<'_>,
     deadline: Instant,
     snapshot: &mut Snapshot,
+    codes: &Codes,
 ) -> Result<()> {
     let gui = request.method == Some(Method::Gui);
     match request.method {
@@ -333,13 +336,12 @@ pub(super) async fn execute(
             } else {
                 AuthProgress::Quiet
             };
-            let result = process::run_auth_command(
-                bound.command(id.action, false),
-                stop,
-                deadline,
-                progress,
-            )
-            .await;
+            let command = bound.command(id.action, false);
+            let result = if request.method == Some(Method::Code) {
+                code::login(command, events, deadline, codes).await
+            } else {
+                process::run_auth_command(command, stop, deadline, progress).await
+            };
             if matches!(&result, Err(crate::base::failure::Error::Fail(failure))
                 if failure.message == process::AUTH_VERIFICATION_UNSAFE)
             {
@@ -522,6 +524,7 @@ pub(super) async fn inventory(
         "browser_sign_in":"Claude Code owns the browser flow from its terminal.",
         "device_sign_in":"This provider has no device sign-in route.",
         "terminal_sign_in":if !process::native_auth_terminal() { TERMINAL_REFUSAL } else { unavailable.unwrap_or(if login { "not live-verified" } else { "The CLI does not declare auth login." }) },
+        "code_sign_in":unavailable.or((!login).then_some("The CLI does not declare auth login.")),
         "sign_out":unavailable.unwrap_or(if logout { "not live-verified" } else { "The CLI does not declare auth logout." }),
     }}));
 }
