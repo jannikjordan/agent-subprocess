@@ -128,6 +128,13 @@ impl Fixture {
         core
     }
 
+    /// Hold the end of the operation until the test writes `resume` there.
+    fn settlement_gate(&self) -> (PathBuf, (&'static str, String)) {
+        let gate = self.dir("settlement");
+        let hook = format!("operation-settlement:{}", gate.display());
+        (gate, (hooks::EXIT_GATE, hook))
+    }
+
     fn claim_file(&self) -> PathBuf {
         claim_in(&claim_directory(&self.0.path))
     }
@@ -160,12 +167,8 @@ fn override_store(store: &Path) -> (&'static str, String) {
 fn simultaneous_persistent_resumes_admit_one_writer() {
     let fixture = Fixture::new();
     fixture.dir("default-home/.claude");
-    let marker = fixture.0.path.join("settling");
-    let mut winner = fixture.run(
-        "winner",
-        true,
-        &[(hooks::SETTLE_HOLD, format!("3000:{}", marker.display()))],
-    );
+    let (gate, hook) = fixture.settlement_gate();
+    let mut winner = fixture.run("winner", true, &[hook]);
     let provider_lock = fixture.dir("winner").join("provider.lock");
     assert!(eventually(PATIENCE, || lock_held(&provider_lock)));
     let claim = fixture.claim_file();
@@ -191,8 +194,9 @@ fn simultaneous_persistent_resumes_admit_one_writer() {
     assert!(lock_held(&provider_lock));
 
     winner.close_stdin();
-    assert!(eventually(PATIENCE, || marker.exists()));
+    assert!(eventually(PATIENCE, || gate.join("exited").exists()));
     assert!(lock_held(&claim));
+    fs::write(gate.join("resume"), []).unwrap();
     assert_eq!(finish(&winner)["result"]["status"], "cancelled");
     assert!(!lock_held(&provider_lock));
     assert!(!lock_held(&claim));
@@ -275,18 +279,19 @@ fn fresh_interactive_claim_matches_restricted_default_store_through_alias() {
 fn provider_error_keeps_claim_through_cleanup() {
     let fixture = Fixture::new();
     fixture.dir("default-home/.claude");
-    let marker = fixture.0.path.join("settling");
+    let (gate, hook) = fixture.settlement_gate();
     let interactive = fixture.session(
         "error",
         "default-home",
         true,
         json!([{"report": {}}, {"wait_for_file": {"path": "exit"}}, {"exit": {}}]),
-        &[(hooks::SETTLE_HOLD, format!("3000:{}", marker.display()))],
+        &[hook],
     );
     exit_after_ready(&fixture, "error", &interactive);
-    assert!(eventually(PATIENCE, || marker.exists()));
+    assert!(eventually(PATIENCE, || gate.join("exited").exists()));
     let claim = fixture.claim_file();
     assert!(lock_held(&claim));
+    fs::write(gate.join("resume"), []).unwrap();
     assert_eq!(
         finish(&interactive)["session"]["error"]["code"],
         "provider_error"

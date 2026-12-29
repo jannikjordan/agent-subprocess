@@ -93,7 +93,7 @@ pub struct RunOutcome {
 impl RunOutcome {
     pub(crate) async fn settle(&mut self, writer: &Writer, stop: &Stop, deadline: Instant) -> Option<Failure> {
         if !self.image_run {
-            return crate::system::process::settle_orphans(deadline).await.err();
+            return crate::system::process::settle_operation(deadline).await.err();
         }
         while crate::system::process::settle_orphans(deadline.min(Instant::now())).await.is_err() {
             if !self.early_reported {
