@@ -13,10 +13,12 @@ mod clear;
 mod clear_tests;
 pub(crate) mod codec;
 mod command;
+mod compaction_records;
 pub(crate) mod configured;
 #[cfg(test)]
 mod configured_tests;
 mod connection;
+mod context_usage;
 mod control;
 mod drive;
 mod events;
@@ -177,6 +179,8 @@ struct Settings {
     child_requests: ChildRequests,
     /// The SDK accepts turns the CLI starts by itself.
     provider_turns: bool,
+    /// The SDK accepts context and compaction events.
+    context_events: bool,
     sub_agents: crate::rules::sub_agents::SubAgents,
     cwd: String,
     selection: ModelSelection,
@@ -221,6 +225,9 @@ struct Turn {
     refused: bool,
     /// Text of an answer reached the app.
     answered: bool,
+    /// The app's text starts with "/", so Claude may take it as a command.
+    slash: bool,
+    compaction: crate::providers::compaction::Compaction,
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -255,6 +262,7 @@ struct Connection<'a> {
     /// The frames of requests that are not shown yet, by their ticket.
     asked: BTreeMap<u64, Value>,
     output: events::Events,
+    context: context_usage::ContextUsage,
     pending: HashMap<String, Option<Arc<Value>>>,
     attest_by: Option<Instant>,
     verification: Option<StoreCheck>,
@@ -273,6 +281,7 @@ async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
         configured: None,
         child_requests: ChildRequests::Detached,
         provider_turns: false,
+        context_events: false,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {
@@ -329,6 +338,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         configured: None,
         child_requests: ChildRequests::AsBefore,
         provider_turns: false,
+        context_events: false,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {

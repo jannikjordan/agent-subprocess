@@ -61,6 +61,7 @@ impl Connection<'_> {
         if !shown || closing {
             return Ok(());
         }
+        self.cli_compaction(&frame).await?;
         let answered = self.output.receive(self.events, turn, "", &frame, true).await?;
         if let Lane::Cli(cli) = &mut self.turns.lane {
             cli.answered |= answered;
@@ -111,9 +112,11 @@ impl Connection<'_> {
         if !matches!(self.turns.lane, Lane::Cli(_)) {
             return Ok(());
         }
-        let Lane::Cli(cli) = std::mem::take(&mut self.turns.lane) else {
+        let Lane::Cli(mut cli) = std::mem::take(&mut self.turns.lane) else {
             return Ok(());
         };
+        let settled = cli.compaction.settle(outcome == "interrupted");
+        self.report_compaction(cli.turn, settled).await?;
         let run = result.and_then(|result| result["origin"]["runId"].as_str());
         let ran = run.and_then(|run| self.events.ledger(|ledger| ledger.execution_by_run(run)));
         // What waits for a record of this turn is decided while it is open.
@@ -137,6 +140,7 @@ impl Connection<'_> {
             .send(ProviderEvent::CliFinished(cli.turn, outcome, cause, ran))
             .await?;
         self.turns.inherit(cli, cause);
+        self.ask_context();
         Ok(())
     }
 

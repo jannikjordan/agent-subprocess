@@ -66,6 +66,7 @@ impl<'a> Connection<'a> {
             turns: Default::default(),
             cleared: Default::default(),
             output: events::Events::default(),
+            context: Default::default(),
             asked: BTreeMap::new(),
             pending: HashMap::new(),
             attest_by: None,

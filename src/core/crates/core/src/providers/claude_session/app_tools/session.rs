@@ -13,7 +13,7 @@ use crate::session::{
 };
 use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
 use super::*;
-use super::super::{Connection, Settings};
+use super::super::{Connection, Settings, compaction_records};
 
 impl Events for mpsc::UnboundedSender<ToolEvent> {
     fn app_tool(&self, event: ToolEvent) {
@@ -77,6 +77,7 @@ impl Adapter for AppSession {
         let settings = Settings {
             child_requests: crate::session::authority::ChildRequests::AsBefore,
             provider_turns: false,
+            context_events: false,
             sub_agents: Default::default(),
             configured: None,
             cwd: request.cwd.clone(),
@@ -269,6 +270,10 @@ impl Connection<'_> {
         &mut self,
         frame: &Value,
     ) -> Result<bool> {
+        // The guard knows only its own requests. This one is the connection's.
+        if self.context_reply(frame).await? {
+            return Ok(false);
+        }
         if self.failed {
             // The relay refuses every call by now. Only the account evidence
             // can still change.
@@ -282,7 +287,9 @@ impl Connection<'_> {
             return Ok(!relayed);
         }
         let step = self.check_app_frame(frame).await?;
-        Ok(matches!(step, Step::Opened(_) | Step::Record))
+        // A compaction only informs, so the guard counts it as a notice.
+        let compaction = matches!(step, Step::Notice) && compaction_records::is_record(frame);
+        Ok(compaction || matches!(step, Step::Opened(_) | Step::Record))
     }
 
     async fn check_app_frame(&mut self, frame: &Value) -> Result<Step> {

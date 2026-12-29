@@ -17,6 +17,8 @@ pub(super) enum Kind {
     Child,
     /// A question to the host; `child` when a sub-agent asks.
     Question { child: bool },
+    /// A record of the session about a compaction of the main agent.
+    Compaction,
     /// Control and system records.
     Other,
 }
@@ -77,6 +79,7 @@ impl Checked {
                 }
                 if top_level { Kind::Reply } else { Kind::Child }
             }
+            Some("system") if own && super::compaction_records::is_record(&frame) => Kind::Compaction,
             _ => Kind::Other,
         };
         Some(Self { frame, kind, own, delivered: false })

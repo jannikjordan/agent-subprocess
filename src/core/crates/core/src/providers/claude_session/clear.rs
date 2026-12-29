@@ -305,6 +305,7 @@ impl Connection<'_> {
     /// answer to an old card wins meanwhile.
     pub(super) async fn revoke_old_session(&mut self, old: &str) -> Result<()> {
         let accepted = self.cleared.accept(old);
+        self.context.session_reset();
         self.native_id = None;
         self.title = None;
         let deadline = control_deadline(hook_label!("claude-attestation"));

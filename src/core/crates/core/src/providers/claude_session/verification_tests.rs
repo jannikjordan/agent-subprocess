@@ -16,6 +16,7 @@ fn settings() -> Settings {
     Settings {
         child_requests: ChildRequests::AsBefore,
         provider_turns: false,
+        context_events: false,
         sub_agents: Default::default(),
         configured: Some(configured::Policy::new(
             None,

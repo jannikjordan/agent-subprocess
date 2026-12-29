@@ -95,6 +95,8 @@ impl Connection<'_> {
             Kind::Question { child } if !child || self.presents_as_main() => (true, child),
             Kind::Reply if frame.own() => (false, false),
             Kind::Child if frame.own() => (false, true),
+            // It takes part in a turn like a reply, and can show one of the CLI's.
+            Kind::Compaction => (false, false),
             Kind::Result if frame.own() => {
                 let taken = self.settle_result(&frame, closing).await?;
                 return Ok((!taken).then_some(frame));
@@ -140,7 +142,8 @@ impl Connection<'_> {
             // Also while the finished turn of the app waits for its end.
             Lane::Direct => {
                 let starts = !child
-                    && (asks || matches!(frame["type"].as_str(), Some("assistant" | "stream_event")));
+                    && (asks || matches!(frame["type"].as_str(), Some("assistant" | "stream_event"))
+                        || frame.kind() == Kind::Compaction && frame["status"] == "compacting");
                 if !self.turns.fresh || !starts || self.rename.is_some() {
                     return Ok(Some(frame));
                 }

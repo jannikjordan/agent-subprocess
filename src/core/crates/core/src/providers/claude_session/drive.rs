@@ -126,6 +126,7 @@ impl<'a> Connection<'a> {
                         let _ = self.refuse_asked(); // A closed pipe leaves nothing to answer.
                         self.close_app().await?;
                         closing = true;
+                        self.context.closing = true;
                     }
                     _ => return Err(codec::invalid().into()),
                 },
