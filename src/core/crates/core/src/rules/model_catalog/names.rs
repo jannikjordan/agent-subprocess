@@ -1,6 +1,6 @@
 //! What the shape of a model ID says. No model or version is known here.
 use super::family_token;
-use crate::providers::Provider;
+use crate::providers::{Provider, split_variant};
 
 /// A date as a model ID carries it, `YYYYMMDD`.
 const DATE: usize = 8;
@@ -23,12 +23,7 @@ fn number(part: &str) -> bool {
 /// The vendor prefix of an ID, then its parts in any order: one word is the
 /// family, numbers are the version, a date is left out.
 pub(super) fn known_name(provider: Provider, id: &str) -> Option<Name> {
-    let (base, suffix) = match id.strip_suffix(']').and_then(|id| id.split_once('[')) {
-        Some((base, suffix)) if suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
-            (base, Some(suffix))
-        }
-        _ => (id, None),
-    };
+    let (base, suffix) = split_variant(id);
     let (prefix, vendor, joint) = match provider {
         Provider::Codex => ("gpt-", "GPT", "-"),
         Provider::Claude => ("claude-", "Claude", " "),

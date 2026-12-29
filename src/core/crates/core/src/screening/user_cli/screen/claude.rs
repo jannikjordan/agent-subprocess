@@ -1,10 +1,12 @@
 //! Claude ordinary sources. Managed policy is deliberately never opened.
 
 use super::*;
-use crate::providers::claude_context_selector;
+use crate::providers::split_variant;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Order is part of the redacted refusal contract, independent of JSON key order.
 pub(crate) const REFUSED: &str = "apiKeyHelper awsAuthRefresh awsCredentialExport gcpAuthRefresh modelOverrides
@@ -300,9 +302,9 @@ fn effort_rank(value: &Value, cap: bool) -> Option<usize> {
 }
 
 // Native model settings match canonical IDs, aliases, context suffixes and dated
-// snapshots. Distinct known families/versions cannot impose caps on each other.
+// snapshots. Distinct versions cannot impose caps on each other.
 fn model_key(model: &str) -> &str {
-    let (base, _) = claude_context_selector(model);
+    let (base, _) = split_variant(model);
     if let Some((base, date)) = base
         .rsplit_once('-')
         .filter(|_| base.starts_with("claude-"))
@@ -313,12 +315,45 @@ fn model_key(model: &str) -> &str {
     }
     base
 }
-fn family(model: &str) -> Option<&str> {
-    let (model, _) = claude_context_selector(model);
-    if let Some(id) = model.strip_prefix("claude-") {
-        return id.split('-').next();
+
+/// What the CLI's model list says about short names. No name is known here.
+#[derive(Default)]
+pub(crate) struct ShortNames {
+    /// Selector to ID, once the list was read.
+    listed: Option<HashMap<String, String>>,
+    /// A refusal depends on a short name that the list could explain.
+    wanted: AtomicBool,
+}
+
+impl ShortNames {
+    pub(crate) fn listed(listed: HashMap<String, String>) -> Self {
+        Self { listed: Some(listed), ..Default::default() }
     }
-    matches!(model, "sonnet" | "haiku" | "opus" | "fable").then_some(model)
+
+    pub(crate) fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    /// The full ID a name stands for, if it is one or the list explains it.
+    fn id<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let full = |id: &&str| id.starts_with("claude-");
+        if full(&name) {
+            return Some(name);
+        }
+        let listed = self.listed.as_ref()?;
+        listed
+            .get(name)
+            .or_else(|| listed.get(split_variant(name).0))
+            .map(String::as_str)
+            .filter(full)
+    }
+
+    /// Ask for the list if it was not read and `name` is a short name.
+    fn want(&self, name: &str) {
+        if self.listed.is_none() && !name.starts_with("claude-") {
+            self.wanted.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Refuse possible explicit-effort downgrades before any native process starts.
@@ -327,6 +362,7 @@ pub(crate) fn effort_caps(
     model: Option<&str>,
     effort: Option<&str>,
     source: Source,
+    names: &ShortNames,
 ) -> Result<()> {
     let Some(wanted) = effort.and_then(|v| effort_rank(&Value::String(v.into()), true)) else {
         return Ok(());
@@ -344,17 +380,14 @@ pub(crate) fn effort_caps(
         }) {
             exact.push(row);
         } else {
-            let unrelated = model.is_some_and(|model| match (family(model), family(key)) {
-                (Some(a), Some(b)) if a != b => true,
-                (Some(_), Some(_))
-                    if model.starts_with("claude-") && key.starts_with("claude-") =>
-                {
-                    true
-                }
-                _ => false,
+            let unrelated = model.is_some_and(|model| {
+                matches!(
+                    (names.id(model), names.id(key)),
+                    (Some(a), Some(b)) if model_key(a) != model_key(b)
+                )
             });
             if !unrelated {
-                ambiguous.push(row);
+                ambiguous.push((key, row));
             }
         }
     }
@@ -378,10 +411,15 @@ pub(crate) fn effort_caps(
     } else if global.is_some_and(too_low) {
         return Err(risky(Provider::Claude, source, "maxEffortLevel"));
     }
-    if ambiguous
+    let mut limited = ambiguous
         .iter()
-        .any(|row| row.get("maxEffortLevel").is_some_and(too_low))
-    {
+        .filter(|(_, row)| row.get("maxEffortLevel").is_some_and(too_low))
+        .peekable();
+    if limited.peek().is_some() {
+        if let Some(model) = model {
+            names.want(model);
+            limited.for_each(|(key, _)| names.want(key));
+        }
         return Err(risky(
             Provider::Claude,
             source,
@@ -398,6 +436,7 @@ pub(crate) fn discover(
     environment: Environment,
     model: Option<&str>,
     effort: Option<&str>,
+    names: &ShortNames,
     deadline: Instant,
 ) -> Result<Screen> {
     let mut screen = Screen::new(Provider::Claude, environment.clone(), deadline);
@@ -416,7 +455,7 @@ pub(crate) fn discover(
     ] {
         if let Some(bytes) = screen.read(&path)? {
             settings(&bytes, source)?;
-            effort_caps(&parse(&bytes)?, model, effort, source)?;
+            effort_caps(&parse(&bytes)?, model, effort, source, names)?;
         }
     }
     screen.recheck(&environment)?;

@@ -59,6 +59,7 @@ impl Fixture {
             self.env.clone(),
             None,
             None,
+            &Default::default(),
             deadline(),
         )
     }
@@ -678,6 +679,7 @@ fn macscreen_env_shapes_and_effort_caps() {
             f.env.clone(),
             None,
             Some("high"),
+            &Default::default(),
             deadline(),
         )
         .err()
@@ -746,6 +748,7 @@ fn macscreen_restores_native_preferences_and_nested_freedom() {
 
 #[test]
 fn macscreen_model_specific_caps_and_exemptions() {
+    let names = claude::ShortNames::default();
     let check = |value: serde_json::Value, model, okay| {
         claude::settings(value.to_string().as_bytes(), Source::User).unwrap();
         assert_eq!(
@@ -753,7 +756,8 @@ fn macscreen_model_specific_caps_and_exemptions() {
                 value.as_object().unwrap(),
                 model,
                 Some("high"),
-                Source::User
+                Source::User,
+                &names
             )
             .is_ok(),
             okay,
@@ -768,7 +772,7 @@ fn macscreen_model_specific_caps_and_exemptions() {
     check(
         json!({"modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"low"}}}),
         Some("sonnet"),
-        true,
+        false,
     );
     check(
         json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
@@ -832,10 +836,44 @@ fn macscreen_model_specific_caps_and_exemptions() {
             project.as_object().unwrap(),
             Some("claude-sonnet-4-6"),
             Some("high"),
-            Source::Project
+            Source::Project,
+            &names
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_short_name_is_compared_by_the_id_the_model_list_gives() {
+    let listed = || claude::ShortNames::listed(
+        [("sonnet", "claude-sonnet-5-5"), ("mythos", "claude-mythos-1[2m]")]
+            .map(|(name, id)| (name.to_owned(), id.to_owned()))
+            .into(),
+    );
+    let caps = |key: &str, model: &str, names: &claude::ShortNames| {
+        let value = json!({"modelSettings":{key:{"maxEffortLevel":"low"}}});
+        claude::effort_caps(value.as_object().unwrap(), Some(model), Some("high"), Source::User, names).is_ok()
+    };
+    // Asked for only where the list can lift a refusal.
+    for (key, model, wanted) in [
+        ("claude-haiku-4-5", "sonnet", true),
+        ("sonnet", "claude-haiku-4-5", true),
+        ("claude-haiku-4-5", "claude-sonnet-4-6", false),
+        ("claude-sonnet-4-6", "claude-sonnet-4-6", false),
+    ] {
+        let names = claude::ShortNames::default();
+        caps(key, model, &names);
+        assert_eq!(names.wanted(), wanted, "{key} {model}");
+    }
+    let names = listed();
+    assert!(caps("claude-haiku-4-5", "sonnet", &names));
+    assert!(caps("claude-haiku-4-5", "mythos", &names));
+    assert!(caps("claude-haiku-4-5", "mythos[2m]", &names));
+    assert!(caps("sonnet", "claude-haiku-4-5", &names));
+    assert!(!caps("claude-mythos-1", "mythos", &names));
+    assert!(!caps("claude-sonnet-5-5", "sonnet", &names));
+    assert!(!caps("claude-haiku-4-5", "opusplan", &names));
+    assert!(!caps("opusplan", "claude-haiku-4-5", &names));
 }
 
 #[test]

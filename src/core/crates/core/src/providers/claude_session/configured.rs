@@ -2,8 +2,9 @@
 
 use super::checked::{Checked, Kind};
 use super::*;
-use crate::providers::claude_context_selector;
+use crate::providers::split_variant;
 use crate::screening::user_cli::screen::Screen;
+use crate::screening::user_cli::screen::claude::ShortNames;
 
 const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
 const CONFLICT: &str = "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.";
@@ -15,9 +16,9 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
     if !valid(requested) || !valid(reported) {
         return false;
     }
-    let (requested, requested_context) = claude_context_selector(requested);
-    let (reported, reported_context) = claude_context_selector(reported);
-    if requested_context != reported_context {
+    let (requested, requested_variant) = split_variant(requested);
+    let (reported, reported_variant) = split_variant(reported);
+    if requested_variant != reported_variant {
         return false;
     }
     if let Some(id) = requested.strip_prefix("claude-") {
@@ -33,6 +34,43 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
         && requested.bytes().all(|c| c.is_ascii_lowercase())
         && requested == family
         && !rest.is_empty()
+}
+
+/// Read the CLI's own model list, without a prompt, to learn what short names
+/// stand for. Only a run that an effort limit would otherwise refuse does this.
+pub(crate) async fn short_names(
+    executable: Option<&[String]>,
+    environment: &crate::system::platform::Environment,
+    stop: &crate::system::process::Stop,
+    deadline: tokio::time::Instant,
+) -> Result<ShortNames> {
+    let platform = crate::run::operation::check_platform()?;
+    let directory = crate::system::platform::TemporaryDirectory::new()?;
+    let read = async {
+        let requirements = configured_requirements();
+        let installation = crate::run::operation::find_installation(
+            true,
+            crate::providers::Provider::Claude,
+            platform,
+            executable,
+            &[&requirements],
+            directory.path(),
+            stop,
+            deadline,
+        )
+        .await?;
+        if let Some(problem) = installation.problem {
+            return Err(Failure::unsupported(problem).into());
+        }
+        let provider = crate::providers::Provider::Claude;
+        let models = crate::account::auth::inventory_models(
+            provider, &installation.argv, directory.path(), stop, deadline,
+        )
+        .await?;
+        Ok(ShortNames::listed(crate::rules::model_catalog::selector_ids(models)))
+    };
+    let environment = environment.clone().into_iter().collect();
+    crate::system::process::CHILD_ENVIRONMENT.scope(environment, read).await
 }
 
 /// Model identifiers are bounded and quoted so diagnostics cannot inject log lines.
@@ -138,6 +176,7 @@ impl Policy {
         sources: &Sources,
         selection: &ModelSelection,
         environment: &crate::system::platform::Environment,
+        names: &ShortNames,
     ) -> std::result::Result<Option<String>, Failure> {
         let unresolved = || Failure::unsupported(UNRESOLVED);
         let source_failure = |failure: Failure| {
@@ -164,6 +203,7 @@ impl Policy {
                     selection.model.as_deref(),
                     selection.effort.as_deref(),
                     crate::screening::user_cli::screen::Source::System,
+                    names,
                 )?;
                 if let Some(value) = object.get("model") {
                     model = Some(

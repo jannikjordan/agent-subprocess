@@ -1,8 +1,8 @@
 //! Model metadata from the installed provider CLIs.
 use crate::base::failure::Failure;
-use crate::providers::{Provider, is_model_token, is_token};
+use crate::providers::{Provider, is_model_token, is_token, split_variant};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 mod listing;
 mod names;
@@ -257,7 +257,8 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
                 Some(value) => efforts(value, Value::as_str)?,
             };
             // A selector suffix such as `[1m]` picks another variant of the model.
-            let suffix = model.ends_with(']').then(|| model.find('[')).flatten().map(|at| &model[at..]);
+            let (base, variant) = split_variant(model);
+            let suffix = variant.map(|_| &model[base.len()..]);
             let id = match (resolved, suffix) {
                 (Some(resolved), Some(suffix)) if !resolved.ends_with(suffix) => format!("{resolved}{suffix}"),
                 _ => resolved.unwrap_or(model).to_owned(),
@@ -278,6 +279,11 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
             })
         })
         .collect()
+}
+
+/// The ID that each listed selector stands for, where the CLI says so.
+pub(crate) fn selector_ids(models: Vec<Model>) -> HashMap<String, String> {
+    models.into_iter().filter(|row| row.resolved).map(|row| (row.model, row.id)).collect()
 }
 
 /// Whether a model the app wrote names a Codex family instead of a model ID.
@@ -318,6 +324,20 @@ mod tests {
         ]});
         let ids: Vec<_> = claude_models(&rows).unwrap().into_iter().map(|row| row.id).collect();
         assert_eq!(ids, ["claude-opus-5", "claude-opus-5[1m]"]);
+    }
+
+    #[test]
+    fn any_variant_suffix_is_read_and_stays_on_the_launch_id() {
+        let rows = json!({"models":[
+            {"value":"claude-mythos-1[2m]","displayName":"Mythos 2M"},
+            {"value":"mythos[200k]","resolvedModel":"claude-mythos-1","displayName":"Mythos"},
+        ]});
+        let ids: Vec<_> = claude_models(&rows).unwrap().into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, ["claude-mythos-1[2m]", "claude-mythos-1[200k]"]);
+        for value in ["claude-mythos-1[]", "claude-mythos-1[2 m]", "claude-mythos-1[2m][1m]", "[1m]"] {
+            let rows = json!({"models":[{"value":value,"displayName":"Mythos"}]});
+            assert!(claude_models(&rows).is_err(), "{value}");
+        }
     }
 
     #[test]

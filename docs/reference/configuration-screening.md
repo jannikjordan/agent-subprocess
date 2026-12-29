@@ -245,10 +245,13 @@ The error names `maxEffortLevel` or `modelSettings.maxEffortLevel`.
 | --- | --- |
 | Resolved per-model cap | Replaces source's global cap, including `max` exemption |
 | Known distinct model family/version | Ignore cap |
-| Ambiguous selection/matching version | Resolve aliases conservatively |
-| Canonical IDs, dated snapshots, documented `[1m]` suffix | Match |
+| Short name such as `sonnet` | Compared by the ID the CLI's model list gives |
+| Ambiguous selection/matching version | Refuse, also for a name the list does not explain |
+| Canonical IDs, dated snapshots, suffixes such as `[1m]` | Match |
 | Bare family alias | Cannot prove version-specific exemption |
 
+- The model list is read, without a prompt, only when a short name would otherwise
+  refuse the run.
 - Check each source independently. An exemption cannot mask another source's cap.
 - Check managed file caps too.
 - Missing native effort cannot excuse a demonstrated cap conflict.

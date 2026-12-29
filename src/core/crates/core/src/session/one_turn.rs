@@ -593,11 +593,31 @@ fn configured_run_environment(
     Ok(environment)
 }
 
-/// The single screening seam for configured runs, before any provider help, version,
-/// account or inference child. Fixtures isolate the Codex system root under home.
-fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::system::platform::Environment)> {
+type Screened = (Screen, crate::system::platform::Environment, Option<Option<String>>);
+
+/// Screen a configured run. A Claude effort limit that depends on a short name
+/// reads the CLI's model list once and screens again; a list that cannot be read
+/// leaves the refusal.
+async fn screened(request: &RunFrame, stop: &Stop, deadline: Instant) -> Result<Screened> {
+    let names = screen::claude::ShortNames::default();
+    let refusal = match screen(request, &names, deadline) {
+        Err(refusal) if names.wanted() => refusal,
+        result => return result,
+    };
+    let (environment, ..) = places(request.provider)?;
+    let executable = request.executable.as_deref();
+    match crate::providers::claude_session::configured::short_names(executable, &environment, stop, deadline).await {
+        Ok(names) => screen(request, &names, deadline),
+        Err(error) if matches!(error.code(), Some("cancelled" | "timeout")) => Err(error.into_failure()),
+        Err(_) => Err(refusal),
+    }
+}
+
+/// The environment, home folder and Codex system folder to screen. Fixtures
+/// isolate the system root under home.
+fn places(provider: Provider) -> Result<(crate::system::platform::Environment, std::path::PathBuf, Option<std::path::PathBuf>)> {
     let environment =
-        configured_run_environment(&crate::system::platform::environment(), request.provider)?;
+        configured_run_environment(&crate::system::platform::environment(), provider)?;
     let home = crate::system::platform::home_directory().ok_or_else(invalid)?;
     // Only a Codex run has a system folder to screen, so only it can fail to find one.
     let system: Option<std::path::PathBuf> = None;
@@ -605,14 +625,22 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
     let (environment, home, system) = FIXTURE
         .try_with(|f| (f.environment.clone(), f.home.clone(), Some(f.home.join("system"))))
         .unwrap_or((environment, home, system));
-    {
-        let selected = match request.provider {
+    Ok((environment, home, system))
+}
+
+/// The single screening seam for configured runs, before any provider help,
+/// account or inference child.
+fn screen(request: &RunFrame, names: &screen::claude::ShortNames, deadline: Instant) -> Result<Screened> {
+    let (environment, home, system) = places(request.provider)?;
+    let mut selected = {
+        match request.provider {
             Provider::Claude => screen::claude::discover(
                 Path::new(&request.cwd),
                 &home,
                 environment.clone(),
                 request.selection.model.as_deref(),
                 request.selection.effort.as_deref(),
+                names,
                 deadline,
             )?,
             Provider::Codex => screen::codex::discover(
@@ -628,10 +656,19 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::syste
                 },
                 deadline,
             )?,
-        };
-        Ok((selected, environment))
-    }
+        }
+    };
+    // The managed-model guard belongs to the Claude configured adapter only.
+    let policy = if request.provider == Provider::Claude && !scripted_adapter(request.provider) {
+        let sources = crate::providers::claude_session::configured::Sources::default();
+        #[cfg(test)]
+        let sources = FIXTURE.try_with(|f| f.managed.clone()).unwrap_or(sources);
+        Some(crate::providers::claude_session::configured::Policy::resolve(&mut selected, &sources, &request.selection, &environment, names)?)
+    } else { None };
+    Ok((selected, environment, policy))
 }
+
+
 
 /// Why the run failed, in the order of the checks. None when it succeeded.
 fn final_failure(
@@ -735,14 +772,7 @@ pub(crate) async fn run(
         }
         crate::run::operation::check_executable(request.executable.as_deref())?;
         // This happens before adapter preparation, including help/version and account probes.
-        let (mut screen, environment) = screen(&request, deadline)?;
-        // The managed-model guard belongs to the Claude configured adapter only.
-        let policy = if request.provider == Provider::Claude && !scripted_adapter(request.provider) {
-            let sources = crate::providers::claude_session::configured::Sources::default();
-            #[cfg(test)]
-            let sources = FIXTURE.try_with(|f| f.managed.clone()).unwrap_or(sources);
-            Some(crate::providers::claude_session::configured::Policy::resolve(&mut screen, &sources, &request.selection, &environment)?)
-        } else { None };
+        let (screen, environment, policy) = screened(&request, stop, deadline).await?;
         screen.check_async(environment.clone()).await?;
         let screen = Arc::new(screen);
         #[cfg(test)]
