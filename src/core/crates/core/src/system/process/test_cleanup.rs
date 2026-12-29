@@ -14,6 +14,8 @@ static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<Gate>>>> = OnceLock::new();
 
 #[derive(Default)]
 pub(crate) struct Gate {
+    /// The session's exchange ended, so all the output it waits for is read.
+    pub exchanged: Notify,
     pub entered: Notify,
     pub arrived: AtomicBool,
     pub release: Notify,
