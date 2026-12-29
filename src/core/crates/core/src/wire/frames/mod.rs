@@ -1,12 +1,16 @@
 //! One SDK frame, from its bytes to what the core does with it.
 
+mod check;
 mod inventory;
 mod run;
 mod session;
+mod status;
 
+pub use check::CheckFrame;
 pub use inventory::InventoryFrame;
-pub(crate) use run::REMOVED_ATTESTATION;
+pub(crate) use run::{REMOVED_ATTESTATION, model_choice};
 pub use run::RunFrame;
+pub use status::StatusFrame;
 #[cfg(test)]
 pub(in crate::wire) use run::run_selector_failure;
 pub(in crate::wire) use session::parse_session_frame;
@@ -14,10 +18,12 @@ pub(in crate::wire) use session::parse_session_frame;
 use crate::providers::Provider;
 use crate::wire::fields::is_wire_id;
 use crate::wire::members::{Field, Members, members, plain};
+use check::parse_check_frame;
 use inventory::{INVENTORY, parse_inventory};
 use run::parse_run_frame;
 use serde_json::{Map, Value};
 use session::SESSION_IDENTITY;
+use status::parse_status_frame;
 pub(in crate::wire) use session::OPEN_SESSION;
 
 /// Run identity echoed in every event frame.
@@ -30,6 +36,8 @@ pub struct RunIdentity {
 /// What the stdin reader saw.
 #[derive(Debug)]
 pub enum Inbound {
+    Check(CheckFrame),
+    Status(StatusFrame),
     Run(RunFrame),
     Inventory(InventoryFrame),
     Auth(
@@ -56,6 +64,18 @@ pub enum Inbound {
     /// Anything else that is not a valid frame.
     Invalid,
     Eof,
+}
+
+/// A host operation: its identity, and its request when the whole frame fits.
+fn host_operation<T: serde::de::DeserializeOwned>(
+    text: &str,
+    frame: fn(RunIdentity, Option<T>) -> Inbound,
+) -> Inbound {
+    members(text, TRUST_IDENTITY)
+        .and_then(|header| identity(&header, "operation_id"))
+        .map_or(Inbound::Invalid, |id| {
+            frame(id, serde_json::from_str(text).ok())
+        })
 }
 
 fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
@@ -118,24 +138,14 @@ pub(super) fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> 
                     Inbound::Auth(id, request)
                 })
         }
+        (Some("check"), true) => parse_check_frame(text),
+        (Some("feature_status"), true) => parse_status_frame(text),
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
-        (Some("install_cli"), true) => members(text, TRUST_IDENTITY)
-            .and_then(|header| identity(&header, "operation_id"))
-            .map_or(Inbound::Invalid, |id| {
-                Inbound::InstallCli(id, serde_json::from_str(text).ok())
-            }),
-        (Some("cli_update"), true) => members(text, TRUST_IDENTITY)
-            .and_then(|header| identity(&header, "operation_id"))
-            .map_or(Inbound::Invalid, |id| {
-                Inbound::CliUpdate(id, serde_json::from_str(text).ok())
-            }),
-        (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
-            .and_then(|header| identity(&header, "operation_id"))
-            .map_or(Inbound::Invalid, |id| {
-                Inbound::WorkspaceTrust(id, serde_json::from_str(text).ok())
-            }),
+        (Some("install_cli"), true) => host_operation(text, Inbound::InstallCli),
+        (Some("cli_update"), true) => host_operation(text, Inbound::CliUpdate),
+        (Some("workspace_trust"), true) => host_operation(text, Inbound::WorkspaceTrust),
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
             .and_then(|header| identity(&header, "session_ref"))
             .map_or(Inbound::Invalid, |id| {

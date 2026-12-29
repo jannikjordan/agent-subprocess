@@ -1,0 +1,394 @@
+//! The provider inventory: one entry per provider, with what its probes found.
+
+use crate::account::auth::{AuthSource, Window};
+use crate::account::host_auth::probe_routes;
+use crate::base::failure::{Error, Failure, os_failure};
+use crate::install::compat::HelpCache;
+use crate::providers::{Provider, claude_session};
+use crate::rules::evidence;
+use crate::rules::status::facts::APP_PARTS;
+use crate::system::platform;
+use crate::system::process::{Stop, StopReason};
+use crate::wire::protocol::InventoryFrame;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::deadline_after;
+use super::probe::probe_provider;
+
+/// One inventory entry, built up as the probes succeed.
+pub struct ProviderInfo {
+    pub(crate) provider: Provider,
+    pub(crate) executable: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) compatible: bool,
+    /// The run opt-ins requestable on the local fresh prompt_only route.
+    pub(super) features: Vec<&'static str>,
+    pub(super) interactive: bool,
+    pub(crate) feature_checks: Option<Value>,
+    pub(crate) gui_sign_in_reason: Option<&'static str>,
+    pub(crate) auth_status: &'static str,
+    pub(crate) auth_source: Option<AuthSource>,
+    pub(crate) plan: Option<String>,
+    pub(super) limits: Vec<Window>,
+    pub(super) usage_status: &'static str,
+    pub(super) models: Option<Vec<crate::rules::model_catalog::Model>>,
+    pub(super) model_catalog_error: Option<Failure>,
+    pub(super) model_names: bool,
+    pub(super) model_aliases: bool,
+    pub(crate) error: Option<Failure>,
+}
+
+impl ProviderInfo {
+    pub(super) fn to_json(&self) -> Value {
+        let auth_known = self.auth_status != "unknown";
+        let mut entry = json!({
+            "provider": self.provider.name(),
+            "executable": self.executable,
+            "version": self.version,
+            "compatible": self.compatible,
+            "auth_status": self.auth_status,
+            "plan": self.plan.as_deref().filter(|_| auth_known),
+            "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
+            "usage_status": self.usage_status,
+            "error": self.error.as_ref().map(Failure::to_json),
+        });
+        if let Some(source) = self.auth_source.filter(|_| auth_known) {
+            entry["auth_source"] = json!(source);
+        }
+        let mut features = self.features.clone();
+        if let Some(models) = &self.models {
+            entry["models"] = crate::rules::model_catalog::listing(self.provider, models, self.model_names);
+            features.push(crate::rules::model_catalog::FEATURE);
+        }
+        if let Some(error) = &self.model_catalog_error {
+            entry["model_catalog_error"] = error.to_json();
+        }
+        if self.model_aliases {
+            features.push(crate::rules::model_catalog::ALIASES);
+        }
+        if self.interactive {
+            features.push(evidence::INTERACTIVE);
+            features.extend(
+                evidence::PERMISSION_MODES
+                    .iter()
+                    .map(|&(_, feature)| feature)
+                    .filter(|feature| evidence::supports(self.provider, feature)),
+            );
+        }
+        if !features.is_empty() {
+            entry["features"] = json!(features);
+        }
+        if let Some(checks) = &self.feature_checks {
+            entry["feature_checks"] = checks.clone();
+        }
+        entry
+    }
+}
+
+/// The facts every entry of `operation` starts with.
+pub(super) fn operation_facts(
+    operation: &str,
+    provider: Provider,
+    version: Option<&str>,
+    compatible: bool,
+    problem: Option<&str>,
+) -> Value {
+    let mut facts = json!({
+        "source": "base", "version": version, "compatible": compatible, "problem": problem,
+    });
+    if operation == "run" {
+        facts["capabilities"] = json!({});
+        facts["session"] = json!(evidence::supports(provider, evidence::SESSION));
+        facts["evidence"] = json!(evidence::inventory_routes(provider));
+    } else {
+        facts["minimum_version"] = json!(crate::install::compat::ephemeral_minimum(provider));
+        facts["ephemeral_error"] = Value::Null;
+        facts["evidence"] = json!(evidence::inventory_interactive(provider));
+    }
+    facts
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+pub(crate) async fn provider_info_for(
+    provider: Provider,
+    executable: Option<&[String]>,
+    include_usage: bool,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
+}
+
+async fn provider_info_with_models(
+    provider: Provider,
+    executable: Option<&[String]>,
+    include_usage: bool,
+    include_models: bool,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    let mut info = ProviderInfo {
+        provider,
+        executable: None,
+        version: None,
+        compatible: false,
+        features: Vec::new(),
+        interactive: false,
+        feature_checks: None,
+        gui_sign_in_reason: Some("unsupported_provider"),
+        auth_status: "unknown",
+        auth_source: None,
+        plan: None,
+        limits: Vec::new(),
+        models: None,
+        model_catalog_error: None,
+        model_names: false,
+        model_aliases: false,
+        usage_status: if include_usage {
+            "unavailable"
+        } else {
+            "not_requested"
+        },
+        error: None,
+    };
+    if matches!(
+        operation,
+        Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
+    ) {
+        crate::account::host_auth::inventory(
+            operation == Some("auth_sign_in_probe"),
+            operation == Some("auth_with_gui"),
+            &mut info,
+            executable,
+            stop,
+            deadline,
+        )
+        .await;
+        return info;
+    }
+    let help = HelpCache::default();
+    match probe_provider(
+        &mut info,
+        (executable, &help),
+        include_usage,
+        include_models,
+        operation,
+        stop,
+        deadline,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(Error::Fail(failure)) => {
+            info.auth_status = match failure.code {
+                "auth_required" => "signed_out",
+                "subscription_required" => "subscription_required",
+                _ => "unknown",
+            };
+            info.error = Some(failure);
+        }
+        Err(Error::Os(error)) => {
+            info.auth_status = "unknown";
+            info.error = Some(os_failure(&error));
+        }
+    }
+    if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
+        info.model_catalog_error = Some(crate::rules::model_catalog::unavailable());
+    }
+    if let Some(operation) = operation
+        && info.feature_checks.is_none()
+    {
+        let problem = info.error.as_ref().map(|error| error.message.as_str());
+        let mut facts =
+            operation_facts(operation, provider, info.version.as_deref(), info.compatible, problem);
+        facts["route_checks"] = json!({});
+        facts["deferred"] = json!([]);
+        info.feature_checks = Some(json!({operation: facts}));
+    }
+    app_tools_facts(&mut info, operation, executable, &help, stop, deadline).await;
+    info
+}
+
+/// Facts about the app profile only extend an operation that has its own.
+async fn app_tools_facts(
+    info: &mut ProviderInfo,
+    operation: Option<&str>,
+    executable: Option<&[String]>,
+    help: &HelpCache,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    let provider = info.provider;
+    let route = match operation {
+        Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
+        Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
+        _ => None,
+    };
+    if let Some((operation, route)) = route
+        && let Some(platform) = platform::current()
+        && let Some(checks) = &mut info.feature_checks
+        && checks[operation].is_object()
+    {
+        let discover = |named, system_prompt| {
+            Box::pin(claude_session::app_tools::discovery(
+                provider,
+                claude_session::app_tools::Needs { route, named, system_prompt },
+                platform,
+                executable,
+                help.clone(),
+                stop,
+                deadline,
+            ))
+        };
+        let (single, named, prompt) =
+            tokio::join!(discover(false, false), discover(true, false), discover(false, true));
+        checks[operation]["app_tools"] = single;
+        checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
+        checks[operation][claude_session::app_tools::SYSTEM_PROMPT] = prompt;
+    }
+}
+
+/// Probe both providers concurrently and return their entries.
+pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
+    let deadline = deadline_after(request.deadline_seconds, start);
+    let (codex, claude) = tokio::join!(
+        provider_info_with_models(
+            Provider::Codex,
+            request.codex.as_deref(),
+            request.include_usage,
+            request.include_models,
+            request.operation.as_deref(),
+            stop,
+            deadline
+        ),
+        provider_info_with_models(
+            Provider::Claude,
+            request.claude.as_deref(),
+            request.include_usage,
+            request.include_models,
+            if request.operation_facts_v1 {
+                Some("auth_with_gui")
+            } else {
+                request.operation.as_deref()
+            },
+            stop,
+            deadline
+        ),
+    );
+    let mut entries = vec![codex, claude];
+    for entry in &mut entries {
+        entry.model_names = request.model_names;
+    }
+    entries
+}
+
+/// The probes ran before `failure`, so their success no longer holds. Every
+/// run, chat and sign-in answer it closes repeats it, also where it reads an app part or a route
+/// check instead of the probe error.
+fn withdraw_checks(checks: &mut Value, provider: Provider, failure: &Failure) {
+    // Sign-in facts show the entry's error only when negotiated. A route that
+    // already refuses keeps its own text, so negotiated answers do not change.
+    if let Some(routes) = checks.get_mut("auth").and_then(Value::as_object_mut) {
+        for name in probe_routes(provider) {
+            if let Some(open @ Value::Null) = routes.get_mut(name) {
+                *open = json!(failure.message);
+            }
+        }
+    }
+    for operation in ["run", "interactive"] {
+        let Some(facts) = checks.get_mut(operation).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        // Also has to agree with the entry for a run's facts to be read back.
+        facts.insert("compatible".to_owned(), json!(false));
+        facts.insert("probe_error".to_owned(), failure.to_json());
+        // The usage guard and image input read only the check of their route.
+        if let Some(routes) = facts.get_mut("route_checks").and_then(Value::as_object_mut) {
+            routes.values_mut().for_each(|problem| *problem = json!(failure.message));
+        }
+        for name in APP_PARTS {
+            if let Some(part) = facts.get_mut(name).and_then(Value::as_object_mut) {
+                part.insert("problem".to_owned(), json!(failure.message));
+            }
+        }
+    }
+}
+
+/// Build inventory entries after cleanup so an invalid frame during cleanup
+/// still fails every entry.
+pub fn finish_inventory(
+    entries: Vec<ProviderInfo>,
+    stop: &Stop,
+    cleanup: Option<Failure>,
+    installer_facts: Option<[Value; 2]>,
+) -> Vec<Value> {
+    let invalid = stop.reason() == Some(StopReason::Invalid);
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut info)| {
+            if let Some(failure) = if invalid {
+                Some(Failure::invalid_frame())
+            } else {
+                cleanup.clone()
+            } {
+                if info.models.take().is_some() || info.model_catalog_error.is_some() {
+                    info.model_catalog_error = Some(failure.clone());
+                }
+                info.model_aliases = false;
+                if let Some(checks) = &mut info.feature_checks {
+                    withdraw_checks(checks, info.provider, &failure);
+                }
+                info.error = Some(failure);
+                info.compatible = false;
+                info.auth_status = "unknown";
+                if info.provider == Provider::Claude {
+                    info.gui_sign_in_reason = Some("auth_check_failed");
+                }
+            }
+            let facts = installer_facts.as_ref().map(|installers| {
+                let mut facts = crate::account::host_auth::inventory_facts(&info);
+                facts["install_cli"] = installers[index].clone();
+                facts
+            });
+            if let Some(error) = &mut info.error {
+                if error.code == "cli_too_old" {
+                    *error = crate::account::host_auth::legacy_failure(error.clone());
+                } else if error.code == "auth_flow_failed" {
+                    *error = Failure::new("auth_check_failed", error.message.clone());
+                }
+            }
+            let mut entry = info.to_json();
+            if let Some(facts) = facts {
+                entry["operation_facts_v1"] = facts;
+            }
+            entry
+        })
+        .collect()
+}
+
+/// The inventory answer to an invalid `list_providers` frame.
+pub fn invalid_inventory() -> Vec<Value> {
+    Provider::ALL
+        .iter()
+        .map(|provider| {
+            json!({
+                "provider": provider.name(),
+                "executable": null,
+                "version": null,
+                "compatible": false,
+                "auth_status": "unknown",
+                "plan": null,
+                "limits": [],
+                "usage_status": "not_requested",
+                "error": Failure::unreadable_frame().to_json(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod sign_in_facts;

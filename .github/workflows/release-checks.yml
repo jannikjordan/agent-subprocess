@@ -110,12 +110,45 @@ jobs:
             [[ "$(jq -er .tree.sha <<< "$commit")" == "$parent_tree" ]]
           fi
 
+  # The Rust suite does not depend on the Python version and takes too long to
+  # share a time limit with the fixture suites.
+  core:
+    name: Core tests (${{ matrix.os }})
+    needs: candidate
+    runs-on: ${{ matrix.os }}
+    # The suite alone took 7-18 minutes on shared runners, the longest on Windows.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-26]
+    env:
+      DO_NOT_TRACK: '1'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # One core test runs the public Python SDK against the candidate core.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Select the stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Core tests
+        working-directory: src/core
+        run: cargo test --locked -- --show-output
+      - name: Darwin configuration root on the real filesystem
+        if: runner.os == 'macOS'
+        working-directory: src/core
+        run: cargo test --locked macscreen_darwin_real_filesystem -- --nocapture
+
   fixtures:
     name: Fixtures (${{ matrix.os }}, Python ${{ matrix.python }})
     needs: candidate
     runs-on: ${{ matrix.os }}
-    # The macOS and Windows jobs run 22-25 minutes on shared runners. Release
-    # waits 47 minutes for these checks, so stay well below that.
+    # These jobs run 8-18 minutes on shared runners, macOS and Windows the
+    # longest. Release waits 47 minutes for these checks, so stay well below that.
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -140,8 +173,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       # Start before the fixture suites so their load cannot delay log delivery.
-      # The Rust steps do not depend on the Python version, so only the
-      # floor job runs them.
+      # The witnesses do not depend on the Python version, so only the floor
+      # job runs them.
       - name: Native IPC witnesses
         if: runner.os == 'macOS' && matrix.python == '3.11'
         env:
@@ -149,14 +182,6 @@ jobs:
         run: python -B tests/live/live_native_witnesses.py
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - name: Core tests
-        if: matrix.python == '3.11'
-        working-directory: src/core
-        run: cargo test --locked -- --show-output
-      - name: Darwin configuration root on the real filesystem
-        if: runner.os == 'macOS' && matrix.python == '3.11'
-        working-directory: src/core
-        run: cargo test --locked macscreen_darwin_real_filesystem -- --nocapture
       # The SDK and example tests start the debug core, as a deployment's
       # override would, and the fakes; the manifest is the core's identity.
       - name: Build the fixtures
@@ -175,13 +200,13 @@ jobs:
       - run: python -m pip install ./src/sdks/python
       # A source or Git install ships no core and must fail closed.
       - run: python scripts/release/package.py check-source
-      # Includes the conformance cases, which run against the fake CLI built above.
-      - run: python -m unittest discover -s tests/sdks/python -v
-      - run: python -m unittest discover -s tests/scripts -v
-      - run: python -m unittest discover -s tests/live -v
+      # Every Python suite, its modules side by side. Includes the conformance
+      # cases, which run against the fake CLI built above.
+      - run: python scripts/ci/run_python_tests.py
       - run: python scripts/checks/check_examples.py --verbose
       - run: python scripts/checks/code_size.py check
-      # After the Rust and Python steps, so they always run and report; the
+      - run: python scripts/checks/sdk_rules.py check
+      # After the test steps, so they always run and report; the
       # fixture exercises the candidate classifier. The packaging decision uses
       # the base classifier.
       - name: Classify the changes
@@ -267,7 +292,7 @@ jobs:
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.user.login == 'github-actions[bot]')) && 'Validate sync CI') ||
           format('ci-ok ({0})', needs.candidate.outputs.base || github.base_ref || inputs.base || 'unresolved') }}
-    needs: [candidate, fixtures, classify, artifacts]
+    needs: [candidate, core, fixtures, classify, artifacts]
     if: always() && needs.candidate.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -304,6 +329,7 @@ jobs:
           PACKAGING: ${{ needs.classify.outputs.packaging }}
           SYNC_HEAD: ${{ inputs.sync_head }}
           CANDIDATE: ${{ needs.candidate.result }}
+          CORE: ${{ needs.core.result }}
           FIXTURES: ${{ needs.fixtures.result }}
           CLASSIFY: ${{ needs.classify.result }}
           ARTIFACTS: ${{ needs.artifacts.result }}

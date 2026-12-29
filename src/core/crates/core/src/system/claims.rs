@@ -16,6 +16,7 @@ pub(crate) use windows::Namespace;
 pub(crate) use windows::{Container, drive_letter, verified_drive, verified_volume_root};
 
 use crate::base::failure::Failure;
+use crate::rules::run_rules::table;
 use crate::system::platform::{self, Identity};
 use crate::system::process::{self, Stop};
 use crate::providers::{Provider, is_session_id};
@@ -199,10 +200,7 @@ impl Store {
         if let Some(binding) = self.binding.get()
             && Identity::of(&binding.path).ok().as_ref() != Some(&binding.identity)
         {
-            return Err(Failure::new(
-                "core_error",
-                "The provider's session store changed.",
-            ));
+            return Err(store_changed());
         }
         Ok(())
     }
@@ -220,10 +218,7 @@ impl Store {
                     .is_ok_and(|current| current.identity == binding.identity)
             };
             if !matches {
-                return Err(Failure::new(
-                    "core_error",
-                    "The provider's session store changed.",
-                ));
+                return Err(store_changed());
             }
         }
         self.verify()
@@ -239,10 +234,7 @@ impl Store {
                 .ok()
                 .is_none_or(|home| home.identity != binding.identity)
         {
-            return Err(Failure::new(
-                "core_error",
-                "The provider reported a different session store.",
-            ));
+            return Err(foreign_store());
         }
         Ok(())
     }
@@ -255,10 +247,7 @@ impl Store {
             if reported.is_absolute() && binding.matches_first_use(reported, target) {
                 return self.verify();
             }
-            return Err(Failure::new(
-                "core_error",
-                "The provider reported a different session store.",
-            ));
+            return Err(foreign_store());
         }
         if reported.is_absolute()
             && self.bound_path().is_none()
@@ -284,6 +273,42 @@ impl Store {
         stop: &Stop,
         deadline: Instant,
     ) -> crate::base::failure::Result<Claim> {
+        let claim = self
+            .lookup(id, resume, stop, deadline, |claim, check| recheck(claim, check))
+            .await?;
+        if let Err(failure) = check_claim(stop, false, deadline) {
+            Claim::release(Some(claim))?;
+            return Err(failure.into());
+        }
+        Ok(claim)
+    }
+
+    /// Acquire a writer claim that `keep` owns from the moment it is locked. A
+    /// cancel or deadline then still fails, and the claim is released by its
+    /// owner, after the process has ended.
+    pub(crate) async fn claim_into(
+        &self,
+        id: &str,
+        stop: &Stop,
+        deadline: Instant,
+        keep: impl FnOnce(Claim) + Send + 'static,
+    ) -> crate::base::failure::Result<()> {
+        self.lookup(id, false, stop, deadline, |claim, _| {
+            keep(claim);
+            Ok(())
+        })
+        .await?;
+        Ok(check_claim(stop, false, deadline)?)
+    }
+
+    async fn lookup<T: Send + 'static>(
+        &self,
+        id: &str,
+        resume: bool,
+        stop: &Stop,
+        deadline: Instant,
+        then: impl FnOnce(Claim, &dyn Fn() -> Result<(), Failure>) -> Result<T, Failure> + Send + 'static,
+    ) -> crate::base::failure::Result<T> {
         let store = self.clone();
         let id = id.to_owned();
         let worker_stop = stop.clone();
@@ -300,16 +325,12 @@ impl Store {
             move || {
                 let check = || check_claim(&worker_stop, worker.is_closed(), deadline);
                 check()?;
-                store.acquire(&id, resume, check)
+                then(store.acquire(&id, resume, check)?, &check)
             },
         );
-        let claim = process::before_stop(task, stop, deadline).await??;
+        let found = process::before_stop(task, stop, deadline).await??;
         drop(waiting);
-        if let Err(failure) = check_claim(stop, false, deadline) {
-            Claim::release(Some(claim))?;
-            return Err(failure.into());
-        }
-        Ok(claim)
+        Ok(found)
     }
 
     fn acquire(
@@ -345,7 +366,7 @@ impl Store {
         let file = open().map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
         crate::base::hooks::exit_gate("session-claim-file-open");
-        lock_claim(file, id, check)
+        try_claim(file, id, check)
     }
 }
 
@@ -390,18 +411,13 @@ fn lock_auth_keys(
     keys.iter()
         .map(|key| {
             let file = open(key).map_err(|_| {
-                Failure::new(
-                    "unsupported_setting",
-                    "The credential-store lock namespace is unavailable.",
-                )
+                Failure::unsupported("The credential-store lock namespace is unavailable.")
             })?;
             LockedFile::try_lock(file).map_err(|error| match error {
-                TryLockError::WouldBlock => Failure::new(
-                    "auth_busy",
-                    "Another operation is changing this provider's credentials.",
-                ),
-                TryLockError::Error(_) => Failure::new(
-                    "unsupported_setting",
+                TryLockError::WouldBlock => {
+                    Failure::new("auth_busy", table::AUTH_MESSAGE_AUTH_BUSY)
+                }
+                TryLockError::Error(_) => Failure::unsupported(
                     "The credential store cannot be locked.",
                 ),
             })
@@ -445,24 +461,38 @@ fn check_claim(stop: &Stop, abandoned: bool, deadline: Instant) -> Result<(), Fa
     process::check_deadline(deadline)
 }
 
+/// Give a claim up again if it was cancelled while it was locked.
+fn recheck(
+    claim: Claim,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Claim, Failure> {
+    if let Err(failure) = check() {
+        Claim::release(Some(claim))?;
+        return Err(failure);
+    }
+    Ok(claim)
+}
+
+#[cfg(test)]
 fn lock_claim(
+    file: File,
+    id: &str,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Claim, Failure> {
+    recheck(try_claim(file, id, &check)?, check)
+}
+
+fn try_claim(
     file: File,
     id: &str,
     check: impl Fn() -> Result<(), Failure>,
 ) -> Result<Claim, Failure> {
     check()?;
     match LockedFile::try_lock(file) {
-        Ok(file) => {
-            let claim = Claim {
-                file,
-                id: id.into(),
-            };
-            if let Err(failure) = check() {
-                Claim::release(Some(claim))?;
-                return Err(failure);
-            }
-            Ok(claim)
-        }
+        Ok(file) => Ok(Claim {
+            file,
+            id: id.into(),
+        }),
         Err(TryLockError::WouldBlock) => {
             check()?;
             Err(Failure::new(
@@ -524,6 +554,17 @@ fn resolve_error(error: io::Error, provider: Provider, resume: bool) -> Failure 
     } else {
         store_error()
     }
+}
+
+fn store_changed() -> Failure {
+    Failure::new("core_error", "The provider's session store changed.")
+}
+
+fn foreign_store() -> Failure {
+    Failure::new(
+        "core_error",
+        "The provider reported a different session store.",
+    )
 }
 
 fn store_error() -> Failure {

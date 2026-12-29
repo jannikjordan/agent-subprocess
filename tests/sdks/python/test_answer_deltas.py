@@ -11,14 +11,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import _report_timing
+from _asking import encode_run, own_rows, preflight
 from _binaries import needs_debug_core, real_core
+from _repository import host_os
 from _scenarios import install_fake, observations
-from agent_subprocess import Client, Prompt, ProviderInfo, RunRequest, RunSettingError, _client, _run_rules, _wire
-from agent_subprocess._core import CORE_PATH_VARIABLE
-from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, fixture_preflight
+from agent_subprocess import Client, Prompt, ProviderInfo, RunRequest, RunSettingError, _client, _protocol_tables
+from agent_subprocess._codec import errors as _errors, run_request as _run_request
+from agent_subprocess._transport.locate import CORE_PATH_VARIABLE
+from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX
 import test_run_preflight as _preflight_tests
 from test_run_preflight import Poison, ID
-from test_run_rules import expected_alternative
+from test_run_rules import expected_alternative, verified
 
 # Independent expected literals, never taken from the evaluator or generated rules.
 S = ('For structured output (output_schema), use permissions="prompt_only", workspace_trusted=False, '
@@ -40,7 +43,7 @@ LABELS = {'output_schema': 'structured output (output_schema)', 'reports': 'task
           'answer_deltas': 'live answer deltas (answer_deltas=True)'}
 
 
-def cases(os_name, eligible=_run_rules.verified):
+def cases(os_name, eligible=verified):
     """All clean D profiles, retentions and S/T overlaps against packaged evidence."""
     os_label = {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[os_name]
     for provider, profile, retention, extra in itertools.product(
@@ -54,7 +57,6 @@ def cases(os_name, eligible=_run_rules.verified):
         if retention == 'resume':
             fields['resume_session_id'] = ID
         fields.update({name: {} for name in extra})
-        mode = _run_rules.RunMode(provider, os_name, profile, retention, names)
         reasons = []
         title = 'Claude' if provider == 'claude' else 'Codex'
         labels = ', '.join(LABELS[name] for name in names)
@@ -70,7 +72,7 @@ def cases(os_name, eligible=_run_rules.verified):
             reasons.append(f'{title} {labels} cannot use permissions="workspace_read" on {os_label}. '
                            'Workspace reads require macOS.')
         if not reasons:
-            if all(eligible(name, mode) for name in names):
+            if all(eligible(name, provider, os_name, profile, retention) for name in names):
                 yield fields, None
                 continue
             retained = {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}[retention]
@@ -78,8 +80,8 @@ def cases(os_name, eligible=_run_rules.verified):
                            f'with {retained} on {os_label} in this build.')
         for name in names:
             if provider == 'codex' and name == 'answer_deltas':
-                configured = _run_rules.RunMode(provider, os_name, 'user_cli', 'ephemeral', (name,))
-                qualified = all(eligible(feature, configured) for feature in ('run_user_cli', name))
+                qualified = all(eligible(feature, provider, os_name, 'user_cli')
+                                for feature in ('run_user_cli', name))
                 reasons.append(CODEX_D.split('. ', 1)[1] if qualified else CODEX_D)
                 continue
             reasons.append(expected_alternative(name, provider, os_name,
@@ -99,10 +101,10 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         wire = case['request']
         request = RunRequest(wire['provider'], '.', Prompt.text(wire['prompt']['text']),
                              answer_deltas=wire['answer_deltas'])
-        for host in ('darwin', 'linux', 'win32'):
-            with self.subTest(host=host), patch.object(_run_rules, 'host_os', return_value=host):
+        for host in own_rows('darwin', 'linux', 'win32'):
+            with self.subTest(host=host):
                 with self.assertRaises(RunSettingError) as caught:
-                    _run_rules.preflight(request)
+                    preflight(request)
                 self.assertEqual({'code': caught.exception.code, 'message': caught.exception.message},
                                  case['expect']['result']['error'])
 
@@ -118,24 +120,23 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                         if name in fields:
                             fields[name] = Poison()
                     request = RunRequest(provider, '.', Prompt.text('Synthetic.'), **fields)
-                    await self.assert_entry_failure(request, 'unsupported_setting', message,
-                                                    os=os_name, eligible=_run_rules.verified)
+                    await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name)
 
     def test_verified_clean_d_selections_pass_preflight_and_encoding(self):
-        for os_name in ('darwin', 'linux', 'win32'):
+        for os_name in own_rows('darwin', 'linux', 'win32'):
             for fields, message in cases(os_name):
                 if message is not None:
                     continue
                 with self.subTest(os=os_name, fields=fields):
                     request = RunRequest(**fields, cwd='.', prompt=Prompt.text('Synthetic.'))
-                    _run_rules.preflight(request, os=os_name)
-                    self.assertIs(json.loads(_wire.encode_run('r', request))['answer_deltas'], True)
+                    preflight(request)
+                    self.assertIs(json.loads(encode_run('r', request))['answer_deltas'], True)
 
     async def test_attributed_wire_refuses_unverified_host_cells_without_any_cli_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / ".codex").mkdir()
-            for fields, message in cases(_run_rules.host_os()):
+            for fields, message in cases(host_os()):
                 if message is None:
                     continue
                 with self.subTest(fields=fields):
@@ -148,7 +149,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_malformed_s_plus_d_has_the_plan_literal_on_all_four_paths(self):
         request = RunRequest('claude', '.', Poison(), output_schema=Poison(), answer_deltas=True)
-        await self.assert_entry_failure(request, 'unsupported_setting', SD)
+        await self.assert_entry_failure(request, 'unsupported_setting', SD, os='darwin')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             argv = install_fake(root, 'claude', {'run': {'steps': []}})
@@ -186,11 +187,11 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
 
     @needs_debug_core
     async def test_disabled_d_evidence_wins_over_the_fixture_route(self):
-        os_name = _run_rules.host_os()
+        os_name = host_os()
         message = next(message for fields, message in cases(os_name, eligible=lambda *_: False) if fields == {
             'provider': 'claude', 'permissions': 'prompt_only', 'answer_deltas': True})
         request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=True)
-        await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name, eligible=lambda *_: False)
+        await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name, eligible=False)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             argv = install_fake(root, 'claude', {'run': {'steps': []}})
@@ -205,11 +206,11 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.wire({'answer_deltas': False}), await self.wire({}))
 
     async def test_feature_status_includes_d_and_selected_combinations(self):
-        for os_name in ('darwin', 'linux', 'win32'):
+        for os_name in own_rows('darwin', 'linux', 'win32'):
             for fields, message in cases(os_name):
                 info = ProviderInfo(fields['provider'])
                 selected = tuple(name for name in ('output_schema', 'reports') if name in fields)
-                with self.subTest(os=os_name, fields=fields), patch.object(_run_rules, 'host_os', return_value=os_name):
+                with self.subTest(os=os_name, fields=fields):
                     status = info.feature_status(permissions=fields['permissions'], session=fields.get('session', 'ephemeral'),
                                                  resume='resume_session_id' in fields, selected=selected)[2]
                     self.assertEqual((status.name, status.available, status.code, status.message),
@@ -219,26 +220,29 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
 class EncodingTest(unittest.TestCase):
     def test_non_boolean_d_uses_the_generated_selector_domain(self):
         expected = ('invalid_request', 'Invalid answer_deltas. Expected a true or false selector.')
-        with patch.dict(_run_rules._tables.RUN_SELECTOR_DOMAINS, answer_deltas='a true or false selector'):
+        with patch.dict(_protocol_tables.RUN_SELECTOR_DOMAINS, answer_deltas='a true or false selector'):
             request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=1)
-            with self.assertRaises(RunSettingError) as preflight:
-                _run_rules.preflight(request)
-            with self.assertRaises(_wire.WireError) as encoder:
-                _wire.encode_run('r', request)
-            for error in (preflight.exception, encoder.exception):
-                self.assertEqual((error.code, error.message), expected)
+            with self.assertRaises(_errors.WireError) as encoder:
+                encode_run('r', request)
+            self.assertEqual((encoder.exception.code, encoder.exception.message), expected)
+        # The entry's answer is the core's, with the domain both were built with.
+        with self.assertRaises(RunSettingError) as refused:
+            preflight(request)
+        domain = _protocol_tables.RUN_SELECTOR_DOMAINS['answer_deltas']
+        self.assertEqual((refused.exception.code, refused.exception.message),
+                         ('invalid_request', f'Invalid answer_deltas. Expected {domain}.'))
 
     def test_false_keeps_baseline_bytes_and_old_slots_default_to_false(self):
         old = RunRequest('claude', '.', Prompt.text('Synthetic.'))
         self.assertFalse(old.answer_deltas)
-        self.assertNotIn(b'answer_deltas', _wire.encode_run('r', old))
+        self.assertNotIn(b'answer_deltas', encode_run('r', old))
         explicit = dataclasses.replace(old, answer_deltas=False)
-        self.assertEqual(_wire.encode_run('r', old), _wire.encode_run('r', explicit))
+        self.assertEqual(encode_run('r', old), encode_run('r', explicit))
         restored = RunRequest.__new__(RunRequest)
         restored.__setstate__(old.__getstate__()[:-1])
         self.assertEqual(restored, old)
         self.assertEqual(pickle.loads(pickle.dumps(dataclasses.replace(old, answer_deltas=True))).answer_deltas, True)
-        encoded, opted = _wire.prepare_run('r', dataclasses.replace(old, answer_deltas=True), None)
+        encoded, opted = _run_request.prepare_run('r', dataclasses.replace(old, answer_deltas=True), None)
         self.assertIs(json.loads(encoded)['answer_deltas'], True)
         self.assertEqual(opted, frozenset({'answer_deltas'}))
 
@@ -329,7 +333,7 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + 'FIXTURE_CLI': executable[0], CONFINE_HOOK: str(root)}
             request = RunRequest('claude', workspace, Prompt.text('Synthetic.'), deadline_seconds=20, answer_deltas=explicit)
             delivered, events = [], []
-            with patch.dict(os.environ, hooks), patch.object(_client, 'preflight', fixture_preflight):
+            with patch.dict(os.environ, hooks):
                 async with Client(executables={'claude': tuple(executable)}).start(request) as handle:
                     async for event in handle.events():
                         events.append(event)

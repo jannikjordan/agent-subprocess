@@ -10,6 +10,9 @@ THREAD = "00000000-0000-4000-8000-000000000001"
 PATCH = "+Synthetic workspace notes\n"
 INTRO = "I prepared a patch."
 TITLE = "Workspace notes"
+CHILD = "00000000-0000-7000-8000-00000000c41d"
+CHILD_TURN = "00000000-0000-7000-8000-0000000000b1"
+REPORT = "The notes file does not exist yet."
 
 
 def emit(**frame: object) -> None:
@@ -20,6 +23,22 @@ def emit(**frame: object) -> None:
 def notify(method: str, turn_id: str, **params: object) -> None:
     """Send an event for the synthetic turn."""
     emit(method=method, params={"threadId": THREAD, "turnId": turn_id, **params})
+
+
+def run_agent(turn: str) -> None:
+    """One sub-agent that reads and reports, then ends."""
+    notify(
+        "item/started",
+        turn,
+        item={"type": "subAgentActivity", "id": "spawn", "kind": "started",
+              "agentThreadId": CHILD, "agentPath": "/root/reader"},
+    )
+    child = {"threadId": CHILD}
+    native = {"id": CHILD_TURN, "rootTurnId": turn, "items": []}
+    emit(method="turn/started", params={**child, "turn": {**native, "status": "inProgress"}})
+    emit(method="item/completed", params={**child, "turnId": CHILD_TURN, "completedAtMs": 2, "item": {
+        "type": "agentMessage", "id": "report", "text": REPORT, "phase": "final_answer"}})
+    emit(method="turn/completed", params={**child, "turn": {**native, "status": "completed"}})
 
 
 def start_turn(request: dict, cwd: str, turn: str, approval_id: str) -> dict:
@@ -158,6 +177,9 @@ def serve(trace: Path | None, scenario: str) -> None:
                     "excludeSlashTmp": False,
                 },
             }
+        elif method == "thread/read" and params["threadId"] == CHILD:
+            record(method=method, thread_id=CHILD)
+            result = {"thread": {"id": CHILD, "parentThreadId": THREAD, "modelProvider": "openai"}}
         elif method == "thread/read":
             assert params == {"threadId": THREAD, "includeTurns": False}
             record(method=method)
@@ -173,6 +195,8 @@ def serve(trace: Path | None, scenario: str) -> None:
             approval_id = f"approval-{turn_number}"
             record(turn_text=params["input"][0]["text"])
             edit = start_turn(frame, cwd, turn, approval_id)
+            if scenario == "agents":
+                run_agent(turn)
             if trigger is not None and scenario == "withdraw" and turn_number == 1:
                 wait_for_test(trigger)
                 notify("serverRequest/resolved", turn, requestId=approval_id)

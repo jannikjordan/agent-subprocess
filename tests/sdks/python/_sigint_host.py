@@ -14,7 +14,8 @@ import os
 import signal
 import sys
 
-from agent_subprocess import Client, Prompt, RunRequest, _core
+from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess._transport import launch as _launch
 
 report = {}
 
@@ -25,14 +26,14 @@ CORE_PID_FILE = "CORE_PID_FILE"
 def publish_core_pid(path: str) -> None:
     """Write the PID of each core the SDK launches, atomically, once it exists."""
 
-    class Published(_core._CoreProcess):
+    class Published(_launch._CoreProcess):
         def _await_attachment(self, offer):
             with open(path + ".tmp", "w") as file:
                 file.write(str(self.pid))
             os.replace(path + ".tmp", path)
             super()._await_attachment(offer)
 
-    _core._CoreProcess = Published
+    _launch._CoreProcess = Published
 
 
 async def main(fake: str, scenario: str, workspace: str) -> None:

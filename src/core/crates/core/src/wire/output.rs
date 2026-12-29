@@ -4,7 +4,10 @@ use super::events::Finished;
 use super::frames::RunIdentity;
 use super::protocol::{FEATURES, MAX_CORE_FRAME, PROTOCOL};
 use super::queue::{Pending, Queue, SessionCapacity};
+use crate::account::host_auth::Progress;
+use crate::base::failure::Failure;
 use crate::rules::run_rules::RECEIPT_BYTES;
+use crate::system::process::Stop;
 use serde::ser::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -20,82 +23,132 @@ fn hello() -> Value {
     })
 }
 
+/// The next frame or result to write, waiting until there is one. None once
+/// the queue closed without a result, and (None, None) for a keepalive.
+fn next_write(
+    shared: &(Mutex<Queue>, Condvar),
+    sequence: u64,
+) -> Option<(Option<Pending>, Option<Finished>)> {
+    let (lock, ready) = shared;
+    let mut queue = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(pending) = queue.next_write(sequence) {
+            return Some((Some(pending), None));
+        }
+        if queue.frames.is_empty()
+            && queue.commands.is_empty()
+            && let Some(mut finished) = queue.finished.take()
+        {
+            if let Finished::Run { truncated, .. } = &mut finished {
+                *truncated = queue.truncated;
+            }
+            return Some((None, Some(finished)));
+        }
+        if queue.closed {
+            return None;
+        }
+        if queue.auth_output.is_some() {
+            let (guard, waited) = ready
+                .wait_timeout(queue, std::time::Duration::from_millis(250))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue = guard;
+            if waited.timed_out() && queue.auth_output.is_some() && queue.frames.is_empty()
+            {
+                return Some((None, None));
+            }
+            continue;
+        }
+        queue = if let Some(deadline) = queue.discard_at {
+            ready
+                .wait_timeout(queue, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+        } else {
+            ready
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+    }
+}
+
+/// Give a session frame its number and check that its receipt fits. None when
+/// the writer has to end.
+fn numbered(
+    mut frame: Value,
+    shared: &(Mutex<Queue>, Condvar),
+    sequence: &mut u64,
+) -> Option<Value> {
+    *sequence = sequence.checked_add(1)?;
+    frame["sequence"] = json!(*sequence);
+    if frame["kind"] == "command_result" {
+        let negotiated = shared.0.lock().unwrap().credit.is_some();
+        if negotiated
+            && serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
+        {
+            if frame["data"]["outcome"] == "rejected" {
+                frame["data"]["error"]["message"] = json!("The command was rejected.");
+            }
+            if serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES) {
+                return None;
+            }
+        }
+    }
+    Some(frame)
+}
+
+/// The frame of a sign-in step. None for a challenge that came too late to be
+/// shown; `undelivered` then names why the sign-in cannot succeed.
+fn auth_frame(
+    (identity, progress, stop, deadline): (Value, Progress, Stop, Instant),
+    sequence: &mut u64,
+    undelivered: &mut Option<Failure>,
+) -> Option<Value> {
+    if progress.is_challenge() {
+        *undelivered = if stop.is_set() {
+            Some(crate::account::host_auth::public::stopped(
+                crate::account::host_auth::interruption(&stop),
+            ))
+        } else if Instant::now() >= deadline {
+            Some(progress.timeout_failure())
+        } else {
+            None
+        };
+        if undelivered.is_some() {
+            return None;
+        }
+    }
+    *sequence += 1;
+    Some(progress.encode(identity, *sequence))
+}
+
 pub(super) fn write_frames(
     output: &mut impl Write,
     shared: &(Mutex<Queue>, Condvar),
     identity: &Mutex<Option<RunIdentity>>,
 ) {
-    let (lock, ready) = shared;
     let mut sequence = 0u64;
     let mut undelivered_auth = None;
     #[cfg(debug_assertions)]
     let mut frame_gate = crate::base::hooks::get(crate::base::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
-        let (frame, last) = {
-            let mut queue = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if let Some(pending) = queue.next_write(sequence) {
-                    break (Some(pending), None);
-                }
-                if queue.frames.is_empty()
-                    && queue.commands.is_empty()
-                    && let Some(mut finished) = queue.finished.take()
-                {
-                    if let Finished::Run { truncated, .. } = &mut finished {
-                        *truncated = queue.truncated;
-                    }
-                    break (None, Some(finished));
-                }
-                if queue.closed {
-                    return;
-                }
-                if queue.auth_output.is_some() {
-                    let (guard, waited) = ready
-                        .wait_timeout(queue, std::time::Duration::from_millis(250))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    queue = guard;
-                    if waited.timed_out() && queue.auth_output.is_some() && queue.frames.is_empty()
-                    {
-                        break (None, None);
-                    }
-                    continue;
-                }
-                queue = if let Some(deadline) = queue.discard_at {
-                    ready
-                        .wait_timeout(queue, deadline.saturating_duration_since(Instant::now()))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .0
-                } else {
-                    ready
-                        .wait(queue)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                };
-            }
+        let Some((frame, last)) = next_write(shared, sequence) else {
+            return;
         };
         let mut reservation = None;
         let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
             (Some(Pending::Auth(identity, progress, stop, deadline)), _) => {
-                if progress.is_challenge() {
-                    undelivered_auth = if stop.is_set() {
-                        Some(crate::account::host_auth::interruption(&stop))
-                    } else if Instant::now() >= deadline {
-                        Some(progress.timeout_failure())
-                    } else {
-                        None
-                    };
-                    if undelivered_auth.is_some() {
-                        continue;
-                    }
-                }
-                sequence += 1;
-                progress.encode(identity, sequence)
+                let auth = (identity, progress, stop, deadline);
+                let Some(frame) = auth_frame(auth, &mut sequence, &mut undelivered_auth) else {
+                    continue;
+                };
+                frame
             }
             (Some(Pending::Barrier(frame)), _) => frame,
-            (Some(Pending::Session(mut frame, capacity)), _) => {
+            (Some(Pending::Session(frame, capacity)), _) => {
                 match capacity {
                     SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
                         command_credit = Some(permit);
@@ -110,25 +163,9 @@ pub(super) fn write_frames(
                     }
                     _ => {}
                 }
-                let Some(next_sequence) = sequence.checked_add(1) else {
+                let Some(frame) = numbered(frame, shared, &mut sequence) else {
                     return;
                 };
-                sequence = next_sequence;
-                frame["sequence"] = json!(sequence);
-                if frame["kind"] == "command_result" {
-                    let negotiated = shared.0.lock().unwrap().credit.is_some();
-                    if negotiated
-                        && serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
-                    {
-                        if frame["data"]["outcome"] == "rejected" {
-                            frame["data"]["error"]["message"] = json!("The command was rejected.");
-                        }
-                        if serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
-                        {
-                            return;
-                        }
-                    }
-                }
                 frame
             }
             (Some(Pending::Event(event)), _) => {

@@ -23,23 +23,10 @@ pub(crate) fn identity(file: &File) -> std::io::Result<Identity> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-        };
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: FileIdInfo writes FILE_ID_INFO into the live output buffer.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
+        // SAFETY: FileIdInfo fills a FILE_ID_INFO.
+        let info: FILE_ID_INFO =
+            unsafe { crate::system::platform::handle_class(file, FileIdInfo)? };
         Ok(Identity(
             [
                 info.VolumeSerialNumber.to_le_bytes().as_slice(),
@@ -64,6 +51,15 @@ pub(crate) fn alias(meta: &Metadata) -> bool {
 }
 /// Open a screened source without following links or blocking on Unix special files.
 pub(crate) fn open(path: &Path) -> std::io::Result<File> {
+    open_no_follow(path, true)
+}
+
+/// Open for reading what the path itself names. `directories` also opens a
+/// directory on Windows, which otherwise fails at the open; Unix opens one either way.
+pub(crate) fn open_no_follow(
+    path: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] directories: bool,
+) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -74,8 +70,12 @@ pub(crate) fn open(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself, including directory handles.
-        options.custom_flags(0x00200000 | 0x02000000);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        // Open the reparse point itself.
+        let directory = if directories { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | directory);
     }
     options.open(path)
 }

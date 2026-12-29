@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, skipIf
 from unittest.mock import patch
 
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
@@ -21,7 +21,7 @@ from _windows_console import run_consoleless_worker
 
 from agent_subprocess import AuthBrowserChallenge, AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
 from agent_subprocess._auth import AuthOperation
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 LOGIN_ID = "00000000-0000-4000-8000-00000000aabb"
 DEVICE_TIMEOUT_HINT = (
@@ -72,6 +72,10 @@ def challenge(code, **fields):
         "type": "chatgptDeviceCode", "loginId": LOGIN_ID,
         "verificationUrl": "https://auth.openai.com/codex/device", "userCode": code, **fields,
     }}}
+
+
+_HELLO = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": CURRENT},
+                    separators=(",", ":")).encode()
 
 
 @needs_debug_core
@@ -231,6 +235,20 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 result = await client.sign_out("codex")
                 self.assertEqual((result.outcome, result.status), ("failed", "signed_in_eligible"))
                 self.assertEqual((result.error.code, result.error.message), (expected_code, message))
+
+    async def test_a_version_too_long_to_keep_closes_every_sign_in_route(self):
+        # A part of more than nine digits is the way to be too old without a banner.
+        codex = self.install([], name="codex-long", version="codex-cli 0.1.1000000000")._executables["codex"][0]
+        for banner in ("1.1000000000.0 (Claude Code)", "1.0.1000000000 (Claude Code)"):
+            with self.subTest(banner=banner):
+                client = Client(executables={"codex": codex, "claude": self.install_claude(version=banner)})
+                for info in await client.list_providers(operation="auth"):
+                    self.assertEqual((info.version, info.error.code), (None, "cli_too_old"))
+                    rows = info.feature_status(operation="auth")
+                    self.assertEqual([row.name for row in rows if row.available], [])
+                    self.assertEqual({row.code for row in rows}, {"cli_too_old", "unsupported_setting"})
+                    status = next(row for row in rows if row.name == "auth_status")
+                    self.assertEqual((status.code, status.message), ("cli_too_old", info.error.message))
 
     async def test_logout_polling_stops_at_cancellation_or_deadline(self):
         for name, deadline, outcome in (("cancel", 10, "cancelled"), ("deadline", 2, "timed_out")):
@@ -403,7 +421,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             (17, self.gui_account("pro"), ("auth_flow_failed", "signed_in_eligible")),
             (17, self.gui_account("free"), ("subscription_required", "signed_in_ineligible")),
             (0, {"raw": "invalid"}, ("auth_check_failed", "unknown")),
-            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 4000}]},
+            # The core gives up on the check long before the CLI answers.
+            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 45000}]},
              ("auth_check_failed", "unknown")),
             (0, self.gui_account("pro", configDirectory=str(self.root)), ("auth_check_failed", "unknown")),
         ):
@@ -412,8 +431,14 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 if next_account is not None:
                     login["next_account"] = next_account
                 cli = self.install_claude(login=login)
-                async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
-                    result = await sign_in.wait()
+                # Without a bound, a lost core limit would only make the slow case pass later.
+                limit = 30 if "before" in (next_account or {}) else None
+                try:
+                    async with asyncio.timeout(limit):
+                        async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+                            result = await sign_in.wait()
+                except TimeoutError:
+                    self.fail(f"the core did not give up on the account check within {limit} s")
                 self.assertEqual((result.error.code, result.status), expected)
                 if expected[0] == "auth_terminal_required":
                     self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
@@ -539,12 +564,12 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual((auth["error"]["code"], auth["status"]), (expected, "signed_out"))
 
     async def test_claude_gui_malformed_input_and_unverified_cleanup(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport
 
         self.gui_desktop()
-        transport = _core.CoreTransport
+        transport = _core_transport.CoreTransport
         self.enterContext(patch.object(
-            _core, "CoreTransport", side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=1.5, **kw),
+            _core_transport, "CoreTransport", side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=1.5, **kw),
         ))
         for phase, expected in (
             ("preflight", "invalid_request"),
@@ -867,13 +892,13 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(next(entry for entry in entries if entry.provider == "claude").auth_status, "unknown")
 
     async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport, deciding as _deciding
 
         cli = self.install_claude(logout={
             "before": [{"touch": "claude-logout"}, {"sleep_ms": 15000}],
         })
         client = Client(executables={"claude": cli})
-        transport = _core.CoreTransport
+        transport = _core_transport.CoreTransport
         transports = []
 
         def short_watchdog(*args, **kwargs):
@@ -881,7 +906,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             transports.append(instance)
             return instance
 
-        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+        with patch.object(_core_transport, "CoreTransport", short_watchdog), patch.object(_deciding, "_KILL_AT_EXPIRY", True):
             operation = asyncio.create_task(client.sign_out("claude", deadline_seconds=2))
             try:
                 self.assertTrue(await wait_for_path(self.root / "claude-logout", 2))
@@ -958,9 +983,10 @@ class HostAuthTest(IsolatedAsyncioTestCase):
 import asyncio
 import json
 import sys
-from agent_subprocess import Client, _core
+from agent_subprocess import Client
+from agent_subprocess._transport import spawn as _spawn
 
-assert not _core._windows_has_console(), "caller is not detached"
+assert not _spawn._windows_has_console(), "caller is not detached"
 
 async def main():
     client = Client(executables={"claude": sys.argv[1], "codex": sys.argv[2]})
@@ -1374,7 +1400,7 @@ asyncio.run(main())
         self.assertEqual(result.error.message, f"The authentication operation exceeded its deadline. {DEVICE_TIMEOUT_HINT}")
 
     async def test_watchdog_leaves_active_auth_lock_with_core(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport, deciding as _deciding
 
         client = self.install([
             start(),
@@ -1384,12 +1410,12 @@ asyncio.run(main())
             {"sleep_ms": 15000},
         ])
         competing = self.install(read_account(2, OUT), name="watchdog-competing")
-        transport_type = _core.CoreTransport
+        transport_type = _core_transport.CoreTransport
 
         def short_watchdog(*args, **kwargs):
             return transport_type(*args, watchdog_seconds=0.1, **kwargs)
 
-        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+        with patch.object(_core_transport, "CoreTransport", short_watchdog), patch.object(_deciding, "_KILL_AT_EXPIRY", True):
             async with client.start_sign_in("codex", method="device") as session:
                 events = session.events()
                 await anext(events)
@@ -1809,7 +1835,7 @@ def test_sdk_invalid_auth_frame_is_redacted():
     secret = uuid.uuid4().hex
     operation = AuthOperation("id", "codex", "sign_in", "device", 10, None)
     decoder = operation.inbound()
-    decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+    decoder.accept(_HELLO)
     invalid = json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
                           "kind": "device_challenge", "data": {"code": secret}}).encode()
     try:
@@ -1970,43 +1996,16 @@ async def _second_sdk_sign_out(executable, provider="codex"):
 
 
 class AuthTransportTest(IsolatedAsyncioTestCase):
-    def test_gui_result_requires_consistent_launch_and_status(self):
-        for launched, code, status, valid in (
-            (False, "auth_busy", "unknown", True),
-            (False, "auth_busy", "signed_in_eligible", False),
-            (False, "permission_denied", "signed_out", False),
-            (False, "provider_error", "signed_in_ineligible", False),
-            (True, "auth_busy", "unknown", False),
-            (True, "auth_cleanup_unsafe", "unknown", True),
-            (True, "auth_cleanup_unsafe", "signed_out", False),
-            (False, "subscription_required", "signed_in_ineligible", False),
-            (True, "subscription_required", "signed_in_ineligible", True),
-            (True, "auth_terminal_required", "signed_in_eligible", False),
-            (True, "auth_check_failed", "signed_out", False),
-            (True, "auth_flow_failed", "signed_in_eligible", True),
-            (True, "auth_flow_failed", "signed_out", False),
-        ):
-            with self.subTest(launched=launched, code=code, status=status):
-                operation = AuthOperation("id", "claude", "sign_in", "gui", 10, None)
-                decoder = operation.inbound()
-                decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.9.0",'
-                               b'"features":["auth","claude_gui_auth"]}')
-                if launched:
-                    for sequence, kind in enumerate(("started", "gui_started"), 1):
-                        decoder.accept(json.dumps({"type": "auth_event", **operation.identity(),
-                                                   "sequence": sequence, "kind": kind, "data": {}}).encode())
-                frame = json.dumps({"type": "finished", "auth": {
-                    **operation.identity(), "outcome": "failed", "status": status,
-                    "plan": "pro" if status == "signed_in_eligible" else None,
-                    "error": {"code": code, "message": "untrusted diagnostic"}, "cancellation": None,
-                }}).encode()
-                if valid:
-                    result = decoder.accept(frame).result
-                    self.assertEqual((result.error.code, result.status), (code, status))
-                    self.assertNotIn("untrusted diagnostic", result.error.message)
-                else:
-                    with self.assertRaises(WireError):
-                        decoder.accept(frame)
+    def test_a_failed_gui_result_shows_the_sentence_of_the_core(self):
+        operation = AuthOperation("id", "claude", "sign_in", "gui", 10, None)
+        decoder = operation.inbound()
+        decoder.accept(_HELLO)
+        result = decoder.accept(json.dumps({"type": "finished", "auth": {
+            **operation.identity(), "outcome": "failed", "status": "unknown", "plan": None,
+            "error": {"code": "auth_busy", "message": "A sentence of the core."}, "cancellation": None,
+        }}).encode()).result
+        self.assertEqual((result.error.code, result.error.message, result.status),
+                         ("auth_busy", "A sentence of the core.", "unknown"))
 
     async def test_gui_old_core_refuses_before_sending_request(self):
         with workspace_directory() as directory:
@@ -2022,16 +2021,16 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 async with Client().start_sign_in("claude", method="gui") as sign_in:
                     result = await sign_in.wait()
                     await asyncio.wait_for(sign_in._transport.closed(), 10)
-            self.assertEqual((result.error.code, result.status), ("unsupported_setting", "unknown"))
-            self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
+            self.assertEqual((result.error.code, result.status), ("core_error", "unknown"))
+            self.assertEqual(result.error.message, OLDER_CORE)
             records = read_observations(root / "core.observations.jsonl")
             self.assertTrue(any(row["event"] == "write" for row in records))
             self.assertFalse(any(row["event"] == "read" for row in records))
 
     async def test_gui_watchdog(self):
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport
 
-        transport = _core.CoreTransport
+        transport = _core_transport.CoreTransport
         for mode, expected, fallback in (
             ("prelaunch_timeout", "timeout", False),
             ("launched_timeout", "timeout", True),
@@ -2044,9 +2043,8 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 auth_id = uuid.uuid4()
                 operation = AuthOperation(auth_id.hex, "claude", "sign_in", "gui", 10, None)
                 secret = uuid.uuid4().hex
-                features = ["auth", "claude_gui_auth"]
                 steps = [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0",
-                                   "features": features}}]
+                                   "features": CURRENT}}]
                 event = {"type": "auth_event", **operation.identity()}
                 steps += [{"read_stdin": {"lines": 1}},
                           {"emit": {**event, "sequence": 1, "kind": "started", "data": {}}}]
@@ -2055,44 +2053,37 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 if mode == "forged_challenge":
                     steps.append({"emit": {**event, "sequence": 2, "kind": "device_challenge",
                                            "data": {"url": "https://auth.openai.com/codex/device", "code": secret}}})
-                steps.append({"sleep_ms": 2400})
+                # The core stays until the SDK has its answer, however slow the machine: one that
+                # ended first would turn it into `core_error`. The SDK never kills an auth core.
+                steps.append({"wait_for_file": "release", "timeout_ms": 60000})
                 install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps},
                                 "core.observations.jsonl")
                 with (
                     patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}),
                     patch("agent_subprocess._auth.uuid4", return_value=auth_id),
-                    patch.object(_core, "CoreTransport",
+                    patch.object(_core_transport, "CoreTransport",
                                  side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=0.15, **kw)),
                 ):
                     async with Client().start_sign_in(
                         "claude", method="gui", deadline_seconds=1.5 if mode.endswith("timeout") else 10,
                     ) as sign_in:
-                        if mode == "launched_cancel":
-                            events = sign_in.events()
-                            self.assertIsInstance(await anext(events), AuthStarted)
-                            self.assertIsInstance(await anext(events), AuthGuiStarted)
-                            await sign_in.cancel()
-                        result = await sign_in.wait()
-                        await asyncio.wait_for(sign_in._transport.closed(), 5)
+                        try:
+                            if mode == "launched_cancel":
+                                events = sign_in.events()
+                                self.assertIsInstance(await anext(events), AuthStarted)
+                                self.assertIsInstance(await anext(events), AuthGuiStarted)
+                                await sign_in.cancel()
+                            result = await sign_in.wait()
+                        finally:
+                            (root / "release").touch()
+                            # Also after a failure: the folder must stay until the core has seen the file.
+                            # `wait` does not raise, so it cannot replace the error that led here.
+                            closing = asyncio.ensure_future(sign_in._transport.closed())
+                            await asyncio.wait([closing], timeout=5)
+                        closing.result()
                 self.assertEqual((result.error.code, result.status), (expected, "unknown"))
                 self.assertEqual(GUI_TERMINAL_HINT in result.error.message, fallback)
                 self.assertNotIn(secret, repr(result))
-
-    def test_logout_diagnostic_with_extra_text_is_discarded(self):
-        secret = uuid.uuid4().hex
-        operation = AuthOperation("id", "codex", "sign_out", None, 10, None)
-        decoder = operation.inbound()
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
-        frame = {"type": "finished", "auth": {
-            **operation.identity(), "outcome": "failed", "status": "signed_in_eligible",
-            "plan": "plus", "cancellation": None, "error": {
-                "code": "auth_flow_failed",
-                "message": f"Codex logout failed to delete auth from the keyring. {secret}",
-            },
-        }}
-        result = decoder.accept(json.dumps(frame).encode()).result
-        self.assertEqual(result.error.message,
-                         "The authentication operation could not be verified. Check the CLI and try again.")
 
     async def test_invalid_core_challenge_is_discarded_and_stdin_closes(self):
         secret = uuid.uuid4().hex
@@ -2108,7 +2099,7 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 },
             }
             install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": [
-                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": ["auth"]}},
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": CURRENT}},
                 {"read_stdin": {"lines": 1}},
                 {"emit": {"type": "auth_event", **operation.identity(), "sequence": 1,
                           "kind": "started", "data": {}}},
@@ -2131,12 +2122,12 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
 
 def test_shared_auth_contradictions_violate_the_sdk_contract():
     frames = json.loads((REPOSITORY / "tests/conformance/auth-invalid-frames.json").read_text())
-    for frame in frames:
+    for index, frame in enumerate(frames):
         identity = frame.get("auth", frame)
         operation = AuthOperation("id", "codex", identity["action"],
                                   "device" if identity["action"] == "sign_in" else None, 10, None)
         decoder = operation.inbound()
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        decoder.accept(_HELLO)
         decoder.accept(json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
                                    "kind": "started", "data": {}}).encode())
         if identity["action"] == "sign_in" and frame["type"] == "finished":
@@ -2147,5 +2138,23 @@ def test_shared_auth_contradictions_violate_the_sdk_contract():
         try:
             decoder.accept(json.dumps(frame).encode())
         except WireError:
-            continue
-        raise AssertionError(f"Accepted contradictory auth frame: {frame['type']}")
+            refused = True
+        else:
+            refused = False
+        assert refused, (index, frame["type"])
+
+
+def test_a_sign_in_error_message_beyond_the_shared_limit_is_a_bad_frame():
+    for length, kept in ((256, True), (257, False), (0, False)):
+        operation = AuthOperation("id", "codex", "status", None, 10, None)
+        decoder = operation.inbound()
+        decoder.accept(_HELLO)
+        frame = {"type": "finished", "auth": {
+            **operation.identity(), "outcome": "failed", "status": "unknown", "plan": None, "cancellation": None,
+            "error": {"code": "auth_flow_failed", "message": "x" * length}}}
+        try:
+            result = decoder.accept(json.dumps(frame).encode()).result
+        except WireError:
+            assert not kept, length
+        else:
+            assert kept and result.error.message == "x" * length, length

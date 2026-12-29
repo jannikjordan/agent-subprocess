@@ -2,7 +2,7 @@ use super::approvals;
 use crate::base::failure::Result;
 use crate::wire::protocol::is_wire_id;
 use crate::providers::session_events::{
-    self, DATA, IdHistory, TextPrefix, deltas, emit, file_changes, text_field, tool, tool_text,
+    self, DATA, IdHistory, TextPrefix, Voice, deltas, emit, file_changes, text_field, tool, tool_text,
 };
 #[cfg(test)]
 use crate::providers::session_events::{EXACT_HISTORY_IDS, IdFilter, json_prefix};
@@ -16,19 +16,23 @@ pub(super) struct TurnEvents {
     // A reserved command has no prefix until its first delta arrives.
     output: HashMap<String, Option<TextPrefix>>,
     output_history: IdHistory,
+    /// How much unfinished output may be kept, where a sub-agent's share of the
+    /// session limits it. None for the main agent, whose items bound it.
+    pub(super) room: Option<usize>,
 }
 
 impl TurnEvents {
     pub async fn notification(
         &mut self,
-        turn: u64,
+        from: impl Into<Voice<'_>>,
         method: &str,
         params: &Value,
         events: &ProviderEvents,
     ) -> Result<()> {
+        let from = from.into();
         if method == "item/agentMessage/delta" {
             if let Some(text) = params["delta"].as_str() {
-                deltas(events, turn, text).await?;
+                deltas(events, from, text).await?;
             }
             return Ok(());
         }
@@ -53,9 +57,14 @@ impl TurnEvents {
             _ => None,
         };
         if let Some((kind, data)) = event {
-            emit(events, turn, kind, data).await?;
+            emit(events, from, kind, data).await?;
         }
         Ok(())
+    }
+
+    /// The bytes of unfinished output that are kept.
+    pub(super) fn kept(&self) -> usize {
+        self.output.values().flatten().map(|saved| saved.text.len()).sum()
     }
 
     fn item(&mut self, completed: bool, item: &Value) -> Option<(&'static str, Value)> {
@@ -137,8 +146,15 @@ impl TurnEvents {
     }
 
     fn record_output(&mut self, id: &str, delta: &str) {
+        let room = self.room.map(|room| room.saturating_sub(self.kept()));
+        let fits = room.map_or(delta, |room| session_events::prefix(delta, room));
+        let cut = fits.len() < delta.len();
+        let append = |saved: &mut TextPrefix| {
+            saved.append(fits);
+            saved.truncated |= cut;
+        };
         if let Some(saved) = self.output.get_mut(id) {
-            saved.get_or_insert_with(TextPrefix::default).append(delta);
+            append(saved.get_or_insert_with(TextPrefix::default));
             return;
         }
         if self.output_history.may_contain(id) {
@@ -146,7 +162,7 @@ impl TurnEvents {
         }
         if self.output.len() < OUTPUT_SLOTS {
             let mut saved = TextPrefix::default();
-            saved.append(delta);
+            append(&mut saved);
             self.output.insert(id.to_owned(), Some(saved));
         } else if !delta.is_empty() {
             self.output_history.remember(id);
@@ -223,6 +239,19 @@ mod tests {
             let data = turn.command(&id, "completed", &Value::Null, true);
             assert_eq!(data["truncated"], true, "{id}");
             assert!(data.get("output").is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn unfinished_output_stays_within_its_room_and_says_so() {
+        let mut turn = TurnEvents { room: Some(4), ..TurnEvents::default() };
+        turn.record_output("a", "abc");
+        turn.record_output("b", "xyz");
+        assert_eq!(turn.kept(), 4);
+        for (id, output) in [("a", "abc"), ("b", "x")] {
+            let data = turn.command(id, "completed", &Value::Null, true);
+            assert_eq!(data["output"], output);
+            assert_eq!(data.get("truncated").is_some(), id == "b");
         }
     }
 

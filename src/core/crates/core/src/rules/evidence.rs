@@ -5,6 +5,7 @@
 //! that pair passed. A provider without a passing row gets
 //! `unsupported_setting` before anything launches.
 
+use crate::base::failure::Failure;
 use crate::base::hooks;
 use crate::system::platform::Platform;
 use crate::providers::{Permission, Provider, Session};
@@ -175,6 +176,13 @@ pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether an inventory of chats can name this as evidence.
+pub(crate) fn known_interactive_evidence(name: &str) -> bool {
+    name == INTERACTIVE
+        || PERMISSION_MODES.iter().any(|(_, feature)| *feature == name)
+        || TURN_USAGE_ROWS.iter().any(|row| row.2 == name)
+}
+
 /// Content-free worker evidence for operation-aware inventory, including revocations.
 /// Usage receipts qualify default options and do not authorize any launch.
 pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
@@ -231,6 +239,42 @@ impl RunOptIn {
 tokio::task_local! {
     /// The routes a test enables for every run opt-in.
     pub(crate) static TEST_RUN_ROUTES: Vec<RunRoute>;
+}
+
+/// Refuse run features without evidence on the route of `mode`.
+pub(crate) fn run_feature_refusal(
+    mode: crate::rules::run_rules::RunMode<'_>,
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+) -> Option<Failure> {
+    crate::rules::run_rules::refusal(mode, &|feature, target| {
+        let opt_in = RunOptIn::ALL
+            .into_iter()
+            .find(|entry| entry.name() == feature)
+            .unwrap();
+        let permission = match target.permissions {
+            "prompt_only" => Permission::PromptOnly,
+            "workspace_read" => Permission::WorkspaceRead,
+            "user_cli" => {
+                return feature == "answer_deltas"
+                    && target.retention == "ephemeral"
+                    && configured_deltas(provider, platform);
+            }
+            _ => unreachable!("generated permissions"),
+        };
+        let session = match target.retention {
+            "ephemeral" => Session::Ephemeral,
+            "persistent" => Session::Persistent,
+            "resume" => Session::Resume(""),
+            _ => unreachable!("generated retention"),
+        };
+        supports_route(
+            opt_in,
+            RunRoute::new(provider, platform, permission, session),
+            executable,
+        )
+    })
 }
 
 /// Use the same evidence for inventory and inference of a run opt-in.

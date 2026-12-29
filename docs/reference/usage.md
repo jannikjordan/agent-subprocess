@@ -30,7 +30,6 @@ Read token usage, tags and native turn limits.
   the latest snapshot.
 - The terminal result has its own slot.
 - Counts on failed, cancelled or timed-out runs may be partial.
-- Older cores return `None` for the summary.
 - The legacy `RunResult.usage` dictionary remains available.
 
 ### Caller tags
@@ -56,7 +55,7 @@ Read token usage, tags and native turn limits.
   installation.
 - An ineligible request raises `RunSettingError` with code `limit_unsupported` and a
   remedy before creating a run handle.
-- An older core or an incompatible CLI settles the handle with the same code.
+- An incompatible CLI settles the handle with the same code.
 - Claude `app_tools` also rejects `max_turns` with `limit_unsupported`.
 - [Provider eligibility](#provider-turn-limit-support)
 

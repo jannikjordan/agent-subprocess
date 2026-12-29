@@ -7,6 +7,7 @@ use crate::base::failure::{Failure, Result};
 use crate::run::operation::{self, ProviderInfo};
 use crate::system::process::{self, AuthProgress, Spec, Stop};
 use crate::providers::Provider;
+use crate::rules::run_rules::table::{self, AUTH_STATUS_TERMINAL_REMEDY};
 use serde_json::json;
 use std::ffi::OsString;
 use std::time::Duration;
@@ -16,14 +17,11 @@ const TERMINAL_REFUSAL: &str =
     "A foreground terminal with supported process containment is unavailable.";
 const STORE: &str = "CLAUDE_CONFIG_DIR";
 
-const TERMINAL_REMEDY: &str =
-    "Run `claude auth login` once in a terminal on this host, then try again.";
-
 fn gui_platform() -> Result<()> {
     if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         Ok(())
     } else {
-        Err(Failure::new("unqualified_platform", TERMINAL_REMEDY).into())
+        Err(Failure::new("unqualified_platform", AUTH_STATUS_TERMINAL_REMEDY).into())
     }
 }
 
@@ -44,7 +42,7 @@ fn gui_desktop() -> Result<()> {
     #[cfg(target_os = "linux")]
     if !process::auth_gui_containment_available() {
         return Err(
-            unsupported("The core cannot supervise the Claude Code sign-in process tree.").into(),
+            Failure::unsupported("The core cannot supervise the Claude Code sign-in process tree.").into(),
         );
     }
     Ok(())
@@ -78,11 +76,7 @@ fn caller_has_graphic_session() -> bool {
 }
 
 fn terminal_required() -> Failure {
-    Failure::new("auth_terminal_required", TERMINAL_REMEDY)
-}
-
-fn unsupported(message: &'static str) -> Failure {
-    Failure::new("unsupported_setting", message)
+    Failure::new("auth_terminal_required", AUTH_STATUS_TERMINAL_REMEDY)
 }
 
 fn failed() -> Failure {
@@ -125,22 +119,10 @@ impl Context {
                 let store = store.clone();
                 let home = home.clone();
                 move || {
-                    if !explicit
-                        && action != Action::Status
-                        && std::fs::symlink_metadata(&home)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        crate::system::platform::create_private_directory(&home)
-                            .or_else(|error| {
-                                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                                    Ok(())
-                                } else {
-                                    Err(error)
-                                }
-                            })
-                            .map_err(|_| {
-                                unsupported("Claude Code's credential store could not be created.")
-                            })?;
+                    if !explicit && action != Action::Status {
+                        super::create_missing_home(&home).map_err(|_| {
+                            Failure::unsupported("Claude Code's credential store could not be created.")
+                        })?;
                     }
                     store.bind_claude_auth(action != Action::SignOut, explicit)
                 }
@@ -149,7 +131,7 @@ impl Context {
         process::before_stop(prepare, stop, deadline).await??;
         let home = store.bound_path().unwrap_or(&home);
         if home.to_str().is_none() {
-            return Err(unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
+            return Err(Failure::unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
         }
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(STORE));
         // The default store is not exported: on macOS Claude Code keys its keychain
@@ -195,7 +177,7 @@ impl Context {
                         if (action == Action::SignIn && !bound.login)
                             || (action == Action::SignOut && !bound.logout)
                         {
-                            return Err(unsupported(
+                            return Err(Failure::unsupported(
                                 "Claude Code does not declare the requested auth command.",
                             )
                             .into());
@@ -300,10 +282,10 @@ pub(super) async fn execute(
     match request.method {
         Some(Method::Gui) => gui_platform()?,
         Some(Method::Browser | Method::Device) => {
-            return Err(unsupported("Claude Code sign-in requires its terminal route.").into());
+            return Err(Failure::unsupported("Claude Code sign-in requires its terminal route.").into());
         }
         Some(Method::Terminal) if !process::native_auth_terminal() => {
-            return Err(unsupported(TERMINAL_REFUSAL).into());
+            return Err(Failure::unsupported(TERMINAL_REFUSAL).into());
         }
         _ => {}
     }
@@ -430,12 +412,12 @@ impl Bound<'_> {
         match snapshot.status {
             Status::Ineligible => Err(Failure::new(
                 "subscription_required",
-                "Sign in with an eligible Claude subscription.",
+                table::AUTH_MESSAGE_SUBSCRIPTION_REQUIRED,
             )
             .into()),
             Status::Unknown => Err(Failure::new(
                 "auth_check_failed",
-                "Verify Claude Code's authentication status and try again.",
+                table::AUTH_MESSAGE_AUTH_CHECK_FAILED,
             )
             .into()),
             Status::Out if launched.get() => Err(terminal_required().into()),
@@ -531,12 +513,7 @@ pub(super) async fn inventory(
         info.compatible = true;
         info.plan = snapshot.plan.map(str::to_owned);
         info.auth_source = snapshot.auth_source;
-        info.auth_status = match snapshot.status {
-            Status::Out => "signed_out",
-            Status::Eligible => "signed_in",
-            Status::Ineligible => "subscription_required",
-            Status::Unknown => "unknown",
-        };
+        info.auth_status = snapshot.status.inventory_name();
     }
     detected.apply(info, outcome.err());
     let unavailable = info.error.as_ref().map(|error| error.message.as_str());

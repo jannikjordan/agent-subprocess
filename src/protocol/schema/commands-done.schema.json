@@ -3,6 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/commands-done.schema.json",
   "title": "commands-done",
   "type": "object",
+  "x-unique": true,
   "required": [
     "type",
     "session_ref",
@@ -25,11 +26,13 @@
     },
     "last_sequence": {
       "type": "integer",
+      "x-integer": "unsigned",
       "minimum": 0,
       "maximum": 18446744073709551615
     },
     "ordinary_count": {
       "type": "integer",
+      "x-integer": "unsigned",
       "minimum": 0,
       "maximum": 16385
     },
@@ -47,6 +50,7 @@
       "$ref": "common.schema.json#/$defs/session_status"
     },
     "error_code": {
+      "x-codes": {"interactive": ["session_error_code"], "configured_run": ["error_code", "configured_run_only_error_code"]},
       "anyOf": [
         {
           "$ref": "common.schema.json#/$defs/session_error_code"

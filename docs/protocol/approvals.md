@@ -78,7 +78,7 @@ authorizes something it could not show.
 - An agent exists once a start record of the main thread or a known agent names it.
 - A request belongs to one execution of its agent. `turn_id` is the user turn that execution serves.
 - A request waits up to 5 s for that record, then is decided with what is known.
-- The end of an execution withdraws its requests: a card ends as `provider_withdrawn`.
+- The end of an execution withdraws its requests: a card ends as `provider_withdrawn`. A card whose answer is already on its way to the CLI ends with that write instead, possibly after the agent's end.
 - A new execution of the same agent replaces the running one. The CLI did not give up the old requests, so the core refuses them: a card ends as `turn_ended`.
 - An ended execution never opens again, and nothing is granted to it.
 - Codex: an execution serves a turn once its root turn spawned the agent or sent it a follow-up. Without that the request is refused with a `notice`.
@@ -128,6 +128,10 @@ For persistent sessions:
   either operation.
 - A missing bit gives `core_error` without a request write.
 - The bit grants no route eligibility.
+- A `run` or `open_session` with `policy_decision: true` (needs the `policy_decision`
+  hello feature) gets `policy_decision` on every approval event: the decision the
+  app's policy gives, always one of the offered `decisions`, or null. The core still
+  checks every reply itself.
 - Qualified policy evidence is keyed by operation, provider, OS, mode, retention and
   policy value in `src/protocol/run-evidence.json`.
 - Both providers support configured `auto_deny` on macOS, Linux and Windows.

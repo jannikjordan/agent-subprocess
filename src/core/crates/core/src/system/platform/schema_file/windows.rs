@@ -1,5 +1,6 @@
 use super::{Access, Kind, Location, Namespace, Node, refused};
 use crate::system::claims::{Container, drive_letter, verified_drive};
+use crate::system::platform::handle_class;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -17,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
     FileDispositionInfo, FileDispositionInfoEx, FileIdExtdDirectoryRestartInfo, FileIdInfo,
     FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
@@ -177,24 +178,6 @@ pub(super) fn verify_mount(file: &File, _access: Access) -> io::Result<()> {
     }
 }
 
-unsafe fn file_info<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
-    let mut info = T::default();
-    // SAFETY: callers pair the class with its output type and the handle is live.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            class,
-            (&mut info as *mut T).cast(),
-            size_of::<T>() as u32,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(info)
-    }
-}
-
 pub(super) fn identity(file: &File, kind: Kind) -> io::Result<Id> {
     let meta = file.metadata()?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -207,13 +190,13 @@ pub(super) fn identity(file: &File, kind: Kind) -> io::Result<Id> {
     }
     if kind == Kind::File {
         // SAFETY: FileStandardInfo fills a FILE_STANDARD_INFO.
-        let standard: FILE_STANDARD_INFO = unsafe { file_info(file, FileStandardInfo)? };
+        let standard: FILE_STANDARD_INFO = unsafe { handle_class(file, FileStandardInfo)? };
         if standard.NumberOfLinks != 1 || standard.DeletePending != 0 {
             return Err(refused());
         }
     }
     // SAFETY: FileIdInfo fills a FILE_ID_INFO.
-    let id: FILE_ID_INFO = unsafe { file_info(file, FileIdInfo)? };
+    let id: FILE_ID_INFO = unsafe { handle_class(file, FileIdInfo)? };
     Ok((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
@@ -517,7 +500,7 @@ fn remove_contents(directory: &File, volume: u64, depth: usize) -> io::Result<()
             },
         )?;
         // SAFETY: FileIdInfo initializes a FILE_ID_INFO for this open handle.
-        let id = unsafe { file_info::<FILE_ID_INFO>(&child, FileIdInfo)? };
+        let id = unsafe { handle_class::<FILE_ID_INFO>(&child, FileIdInfo)? };
         if (id.VolumeSerialNumber, id.FileId.Identifier) != (volume, entry.id)
             || child.metadata()?.file_attributes() & TYPE_BITS != attributes
         {

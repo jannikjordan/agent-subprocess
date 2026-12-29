@@ -8,8 +8,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from _refused import refused_run
+from _repository import CURRENT
 from _binaries import fake_cli, fake_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar
+from _scenarios import ScopedCoreTestMixin, install_sidecar, checked_steps
 from agent_subprocess import (
     Client,
     Session,
@@ -18,7 +20,9 @@ from agent_subprocess import (
     RunSettingError,
     ProviderInfo,
 )
-from agent_subprocess import _client, _core, _protocol_tables, _run_rules
+from agent_subprocess import _client, _protocol_tables
+from agent_subprocess._transport import locate as _locate
+from _repository import host_os
 from test_configured_run import RUN, control
 from test_run_preflight import Poison
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH
@@ -30,7 +34,7 @@ DELTA = (
     'Only after approving the workspace and CLI setup, use permissions="user_cli", workspace_trusted=True, '
     'session="ephemeral", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, '
     'omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).'
-).replace('macOS', {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[_run_rules.host_os()])
+).replace('macOS', {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[host_os()])
 
 CONSENT = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting."
 CASES = (
@@ -56,7 +60,7 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
             scenario.write_text(json.dumps({"observe": "provider.jsonl"}))
             for feature, expected in CASES:
                 if feature == "answer_deltas" and (
-                    "answer_deltas", "codex", _run_rules.host_os(), "user_cli", "ephemeral"
+                    "answer_deltas", "codex", host_os(), "user_cli", "ephemeral"
                 ) in _protocol_tables.RUN_EVIDENCE:
                     continue  # Qualified deltas use the positive configured delivery tests.
                 for consent in (True, False):
@@ -71,26 +75,21 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         workspace_trusted=consent,
                         **fields,
                     )
-                    with patch.object(_client, "CoreTransport") as transport:
-                        for entry in ("direct", "start", "run"):
-                            with (
-                                self.subTest(
-                                    feature=feature, consent=consent, entry=entry
-                                ),
-                                self.assertRaises(RunSettingError) as caught,
-                            ):
-                                if entry == "direct":
-                                    Session(request, None)
-                                elif entry == "run":
-                                    await Client().run(request)
-                                else:
-                                    async with Client().start(request):
-                                        self.fail("accepted")
-                            self.assertEqual(
-                                (caught.exception.code, caught.exception.message),
-                                (code, message),
-                            )
-                        transport.assert_not_called()
+                    for entry in ("direct", "start", "run"):
+                        with (
+                            self.subTest(feature=feature, consent=consent, entry=entry),
+                            refused_run(self) as executables,
+                            self.assertRaises(RunSettingError) as caught,
+                        ):
+                            client = Client(executables=executables)
+                            if entry == "direct":
+                                Session(request, executables["codex"])
+                            elif entry == "run":
+                                await client.run(request)
+                            else:
+                                async with client.start(request):
+                                    self.fail("accepted")
+                        self.assertEqual((caught.exception.code, caught.exception.message), (code, message))
                     if consent:
                         statuses = ProviderInfo("codex").feature_status(
                             operation="run", permissions="user_cli"
@@ -138,6 +137,31 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                     )
                     self.assertFalse((root / "provider.jsonl").exists())
 
+    async def test_a_trusted_restricted_run_decodes_no_control_frames(self):
+        finished = dict(type="finished", result=dict(
+            run_id=RUN, provider="codex", status="succeeded", text="Answer", error=None))
+        card = control("codex", 1, "approval_request", request_id="a1", kind="tool", decisions=["deny"],
+                       preview_complete=True, action={"tool": "Write", "input": {}, "paths": []})
+        for frames, expected in (((finished,), None), ((card, finished), "core_error")):
+            async with self.case_directory() as directory:
+                root = Path(directory).resolve()
+                binary = root / ("core.exe" if os.name == "nt" else "core")
+                steps = [
+                    {"emit": dict(type="hello", protocol=1, core_version="0.6.0", features=CURRENT)},
+                    *checked_steps(RUN),
+                    {"read_stdin": {"lines": 1}},
+                    *({"emit": frame} for frame in frames),
+                ]
+                install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "core.jsonl")
+                with (
+                    self.subTest(expected=expected),
+                    patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
+                    patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)),
+                ):
+                    result = await Client().run(RunRequest(
+                        "codex", root, Prompt.text("Synthetic"), workspace_trusted=True))
+                    self.assertEqual(result.error and result.error.code, expected, result)
+
     async def test_controls_preserve_all_ordinary_slots_and_overflow_notice(self):
         for count in (128, 129):
             with self.subTest(count=count):
@@ -150,9 +174,10 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                                 type="hello",
                                 protocol=1,
                                 core_version="0.6.0",
-                                features=["run_user_cli"],
+                                features=CURRENT,
                             )
                         },
+                        *checked_steps(RUN, True),
                         {"read_stdin": {"lines": 1}},
                     ]
                     steps += [
@@ -203,20 +228,8 @@ class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase
                         {"stdin": "on_demand", "steps": steps},
                         "core.jsonl",
                     )
-                    evidence = frozenset(
-                        {
-                            (
-                                "run_user_cli",
-                                "codex",
-                                _run_rules.host_os(),
-                                "user_cli",
-                                "ephemeral",
-                            )
-                        }
-                    )
                     with (
-                        patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
-                        patch.object(_protocol_tables, "RUN_EVIDENCE", evidence),
+                        patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}),
                         patch.object(
                             _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
                         ),

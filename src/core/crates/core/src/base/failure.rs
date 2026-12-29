@@ -28,6 +28,59 @@ impl Failure {
         }
     }
 
+    /// The request asks for something this route cannot do.
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new("unsupported_setting", message)
+    }
+
+    /// The request itself is wrong.
+    pub(crate) fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new("invalid_request", message)
+    }
+
+    /// Claude answered the text itself, as a command it does not run here.
+    pub(crate) fn command_refused() -> Self {
+        Self::invalid_request(
+            "Claude Code took this text as a command it does not run here. \
+             The model did not see it. Put a word before the slash to send it as text.",
+        )
+    }
+
+    /// No usable CLI of the requested provider was found.
+    pub(crate) fn cli_missing() -> Self {
+        Self::new("cli_missing", "Install the requested official provider CLI.")
+    }
+
+    /// The executable is not a launcher Windows can start directly.
+    pub(crate) fn native_launcher_required() -> Self {
+        Self::unsupported("Windows requires a native .exe provider launcher.")
+    }
+
+    /// The operating system refused to start or reach the CLI.
+    pub(crate) fn permission_denied() -> Self {
+        Self::new("permission_denied", "The host denied access to the CLI.")
+    }
+
+    /// The CLI could not be run, for any other reason of the operating system.
+    pub(crate) fn provider_unrunnable() -> Self {
+        Self::new("provider_error", "The host could not run the provider CLI.")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn preferences_unreadable() -> Self {
+        Self::new("core_error", "The preferences could not be read.")
+    }
+
+    /// The working directory of a request is no existing folder.
+    pub(crate) fn missing_directory() -> Self {
+        Self::invalid_request("Choose an existing working directory.")
+    }
+
+    /// A request frame the core could not read at all.
+    pub(crate) fn unreadable_frame() -> Self {
+        Self::invalid_request("The request frame is invalid.")
+    }
+
     pub fn cancelled() -> Self {
         Self::new("cancelled", "The run was cancelled.")
     }
@@ -47,6 +100,11 @@ impl Failure {
 
     pub(crate) fn reason(&self) -> Option<&'static str> {
         self.reason
+    }
+
+    /// What to do about a refused setting.
+    pub(crate) fn remedy(&self) -> Option<&'static str> {
+        self.setting.as_deref().map(|setting| setting.1)
     }
 
     pub(crate) fn with_reason(mut self, reason: &'static str) -> Self {
@@ -142,14 +200,9 @@ impl Error {
 /// Classify an OS error from starting or reaching a provider CLI.
 pub fn os_failure(error: &io::Error) -> Failure {
     match error.kind() {
-        io::ErrorKind::NotFound => Failure::new(
-            "cli_missing",
-            "Install the requested official provider CLI.",
-        ),
-        io::ErrorKind::PermissionDenied => {
-            Failure::new("permission_denied", "The host denied access to the CLI.")
-        }
-        _ => Failure::new("provider_error", "The host could not run the provider CLI."),
+        io::ErrorKind::NotFound => Failure::cli_missing(),
+        io::ErrorKind::PermissionDenied => Failure::permission_denied(),
+        _ => Failure::provider_unrunnable(),
     }
 }
 

@@ -3,6 +3,22 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/open-session.schema.json",
   "title": "open_session",
   "description": "SDK to core, opt-in feature interactive. Starts one interactive session, the operation that lasts until the app closes it. The SDK sends it only when hello.features lists interactive. The core validates the values and answers invalid or unsupported settings with a failed finished before any provider starts.",
+  "x-chat-check": {
+    "permissions": "An interactive session requires user_cli or app_tools permissions.",
+    "workspace_trust": "Workspace trust settings must be true or false.",
+    "mode_identifier": "The approval mode must be an identifier.",
+    "native_id": "The native session ID must be a lowercase canonical UUID.",
+    "title": "The session title must be nonempty text.",
+    "retention": "Select persistent or ephemeral session retention.",
+    "resume_retention": "Resume and titles require a persistent interactive session.",
+    "consent": "Set workspace_trusted=True to acknowledge the workspace for a user_cli session.",
+    "env_names": "Supply up to 64 distinct environment variable names.",
+    "acknowledgement": "The full-access acknowledgement must be true or false.",
+    "app_shape": "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.",
+    "app_native_tools": "A Claude app_tools session offers only app tools. Omit native_tools.",
+    "mode_unoffered": "The provider does not offer the requested approval mode.",
+    "acknowledgement_required": "Full access requires an explicit acknowledgement on this request."
+  },
   "type": "object",
   "required": [
     "type",
@@ -38,6 +54,29 @@
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "agent_approvals": {
       "description": "The SDK accepts approval requests of sub-agents. Requires agent_approvals in hello.features.",
+      "type": "boolean"
+    },
+    "provider_turns": {
+      "description": "The SDK accepts turns the CLI starts by itself. Requires provider_turns in hello.features.",
+      "type": "boolean"
+    },
+    "sub_agents": {
+      "description": "Absent: the CLI decides. false: sub-agents are switched off. An object: they are shown (agent_update and agent_id on events) within these limits; absent members have the core's defaults. Requires sub_agents in hello.features, agent_approvals and provider_turns.",
+      "oneOf": [
+        {"const": false},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_active": {"type": "integer", "minimum": 1},
+            "max_starts": {"type": "integer", "minimum": 1},
+            "max_depth": {"type": "integer", "minimum": 1}
+          }
+        }
+      ]
+    },
+    "policy_decision": {
+      "description": "Every approval_request names the decision the approval policy gives. Requires policy_decision in hello.features.",
       "type": "boolean"
     },
     "approval_policy": {
@@ -80,6 +119,7 @@
     "model": {
       "$ref": "common.schema.json#/$defs/optional_string"
     },
+    "model_literal": {"type": "boolean", "description": "With a provider model in `model`: the core reads a lower-case Codex word as a model family unless this is true. Absent means true. Requires chat_model_names in hello.features."},
     "effort": {
       "$ref": "common.schema.json#/$defs/optional_string"
     },

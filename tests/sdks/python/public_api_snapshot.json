@@ -69,11 +69,14 @@
     "SessionFinished",
     "SessionNotice",
     "SessionRequest",
+    "SubAgents",
     "SessionResult",
     "SessionState",
     "TitleChanged",
     "ToolCall",
     "TurnFinished",
+    "AgentUpdate",
+    "AgentsFinished",
     "TurnStarted",
     "UsageUpdate"
   ],
@@ -1141,22 +1144,15 @@
     },
     "ModelInfo": {
       "kind": "class",
-      "doc": "A CLI catalog entry with its model ID and native launch selector.",
+      "doc": "A model of a CLI's catalog. Launch with `id`, or with `family` for the latest one.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(id: str, model: str, display_name: str, effort_levels: tuple[str, ...] = (), context_window: int | None = None, aliases: tuple[str, ...] = ()) -> None",
+        "signature": "(id: str, display_name: str, effort_levels: tuple[str, ...] = (), context_window: int | None = None, family: str | None = None, is_latest: bool = False, is_default: bool = False) -> None",
         "fields": [
           {
             "name": "id",
-            "type": "str",
-            "default": null,
-            "default_factory": false,
-            "repr": true
-          },
-          {
-            "name": "model",
             "type": "str",
             "default": null,
             "default_factory": false,
@@ -1184,9 +1180,23 @@
             "repr": true
           },
           {
-            "name": "aliases",
-            "type": "tuple[str, ...]",
-            "default": "()",
+            "name": "family",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "is_latest",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "is_default",
+            "type": "bool",
+            "default": "False",
             "default_factory": false,
             "repr": true
           }
@@ -1200,7 +1210,7 @@
         "feature_status": {
           "kind": "function",
           "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive', 'auth'] | None = None, approval_mode: str = 'ask', native_tools: tuple[str, ...] | list[str] = ()) -> tuple[agent_subprocess.FeatureStatus, ...]",
-          "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
+          "doc": "Check feature eligibility without starting a provider CLI.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery.\n\nA question without selected features or native tools is answered from\nthe inventory. Every other one, and any about a `ProviderInfo` built by\nhand or changed with dataclasses.replace, blocks for one start of the core."
         }
       },
       "dataclass": {
@@ -1279,29 +1289,8 @@
             "repr": true
           },
           {
-            "name": "_hello_features",
-            "type": "tuple[str, ...]",
-            "default": "()",
-            "default_factory": false,
-            "repr": false
-          },
-          {
-            "name": "_feature_checks",
-            "type": "tuple",
-            "default": "()",
-            "default_factory": false,
-            "repr": false
-          },
-          {
-            "name": "_requested_operation",
-            "type": "str | None",
-            "default": "None",
-            "default_factory": false,
-            "repr": false
-          },
-          {
-            "name": "_auth_detection",
-            "type": "tuple[str | None, str] | None",
+            "name": "_inventory",
+            "type": "'_Inventory | None'",
             "default": "None",
             "default_factory": false,
             "repr": false
@@ -1312,13 +1301,6 @@
             "default": "None",
             "default_factory": false,
             "repr": true
-          },
-          {
-            "name": "_gui_auth",
-            "type": "agent_subprocess.FeatureStatus | None",
-            "default": "None",
-            "default_factory": false,
-            "repr": false
           },
           {
             "name": "models",
@@ -1703,7 +1685,7 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nUse `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose\n`on_unavailable=\"allow\"` to permit independently verified inference\nwith missing readings.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.\nIt also accepts `system_prompt`, up to 16 KiB of text that replaces\nClaude's default system prompt.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's `native_session_id` names it.\n`resume_session_id` continues such a session and needs `persistent`. Resume only an ID your application stored\nfor the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a supported JSON Schema, or `reports` to\nreceive typed milestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns`\nto require native turn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the\nsession or weekly subscription windows. Unavailable readings refuse by default. Choose `on_unavailable=\"allow\"`\nto permit independently verified inference with missing readings. Configured ordinary text uses\n`permissions=\"user_cli\"` with keyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI\nsetup. Only qualified ephemeral routes can launch. Optional approval policies and native deltas require their\nown qualification; request deltas explicitly with answer_deltas=True. Use events and reply for manual cards. The\napp_tools profile takes an AppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to\n16 KiB of text that replaces Claude's default system prompt. An excluded schema, report, delta or turn limit\nraises `RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -2198,7 +2180,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2248,6 +2230,20 @@
             "default": null,
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -2259,7 +2255,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, truncated: bool = False, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2316,6 +2312,20 @@
             "default": "False",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -2327,7 +2337,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False, agent_id: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2426,6 +2436,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -2437,7 +2454,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, reason: str, decision: str | None, agent_id: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, reason: str, decision: str | None, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2508,6 +2525,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3039,7 +3063,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3124,18 +3148,32 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
     },
     "SessionRequest": {
       "kind": "class",
-      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh\nephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.\nThat profile also accepts `system_prompt`, up to 16 KiB of text that\nreplaces Claude's default system prompt for the whole session.",
+      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh ephemeral Claude session can use app_tools\nwith AppToolsConfig or AppToolsServers. That profile also accepts `system_prompt`, up to 16 KiB of text that\nreplaces Claude's default system prompt for the whole session.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None, sub_agents: agent_subprocess.SubAgents | Literal[False] | None = None, model_literal: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -3283,6 +3321,53 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "sub_agents",
+            "type": "agent_subprocess.SubAgents | Literal[False] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "model_literal",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "SubAgents": {
+      "kind": "class",
+      "doc": "Show a chat's sub-agents, within these limits. None takes the core's default.\n\n`ProviderInfo.feature_status(operation=\"interactive\", selected=(\"sub_agents\",))`\nsays whether a chat can have this view.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, max_active: int | None = None, max_starts: int | None = None, max_depth: int | None = None) -> None",
+        "fields": [
+          {
+            "name": "max_active",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "max_starts",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "max_depth",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3519,7 +3604,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False, server: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False, server: str | None = None, agent_id: str | None = None, execution: int | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3660,6 +3745,20 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -3671,7 +3770,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None, usage_summary: agent_subprocess.RunUsage | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None, usage_summary: agent_subprocess.RunUsage | None = None, follows_turn_id: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3742,18 +3841,210 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "follows_turn_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AgentUpdate": {
+      "kind": "class",
+      "doc": "A sub-agent started a task, or ended it. Only with sub_agents.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, agent_id: str, execution: int = None, state: str, parent_agent_id: str | None = None, call_id: str | None = None, name: str | None = None, task: str | None = None, model: str | None = None, result: str | None = None, truncated: bool = False) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['agent_update']",
+            "default": "'agent_update'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "agent_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "execution",
+            "type": "int",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "state",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "parent_agent_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "call_id",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "name",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "task",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "model",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "result",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "truncated",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AgentsFinished": {
+      "kind": "class",
+      "doc": "Every sub-agent of the turn has ended. Once, after its TurnFinished.\n\ncomplete is False when a turn of the CLI that was expected for one of them\nnever came.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, complete: bool) -> None",
+        "fields": [
+          {
+            "name": "session_ref",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "sequence",
+            "type": "int | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turn_id",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "kind",
+            "type": "Literal['agents_finished']",
+            "default": "'agents_finished'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "complete",
+            "type": "bool",
+            "default": null,
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
     },
     "TurnStarted": {
       "kind": "class",
-      "doc": "A turn dispatched for the identified send command.",
+      "doc": "A turn dispatched for a send command, or started by the CLI itself.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, command_id: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, command_id: str | None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3799,7 +4090,7 @@
           },
           {
             "name": "command_id",
-            "type": "str",
+            "type": "str | None",
             "default": null,
             "default_factory": false,
             "repr": false

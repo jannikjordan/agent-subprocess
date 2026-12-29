@@ -1,6 +1,7 @@
 """Public exceptions must cross process boundaries and copies unchanged."""
 
 import copy
+import base64
 import pickle
 import unittest
 
@@ -72,6 +73,29 @@ def rebuilds():
         yield f"pickle {protocol}", lambda value, protocol=protocol: pickle.loads(pickle.dumps(value, protocol))
     yield "copy", copy.copy
     yield "deepcopy", copy.deepcopy
+
+
+# A `ProviderInfo` of release 0.17.0, every field holding its own name; its private
+# members are gone, so only the public ones load.
+OLD_PROVIDER_PICKLE = base64.b64decode(
+    "gASVqAEAAAAAAACMGGFnZW50X3N1YnByb2Nlc3MuX21vZGVsc5SMDFByb3ZpZGVySW5mb5STlCmBlF2UKIwIcHJvdmlkZXKUaAWG"
+    "lIWUjApleGVjdXRhYmxllGgIhpSFlIwHdmVyc2lvbpRoC4aUhZSMCmNvbXBhdGlibGWUaA6GlIWUjAthdXRoX3N0YXR1c5RoEYaU"
+    "hZSMBHBsYW6UaBSGlIWUjAZsaW1pdHOUaBeGlIWUjAx1c2FnZV9zdGF0dXOUaBqGlIWUjAVlcnJvcpRoHYaUhZSMCGZlYXR1cmVz"
+    "lGgghpSFlIwPX2hlbGxvX2ZlYXR1cmVzlGgjhpSFlIwPX2ZlYXR1cmVfY2hlY2tzlGgmhpSFlIwUX3JlcXVlc3RlZF9vcGVyYXRp"
+    "b26UaCmGlIWUjA9fYXV0aF9kZXRlY3Rpb26UaCyGlIWUjAlpbnN0YWxsZXKUaC+GlIWUjAlfZ3VpX2F1dGiUaDKGlIWUjAZtb2Rl"
+    "bHOUaDWGlIWUjBNtb2RlbF9jYXRhbG9nX2Vycm9ylGg4hpSFlIwLYXV0aF9zb3VyY2WUaDuGlIWUZWIu")
+_PUBLIC_PROVIDER_FIELDS = ("provider", "executable", "version", "compatible", "auth_status", "plan", "limits",
+                           "usage_status", "error", "features", "installer", "models", "model_catalog_error",
+                           "auth_source")
+
+
+class OlderProviderPickleTest(unittest.TestCase):
+    def test_a_provider_of_release_0_17_0_loads_as_never_probed(self):
+        restored = pickle.loads(OLD_PROVIDER_PICKLE)
+        self.assertIsNone(restored._inventory)
+        for name in _PUBLIC_PROVIDER_FIELDS:
+            with self.subTest(field=name):
+                self.assertEqual(getattr(restored, name), ((name, name),))
 
 
 class PublicExceptionPickleTest(unittest.TestCase):

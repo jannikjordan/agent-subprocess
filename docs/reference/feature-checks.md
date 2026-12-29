@@ -4,7 +4,7 @@ Check static and operation-specific eligibility before starting a provider.
 
 ## Static run feature checks
 
-Use `ProviderInfo.feature_status()` to check schemas, task reports and explicit deltas for a permission profile, session mode and resume selection. It shares preflight rules and performs no CLI probes.
+Use `ProviderInfo.feature_status()` to check schemas, task reports and explicit deltas for a permission profile, session mode and resume selection. The core answers with the preflight rules. No CLI is probed.
 
 Installation, help, account, workspace and runtime checks remain deferred. Codex reports also defer the `developer_instructions` key check. The flat `features` tuple lists positive inventory capability identifiers.
 
@@ -22,7 +22,13 @@ for option in options:
 
 Default `list_providers()` keeps its probe sequence and results. An explicit operation may need extra help probes or a version probe for a distinct chat fallback. No inference runs.
 
-Replies are cached per inventory and candidate, with one version and help reply per needed surface. `feature_status()` is synchronous and starts no process.
+Replies are cached per inventory and candidate, with one version and help reply per needed surface.
+
+`feature_status()` is synchronous. A question without `selected` or `native_tools` is answered from the inventory and starts no process.
+Every other question, and every question about a `ProviderInfo` built by hand or changed with `dataclasses.replace`, blocks for one start of the core.
+
+If that core is missing, silent, outdated or not the one of the inventory, every row is unavailable with `core_error`.
+After a failed `list_providers()`, every row of its entries is unavailable with the error of the listing, and no core is asked.
 
 | Query | Default selectors |
 | --- | --- |
@@ -32,6 +38,8 @@ Replies are cached per inventory and candidate, with one version and help reply 
 | `selected=("output_schema",)` | Check each option together with the selected feature |
 
 Explicit queries return immutable records in stable order for text, permission profiles, schemas, reports, explicit deltas, retention, approvals, timeout and interactive controls and modes.
+
+Where no core answers, the rows keep the names and order of an answer, and a selected name the answer would not list appears too. Look rows up by `name`.
 
 An unprobed operation returns unavailable and identifies `list_providers(operation=...)` as the remedy. Profile and retention checks match execution requirements.
 
@@ -57,8 +65,8 @@ Codex reports remain absent from the flat `features` tuple. An eligible report r
 - An ephemeral chat check can expose `minimum_version="0.177.4"` for Codex or
   `"2.1.346"` for Claude; its refusal names the detected stable version or says it could
   not be verified.
-- Older cores keep ordinary inventory and static checks.
-- Unknown optional facts are ignored; malformed known facts fail decoding.
+- A core older than the SDK fails the inventory with `core_error`.
+- Unknown members of a provider entry are ignored. The core refuses facts that contradict each other, and every row is then unavailable.
 
 ## Configured runs and policies
 

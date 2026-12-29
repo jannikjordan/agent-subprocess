@@ -44,6 +44,10 @@ mod wire;
 #[path = "../tests/common/child_test.rs"]
 mod child_test;
 #[cfg(test)]
+#[path = "../tests/conformance/consistency.rs"]
+mod consistency;
+
+#[cfg(test)]
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
 #[cfg(test)]
@@ -51,7 +55,7 @@ mod run_schema_tests;
 mod run_test_hooks;
 
 use system::process::{Stop, StopHandle, StopReason, stop_channel};
-use wire::protocol::{Inbound, RunIdentity, Writer};
+use wire::protocol::{Inbound, InventoryFrame, RunIdentity, Writer};
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
@@ -137,10 +141,72 @@ pub(crate) async fn serve<F: FnOnce()>(
         return STARTUP_EXIT;
     };
     let code = dispatch(&writer, &identity, frames, close, stop_handle, stop).await;
-    if code == 0 {
+    // A closing writer still holds frames the SDK has to get.
+    if code == 0 || writer.is_closing() {
         finish_output();
     }
     code
+}
+
+async fn run_inventory(request: InventoryFrame, writer: &Writer, stop: &Stop, start: Instant) {
+    let deadline = run::operation::deadline_after(request.deadline_seconds, start);
+    let overrides = [request.codex.is_some(), request.claude.is_some()];
+    let operation_facts = request.operation_facts_v1;
+    let windows_install = request.windows_install;
+    let answers = request.status_answers.then(|| request.requested_operation.clone());
+    let entries = run::operation::inventory(request, stop, start).await;
+    let installer_facts = if operation_facts {
+        // Prerequisites are optional inventory facts. Leave time to
+        // settle probes and deliver completed auth discovery to the SDK.
+        let now = Instant::now();
+        let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
+        let facts = install::host_install::inventory(
+            overrides,
+            windows_install,
+            &entries,
+            stop,
+            installer_deadline,
+        );
+        Some(facts.await)
+    } else {
+        None
+    };
+    let cleanup = system::process::settle_orphans(deadline).await;
+    let mut entries =
+        run::operation::finish_inventory(entries, stop, cleanup.err(), installer_facts);
+    if let Some(requested) = answers
+        && let Some(platform) = system::platform::current()
+    {
+        let features = serde_json::json!(wire::protocol::FEATURES);
+        rules::status::delivery::attach(&mut entries, &features, requested.as_deref(), platform);
+    }
+    writer.finish_inventory(entries);
+}
+
+/// Answer a leading `check` or `feature_status` frame and give the request that
+/// follows, or the exit code of a process that only asked.
+async fn first_request(writer: &Writer, frames: &mut mpsc::Receiver<Inbound>) -> Result<Inbound, i32> {
+    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    match first {
+        Inbound::Status(status) => {
+            // One question, then only the end of input. The answer is written first.
+            writer.answer(status.answer());
+            let ended = matches!(frames.recv().await, None | Some(Inbound::Eof));
+            writer.close();
+            Err(if ended { 0 } else { INVALID_FRAME_EXIT })
+        }
+        Inbound::Check(check) => {
+            writer.answer(check.answer());
+            // Then nothing, or the run or chat that was asked about.
+            let next = frames.recv().await.unwrap_or(Inbound::Eof);
+            // Anything else ends the core, after the answer it already gave.
+            if matches!(next, Inbound::Invalid) {
+                writer.close();
+            }
+            Ok(next)
+        }
+        other => Ok(other),
+    }
 }
 
 async fn dispatch(
@@ -151,7 +217,10 @@ async fn dispatch(
     stop_handle: StopHandle,
     stop: Stop,
 ) -> i32 {
-    let first = frames.recv().await.unwrap_or(Inbound::Eof);
+    let first = match first_request(writer, &mut frames).await {
+        Ok(first) => first,
+        Err(code) => return code,
+    };
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
     let first = match first {
@@ -162,7 +231,7 @@ async fn dispatch(
             {
                 request = None;
             }
-            session::run(id, request, writer, frames, close, &stop, start).await;
+            session::run(id, request, writer, frames, close, &stop, start, session::one_turn::Mode::Chat).await;
             return 0;
         }
         other => other,
@@ -214,36 +283,7 @@ async fn dispatch(
         Inbound::CliUpdate(id, request) => {
             writer.finish_update(install::host_install::update::run(id, request, &stop, start).await)
         }
-        Inbound::Inventory(request) => {
-            let deadline = run::operation::deadline_after(request.deadline_seconds, start);
-            let overrides = [request.codex.is_some(), request.claude.is_some()];
-            let operation_facts = request.operation_facts_v1;
-            let windows_install = request.windows_install;
-            let entries = run::operation::inventory(request, &stop, start).await;
-            let installer_facts = if operation_facts {
-                // Prerequisites are optional inventory facts. Leave time to
-                // settle probes and deliver completed auth discovery to the SDK.
-                let now = Instant::now();
-                let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-                let facts = install::host_install::inventory(
-                    overrides,
-                    windows_install,
-                    &entries,
-                    &stop,
-                    installer_deadline,
-                );
-                Some(facts.await)
-            } else {
-                None
-            };
-            let cleanup = system::process::settle_orphans(deadline).await;
-            writer.finish_inventory(run::operation::finish_inventory(
-                entries,
-                &stop,
-                cleanup.err(),
-                installer_facts,
-            ));
-        }
+        Inbound::Inventory(request) => run_inventory(request, writer, &stop, start).await,
         Inbound::InvalidRun {
             run_id,
             provider,
@@ -252,7 +292,7 @@ async fn dispatch(
             let failure = if scoped {
                 base::failure::Failure::invalid_frame()
             } else {
-                base::failure::Failure::new("invalid_request", "The request frame is invalid.")
+                base::failure::Failure::unreadable_frame()
             };
             writer.finish_run(wire::protocol::failed_result(&run_id, provider, &failure));
         }
@@ -305,5 +345,19 @@ mod tests {
         let finished = Instant::now();
         assert!(finished > hello + budget);
         assert!(finished < hello + before_write + budget);
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_check_is_written_before_a_bad_frame_ends_the_core() {
+        let check = r#"{"type":"check","id":"c","operation":"run","selection":{}}"#;
+        let check = wire::protocol::parse_frame(check.as_bytes(), true);
+        let (written, mut drained) = oneshot::channel();
+        let start_io = |_, sender: mpsc::Sender<Inbound>, _, _| {
+            assert!(sender.try_send(check).is_ok());
+            assert!(sender.try_send(Inbound::Invalid).is_ok());
+            Ok((Writer::new(), move || written.send(()).unwrap()))
+        };
+        assert_eq!(serve(start_io).await, 2);
+        assert_eq!(drained.try_recv(), Ok(()), "the core exits without draining its writer");
     }
 }

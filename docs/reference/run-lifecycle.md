@@ -22,6 +22,20 @@ flowchart TD
 
 The SDK watchdog can settle a failed result before the core finishes cleanup. Image runs have their own bounded cleanup reporting.
 
+### Who decides a run
+
+The core decides whether a run's settings are allowed. The SDK sends them as written and
+shows the answer: a `RunSettingError`, a `SessionError` or a failed result.
+
+- `client.run` and `client.start` ask the core that then runs the request. `start`
+  returns a handle only after the core answered.
+- A directly built `Session` first asks a short-lived core of its own and waits for it,
+  so it blocks the event loop for one core start.
+- The request itself is written only after the core allowed it. A refused run starts no
+  CLI.
+- A core older than the SDK receives nothing. Every operation fails with `core_error`:
+  `The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.`
+
 ### Executable selection
 
 - `Client()` resolves the official CLI using PATH and the known locations in [Discovery and versions](discovery-and-versions.md#binary-discovery).

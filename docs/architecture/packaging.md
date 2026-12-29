@@ -7,15 +7,15 @@ How releases bundle and locate the core.
 | Ecosystem | Package | Core location |
 | --- | --- | --- |
 | Python | One wheel per platform tag | `agent_subprocess/_core/agent-subprocess-core[.exe]` |
-| Node.js (planned) | TypeScript package and one tarball per platform | Inside the platform package |
+| Node.js (planned) | One TypeScript package tarball for all systems | `core/<platform>-<arch>/` inside the package |
 | .NET (planned) | One NuGet package | `runtimes/{rid}/native/` |
 
 Python resolves the core relative to the module. There is no console script.
 
 ### Planned Node.js resolver
 
-Before registry publishing, each GitHub Release carries one installable tarball per platform that includes the core.
-A missing core is a `core_error` that names the expected package.
+Before registry publishing, each GitHub Release carries one installable tarball with the cores of all targets.
+A missing core is a `core_error` that names the expected path.
 
 ### Planned .NET resolver
 

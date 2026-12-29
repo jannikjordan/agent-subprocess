@@ -1,4 +1,4 @@
-"""`_core.decide`: one table of recorded facts and the decision they give.
+"""`_decision.decide`: one table of recorded facts and the decision they give.
 
 Times are loop seconds. Every row uses a deadline at 10 and a 5 second
 watchdog. An instant is (time, observation number), so two facts on one
@@ -9,8 +9,9 @@ frames that cross them while their timers are still queued.
 
 import unittest
 
-from agent_subprocess import RunError, RunResult, _core
-from agent_subprocess._wire import Finished
+from agent_subprocess import RunError, RunResult
+from agent_subprocess._transport import decision as _decision
+from agent_subprocess._codec.results import Finished
 
 DEADLINE = 10.0
 WATCHDOG = 5.0
@@ -142,7 +143,7 @@ class DecideTest(unittest.TestCase):
     def test_the_table(self):
         for name, facts, now, expected in ROWS:
             with self.subTest(name):
-                decision = _core.decide(_core.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
+                decision = _decision.decide(_decision.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
                 outcome = decision.outcome
                 if isinstance(outcome, RunError):
                     outcome = outcome.code
@@ -171,7 +172,7 @@ class DecideTest(unittest.TestCase):
         ]
         for name, facts, now, budget in cases:
             with self.subTest(name):
-                decision = _core.decide(_core.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
+                decision = _decision.decide(_decision.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
                 self.assertEqual(decision.budget, budget)
 
     def test_a_terminate_arm_names_its_cause(self):
@@ -183,29 +184,29 @@ class DecideTest(unittest.TestCase):
         ]
         for facts, now, cause in cases:
             with self.subTest(cause):
-                decision = _core.decide(_core.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
+                decision = _decision.decide(_decision.Facts(deadline=DEADLINE, **facts), now, WATCHDOG)
                 self.assertEqual(decision.cause, cause)
 
     def test_a_problem_keeps_its_message(self):
-        facts = _core.Facts(
+        facts = _decision.Facts(
             deadline=DEADLINE, **GREETED, problem="Bad frame.", eof=True, exited_at=(3, 0)
         )
-        self.assertEqual(_core.decide(facts, 3, WATCHDOG).outcome.message, "Bad frame.")
+        self.assertEqual(_decision.decide(facts, 3, WATCHDOG).outcome.message, "Bad frame.")
 
     def test_session_backpressure_delays_only_the_exit_watchdog(self):
-        facts = _core.Facts(**GREETED, exited_at=(3, 0), reader_paused=True)
-        self.assertIsNone(_core.decide(facts, 50, WATCHDOG).armed)
+        facts = _decision.Facts(**GREETED, exited_at=(3, 0), reader_paused=True)
+        self.assertIsNone(_decision.decide(facts, 50, WATCHDOG).armed)
         facts.close_started_at = (51, 0)
-        self.assertEqual(_core.decide(facts, 51, WATCHDOG).wake, 56)
+        self.assertEqual(_decision.decide(facts, 51, WATCHDOG).wake, 56)
         facts.close_started_at = None
         facts.reader_paused, facts.reader_resumed_at = False, (52, 0)
-        self.assertEqual(_core.decide(facts, 52, WATCHDOG).wake, 57)
+        self.assertEqual(_decision.decide(facts, 52, WATCHDOG).wake, 57)
 
     def test_it_is_pure(self):
-        facts = _core.Facts(deadline=DEADLINE, **GREETED, exited_at=(3, 0))
+        facts = _decision.Facts(deadline=DEADLINE, **GREETED, exited_at=(3, 0))
         before = repr(facts)
-        first = _core.decide(facts, 9, WATCHDOG)
-        self.assertEqual((repr(facts), _core.decide(facts, 9, WATCHDOG)), (before, first))
+        first = _decision.decide(facts, 9, WATCHDOG)
+        self.assertEqual((repr(facts), _decision.decide(facts, 9, WATCHDOG)), (before, first))
 
 
 if __name__ == "__main__":

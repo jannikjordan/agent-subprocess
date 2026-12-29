@@ -21,7 +21,7 @@ Map core error codes and reason values into SDK errors.
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | Caller cancelled (status `cancelled`), or core ended a turn whose events were not read (`event_backlog_full`). |
 | `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
-| `session_busy` | Opt-in (`resume_session_id` or `interactive`). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
+| `session_busy` | Opt-in (`resume_session_id`, `interactive`, `user_cli` control route). Another library operation holds the session's writer claim, or a native Codex client holds the thread's writer lock. |
 | `turn_active` | Opt-in (`interactive`). A turn is running: `send` and `set_mode` wait for its end. |
 | `session_closing` | Opt-in (`interactive`). The session is draining and takes no more commands. |
 | `unsupported_operation` | Opt-in (`interactive`). The provider has no official path for the command, such as a title change. |
@@ -63,6 +63,7 @@ An interactive session error may carry a `reason` that refines its code. Configu
 | Code | Reason | Meaning |
 | --- | --- | --- |
 | `unsupported_setting` | `workspace_untrusted`, `session_retention_mismatch`, `effort_mismatch` | Trust, retention or effort refusal. |
+| `unsupported_setting` | `model_catalog_unavailable`, `unknown_model_family`, `model_family_unverifiable`, `model_effort_unsupported`, `model_selection_mismatch` | Codex short name refusal. |
 | `permission_denied` | `unrestricted_ack_required` | Available `full_access` request omitted acknowledgement or supplied `false`. |
 | `cancelled` | `event_backlog_full` | Core ended a turn because SDK did not read events. |
 | `invalid_request` | `request_not_pending`, `wrong_kind`, `field_not_allowed`, `decision_not_offered` | Rejected `approval_reply`. |
@@ -73,6 +74,7 @@ An interactive session error may carry a `reason` that refines its code. Configu
 | `image_generation_failed` | `request_failed`, `no_image`, `invalid_image`, `artifact_write` | Image generation. |
 | `quota_exceeded` | `image_limit` | Image limit, with `tool` and optional `resets_at`. |
 | `provider_error` | `app_server_startup`, `app_server_lost`, `app_mcp_timeout` | App tools error. |
+| `provider_error` | `answer_unassigned` | The answer of a turn could not be told from a turn the CLI started by itself. |
 | `unsupported_setting` | `managed_mcp_conflict`, `mcp_sideload_disabled`, `mcp_server_filtered` | Managed MCP restriction. |
 
 `consumer_stalled` is a code reserved for SDKs, which report it when their control reserve fills or the consumer stalls under negotiated event credit. The core never sends it.

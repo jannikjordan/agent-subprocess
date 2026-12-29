@@ -54,6 +54,11 @@ impl<'a> Fields<'a> {
         }
     }
 
+    /// A switch: absent is off, and anything but a boolean is refused.
+    pub(super) fn switch(self, key: &str) -> Result<bool, ()> {
+        self.get(key).map_or(Ok(false), |value| value.as_bool().ok_or(()))
+    }
+
     /// A finite number of seconds above zero.
     pub(super) fn seconds(self, key: &str) -> Result<f64, ()> {
         match self.get(key).and_then(Value::as_f64) {
@@ -68,16 +73,6 @@ impl<'a> Fields<'a> {
             None | Some(Some("ephemeral")) => Ok(false),
             Some(Some("persistent")) => Ok(true),
             Some(_) => Err(()),
-        }
-    }
-
-    /// The retention the request asks for. A `session` that is no string
-    /// reads as `ephemeral` here; [`Self::persistent`] refuses it.
-    pub(super) fn retention(self) -> &'a str {
-        if self.has("resume_session_id") {
-            "resume"
-        } else {
-            self.str("session").unwrap_or("ephemeral")
         }
     }
 }

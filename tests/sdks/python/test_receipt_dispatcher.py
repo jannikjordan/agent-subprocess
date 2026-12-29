@@ -6,7 +6,7 @@ import unittest
 from agent_subprocess._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from agent_subprocess._session_api import _ReceiptDispatcher
 from agent_subprocess._session_events import CommandResult, SessionFailure
-from agent_subprocess._wire import WireError
+from agent_subprocess._codec.errors import WireError
 
 
 def receipt(command_id, *, rejected=False):
@@ -172,7 +172,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.dispatcher)
 
     async def test_pipelined_limit_bounds_tracking_and_settles_unadmitted_suffix(self):
-        from agent_subprocess._session_wire import SessionFrames
+        from agent_subprocess._codec.session import SessionFrames
         from agent_subprocess._protocol_tables import RECEIPT_FRAMES
         decoder = SessionFrames("s", "codex")
         decoder.select_credit(True)

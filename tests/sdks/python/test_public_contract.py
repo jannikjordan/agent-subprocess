@@ -12,16 +12,21 @@ import json
 import math
 import pickle
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import _scenarios
 from _binaries import fake_cli, fake_core
 from _process_fixture import RELEASE_BOUND
+from _repository import host_os
 from _scenarios import (
     ScopedCoreTestMixin,
+    allowing,
     ANSWER,
     READ_PROMPT,
     codex_scenario,
@@ -33,9 +38,10 @@ from _scenarios import (
     workspace_directory,
 )
 from agent_subprocess import (
-    Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
-    SessionRequest, TaskReport, _client, _core, _protocol_tables, _run_rules,
+    Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError, SessionRequest, TaskReport, _client, _protocol_tables,
 )
+from agent_subprocess._core import _BundledCore
+from agent_subprocess._transport import core_transport as _core_transport
 
 SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
 
@@ -60,7 +66,8 @@ class SessionRequestPickleTest(unittest.TestCase):
         request = pickle.loads(payload)
         self.assertEqual(request.session, "persistent")
         self.assertEqual(
-            request, SessionRequest("codex", ".", workspace_trusted=True, model="test-model", title="Saved chat"),
+            request, SessionRequest("codex", ".", workspace_trusted=True, model="test-model", title="Saved chat",
+                                    model_literal=True),  # a stored model stays the literal ID
         )
 
     def test_preserves_an_explicit_ephemeral_request(self):
@@ -211,14 +218,13 @@ class RunValidationTest(_FakeCodexTest):
             ReportSpec((ReportType("ok", {"n": 1}),)),
             ReportSpec((ReportType(1, {"n": "integer"}),)),
         ):
-            with self.subTest(reports=reports), patch.object(_client, "preflight",
-                    lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
+            with self.subTest(reports=reports):
                 await self.assert_rejected(self.request(reports=reports))
 
     async def test_refused_reports_raise_before_any_launch(self):
         # Where fresh prompt_only Codex reports have evidence, the refused
         # route is workspace_read and the remedy names the verified one.
-        verified = ("reports", "codex", _run_rules.host_os(), "prompt_only", "ephemeral") in _protocol_tables.RUN_EVIDENCE
+        verified = ("reports", "codex", host_os(), "prompt_only", "ephemeral") in _protocol_tables.RUN_EVIDENCE
         request = self.request(reports=SPEC, permissions="workspace_read" if verified else "prompt_only")
         with self.assertRaises(RunSettingError) as refusal:
             async with self.client(READ_PROMPT, *ANSWER).start(request):
@@ -301,7 +307,7 @@ class RunValidationTest(_FakeCodexTest):
         binary = self.root / fake.name
         release = self.root / "release"
         transport = None
-        closed = _core.CoreTransport.closed
+        closed = _core_transport.CoreTransport.closed
         drained = False
 
         def held_core(_, operation, sink, **options):
@@ -311,9 +317,9 @@ class RunValidationTest(_FakeCodexTest):
                 {"emit": {"type": "finished", "result": READY}},
                 {"wait_for_file": release.name, "timeout_ms": 60000},
             ]
-            scenario = with_run_id({"stdin": "on_demand", "steps": steps}, operation.run_id)
+            scenario = with_run_id(allowing({"stdin": "on_demand", "steps": steps}, operation.run_id), operation.run_id)
             install_sidecar(fake, binary, scenario, "core.observations.jsonl")
-            transport = _core.CoreTransport(binary, operation, sink, **options)
+            transport = _core_transport.CoreTransport(binary, operation, sink, **options)
             return transport
 
         async def release_on_cleanup(owner):
@@ -326,7 +332,7 @@ class RunValidationTest(_FakeCodexTest):
         client = Client(executables={"codex": self.root / "missing-codex"})
         try:
             with chdir(self.workspace), patch.object(_client, "CoreTransport", held_core), patch.object(
-                _core.CoreTransport, "closed", release_on_cleanup,
+                _core_transport.CoreTransport, "closed", release_on_cleanup,
             ):
                 await self.assert_succeeds(client, self.request(cwd=""))
             self.assertTrue(drained, "the fixture returned while the core still held the workspace")
@@ -364,6 +370,8 @@ class ClientValidationTest(_FakeCodexTest):
             "non-path argument": {"codex": (absolute, 3)},
             "NUL character": {"codex": absolute + "\0"},
             "not a command": {"codex": 5},
+            "no mapping": 1,
+            "pairs, not a mapping": [("codex", absolute)],
         }
         for name, executables in invalid.items():
             with self.subTest(executables=name):
@@ -584,6 +592,62 @@ class PromptFromFileTest(unittest.TestCase):
         # The old assertion names the decoding error itself, not any ValueError.
         with self.assertRaises(UnicodeError):
             Prompt.from_file(invalid)
+
+
+class PickledClientTest(unittest.TestCase):
+    def test_a_client_pickled_before_the_module_split_still_loads(self):
+        data = (b"\x80\x02cagent_subprocess._client\nClient\nq\x00)\x81q\x01}q\x02(X\x0c\x00\x00\x00_executablesq\x03}q\x04"
+                b"X\x05\x00\x00\x00_coreq\x05cagent_subprocess._core\n_BundledCore\nq\x06K\x01\x85q\x07Rq\x08ub.")
+        # The default core, whatever CORE_PATH the environment of this test sets.
+        self.assertEqual(vars(pickle.loads(data)), {"_executables": {}, "_core": _BundledCore.DEFAULT})
+
+
+class CaseFolderTest(unittest.TestCase):
+    """The removal of a case folder that Windows still holds, on a patched clock."""
+
+    def remove(self, windows: bool, *failures: str) -> int:
+        """Remove a folder whose first removals fail as `failures` say; return the attempts.
+
+        A "refused" one detaches the finalizer, removes a part and raises; a
+        "silent" one returns although the folder is left.
+        """
+        real = tempfile.TemporaryDirectory.cleanup
+        attempts, now = [], [0.0]
+
+        def cleanup(folder):
+            attempts.append(folder)
+            if len(attempts) > len(failures):
+                return real(folder)
+            if failures[len(attempts) - 1] == "refused":
+                folder._finalizer.detach()
+                (Path(folder.name) / "part").unlink(missing_ok=True)
+                raise PermissionError(32, "in use")
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        folder = workspace_directory()
+        self.addCleanup(real, folder)
+        (Path(folder.name) / "part").touch()
+        with (
+            patch.object(_scenarios, "WINDOWS", windows),
+            patch.object(_scenarios, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)),
+            patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup),
+        ):
+            folder.cleanup()
+        self.assertFalse(Path(folder.name).exists())
+        return len(attempts)
+
+    def test_windows_retries_until_the_folder_is_gone(self):
+        self.assertEqual(self.remove(True, "refused", "silent"), 3)
+
+    def test_a_folder_that_stays_fails(self):
+        for windows, failure, raised in (
+            (True, "refused", PermissionError), (True, "silent", OSError),
+            (False, "refused", PermissionError), (False, "silent", OSError),
+        ):  # fmt: skip
+            with self.subTest(windows=windows, failure=failure), self.assertRaises(raised):
+                self.remove(windows, *[failure] * 1000)
 
 
 if __name__ == "__main__":

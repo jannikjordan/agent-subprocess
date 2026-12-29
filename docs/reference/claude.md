@@ -37,6 +37,38 @@ Print mode takes text input, `--model` and `--effort`. Available effort levels d
   execution. Both map to `interrupted`.
   [Claude Agent SDK result fields](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage)
 - Chats follow sub-agents from `local_agent` task records. Their approvals reach the app; see [sub-agents](chat-events.md#sub-agents).
+- With `sub_agents`, Claude runs with `--forward-subagent-text` and without `Workflow`; `False` also removes `Agent`. See [watching sub-agents](chat-events.md#watching-sub-agents).
+
+### Text that starts with "/"
+
+Claude reads such text as a command.
+
+- In interactive `user_cli` sessions and configured runs, commands run as in the
+  CLI, with the user's setup. ⚠️ Treat text sent there as trusted input.
+- `/clear` in a `user_cli` chat works as in the CLI. The chat goes on in a new
+  native session and sends a second `SessionState` with the new
+  `native_session_id`. Save that ID to resume the chat.
+- Nothing of the old session counts after it: its approval cards end, its
+  sub-agents can no longer ask or report, and a turn Claude started itself ends
+  as `interrupted`.
+- Its open tool calls end as `failed` under the `turn_id` that started them, also
+  after that turn's end. They are marked `truncated` when some calls were beyond
+  the tracking limit and get no end.
+- Nothing of the new session shows before it is attested and claimed. Until then
+  the result of a chat that ends has no `native_session_id`.
+- The chat follows a new ID only when Claude names your `/clear` message in its
+  reset. Any other change of ID ends the chat.
+- The new ID is claimed before the old one is released. If another writer holds
+  it, the chat ends with `session_busy`.
+- When Claude does not run the command here, the run or turn fails with
+  `invalid_request`. The model did not see the text.
+- A chat stays usable. Answer text sent before the refusal cannot be taken back.
+  Restricted routes refuse known commands this way.
+- The core reads Claude's structured mark, not its sentence. A CLI without the
+  mark behaves as before.
+- An unknown command name reaches the model. The library never changes the
+  prompt, so put a word before the slash to send a known name as text.
+- Codex takes such text as plain text.
 
 ### Retention
 

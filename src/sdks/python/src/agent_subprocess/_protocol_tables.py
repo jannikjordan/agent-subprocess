@@ -4,21 +4,11 @@ Regenerate with `python scripts/checks/gen_protocol_tables.py write`.
 """
 
 AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
+CHECK_RAISE_AS = frozenset({"result", "session", "setting"})
 AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
-AUTH_STATES = frozenset({"signed_in_eligible", "signed_in_ineligible", "signed_out", "unknown"})
-AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})
-AUTH_CANCELLATIONS = frozenset({"accepted", "missing_acknowledgment", "missing_attempt"})
-AUTH_PLANS = frozenset({"business", "edu", "edu_plus", "edu_pro", "ent26", "enterprise",
-    "enterprise_cbp_automation", "enterprise_cbp_usage_based", "finserv", "free", "go",
-    "hc_consumption", "law", "max", "plus", "pro", "prolite", "promax", "sci", "sci_plus",
-    "self_serve_business_prolite", "self_serve_business_usage_based", "team", "ultra", "unknown"})
-AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_check_failed", "auth_cleanup_unsafe",
-    "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded",
-    "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error",
-    "invalid_request", "permission_denied", "protocol_error", "provider_error",
-    "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"})
 AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
     "terminal_sign_in"})
+INVENTORY_OPERATIONS = frozenset({"auth", "interactive", "run"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})
 TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
 TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
@@ -35,16 +25,14 @@ TRUST_REASONS = frozenset({"workspace_trust_cancelled", "workspace_trust_config"
 TRUST_OUTCOMES = frozenset({"error", "success"})
 TRUST_MUTATIONS = frozenset({"not_started", "unknown", "verified_changed", "verified_unchanged"})
 TRUST_HELPERS = frozenset({"stopped", "unconfirmed"})
-NATIVE_TOOL_ERROR_CODES = frozenset({"image_generation_failed", "invalid_request",
-    "permission_denied", "quota_exceeded", "unsupported_setting"})
 NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex_memories",
     "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})
 AUTH_SOURCES = frozenset({"api_key", "subscription"})
-ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli_missing",
-    "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
-    "quota_exceeded", "session_busy", "session_not_found", "subscription_required", "timeout",
-    "unsupported_setting"})
+ERROR_CODES = frozenset({"agent_limit", "auth_check_failed", "auth_required", "cancelled",
+    "cli_missing", "core_error", "invalid_request", "permission_denied", "protocol_error",
+    "provider_error", "quota_exceeded", "session_busy", "session_not_found",
+    "subscription_required", "timeout", "unsupported_setting"})
 RUN_ONLY_ERROR_CODES = frozenset({"image_cleanup_failed", "image_generation_failed",
     "image_validation_failed", "limit_turns", "limit_unsupported", "model_catalog_unavailable",
     "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch",
@@ -56,17 +44,21 @@ CONFIGURED_RUN_ONLY_ERROR_CODES = frozenset({"limit_unsupported", "model_catalog
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
-ERROR_REASONS = frozenset({"app_mcp_timeout", "app_server_lost", "app_server_startup", "configured",
-    "decision_not_offered", "effort_mismatch", "event_backlog_full", "field_not_allowed", "invalid",
-    "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "request_not_pending",
-    "session_retention_mismatch", "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
+ERROR_REASONS = frozenset({"answer_unassigned", "app_mcp_timeout", "app_server_lost",
+    "app_server_startup", "configured", "decision_not_offered", "effort_mismatch",
+    "event_backlog_full", "field_not_allowed", "invalid", "managed_mcp_conflict",
+    "mcp_server_filtered", "mcp_sideload_disabled", "model_catalog_unavailable",
+    "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch",
+    "request_not_pending", "session_retention_mismatch", "unknown_model_family",
+    "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
 TITLE_SOURCES = frozenset({"provider", "set", "unknown"})
-SESSION_EVENT_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
-    "approval_resolved", "approval_review_completed", "approval_review_started", "command_result",
-    "notice", "plan", "session", "title", "tool_call", "turn_finished", "turn_started", "usage"})
+SESSION_EVENT_KINDS = frozenset({"agent_update", "agents_finished", "answer_delta",
+    "answer_snapshot", "approval_request", "approval_resolved", "approval_review_completed",
+    "approval_review_started", "command_result", "notice", "plan", "session", "title", "tool_call",
+    "turn_finished", "turn_started", "usage"})
 SESSION_STATES = frozenset({"attested", "awaiting_attestation"})
 TOOL_CATEGORIES = frozenset({"command", "delete", "edit", "mcp", "move", "other", "read", "search",
     "switch_mode", "task", "think", "web", "write"})
@@ -81,11 +73,14 @@ RESOLUTION_REASONS = frozenset({"answered", "attestation_failed", "draining", "p
 NETWORK_APPROVAL_PROTOCOLS = frozenset({"http", "https", "socks5Tcp", "socks5Udp"})
 FILE_CHANGE_KINDS = frozenset({"add", "delete", "move", "update"})
 PLAN_STATUSES = frozenset({"completed", "in_progress", "pending"})
-NOTICE_REASONS = frozenset({"claim_check_unavailable", "events_discarded", "guardian_warning",
-    "unsupported_request", "updates_dropped"})
+NOTICE_REASONS = frozenset({"agent_limit", "claim_check_unavailable", "events_discarded",
+    "guardian_warning", "unsupported_request", "updates_dropped"})
 SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
+AGENT_STATES = frozenset({"completed", "failed", "running", "stopped"})
+PROTECTED_KINDS = frozenset({"agent_update", "agents_finished", "command_result", "session",
+    "turn_finished"})
 APPROVAL_DECISIONS = {
     "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
     "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
@@ -103,9 +98,9 @@ APPROVAL_REQUIRED_ACTION = {
     "tool": frozenset({"input", "paths", "tool"}),
 }
 INCOMPLETE_APPROVAL_DECISIONS = frozenset({"cancel", "decline", "deny"})
-REQUIRED_TURN_KINDS = frozenset({"answer_delta", "answer_snapshot", "approval_request",
-    "approval_resolved", "approval_review_completed", "approval_review_started", "tool_call",
-    "turn_finished", "turn_started"})
+REQUIRED_TURN_KINDS = frozenset({"agent_update", "agents_finished", "answer_delta",
+    "answer_snapshot", "approval_request", "approval_resolved", "approval_review_completed",
+    "approval_review_started", "tool_call", "turn_finished", "turn_started"})
 NULL_TURN_KINDS = frozenset({"command_result", "session"})
 TOOL_DATA_BYTES = 1048576
 TOOL_DATA_FIELDS = {
@@ -116,8 +111,8 @@ ERROR_REASONS_BY_CODE = {
     "cancelled": frozenset({"event_backlog_full"}),
     "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "invalid", "request_not_pending", "wrong_kind"}),
     "permission_denied": frozenset({"unrestricted_ack_required"}),
-    "provider_error": frozenset({"app_mcp_timeout", "app_server_lost", "app_server_startup"}),
-    "unsupported_setting": frozenset({"configured", "effort_mismatch", "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "session_retention_mismatch", "workspace_untrusted"}),
+    "provider_error": frozenset({"answer_unassigned", "app_mcp_timeout", "app_server_lost", "app_server_startup"}),
+    "unsupported_setting": frozenset({"configured", "effort_mismatch", "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "model_catalog_unavailable", "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch", "session_retention_mismatch", "unknown_model_family", "workspace_untrusted"}),
 }
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
@@ -127,18 +122,69 @@ EVENT_WINDOW_BYTES = 34603008
 RECEIPT_BYTES = 2048
 RECEIPT_FRAMES = 16385
 TITLE_PERMITS = 256
+BUFFERED_EVENTS = 128
+BUFFERED_USAGE_EVENTS = 128
+WATCHDOG_SECONDS = 30
+SESSION_HANDSHAKE_SECONDS = 120
+CHECK_RUN_SETTINGS = ("provider", "cwd", "prompt", "model", "effort", "permissions", "deadline_seconds", "session", "resume_session_id", "output_schema", "reports", "answer_deltas", "approval_policy", "approval_timeout_seconds", "workspace_trusted", "native_tools", "artifact_dir", "tags", "max_turns", "app_tools", "system_prompt", "max_used_percent", "on_unavailable", "model_literal",)
+CHECK_CHAT_SETTINGS = ("provider", "cwd", "model", "effort", "permissions", "session", "resume_session_id", "workspace_trusted", "approval_mode", "acknowledge_unrestricted", "title", "startup_timeout_seconds", "turn_deadline_seconds", "approval_timeout_seconds", "idle_close_seconds", "env_passthrough", "trust_workspace", "approval_policy", "native_tools", "app_tools", "system_prompt", "model_literal", "sub_agents",)
+REQUIRED_FEATURES = ("auth", "claude_gui_auth", "operation_facts_v1", "install_cli", "cli_update", "windows_install", "run_user_cli", "run_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "interactive_app_tools", "agent_approvals", "provider_turns", "sub_agents", "app_tools_multi_server", "app_tools_system_prompt", "output_schema", "reports", "answer_deltas", "workspace_trust", "approval_policy", "native_tools", "image_generation", "tool_inventory", "app_tools", "auth_source", "model_catalog", "codex_model_aliases", "model_names", "chat_model_names", "settings_check", "policy_decision", "feature_status",)
 CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
 PERSISTENT_SESSION_COMMANDS = ('set_mode', 'set_title')
-DISCOVERY_FEATURES = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage', 'run_usage', 'live_usage', 'turn_usage', 'max_turns', 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases', 'app_tools_multi_server', 'app_tools_system_prompt')
+DISCOVERY_FEATURES = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage', 'run_usage', 'live_usage', 'turn_usage', 'max_turns', 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases', 'app_tools_multi_server', 'app_tools_system_prompt', 'sub_agents')
+DISCOVERY_SCOPES = {'turn_usage': 'chat', 'usage_headroom': 'run', 'image_input': 'run', 'model_catalog': 'run', 'app_tools_multi_server': 'selected', 'app_tools_system_prompt': 'selected', 'sub_agents': 'selected'}
 NATIVE_TOOL_RULES = {'tools': {'web_search': ['codex', 'claude'], 'web_fetch': ['claude'], 'image_generation': ['codex'], 'sub_agents': ['codex', 'claude'], 'codex_browser_use': [], 'codex_computer_use': [], 'codex_memories': [], 'codex_view_image': []}, 'messages': {'invalid': 'native_tools must contain distinct registered tool names.', 'configured': 'native_tools is unavailable with permissions="user_cli".', 'resume': 'native_tools is unavailable when resuming a native session.', 'unmapped': 'The provider has no qualified mapping for this native tool.', 'deferred': 'This native tool is deferred pending reach and usage qualification.', 'codex_search_unavailable': 'Restricted Codex web search requires a way to verify that the local exec tool is absent.', 'unverified': 'This native tool or its requested combination is unavailable on this route.', 'remedy': 'Omit native_tools or use a worker with verified support for the requested tool and route.', 'configured_remedy': 'Omit native_tools for a configured run or interactive user_cli session.', 'resume_remedy': 'Omit native_tools or start a fresh run.', 'artifact_dir': 'Provide a nonempty artifact_dir only when native_tools includes image_generation.', 'invalid_remedy': 'Pass a list of distinct registered tool names.', 'artifact_remedy': 'Supply a destination with image_generation or omit artifact_dir.', 'worker': 'The core does not support native_tools. Upgrade the SDK and bundled core together.'}}
 APP_SERVER_RESERVED_NAMES = ('workspace', 'claude-in-chrome', 'computer-use', 'widgets')
 APP_TOOLS_NATIVE = ('Read', 'Grep', 'Glob')
-APP_TOOLS_ERROR_REASONS = {'managed_mcp_conflict': 'unsupported_setting', 'mcp_sideload_disabled': 'unsupported_setting', 'mcp_server_filtered': 'unsupported_setting', 'app_server_startup': 'provider_error', 'app_server_lost': 'provider_error', 'app_mcp_timeout': 'provider_error'}
+# Sign-in reasons of an inventory entry that are public error codes.
+PUBLIC_AUTH_REASONS = ('cli_too_old',)
+IMAGE_CLEANUP_MESSAGE = 'Image processing could not be fully cleaned up.'
 ADMISSION_ROUTES = (('image_generation_with_images', 'codex', 'darwin', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_generation_with_images', 'codex', 'linux', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_generation_with_images', 'codex', 'win32', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_input', 'claude', 'darwin', 'prompt_only', 'ephemeral', '', (2, 1, 357)), ('image_input', 'claude', 'linux', 'prompt_only', 'ephemeral', '', (2, 1, 357)), ('image_input', 'claude', 'win32', 'prompt_only', 'ephemeral', '', (2, 1, 357)), ('image_input', 'codex', 'darwin', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_input', 'codex', 'linux', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('image_input', 'codex', 'win32', 'prompt_only', 'ephemeral', '', (0, 180, 0)), ('usage_headroom', 'claude', 'darwin', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'claude', 'darwin', 'prompt_only', 'ephemeral', 'weekly', (2, 1, 357)), ('usage_headroom', 'claude', 'linux', 'prompt_only', 'ephemeral', 'session', (2, 1, 357)), ('usage_headroom', 'claude', 'linux', 'prompt_only', 'ephemeral', 'weekly', (2, 1, 357)), ('usage_headroom', 'claude', 'win32', 'prompt_only', 'ephemeral', 'session', (2, 1, 357)), ('usage_headroom', 'claude', 'win32', 'prompt_only', 'ephemeral', 'weekly', (2, 1, 357)), ('usage_headroom', 'codex', 'darwin', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'codex', 'darwin', 'prompt_only', 'ephemeral', 'weekly', (0, 180, 0)), ('usage_headroom', 'codex', 'linux', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'codex', 'linux', 'prompt_only', 'ephemeral', 'weekly', (0, 180, 0)), ('usage_headroom', 'codex', 'win32', 'prompt_only', 'ephemeral', 'session', None), ('usage_headroom', 'codex', 'win32', 'prompt_only', 'ephemeral', 'weekly', (0, 180, 0)), ('usage_headroom_with_images', 'claude', 'darwin', 'prompt_only', 'ephemeral', '', None), ('usage_headroom_with_images', 'claude', 'linux', 'prompt_only', 'ephemeral', '', None), ('usage_headroom_with_images', 'claude', 'win32', 'prompt_only', 'ephemeral', '', None))
 # (tool, provider, os, operation, permissions, retention, minimum, live_verified)
 NATIVE_TOOL_CANDIDATES = (('web_search', 'claude', 'darwin', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'linux', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'win32', 'run', 'prompt_only', 'ephemeral', None, False), ('web_search', 'claude', 'darwin', 'run', 'workspace_read', 'ephemeral', None, False), ('image_generation', 'codex', 'darwin', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True), ('image_generation', 'codex', 'linux', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True), ('image_generation', 'codex', 'win32', 'run', 'prompt_only', 'ephemeral', (0, 180, 0), True))
+MAX_OUTBOUND_FRAME_BYTES = 8388608
+MAX_INBOUND_FRAME_BYTES = 33554432
+MAX_SCHEMA_BYTES = 16384
+MAX_STRUCTURED_OUTPUT_BYTES = 1048576
+MAX_REPORT_SPEC_BYTES = 65536
+MAX_REPORT_BYTES = 16384
+MAX_REPORT_STRING_BYTES = 1024
+MAX_CONTENT_BYTES = 262144
+MAX_NOTICE_MESSAGE_BYTES = 4096
+MAX_QUESTION_TOOLS = 1024
+MAX_RUN_TAGS = 16
+MAX_RUN_TAG_KEY_BYTES = 64
+MAX_RUN_TAG_VALUE_BYTES = 256
+MAX_RUN_TAGS_BYTES = 2048
+PROTOCOL_VERSION = 1
+WIRE_ID_PATTERN = '[A-Za-z0-9._:-]{1,128}'
+IDENTIFIER_PATTERN = '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'
+SDK_ACTIVITY = 'stream_truncated'
+STATUS_OF_CODE = {'timeout': 'timed_out', 'cancelled': 'cancelled'}
+PERMISSIONS = ('prompt_only', 'workspace_read', 'user_cli', 'app_tools')
+QUERY_OPERATIONS = ('run', 'interactive')
+QUERY_SESSIONS = ('ephemeral', 'persistent')
+MAX_COUNT = 18446744073709551615
+MAX_IMAGE_BYTES = 1048576
+MAX_IMAGE_COUNT = 4
+MAX_IMAGE_BASE64_BYTES = 1572864
+APP_TOOLS_PERMISSION = 'app_tools'
+# What a sign-in address must look like before an app may show or open it.
+AUTH_BROWSER_ADDRESS = {'prefix': 'https://auth.openai.com/oauth/authorize?', 'redirect_uris': ['http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback', 'http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback'], 'key_punctuation': '_', 'value_punctuation': '-._~+', 'refused': '#\\', 'refused_escaped': '%#\\', 'max_length': 4096}
+AUTH_DEVICE_ADDRESS = {'url': 'https://auth.openai.com/codex/device', 'code_min': 4, 'code_max': 32, 'code_punctuation': '-'}
+# (provider, sign-in method) of each route that runs in the caller's terminal.
+AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
+AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
+AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
+# ((Unix source, Windows source), setup page) of each provider's installer.
+INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
+AUTH_SIGN_IN_KINDS = {'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}
+INSTALL_AVAILABILITY_MEMBERS = frozenset({'reason', 'remedy', 'setup_url', 'source'})
+INSTALL_CODES = frozenset({'cancelled', 'core_error', 'installer_busy', 'installer_download_failed', 'installer_execution_failed', 'installer_no_change', 'installer_selection_mismatch', 'installer_unavailable', 'installer_verification_failed', 'invalid_request', 'timeout'})
+INSTALL_REASONS = frozenset({'custom_executable', 'elevated_context', 'missing_prerequisite', 'package_managed_installation', 'prerequisite_check_failed', 'unqualified_platform', 'unsafe_home'})
+INSTALL_REMEDIES = frozenset({'manual_install', 'update_override', 'use_verified_executable'})
 APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'qualified_reasons': {'codex': ['file-change scope qualification incomplete'], 'claude': ['file-tool scope qualification incomplete']}, 'unavailable_configured': 'auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
 POLICY_EVIDENCE = (('interactive', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('interactive', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))
 POLICY_DISABLED = {}

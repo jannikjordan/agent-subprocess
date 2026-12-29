@@ -1,6 +1,6 @@
 [package]
 name = "agent-subprocess-core"
-version = "0.18.0"
+version = "0.19.0"
 description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
 edition.workspace = true
 rust-version.workspace = true
@@ -46,6 +46,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Console",
     "Win32_System_Threading",

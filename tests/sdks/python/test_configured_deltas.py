@@ -11,10 +11,19 @@ import unittest
 from unittest.mock import patch
 
 import _report_timing as timing
+from _asking import configured_facts, evidence_off, own_rows, preflight
+from _binaries import needs_debug_core
+from _repository import CURRENT, host_os
 from _binaries import fake_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, checked_steps
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _core, _protocol_tables as tables, _run_rules as rules
+from agent_subprocess import _client
+from agent_subprocess._transport import (
+    core_transport as _core_transport,
+    locate as _locate,
+    core_process as _process,
+    spawn as _spawn,
+)
 from test_operation_discovery import entry, statuses
 
 PROVIDERS = ('claude', 'codex')
@@ -23,7 +32,7 @@ SYSTEMS = ('darwin', 'linux', 'win32')
 
 def evidence(provider, system=None, *, ordinary=True, delta=True):
     """Independent qualification rows for one configured provider and host."""
-    return frozenset((feature, provider, system or rules.host_os(), 'user_cli', 'ephemeral')
+    return frozenset((feature, provider, system or host_os(), 'user_cli', 'ephemeral')
                      for feature, enabled in (('run_user_cli', ordinary), ('answer_deltas', delta)) if enabled)
 
 
@@ -33,46 +42,51 @@ def request(provider, **changes):
                       workspace_trusted=True, answer_deltas=True, **changes)
 
 
+def closed_rows(provider, *, ordinary=True, delta=True):
+    """The evidence rows of `provider` that a selection takes away."""
+    return [f'{provider}:{feature}' for feature, enabled in (('run_user_cli', ordinary), ('answer_deltas', delta))
+            if not enabled]
+
+
+@needs_debug_core
 class SelectionTest(unittest.TestCase):
     def test_independent_provider_os_and_ordinary_qualification(self):
-        for provider, system, ordinary, delta in itertools.product(PROVIDERS, SYSTEMS, (False, True), (False, True)):
-            with self.subTest(provider=provider, system=system, ordinary=ordinary, delta=delta), patch.object(
-                tables, 'RUN_EVIDENCE', evidence(provider, system, ordinary=ordinary, delta=delta)
-            ), patch.object(rules, 'host_os', return_value=system):
+        for provider, system, ordinary, delta in itertools.product(
+            PROVIDERS, own_rows(*SYSTEMS), (False, True), (False, True),
+        ):
+            # Only `provider` is qualified, as far as this selection goes.
+            rows = closed_rows(provider, ordinary=ordinary, delta=delta) + [
+                row for other in PROVIDERS if other != provider
+                for row in closed_rows(other, ordinary=False, delta=False)]
+            with self.subTest(provider=provider, system=system, ordinary=ordinary, delta=delta), evidence_off(*rows):
                 if ordinary and delta:
-                    rules.preflight(request(provider))
+                    preflight(request(provider))
                 else:
                     with self.assertRaises(RunSettingError):
-                        rules.preflight(request(provider))
+                        preflight(request(provider))
                 for other in PROVIDERS:
                     if other != provider:
                         with self.assertRaises(RunSettingError):
-                            rules.preflight(request(other))
+                            preflight(request(other))
                 if ordinary:
-                    rules.preflight(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
+                    preflight(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
 
     def test_clean_codex_remedy_requires_build_only_without_configured_qualification(self):
         for ordinary, delta in itertools.product((False, True), repeat=2):
-            with patch.object(tables, 'RUN_EVIDENCE', evidence('codex', ordinary=ordinary, delta=delta)):
+            with evidence_off(*closed_rows('codex', ordinary=ordinary, delta=delta)):
                 with self.assertRaises(RunSettingError) as caught:
-                    rules.preflight(RunRequest('codex', '.', Prompt.text('Synthetic'), answer_deltas=True))
+                    preflight(RunRequest('codex', '.', Prompt.text('Synthetic'), answer_deltas=True))
                 self.assertEqual('Requires a Codex build' in caught.exception.message, not (ordinary and delta))
                 self.assertIn('permissions="user_cli", workspace_trusted=True', caught.exception.message)
                 self.assertIn('omit approval_policy, omit approval_timeout_seconds', caught.exception.message)
 
-    def test_unsolicited_configured_delta_is_rejected(self):
-        from agent_subprocess._wire import InboundFrames, WireError
-        decoder = InboundFrames('r', 'claude', opt_ins=frozenset({'workspace_trusted'}))
-        decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])).encode())
-        with self.assertRaises(WireError):
-            decoder.accept(json.dumps(dict(type='event', run_id='r', provider='claude', sequence=1, kind='answer_delta', text='Unsolicited')).encode())
-
     def test_configured_discard_notice_preserves_cancelled_terminal(self):
-        from agent_subprocess._wire import InboundFrames
+        from agent_subprocess._codec.inbound import InboundFrames
         decoder = InboundFrames('r', 'codex', opt_ins=frozenset({'workspace_trusted', 'answer_deltas'}))
+        decoder.use_control_lane()
         def accept(frame):
             return decoder.accept(json.dumps(frame).encode())
-        accept(dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas']))
+        accept(dict(type='hello', protocol=1, core_version='0.6.0', features=CURRENT))
         notice = accept(dict(type='session_event', session_ref='r', provider='codex', sequence=1,
                              turn_id=None, kind='notice', data=dict(reason='events_discarded', count=2)))
         self.assertEqual(notice['data']['count'], 2)
@@ -84,11 +98,10 @@ class SelectionTest(unittest.TestCase):
         for provider, run_bit, delta_bit in itertools.product(PROVIDERS, (False, True), (False, True)):
             candidate = entry(provider, bits=tuple(bit for bit, enabled in (
                 ('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if enabled))
-            facts = dict(dict(candidate._feature_checks)['run'])
-            facts['evidence'] = (('run_user_cli', 'user_cli', 'ephemeral'), ('answer_deltas', 'user_cli', 'ephemeral'))
-            facts['route_checks'] = (('user_cli/ephemeral', None), ('user_cli/ephemeral/answer_deltas', None))
-            object.__setattr__(candidate, '_feature_checks', (('run', tuple(facts.items())),))
-            with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)):
+            run = configured_facts(candidate)
+            run['evidence'] = [['run_user_cli', 'user_cli', 'ephemeral'], ['answer_deltas', 'user_cli', 'ephemeral']]
+            run['route_checks'] = {'user_cli/ephemeral': None, 'user_cli/ephemeral/answer_deltas': None}
+            with self.subTest(provider=provider, run_bit=run_bit, delta_bit=delta_bit):
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertEqual(checks['answer_deltas'].available, run_bit and delta_bit)
                 self.assertEqual(checks['text'].available, run_bit)
@@ -101,21 +114,21 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('core.exe' if os.name == 'nt' else 'core')
-                    bits = [bit for bit, enabled in (('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if enabled]
+                    missing = {bit for bit, enabled in (('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if not enabled}
+                    bits = [bit for bit in CURRENT if bit not in missing]
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
                         {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
+                        *([] if missing else checked_steps('d', True)),
                         {'read_stdin': {'lines': 1}},
                         {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
                     ]}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-                        tables, 'RUN_EVIDENCE', evidence(provider)
-                    ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
                         result = await Client().run(request(provider))
                     records = read_observations(root / 'observed.jsonl')
                     sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
                     if run_bit and delta_bit:
                         self.assertEqual(result.status, 'succeeded', result.error)
-                        self.assertIs(json.loads(sent)['answer_deltas'], True)
+                        self.assertIs(json.loads(sent.splitlines()[-1])['answer_deltas'], True)
                     else:
                         self.assertEqual(result.error.code, 'core_error')
                         self.assertEqual(sent, b'', 'incompatible core stdin was touched')
@@ -131,7 +144,8 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     def event(sequence, kind, text):
                         return dict(type='event', run_id='d', provider=provider, sequence=sequence, kind=kind, text=text)
                     steps = [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas', 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*CURRENT, 'interactive_event_credit'])},
+                        *checked_steps('d', True),
                         {'read_stdin': {'lines': 1}},
                         {'emit': event(1, 'answer_delta', 'Answer')},
                         {'read_stdin': {'lines': 1}},
@@ -147,9 +161,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                             error=dict(code='cancelled', message='Cancelled.') if cancel else None))},
                     ]
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-                        tables, 'RUN_EVIDENCE', evidence(provider)
-                    ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
                         async with Client().start(request(provider)) as run:
                             seen = []
                             async with asyncio.timeout(15):
@@ -279,7 +291,7 @@ while data := os.read(read, 65536):
     sys.stdout.buffer.flush()
 """
         relay_processes, relay_stderr = [], bytearray()
-        receive_data = _core._CorePipe.data_received
+        receive_data = _process._CorePipe.data_received
 
         def capture_stderr(pipe, data):
             if pipe._fd == 2:
@@ -289,9 +301,9 @@ while data := os.read(read, 65536):
         def connect(core):
             import subprocess
             argv = [sys.executable, '-c', relay, *(str(h) for h in handles)]
-            options = dict(close_fds=False, bufsize=0, **_core._NEW_GROUP)
+            options = dict(close_fds=False, bufsize=0, **_spawn._NEW_GROUP)
             if os.name == 'nt':
-                child, pipes = _core._spawn_overlapped(argv, **options)
+                child, pipes = _spawn._spawn_overlapped(argv, **options)
             else:
                 child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE, **options)
@@ -299,15 +311,15 @@ while data := os.read(read, 65536):
             relay_processes.append(child)
             return child, pipes
         delivered, snapshots, events = [], [], []
-        watchdog = descriptor['deadline_seconds'] + _core.WATCHDOG_SECONDS
+        watchdog = descriptor['deadline_seconds'] + _core_transport.WATCHDOG_SECONDS
         selected = RunRequest(provider, descriptor['cwd'], Prompt.text('Synthetic\n"escaped"'),
                               permissions='user_cli', workspace_trusted=True, answer_deltas=True,
                               model=descriptor['model'], effort=descriptor['effort'],
                               deadline_seconds=descriptor['deadline_seconds'])
-        with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)), patch.object(
-            _core, '_spawn_core', connect
-        ), patch.object(_core._CorePipe, 'data_received', capture_stderr), patch.dict(
-            os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}
+        with patch.object(
+            _process, '_spawn_core', connect
+        ), patch.object(_process._CorePipe, 'data_received', capture_stderr), patch.dict(
+            os.environ, {_locate.CORE_PATH_VARIABLE: sys.executable}
         ):
             async with Client(executables={provider: tuple(executable)}).start(selected) as run:
                 async with asyncio.timeout(watchdog):

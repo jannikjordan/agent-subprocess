@@ -106,7 +106,13 @@ impl Case {
         let serve = Box::pin(crate::rules::evidence::TEST_CONFIGURED_ROUTES.scope(
             evidence,
             crate::run_test_hooks::BEFORE_FINISHED.scope(
-                Box::new(move || finished.set(finished.get() + 1)),
+                Box::new(move || {
+                    let _ = crate::run_test_hooks::SCREENED.try_with(|probe| {
+                        let held = probe.screen.borrow().upgrade().is_some();
+                        probe.held_at_finish.set(Some(held));
+                    });
+                    finished.set(finished.get() + 1)
+                }),
                 FIXTURE.scope(
                     fixture,
                     crate::serve(|_, sender, _, stop| {
@@ -373,7 +379,10 @@ async fn configured_serve_sends_one_prompt_and_settles_before_finished() {
                 crate::system::platform::current().unwrap()
             ));
         }
-        let (result, events) = case.run(request, case.fixture()).await;
+        let probe = std::rc::Rc::new(crate::run_test_hooks::ScreenProbe::default());
+        let run = case.run(request, case.fixture());
+        let (result, events) = crate::run_test_hooks::SCREENED.scope(probe.clone(), run).await;
+        assert_eq!(probe.held_at_finish.get(), Some(true), "screening released before publication");
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
         assert_eq!(result["result"]["text"], "Answer");
         assert_eq!(result["result"]["native_session_id"], Value::Null);
@@ -1247,6 +1256,35 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_refused_command_is_no_answer() {
+        let (case, mut request, fixture) = setup(None, None);
+        request.prompt = "/compact".into();
+        edit(&case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps[4] = json!({"send":{"$template":"claude.command_refused","session_id":ID}});
+            steps[5]["send"]["num_turns"] = json!(0);
+            steps[5]["send"]["result"] = json!("/compact isn't available in this environment.");
+        });
+        let (result, frames) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "failed", "{result}");
+        assert_eq!(result["result"]["error"]["code"], "invalid_request", "{result}");
+        assert!(result["result"]["text"].is_null(), "{result}");
+        assert!(frames.iter().all(|frame| frame["kind"] != "answer_snapshot"), "{frames:?}");
+    }
+
+    #[tokio::test]
+    async fn configured_claude_ignores_a_refusal_held_from_before_the_init() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps.insert(3, json!({"send":{"$template":"claude.command_refused","session_id":ID}}));
+        });
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["text"], "Answer", "{result}");
+    }
+
+    #[tokio::test]
     async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
         for result_text in [None, Some("")] {
             let (case, request, fixture) = setup(None, None);
@@ -1602,12 +1640,14 @@ mod claude_configured {
     /// Forward one native tool request and check the single policy reply and its effect.
     async fn policy_turn(
         case: &Case,
-        request: RunFrame,
+        mut request: RunFrame,
         fixture: Fixture,
         tool: &str,
         input: Value,
         granted: bool,
     ) {
+        request.policy_decision = true;
+        let asked = request.policy_decision;
         let label = format!("{:?} {tool} {input}", request.approval_policy);
         let payload = if granted {
             json!({"behavior":"allow","updatedInput":input})
@@ -1626,7 +1666,7 @@ mod claude_configured {
         });
         let (result, events) = case
             .run_controlled(request, fixture, vec![], |writer, _, inbound| {
-                policy_reply(writer, inbound, "allow", granted)
+                policy_reply(writer, inbound, "allow", granted, asked)
             })
             .await;
         assert_eq!(result["result"]["status"], "succeeded", "{label}: {result}");
@@ -2543,8 +2583,9 @@ async fn policy_reply(
     inbound: mpsc::Sender<Inbound>,
     positive: &str,
     granted: bool,
+    asked: bool,
 ) {
-    policy_reply_collect(writer, inbound, positive, granted).await;
+    policy_reply_collect(writer, inbound, positive, granted, asked).await;
 }
 
 async fn policy_reply_collect(
@@ -2552,6 +2593,7 @@ async fn policy_reply_collect(
     inbound: mpsc::Sender<Inbound>,
     positive: &str,
     granted: bool,
+    asked: bool,
 ) -> Vec<Value> {
     let mut consumed = Vec::new();
     let card = poll_fixture(|| {
@@ -2571,6 +2613,9 @@ async fn policy_reply_collect(
     } else {
         approval::offered_refusal(&card["data"]).expect("safe refusal")
     };
+    // Only an app that asked is told what the policy answers.
+    let named = asked.then(|| json!(choice));
+    assert_eq!(card["data"].get("policy_decision"), named.as_ref(), "{card}");
     if !granted {
         let forged = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":positive});
         inbound

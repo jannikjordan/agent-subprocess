@@ -2,6 +2,8 @@
 
 import json
 
+from _repository import CURRENT
+
 PAYLOAD = '{"i":9007199254740993,"d":0.1234567890123456789012345678901234}'
 MUTATED = PAYLOAD.replace("1234}", "1235}")
 
@@ -14,7 +16,7 @@ def exact_run_case(expected: str) -> dict:
         "operation": "run",
         "request": {"provider": "codex", "prompt": {"text": "Synthetic."}, "output_schema_json": PAYLOAD},
         "core": {"scenario": {"stdin": "on_demand", "steps": [
-            {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0", "features": ["output_schema"]}},
+            {"emit": {"type": "hello", "protocol": 1, "core_version": "0.4.0", "features": CURRENT}},
             {"read_stdin": {"lines": 1}},
             {"check_frame": True},
             {"emit_raw": terminal + ',"structured_output":' + PAYLOAD + "}}"},
@@ -26,4 +28,4 @@ def exact_run_case(expected: str) -> dict:
 def assert_exact_request(test, records: list[dict]) -> None:
     """Verify the literal wire payload the fake core received."""
     received = b"".join(bytes.fromhex(entry["hex"]) for entry in records if entry["event"] == "read")
-    test.assertIn(b',"output_schema":' + PAYLOAD.encode() + b"}\n", received)
+    test.assertIn(b',"output_schema":' + PAYLOAD.encode() + b',"run_usage":true,"tool_inventory":true}\n', received)

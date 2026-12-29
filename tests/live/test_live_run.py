@@ -498,6 +498,7 @@ class StatusTest(ScratchTest):
         shutil.copy(SCRIPT.parent / "live_native.py", copy / "live_native.py")
         shutil.copy(SCRIPT.parent / "live_probe.py", copy / "live_probe.py")
         shutil.copy(SCRIPT.parents[2] / "scripts/release/package.py", copy / "package.py")
+        shutil.copy(SCRIPT.parents[2] / "scripts/release/process_tree.py", copy / "process_tree.py")
         self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = subprocess.run(
             [sys.executable, str(copy / "live-run"), "status", "--dry-run"],
@@ -510,7 +511,7 @@ class StatusTest(ScratchTest):
         self.assertFalse(self.calls.exists())
         self.assertEqual(
             sorted(path.name for path in copy.iterdir()),
-            ["live-run", "live_boundary.py", "live_native.py", "live_probe.py", "package.py"],
+            ["live-run", "live_boundary.py", "live_native.py", "live_probe.py", "package.py", "process_tree.py"],
         )
 
     def test_status_reports_the_holder_and_budget_use(self):
@@ -966,9 +967,13 @@ class RunTest(unittest.TestCase):
         run = self.create()
         with run.launch(self.path, self.env) as launch:
             provider = launch.start([str(self.path / "missing-provider")], self.path)
-            ready, _, _ = select.select([provider.stdout, provider.stderr], [], [], 10)
-            self.assertEqual(len(ready), 2)
-            self.assertEqual((provider.stdout.read(), provider.stderr.read()), (b"", b""))
+            pending, deadline = [provider.stdout, provider.stderr], time.monotonic() + 10
+            while pending:
+                ready, _, _ = select.select(pending, [], [], max(0, deadline - time.monotonic()))
+                self.assertTrue(ready, "an output did not end")
+                for stream in ready:
+                    self.assertEqual(os.read(stream.fileno(), 1), b"")
+                    pending.remove(stream)
             self.assertEqual(provider.wait(timeout=10), 127)
 
     def test_close_diagnostic_passes_the_opt_in_to_the_core(self):

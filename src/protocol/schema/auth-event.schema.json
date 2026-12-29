@@ -3,6 +3,8 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/auth-event.schema.json",
   "title": "auth-event",
   "type": "object",
+  "x-unique": true,
+  "x-sign-in-kinds": {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"},
   "additionalProperties": false,
   "required": [
     "type",
@@ -28,6 +30,7 @@
     },
     "sequence": {
       "type": "integer",
+      "x-integer": "unsigned",
       "minimum": 1,
       "maximum": 2
     },
@@ -69,13 +72,25 @@
         "data": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true,
           "required": [
             "url"
           ],
           "properties": {
             "url": {
               "type": "string",
-              "maxLength": 4096
+              "maxLength": 4096,
+              "x-address": {
+                "prefix": "https://auth.openai.com/oauth/authorize?",
+                "redirect_uris": [
+                  "http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback",
+                  "http%3A%2F%2F127.0.0.1%3A1457%2Fauth%2Fcallback"
+                ],
+                "key_punctuation": "_",
+                "value_punctuation": "-._~+",
+                "refused": "#\\",
+                "refused_escaped": "%#\\"
+              }
             }
           }
         }
@@ -91,6 +106,7 @@
         "data": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true,
           "required": [
             "url",
             "code"
@@ -101,7 +117,9 @@
             },
             "code": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9-]{4,32}$"
+              "minLength": 4,
+              "maxLength": 32,
+              "pattern": "^[A-Za-z0-9-]*(?![\\s\\S])"
             }
           }
         }
@@ -128,7 +146,7 @@
         "provider": {"const": "claude"},
         "action": {"const": "sign_in"},
         "kind": {"const": "gui_started"},
-        "data": {"type": "object", "maxProperties": 0}
+        "data": {"type": "object", "additionalProperties": false, "properties": {}}
       }
     }
   ]

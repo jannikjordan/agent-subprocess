@@ -33,17 +33,25 @@ import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
-from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
+from _asking import evidence_off, own_rows, preflight
+from _run_fixture_rules import HOOK_PREFIX
 from _process_fixture import lock_byte
-from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
+from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE, host_os
+from _scenarios import ScopedCoreTestMixin, allowing, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionError, SessionFailure,
 )
-from agent_subprocess import _core, _client, _wire, _run_rules
-from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
+from agent_subprocess import _client, _protocol_tables
+from agent_subprocess._codec import (
+    exact_payload as _exact_payload,
+    fields as _fields,
+    frame_reader as _frame_reader,
+    json_syntax as _json_syntax,
+    run_request as _run_request,
+)
+from agent_subprocess._transport.locate import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
 sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
@@ -93,7 +101,7 @@ def load_cases() -> list[tuple[str, str, dict]]:
 
 def excluded_tags(case: dict) -> list[str]:
     excluded = [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
-    if not evidence_allows(case, os_name=_run_rules.host_os()):
+    if not evidence_allows(case, os_name=host_os()):
         excluded.append("run_evidence")
     return excluded
 
@@ -135,7 +143,7 @@ def exact_schema_fields(spec: dict) -> dict:
         return {}
     if "output_schema" in spec:
         raise ValueError("multiple schema fixture forms")
-    value = exact_object(spec["output_schema_json"], _wire.MAX_SCHEMA_BYTES)
+    value = exact_object(spec["output_schema_json"], _run_request.MAX_SCHEMA_BYTES)
     return {"output_schema": value}
 
 
@@ -149,12 +157,12 @@ def exact_object(text: str, byte_limit: int) -> dict:
 
 def exact_fixture(text: str, byte_limit: int):
     """Decode one complete JSON fixture with the SDK's exact value rules."""
-    field = _wire.Field(lambda _: True, inner=_wire.ExactPayload(byte_limit))
+    field = _fields.Field(lambda _: True, inner=_fields.ExactPayload(byte_limit))
     try:
-        value, end = _wire._value(text, 0, field)
-        if _wire._skip_space(text, end) == len(text):
+        value, end = _frame_reader._value(text, 0, field)
+        if _json_syntax._skip_space(text, end) == len(text):
             return value.value()
-    except (_wire._Syntax, ValueError):
+    except (_json_syntax._Syntax, ValueError):
         pass
     raise ValueError("invalid exact JSON fixture")
 
@@ -499,7 +507,7 @@ class _CaseMixin(ScopedCoreTestMixin):
                 self.assert_json(view[key], expected[key], key)
         if "structured_output_json" in expected:
             literal = expected["structured_output_json"]
-            payload = None if literal is None else exact_object(literal, _wire.MAX_STRUCTURED_OUTPUT_BYTES)
+            payload = None if literal is None else exact_object(literal, _protocol_tables.MAX_STRUCTURED_OUTPUT_BYTES)
             self.assertTrue(
                 json_equal(view["structured_output"], payload, exact=True),
                 "structured_output exact values or number types differ",
@@ -521,8 +529,8 @@ class _CaseMixin(ScopedCoreTestMixin):
             content = records[0]["content"]
             self.assertIsNotNone(content, f"{name}: the file was unreadable")
             self.assert_json(
-                exact_fixture(content, _wire.MAX_SCHEMA_BYTES),
-                exact_fixture(expected["json_text"], _wire.MAX_SCHEMA_BYTES),
+                exact_fixture(content, _run_request.MAX_SCHEMA_BYTES),
+                exact_fixture(expected["json_text"], _run_request.MAX_SCHEMA_BYTES),
                 name,
             )
         if expected.get("absent_after"):
@@ -556,7 +564,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 async with self.case_directory() as root:
                     binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
                     case = exact_run_case(expected)
-                    scenario = with_run_id(case["core"]["scenario"], "fixture-run")
+                    scenario = with_run_id(allowing(case["core"]["scenario"], "fixture-run"), "fixture-run")
                     install_sidecar(fake_core(), binary, scenario, "core.jsonl")
                     with (
                         patch.object(_client, "CoreTransport", self.scoped_transport),
@@ -586,12 +594,11 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 steps = case["core"]["scenario"]["steps"]
                 steps.append({"wait_for_file": "release"})
                 binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
-                install_sidecar(fake_core(), binary, with_run_id(case["core"]["scenario"], "fixture-run"), "core.jsonl")
+                install_sidecar(fake_core(), binary, with_run_id(allowing(case["core"]["scenario"], "fixture-run"), "fixture-run"), "core.jsonl")
                 with (
                     patch.object(_client, "CoreTransport", start),
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
                     patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
-                    patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core=True)),
                 ):
                     request = RunRequest("codex", root, Prompt.text("Synthetic."), **exact_schema_fields(case["request"]))
                     result = await Client().run(request)
@@ -613,23 +620,19 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await transport.closed()
 
     async def test_exact_run_fixture_is_portable(self):
-        for host in ("linux", "win32"):
-            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+        for host in own_rows("darwin", "linux", "win32"):
+            with self.subTest(host=host):
                 await self.test_exact_run_preserves_wire_and_result()
 
     @needs_debug_core
     async def test_debug_fixture_evidence_is_portable(self):
         schema = {"type": "object", "properties": {"n": {"type": "integer"}},
                   "required": ["n"], "additionalProperties": False}
-        for host in ("linux", "win32"):
-            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
-                row = ("output_schema", "codex", host, "prompt_only", "ephemeral")
-                without_row = _run_rules._tables.RUN_EVIDENCE - {row}
-                with patch.object(_run_rules._tables, "RUN_EVIDENCE", without_row), self.assertRaises(RunSettingError):
-                    fixture_preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
-                for provider in PROVIDERS:
-                    await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
-                await self.test_reports_through_real_core()
+        with evidence_off("codex:output_schema"), self.assertRaises(RunSettingError):
+            preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
+        for provider in PROVIDERS:
+            await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
+        await self.test_reports_through_real_core()
 
     @needs_debug_core
     async def test_structured_vectors_through_real_core(self):
@@ -648,7 +651,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         for provider in PROVIDERS:
             for source, raw, expected in proof:
                 with self.subTest(provider=provider, raw=raw):
-                    schema = node(exact_object(source, _wire.MAX_SCHEMA_BYTES))
+                    schema = node(exact_object(source, _run_request.MAX_SCHEMA_BYTES))
                     await self.structured_case(provider, schema, raw, expected)
             await self.structured_case(provider, node({"n": 1}), '{"n":1}', '{"n":1}')
             await self.structured_case(provider, node({"n": 1}), '{"n":1}', None, disabled=True)
@@ -669,7 +672,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                              f'"session_id":"{FIXTURE_SESSION_ID}","structured_output":' + raw + '}'},
             ]}
         run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
-        literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()
+        literal = _exact_payload._snapshot_exact_object(schema, _run_request.MAX_SCHEMA_BYTES).compact().decode()
         hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
         result = {"status": "succeeded", "error": None, "structured_output_json": expected}
         observed = {}
@@ -917,7 +920,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
         refused = False
-        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
+        with self.confined_discovery(setup):
             try:
                 events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
             except RunSettingError as error:
@@ -986,9 +989,8 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         verified = cases["reports/codex_persistent_macos"]
         unverified = cases["reports/codex_persistent"]
         for host in ("darwin", "linux", "win32"):
-            mode = _run_rules.RunMode("codex", host, "prompt_only", "ephemeral", ("reports",))
-            present = _run_rules.verified("reports", mode)
-            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+            present = ("reports", "codex", host, "prompt_only", "ephemeral") in _protocol_tables.RUN_EVIDENCE
+            with self.subTest(host=host), patch(f"{__name__}.host_os", return_value=host):
                 self.assertEqual(bool(excluded_tags(verified)), not present)
                 self.assertEqual(bool(excluded_tags(unverified)), present)
                 self.assertEqual(exclusion(unverified), HOST_EXCLUDED if present else None)

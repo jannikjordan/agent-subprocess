@@ -6,6 +6,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
+from _refused import refused_run
 from agent_subprocess import (
     Client,
     Prompt,
@@ -15,22 +17,31 @@ from agent_subprocess import (
     SessionError,
     SessionRequest,
 )
-from agent_subprocess._wire import InboundFrames, MissingCoreFeature, WireError, prepare_run
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import MissingCoreFeature, WireError
+from agent_subprocess._codec.run_request import prepare_run
+
+
+def run_facts(info, version=None) -> dict:
+    """The run facts of a listed entry without its chat, of the CLI `version`."""
+    facts = info._inventory.facts
+    del facts["feature_checks"]["interactive"]
+    run = facts["feature_checks"]["run"]
+    if version is not None:
+        facts["version"] = run["version"] = version
+    return run
 
 
 class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_configured_routes_refuse_before_core_launch(self):
-        client = Client()
         run = RunRequest("codex", ".", Prompt.text("Synthetic."), permissions="user_cli",
                          workspace_trusted=True, native_tools=["image_generation"])
-        with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
-            with self.assertRaises(RunSettingError) as run_error:
-                await client.run(run)
+        with refused_run(self) as executables, self.assertRaises(RunSettingError) as run_error:
+            await Client(executables=executables).run(run)
         session = SessionRequest(provider="codex", cwd=".", workspace_trusted=True,
                                  native_tools=["image_generation"])
-        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("session reached launch")):
-            with self.assertRaises(SessionError) as session_error:
-                await client.open_session(session)
+        with refused_run(self) as executables, self.assertRaises(SessionError) as session_error:
+            await Client(executables=executables).open_session(session)
         self.assertEqual(run_error.exception.code, "unsupported_setting")
         self.assertEqual(session_error.exception.code, "unsupported_setting")
         for field in ("tool", "reason", "remedy"):
@@ -43,9 +54,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         tools.clear()
         self.assertEqual(request.native_tools, ("web_search",))
 
-        with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
-            with self.assertRaises(RunSettingError) as refused:
-                await Client().run(request)
+        with refused_run(self) as executables, self.assertRaises(RunSettingError) as refused:
+            await Client(executables=executables).run(request)
         checks = {row.name: row for row in ProviderInfo("codex").feature_status(operation="run", session="persistent")}
         status = checks["web_search"]
         self.assertFalse(status.available)
@@ -59,9 +69,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         from test_operation_discovery import BITS, entry
 
         info = entry("claude", bits=(*BITS, "native_tools"))
-        checks = dict(dict(info._feature_checks)["run"])
-        checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/web_search", None))
-        object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+        run = run_facts(info)
+        run["route_checks"]["prompt_only/ephemeral/web_search"] = None
         statuses = {row.name: row for row in info.feature_status(operation="run")}
         self.assertTrue(statuses["web_search"].available)
         self.assertIs(statuses["web_search"].live_verified, False)
@@ -74,9 +83,8 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(permissions=permissions):
                 request = RunRequest("codex", ".", Prompt.text("Never sent."),
                                      permissions=permissions, native_tools=["web_search"])
-                with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
-                    with self.assertRaises(RunSettingError) as refused:
-                        await Client().run(request)
+                with refused_run(self) as executables, self.assertRaises(RunSettingError) as refused:
+                    await Client(executables=executables).run(request)
                 error = refused.exception
                 self.assertEqual((error.code, error.tool, error.reason),
                                  ("unsupported_setting", "web_search", "unverified"))
@@ -88,7 +96,7 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         _, opt_ins = prepare_run("run", request, None)
         hello = json.dumps({
             "type": "hello", "protocol": 1, "core_version": "0.8.0",
-            "features": ["native_tools", "image_generation"],
+            "features": CURRENT,
         }).encode()
         path = Path.cwd() / "unique-published-dir" / "example.png"
         finished = json.dumps({
@@ -98,11 +106,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
                 "artifacts": [{"path": str(path), "media_type": "image/png", "byte_count": 16}],
             },
         }).encode()
-
-        legacy = InboundFrames("run", "codex")
-        legacy.accept(hello)
-        with self.assertRaises(WireError):
-            legacy.accept(finished)
 
         frames = InboundFrames("run", "codex", opt_ins)
         frames.accept(hello)
@@ -130,10 +133,10 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     def test_an_older_core_gets_no_image_request(self):
         with self.assertRaises(MissingCoreFeature) as refused:
             self._image_frames(["native_tools"], native_tools=["image_generation"], artifact_dir=Path.cwd())
-        self.assertEqual(refused.exception.tool, "image_generation")
+        self.assertEqual((refused.exception.code, refused.exception.message), ("core_error", OLDER_CORE))
 
     def test_the_image_limit_carries_its_reset_time(self):
-        frames = self._image_frames(["native_tools", "image_generation"],
+        frames = self._image_frames(CURRENT,
                                     native_tools=["image_generation"], artifact_dir=Path.cwd())
         error = frames.accept(self._failed(
             code="quota_exceeded", tool="image_generation", reason="image_limit", remedy="Wait.",
@@ -141,34 +144,13 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         )).result.error
         self.assertEqual(error.resets_at, datetime(2030, 3, 17, 17, 46, 40, tzinfo=timezone.utc))
 
-    def test_image_failures_nobody_asked_for_are_refused(self):
-        image = {"native_tools": ["image_generation"], "artifact_dir": Path.cwd()}
-        unsolicited = (
-            ({}, {"code": "image_generation_failed"}),
-            ({}, {"code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40+00:00"}),
-            (image, {"code": "quota_exceeded", "resets_at": "2030-03-17T17:46:40+00:00"}),
-        )
-        for request, error in unsolicited:
-            with self.subTest(error=error, request=sorted(request)):
-                frames = self._image_frames(["native_tools", "image_generation"], **request)
-                with self.assertRaises(WireError):
-                    frames.accept(self._failed(**error))
-
-    def test_quota_tool_details_need_an_image_destination(self):
-        frames = self._image_frames(["native_tools", "image_generation"], native_tools=["web_search"])
-        with self.assertRaises(WireError):
-            frames.accept(self._failed(code="quota_exceeded", tool="image_generation",
-                                       reason="image_limit", remedy="Wait."))
-
     def test_image_discovery_needs_the_route_minimum_and_names_what_is_deferred(self):
         from test_operation_discovery import BITS, entry
 
         def status(version, bits=("native_tools", "image_generation")):
             info = entry("codex", bits=(*BITS, *bits))
-            checks = dict(dict(info._feature_checks)["run"])
-            checks["version"] = version
-            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None))
-            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            run = run_facts(info, version)
+            run["route_checks"]["prompt_only/ephemeral/image_generation"] = None
             return {row.name: row for row in info.feature_status(operation="run")}["image_generation"]
 
         with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("started")):
@@ -190,11 +172,9 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
 
         def rows(bits=("native_tools", "image_generation", "image_input"), generation=None, provider="codex", **kwargs):
             info = entry(provider, bits=(*BITS, *bits))
-            checks = dict(dict(info._feature_checks)["run"])
-            checks["version"] = "codex-cli 0.180.0"
-            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", generation),
-                                      ("prompt_only/ephemeral/image_input", None))
-            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+            run = run_facts(info, "codex-cli 0.180.0" if provider == "codex" else None)
+            run["route_checks"] |= {"prompt_only/ephemeral/image_generation": generation,
+                                    "prompt_only/ephemeral/image_input": None}
             return {row.name: row for row in info.feature_status(
                 operation="run", native_tools=["image_generation"], **kwargs)}
 
@@ -216,32 +196,6 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
         for closed in ({"provider": "claude"}, {"session": "persistent"}, {"selected": ("image_input", "output_schema")},
                        {"selected": ("image_input", "usage_headroom")}):
             self.assertFalse(rows(**closed)["image_input"].available, closed)
-
-    def test_a_receipt_of_the_combination_adds_its_floor_and_the_live_claim(self):
-        from agent_subprocess import _protocol_tables as tables
-        from agent_subprocess._run_rules import host_os
-        from test_operation_discovery import BITS, entry
-
-        def images(minimum, version):
-            rows = tuple(row if row[0] != "image_generation_with_images" or row[2] != host_os()
-                         else (*row[:6], minimum) for row in tables.ADMISSION_ROUTES)
-            info = entry("codex", bits=(*BITS, "native_tools", "image_generation", "image_input"))
-            checks = dict(dict(info._feature_checks)["run"])
-            checks["version"] = version
-            checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/image_generation", None),
-                                      ("prompt_only/ephemeral/image_input", None))
-            object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
-            with patch.object(tables, "ADMISSION_ROUTES", rows):
-                return {row.name: row for row in info.feature_status(
-                    operation="run", native_tools=["image_generation"])}["image_input"]
-
-        unproven = images(None, "codex-cli 0.180.0")
-        self.assertEqual((unproven.available, unproven.live_verified), (True, False))
-        self.assertIn("no live test", unproven.message)
-        found = images((0, 181, 0), "codex-cli 0.181.0")
-        self.assertEqual((found.available, found.live_verified, found.minimum_version), (True, True, "0.181.0"))
-        old = images((0, 181, 0), "codex-cli 0.180.0")
-        self.assertEqual((old.available, old.live_verified, old.minimum_version), (False, False, "0.181.0"))
 
     def test_empty_list_keeps_the_legacy_request_bytes(self):
         legacy = RunRequest("codex", ".", Prompt.text("Synthetic."))

@@ -17,7 +17,9 @@ from unittest.mock import patch
 from _binaries import debug_core, needs_debug_core
 from _process_fixture import lock_held
 from _scenarios import READ_PROMPT, codex_scenario, install_fake, workspace_directory
-from agent_subprocess import Prompt, RunRequest, _core
+from agent_subprocess import Prompt, RunRequest
+from agent_subprocess._operations import requests as _requests
+from agent_subprocess._transport import core_transport as _core_transport
 
 CLEANUP_FAULT = "AGENT_SUBPROCESS_CORE_TEST_CLEANUP_FAULT"
 WATCHDOG = 5.0
@@ -83,11 +85,11 @@ class WatchdogKillTest(unittest.IsolatedAsyncioTestCase):
         )
         executable = install_fake(self.root, "codex", scenario)
         request = RunRequest("codex", self.root / "workspace", Prompt.text("Synthetic."), deadline_seconds=60)
-        operation = _core.RunOperation("run-windows-kill", request, executable)
+        operation = _requests.RunOperation("run-windows-kill", request, executable, tags_fit=None)
         trace = Trace(self.root)
         events = []
         with patch.dict(os.environ, {CLEANUP_FAULT: f"run:{FAULT_MS}"}):
-            transport = _core.CoreTransport(
+            transport = _core_transport.CoreTransport(
                 core, operation, events.append, watchdog_seconds=WATCHDOG, trace=trace
             )
             self.addAsyncCleanup(self.stop, transport)

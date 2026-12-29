@@ -64,6 +64,16 @@ class FixtureMissing(unittest.SkipTest):
     """A fixture is unavailable in optional mode; the runners report it as FIXTURE_SKIPPED."""
 
 
+def copy_binary(source: Path, target: Path) -> None:
+    """Copy an executable to `target` as a new file, even when one is already there.
+
+    macOS caches a code signature per file, so overwriting a program that already
+    ran can get the next start killed (SIGKILL, "Code Signature Invalid").
+    """
+    Path(target).unlink(missing_ok=True)
+    shutil.copy2(source, target)
+
+
 def fake_cli() -> Path:
     """The fake CLI: AGENT_SUBPROCESS_FAKE_CLI, else built with cargo, else skipped."""
     return _binary("fake-cli", FAKE_CLI_VARIABLE)
@@ -93,9 +103,9 @@ def real_core() -> Path:
     fake CLI or fake core therefore never stands in for the core's setup.
     """
     if EXPECT_CORE:
-        from agent_subprocess import _core
+        from agent_subprocess._transport import locate as _locate
 
-        path = _core.core_path()
+        path = _locate.core_path()
         if path is None:
             raise RuntimeError("The release smoke's installed package bundles no core.")
         return path

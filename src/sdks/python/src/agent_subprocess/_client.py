@@ -1,4 +1,4 @@
-"""The public client: every operation runs on one core process through `_core`.
+"""The public client: every operation runs on one core process through `_transport`.
 
 The SDK keeps what docs/architecture/design.md assigns to it: the public types, the
 caller's event queue with its 128-event bound and the merged
@@ -8,6 +8,8 @@ cleanup belong to the core.
 """
 
 import asyncio
+import contextlib
+import time
 import uuid
 from dataclasses import replace
 from collections import deque
@@ -18,26 +20,32 @@ from typing import Literal
 
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
-from ._run_rules import preflight, session_launch_config, snapshot_usage_guard
-from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
+from ._run_tags import _RunTags, _snapshot_tags
+from ._settings import snapshot
+from ._run_check import await_check, check_frame_of, check_now, raise_refusal, refusal_result
+from ._operations.requests import InventoryOperation, RunOperation
+from ._transport.core_transport import WATCHDOG_SECONDS, CoreTransport
+from ._transport.locate import CoreLocation, configured_core
 from ._models import (
     AppToolEvent,
     ToolInventory,
     EventKind, Prompt, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunSettingError, RunUsage,
     SessionRequest, TaskReport,
 )
-from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
+from ._session_api import (
+    AssistantSession, _ReceiptDispatcher, offer_session_event, refuse_manual_reply, reply_members,
+)
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
-from ._session_wire import encode_command
+from ._codec.session import encode_command, offered_decision
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._install import InstallOperation, InstallResult
 from ._update import CliUpdateCheck, CliUpdateResult, UpdateOperation
 from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
-from ._wire import Finished, WireError, _deadline
+from ._codec.errors import WireError
+from ._codec.outbound import _deadline
+from ._codec.results import Finished
 
-_BUFFERED_EVENTS = 128
-_BUFFERED_USAGE_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
 
 
@@ -48,62 +56,14 @@ def _public_run_control(frame: dict) -> RunEvent | SessionEvent:
     return public_event(frame)
 
 
-class _RunTags(Mapping[str, str]):
-    # Keep this a plain mapping so asdict delegates to the detached copy.
-    __slots__ = ("_entries",)
+class _NoCore:
+    """Stands for the transport of a run that ended before any core was started for it."""
 
-    def __init__(self, entries: tuple[tuple[str, str], ...]):
-        if hasattr(self, "_entries"):
-            raise AttributeError("Run tags are immutable.")
-        object.__setattr__(self, "_entries", entries)
+    def cancel(self) -> None:
+        pass
 
-    def __setattr__(self, name, value):
-        raise AttributeError("Run tags are immutable.")
-
-    def __delattr__(self, name):
-        raise AttributeError("Run tags are immutable.")
-
-    def __iter__(self):
-        return (key for key, _ in self._entries)
-
-    def __len__(self):
-        return len(self._entries)
-
-    def __getitem__(self, key):
-        for name, value in self._entries:
-            if key == name:
-                return value
-        raise KeyError(key)
-
-    def __reduce__(self):
-        return type(self), (self._entries,)
-
-    def __deepcopy__(self, memo):
-        return dict(self._entries)
-
-
-def _snapshot_tags(tags: Mapping[str, str] | None) -> _RunTags | None:
-    if tags is None:
-        return None
-    if not isinstance(tags, Mapping):
-        raise ValueError()
-    entries = {}
-    total = 0
-    for index, key in enumerate(tags):
-        if index == 16 or type(key) is not str or not 1 <= len(key) <= 64:
-            raise ValueError()
-        key_bytes = len(key.encode("utf-8"))
-        if key_bytes > 64 or key in entries:
-            raise ValueError()
-        value = tags[key]
-        if type(value) is not str or len(value) > 256:
-            raise ValueError()
-        value_bytes = len(value.encode("utf-8"))
-        total += key_bytes + value_bytes
-        if value_bytes > 256 or total > 2048:
-            raise ValueError()
-        entries[key] = value
-    return _RunTags(tuple(entries.items()))
+    def session_progress(self) -> None:
+        pass
 
 
 class Session:
@@ -115,8 +75,9 @@ class Session:
         executable: str | tuple[str, ...] | None,
         *,
         _core: CoreLocation | None = None,
+        _ask_first: bool = True,
     ):
-        request = snapshot_usage_guard(request)
+        request = snapshot(request, RunRequest)  # the caller's object is not read again
         prompt = request.prompt
         if isinstance(prompt, Prompt):
             try:
@@ -124,27 +85,21 @@ class Session:
             except (TypeError, ValueError, AttributeError):
                 raise RunSettingError("invalid_request", "The prompt or image attachments are invalid.") from None
             request = replace(request, prompt=prompt)
-        startup_error = None
         try:
-            self._tags = _snapshot_tags(request.tags)
+            self._tags, tags_fit = _snapshot_tags(request.tags), True
         except Exception:
-            self._tags = None
-            startup_error = RunError("invalid_request", "Run tags must be a mapping of up to 16 UTF-8 string pairs within the size limits.")
-        if startup_error is None:
-            preflight(request)
+            self._tags, tags_fit = None, False
         # A client passes its captured selection, including the bundled default.
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
-            maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
+            maxsize=_protocol_tables.BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
         )
         self._usage_events: deque[RunEvent] = deque()
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
-        operation = RunOperation(self.run_id, replace(request, tags=None), executable, startup_error=startup_error)
-        self._configured = operation.configured
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._approvals: set[str] = set()
@@ -158,16 +113,42 @@ class Session:
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
+        operation = RunOperation(self.run_id, request, executable, tags_fit=tags_fit)
+        # A client awaits the answer of the run's own core instead.
+        answer = started = None
+        if _ask_first:
+            # One deadline covers the settings, this check and the run.
+            started, since = asyncio.get_running_loop().time(), time.monotonic()
+            answer = check_frame_of(operation)
+            if not isinstance(answer, RunError):
+                answer = check_now(core, self.run_id, answer, request.deadline_seconds, since)
+        self._lane = False
+        if isinstance(answer, RunError):
+            self._settle(operation.failure(answer))
+            return
+        raise_refusal(answer)
+        if refused := refusal_result(answer):
+            self._settle(operation.failure(refused))
+            return
+        self._lane = answer is not None and answer.control_lane
         self._receipts = None
         self._transport = CoreTransport(
-            core,
-            operation,
-            self._on_frame,
-            on_settled=self._publish,
-            **({"session_sink": self._on_control, "session_negotiate": self._negotiate} if self._configured else {}),
+            core, operation, self._on_frame, on_settled=self._publish,
+            session_sink=self._on_control, session_negotiate=self._negotiate, started=started,
         )
-        if self._configured:
-            self._receipts = _ReceiptDispatcher(self._transport)
+        self._receipts = _ReceiptDispatcher(self._transport)
+
+    def _settle(self, finished: Finished) -> None:
+        """End a run that never gets a core of its own: the result and its event."""
+        self._transport, self._receipts = _NoCore(), None
+        self._publish(finished)
+
+    async def _asked(self) -> None:
+        """Wait for the core's answer, and raise if it refuses the run so. A
+        caller cancelled meanwhile gets no handle, only its cancellation back."""
+        answer = await await_check(self._transport, self._transport.checked)
+        if answer is not None:  # else the run settled without an answer
+            self._lane = answer.control_lane
 
     def _negotiate(self, credited: bool) -> None:
         if credited:
@@ -176,17 +157,16 @@ class Session:
     async def reply(self, request_id: str, decision: str, message: str | None = None,
                     answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
         """Reply to a pending configured run approval and await its receipt."""
-        if self._policy is not None:
-            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
+        refuse_manual_reply(self._policy)
         return replace(await self._reply(request_id, decision, message, answers, next_mode), tags=self._tags)
 
     async def _reply(self, request_id, decision, message=None, answers=None, next_mode=None):
-        if not self._configured or self._result.done():
+        if not self._lane or self._result.done():
             raise SessionError(SessionFailure("session_closing", "The run is closing or has closed."))
         command_id = uuid.uuid4().hex
         try:
             frame = encode_command("approval_reply", command_id, request_id=request_id, decision=decision,
-                **{key: value for key, value in {"message": message, "answers": answers if not isinstance(answers, Mapping) else dict(answers), "next_mode": next_mode}.items() if value is not None})
+                                   **reply_members(message, answers, next_mode))
         except WireError as error:
             raise SessionError(SessionFailure(error.code, error.message)) from None
         assert self._receipts is not None
@@ -238,8 +218,7 @@ class Session:
         self._available.set()
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import decision
-        choice = decision(self._policy, data)
+        choice = offered_decision(data)
         try:
             if choice is not None:
                 result = await self._reply(data["request_id"], choice)
@@ -327,7 +306,7 @@ class Session:
         required: bool = False,
     ) -> None:
         """Queue presentation and usage with independent bounds and one sequence."""
-        if kind != "usage" and not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
+        if kind != "usage" and not required and (self._overflow or self._ordinary >= _protocol_tables.BUFFERED_EVENTS):
             self._overflow = True
             return
         self._sequence += 1
@@ -336,7 +315,7 @@ class Session:
             report, usage_summary, tool_inventory=tool_inventory, app_tool=app_tool,
         )
         if kind == "usage":
-            if len(self._usage_events) == _BUFFERED_USAGE_EVENTS:
+            if len(self._usage_events) == _protocol_tables.BUFFERED_USAGE_EVENTS:
                 self._usage_events.pop()
             self._usage_events.append(event)
         else:
@@ -372,7 +351,12 @@ class Client:
 
     def __init__(self, *, executables: Mapping[Provider, _Executable] | None = None):
         self._executables = {}
-        for provider, executable in (executables or {}).items():
+        refusal = "Use a trusted codex or claude command with an absolute executable path."
+        try:
+            overrides = [(provider, executable) for provider, executable in (executables or {}).items()]
+        except Exception:  # the caller's object; its own text stays out
+            raise ValueError(refusal) from None
+        for provider, executable in overrides:
             argv = executable if isinstance(executable, tuple) else (executable,)
             if (
                 provider not in _protocol_tables.PROVIDERS
@@ -382,9 +366,7 @@ class Client:
                 )
                 or not Path(argv[0]).is_absolute()
             ):
-                raise ValueError(
-                    "Use a trusted codex or claude command with an absolute executable path."
-                )
+                raise ValueError(refusal)
             self._executables[provider] = tuple(map(str, argv))
         self._core = configured_core()
 
@@ -393,7 +375,7 @@ class Client:
         operation: Literal["run", "interactive", "auth"] | None = None, include_models: bool = False,
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
-        if operation is not None and operation not in ("run", "interactive", "auth"):
+        if operation is not None and operation not in tuple(_protocol_tables.INVENTORY_OPERATIONS):
             raise ValueError("operation must be run, interactive or auth.")
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
@@ -540,10 +522,17 @@ class Client:
             raise WorkspaceTrustError(result)
         return result
 
+    def _launcher_of(self, provider: object) -> tuple[str, ...] | None:
+        """The app's launcher of `provider`; none for one that is no text, which
+        the core refuses."""
+        return self._executables.get(provider) if isinstance(provider, str) else None
+
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:
         """Start one run and clean it up when leaving the context."""
-        session = Session(request, self._executables.get(request.provider), _core=self._core)
+        request = snapshot(request, RunRequest)
+        session = Session(request, self._launcher_of(request.provider), _core=self._core, _ask_first=False)
+        await session._asked()
         try:
             yield session
         finally:
@@ -561,7 +550,7 @@ class Client:
         RunSettingError before launch.
         Worker and provider refusals arrive on the event stream.
         """
-        session_launch_config(request)
-        session = AssistantSession(self._core, request, self._executables.get(request.provider))
+        request = snapshot(request, SessionRequest)
+        session = AssistantSession(self._core, request, self._launcher_of(request.provider))
         await session._open()
         return session

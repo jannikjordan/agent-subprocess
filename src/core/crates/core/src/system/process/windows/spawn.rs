@@ -151,7 +151,7 @@ fn creation_error(error: io::Error, program: &OsStr, job: HANDLE) -> Error {
     }
 }
 
-fn standard_device(name: &str, access: u32, inherit: bool) -> io::Result<Owned> {
+pub(super) fn standard_device(name: &str, access: u32, inherit: bool) -> io::Result<Owned> {
     let path = wide(OsStr::new(name));
     let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -184,21 +184,29 @@ pub(super) struct Console {
 
 impl Console {
     fn open(inherit: bool) -> io::Result<Self> {
-        use windows_sys::Win32::System::Console::GetConsoleMode;
-
         let input = standard_device("CONIN$", GENERIC_READ | GENERIC_WRITE, inherit)?;
         let output = standard_device("CONOUT$", GENERIC_READ | GENERIC_WRITE, inherit)?;
+        let mut console = Self {
+            input,
+            output,
+            modes: [0; 2],
+        };
+        console.save_modes()?;
+        Ok(console)
+    }
+
+    /// Remember the current modes as the ones [`Self::restore`] writes back.
+    pub(super) fn save_modes(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::GetConsoleMode;
+
         let mut modes = [0; 2];
         // SAFETY: both console handles and mode output slots are live.
         unsafe {
-            check(GetConsoleMode(input.0, &mut modes[0]))?;
-            check(GetConsoleMode(output.0, &mut modes[1]))?;
+            check(GetConsoleMode(self.input.0, &mut modes[0]))?;
+            check(GetConsoleMode(self.output.0, &mut modes[1]))?;
         }
-        Ok(Self {
-            input,
-            output,
-            modes,
-        })
+        self.modes = modes;
+        Ok(())
     }
 
     pub(super) fn restore(&self) -> io::Result<()> {
@@ -245,7 +253,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
         .transpose()?;
     let console = if terminal {
         let console = Console::open(true).map_err(|_| {
-            Failure::new("unsupported_setting", "The caller has no Windows console.")
+            Failure::unsupported("The caller has no Windows console.")
         })?;
         // SAFETY: handlers are process-local. Clearing the inheritable ignore
         // bit lets Claude receive Ctrl+C while the core keeps owning cleanup.

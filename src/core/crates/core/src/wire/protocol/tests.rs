@@ -37,6 +37,37 @@ fn model_family_wire_keeps_literal_values_and_rejects_ambiguous_frames() {
     }
 }
 
+/// A run without any opt-in asks the rules of `check` too.
+#[test]
+fn a_plain_run_asks_check() {
+    let frame = r#"{"type":"run","run_id":"run","provider":"claude","cwd":".","prompt":"test","permissions":"prompt_only","deadline_seconds":1,"max_used_percent":[]}"#;
+    let Inbound::Run(request) = parse_frame(frame.as_bytes(), true) else {
+        panic!("{frame}");
+    };
+    assert_eq!(request.selector_failure.expect("refused").code, "invalid_request");
+}
+
+#[test]
+fn model_literal_leaves_the_choice_between_id_and_family_to_the_core() {
+    let run = |members: &str| {
+        let frame = format!(r#"{{"type":"run","run_id":"run","provider":"codex","cwd":".","prompt":"test","permissions":"prompt_only","deadline_seconds":1,{members}}}"#);
+        parse_frame(frame.as_bytes(), true)
+    };
+    for (members, family) in [
+        (r#""model":"luna","model_literal":false"#, true),
+        (r#""model":"luna","model_literal":true"#, false),
+        (r#""model":"luna""#, false),
+        (r#""model":"gpt-6-luna","model_literal":false"#, false),
+    ] {
+        let Inbound::Run(request) = run(members) else {
+            panic!("{members}");
+        };
+        assert_eq!(request.model_family.is_some(), family, "{members}");
+        assert_eq!(request.selection.model.is_none(), family, "{members}");
+    }
+    assert!(matches!(run(r#""model":"luna","model_literal":1"#), Inbound::InvalidRun { .. }));
+}
+
 use crate::base::exact_json::{Payload, ReadError};
 
 #[test]
@@ -997,4 +1028,25 @@ fn outbound_frame_cap_counts_the_newline_before_writing() {
     text.push('x');
     assert!(write_line(&mut sink, &text).is_err());
     assert!(sink.is_empty());
+}
+
+#[test]
+fn identity_reports_of_two_resets_are_never_merged() {
+    let writer = Writer::new();
+    for (id, capacity) in [
+        ("first", SessionCapacity::Identity),
+        ("second", SessionCapacity::Identity),
+        ("status", SessionCapacity::Report),
+        ("latest", SessionCapacity::Report),
+    ] {
+        writer.session_event(json!({"kind":"session", "data":{"native_session_id":id}}), capacity);
+    }
+    let mut queue = writer.shared.0.lock().unwrap();
+    let ids: Vec<_> = std::iter::from_fn(|| queue.next())
+        .filter_map(|pending| match pending {
+            Pending::Session(frame, _) => Some(frame["data"]["native_session_id"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [json!("first"), json!("second"), json!("latest")]);
 }

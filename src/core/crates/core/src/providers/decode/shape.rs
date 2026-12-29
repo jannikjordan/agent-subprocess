@@ -24,6 +24,9 @@ pub enum Shape {
     Identity,
     /// A string identity whose malformed value can only affect accounting.
     AccountingId,
+    /// A member that never fails a message. A repeated or unreadable one is
+    /// kept as `true`, so it is never taken for the value it looks for.
+    Tolerant(&'static Shape),
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
     Extended(&'static Shape, &'static [(&'static str, Shape)]),
@@ -98,9 +101,13 @@ pub(super) const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("errors", Shape::Array(&Shape::Leaf)),
     ("usage", USAGE_SHAPE),
     ("event", CLAUDE_PARTIAL),
+    ("local_command_outcome", Shape::Tolerant(&Shape::Object(&[("kind", Shape::Leaf)]))),
     (
         "message",
-        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+        Shape::Object(&[
+            ("model", Shape::Tolerant(&Shape::Leaf)),
+            ("content", Shape::Array(&CLAUDE_BLOCK)),
+        ]),
     ),
 ]);
 
@@ -139,7 +146,7 @@ pub(super) const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
             "message",
             Shape::Object(&[
                 ("id", Shape::Identity),
-                ("model", Shape::Leaf),
+                ("model", Shape::Tolerant(&Shape::Leaf)),
                 ("content", Shape::Array(&CLAUDE_TEXT_BLOCK)),
             ]),
         ),
@@ -202,6 +209,10 @@ impl<'de> DeserializeSeed<'de> for Projection {
             Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::base::exact_json::raw_text),
             Shape::AccountingId => <&RawValue>::deserialize(deserializer).map(|raw| {
                 serde_json::from_str::<String>(raw.get()).map_or(Value::Null, Value::String)
+            }),
+            Shape::Tolerant(shape) => <&RawValue>::deserialize(deserializer).map(|raw| {
+                let projection = Projection { shape, accounting: &[], strict: true };
+                parse_projection(raw.get(), projection).unwrap_or(Value::Bool(true))
             }),
             _ => deserializer.deserialize_any(self),
         }
@@ -267,7 +278,10 @@ impl<'de> Visitor<'de> for Projection {
             match observed.or_else(|| self.shape.member(&name)) {
                 Some(shape) => {
                     if kept.contains_key(&name) {
-                        if observed.is_some() && self.shape.member(&name).is_none() {
+                        let member = self.shape.member(&name);
+                        if observed.is_some() && member.is_none()
+                            || matches!(member, Some(Shape::Tolerant(_)))
+                        {
                             members.next_value::<IgnoredAny>()?;
                             let ambiguous = if name == "num_turns" { Value::Null } else { Value::Bool(true) };
                             kept.insert(name, ambiguous);

@@ -12,6 +12,19 @@ const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
 impl Decoder {
     pub(super) fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+        let decoded = self.check_claude_result(event)?;
+        if !self.refused {
+            return Ok(decoded);
+        }
+        // Its result repeats the CLI's sentence, also when it says failed.
+        self.error = Some(Failure::command_refused());
+        self.text = None;
+        self.schema_payload = None;
+        self.turn_cutoff = false;
+        Ok(None)
+    }
+
+    fn check_claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let schema_failure = if self.output_schema {
             self.claude_schema_failure(event)?
         } else {
@@ -45,7 +58,7 @@ impl Decoder {
         let subtype = event.str_at("subtype");
         let is_error = event.get("is_error");
         if let Some(max_turns) = self.max_turns
-            && is_turn_cutoff(event, attributable, max_turns)?
+            && is_turn_cutoff(event, attributable, max_turns, self.refused)?
         {
             self.turn_cutoff = true;
             return Ok(None);
@@ -149,6 +162,7 @@ fn is_turn_cutoff(
     event: &Map<String, Value>,
     attributable: bool,
     max_turns: i32,
+    refused: bool,
 ) -> Result<bool, Failure> {
     let turns = event.get("num_turns").and_then(Value::as_u64);
     let bound = max_turns as u64;
@@ -170,7 +184,8 @@ fn is_turn_cutoff(
             return Ok(true);
         }
         Some("success") if event.get("is_error") == Some(&Value::Bool(false))
-            && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
+            // A refused command runs no model, so it counts no turn.
+            && (!attributable || !turns.is_some_and(|turns| turns > 0 || refused)) =>
         {
             return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
         }

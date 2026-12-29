@@ -4,10 +4,14 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
-from ._core import CoreLocation, CoreTransport, SessionOperation
+from ._operations.requests import SessionOperation
+from ._transport.core_transport import CoreTransport
+from ._transport.locate import CoreLocation
+from ._run_check import await_check
 from ._models import SessionRequest
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._session_events import (
@@ -20,11 +24,26 @@ from ._session_events import (
     public_event,
 )
 from ._session_queue import SessionQueue, CreditedSessionQueue
-from ._session_wire import check_permission_modes, encode_command, mode_acknowledgement
-from ._wire import Finished, WireError, _bad_frame
+from ._codec.session import encode_command, offered_decision
+from ._codec.errors import WireError, _bad_frame
+from ._codec.results import Finished
 
 _CLOSING = SessionFailure("session_closing", "The session is closing or has closed.")
 _Outcome = CommandResult | SessionFailure
+
+
+def refuse_manual_reply(policy: str | None) -> None:
+    """A policy answers the approvals of its run or chat alone."""
+    if policy is not None:
+        raise SessionError(SessionFailure(
+            "invalid_request", "Manual replies are unavailable while approval_policy is active."))
+
+
+def reply_members(message: str | None, answers: Mapping[str, str] | None, next_mode: str | None) -> dict:
+    """The optional members of an approval reply that the caller gave."""
+    members = {"message": message, "answers": dict(answers) if isinstance(answers, Mapping) else answers,
+               "next_mode": next_mode}
+    return {key: value for key, value in members.items() if value is not None}
 
 
 class _ReceiptDispatcher:
@@ -170,27 +189,10 @@ class AssistantSession:
     def __init__(
         self, core: CoreLocation, request: SessionRequest, executable: tuple[str, ...] | None,
     ):
-        from ._models import RunSettingError
-        from ._run_rules import native_tool_failure, native_tool_selection
-
-        try:
-            tools = native_tool_selection(request.native_tools)
-        except RunSettingError as error:
-            raise SessionError(SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy)) from None
-        if tools:
-            failed = native_tool_failure(request.provider, tools[0], configured=True, resume=False)
-            assert failed is not None
-            raise SessionError(SessionFailure(*failed))
-        from ._approval_policy import check
-        failed = check(request.approval_policy, operation="interactive", provider=request.provider,
-                       mode=request.approval_mode, retention="resume" if request.resume_session_id else request.session)
-        if failed:
-            raise SessionError(SessionFailure(*failed))
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._ref = uuid4().hex
         self._provider = request.provider
-        self._features: tuple[str, ...] = ()
         self._queue = SessionQueue(self._ref, self._provider)
         self._available = asyncio.Event()
         self._consumer = False
@@ -210,14 +212,13 @@ class AssistantSession:
             self._queue = CreditedSessionQueue(self._ref, self._provider)
 
     async def _open(self) -> None:
-        try:
-            hello = await self._transport.session_opened()
-        except asyncio.CancelledError:
-            self._transport.cancel()
-            await self._transport.result()
-            raise
-        if hello is not None:
-            self._features = hello.features
+        """Wait until the session is ready or ended, and raise what the core
+        refuses as a setting or session error.
+
+        A provider that cannot be hashed is the TypeError it always was where the
+        core's refusal raises nothing.
+        """
+        await await_check(self._transport, self._transport.session_opened, partial(hash, self._provider))
 
     async def events(self) -> AsyncIterator[SessionEvent]:
         """Read the session stream through its one terminal event."""
@@ -251,15 +252,9 @@ class AssistantSession:
         answers: Mapping[str, str] | None = None, next_mode: str | None = None,
     ) -> CommandResult:
         """Reply to the core-issued ID of a pending human approval."""
-        if self._policy is not None:
-            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
-        return await self._command("approval_reply", request_id=request_id, decision=decision, **{
-            key: value for key, value in {
-                "message": message,
-                "answers": answers if not isinstance(answers, Mapping) else dict(answers),
-                "next_mode": next_mode,
-            }.items() if value is not None
-        })
+        refuse_manual_reply(self._policy)
+        return await self._command("approval_reply", request_id=request_id, decision=decision,
+                                   **reply_members(message, answers, next_mode))
 
     async def interrupt(self) -> CommandResult:
         """Request interruption and await the core's acknowledgement."""
@@ -270,11 +265,11 @@ class AssistantSession:
     ) -> CommandResult:
         """Request a mode switch between turns, with fresh consent for full access."""
         self._check_open()
-        try:
-            acknowledgement = mode_acknowledgement(mode, acknowledge_unrestricted)
-        except WireError as error:
-            raise SessionError(SessionFailure(error.code, error.message)) from None
-        return await self._command("set_mode", approval_mode=mode, **acknowledgement)
+        if type(acknowledge_unrestricted) is not bool:  # the frame's own constraint
+            raise SessionError(SessionFailure(
+                "invalid_request", "The full-access acknowledgement must be true or false."))
+        return await self._command(
+            "set_mode", approval_mode=mode, acknowledge_unrestricted=acknowledge_unrestricted)
 
     async def set_title(self, title: str) -> CommandResult:
         """Request a change to the native session's title."""
@@ -343,8 +338,6 @@ class AssistantSession:
         command_id = uuid4().hex
         try:
             frame = encode_command(kind, command_id, **data)
-            if kind == "set_mode":
-                check_permission_modes(data["approval_mode"], self._features)
         except WireError as error:
             raise SessionError(SessionFailure(error.code, error.message)) from None
         return self._require_result(await self._submit(command_id, frame))
@@ -398,8 +391,7 @@ class AssistantSession:
             raise
 
     async def _apply_policy(self, data: dict) -> None:
-        from ._approval_policy import decision
-        choice = decision(self._policy, data)
+        choice = offered_decision(data)
         try:
             if choice is not None:
                 result = await self._command("approval_reply", request_id=data["request_id"], decision=choice)

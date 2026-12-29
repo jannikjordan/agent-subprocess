@@ -5,7 +5,7 @@ from ._auth import (
     AuthFinished, AuthMethod, AuthOutcome, AuthResult, AuthSession, AuthStarted,
     AuthGuiStarted, AuthState, AuthTerminalStarted,
 )
-from . import _core
+from ._transport import locate
 from ._client import Client, Session
 from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
@@ -38,6 +38,7 @@ from ._models import (
     RunUsage,
     SessionMode,
     SessionRequest,
+    SubAgents,
     TaskReport,
     UsageStatus,
     AuthSource,
@@ -62,6 +63,8 @@ from ._session_events import (
     TitleChanged,
     ToolCall,
     TurnFinished,
+    AgentUpdate,
+    AgentsFinished,
     TurnStarted,
     UsageUpdate,
 )
@@ -127,13 +130,16 @@ __all__ = [
     "SessionFinished",
     "SessionNotice",
     "SessionRequest",
+    "SubAgents",
     "SessionResult",
     "SessionState",
     "TitleChanged",
     "ToolCall",
     "TurnFinished",
+    "AgentUpdate",
+    "AgentsFinished",
     "TurnStarted",
     "UsageUpdate",
 ]
 
-_core_path = _core.core_path
+_core_path = locate.core_path

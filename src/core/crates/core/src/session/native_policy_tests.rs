@@ -93,6 +93,8 @@ async fn stalled(provider: Provider) {
     }
     let request = OpenSession {
         child_requests: crate::session::authority::ChildRequests::AsBefore,
+        provider_turns: false,
+        sub_agents: Default::default(),
         app_tools: None,
         cwd: cwd.to_str().unwrap().into(),
         executable: Some(vec![
@@ -100,6 +102,7 @@ async fn stalled(provider: Provider) {
             scenario.to_str().unwrap().into(),
         ]),
         mode: "ask".into(),
+        family: None,
         selection: ModelSelection {
             model: Some(
                 if provider == Provider::Claude {
@@ -120,6 +123,7 @@ async fn stalled(provider: Provider) {
         turn: None,
         approval_timeout: None,
         approval_policy: Some("auto_deny".into()),
+        policy_decision: false,
         idle: None,
     };
     let id = RunIdentity {
@@ -135,7 +139,7 @@ async fn stalled(provider: Provider) {
     let started = Instant::now();
     let driver = crate::system::claims::TEST_NAMESPACE.scope(
         home.clone(),
-        run_open(id, Ok(request), &writer, frames, close, &stop, started),
+        run_open(id, Ok(request), &writer, frames, close, &stop, started, one_turn::Mode::Chat),
     );
     let publication_lock = Mutex::new(None);
     let caller = async {

@@ -33,19 +33,20 @@ harness's own regressions: "never_publish", "absorb_cancel" or
 import asyncio
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import threading
 import time
+import uuid
 import traceback
 from pathlib import Path
-from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from _run_fixture_rules import fixture_preflight
-from _scenarios import wait_for_path, with_run_id, write_scenario
-from agent_subprocess import Client, Session, _core, _client
+from _binaries import copy_binary
+from _scenarios import allowing, wait_for_path, with_run_id, write_scenario
+from agent_subprocess import Client, Session, _client
+from agent_subprocess._transport import launch as _launch, locate as _locate, core_process as _process, spawn as _spawn
 
 CORE_OBSERVATIONS = "core.observations.jsonl"
 # How long a cancel case waits for the file the core creates first.
@@ -74,7 +75,7 @@ async def _serve(commands, reports, spec: dict) -> None:
     # Held while a core is spawned and while cores are killed, so a core is
     # always either not yet started or in `launched` with its `Popen`.
     guard = threading.Lock()
-    launched: list[_core._CoreProcess] = []
+    launched: list[_process._CoreProcess] = []
 
     def kill_launched(exit_code: int | None = None) -> None:
         with guard:
@@ -94,7 +95,7 @@ async def _serve(commands, reports, spec: dict) -> None:
             else:
                 loop.call_soon_threadsafe(stop.set)
 
-    spawn = _core._spawn_core
+    spawn = _spawn._spawn_core
 
     def held_spawn(core):
         # The owner publishes the core only after this returns, so nothing
@@ -118,7 +119,7 @@ async def _serve(commands, reports, spec: dict) -> None:
         _reap(process)
         raise RuntimeError(f"the test did not hold core {popen.pid}")
 
-    class Launched(_core._CoreProcess):
+    class Launched(_process._CoreProcess):
         def start(self):
             self.spawned = None
             with guard:
@@ -133,8 +134,8 @@ async def _serve(commands, reports, spec: dict) -> None:
                 if not loop.is_closed():
                     loop.call_soon_threadsafe(launch_released.set)
 
-    _core._spawn_core = held_spawn
-    _core._CoreProcess = Launched
+    _process._spawn_core = held_spawn
+    _launch._CoreProcess = Launched
     if spec["fault"] == "never_publish":
         Session._publish = lambda session, finished: None
     elif spec["fault"] == "slow_reap":
@@ -166,7 +167,7 @@ async def _serve(commands, reports, spec: dict) -> None:
 # process handle `Popen` keeps, which no reap invalidates.
 
 
-def _kill(process: "_core._CoreProcess") -> None:
+def _kill(process: "_process._CoreProcess") -> None:
     """Kill a launched core unless it was reaped, without reaping it."""
     popen = process.spawned
     if popen is None:
@@ -183,7 +184,7 @@ def _kill(process: "_core._CoreProcess") -> None:
             pass  # the test confirms the core's exit by identity
 
 
-def _reap(process: "_core._CoreProcess") -> None:
+def _reap(process: "_process._CoreProcess") -> None:
     """Reap a core that was never published, under its owner's lock and without blocking in it."""
     while True:
         with process._lock:
@@ -235,18 +236,26 @@ def _answer(answers: queue.Queue, pid: int, bound: float | None) -> str | None:
 async def _case(spec: dict):
     binary = Path(spec["core"])
     # Staging the executable is fixture setup, outside the operation budget.
-    shutil.copy2(spec["fake_core"], binary)
-    os.environ[_core.CORE_PATH_VARIABLE] = spec["core"]
+    copy_binary(spec["fake_core"], binary)
+    os.environ[_locate.CORE_PATH_VARIABLE] = spec["core"]
     request = spec["request"]
     executable = str(Path(spec["root"]) / f"missing-{request.provider}")
     client = Client(executables={request.provider: executable})
-    # Fake-core cases test the SDK wire contract independently of live evidence.
-    with patch.object(_client, "preflight", partial(fixture_preflight, fake_core=True)):
+    # The core is asked before the session exists, so the scenario and the run's
+    # ID are fixed before the start.
+    run_id = uuid.uuid4().hex
+    scenario = spec["scenario"]
+    # A case about the check scripts the core's answer itself.
+    if not any(step.get("emit", {}).get("type") == "checked" for step in scenario["steps"]):
+        scenario = allowing(scenario, run_id)
+    scenario = with_run_id(scenario, run_id)
+    write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
+    with patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=run_id)):
+        if spec["fault"] == "absorb_cancel":
+            # `start` returns only once the core answered, which a held launch
+            # delays; the fault has the task from the beginning, as it must.
+            await _absorb_cancel(asyncio.ensure_future(client.start(request).__aenter__()))
         async with client.start(request) as session:
-            # The core starts once the loop runs the session's task, so the
-            # scenario can still take the run ID the SDK just chose.
-            scenario = with_run_id(spec["scenario"], session.run_id)
-            write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
             events = await _consume(session, spec)
     result = await session.wait()
     if events[-1].result is not result:
@@ -254,15 +263,19 @@ async def _case(spec: dict):
     return session.run_id, events, result
 
 
+async def _absorb_cancel(starting: asyncio.Task) -> None:
+    """The regression: a case that never lets go of a cancellation, its run started."""
+    while True:
+        try:
+            await asyncio.shield(starting)
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            pass
+
+
 async def _consume(session, spec: dict) -> list:
     """Cancel and read the stream as the case's control says; return every event."""
     control = spec["control"]
-    if spec["fault"] == "absorb_cancel":
-        while True:  # the regression: a task that never lets go of a cancellation
-            try:
-                await asyncio.sleep(3600)
-            except asyncio.CancelledError:
-                pass
     if "cancel" in control:
         after = control["cancel"].get("after_file")
         if after is not None and not await wait_for_path(Path(spec["root"]) / after, CANCEL_FILE_BOUND):

@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the v0.18.0 platform wheel or follow the
+Install the v0.19.0 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 
@@ -35,6 +35,16 @@ The fake records your decision without applying the patch.
 The console declines questions, permission grants and incomplete previews.
 It reads provider events while waiting for input.
 On Ctrl-C the async context settles the session and the core declines pending approvals before ending the provider process.
+
+## Sub-agents
+
+The chat asks to see sub-agents (`sub_agents=SubAgents()`).
+
+- Each agent gets its own panel: a line when its task starts, then its state and report.
+- Its text never joins the answer.
+- `[Agents] finished` follows once every agent of the turn has ended.
+
+See [watching sub-agents](../../../reference/chat-events.md#watching-sub-agents).
 
 ## Resume
 

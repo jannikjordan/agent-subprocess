@@ -1,0 +1,248 @@
+//! One run, from the checked frame to the provider's verdict: check the
+//! request, prepare its launch, admit the CLI and account, settle the usage
+//! guard, and only then send the prompt.
+
+use crate::base::failure::{Failure, Result};
+use crate::providers::{
+    EventKind, FileOperand, Launch, Provider, RunLaunch, Session, claude_launch, claude_session, codex_app_server,
+    config_path, run_launch,
+};
+use crate::rules::evidence::RunOptIn;
+use crate::run::image_input::{self, validator};
+use crate::system::platform::TemporaryDirectory;
+use crate::system::process::{InputGate, Invocation, RecordMode, check_deadline};
+use crate::wire::protocol::RunEvent;
+use std::path::Path;
+
+use super::admission::{Cleared, ImageRoute, Settled, Usage, admit, reads_own_usage, usage_guard};
+use super::held::{send_generation, send_images, send_own_usage};
+use super::record::{RunState, SchemaRun};
+use super::request::{self, Checked, OptIn};
+use super::outcome::{FailureOrder, settle_provider, usable_run_answer};
+use super::{Run, probe_directory};
+#[cfg(test)]
+use super::TEST_RUN_DELAY;
+
+/// The launch of a run and everything it carries to the prompt.
+pub(super) struct Prepared<'a> {
+    pub(super) session: Session<'a>,
+    pub(super) image_route: Option<ImageRoute>,
+    media: Option<Vec<validator::Media>>,
+    /// Template images go to Codex without their ancillary chunks.
+    templates: Option<Vec<image_input::Image>>,
+    /// The private folder the probes and Codex image turns run in.
+    pub(super) probe: TemporaryDirectory,
+    pub(super) launch: Launch,
+    pub(super) schema_operand: Option<FileOperand>,
+    /// Where `codex exec` takes the ID of a short name.
+    pub(super) model_operand: Option<FileOperand>,
+}
+
+pub(super) async fn execute(
+    run: Run<'_>,
+    state: &mut RunState<'_>,
+    image_route: Option<ImageRoute>,
+) -> Result<()> {
+    let Run { request, stop, deadline, .. } = run;
+    // A late frame times out before anything else is checked, so it never
+    // reports a settings or path error.
+    check_deadline(deadline)?;
+    #[cfg(test)]
+    if let Ok(delay) = TEST_RUN_DELAY.try_with(|delay| *delay) {
+        // Exercise the real run deadline without depending on a child process clock.
+        return crate::system::process::before_stop(tokio::time::sleep(delay), stop, deadline)
+            .await
+            .map_err(Into::into);
+    }
+    let mut checked = request::check(request)?;
+    if let Some(config) = &request.app_tools {
+        // Keep the control-stream driver off the legacy run futures' stack.
+        return Box::pin(claude_session::app_tools::run(
+            request, config, checked.cwd(),
+            (&mut state.decoder, &mut state.auth_source, &mut state.private_file),
+            state.writer, stop, deadline,
+        )).await;
+    }
+    let mut prepared = prepare(run, &mut checked, image_route, state).await?;
+    let admitted = admit(run, &checked, &prepared, state).await?;
+    let cleared = admitted.clear(run, &checked, &mut prepared, state).await?;
+    Box::pin(exchange(run, &checked, &prepared, cleared, state)).await
+}
+
+/// Select the launch, validate the images and set up the opt-in of the run.
+async fn prepare<'a>(
+    run: Run<'a>,
+    checked: &mut Checked<'a>,
+    image_route: Option<ImageRoute>,
+    state: &mut RunState<'_>,
+) -> Result<Prepared<'a>> {
+    let Run { request, stop, deadline, cleanup } = run;
+    let selection = match checked.selection() {
+        Some(selection) => selection,
+        None => match RunLaunch::select(request, false)? {
+            RunLaunch::Restricted(permission, session) => (permission, session),
+            RunLaunch::Configured => return Err(Failure::invalid_frame().into()),
+        },
+    };
+    let (_, session) = selection;
+    // A route without a usage check is refused before any image or launch work.
+    usage_guard(request)?;
+    let generation = checked.generation().is_some();
+    let media = if image_route.is_some() {
+        Some(validator::validate(&request.images, generation, checked.cwd(), stop, deadline, cleanup).await?)
+    } else {
+        None
+    };
+    let templates = (generation && media.is_some()).then(|| validator::without_ancillary(&request.images));
+    let probe = probe_directory(request.provider)?;
+    let settings = checked.settings();
+    let mut launch = if generation {
+        codex_app_server::image_generation::launch(config_path(probe.path())?, image_route.is_some())
+    } else if image_route.is_some() {
+        image_launch(request.provider, settings.model, settings.effort, probe.path())?
+    } else if reads_own_usage(request) {
+        claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
+    } else {
+        run_launch(settings, checked.cwd(), selection)?
+    };
+    if let Some(max_turns) = request.max_turns {
+        crate::rules::turn_limit::add_to_launch(&mut launch, max_turns);
+    }
+    if request.native_web_search {
+        launch.enable_claude_web_search(selection.0);
+        state.decoder.require_web_search();
+    }
+    let schema_operand = match checked.take_opt_in() {
+        Some(OptIn::Schema(schema)) => {
+            state.schema = Some(SchemaRun::new(schema));
+            state.decoder.enable_output_schema();
+            Some(launch.add_output_schema(request.provider))
+        }
+        Some(OptIn::Reports(spec)) => {
+            launch.add_reports(request.provider, &spec);
+            state.decoder.enable_reports(spec);
+            None
+        }
+        Some(OptIn::AnswerDeltas) => {
+            launch.add_opt_in_option(request.provider, RunOptIn::AnswerDeltas);
+            None
+        }
+        None => None,
+    };
+    // Image turns resolve the name from the catalog they read themselves.
+    let model_operand = (request.model_family.is_some() && !generation && image_route.is_none())
+        .then(|| launch.add_model_operand());
+    Ok(Prepared { session, image_route, media, templates, probe, launch, schema_operand, model_operand })
+}
+
+/// Send the prompt the way the run holds it, and judge how the CLI ended.
+async fn exchange(
+    run: Run<'_>,
+    checked: &Checked<'_>,
+    prepared: &Prepared<'_>,
+    cleared: Cleared,
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let (plan, usage) = cleared.into_parts();
+    let settled = match usage {
+        Usage::Claude(policy) => {
+            return Box::pin(send_own_usage(run, *policy, checked.cwd(), state)).await;
+        }
+        Usage::Open(settled) => settled,
+    };
+    let probe = prepared.probe.path();
+    match (checked.generation(), prepared.media.as_deref()) {
+        (Some(destination), media) => {
+            let held = codex_app_server::image_generation::held_turn(
+                plan.ok_or_else(image_input::unsupported)?,
+                (checked.settings().model, checked.settings().effort), &run.request.prompt, config_path(probe)?,
+                destination, prepared.templates.as_deref().zip(media),
+            ).naming(run.request.model_family.as_deref());
+            Box::pin(send_generation(run, held, probe, settled, state)).await
+        }
+        (None, Some(media)) => {
+            let turn = (plan, checked.settings(), media);
+            Box::pin(send_images(run, turn, (checked.cwd(), probe), settled, state)).await
+        }
+        (None, None) => send_plain(run, checked.cwd(), settled, state).await,
+    }
+}
+
+/// The prompt is the CLI's whole input.
+async fn send_plain(
+    run: Run<'_>,
+    cwd: &Path,
+    settled: Settled,
+    state: &mut RunState<'_>,
+) -> Result<()> {
+    let Run { request, stop, deadline, .. } = run;
+    let writer = state.writer;
+    let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
+    let (command, gate, readings) = settled.into_parts();
+    // The readings must still hold when the process starts.
+    let gate = gate.map(|gate| Box::new(gate) as InputGate);
+    let invocation = Invocation {
+        argv: &command,
+        cwd,
+        input: request.prompt.as_bytes().to_vec(),
+        interactive: false,
+        records: if request.native_web_search { RecordMode::StrictJson } else { RecordMode::Json },
+        label: hook_label!("run"),
+    };
+    let mut on_record = |record: &[u8]| {
+        if state.schema.is_some() {
+            state.record_schema(record, stop, deadline)
+        } else {
+            state.record(record)
+        }
+    };
+    let exit = crate::system::process::run_child_gated(
+        invocation, &mut on_record, stop, deadline, Some(&mut started), gate,
+    ).await;
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    let exit = exit?;
+    let decoder = &state.decoder;
+    if let Some(schema) = &mut state.schema {
+        state.structured_output = Some(
+            schema
+                .settle(request.provider, decoder, exit, stop, deadline)
+                .await?,
+        );
+        return Ok(());
+    }
+    // A terminal result decoded within the budget stands, however the
+    // drain ended on legacy routes. A monitored run needs complete output
+    // because a later record can still report a forbidden tool.
+    if let Some(failure) = exit.incomplete()
+        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
+    {
+        return Err(failure.into());
+    }
+    if decoder.turn_cutoff {
+        return Err(if exit.code == 1 {
+            Failure::new("limit_turns", "Claude reached the requested turn limit.")
+        } else {
+            Failure::protocol("Claude reported a turn cutoff with an unexpected exit status.")
+        }.into());
+    }
+    settle_provider(
+        decoder,
+        &exit,
+        None,
+        usable_run_answer(decoder),
+        FailureOrder::Plain,
+    )?;
+    Ok(())
+}
+
+pub(super) fn image_launch(
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+    private: &Path,
+) -> std::result::Result<Launch, Failure> {
+    Ok(match provider {
+        Provider::Claude => claude_session::images::launch(model, effort),
+        Provider::Codex => codex_app_server::images::launch(config_path(private)?),
+    })
+}

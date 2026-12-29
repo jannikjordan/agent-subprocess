@@ -8,7 +8,7 @@ Public exceptions can be pickled and copied. As with every Python exception, `__
 
 Rows with a slash show `code` / `reason`.
 
-Schema, report and explicit delta preflight can raise `RunSettingError` before a run starts.
+The core's check of a run can raise `RunSettingError` before a run starts. See [who decides a run](run-lifecycle.md#who-decides-a-run).
 
 ## Run
 
@@ -32,7 +32,7 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `session_not_found` | Resume store missing or native session ID unknown | Offer a fresh session, keeping the app transcript |
-| `session_busy` | Another library writer holds the claim, or native Codex holds the thread lock | Close the other writer before resuming |
+| `session_busy` | Another library writer holds the claim, or native Codex holds the thread lock | Close the other writer, then retry |
 | `turn_active` | Interactive turn running | Wait for the turn to finish before sending or switching modes |
 | `session_closing` | Session draining; commands refused | Wait for the terminal result |
 | `unsupported_operation` | No official provider path for the interactive command | Check [chat and approval rules](chat-events.md) |
@@ -115,7 +115,7 @@ Schema, report and explicit delta preflight can raise `RunSettingError` before a
 | `usage_unavailable` | Requested quota reading missing or unverified | Inspect the [missing reading policy](usage-guard.md#unavailable-readings) |
 | `usage_probe_failed` | Quota probe failed or could not settle without a specific diagnosis | Check provider status before retrying |
 
-For run resume, `session_not_found` and `session_busy` apply only when resuming. Interactive sessions can also report `session_busy`. The SDK reserves `consumer_stalled` for itself; the core never sends it.
+For run resume, `session_not_found` applies only when resuming. `session_busy` can also end interactive sessions and `user_cli` runs without images or `max_used_percent`. The SDK reserves `consumer_stalled` for itself; the core never sends it.
 
 `auth_check_failed` for a missing Codex home on a fresh operation, including ephemeral configured runs: check `CODEX_HOME`. Run `codex login` in the same environment.
 

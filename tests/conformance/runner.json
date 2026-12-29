@@ -38,5 +38,9 @@
   "event_window_bytes": 34603008,
   "receipt_bytes": 2048,
   "receipt_frames": 16385,
-  "title_permits": 256
+  "title_permits": 256,
+  "buffered_events": 128,
+  "buffered_usage_events": 128,
+  "watchdog_seconds": 30,
+  "session_handshake_seconds": 120
 }

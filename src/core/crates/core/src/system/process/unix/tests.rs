@@ -497,3 +497,14 @@ fn an_exited_leader_hidden_from_the_scan_confirms_an_empty_group() {
     assert!(!super::only_leader_left(&scan(), 100));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_slot_the_panic_hook_claimed_is_neither_reserved_nor_freed() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    let slot = AtomicI32::new(42);
+    assert_eq!(super::claim(&slot), Some(42));
+    assert!(!super::vacate(&slot, 42), "the leader must stay unreaped");
+    let reserved = slot.compare_exchange(0, super::RESERVED, Ordering::SeqCst, Ordering::SeqCst);
+    assert_eq!(reserved, Err(super::CLAIMED));
+}

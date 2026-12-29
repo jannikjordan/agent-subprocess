@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/status.schema.json",
+  "title": "status",
+  "description": "Core to SDK, the answer to a feature_status frame: every feature of the question in the order an application shows it. refusal is set, and features empty, for native tools no request can name.",
+  "type": "object",
+  "x-unique": true,
+  "required": ["type", "id", "refusal", "features"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "status", "x-check": "is_str"},
+    "id": {"x-check": "is_str", "$ref": "common.schema.json#/$defs/run_id"},
+    "refusal": {
+      "type": ["object", "null"],
+      "x-unique": true,
+      "required": ["raise_as", "code", "message", "reason", "tool", "remedy"],
+      "additionalProperties": false,
+      "properties": {
+        "raise_as": {"const": "setting"},
+        "code": {"$ref": "common.schema.json#/$defs/run_error_code"},
+        "message": {"type": "string"},
+        "reason": {"type": ["string", "null"]},
+        "tool": {"type": ["string", "null"]},
+        "remedy": {"type": ["string", "null"]}
+      }
+    },
+    "features": {
+      "type": "array",
+      "x-unique-items": true,
+      "items": {"$ref": "#/$defs/row"}
+    }
+  },
+  "$defs": {
+    "row": {
+        "type": "object",
+        "required": ["name", "available", "code", "message", "minimum_version", "deferred_checks", "reason", "remedy", "live_verified", "eligible_native_tools"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "x-names": ["gui_sign_in", "app_tools"]},
+          "available": {"type": "boolean"},
+          "code": {"type": ["string", "null"]},
+          "message": {"type": ["string", "null"]},
+          "minimum_version": {"type": ["string", "null"]},
+          "reason": {"type": ["string", "null"]},
+          "remedy": {"type": ["string", "null"]},
+          "live_verified": {"type": ["boolean", "null"]},
+          "deferred_checks": {"type": "array", "items": {"type": "string"}},
+          "eligible_native_tools": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+    "status_answers": {
+      "description": "The default answers of one inventory entry, asked for with status_answers in list_providers: every feature_status question without selected features or native tools. answers holds each row once; queries lists each question by its key [operation, permissions, session, resume, approval_mode], null where the question carries no such member, with the numbers of its rows in answers.",
+      "type": "object",
+      "required": ["queries", "answers"],
+      "additionalProperties": false,
+      "properties": {
+        "queries": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "description": "[operation, permissions, session, resume, approval_mode]",
+                "type": "array",
+                "minItems": 5,
+                "maxItems": 5,
+                "prefixItems": [
+                  {"enum": ["run", "interactive", "auth", null]},
+                  {"enum": ["prompt_only", "workspace_read", "user_cli", "app_tools", null]},
+                  {"enum": ["ephemeral", "persistent", null]},
+                  {"enum": [true, false, null]},
+                  {"anyOf": [{"$ref": "common.schema.json#/$defs/approval_mode"}, {"type": "null"}]}
+                ]
+              },
+              {
+                "description": "Indexes into answers. A schema cannot bound them by its length, so a reader checks that each is below it.",
+                "type": "array",
+                "maxItems": 128,
+                "items": {"type": "integer", "minimum": 0}
+              }
+            ],
+            "items": false
+          }
+        },
+        "answers": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/row"}}
+      }
+    }
+  }
+}

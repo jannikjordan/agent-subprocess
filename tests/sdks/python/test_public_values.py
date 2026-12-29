@@ -5,7 +5,8 @@ which a pickle stores. public_values.json holds one pickle per public value
 class as release 0.17.0 wrote it; exceptions are in test_public_pickle.py.
 
 A new public class needs an entry: run this file with --add. It never replaces
-a recorded one.
+a recorded one. A class that gained fields keeps its recorded pickle: its entry
+lists them under "added" and takes the new "repr" and "hidden".
 """
 
 import base64
@@ -20,6 +21,11 @@ from pathlib import Path
 import agent_subprocess
 
 RECORDED = Path(__file__).with_name("public_values.json")
+
+
+# Classes whose fields changed since 0.17.0: the recorded repr is what that
+# release's pickle loads as now, which is not what a current value shows.
+CHANGED = {"ModelInfo"}
 
 
 def public_classes() -> dict[str, type]:
@@ -57,6 +63,20 @@ def state(value) -> dict:
     return {"repr": repr(value), "hidden": hidden}
 
 
+# What an older pickle meant where that is not today's default.
+RESTORED = {"SessionRequest": {"model_literal": True}}
+
+
+def older(cls: type, added: list[str]):
+    """The sample as a release without the `added` fields loads here: with their defaults."""
+    value = sample(cls)
+    for field in dataclasses.fields(cls):
+        if field.name in added:
+            restored = RESTORED.get(cls.__name__, {}).get(field.name, field.default)
+            object.__setattr__(value, field.name, restored)
+    return value
+
+
 def describe(cls: type) -> dict:
     entry = placement(cls)
     if is_value(cls):
@@ -87,7 +107,11 @@ class PublicValueTest(unittest.TestCase):
                 with self.subTest(name=name, payload=number):
                     restored = pickle.loads(payload)
                     self.assertIs(type(restored), cls)
-                    self.assertEqual(state(restored), expected)
+                    added = self.recorded[name].get("added")
+                    current = number and name in CHANGED
+                    stored = number == 0 and added
+                    loaded = older(cls, added) if stored else sample(cls) if current else None
+                    self.assertEqual(state(restored), expected if loaded is None else state(loaded))
 
 
 def add_missing() -> None:

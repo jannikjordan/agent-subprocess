@@ -21,12 +21,14 @@ Check which features have live evidence for each provider and OS.
 | [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | ⚠️ | ⚠️ | Untested | Untested | Untested | Untested |
 | [Model catalog inventory](discovery-and-versions.md#model-catalog) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Codex family selectors in configured runs](discovery-and-versions.md#model-catalog) | ❌ | ✅ | ❌ | ✅ | ❌ | ✅ |
-| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | ❌ | Untested | ❌ | Untested | ❌ | Untested |
+| [Codex family selectors in chats](discovery-and-versions.md#model-catalog) | ❌ | Untested | ❌ | Untested | ❌ | Untested |
 | [One-shot runs with live events](#provider-compatibility) [2] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | ⚠️ | ⚠️ | ❌ | ❌ | ❌ | ❌ |
 | [Persistent interactive chat](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Run resume by session ID](codex.md#codex) [3] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Interactive resume by session ID](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Turns the CLI starts by itself](chat-events.md#turns-claude-starts-by-itself) (Codex starts none), fake-CLI coverage | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Ephemeral interactive chat](chat-sessions.md#interactive-compatibility) [4] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Clean run answer deltas (`answer_deltas=True`)](results-and-events.md#provider-delta-support) [5] | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Configured ephemeral run and manual approvals](../guides/configured-runs.md) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |

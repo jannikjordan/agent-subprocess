@@ -26,6 +26,8 @@ pub(super) enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
+    // The identity after a reset. Never merged; its turn bounds how many wait.
+    Identity,
     // At saturation one reserved slot carries the latest provider title.
     TitleUpdate,
     DrainEvent,

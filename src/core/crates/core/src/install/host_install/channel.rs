@@ -54,7 +54,7 @@ async fn effective(
             let json = match plist_json(list, stop, deadline).await {
                 Ok(json) => json,
                 Err(error) => {
-                    let unread = Failure::new("core_error", "The preferences could not be read.");
+                    let unread = Failure::preferences_unreadable();
                     let error = stage_failure(error, unread);
                     return match error.code {
                         "core_error" => Ok(None),

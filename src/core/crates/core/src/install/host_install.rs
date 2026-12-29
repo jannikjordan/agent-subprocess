@@ -2,6 +2,7 @@
 use crate::system::claims::LockedFile;
 use crate::base::failure::Failure;
 use crate::providers::Provider;
+use crate::rules::run_rules::table;
 use crate::{run::operation, system::process, wire::protocol};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,11 +45,11 @@ fn recipe(provider: Provider) -> Recipe {
     match provider {
         Provider::Claude => Recipe {
             source: if cfg!(windows) {
-                "https://claude.ai/install.cmd"
+                table::INSTALL_CLAUDE_WINDOWS
             } else {
-                "https://claude.ai/install.sh"
+                table::INSTALL_CLAUDE_UNIX
             },
-            setup: "https://code.claude.com/docs/en/setup",
+            setup: table::INSTALL_CLAUDE_SETUP,
             #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
             hosts: ["claude.ai", "downloads.claude.ai"],
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -60,11 +61,11 @@ fn recipe(provider: Provider) -> Recipe {
         },
         Provider::Codex => Recipe {
             source: if cfg!(windows) {
-                "https://chatgpt.com/codex/install.ps1"
+                table::INSTALL_CODEX_WINDOWS
             } else {
-                "https://chatgpt.com/codex/install.sh"
+                table::INSTALL_CODEX_UNIX
             },
-            setup: "https://developers.openai.com/codex/cli/",
+            setup: table::INSTALL_CODEX_SETUP,
             #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
             hosts: ["chatgpt.com", "releases.openai.com"],
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -181,6 +182,12 @@ fn prerequisite_reason(error: &Failure) -> &'static str {
     error.reason().unwrap_or("prerequisite_check_failed")
 }
 
+/// Refuse an install or update and name why.
+fn refusal(reason: &'static str) -> Failure {
+    Failure::new("installer_unavailable", "Use the official setup instructions.")
+        .with_reason(reason)
+}
+
 fn facts(provider: Provider, reason: Option<&str>) -> Value {
     let recipe = recipe(provider);
     json!({
@@ -211,11 +218,7 @@ pub(crate) async fn run(
             request.custom_executable,
             request.windows_install,
         ) {
-            return Err(Failure::new(
-                "installer_unavailable",
-                "Use the official setup instructions.",
-            )
-            .with_reason(reason));
+            return Err(refusal(reason));
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
@@ -232,17 +235,22 @@ pub(crate) async fn run(
         Ok(()) => result["outcome"] = json!("installed"),
         Err(error) => {
             report_error(&mut result, id.provider, &error);
-            if !matches!(
-                error.code,
-                "installer_unavailable" | "installer_selection_mismatch"
-            ) {
-                result.as_object_mut().unwrap().remove("destination");
-                result.as_object_mut().unwrap().remove("selected");
-                result.as_object_mut().unwrap().remove("remedy");
-            }
+            trim_failed(&mut result, error.code);
         }
     }
     result
+}
+
+/// Drop what the stages before a failure put on the result and its code does not carry.
+fn trim_failed(result: &mut Value, code: &str) {
+    if !matches!(
+        code,
+        "installer_unavailable" | "installer_selection_mismatch"
+    ) {
+        result.as_object_mut().unwrap().remove("destination");
+        result.as_object_mut().unwrap().remove("selected");
+        result.as_object_mut().unwrap().remove("remedy");
+    }
 }
 
 /// The outcome of an operation that can launch a vendor command. A possibly

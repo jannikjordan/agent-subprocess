@@ -38,8 +38,7 @@ Without provider and system evidence, the run returns `limit_unsupported` before
 - Login failure, invalid routing, timeout, and cancellation stop the run.
 - A guard on an excluded route raises `RunSettingError` with `limit_unsupported` at
   entry.
-- An older core without the hello bit returns the same code as a terminal result before
-  receiving request data.
+- An older core returns `core_error` as a terminal result and receives no request data.
 - The guard cannot be combined with image input.
 
 What a Codex reading proves:

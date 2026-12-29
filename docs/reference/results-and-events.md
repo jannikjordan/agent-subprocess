@@ -31,7 +31,7 @@ Set at most one of `output_schema`, `reports` and `answer_deltas=True` in a run.
 | --- | --- |
 | `False` | Default streaming, omitted on the wire |
 | `True` | Requires `answer_deltas` in the core hello |
-| Eligible `True` with older core | `core_error` before the SDK writes any request |
+| Older core | `core_error` before the SDK writes any request |
 
 Claude continues native `answer_delta` events by default, including schema or report runs when available. Codex retains snapshots. The hello bit declares wire vocabulary; live support requires qualification.
 
@@ -80,7 +80,7 @@ To stream Codex text, use a [configured run](../guides/configured-runs.md) with
 - `RunResult.auth_source`, `SessionResult.auth_source` and `ProviderInfo.auth_source`
   have type `AuthSource | None`.
 - `AuthSource` is the literal union of `"subscription"` and `"api_key"`.
-- Older cores and routes without verified evidence yield `None`.
+- Routes without verified evidence yield `None`.
 - See [authentication source](sign-in-status.md#authentication-source) for the
   admission rules.
 

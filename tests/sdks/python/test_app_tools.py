@@ -1,5 +1,6 @@
 """App tool request and typed inventory wire checks."""
 
+import asyncio
 from dataclasses import fields, replace
 import json
 import os
@@ -11,16 +12,22 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import real_core
-from _repository import REPOSITORY
+from _asking import preflight
+from _asking import tell
+from test_operation_discovery import entry
+from _refused import refused_run
+from _repository import host_os, REPOSITORY, CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
-    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
+    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
-from agent_subprocess._core import CORE_PATH_VARIABLE, SessionOperation
-from agent_subprocess._session_wire import encode_open_session
-from agent_subprocess._run_rules import host_os, preflight
-from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from agent_subprocess._transport.locate import CORE_PATH_VARIABLE
+from agent_subprocess._operations.requests import SessionOperation
+from agent_subprocess._codec.session import encode_open_session
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.run_request import prepare_run
 
 
 class AppToolsTest(unittest.TestCase):
@@ -77,7 +84,7 @@ class AppToolsTest(unittest.TestCase):
         inbound = InboundFrames("run", "claude", opt_ins)
         with self.assertRaises(WireError) as caught:
             self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
-        self.assertEqual(caught.exception.code, "unsupported_setting")
+        self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_system_prompt_request_and_hello_check(self):
         request = replace(self.request, system_prompt="Synthetic house rules")
@@ -90,8 +97,7 @@ class AppToolsTest(unittest.TestCase):
         inbound = InboundFrames("run", "claude", opt_ins)
         with self.assertRaises(WireError) as caught:
             self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
-        self.assertEqual(caught.exception.code, "unsupported_setting")
-        self.assertIn("app_tools_system_prompt", caught.exception.message)
+        self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
 
     def test_system_prompt_limits(self):
         preflight(replace(self.request, system_prompt="\u00e4" * 8192))
@@ -147,12 +153,14 @@ class AppToolsTest(unittest.TestCase):
 
     def test_refuses_app_tools_with_max_turns_before_encoding(self):
         request = replace(self.request, max_turns=1)
-        with self.assertRaises(RunSettingError) as preflight_error:
-            preflight(request)
-        self.assertEqual(preflight_error.exception.code, "limit_unsupported")
-        with self.assertRaises(WireError) as wire_error:
-            prepare_run("run", request, None)
-        self.assertEqual(wire_error.exception.code, "limit_unsupported")
+        # `refused_run` also proves that no frame of the run was encoded.
+        async def enter():
+            async with Client(executables=executables).start(request):
+                self.fail("a refused run yielded a handle")
+
+        with refused_run(self) as executables, self.assertRaises(RunSettingError) as refused:
+            asyncio.run(enter())
+        self.assertEqual(refused.exception.code, "limit_unsupported")
 
     def test_older_core_refuses_before_sending_app_config(self):
         _, opt_ins = prepare_run("run", self.request, None)
@@ -163,8 +171,7 @@ class AppToolsTest(unittest.TestCase):
     def test_typed_tool_inventory_and_events(self):
         provider = "claude"
         inbound = InboundFrames("run", provider, frozenset({"app_tools"}))
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["app_tools", "tool_inventory"])
-        inbound.select_tool_inventory()
+        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
         raw = {"native_tools": None, "mcp_servers": [
             {"name": "app", "status": "connected", "source": "dynamic", "tools": ["ping"]},
         ]}
@@ -183,78 +190,68 @@ class AppToolsTest(unittest.TestCase):
         self.assertEqual(finished.result.tool_inventory.native_tools, ())
         self.assertIsNone(finished.result.auth_source)
 
-    def test_rejects_unsolicited_terminal_inventory(self):
-        inbound = InboundFrames("run", "claude")
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["tool_inventory"])
-        with self.assertRaises(WireError):
-            self.send(inbound, type="finished", result={
-                "run_id": "run", "provider": "claude", "status": "succeeded", "text": "Ready.",
-                "error": None, "tool_inventory": {"native_tools": [], "mcp_servers": []},
-            })
-
     def test_app_tools_error_codes_match_app_specific_reasons(self):
-        for reason, correct, wrong in (
-            ("managed_mcp_conflict", "unsupported_setting", "provider_error"),
-            ("app_server_lost", "provider_error", "unsupported_setting"),
+        for reason, code in (
+            ("managed_mcp_conflict", "unsupported_setting"),
+            ("app_server_lost", "provider_error"),
         ):
-            for code in (correct, wrong):
-                with self.subTest(reason=reason, code=code):
-                    inbound = InboundFrames("run", "claude", frozenset({"app_tools"}))
-                    self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["app_tools"])
-                    result = {"run_id": "run", "provider": "claude", "status": "failed", "text": None,
-                              "error": {"code": code, "reason": reason, "message": "Synthetic."}}
-                    if code == correct:
-                        self.assertEqual(self.send(inbound, type="finished", result=result).result.error.code, code)
-                    else:
-                        with self.assertRaises(WireError):
-                            self.send(inbound, type="finished", result=result)
+            with self.subTest(reason=reason, code=code):
+                inbound = InboundFrames("run", "claude", frozenset({"app_tools"}))
+                self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
+                result = {"run_id": "run", "provider": "claude", "status": "failed", "text": None,
+                          "error": {"code": code, "reason": reason, "message": "Synthetic."}}
+                self.assertEqual(self.send(inbound, type="finished", result=result).result.error.code, code)
 
     def test_missing_inventory_stays_unavailable(self):
         inbound = InboundFrames("run", "codex")
-        self.send(inbound, type="hello", protocol=1, core_version="0.11.0")
+        self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=CURRENT)
         finished = self.send(inbound, type="finished", result={
             "run_id": "run", "provider": "codex", "status": "succeeded", "text": "Ready.", "error": None,
         })
         self.assertIsNone(finished.result.tool_inventory)
 
     def test_discovery_uses_selected_candidate_facts(self):
-        info = ProviderInfo("claude")
-        object.__setattr__(info, "_hello_features", ("app_tools",))
-        object.__setattr__(info, "_feature_checks", (("run", (("app_tools", ("Awaiting qualification.", None)),)),))
+        info = entry("claude", bits=("app_tools",))
+        checks = info._inventory.facts["feature_checks"]
+        checks["run"]["app_tools"] = {"problem": "Awaiting qualification.", "minimum_version": None}
+        del checks["interactive"]
         status, = info.feature_status(operation="run", permissions="app_tools")
         self.assertFalse(status.available)
         self.assertEqual(status.reason, "unqualified_platform")
         self.assertEqual(status.eligible_native_tools, ())
 
     def test_a_selected_part_reports_its_own_facts(self):
-        info = ProviderInfo("claude")
         parts = ("app_tools_multi_server", "app_tools_system_prompt")
-        object.__setattr__(info, "_hello_features", ("app_tools", *parts))
-        profile = ("app_tools", (None, "2.1.353"))
+        info = entry("claude", bits=("app_tools", *parts))
+        checks = info._inventory.facts["feature_checks"]
+        del checks["interactive"]
+        checks["run"]["app_tools"] = {"problem": None, "minimum_version": "2.1.357"}
         for part in parts:
-            for facts, available in ((("Awaiting qualification.", None), False), ((None, "2.1.353"), True)):
+            for problem, minimum, available in (("Awaiting qualification.", None, False), (None, "2.1.357", True)):
                 with self.subTest(part=part, available=available):
-                    object.__setattr__(info, "_feature_checks", (("run", (profile, (part, facts))),))
+                    for other in parts:
+                        checks["run"].pop(other, None)
+                    checks["run"][part] = {"problem": problem, "minimum_version": minimum}
                     statuses = info.feature_status(operation="run", permissions="app_tools", selected=(part,))
                     self.assertEqual([(item.name, item.available) for item in statuses],
                                      [("app_tools", True), (part, available)])
             refused = next(item for item in info.feature_status(operation="run", selected=(part,)) if item.name == part)
             self.assertEqual((refused.available, refused.reason), (False, "unsupported_route"))
-        object.__setattr__(info, "_hello_features", ("app_tools",))
+        tell(info, ("app_tools",))
         _, worker = info.feature_status(operation="run", permissions="app_tools", selected=parts[:1])
         self.assertEqual((worker.available, worker.reason), (False, "worker"))
 
     def test_turn_usage_is_a_selected_part_of_sessions_only(self):
-        info = ProviderInfo("claude")
-        object.__setattr__(info, "_hello_features", (
+        info = entry("claude", bits=(
             "app_tools", "interactive", "interactive_ephemeral", "interactive_app_tools", "turn_usage",
         ))
-        profile = ("app_tools", (None, "2.1.353"))
+        checks = info._inventory.facts["feature_checks"]
+        for name in ("run", "interactive"):
+            checks[name]["app_tools"] = {"problem": None, "minimum_version": "2.1.357"}
         selectors = dict(permissions="app_tools", session="ephemeral", selected=("turn_usage",))
         for evidence, available in (((), False), (("turn_usage/app_tools/ephemeral/ask",), True)):
             with self.subTest(available=available):
-                facts = (profile, ("evidence", evidence))
-                object.__setattr__(info, "_feature_checks", (("interactive", facts), ("run", facts)))
+                checks["interactive"]["evidence"] = list(evidence)
                 statuses = info.feature_status(operation="interactive", **selectors)
                 self.assertEqual([(item.name, item.available, item.live_verified) for item in statuses],
                                  [("app_tools", True, True), ("turn_usage", available, available)])
@@ -276,58 +273,57 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(frame["app_tools"], {
             "command": str(request.app_tools.command), "args": ["", "--literal"], "allowed_tools": ["ping"],
         })
-        self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "app_tools"})
+        self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "model_literal", "app_tools"})
         self.assertNotIn("--literal", repr(request))
         old = object.__new__(SessionRequest)
-        old.__setstate__(request.__getstate__()[:-2])
+        old.__setstate__(request.__getstate__()[:-4])
         self.assertIsNone(old.app_tools)
         self.assertIsNone(old.system_prompt)
 
     async def test_preflight_refuses_incompatible_settings_before_the_core_starts(self):
-        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
-            for changes, code in (
-                ({"provider": "codex"}, "unsupported_setting"), ({"session": "persistent"}, "unsupported_setting"),
-                ({"workspace_trusted": True}, "unsupported_setting"), ({"trust_workspace": False}, "unsupported_setting"),
-                ({"approval_mode": "plan"}, "unsupported_setting"), ({"approval_policy": "auto_deny"}, "unsupported_setting"),
-                ({"approval_timeout_seconds": 1}, "unsupported_setting"), ({"acknowledge_unrestricted": True}, "unsupported_setting"),
-                ({"env_passthrough": ()}, "unsupported_setting"), ({"title": "Synthetic"}, "unsupported_setting"),
-                ({"resume_session_id": "00000000-0000-4000-8000-000000000001"}, "unsupported_setting"),
-                ({"native_tools": ["web_fetch"]}, "unsupported_setting"), ({"permissions": "user_cli"}, "unsupported_setting"),
-                ({"app_tools": replace(self.request.app_tools, native_tools=["Read"])}, "unsupported_setting"),
-                ({"app_tools": replace(self.request.app_tools, command="relative")}, "invalid_request"),
-                ({"app_tools": None}, "invalid_request"),
-                ({"system_prompt": ""}, "invalid_request"),
-                ({"system_prompt": "text", "permissions": "user_cli", "app_tools": None}, "unsupported_setting"),
-            ):
-                with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
-                    await Client().open_session(replace(self.request, **changes))
-                self.assertEqual(caught.exception.code, code)
+        for changes, code in (
+            ({"provider": "codex"}, "unsupported_setting"), ({"session": "persistent"}, "unsupported_setting"),
+            ({"workspace_trusted": True}, "unsupported_setting"), ({"trust_workspace": False}, "unsupported_setting"),
+            ({"approval_mode": "plan"}, "unsupported_setting"), ({"approval_policy": "auto_deny"}, "unsupported_setting"),
+            ({"approval_timeout_seconds": 1}, "unsupported_setting"), ({"acknowledge_unrestricted": True}, "unsupported_setting"),
+            ({"env_passthrough": ()}, "unsupported_setting"), ({"title": "Synthetic"}, "unsupported_setting"),
+            ({"resume_session_id": "00000000-0000-4000-8000-000000000001"}, "unsupported_setting"),
+            ({"native_tools": ["web_fetch"]}, "unsupported_setting"), ({"permissions": "user_cli"}, "unsupported_setting"),
+            ({"app_tools": replace(self.request.app_tools, native_tools=["Read"])}, "unsupported_setting"),
+            ({"app_tools": replace(self.request.app_tools, command="relative")}, "invalid_request"),
+            ({"app_tools": None}, "invalid_request"),
+            ({"system_prompt": ""}, "invalid_request"),
+            ({"system_prompt": "text", "permissions": "user_cli", "app_tools": None}, "unsupported_setting"),
+        ):
+            with self.subTest(changes=changes), refused_run(self) as executables, \
+                    self.assertRaises(RunSettingError) as caught:
+                await Client(executables=executables).open_session(replace(self.request, **changes))
+            self.assertEqual(caught.exception.code, code)
 
     def test_system_prompt_reaches_only_a_core_that_supports_it(self):
         request = replace(self.request, system_prompt="Synthetic house rules")
         self.assertNotIn("house rules", repr(request))
         self.assertEqual(json.loads(encode_open_session("s", request))["system_prompt"], "Synthetic house rules")
         self.assertNotIn("system_prompt", json.loads(encode_open_session("s", self.request)))
-        features = ["interactive", "interactive_ephemeral", "interactive_app_tools"]
+        features = [name for name in CURRENT if name != "app_tools_system_prompt"]
         hello = {"type": "hello", "protocol": 1, "core_version": "0.12.0", "features": features}
         operation = SessionOperation("s", request)
         with self.assertRaises(WireError) as caught:
             operation.inbound().accept(json.dumps(hello).encode())
-        self.assertEqual(caught.exception.code, "unsupported_setting")
-        self.assertIn("app_tools_system_prompt", caught.exception.message)
+        self.assertEqual((caught.exception.code, caught.exception.message), ("core_error", OLDER_CORE))
         features.append("app_tools_system_prompt")
         operation.inbound().accept(json.dumps(hello).encode())
 
     async def test_user_cli_requires_workspace_consent_before_launch(self):
-        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
-            for request in (
-                SessionRequest("claude", self.root),
-                SessionRequest("codex", self.root, workspace_trusted=False),
-            ):
-                with self.subTest(provider=request.provider), self.assertRaises(RunSettingError) as caught:
-                    await Client().open_session(request)
-                self.assertEqual(caught.exception.code, "invalid_request")
-                self.assertIn("workspace_trusted=True", caught.exception.message)
+        for request in (
+            SessionRequest("claude", self.root),
+            SessionRequest("codex", self.root, workspace_trusted=False),
+        ):
+            with self.subTest(provider=request.provider), refused_run(self) as executables, \
+                    self.assertRaises(RunSettingError) as caught:
+                await Client(executables=executables).open_session(request)
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIn("workspace_trusted=True", caught.exception.message)
 
     async def test_real_core_refuses_unqualified_app_session_and_reports_it_in_discovery(self):
         system = host_os()

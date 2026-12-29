@@ -1,5 +1,6 @@
 //! Configured Claude model attestation and informational init metadata checks.
 
+use super::checked::{Checked, Kind};
 use super::*;
 use crate::providers::claude_context_selector;
 use crate::screening::user_cli::screen::Screen;
@@ -38,8 +39,7 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
 pub(super) fn model_mismatch(requested: &str, reported: &str) -> Failure {
     let requested: String = requested.chars().take(200).collect();
     let reported: String = reported.chars().take(200).collect();
-    Failure::new(
-        "unsupported_setting",
+    Failure::unsupported(
         format!(
             "Claude reported model {reported:?}, which differs from requested model {requested:?}."
         ),
@@ -81,8 +81,7 @@ pub(super) fn init_metadata(frame: &Value) -> Result<()> {
         .iter()
         .any(|v| matches!(v.as_str(), Some("TeamCreate" | "TeamDelete")))
     {
-        return Err(Failure::new(
-            "unsupported_setting",
+        return Err(Failure::unsupported(
             "Claude configured runs require agent teams to be disabled.",
         )
         .into());
@@ -140,7 +139,7 @@ impl Policy {
         selection: &ModelSelection,
         environment: &crate::system::platform::Environment,
     ) -> std::result::Result<Option<String>, Failure> {
-        let unresolved = || Failure::new("unsupported_setting", UNRESOLVED);
+        let unresolved = || Failure::unsupported(UNRESOLVED);
         let source_failure = |failure: Failure| {
             if failure.code == "timeout" {
                 failure
@@ -183,7 +182,7 @@ impl Policy {
                 .as_ref()
                 .is_some_and(|caller| caller != model && !model_matches(caller, model))
         }) {
-            return Err(Failure::new("unsupported_setting", CONFLICT));
+            return Err(Failure::unsupported(CONFLICT));
         }
         screen.recheck(environment)?;
         Ok(model)
@@ -207,6 +206,32 @@ impl Policy {
             .check_async(self.environment.clone().into_iter().collect())
             .await?;
         Ok(())
+    }
+
+    /// Verify the subscription of a configured run, with the screened sources
+    /// rechecked before and after.
+    pub(super) async fn admit(
+        &self,
+        argv: &[std::ffi::OsString],
+        request: &crate::session::OpenSession,
+        stop: &crate::system::process::Stop,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.check().await?;
+        let account = crate::account::auth::check_subscription(
+            crate::providers::Provider::Claude,
+            argv,
+            std::path::Path::new(&request.cwd),
+            stop,
+            deadline,
+            false,
+        );
+        #[cfg(test)]
+        let account = crate::account::auth::CONFIGURED_STATUS.scope((), account);
+        crate::system::process::CHILD_ENVIRONMENT
+            .scope(request.environment.clone(), account)
+            .await?;
+        self.check().await
     }
 
     pub(super) async fn check_prompt(&self) -> Result<()> {
@@ -258,12 +283,13 @@ pub(super) struct Turn {
     final_assistant: Option<String>,
     pub answer_update: Option<String>,
     usage_observed: bool,
+    /// The CLI started a turn of its own after the result.
+    followed: bool,
 }
 
 pub(super) struct UsageAuthority<'a> {
     native: &'a str,
     events: &'a ProviderEvents,
-    result_ids: &'a HashSet<String>,
 }
 
 impl<'a> UsageAuthority<'a> {
@@ -271,14 +297,9 @@ impl<'a> UsageAuthority<'a> {
         attested: bool,
         native: Option<&'a str>,
         events: &'a ProviderEvents,
-        result_ids: &'a HashSet<String>,
     ) -> Option<Self> {
         if attested && events.collect_usage {
-            native.map(|native| Self {
-                native,
-                events,
-                result_ids,
-            })
+            native.map(|native| Self { native, events })
         } else {
             None
         }
@@ -286,18 +307,16 @@ impl<'a> UsageAuthority<'a> {
 
     /// The submitted prompt keeps its accounting authority through close,
     /// even after native outcome handling has retired the active turn.
-    pub(super) async fn observe(&self, turn: &mut Turn, frame: &Value) -> Result<()> {
+    pub(super) async fn observe(&self, turn: &mut Turn, frame: &Checked) -> Result<()> {
         if !turn.usage_observed
-            && frame["type"] == "result"
+            && frame.kind() == Kind::Result
             && frame["session_id"] == self.native
-            && codec::id(&frame["uuid"]).is_ok_and(|id| !self.result_ids.contains(id))
+            && codec::id(&frame["uuid"]).is_ok()
             && turn
                 .prompt
                 .as_deref()
                 .is_some_and(|id| codec::prompt_match(frame, id) == Some(true))
-            && let Some(result) = frame
-                .as_object()
-                .filter(|result| crate::run::run_usage::claude_invocation(result))
+            && let Some(result) = frame.as_object()
             && result.get("subtype").and_then(Value::as_str).is_some()
             && result.get("is_error").and_then(Value::as_bool).is_some()
         {
@@ -336,14 +355,25 @@ impl Turn {
     /// Check authority before dispatch, including records received after turn completion.
     pub fn observe(
         &mut self,
-        frame: &Value,
+        frame: &Checked,
         native: Option<&str>,
         model: Option<&str>,
     ) -> Result<bool> {
+        if self.terminal.is_some() && frame["type"] == "system" && frame["subtype"] == "init" {
+            self.followed = true;
+        }
         if !matches!(frame["type"].as_str(), Some("assistant" | "result")) {
             return Ok(false);
         }
-        if frame.as_object().is_some_and(|record| !crate::run::run_usage::claude_top_level(record)) {
+        // The run ended with its result; the process is closed after it. What
+        // names the prompt still has to agree with that result.
+        if !self.names_prompt(frame)
+            && (self.followed
+                || frame["type"] == "result" && super::provider_turns::of_background_work(frame))
+        {
+            return Ok(true);
+        }
+        if frame.kind() == Kind::Child {
             return Ok(true);
         }
         if frame["type"] == "result" {
@@ -356,7 +386,7 @@ impl Turn {
                 return Err(codec::invalid().into());
             }
             if let Some(previous) = &self.terminal {
-                if previous == frame {
+                if previous == &**frame {
                     return Ok(true);
                 }
                 return Err(
@@ -366,16 +396,13 @@ impl Turn {
             if frame["subtype"] == "success" && frame["is_error"] == false {
                 self.resolve_answer(frame)?;
             }
-            self.terminal = Some(frame.clone());
+            self.terminal = Some(Value::clone(frame));
         } else if frame["session_id"].as_str() == native
             && self
                 .prompt
                 .as_deref()
                 .is_some_and(|id| codec::prompt_match(frame, id) != Some(false))
         {
-            if frame["isReplay"] == true {
-                return Ok(true);
-            }
             if let Some(failure) = assistant_error(&frame["error"]) {
                 return Err(failure.into());
             }
@@ -401,6 +428,12 @@ impl Turn {
             }
         }
         Ok(false)
+    }
+
+    fn names_prompt(&self, frame: &Value) -> bool {
+        self.prompt
+            .as_deref()
+            .is_some_and(|id| codec::prompt_match(frame, id) == Some(true))
     }
 
     fn observe_assistant(&mut self, frame: &Value) -> Result<()> {
@@ -460,6 +493,7 @@ pub(super) async fn drain(
     native: Option<&str>,
     model: Option<&str>,
     usage: Option<UsageAuthority<'_>>,
+    seen: &HashSet<String>,
     deadline: Instant,
 ) -> Result<()> {
     let mut bytes = 0;
@@ -471,6 +505,9 @@ pub(super) async fn drain(
             if frames > CONTROL_QUEUE || bytes > 4 * 1024 * 1024 {
                 return Err(codec::invalid().into());
             }
+            let Some(frame) = Checked::of(frame, native, seen, false) else {
+                continue;
+            };
             if let Some(usage) = &usage {
                 usage.observe(state, &frame).await?;
             }

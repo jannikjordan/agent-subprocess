@@ -62,6 +62,8 @@ The core can send a keepalive while waiting.
   inventory, session and trust result members.
 - The terminal `auth` result repeats the auth identity and carries `outcome`, `status`, `plan`, `error` and
   `cancellation`.
+- `error.message` is the sentence for the app, chosen by the code and the route, with any
+  timeout hint. It never carries CLI or provider text.
 - See the [request and result schema](../../src/protocol/schema/auth.schema.json) and the
   [event schema](../../src/protocol/schema/auth-event.schema.json).
 

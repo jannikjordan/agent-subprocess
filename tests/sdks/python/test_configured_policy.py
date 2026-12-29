@@ -7,15 +7,20 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _repository import CURRENT, OLDER_CORE
 from _scenarios import ScopedCoreTestMixin
 
 from agent_subprocess import Prompt, RunRequest, RunSettingError
-from agent_subprocess import _client, _protocol_tables as tables, _run_rules
+from agent_subprocess import _client, _protocol_tables as tables
 from agent_subprocess._session_events import SessionError
-from agent_subprocess._wire import InboundFrames, WireError, prepare_run
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.run_request import prepare_run
 from _policy_cells import CODEX_OPEN, close_codex, load_generator
-from test_approval_policy import ScriptedTransport, card
-from test_configured_run import control
+from _asking import configured_facts, tell, evidence_off, preflight
+from _binaries import needs_debug_core
+from test_approval_policy import ScriptedTransport, answered, card
+from test_configured_run import RUN, control
 from test_session_conformance import _BUDGET
 
 
@@ -24,23 +29,23 @@ class ConfiguredPolicyTest(unittest.TestCase):
         return RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                           workspace_trusted=True, approval_policy='auto_deny', **changes)
 
+    @needs_debug_core
     def test_policy_success_does_not_skip_manual_route_or_timeout_validation(self):
         for provider in ('claude', 'codex'):
-            row = ('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', 'auto_deny')
-            with patch.object(tables, 'POLICY_EVIDENCE', (row,)), patch.object(tables, 'RUN_EVIDENCE', ()):
-                request = self.request(provider)
-                self.assertEqual(_run_rules.configured_failure(request),
-                                 ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
-                evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-                with patch.object(tables, 'RUN_EVIDENCE', evidence):
-                    _run_rules.preflight(request)
-                    for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
-                        with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
-                            _run_rules.preflight(dataclasses.replace(request, approval_timeout_seconds=value))
-                        self.assertEqual(caught.exception.message, tables.CONFIGURED_RUN['timeout'])
-                    for changes in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={})):
-                        with self.subTest(changes=changes), self.assertRaises(RunSettingError):
-                            _run_rules.preflight(dataclasses.replace(request, **changes))
+            request = self.request(provider)
+            with evidence_off(f'{provider}:run_user_cli'), self.assertRaises(RunSettingError) as caught:
+                preflight(request)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             ('unsupported_setting', tables.CONFIGURED_RUN['unavailable']))
+            preflight(request)
+            for value in (False, 0, -1, float('inf'), float('nan'), 315360001):
+                with self.subTest(value=value), self.assertRaises(RunSettingError) as caught:
+                    preflight(dataclasses.replace(request, approval_timeout_seconds=value))
+                self.assertEqual(caught.exception.message, tables.CONFIGURED_RUN['timeout'])
+            for changes in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={})):
+                with self.subTest(changes=changes), evidence_off(f'{provider}:answer_deltas'), \
+                        self.assertRaises(RunSettingError):
+                    preflight(dataclasses.replace(request, **changes))
 
     def test_run_policy_hello_is_independent_of_manual_and_credit_bits(self):
         for provider in ('claude', 'codex'):
@@ -54,25 +59,20 @@ class ConfiguredPolicyTest(unittest.TestCase):
                     self.assertEqual(caught.exception.code, 'core_error')
                 decoder = InboundFrames('configured', provider, bits)
                 decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0',
-                    features=['run_user_cli', 'approval_policy'])).encode())
+                    features=CURRENT)).encode())
 
     def test_discovery_checks_policy_bit_after_both_evidence_gates(self):
         from test_operation_discovery import entry, statuses
         for provider in ('claude', 'codex'):
-            evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-            policies = tuple(('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice)
-                             for choice in ('auto_approve', 'auto_deny'))
             candidate = entry(provider, bits=('run_user_cli', 'approval_policy'))
-            facts = dict(candidate._feature_checks)
-            run = dict(facts['run'])
-            run['evidence'] = (('run_user_cli', 'user_cli', 'ephemeral'),)
-            run['route_checks'] = (('user_cli/ephemeral', None),)
-            object.__setattr__(candidate, '_feature_checks', (('run', tuple(run.items())),))
-            with patch.object(tables, 'RUN_EVIDENCE', evidence), patch.object(tables, 'POLICY_EVIDENCE', policies):
+            run = configured_facts(candidate)
+            run['evidence'] = [['run_user_cli', 'user_cli', 'ephemeral']]
+            run['route_checks'] = {'user_cli/ephemeral': None}
+            with self.subTest(provider=provider):
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertTrue(checks['auto_approve'].available)
                 self.assertTrue(checks['auto_deny'].available)
-                object.__setattr__(candidate, '_hello_features', ('run_user_cli',))
+                tell(candidate, ('run_user_cli',))
                 checks = statuses(candidate, permissions='user_cli')
                 self.assertTrue(checks['approval_forwarding'].available)
                 for name in ('auto_approve', 'auto_deny'):
@@ -141,9 +141,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
 
 class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def session(self, provider, choice, credited):
-        evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-        policy = (('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice),)
-        with patch.object(tables, 'RUN_EVIDENCE', evidence), patch.object(tables, 'POLICY_EVIDENCE', policy), patch.object(_client, 'CoreTransport', ScriptedTransport):
+        with patch.object(_client, 'CoreTransport', ScriptedTransport):
             session = _client.Session(RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                 workspace_trusted=True, approval_policy=choice, approval_timeout_seconds=30), None)
         session._negotiate(credited)
@@ -160,7 +158,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             transport.delay = delayed
                             for i in range(256):
                                 session._emit('activity', activity='synthetic')
-                            data = card('tool' if provider == 'claude' else 'command')
+                            data = answered(choice, card('tool' if provider == 'claude' else 'command'))
                             # Feed the production control callback without starting an iterator.
                             async with asyncio.timeout(_BUDGET):
                                 await session._on_control(control(provider, 1, 'approval_request', **data), 100)
@@ -194,6 +192,8 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             data['decisions'] = [refusal]
                         elif variant == 'accept_only':
                             data['decisions'] = data['decisions'][:1]
+                        # The core names no answer for a card that offers no refusal.
+                        data = {**data, 'policy_decision': None} if variant == 'accept_only' else answered(choice, data)
                         transport.reject = variant == 'rejected'
                         async with asyncio.timeout(_BUDGET):
                             await session._on_control(control(provider, 1, 'approval_request', **data), 100)
@@ -205,38 +205,67 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                             if variant == 'accept_only':
                                 self.assertFalse(transport.frames)
 
+    async def test_a_card_without_an_offered_answer_cancels_the_run(self):
+        for choice in ('auto_approve', 'auto_deny'):
+            for answer in ({}, {'policy_decision': None}, {'policy_decision': 'cancel'}):
+                with self.subTest(choice=choice, answer=answer):
+                    session = self.session('claude', choice, True)
+                    transport = session._transport
+                    async with asyncio.timeout(_BUDGET):
+                        await session._on_control(control('claude', 1, 'approval_request', **card('tool', **answer)), 100)
+                        await asyncio.gather(*session._policy_tasks)
+                    self.assertTrue(transport.session_cancelled)
+                    self.assertFalse(transport.frames)
+
+    async def test_a_decision_the_sdk_does_not_know_cancels_the_run_unapproved(self):
+        for provider in ('claude', 'codex'):
+            for choice in ('auto_approve', 'auto_deny'):
+                with self.subTest(provider=provider, choice=choice):
+                    session = self.session(provider, choice, True)
+                    transport = session._transport
+                    decoder = InboundFrames(RUN, provider, frozenset({'workspace_trusted'}))
+                    decoder.use_control_lane()
+                    decoder.accept(json.dumps({'type': 'hello', 'protocol': 1, 'core_version': '0.18.0',
+                                               'features': list(CURRENT)}).encode())
+                    data = card('tool' if provider == 'claude' else 'command', policy_decision='allow_forever')
+                    frame = decoder.accept(json.dumps(control(provider, 1, 'approval_request', **data)).encode())
+                    async with asyncio.timeout(_BUDGET):
+                        await session._on_control(frame, 100)
+                        await asyncio.gather(*session._policy_tasks)
+                    self.assertTrue(transport.session_cancelled)
+                    self.assertFalse(transport.frames)
+
     async def test_missing_policy_bit_never_writes_request_or_launches_provider(self):
         import os
         from _binaries import fake_core
         from _scenarios import workspace_directory, install_sidecar, read_observations
-        from agent_subprocess import Client, _core
+        from agent_subprocess import Client
+        from agent_subprocess._transport import core_transport as _core_transport, locate as _locate
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'interactive_event_credit'])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=[*(n for n in CURRENT if n != 'approval_policy'), 'interactive_event_credit'])},
                         {'read_stdin': {'lines': 1}},
                     ]}, 'observed.jsonl')
-                    evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
-                    policy = (('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice),)
                     writes = []
-                    original = _core.CoreTransport._write
+                    original = _core_transport.CoreTransport._write
                     def observe(owner, frame):
                         writes.append(frame)
                         return original(owner, frame)
-                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(tables, 'RUN_EVIDENCE', evidence), patch.object(tables, 'POLICY_EVIDENCE', policy), patch.object(_core.CoreTransport, '_write', observe):
+                    with patch.dict(os.environ, {_locate.CORE_PATH_VARIABLE: str(binary)}), patch.object(_core_transport.CoreTransport, '_write', observe):
                         result = await Client().run(RunRequest(provider, root, Prompt.text('Synthetic'),
                             permissions='user_cli', workspace_trusted=True, approval_policy=choice))
                     self.assertEqual(result.error.code, 'core_error')
-                    self.assertIn('approval_policy', result.error.message)
+                    self.assertEqual(result.error.message, OLDER_CORE)
                     self.assertEqual(writes, [])
                     self.assertFalse(any(row['event'] == 'read' and row['hex'] for row in read_observations(root / 'observed.jsonl')))
 
     async def test_multiple_pending_eof_capacity_and_blocked_writes_settle(self):
         from agent_subprocess import RunResult, RunError
-        from agent_subprocess._wire import Finished
+        from agent_subprocess._codec.results import Finished
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
                 for credited in (False, True):
@@ -254,7 +283,8 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                                 transport.session_writable = writable
                             async with asyncio.timeout(_BUDGET):
                                 for i in range(count):
-                                    data = card('tool' if provider == 'claude' else 'command', request_id=f'pending-{i}')
+                                    data = answered(choice, card('tool' if provider == 'claude' else 'command',
+                                                                 request_id=f'pending-{i}'))
                                     await session._on_control(control(provider, i + 1, 'approval_request', **data), 100)
                                 if shutdown == 'blocked_write':
                                     await blocked.wait()
@@ -267,7 +297,7 @@ class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsync
                                     # Exhaust protected control storage while consumption stays paused.
                                     with self.assertRaises(WireError) as caught:
                                         for i in range(tables.SESSION_QUEUE_FRAMES + 1):
-                                            data = card(request_id=f'overflow-{i}')
+                                            data = answered(choice, card(request_id=f'overflow-{i}'))
                                             await session._on_control(control(provider, count + i + 1, 'approval_request', **data), 100)
                                     self.assertEqual(caught.exception.code, 'consumer_stalled')
                                     tasks = tuple(session._policy_tasks)

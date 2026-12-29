@@ -1285,3 +1285,59 @@ async fn session_turn_usage_claude_app_guard_checks_excluded_results() {
         assert!(!events.iter().any(|event| event["data"].get("usage_summary").is_some()));
     }
 }
+
+fn said(text: &str) -> Value {
+    json!({"send":{"type":"assistant", "session_id":ID, "message":{"id":format!("m-{text}"),
+        "model":"claude-haiku-4-5", "content":[{"type":"text", "text":text}]}}})
+}
+
+#[tokio::test]
+async fn app_tools_session_fails_a_refused_command_and_takes_the_next_turn() {
+    let fake = playing(|fake| {
+        let mut refused = session_result();
+        refused["send"]["num_turns"] = json!(0);
+        vec![
+            prompt("/compact"),
+            init(fake, &[]),
+            json!({"send":{"$template":"claude.command_refused", "session_id":ID}}),
+            said("late"),
+            refused,
+            prompt("hello"),
+            init(fake, &[]),
+            said("Ready."),
+            session_result(),
+        ]
+    });
+    let (finished, events) = chat(
+        &fake,
+        &[
+            ("awaiting_attestation", send("/compact")),
+            ("turn_finished", send("hello")),
+            ("turn_finished", json!({"type":"close"})),
+        ],
+    )
+    .await;
+    assert_eq!(finished["session"]["status"], "closed", "{finished} {events:?}");
+    assert_eq!(outcomes(&events), ["failed", "completed"], "{events:?}");
+    let ended: Vec<_> = events.iter().filter(|event| event["kind"] == "turn_finished").collect();
+    assert_eq!(ended[0]["data"]["error"]["code"], "invalid_request", "{events:?}");
+    let answers = events.iter().filter(|event| matches!(event["kind"].as_str(), Some("answer_snapshot" | "answer_delta")));
+    let answers: Vec<_> = answers.map(|event| &event["data"]["text"]).collect();
+    assert_eq!(answers, ["Ready."], "only the next turn answers: {events:?}");
+}
+
+/// The app relay follows no reset: its next `init` is another session.
+#[tokio::test]
+async fn a_reset_in_an_app_tools_session_ends_it_as_any_session_change() {
+    let fake = playing(|fake| {
+        let reset = json!({"send":{"type":"conversation_reset", "trigger":"clear",
+            "session_id":ID, "user_message_uuid":{"$var":"prompt"}}});
+        let mut other = init(fake, &[]);
+        other["send"]["session_id"] = json!("00000000-0000-4000-8000-00000000c2b0");
+        let mut first = prompt("/clear");
+        first["capture"] = json!({"prompt":"/uuid"});
+        vec![first, reset, other, session_result()]
+    });
+    let (result, events) = chat(&fake, &[("session", send("/clear"))]).await;
+    assert_eq!(result["session"]["status"], "failed", "{events:?}");
+}

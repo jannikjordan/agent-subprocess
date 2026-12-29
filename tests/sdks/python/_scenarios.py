@@ -7,7 +7,6 @@ import contextlib
 import http.server
 import json
 import os
-import shutil
 import socketserver
 import sys
 import tempfile
@@ -16,7 +15,7 @@ import time
 from pathlib import Path
 from typing import TextIO
 
-from _binaries import fake_cli, real_core
+from _binaries import copy_binary, fake_cli, real_core
 
 CODEX_VERSION = "codex-cli 0.171.0"
 CODEX_ACCOUNT = {
@@ -76,8 +75,45 @@ def write_scenario(path: Path, scenario: dict, observe: str) -> None:
 
 def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> None:
     """Copy the fake to `binary`, where it reads the sidecar scenario next to it."""
-    shutil.copy2(fake, binary)
+    copy_binary(fake, binary)
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
+
+
+WINDOWS = os.name == "nt"
+# How long Windows may go on holding a file of a case folder.
+REMOVAL_SECONDS = 5
+
+
+class _CaseFolder(tempfile.TemporaryDirectory):
+    """A temporary directory whose removal outlasts a short Windows file lock.
+
+    Windows refused to delete a test core right after its process was reaped
+    (WinError 32). Who held it is unproven: a late release by Windows itself or
+    a scanner is assumed. A file that stays locked still fails the test.
+    """
+
+    def cleanup(self):
+        if self._ignore_cleanup_errors:
+            return super().cleanup()
+        deadline = time.monotonic() + REMOVAL_SECONDS
+        while True:
+            try:
+                super().cleanup()
+            except PermissionError as error:
+                left = error
+            else:
+                # A repeated cleanup can return although the folder is still there.
+                try:
+                    os.lstat(self.name)
+                except FileNotFoundError:
+                    return
+                except OSError as error:
+                    left = error
+                else:
+                    left = OSError(f"The case folder is still there: {self.name}")
+            if not WINDOWS or time.monotonic() >= deadline:
+                raise left
+            time.sleep(0.05)
 
 
 def workspace_directory(**kwargs) -> tempfile.TemporaryDirectory:
@@ -97,7 +133,7 @@ def workspace_directory(**kwargs) -> tempfile.TemporaryDirectory:
                     continue
                 break
             else:
-                return tempfile.TemporaryDirectory(dir=base, **kwargs)
+                return _CaseFolder(dir=base, **kwargs)
         except OSError:
             continue
     raise OSError("No writable temporary directory without .codex ancestors.")
@@ -178,6 +214,18 @@ def launches(root: Path, provider: str = "codex") -> list[dict]:
     return [entry for entry in observations(root, provider) if "argv" in entry]
 
 
+def checked_steps(run_id: str, control_lane: bool = False) -> list[dict]:
+    """What a fake core does before a run's request: read the check and allow it."""
+    answer = {"type": "checked", "id": run_id, "refusal": None, "control_lane": control_lane}
+    return [{"read_stdin": {"lines": 1}}, {"emit": answer}]
+
+
+def allowing(scenario: dict, run_id: str) -> dict:
+    """A run scenario whose core first allows the check, right after its hello."""
+    hello, *rest = scenario["steps"]
+    return {**scenario, "steps": [hello, *checked_steps(run_id), *rest]}
+
+
 def with_run_id(value, run_id: str):
     """The scenario with every `{run_id}` replaced, so the core can echo the SDK's ID."""
     if isinstance(value, str):
@@ -216,9 +264,9 @@ class ScopedCoreTestMixin:
 
     def scoped_transport(self, *args, **kwargs):
         """Retain the fixture until its core and pipe handles have closed."""
-        from agent_subprocess import _core
+        from agent_subprocess._transport import core_transport as _core_transport
 
-        transport = _core.CoreTransport(*args, **kwargs)
+        transport = _core_transport.CoreTransport(*args, **kwargs)
         self.addAsyncCleanup(transport.closed)
         return transport
 

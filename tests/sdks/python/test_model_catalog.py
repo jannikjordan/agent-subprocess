@@ -2,14 +2,19 @@
 import asyncio
 import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_subprocess import Client, Prompt, ProviderInfo, RunRequest
+from _repository import CURRENT, OLDER_CORE
+from agent_subprocess import Client, ModelInfo, Prompt, ProviderInfo, RunRequest
 from _binaries import real_core
-from _scenarios import ScopedCoreTestMixin, install_fake, launches, observations
-from agent_subprocess._wire import InboundFrames, MissingCoreFeature, prepare_run
+from _scenarios import ScopedCoreTestMixin, install_fake, launches, observations, write_scenario
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.providers import encode_list_providers
+from agent_subprocess._codec.errors import MissingCoreFeature, WireError
+from agent_subprocess._codec.run_request import prepare_run
 
 
 def line(value):
@@ -19,58 +24,103 @@ def line(value):
 class ModelCatalogTests(unittest.TestCase):
     def test_literal_and_family_encodings(self):
         for provider, model, literal, expected in (
-            ("codex", "sol", False, {"model_selector": {"family": "sol"}}),
+            # The core alone decides whether the word is a short name.
+            ("codex", "sol", False, {"model": "sol", "model_literal": False}),
             ("codex", "sol", True, {"model": "sol"}),
-            ("codex", "o3", False, {"model": "o3"}),
-            ("codex", "unknown", False, {"model_selector": {"family": "unknown"}}),
-            ("claude", "haiku", False, {"model": "haiku"}),
+            ("codex", "o3", False, {"model": "o3", "model_literal": False}),
+            ("claude", "haiku", False, {"model": "haiku", "model_literal": False}),
         ):
             with self.subTest(provider=provider, model=model, literal=literal):
                 request = RunRequest(provider=provider, prompt=Prompt.text("Hello"), cwd=".", model=model, model_literal=literal)
                 data, opt_ins = prepare_run("run", request, None)
                 frame = json.loads(data)
-                self.assertEqual({key: frame[key] for key in ("model", "model_selector") if key in frame}, expected)
-                self.assertEqual("model_selector" in opt_ins, "model_selector" in expected)
+                self.assertEqual({key: frame[key] for key in ("model", "model_literal") if key in frame}, expected)
+                self.assertEqual("model_literal" in opt_ins, "model_literal" in expected)
 
     def test_old_core_refuses_explicit_catalog_opt_in(self):
         reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
         with self.assertRaises(MissingCoreFeature) as raised:
             reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": []}))
-        self.assertEqual(raised.exception.code, "model_catalog_unavailable")
+        self.assertEqual((raised.exception.code, raised.exception.message), ("core_error", OLDER_CORE))
 
-    def test_inventory_decodes_ids_and_selectors(self):
+    def test_a_core_without_model_names_is_an_older_core(self):
         reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
-        reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": ["model_catalog"]}))
+        features = [name for name in CURRENT if name != "model_names"]
+        with self.assertRaises(MissingCoreFeature) as raised:
+            reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.18.0", "features": features}))
+        self.assertEqual((raised.exception.code, raised.exception.message), ("core_error", OLDER_CORE))
+
+    def test_only_a_model_request_asks_for_names(self):
+        asked = json.loads(encode_list_providers(False, 1, include_models=True))
+        self.assertEqual((asked["include_models"], asked["model_names"]), (True, True))
+        for options in ({}, {"include_models": True, "operation": "auth"}):
+            self.assertNotIn("model_names", json.loads(encode_list_providers(False, 1, **options)))
+
+    def test_inventory_decodes_names(self):
+        reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+        reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.11.0", "features": CURRENT}))
         base = dict(executable=None, version=None, compatible=True, auth_status="signed_in", plan=None,
                     limits=[], usage_status="not_requested", error=None)
         codex, claude = reader.accept(line({"type": "finished", "providers": [
-            dict(base, provider="codex", models=[{"id": "picker-id", "model": "launch-id",
-                 "display_name": "Test", "effort_levels": ["low"], "context_window": None, "aliases": []}]),
+            dict(base, provider="codex", models=[{"id": "gpt-9-sol", "display_name": "GPT-9 Sol",
+                 "effort_levels": ["low"], "context_window": None, "family": "sol", "is_latest": True,
+                 "is_default": False}]),
             dict(base, provider="claude", model_catalog_error={"code": "model_catalog_unavailable", "message": "Unavailable."}),
         ]})).result
-        self.assertEqual((codex.models[0].id, codex.models[0].model), ("picker-id", "launch-id"))
-        self.assertEqual(codex.models[0].effort_levels, ("low",))
+        self.assertEqual(codex.models, (ModelInfo("gpt-9-sol", "GPT-9 Sol", ("low",), None, "sol", True),))
         self.assertIsNone(claude.models)
         self.assertEqual(claude.model_catalog_error.code, "model_catalog_unavailable")
 
-    def test_restricted_run_reports_alias_unavailable(self):
+    def test_a_row_without_names_is_a_bad_frame(self):
+        row = {"id": "gpt-9-sol", "display_name": "GPT-9 Sol", "effort_levels": ["low"], "context_window": None}
+        base = dict(provider="codex", executable=None, version=None, compatible=True, auth_status="signed_in",
+                    plan=None, limits=[], usage_status="not_requested", error=None)
+        for extra in ({"model": "gpt-9-sol", "aliases": ["sol"]}, {"family": "sol", "is_latest": True}):
+            with self.subTest(extra=extra):
+                reader = InboundFrames(opt_ins=frozenset({"model_catalog"}))
+                reader.accept(line({"type": "hello", "protocol": 1, "core_version": "0.19.0", "features": CURRENT}))
+                entries = [dict(base, models=[{**row, **extra}]), dict(base, provider="claude")]
+                with self.assertRaises(WireError) as raised:
+                    reader.accept(line({"type": "finished", "providers": entries}))
+                self.assertEqual(raised.exception.code, "core_error")
+
+    def test_without_an_inventory_no_short_name_is_promised(self):
         info = ProviderInfo("codex")
         status = next(check for check in info.feature_status(operation="run") if check.name == "codex_model_aliases")
         self.assertFalse(status.available)
 
 
 class ModelCatalogCoreTests(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
-    async def test_restricted_family_refuses_before_cli_discovery(self):
-        real_core()
-        missing = str(Path.cwd() / "not-an-installed-cli")
-        client = Client(executables={"codex": (missing,)})
-        for options in ({}, {"session": "persistent", "resume_session_id": SESSION_ID}):
-            with self.subTest(options=options):
-                result = await client.run(RunRequest("codex", ".", Prompt.text("Example"), model="luna", **options))
-                self.assertEqual(result.status, "failed")
-                self.assertEqual(result.error.code, "model_catalog_unavailable")
-                self.assertIsNone(result.resolved_model)
-
+    async def test_both_listings_of_the_same_catalogs(self):
+        async with self.case_directory() as root:
+            executables, environment = listed_catalogs(root)
+            with patch.dict(os.environ, environment):
+                codex, claude = await Client(executables=executables).list_providers(
+                    operation="run", include_models=True)
+            self.assertEqual(codex.models, (
+                ModelInfo("gpt-9-sol", "GPT-9 Sol", ("low",), None, "sol", True, True),))
+            self.assertEqual(claude.models, (
+                ModelInfo("claude-opus-9-6", "Claude Opus 9.6", ("low",), None, "opus", True, True),))
+        async with self.case_directory() as root:
+            executables, environment = listed_catalogs(root)
+            # The request of an SDK up to 0.18, answered as it was.
+            request = {"type": "list_providers", "include_usage": False, "include_models": True,
+                       "deadline_seconds": 30, "operation": "run",
+                       "executables": {name: list(argv) for name, argv in executables.items()}}
+            # Closing stdin cancels, so it stays open until the answer is read.
+            with subprocess.Popen([str(real_core())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env={**os.environ, **environment}) as core:
+                core.stdin.write(line(request))
+                core.stdin.flush()
+                core.stdout.readline()
+                finished = json.loads(core.stdout.readline())
+            row = {"effort_levels": ["low"], "context_window": None}
+            self.assertEqual([entry["models"] for entry in finished["providers"]], [
+                [{**row, "id": "gpt-9-sol", "model": "gpt-9-sol", "display_name": "cli sol", "aliases": ["sol"]}],
+                [{**row, "id": "claude-opus-9-6", "model": "default", "display_name": "Default (recommended)",
+                  "aliases": ["default"]},
+                 {**row, "id": "claude-opus-9-6", "model": "opus", "display_name": "Opus", "aliases": ["opus"]}],
+            ])
 
     async def test_configured_catalog_refusals_survive_event_credit(self):
         for case, effort, code, resolved in (
@@ -124,6 +174,49 @@ class ModelCatalogCoreTests(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCas
                     for entry in entries:
                         self.assertIsNone(entry.models)
                         self.assertIsNone(entry.model_catalog_error)
+
+
+def listed_catalogs(root):
+    """Fake CLIs that list one Codex model and Claude's default beside its named row."""
+    home = root / "home"
+    for store in (".claude", ".codex"):
+        (home / store).mkdir(parents=True, exist_ok=True)
+
+    def session(*steps):
+        return {"script": [
+            {"expect": {"id": 1, "method": "initialize"}},
+            {"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": str(home / ".codex"),
+                                          "platformFamily": "synthetic", "platformOs": "synthetic"}}},
+            {"expect": {"method": "initialized"}},
+            *steps,
+        ]}
+
+    row = {"id": "gpt-9-sol", "model": "gpt-9-sol", "displayName": "cli sol", "hidden": False, "isDefault": True,
+           "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}
+    catalog = {"version": "codex-cli 0.200.0", "session": session(
+        {"expect": {"id": 2, "method": "model/list"}},
+        {"send": {"id": 2, "result": {"data": [row], "nextCursor": None}}})}
+    # The account and the catalog are read with the same arguments, so the first
+    # session leaves the second's scenario behind.
+    signed_in = {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True}
+    codex = install_fake(root, "codex", {"version": catalog["version"], "session": session(
+        {"copy": ["catalog.json", "codex.scenario.json"]},
+        {"expect": {"id": 2, "method": "account/read"}},
+        {"send": {"id": 2, "result": signed_in}})})
+    write_scenario(root / "catalog.json", catalog, "codex.observations.jsonl")
+    models = [{"value": value, "resolvedModel": "claude-opus-9-6", "displayName": name,
+               "supportedEffortLevels": ["low"]}
+              for value, name in (("default", "Default (recommended)"), ("opus", "Opus"))]
+    account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
+               "configDirectory": str(home / ".claude")}
+    claude = install_fake(root, "claude", {"version": "2.1.400 (Claude Code)", "account": {"result": account},
+                                           "agents": {"result": []}, "session": {"script": [
+        {"expect": {"type": "control_request", "request_id": "catalog"}},
+        {"send": {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "catalog", "response": {"models": models}}}}]}})
+    environment = {"HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(home / ".codex"),
+                   "APPDATA": str(home)}
+    return {"codex": codex, "claude": claude}, environment
 
 
 MODEL = "gpt-6-luna"

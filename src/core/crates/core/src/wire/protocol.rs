@@ -13,8 +13,10 @@ pub use super::events::failed_result;
 pub(crate) use super::fields::{
     ModelSelection, deadline, executable, is_wire_id, string_if_present,
 };
-pub(crate) use super::frames::REMOVED_ATTESTATION;
+pub(crate) use super::frames::{REMOVED_ATTESTATION, model_choice};
 pub use super::frames::{Inbound, InventoryFrame, RunFrame, RunIdentity};
+#[cfg(test)]
+pub(crate) use super::frames::StatusFrame;
 #[cfg(test)]
 pub use super::frames::parse_frame;
 pub(crate) use super::queue::{SessionCapacity, droppable_kind};
@@ -49,6 +51,8 @@ pub const FEATURES: &[&str] = &[
     "interactive_ephemeral",
     "interactive_app_tools",
     "agent_approvals",
+    "provider_turns",
+    crate::rules::sub_agents::FEATURE,
     crate::providers::claude_session::app_tools::MULTI_SERVER,
     crate::providers::claude_session::app_tools::SYSTEM_PROMPT,
     crate::rules::evidence::OUTPUT_SCHEMA,
@@ -63,6 +67,11 @@ pub const FEATURES: &[&str] = &[
     crate::account::auth::AUTH_SOURCE,
     crate::rules::model_catalog::FEATURE,
     crate::rules::model_catalog::ALIASES,
+    crate::rules::model_catalog::NAMES,
+    crate::rules::model_catalog::CHAT_NAMES,
+    crate::rules::check::FEATURE,
+    crate::session::approval::POLICY_DECISION,
+    crate::rules::status::FEATURE,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]

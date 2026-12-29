@@ -90,6 +90,8 @@ struct Server {
     data: Vec<&'static str>,
     model: Option<&'static str>,
     effort: Option<&'static str>,
+    /// A short name instead of `model`.
+    family: Option<&'static str>,
     account: Vec<Value>,
     config: Value,
     models: Value,
@@ -125,6 +127,7 @@ impl Default for Server {
             data: vec!["AAAA", "AAAB"],
             model: Some("gpt-vision"),
             effort: Some("low"),
+            family: None,
             account: vec![respond(2, json!({"account":{"type":"chatgpt", "planType":"plus", "email":SECRET},
                 "requiresOpenaiAuth":true}))],
             config: json!({"config":{"model_provider":"openai", "chatgpt_base_url":"https://chatgpt.com/backend-api/",
@@ -175,7 +178,10 @@ impl Server {
             expect(3, "config/read", json!({"includeLayers":false})),
             respond(3, self.config.clone()),
             expect(4, "model/list", json!({"limit":50, "cursor":null, "includeHidden":true})),
-            respond(4, self.models.clone()),
+            match self.models["rejected"].as_str() {
+                Some(message) => reject(4, message),
+                None => respond(4, self.models.clone()),
+            },
             expect(5, "thread/start", json!({
                 "ephemeral":true, "isolatedDynamicTools":true, "environments":[], "experimentalRawEvents":true,
                 "sandbox":"read-only", "approvalPolicy":"never", "modelProvider":"openai",
@@ -211,6 +217,7 @@ impl Server {
             model: self.model.map(str::to_owned),
             effort: self.effort.map(str::to_owned),
         };
+        request.model_family = self.family.map(str::to_owned);
         request.images = self.data.iter().map(|data| Image { data: (*data).to_owned() }).collect();
         request.run_usage = true;
         (fake, request)
@@ -316,6 +323,38 @@ impl Outcome {
         assert_eq!(self.result["text"], Value::Null, "{name}");
         assert!(!self.frames.iter().any(|frame| frame.to_string().contains(ANSWER)), "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_short_name_takes_its_model_from_the_catalog_of_the_image_turn() {
+    let named = "gpt-9.1-vision";
+    let server = Server {
+        family: Some("vision"),
+        model: None,
+        models: json!({"nextCursor":null, "data":[model(named, false, json!(["text", "image"]))]}),
+        selected: (named, "low"),
+        opened: vec![respond(5, opened(named, "low"))],
+        ..Server::default()
+    };
+    let outcome = server.run().await;
+    assert_eq!(outcome.result["status"], "succeeded", "{}", outcome.result);
+    assert_eq!(outcome.result["resolved_model"], named);
+
+    let unknown = Server { family: Some("luna"), ..server };
+    let outcome = unknown.run().await;
+    assert_eq!(outcome.result["error"]["code"], "unknown_model_family", "{}", outcome.result);
+    assert_eq!(outcome.sent("thread/start"), 0);
+
+    let broken = Server { models: json!({"nextCursor":null}), ..unknown };
+    let outcome = broken.run().await;
+    assert_eq!(outcome.result["error"]["code"], "model_catalog_unavailable", "{}", outcome.result);
+
+    let rejected = Server { models: json!({"rejected":"invalid request"}), ..broken };
+    let outcome = rejected.run().await;
+    assert_eq!(outcome.result["error"]["code"], "model_catalog_unavailable", "{}", outcome.result);
+    let signed_out = Server { models: json!({"rejected":"Not logged in"}), ..rejected };
+    let outcome = signed_out.run().await;
+    assert_eq!(outcome.result["error"]["code"], "auth_required", "{}", outcome.result);
 }
 
 #[tokio::test]
@@ -528,7 +567,7 @@ async fn codex_images_keep_a_cancel_and_the_deadline_during_the_hold() {
 async fn codex_images_report_an_unsettled_process() {
     let (fake, request) = Server::accepting(vec![injected(), kept(vec![placeholder(), placeholder()])]).install();
     let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(fake.root.path(), helper_success()),
-        TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, "run", false))).await;
+        TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, json!({"images": []}), "run", false))).await;
     assert_eq!(result["error"]["message"], NOT_KEPT, "{result}");
     assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
 }

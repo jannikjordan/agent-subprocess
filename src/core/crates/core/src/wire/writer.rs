@@ -1,5 +1,6 @@
 //! The bounded stdout writer: what callers queue on it.
 
+use crate::rules::sub_agents;
 use super::events::{Finished, RunEvent, RunResult};
 use super::frames::RunIdentity;
 use super::output::write_frames;
@@ -35,6 +36,9 @@ pub(crate) fn validate_event_window(window: &Value) -> Result<(usize, usize), ()
 /// It holds at most [`WRITER_QUEUE`] live frames. When full it drops further
 /// `activity`, `report` and `answer_delta` frames, keeps the newest `answer_snapshot`
 /// and always has room for `finished`, which then carries `truncated: true`.
+/// Ends of turns the CLI started that may wait to be written.
+const CLI_TURN_PLACES: usize = 16;
+
 /// Sequence numbers are assigned when a frame is written, so they stay
 /// contiguous among the frames the SDK receives.
 #[derive(Clone)]
@@ -42,7 +46,10 @@ pub struct Writer {
     pub(super) shared: Arc<(Mutex<Queue>, Condvar)>,
     pub(super) command_slots: Arc<Semaphore>,
     pub(super) turn_slots: Arc<Semaphore>,
+    cli_slots: Arc<Semaphore>,
     approval_slots: Arc<Semaphore>,
+    agent_slots: Arc<Semaphore>,
+    tree_slots: Arc<Semaphore>,
     close_slot: Arc<Semaphore>,
     pub(super) title_slots: Arc<Semaphore>,
 }
@@ -53,7 +60,10 @@ impl Writer {
             shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
             command_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             turn_slots: Arc::new(Semaphore::new(1)),
+            cli_slots: Arc::new(Semaphore::new(CLI_TURN_PLACES)),
             approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
+            agent_slots: Arc::new(Semaphore::new(sub_agents::EXECUTION_PLACES)),
+            tree_slots: Arc::new(Semaphore::new(sub_agents::TREE_PLACES)),
             close_slot: Arc::new(Semaphore::new(1)),
             title_slots: Arc::new(Semaphore::new(TITLE_PERMITS)),
         }
@@ -250,6 +260,11 @@ impl Writer {
         self.with_queue(|queue| queue.frames.push_back(Pending::Hello));
     }
 
+    /// Queue the answer to a `check` or `feature_status` frame.
+    pub(crate) fn answer(&self, frame: Value) {
+        self.with_queue(|queue| queue.frames.push_back(Pending::Barrier(frame)));
+    }
+
     /// Queue a live event, dropping it under the overflow policy.
     pub(crate) fn event(&self, event: RunEvent) {
         self.with_queue(|queue| {
@@ -284,6 +299,21 @@ impl Writer {
 
     pub(crate) fn turn_slot(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.turn_slots).try_acquire_owned().ok()
+    }
+
+    /// The places for the ends of turns the CLI started by itself.
+    pub(crate) fn cli_places(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.cli_slots)
+    }
+
+    /// The place for the end of one execution of a sub-agent.
+    pub(crate) fn agent_place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.agent_slots).try_acquire_owned().ok()
+    }
+
+    /// The place for the end of one tree of sub-agents.
+    pub(crate) fn tree_place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.tree_slots).try_acquire_owned().ok()
     }
 
     pub(crate) fn approval_slot(&self) -> Option<OwnedSemaphorePermit> {
@@ -371,6 +401,12 @@ impl Writer {
     #[cfg(debug_assertions)]
     pub(crate) fn observe_session_cleanup(&self, complete: bool) {
         self.with_queue(|queue| queue.session_cleanup_complete = Some(complete));
+    }
+
+    /// Whether nothing further comes and the queued frames are to be written.
+    pub(crate) fn is_closing(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed
     }
 
     /// Stop after the queued frames without a `finished` frame.

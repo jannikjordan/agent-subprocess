@@ -13,51 +13,67 @@
     "custom_executable": {"type": "boolean"},
     "windows_install": {"type": "boolean"}
   },
+  "x-install-sources": {
+    "claude": {
+      "setup": {"$ref": "#/$defs/claude_setup"},
+      "unix": {"$ref": "#/$defs/claude_unix_source"},
+      "windows": {"$ref": "#/$defs/claude_windows_source"}
+    },
+    "codex": {
+      "setup": {"$ref": "#/$defs/codex_setup"},
+      "unix": {"$ref": "#/$defs/codex_unix_source"},
+      "windows": {"$ref": "#/$defs/codex_windows_source"}
+    }
+  },
   "$defs": {
+    "claude_setup": {"const": "https://code.claude.com/docs/en/setup"},
+    "claude_unix_source": {"const": "https://claude.ai/install.sh"},
+    "claude_windows_source": {"const": "https://claude.ai/install.cmd"},
+    "codex_setup": {"const": "https://developers.openai.com/codex/cli/"},
+    "codex_unix_source": {"const": "https://chatgpt.com/codex/install.sh"},
+    "codex_windows_source": {"const": "https://chatgpt.com/codex/install.ps1"},
     "reason": {
       "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"]
     },
-    "setup_url": {
-      "enum": ["https://code.claude.com/docs/en/setup", "https://developers.openai.com/codex/cli/"]
-    },
+    "setup_url": {"anyOf": [{"$ref": "#/$defs/claude_setup"}, {"$ref": "#/$defs/codex_setup"}]},
     "availability": {
       "type": "object",
       "additionalProperties": false,
       "required": ["reason", "source", "setup_url", "remedy"],
       "properties": {
         "reason": {"anyOf": [{"$ref": "#/$defs/reason"}, {"type": "null"}]},
-        "source": {"enum": [
-          null, "https://claude.ai/install.sh", "https://chatgpt.com/codex/install.sh",
-          "https://claude.ai/install.cmd", "https://chatgpt.com/codex/install.ps1"
-        ]},
+        "source": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/claude_unix_source"}, {"$ref": "#/$defs/claude_windows_source"}, {"$ref": "#/$defs/codex_unix_source"}, {"$ref": "#/$defs/codex_windows_source"}]},
         "setup_url": {"$ref": "#/$defs/setup_url"},
         "remedy": {"enum": [null, "manual_install", "update_override"]}
       }
     },
     "artifact": {
       "type": "object",
+      "x-unique": true, "x-closed": false,
       "additionalProperties": false,
       "required": ["executable", "version"],
       "properties": {
-        "executable": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "executable": {"x-check": "executable_path", "type": "string", "minLength": 1, "maxLength": 4096},
         "version": {"type": "string", "minLength": 1, "maxLength": 256}
       }
     },
     "result": {
       "type": "object",
       "additionalProperties": false,
+      "x-unique": true, "x-closed": false,
       "required": ["operation_id", "provider", "outcome"],
       "properties": {
-        "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
+        "operation_id": {"$ref": "common.schema.json#/$defs/run_id", "x-frame": {"type": "string", "minLength": 1, "maxLength": 256}},
         "provider": {"$ref": "common.schema.json#/$defs/provider"},
         "outcome": {"enum": ["installed", "error"]},
         "destination": {"$ref": "#/$defs/artifact"},
         "selected": {"$ref": "#/$defs/artifact"},
-        "setup_url": {"$ref": "#/$defs/setup_url"},
+        "setup_url": {"$ref": "#/$defs/setup_url", "x-frame": {"type": "string", "minLength": 1, "maxLength": 256}},
         "remedy": {"enum": ["manual_install", "update_override", "use_verified_executable"]},
         "error": {
           "type": "object",
           "additionalProperties": false,
+          "x-unique": true, "x-closed": false,
           "required": ["code", "message"],
           "properties": {
             "code": {

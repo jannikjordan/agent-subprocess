@@ -7,9 +7,8 @@ from unittest.mock import patch
 import test_native_sessions as sessions
 from _binaries import fake_cli, needs_debug_core
 from _scenarios import observations, wait_for_path, write_scenario
-from agent_subprocess import (
-    ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished, _core, _protocol_tables, _run_rules,
-)
+from agent_subprocess import ApprovalRequest, ApprovalResolved, SessionNotice, SessionState, TurnFinished
+from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, DENIAL, claude_approval, claude_control, claude_input,
     claude_response,
@@ -62,6 +61,22 @@ def agent_call(call="toolu-1", **frame):
 def started(call="toolu-1", **fields):
     """The spawning call of the main agent and the start it names."""
     return [agent_call(call), task("task_started", task_type="local_agent", tool_use_id=call, **fields)]
+
+
+def captured_input(text, thread=CLAUDE_ID):
+    """A later message whose ID the script keeps for what answers it."""
+    return {**claude_input(text, thread), "capture": {"prompt": "/uuid"}}
+
+
+def own_result(uuid=None):
+    """A result that names the captured message, as the CLI reports it."""
+    return native("claude.result", **({"uuid": uuid} if uuid else {}), user_message_uuid={"$var": "prompt"})
+
+
+def named_input(text):
+    """A later message and the reply frame by which the CLI says it works on it."""
+    return [captured_input(text), native("claude.assistant", user_message_uuid={"$var": "prompt"},
+                           uuid="00000000-0000-4000-8000-00000000000a")]
 
 
 ALLOW = {"behavior": "allow", "updatedInput": BASH}
@@ -157,7 +172,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             child_spawned(), child_turn("started"), *self.child_command("decline"),
             child_turn("completed", status="completed"), codex_completed(), {"touch": "refused"},
         )
-        with patch.object(_core, "AGENT_APPROVALS_FEATURE", "absent"):
+        with patch.object(_handshake, "AGENT_APPROVALS_FEATURE", "absent"):
             async with self.client("codex", script) as client:
                 async with await self.open(client, "codex") as session:
                     events = session.events()
@@ -306,21 +321,19 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             task("task_notification", status="completed"),
         )
         script["version"] = "2.1.347 (Claude Code)"
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("claude", script, **hooks) as client:
-                async with await self.open(client, "claude", effort=None, session="ephemeral",
-                                           approval_policy="auto_deny") as session:
-                    events = session.events()
-                    await self.accepted(session.send("First"))
-                    request = await self.until(events, ApprovalRequest)
-                    self.assertIsNotNone(request.agent_id)
-                    await self.until(events, TurnFinished, outcome="completed")
-                    await self.written("refused")
-                    await self.accepted(session.close())
-                    async for event in events:
-                        self.assertNotIsInstance(event, ApprovalRequest)
+        async with self.client("claude", script, **hooks) as client:
+            async with await self.open(client, "claude", effort=None, session="ephemeral",
+                                       approval_policy="auto_deny") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                request = await self.until(events, ApprovalRequest)
+                self.assertIsNotNone(request.agent_id)
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.written("refused")
+                await self.accepted(session.close())
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
 
     @needs_debug_core
     async def test_claude_accepted_plan_ends_its_children_with_the_process(self):
@@ -384,10 +397,10 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         script = claude_scenario(
             self.workspace, "manual", claude_input("First"), native("claude.system_init"),
             native("claude.assistant", message={"content": [call]}), native("claude.result"),
-            claude_input("Second", CLAUDE_ID), late, shell,
+            captured_input("Second"), late, shell,
             *claude_child_approval("child", behavior="allow", updatedInput=BASH),
             task("task_notification", status="completed"),
-            native("claude.result", uuid="00000000-0000-4000-8000-000000000009"), {"touch": "answered"},
+            own_result(SECOND_RESULT), {"touch": "answered"},
         )
         async with self.client("claude", script) as client:
             async with await self.open(client, "claude") as session:
@@ -424,13 +437,11 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             scenario["version"] = "2.1.347 (Claude Code)"
             return scenario
 
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", policy)
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
         outcomes = []
         for negotiated in ("agent_approvals", "absent"):
             (self.root / "decided").unlink(missing_ok=True)
-            with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)), \
-                    patch.object(_core, "AGENT_APPROVALS_FEATURE", negotiated):
+            with patch.object(_handshake, "AGENT_APPROVALS_FEATURE", negotiated):
                 async with self.client("claude", script(), **hooks) as client:
                     async with await self.open(client, "claude", effort=None, session="ephemeral",
                                                approval_policy=policy) as session:
@@ -670,18 +681,16 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             *self.codex_end(child_turn("started"), *self.child_asks(decision="decline")),
         )
         script["version"] = "codex-cli 0.177.10"
-        row = ("interactive", "codex", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("codex", script, **hooks) as client:
-                async with await self.open(client, "codex", effort="low", session="ephemeral",
-                                           approval_policy="auto_deny") as session:
-                    events = session.events()
-                    await self.accepted(session.send("First"))
-                    await self.until(events, SessionNotice, reason="unsupported_request",
-                                     method="item/commandExecution/requestApproval")
-                    await self.until(events, TurnFinished, outcome="completed")
-                    await self.ended(session, events)
+        async with self.client("codex", script, **hooks) as client:
+            async with await self.open(client, "codex", effort="low", session="ephemeral",
+                                       approval_policy="auto_deny") as session:
+                events = session.events()
+                await self.accepted(session.send("First"))
+                await self.until(events, SessionNotice, reason="unsupported_request",
+                                 method="item/commandExecution/requestApproval")
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.ended(session, events)
 
     @needs_debug_core
     async def test_codex_full_access_child_that_is_named_after_its_request_fails(self):
@@ -886,16 +895,21 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             agent_call(), claude_control("interrupt", "interrupt-1"),
             native("claude.control_success", response={"request_id": "interrupt-1"}),
             *self.second_turn(task("task_started", task_type="local_agent", tool_use_id="toolu-1")),
-            claude_control("interrupt", "stop-task-1"), {"wait_for_file": "never"},
+            claude_control("interrupt", "stop-task-1"), {"touch": "stop-asked"}, {"wait_for_file": "never"},
         )
         async with self.client("claude", script, **STOP_LIMIT) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.written("stop-asked")
                 result = await asyncio.wait_for(self.terminal(events, "failed"), 5)
-                self.assertEqual(result.error.code, "provider_error")
+                self.assertEqual((result.error.code, result.error.message),
+                                 ("provider_error", "A provider control request timed out."))
 
     async def fails_over_a_limit(self, shown, held, *reads):
         """`shown` child cards, then `held` requests that a later verification
@@ -1137,7 +1151,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     def claude_turns(self, *steps):
         return claude_scenario(
-            self.workspace, "manual", claude_input("First"), native("claude.system_init"), *steps,
+            self.workspace, "manual", captured_input("First", "default"), {"touch": "prompted"}, native("claude.system_init"), *steps,
             {"touch": "answered"},
         )
 
@@ -1145,7 +1159,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_start_without_a_recorded_call_serves_no_turn(self):
         script = self.claude_turns(
             task("task_started", task_type="local_agent"), *claude_child_approval("child", **ALLOW),
-            task("task_notification", status="completed"), native("claude.result"),
+            task("task_notification", status="completed"), own_result(),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
@@ -1160,14 +1174,14 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_nested_start_keeps_the_turn_of_its_call(self):
         nested_call = agent_call("toolu-2", agent_id="task-1", parent_tool_use_id="toolu-1")
         script = self.claude_turns(
-            *started(), nested_call, native("claude.result"), claude_input("Second", CLAUDE_ID),
+            *started(), nested_call, native("claude.result"), *named_input("Second"),
             task("task_notification", status="completed"),
             # The parent works for the second turn before the child's start arrives.
             *started("toolu-3", run_id="run-3"),
             task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
                  tool_use_id="toolu-2", parent_task_id="task-1"),
             *claude_child_approval("child", "task-2", **ALLOW),
-            native("claude.result", uuid=SECOND_RESULT),
+            native("claude.result", uuid=SECOND_RESULT, user_message_uuid={"$var": "prompt"}),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
@@ -1184,7 +1198,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def test_claude_waiting_request_never_passes_as_unrecorded_once_its_start_arrived(self):
         script = self.claude_turns(
             task("task_started", task_type="local_agent", tool_use_id="missing"),
-            *claude_child_approval("child", **ALLOW)[:1], native("claude.result"),
+            *claude_child_approval("child", **ALLOW)[:1], own_result(),
             *claude_child_approval("child", **ALLOW)[1:],
         )
         async with self.client("claude", script) as client:
@@ -1238,24 +1252,22 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     @needs_debug_core
     async def test_claude_policy_never_decides_for_a_child_of_an_ended_turn(self):
         script = self.claude_turns(
-            *started(), native("claude.result"), claude_input("Second", CLAUDE_ID),
-            *claude_child_approval("old", **DENIAL), native("claude.result", uuid=SECOND_RESULT),
+            *started(), native("claude.result"), captured_input("Second"),
+            *claude_child_approval("old", **DENIAL), own_result(SECOND_RESULT),
         )
         script["version"] = "2.1.347 (Claude Code)"
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", "auto_deny")
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("claude", script, **hooks) as client:
-                session, events = await self.claude_session(
-                    client, effort=None, session="ephemeral", approval_policy="auto_deny")
-                async with session:
-                    await self.until(events, TurnFinished, outcome="completed")
-                    await self.accepted(session.send("Second"))
-                    async for event in events:
-                        self.assertNotIsInstance(event, ApprovalRequest)
-                        if isinstance(event, TurnFinished):
-                            break
-                    await self.ended(session, events)
+        async with self.client("claude", script, **hooks) as client:
+            session, events = await self.claude_session(
+                client, effort=None, session="ephemeral", approval_policy="auto_deny")
+            async with session:
+                await self.until(events, TurnFinished, outcome="completed")
+                await self.accepted(session.send("Second"))
+                async for event in events:
+                    self.assertNotIsInstance(event, ApprovalRequest)
+                    if isinstance(event, TurnFinished):
+                        break
+                await self.ended(session, events)
 
     async def stop_unplaced_child(self, *before, **after):
         """A known agent whose start names no user turn, and a stop that it ignores."""
@@ -1419,14 +1431,12 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
     async def policy_session(self, script, policy):
         """A Claude session whose driver decides by an automatic policy."""
         script["version"] = "2.1.347 (Claude Code)"
-        row = ("interactive", "claude", _run_rules.host_os(), "ask", "ephemeral", policy)
         hooks = {sessions.HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
-        with patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)):
-            async with self.client("claude", script, **hooks) as client:
-                session, events = await self.claude_session(
-                    client, effort=None, session="ephemeral", approval_policy=policy)
-                async with session:
-                    yield session, events
+        async with self.client("claude", script, **hooks) as client:
+            session, events = await self.claude_session(
+                client, effort=None, session="ephemeral", approval_policy=policy)
+            async with session:
+                yield session, events
 
     async def still_waiting(self, events, kind, seconds):
         """The next event of a kind, which must not come within `seconds`.
@@ -1452,8 +1462,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             await self.ended(session, events)
 
     def second_turn(self, *steps):
-        return [native("claude.result"), claude_input("Second", CLAUDE_ID), *steps,
-                native("claude.result", uuid=SECOND_RESULT)]
+        return [native("claude.result"), captured_input("Second"), *steps, own_result(SECOND_RESULT)]
 
     @needs_debug_core
     async def test_claude_policy_waits_for_the_call_of_a_start_and_never_guesses_a_turn(self):
@@ -1464,12 +1473,15 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
 
     @needs_debug_core
     async def test_claude_policy_never_decides_for_a_nested_agent_of_two_turns(self):
-        script = self.claude_turns(*started(), *self.second_turn(
+        script = self.claude_turns(
+            *started(), native("claude.result"), *named_input("Second"),
             task("task_notification", status="completed"), *started("toolu-3", run_id="run-3"),
             agent_call("toolu-2", agent_id="task-1", parent_tool_use_id="toolu-1"),
             task("task_started", task_type="local_agent", task_id="task-2", run_id="run-2",
                  tool_use_id="toolu-2", parent_task_id="task-1"),
-            *claude_child_approval("child", "task-2", **DENIAL)))
+            *claude_child_approval("child", "task-2", **DENIAL),
+            native("claude.result", uuid=SECOND_RESULT, user_message_uuid={"$var": "prompt"}),
+        )
         await self.refused_by_policy(script)
 
     @needs_debug_core
@@ -1477,7 +1489,7 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         script = self.claude_turns(
             task("task_started", task_type="local_agent", tool_use_id="missing"),
             claude_child_approval("child", behavior="deny")[0], task("task_notification", status="completed"),
-            native("claude.result"),
+            own_result(),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
@@ -1563,6 +1575,8 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))
@@ -1578,12 +1592,13 @@ class SubAgentSessionTest(sessions.NativeSessionCase):
             claude_control("interrupt", "stop-task-1"),
             native("claude.control_success", response={"request_id": "stop-task-1"}),
             {"wait_for_file": "killed"}, task("task_updated", patch={"status": "killed"}),
-            claude_input("Third", CLAUDE_ID),
-            native("claude.result", uuid="00000000-0000-4000-8000-000000000010"),
+            captured_input("Third"), own_result("00000000-0000-4000-8000-000000000010"),
         )
         async with self.client("claude", script) as client:
             session, events = await self.claude_session(client)
             async with session:
+                # An interrupt before the write drops the prompt the CLI expects.
+                await self.written("prompted")
                 await self.accepted(session.interrupt())
                 await self.until(events, TurnFinished)
                 await self.accepted(session.send("Second"))

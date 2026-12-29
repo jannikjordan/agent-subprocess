@@ -10,12 +10,21 @@ pub(crate) struct SettlementGate {
     pub resume: oneshot::Receiver<()>,
 }
 
+/// Whether the screening of a configured run still holds its sources when the
+/// result is published.
+#[derive(Default)]
+pub(crate) struct ScreenProbe {
+    pub screen: RefCell<std::sync::Weak<crate::screening::user_cli::screen::Screen>>,
+    pub held_at_finish: std::cell::Cell<Option<bool>>,
+}
+
 type SpawnHook = Box<dyn Fn(&Spec) -> io::Result<()>>;
 
 tokio::task_local! {
     pub(crate) static BEFORE_SPAWN: SpawnHook;
     pub(crate) static SETTLEMENT: RefCell<Option<SettlementGate>>;
     pub(crate) static BEFORE_FINISHED: Box<dyn Fn()>;
+    pub(crate) static SCREENED: std::rc::Rc<ScreenProbe>;
 }
 
 pub(crate) fn before_spawn(spec: &Spec) -> io::Result<()> {

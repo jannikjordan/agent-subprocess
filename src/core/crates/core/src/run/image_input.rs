@@ -31,8 +31,7 @@ mod budget;
 pub use budget::DecoderAllocator;
 
 pub(crate) const FEATURE: &str = "image_input";
-const MAX_BYTES: usize = 1_048_576;
-const MAX_ENCODED: usize = 1_572_864;
+use crate::rules::run_rules::table::{MAX_IMAGE_BASE64_BYTES as MAX_ENCODED, MAX_IMAGE_BYTES as MAX_BYTES, MAX_IMAGE_COUNT};
 /// Time from launch until the CLI has to accept the images or report its usage.
 const ACCEPTANCE_LIMIT: Duration = Duration::from_secs(30);
 
@@ -91,7 +90,7 @@ pub(crate) fn parse(raw: Option<&Value>) -> Result<Vec<Image>, ()> {
         return Ok(Vec::new());
     };
     let images: Vec<Image> = serde_json::from_str(raw.as_str().ok_or(())?).map_err(|_| ())?;
-    if !(1..=4).contains(&images.len()) {
+    if !(1..=MAX_IMAGE_COUNT).contains(&images.len()) {
         return Err(());
     }
     let mut total = 0;
@@ -109,12 +108,15 @@ pub(crate) fn parse(raw: Option<&Value>) -> Result<Vec<Image>, ()> {
 pub(crate) fn cleanup_failed() -> Failure {
     Failure::new(
         "image_cleanup_failed",
-        "Image processing could not be fully cleaned up.",
+        crate::rules::run_rules::table::IMAGE_CLEANUP_MESSAGE,
     )
 }
 
+/// The text of a request no image route takes, also as `feature_status` says it.
+pub(crate) const NO_ROUTE: &str = "Image input has no live-qualified route for this request.";
+
 pub(crate) fn unsupported() -> Failure {
-    refused("Image input has no live-qualified route for this request.")
+    refused(NO_ROUTE)
 }
 
 /// The CLI cannot take these images, and the prompt was not sent.

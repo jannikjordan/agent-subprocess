@@ -7,6 +7,21 @@ Check a language SDK's queue, control reserve and generated protocol tables.
 - The droppable set and every closed wire enumeration come from the
   schemas through `scripts/checks/gen_protocol_tables.py`, which writes each
   SDK's table into its source; a drift test per SDK runs its `check`.
+- The frame tables of every SDK come from the frame schemas: `_protocol_frames.py`
+  for Python, `Generated/Frames.g.cs` for C#. The constraints across members are
+  rules of the tables, read as
+  [the description](../../scripts/checks/protocol_writers/model.py) says. A test compares
+  that reading with the schemas and lists what differs.
+- What a schema does not say is an `x-` annotation beside it:
+  - `x-integer`: a whole number or an integer token.
+  - `x-unique`: a member that must not repeat.
+  - `x-max-bytes`: a byte limit.
+  - `x-check`: a named check of the SDK.
+  - `x-table`: the table of a `finished` member; null where the result has its own reader.
+- The generator refuses:
+  - an integer without `x-integer` and a `finished` member without `x-table`;
+  - an unknown annotation, and an unknown value of a frame annotation;
+  - a constraint it does not translate, and a shape whose constraints it would drop.
 - The run-mode rules (`x-run-mode-rules` in `run.schema.json`) and the static run
   evidence (`src/protocol/run-evidence.json`) go through the same generator into each SDK
   and into the core (`rules/run_rules/table.rs`).

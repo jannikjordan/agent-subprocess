@@ -50,8 +50,7 @@ fails with `core_error` before the SDK sends the request.
 
 ## Preflight
 
-- For schema, report and explicit delta requests, Python checks the selection before
-  creating a handle or starting the core.
+- The core checks the selection before the SDK creates a handle or writes the request.
 - Catch `RunSettingError(ValueError)` around `await client.run(request)`, entry to
   `async with client.start(request)`, or direct `Session(request, executable)`
   construction.
@@ -63,9 +62,8 @@ fails with `core_error` before the SDK sends the request.
 - A missing evidence cell explicitly names the required build and worker, so changing a
   local flag alone may not enable it.
 
-- Preflight reads feature presence before visiting either payload, even when a malformed
-  schema or report spec would fail conversion.
-- It checks the deadline and selector domains first.
+- The check carries feature presence only, not either payload, so a malformed schema or
+  report spec does not change the refusal.
 - It emits no event and leaves no handle to clean up.
 - Once a handle exists, discovery, compatibility and runtime failures remain failed
   results with one terminal event.

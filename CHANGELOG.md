@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.19.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- Set `model_literal=True` in Codex chats whose model ID is one plain lowercase word. Such a word is a short name now.
+- Pass a mapping to `Client(executables=...)`. A truthy value without usable `.items()` raises `ValueError`.
+- Call `feature_status` outside an event loop. It can now start the core and block for a moment.
+- Replace `ModelInfo.model` with `id`, and `aliases` with `family` and `is_latest`. [Table](docs/guides/model-catalog.md#upgrade-from-018)
+- Read stored model lists again. A pickled `ModelInfo` from 0.18 loads with `family` as `None`.
+- List providers again instead of loading a `ProviderInfo` pickled by 0.18. It no longer carries what `feature_status` needs.
+- Match `TurnFinished` by `turn_id`, not by order. Chats can contain turns your app did not send.
+- Update the core together with the SDK. An older core now ends every operation with one `core_error` and receives no request.
+- Handle `session_busy` for `user_cli` runs. It was reported as `core_error` without a resume.
+- Handle `invalid_request` for a `/` command that Claude refuses. Put a word before the slash to send it as text.
+- Handle `provider_error` in Claude chats when an answer cannot be assigned. With `provider_turns`, its reason is `answer_unassigned`.
+- Set the app's `SystemDrive` to the Windows drive for Codex `user_cli` runs, or they fail with `unsupported_setting`.
+
+### Added
+
+- **Codex short names:** `sol` or `luna` now work in chats and restricted runs. [Guide](docs/guides/model-catalog.md)
+- **Chats:** `SessionRequest.sub_agents` shows sub-agents' work within limits, ending with `AgentsFinished`, or switches them off.
+
+### Fixed
+
+- **Claude sign-in:** The browser method now says to use `gui` or `terminal` instead.
+- **Claude `/clear`:** background sub-agents of the old session are now stopped, not left running.
+- **Claude chats:** `/clear` no longer ends the chat. It goes on in a new native session, whose ID a new `SessionState` reports.
+- **Windows:** CLI processes get the Windows drive as `SystemDrive`, not the app's value.
+- **Status:** a failed inventory cleanup no longer reports run, chat or sign-in features as available.
+- **Chats:** An answer Claude writes by itself after background work now arrives as its own turn. It no longer ends your turn or mixes up answers.
+- **Python:** `Client(executables=...)` raises `ValueError` for a truthy value without usable `.items()`.
+- **Python:** requests are read once; no core outlives a closed loop or cancelled refusal.
+- **Python:** A run sends a `str` subclass as its characters and reads a launcher once, so what the core checks is what runs.
+- **Sessions:** a busy native session ends a configured run with `session_busy`.
+- **Claude:** a prompt it refuses as a command fails with `invalid_request`, not as an answer.
+- **Images:** reading a path on Windows no longer blocks other programs writing into its folders.
+- **Workspace trust:** A refused path, dry run or preview token now shows its own reason and message.
+
+### Changed
+
+- **Model list:** Claude has no `default` entry now; `is_default` marks that model if the CLI names it. [Guide](docs/guides/model-catalog.md)
+- **Model list:** Both providers list each model once, with `family`, `is_latest` and `is_default`.
+- **Chats:** `TurnStarted.command_id` can be `None` and `TurnFinished.follows_turn_id` is new.
+- **Python:** the core decides whether a chat is allowed and which decision an approval policy sends.
+- **Python:** the core decides whether a run is allowed; `client.start` returns after its answer. [Lifecycle](docs/reference/run-lifecycle.md)
+- **Python:** building a `Session` directly now waits for one short core check before it returns.
+- **Status:** After a failed listing, `feature_status` gives its reason, in the same rows as an answered question.
+- **Status:** `feature_status` shows the core's answer; a question with `selected` starts the core once.
+- **Sign-in:** A core result that contradicts itself, such as a failed one naming a timeout, is now refused.
+
+### Maintenance
+
+- **CI:** the parallel Python tests no longer crash on macOS when only ended processes are left.
+- **Rust core:** The Codex and Claude Code adapters are split into small files by job.
+- **Chats:** the core checks them before any CLI starts and names the policy decision when asked.
+- **Rust core:** File checks, sign-in setup and installer steps each share one implementation.
+- **Rust core:** Long files and functions are split by job, repeated failures have one constructor, and unneeded lint allows are gone.
+- **Rust core:** Runs and the provider list are split into small files, and a prompt is sent only with the results of its checks.
+- **Rust core:** The chat session driver is split by job, and a configured run is an explicit mode.
+- **Settings:** the core can tell whether a run is allowed before any provider CLI starts.
+- **Core:** Sign-in, status and logout results carry the sentences the Python SDK shows.
+- **Status:** the core answers chat and legacy status too; an inventory can carry the default answers.
+- **Status:** the core can answer which run and sign-in features a provider entry allows.
+- **Core:** Refused workspace trust arguments carry the Python SDK's sentences.
+- **Test fakes:** the scripted CLI and core stand-ins are split into one file per job.
+- **Tests:** two tests no longer fail when parallel load delays a pipe or a Windows file release.
+- **SDKs:** the generator describes protocol frames without a language, with every constraint of the schemas, and also writes the C# tables.
+- **CI:** the Python test modules run side by side.
+- **Cleanup:** descendants and the console end with a dropped run. Apps notice no change.
+- **Python SDK:** the frame tables, codes and opt-in maps come from the protocol schemas.
+- **Core:** Python shows sign-in, install, update and trust answers as the core sends them.
+- **Settings:** a recording of the Python answers for every setting guards the move into the core.
+- **SDKs:** check for provider and capability decisions that belong in the core.
+
 ## 0.18.0
 
 <!-- Generated from changes/ -->

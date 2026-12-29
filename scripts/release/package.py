@@ -3,13 +3,11 @@
 import argparse
 import asyncio
 import base64
-import ctypes
 import hashlib
 import importlib.metadata
 import json
 import os
 import shutil
-import signal
 import stat
 import struct
 import subprocess
@@ -24,6 +22,10 @@ import zipfile
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
+
+# -I keeps the script's own folder off the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from process_tree import CREATE_SUSPENDED, await_exit, group_kill, reap, windows_job  # noqa: E402
 
 SUMMARY = __doc__
 ROOT = Path(__file__).resolve().parents[2]
@@ -62,11 +64,9 @@ MAC_FIXED_ROOTS = ("/opt/homebrew", "/usr/local", "/usr/bin", "/usr/lib/node_mod
 # A Linux canary exercises a real Codex candidate without writing to a system directory.
 LINUX_CANARY = "/usr/local/bin/codex"
 CANARY_VISIBLE = 19  # fake-cli --package-paths-absent
-# Windows process creation flag: start suspended until the job holds it.
-CREATE_SUSPENDED = 0x4
 # How much of a core's stdout the gate reads at once; it keeps only the count.
 READ_CHUNK = 65536
-# The deployment override of the core (see agent_subprocess._core).
+# The deployment override of the core (see agent_subprocess._transport.locate).
 CORE_PATH_VARIABLE = "AGENT_SUBPROCESS_CORE_PATH"
 # The release skip set that `cargo test --release` recorded next to a harness.
 RELEASE_SKIPS = "release-skips.txt"
@@ -387,7 +387,7 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
     )
     try:
         kill = windows_job(process) if os.name == "nt" else lambda: group_kill(process)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         process.stdin.close()
         process.stdout.close()
         raise
@@ -402,21 +402,24 @@ def run_refused(command: list[str], env: dict[str, str], cwd: Path) -> tuple[int
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     try:
-        status = process.wait(timeout=max(0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        status = None
-    reader.join(timeout=max(0, deadline - time.monotonic()))
-    held = reader.is_alive()
-    # Whatever the core left behind goes with its group or job.
-    kill()
-    reap(process)
-    reader.join(timeout=ARGUMENT_GATE_SECONDS)
-    process.stdin.close()
-    if not reader.is_alive():
-        process.stdout.close()
+        try:
+            ended = await_exit(process, max(0, deadline - time.monotonic()))
+            reader.join(timeout=max(0, deadline - time.monotonic()))
+            held = reader.is_alive()
+        finally:
+            # Whatever the core left behind goes with its group or job.
+            try:
+                kill()
+            finally:
+                reap(process)
+    finally:
+        reader.join(timeout=ARGUMENT_GATE_SECONDS)
+        process.stdin.close()
+        if not reader.is_alive():
+            process.stdout.close()
     if failures:
         raise failures[0]
-    return status, sum(written), held
+    return process.returncode if ended else None, sum(written), held
 
 
 def count_bytes(stream) -> int:
@@ -425,69 +428,6 @@ def count_bytes(stream) -> int:
     while chunk := os.read(stream.fileno(), READ_CHUNK):
         count += len(chunk)
     return count
-
-
-def reap(process: subprocess.Popen) -> None:
-    """Wait a bounded time for a killed process, killing it directly if it lingers.
-
-    Raises `subprocess.TimeoutExpired` when even that does not end it.
-    """
-    try:
-        process.wait(timeout=ARGUMENT_GATE_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=ARGUMENT_GATE_SECONDS)
-
-
-def group_kill(process: subprocess.Popen) -> None:
-    """Kill the POSIX process group `process` leads."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
-def windows_job(process: subprocess.Popen):
-    """Put a suspended Windows process into a new job object, then resume it.
-
-    The process starts suspended so no descendant can escape the job. Returns
-    the function that kills everything in the job and closes it. On any
-    failure the process is killed and reaped, the job closed and `OSError`
-    raised.
-    """
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-    kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-    kernel32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint)
-    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-    ntdll = ctypes.WinDLL("ntdll")
-    ntdll.NtResumeProcess.argtypes = (ctypes.c_void_p,)
-    ntdll.NtResumeProcess.restype = ctypes.c_long
-
-    def fail(action: str, code: int):
-        process.kill()
-        reap(process)
-        raise OSError(code, f"cannot {action}")
-
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        fail("create a job object", ctypes.get_last_error())
-    if not kernel32.AssignProcessToJobObject(job, int(process._handle)):
-        error = ctypes.get_last_error()
-        kernel32.CloseHandle(job)
-        fail("put the core into a job object", error)
-    if status := ntdll.NtResumeProcess(int(process._handle)):
-        kernel32.TerminateJobObject(job, 1)
-        kernel32.CloseHandle(job)
-        fail("resume the core", status)
-
-    def kill() -> None:
-        # A job that cannot be terminated still holds the core itself.
-        if not kernel32.TerminateJobObject(job, 1):
-            process.kill()
-        kernel32.CloseHandle(job)
-
-    return kill
 
 
 def harness_executable(messages: Path) -> Path:

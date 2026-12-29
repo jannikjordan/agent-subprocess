@@ -37,7 +37,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
 | --- | --- |
 | Identity | `session_ref`, `provider`, `cwd` |
 | Profile | `permissions` (`user_cli` or `app_tools`), `workspace_trusted`, `approval_mode` |
-| Optional model and history | `model`, `effort`, `session`, `resume_session_id`, `title` |
+| Optional model and history | `model`, `model_literal` ([short names](inventory.md#model-catalog-extensions)), `effort`, `session`, `resume_session_id`, `title` |
 | Optional bounds | `startup_timeout_seconds`, `turn_deadline_seconds`, `approval_timeout_seconds`, `idle_close_seconds` ([effects](flow-control.md#session-bounds)) |
 | Optional launch | `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
 
@@ -46,7 +46,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
 ### Example session
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.18.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.19.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","cli_update","windows_install","run_user_cli","run_usage","turn_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","agent_approvals","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","image_generation","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases","model_names","chat_model_names"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -115,7 +115,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
   `unrestricted_ack_required`.
 - A malformed acknowledgement returns `invalid_request`.
 - Selecting `auto_review` is its opt-in.
-- The SDK omits the acknowledgement for legacy modes.
+- The other modes ignore the acknowledgement. The SDK sends it as the app gave it.
 
 ## Workspace trust for configured sessions
 
@@ -146,10 +146,9 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 ## Mixed versions
 
 - An SDK sends `open_session` only to a core that lists `interactive`.
-- Against a core that does not, the SDK settles the session `failed` with
-  `unsupported_setting` without writing a request and ends the core as after a failed
-  handshake: the core works but does not offer the operation, so this is not
-  `core_error`.
+- A core older than the SDK, one without `interactive` included, receives nothing. The
+  session settles `failed` with `core_error`:
+  `The core is older than this SDK. Update the core or remove AGENT_SUBPROCESS_CORE_PATH.`
 - An SDK that does not know `interactive` never sends session frames, and a core never
   sends a `session_event`, a session result or an interactive error code or reason to a
   run or an inventory.
@@ -172,11 +171,13 @@ See [session attestation](session-attestation.md) for the core's store and mode 
   - A reused ID is a frame error.
   - The next new ID after the limit is rejected with `command_limit` and the session
     ends `failed` with the same code.
-- Turns run one at a time.
+- Turns of the app run one at a time. A turn the CLI starts by itself can run beside one ([below](#turns-the-cli-starts-by-itself)).
   - An accepted `send` yields `turn_started` with the core's `turn_id` and the command's
     ID; every event of the turn carries the `turn_id`, and `turn_finished` closes it
     exactly once with `completed`, `interrupted`, `failed` (with an error) or
     `plan_accepted` (with `next_mode`, see approvals).
+  - Only `usage` can follow `turn_finished`, and after `/clear` the `failed` end of a
+    tool call still open.
   - `send` while a turn runs is `turn_active`.
 - A `send` received during startup stays pending. The core accepts it
   after dispatch to a ready adapter. If startup fails or the send is
@@ -211,3 +212,27 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 - Values such as `approval_mode`, `decision` and `next_mode` are open
   identifiers in commands: the SDK forwards them unchanged and the core
   decides. In core frames every enumeration is closed.
+
+## Turns the CLI starts by itself
+
+After a background agent or shell task ended, Claude can answer on its own, also while a message waits for its answer. A Codex child's result does not wake its parent.
+
+- A core that shows such turns lists `provider_turns` in `hello.features`. An SDK then sends `provider_turns: true` in `open_session`. The app sets nothing.
+- `turn_started` of such a turn has `command_id: null`. Its `turn_finished` names in `follows_turn_id` the user turn whose background work caused it, or null when unknown.
+- At most one turn of the app is open. A turn of the CLI stays open beside it until its requests are settled, so more than one can be. `interrupt` and `turn_deadline_seconds` apply to all of them.
+- The core shows at most 16 turns of the CLI whose `turn_finished` is not written yet. Further ones run unseen and their requests are refused.
+- A request inside a turn of the CLI is bound to that turn. An automatic policy grants it only while a turn of the app is open too.
+- A result with the CLI's `task-notification` origin and no message ID never ends a turn of the app.
+- A missing message ID proves nothing. While background work ran or ended since the last result, or the user turn waits for its own `init`, the owner of the main agent's frames is unclear.
+- The core then holds those frames until the CLI names the message or the result names its cause, at most 5 s, 64 frames or 1 MiB. A reply taken before the background work keeps the rest in the user turn.
+- A sub-agent's request is held too when the SDK knows no sub-agent requests. Only approvals under an automatic policy are not held. They are decided at once.
+- If the part of such a decision becomes a turn of the CLI, the grant is withdrawn. A request that reuses an ID withdraws the earlier card at once.
+- At a bound the frames are shown as a turn of their own: an answer that cannot be placed. It ends when the message is named; the user turn then continues.
+- A replay, a sub-agent's result and a record or request of another session change nothing.
+- A result without any sign, when nothing is held, counts once and proves nothing. A result that names the message and whose answer no frame showed brings the answer with it.
+- A result without any sign, after a reply that could not be placed, ends that turn. Without a new `init` within 10 s the core interrupts the CLI.
+- Once the CLI accepted the interrupt and ended the turn of that message, the user turn ends as `failed` with `provider_error` and reason `answer_unassigned`.
+- `send` is refused until then. A refused or unfinished interrupt ends the session.
+- Without `provider_turns` none of this is shown, requests inside such a turn are refused, and the failure carries no reason. The user turn still never ends with another answer.
+- One-turn runs end with their own result. A later turn of the CLI does not fail them.
+- Events of a turn of the CLI can come before the `turn_finished` of the turn before it. Match them by `turn_id`.

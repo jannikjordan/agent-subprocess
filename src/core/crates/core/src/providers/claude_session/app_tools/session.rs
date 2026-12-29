@@ -3,16 +3,17 @@
 //! The [`Guard`] checks every frame first. The ordinary Claude [`Connection`]
 //! then handles prompts, turn events, interrupts and close.
 
-use super::super::{Connection, Settings, closed_before_spawn};
-use super::*;
+use std::sync::atomic::AtomicBool;
 use crate::base::failure::Error;
-use crate::run::operation::isolated_claude_environment;
-use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use crate::base::time::at;
 use crate::providers::session_events;
+use crate::run::operation::isolated_claude_environment;
 use crate::session::{
     Adapter, Control as Command, OpenSession, ProviderEvents, TitleControl, Transport,
 };
-use std::sync::atomic::AtomicBool;
+use crate::system::platform::schema_file::profile_directory::ProfileDirectory;
+use super::*;
+use super::super::{Connection, Settings};
 
 impl Events for mpsc::UnboundedSender<ToolEvent> {
     fn app_tool(&self, event: ToolEvent) {
@@ -75,6 +76,8 @@ impl Adapter for AppSession {
     ) -> Transport {
         let settings = Settings {
             child_requests: crate::session::authority::ChildRequests::AsBefore,
+            provider_turns: false,
+            sub_agents: Default::default(),
             configured: None,
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
@@ -126,7 +129,7 @@ impl AppSession {
         let claude = |links| async {
             let (relay, replies) = tokio::select! {
                 biased;
-                command = controls.recv() => return closed_before_spawn(command, events).await,
+                command = controls.recv() => return events.closed_before_spawn(command, codec::invalid()).await,
                 connected = connect(config, &fence, links, stop, ready_by) => connected?,
             };
             verify_store(store, ready_by).await?;
@@ -208,7 +211,7 @@ impl App<'_> {
             reply = async { self.replies.as_mut().unwrap().recv().await }, if self.replies.is_some() => {
                 reply.map_or(Input::Lost, Input::Reply)
             }
-            () = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => Input::Due,
+            () = at(wake) => Input::Due,
         }
     }
 }

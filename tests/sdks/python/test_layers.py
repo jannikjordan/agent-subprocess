@@ -14,20 +14,21 @@ import agent_subprocess
 PACKAGE = Path(agent_subprocess.__file__).parent
 # __init__ sits above every layer and is not listed.
 LAYERS = (
-    "_protocol_tables", "_models _image_input _image_path_windows _session_events", "_approval_policy _run_rules",
-    "_wire _session_wire", "_install _update _trust _auth", "_core", "_session_queue", "_session_api", "_client",
+    "_core _protocol_tables _codec.__init__ _codec.json_syntax _operations.__init__ _transport.__init__",
+    "_models _outcome _image_input _image_path_windows _session_events _run_tags", "_codec.fields", "_protocol_frames",
+    "_codec.errors _codec.outbound _codec.line_reader _codec.exact_payload _codec.frame_reader _codec.results "
+    "_codec.run_request _codec.providers _codec.check _codec.inbound _codec.session",
+    "_settings",
+    "_install _update _trust _auth _transport.decision _transport.locate _transport.spawn _transport.exit_watch",
+    "_operations.requests", "_transport.startup _transport.check_stage", "_transport.core_process",
+    "_transport.flow _transport.lifecycle _transport.launch _transport.handshake _transport.reader _transport.deciding",
+    "_transport.core_transport", "_run_check", "_status", "_session_queue", "_session_api", "_client",
 )
 UPWARD = """
-_auth:AuthSession -> _core
-_models:ProviderInfo -> _run_rules
-_run_rules:_configured_inputs_failure -> _wire
-_run_rules:_one_app_server -> _wire
-_run_rules:native_artifact_dir -> _wire
-_run_rules:operation_status -> _auth
-_run_rules:preflight -> _wire
-_session_events:public_event -> _wire
-_wire:_gui_auth_status -> _auth
-_wire:_provider_info -> _install
+_auth:AuthSession -> _transport.core_transport
+_codec.providers:_provider_info -> _install
+_models:ProviderInfo -> _status
+_session_events:public_event -> _codec.results
 """
 
 

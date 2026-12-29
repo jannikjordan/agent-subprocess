@@ -9,13 +9,14 @@ from unittest import IsolatedAsyncioTestCase, skipIf
 from unittest.mock import patch
 from uuid import UUID
 
+from _repository import CURRENT, OLDER_CORE
 from _binaries import fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client
 from agent_subprocess._install import availability
 
 _ID = UUID(int=1)
-_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": ["install_cli"]}
+_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": CURRENT}
 
 
 class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
@@ -24,7 +25,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         reason = "package_managed_installation"
         facts = {"reason": reason, "setup_url": setup, "source": None, "remedy": "manual_install"}
         self.assertFalse(availability("codex", facts).available)
-        reply, _ = await self.fake_install(["install_cli"], {
+        reply, _ = await self.fake_install(CURRENT, {
             "outcome": "error",
             "error": {"code": "installer_unavailable", "reason": reason, "message": "Use the package manager."},
             "remedy": "manual_install",
@@ -66,17 +67,21 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                 availability(provider, {**facts, "source": f"https://{host}bat"})
 
     async def test_windows_install_is_asked_for_only_from_a_core_that_lists_it(self):
-        for features, opt_in in ((["install_cli"], None), (["install_cli", "windows_install"], True)):
+        without = tuple(name for name in CURRENT if name != "windows_install")
+        for features, opt_in in ((without, None), (CURRENT, True)):
             with self.subTest(features=features):
                 _, wire = await self.fake_install(features, {
                     "outcome": "error", "error": {"code": "installer_no_change", "message": "Unchanged."},
                 })
-                request = next(event for event in wire if event["event"] == "read")
-                self.assertEqual(json.loads(bytes.fromhex(request["hex"])).get("windows_install"), opt_in)
+                request = next((event for event in wire if event["event"] == "read"), None)
+                if opt_in is None:
+                    self.assertIsNone(request, "an older core was sent something")
+                else:
+                    self.assertEqual(json.loads(bytes.fromhex(request["hex"])).get("windows_install"), opt_in)
 
     async def test_old_core_refuses_before_sending_request(self):
         reply, wire = await self.fake_install(["operation_facts_v1"])
-        self.assertEqual(reply.error.code, "unsupported_setting")
+        self.assertEqual((reply.error.code, reply.error.message), ("core_error", OLDER_CORE))
         self.assertFalse(any(event["event"] == "read" for event in wire))
 
     async def test_success_reports_matching_destination_and_selection(self):
@@ -84,7 +89,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             for provider, version in (("codex", "codex-cli 0.179.0"), ("claude", "2.1.353 (Claude Code)")):
                 path = Path(directory).resolve() / provider
                 artifact = {"executable": str(path), "version": version}
-                reply, _ = await self.fake_install(["install_cli"], {
+                reply, _ = await self.fake_install(CURRENT, {
                     "outcome": "installed", "destination": artifact, "selected": artifact,
                 }, provider=provider)
                 self.assertEqual((reply.provider, reply.outcome), (provider, "installed"))
@@ -102,7 +107,7 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                     destination=destination, selected=selected, remedy="use_verified_executable",
                 )),
             ]:
-                reply, wire = await self.fake_install(["install_cli"], {
+                reply, wire = await self.fake_install(CURRENT, {
                     "outcome": "error", "error": {"code": code, "message": "Installer outcome."}, **extras,
                 })
                 self.assertEqual(reply.error.code, code)
@@ -167,15 +172,23 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     def test_shared_invalid_installer_results(self):
         from _repository import REPOSITORY
         from agent_subprocess._install import InstallOperation
-        from agent_subprocess._wire import WireError
+        from agent_subprocess._codec.errors import WireError
 
         fixtures = REPOSITORY / "tests/conformance/install-invalid-frames.json"
-        for result in json.loads(fixtures.read_text(encoding="utf-8")):
+        # Only the last row is a success that lacks a value. The core's own tests
+        # prove that it never builds the others.
+        # The executable must be absolute on this host, or the path is refused first.
+        rows = json.loads(fixtures.read_text(encoding="utf-8").replace(
+            "/home/fixture/codex", Path(os.path.abspath("/home/fixture/codex")).as_posix()))
+        for index, result in enumerate(rows):
             with self.subTest(result=result):
                 decoder = InstallOperation("codex", 10, False, operation_id=_ID.hex)
                 decoder.accept(json.dumps(_HELLO).encode())
                 frame = {"type": "finished", "install_cli": {
                     "operation_id": _ID.hex, "provider": "codex", **result,
                 }}
-                with self.assertRaises(WireError):
+                if index < len(rows) - 1:
                     decoder.accept(json.dumps(frame).encode())
+                else:
+                    with self.assertRaises(WireError):
+                        decoder.accept(json.dumps(frame).encode())

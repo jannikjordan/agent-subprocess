@@ -1,5 +1,8 @@
+use super::connection::{browser_url, challenge};
+use crate::rules::run_rules::table;
 use super::*;
 use crate::wire::protocol;
+use serde_json::Value;
 use std::cell::RefCell;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -138,6 +141,8 @@ async fn saturated_writer_cancels_the_provider_without_publishing_a_challenge() 
     };
     let events = Event {
         finished: std::sync::atomic::AtomicBool::new(false),
+        method: Some(Method::Device),
+        gui_started: std::sync::atomic::AtomicBool::new(false),
         identity: &id,
         writer: &writer,
         stop: &stop,
@@ -221,4 +226,58 @@ async fn saturated_writer_cancels_the_provider_without_publishing_a_challenge() 
     })
     .await
     .unwrap();
+}
+
+/// The list every SDK checks too.
+const ADDRESSES: &str =
+    include_str!("../../../../../../../../tests/conformance/auth-addresses.json");
+
+#[test]
+fn accepts_and_refuses_the_shared_sign_in_addresses() {
+    let file: serde_json::Value = serde_json::from_str(ADDRESSES).unwrap();
+    for (list, accepted) in [("accepted", true), ("refused", false)] {
+        for url in file[list].as_array().unwrap() {
+            assert_eq!(browser_url(url.as_str().unwrap()), accepted, "{url}");
+        }
+    }
+}
+
+#[test]
+fn accepts_and_refuses_the_shared_device_addresses_and_codes() {
+    let file: serde_json::Value = serde_json::from_str(ADDRESSES).unwrap();
+    let device = &file["device"];
+    let fixed = [
+        ("urls", "verificationUrl", "userCode", "ABCD"),
+        ("codes", "userCode", "verificationUrl", table::AUTH_DEVICE_URL),
+    ];
+    for (list, member, other, value) in fixed {
+        for (verdict, accepted) in [("accepted", true), ("refused", false)] {
+            for case in device[list][verdict].as_array().unwrap() {
+                let answer = serde_json::json!({ member: case, other: value });
+                let challenge = challenge(Method::Device, &answer);
+                assert_eq!(challenge.is_some(), accepted, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_device_code_constraint_of_the_schema_judges_the_shared_codes() {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../../../src/protocol/schema/auth-event.schema.json"
+    ))
+    .unwrap();
+    let code = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|frame| frame["properties"]["data"]["properties"].get("code"))
+        .unwrap();
+    let validator = jsonschema::validator_for(code).unwrap();
+    let file: serde_json::Value = serde_json::from_str(ADDRESSES).unwrap();
+    for (verdict, accepted) in [("accepted", true), ("refused", false)] {
+        for case in file["device"]["codes"][verdict].as_array().unwrap() {
+            assert_eq!(validator.is_valid(case), accepted, "{case}");
+        }
+    }
 }

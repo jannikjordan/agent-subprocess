@@ -1,6 +1,7 @@
 //! Dedicated host authentication operations for the installed provider.
 use crate::install::compat::{HelpCache, Installation};
 use crate::base::failure::{Error, Failure, Result};
+use crate::rules::run_rules::table;
 use crate::run::operation;
 use crate::system::process::{Stop, StopReason};
 use crate::wire::protocol::{self, Writer};
@@ -32,6 +33,17 @@ enum Method {
     Device,
     Gui,
     Terminal,
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Device => "device",
+            Self::Gui => "gui",
+            Self::Terminal => "terminal",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -116,6 +128,9 @@ pub(crate) struct Event<'a> {
     identity: &'a Identity,
     writer: &'a Writer,
     stop: &'a Stop,
+    method: Option<Method>,
+    /// The app has been told that the CLI started its GUI sign-in.
+    gui_started: std::sync::atomic::AtomicBool,
     finished: std::sync::atomic::AtomicBool,
 }
 
@@ -131,17 +146,29 @@ impl Event<'_> {
         result["status"] = json!(snapshot.status.name());
         result["plan"] = json!(snapshot.plan);
         result["cancellation"] = json!(cancellation);
+        let route = public::Route {
+            provider: self.identity.provider,
+            action: self.identity.action,
+            method: self.method,
+            gui_started: self.gui_started.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        let error = error.map(|error| public::failure(&route, &snapshot.status, error));
         set_outcome(&mut result, error);
         self.writer.finish_auth(result);
     }
 
     fn emit(&self, progress: Progress, deadline: Instant) -> Result<()> {
+        let gui = matches!(progress, Progress::Gui);
         if self.writer.auth_event(
             self.identity.envelope(),
             progress,
             self.stop.clone(),
             deadline,
         ) {
+            if gui {
+                self.gui_started
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(());
         }
         crate::system::process::check_deadline(deadline)?;
@@ -173,7 +200,7 @@ impl Progress {
     }
 
     pub(crate) fn timeout_failure(&self) -> Failure {
-        auth_timeout(matches!(self, Self::Device(..)))
+        public::timeout(matches!(self, Self::Device(..)))
     }
 
     pub(crate) fn is_challenge(&self) -> bool {
@@ -206,6 +233,32 @@ impl Status {
             Self::Unknown => "unknown",
         }
     }
+
+    /// The provider inventory's name, which does not say "signed in" for both.
+    fn inventory_name(&self) -> &'static str {
+        match self {
+            Self::Eligible => "signed_in",
+            Self::Ineligible => "subscription_required",
+            Self::Out | Self::Unknown => self.name(),
+        }
+    }
+}
+
+/// Create a private default store when nothing is at its path. Each provider
+/// decides when to call it and maps the error to its own text.
+fn create_missing_home(home: &Path) -> std::io::Result<()> {
+    let absent = std::fs::symlink_metadata(home)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if absent {
+        crate::system::platform::create_private_directory(home).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn interruption(stop: &Stop) -> Failure {
@@ -213,16 +266,6 @@ pub(crate) fn interruption(stop: &Stop) -> Failure {
         Some(StopReason::Invalid) => Failure::invalid_frame(),
         _ => Failure::cancelled(),
     }
-}
-
-fn auth_timeout(device: bool) -> Failure {
-    if device {
-        return Failure::new(
-            "timeout",
-            "The authentication operation exceeded its deadline. If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
-        );
-    }
-    Failure::timeout()
 }
 
 pub(crate) async fn run(
@@ -236,14 +279,12 @@ pub(crate) async fn run(
         identity: &id,
         writer,
         stop,
+        method: request.as_ref().and_then(|request| request.method),
+        gui_started: std::sync::atomic::AtomicBool::new(false),
         finished: std::sync::atomic::AtomicBool::new(false),
     };
     let mut snapshot = Snapshot::default();
     let mut cancellation = None;
-    let device = id.provider == Provider::Codex
-        && request
-            .as_ref()
-            .is_some_and(|request| request.method == Some(Method::Device));
     let gui = id.provider == Provider::Claude
         && request
             .as_ref()
@@ -279,14 +320,7 @@ pub(crate) async fn run(
         stop.reason(),
         deadline.is_some_and(|end| Instant::now() >= end),
     );
-    let error = error.map(|error| {
-        let error = if gui { error } else { legacy_failure(error) };
-        if device && error.code == "timeout" {
-            auth_timeout(true)
-        } else {
-            error
-        }
-    });
+    let error = error.map(|error| if gui { error } else { legacy_failure(error) });
     events.finish(snapshot, cancellation, error);
 }
 
@@ -324,8 +358,24 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 
 mod claude;
 mod codex;
+pub(crate) mod public;
 
-fn minimum(provider: Provider) -> [u32; 3] {
+/// The reasons of a failed CLI detection, then those only the GUI route has.
+pub(crate) const DETECTION_REASONS: [&str; 4] =
+    ["cli_missing", "cli_too_old", "auth_check_failed", "unsupported_setting"];
+pub(crate) const GUI_REASONS: [&str; 3] =
+    ["unqualified_platform", "desktop_unavailable", "unsupported_provider"];
+
+/// The error code a sign-in request gets for the reason its GUI route is closed.
+pub(crate) fn gui_failure_code(reason: &str) -> &str {
+    match reason {
+        "desktop_unavailable" => "auth_terminal_required",
+        "unsupported_provider" => "unsupported_setting",
+        other => other,
+    }
+}
+
+pub(crate) fn minimum(provider: Provider) -> [u32; 3] {
     match provider {
         Provider::Claude => [2, 1, 351],
         Provider::Codex => [0, 178, 0],
@@ -361,8 +411,7 @@ async fn select<'a, T>(
     operation::check_executable(executable)?;
     let candidates = if let Some(argv) = executable {
         if argv.len() != 1 {
-            return Err(Failure::new(
-                "unsupported_setting",
+            return Err(Failure::unsupported(
                 "Authentication requires an executable without argument prefixes.",
             )
             .into());
@@ -391,11 +440,7 @@ async fn select<'a, T>(
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
             {
-                return Err(Failure::new(
-                    "unsupported_setting",
-                    "Windows requires a native .exe provider launcher.",
-                )
-                .into());
+                return Err(Failure::native_launcher_required().into());
             }
             let installation = Installation::new(
                 provider,
@@ -444,12 +489,18 @@ async fn select<'a, T>(
         crate::system::process::settle_orphans(deadline).await?;
     }
     Err(first.unwrap_or_else(|| {
-        Failure::new(
-            "cli_missing",
-            "Install the requested official provider CLI.",
-        )
+        Failure::cli_missing()
         .into()
     }))
+}
+
+/// The sign-in routes that rest on the CLI probe; the others refuse on their own.
+pub(crate) fn probe_routes(provider: Provider) -> [&'static str; 3] {
+    let sign_in = match provider {
+        Provider::Codex => "device_sign_in",
+        Provider::Claude => "terminal_sign_in",
+    };
+    ["auth_status", "sign_out", sign_in]
 }
 
 pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
@@ -457,10 +508,9 @@ pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
     let code = info.error.as_ref().map(|error| error.code);
     let reason = match code {
         None => None,
-        Some("cli_missing") => Some("cli_missing"),
-        Some("cli_too_old") => Some("cli_too_old"),
-        Some("unsupported_setting") => Some("unsupported_setting"),
-        Some(_) => Some("auth_check_failed"),
+        Some(code) => Some(
+            DETECTION_REASONS.into_iter().find(|reason| *reason == code).unwrap_or("auth_check_failed"),
+        ),
     };
     json!({"auth": {
         "reason": reason,
@@ -470,7 +520,7 @@ pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
 
 pub(crate) fn legacy_failure(error: Failure) -> Failure {
     if matches!(error.code, "cli_too_old" | "auth_check_failed") {
-        Failure::new("unsupported_setting", error.message)
+        Failure::unsupported(error.message)
     } else {
         error
     }

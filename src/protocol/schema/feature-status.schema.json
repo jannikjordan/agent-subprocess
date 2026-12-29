@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/feature-status.schema.json",
+  "title": "feature_status",
+  "description": "SDK to core, the first and only frame of a process, sent only when hello lists feature_status. Asks which features a run or chat could use, or which sign-in routes are open. The core answers with a status frame, starts no CLI and reads no provider file. After it only the end of input may follow. facts is one provider's inventory entry as list_providers sent it, or only its provider for a value no inventory made; core_features is the hello.features of the core that sent it, and requested_operation the operation that inventory asked for. The core takes the facts as data: an unknown member or value, a value beyond its limit or facts that contradict one another make the frame invalid.",
+  "type": "object",
+  "required": ["type", "id", "query", "facts", "core_features"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"const": "feature_status"},
+    "id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "query": {"oneOf": [{"$ref": "#/$defs/auth_query"}, {"$ref": "#/$defs/run_query"}, {"$ref": "#/$defs/legacy_query"}]},
+    "facts": {
+      "description": "One provider's entry, with the shapes of the list_providers answer and the limits the core enforces.",
+      "type": "object",
+      "required": ["provider"],
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"$ref": "common.schema.json#/$defs/provider"},
+        "executable": {"$ref": "common.schema.json#/$defs/provider_info/properties/executable", "maxLength": 98304},
+        "version": {"$ref": "common.schema.json#/$defs/provider_info/properties/version", "maxLength": 32768},
+        "compatible": {"$ref": "common.schema.json#/$defs/provider_info/properties/compatible"},
+        "auth_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_status"},
+        "auth_source": {"$ref": "common.schema.json#/$defs/provider_info/properties/auth_source"},
+        "plan": {"$ref": "common.schema.json#/$defs/provider_info/properties/plan", "maxLength": 32768},
+        "limits": {"$ref": "common.schema.json#/$defs/provider_info/properties/limits", "maxItems": 512, "items": {"additionalProperties": false, "properties": {"kind": true, "used_percent": true, "resets_at": true, "window_minutes": true}}},
+        "usage_status": {"$ref": "common.schema.json#/$defs/provider_info/properties/usage_status"},
+        "error": {"$ref": "common.schema.json#/$defs/provider_info/properties/error", "allOf": [{"$ref": "#/$defs/closed_error"}]},
+        "features": {"$ref": "common.schema.json#/$defs/provider_info/properties/features", "maxItems": 512, "items": {"maxLength": 32768}},
+        "models": {"$ref": "common.schema.json#/$defs/provider_info/properties/models"},
+        "model_catalog_error": {"$ref": "common.schema.json#/$defs/provider_info/properties/model_catalog_error", "allOf": [{"$ref": "#/$defs/closed_error"}]},
+        "feature_checks": {"$ref": "common.schema.json#/$defs/provider_info/properties/feature_checks", "additionalProperties": false, "properties": {
+          "run": {"$ref": "common.schema.json#/$defs/run_candidate_checks", "allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 128}}, "unevaluatedProperties": false},
+          "interactive": {"$ref": "common.schema.json#/$defs/interactive_candidate_checks", "allOf": [{"$ref": "#/$defs/candidate_limits"}], "properties": {"evidence": {"maxItems": 512}, "ephemeral_error": {"$ref": "#/$defs/closed_error"}}, "unevaluatedProperties": false},
+          "auth": {"maxProperties": 128, "additionalProperties": {"maxLength": 4096}}
+        }},
+        "operation_facts_v1": {"$ref": "common.schema.json#/$defs/provider_info/properties/operation_facts_v1"}
+      }
+    },
+    "core_features": {"type": "array", "maxItems": 128, "items": {"type": "string"}},
+    "requested_operation": {"enum": ["run", "interactive", "auth", null]}
+  },
+  "$defs": {
+    "problem": {"additionalProperties": false, "properties": {"problem": {"maxLength": 4096}, "minimum_version": true}},
+    "closed_error": {"additionalProperties": false, "properties": {"code": true, "message": {"maxLength": 4096}, "reason": true, "tool": true, "remedy": true, "resets_at": true}},
+    "candidate_limits": {
+      "properties": {
+        "problem": {"maxLength": 4096},
+        "deferred": {"maxItems": 16, "items": {"maxLength": 64, "pattern": "^[a-z_]*$"}},
+        "route_checks": {"maxProperties": 128, "additionalProperties": {"maxLength": 4096}},
+        "probe_error": {"$ref": "#/$defs/closed_error"},
+        "app_tools": {"$ref": "#/$defs/problem"},
+        "app_tools_multi_server": {"$ref": "#/$defs/problem"},
+        "app_tools_system_prompt": {"$ref": "#/$defs/problem"}
+      }
+    },
+    "auth_query": {
+      "type": "object",
+      "required": ["operation"],
+      "additionalProperties": false,
+      "properties": {"operation": {"const": "auth"}}
+    },
+    "run_query": {
+      "type": "object",
+      "x-app-profile": "app_tools",
+      "required": ["operation", "permissions", "session", "resume", "selected", "approval_mode", "native_tools"],
+      "additionalProperties": false,
+      "properties": {
+        "operation": {"enum": ["run", "interactive"]},
+        "permissions": {"enum": ["prompt_only", "workspace_read", "user_cli", "app_tools"]},
+        "session": {"enum": ["ephemeral", "persistent", null]},
+        "resume": {"type": "boolean", "description": "True only with a persistent session; a chat is persistent where session is null."},
+        "selected": {"type": "array", "items": {"type": "string"}, "description": "Registered feature names."},
+        "approval_mode": {"$ref": "common.schema.json#/$defs/approval_mode"},
+        "native_tools": {"description": "As the application wrote it. What is no list of registered tool names is refused in the answer."}
+      }
+    },
+    "legacy_query": {
+      "description": "The form without an operation: the static rules of schema, reports and answer deltas.",
+      "type": "object",
+      "required": ["operation", "permissions", "session", "resume", "selected"],
+      "additionalProperties": false,
+      "properties": {
+        "operation": {"type": "null"},
+        "permissions": {"enum": ["prompt_only", "workspace_read", "user_cli"]},
+        "session": {"enum": ["ephemeral", "persistent", null]},
+        "resume": {"type": "boolean", "description": "True only with a persistent session."},
+        "selected": {"type": "array", "items": {"enum": ["output_schema", "reports", "answer_deltas"]}}
+      }
+    }
+  }
+}

@@ -4,32 +4,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
+from . import _protocol_frames as frames, _protocol_tables as tables
 from ._models import Provider, RunError
-from ._wire import (
-    Field, Finished, MissingCoreFeature, _FORBIDDEN, _HELLO, _bad_frame,
-    _decode_hello, _encode, _is_object, _one_of, _provider, _validate, parse_frame,
-)
+from ._outcome import outcome_holds
+from ._codec.errors import _bad_frame
+from ._codec.frame_reader import _validate, parse_frame
+from ._codec.outbound import _encode, _provider
+from ._codec.results import Finished, _decode_hello
 
-# The script of the Unix recipe, the script of the Windows one, and the setup page.
-_SOURCES = {
-    "claude": (("https://claude.ai/install.sh", "https://claude.ai/install.cmd"),
-               "https://code.claude.com/docs/en/setup"),
-    "codex": (("https://chatgpt.com/codex/install.sh", "https://chatgpt.com/codex/install.ps1"),
-              "https://developers.openai.com/codex/cli/"),
-}
 # The core offers Windows recipes only to a request that names this feature.
 WINDOWS_INSTALL = "windows_install"
-_REASONS = (
-    "custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite",
-    "unsafe_home", "prerequisite_check_failed", "package_managed_installation",
-)
-_CODES = (
-    "invalid_request", "cancelled", "timeout", "core_error", "installer_unavailable",
-    "installer_busy", "installer_download_failed", "installer_execution_failed",
-    "installer_verification_failed", "installer_no_change", "installer_selection_mismatch",
-)
-
-
 @dataclass(frozen=True, slots=True)
 class InstallerAvailability:
     """The recipe source, or the reason the host should offer an external update."""
@@ -70,87 +54,50 @@ class InstallResult:
 
 
 def availability(provider, data) -> InstallerAvailability:
-    sources, setup = _SOURCES[provider]
-    if type(data) is dict and data.keys() == {"source", "setup_url", "reason", "remedy"}:
-        reason = data["reason"]
-        expected = "update_override" if reason == "custom_executable" else "manual_install"
-        if data["setup_url"] == setup and (
-            reason is None and data["source"] in sources and data["remedy"] is None
-            or reason in _REASONS and data["source"] is None and data["remedy"] == expected
-        ):
+    sources, setup = tables.INSTALL_SOURCES[provider]
+    if type(data) is dict and data.keys() == tables.INSTALL_AVAILABILITY_MEMBERS:
+        source, reason = data["source"], data["reason"]
+        # An available installer without a source would offer nothing to run.
+        if (data["setup_url"] == setup and source in (None, *sources) and reason in (None, *tables.INSTALL_REASONS)
+                and data["remedy"] in (None, *tables.INSTALL_REMEDIES) and (reason is not None or source is not None)):
             return InstallerAvailability(**data)
     raise _bad_frame("Invalid installer availability.")
 
 
-def _text(value):
-    return isinstance(value, str) and 0 < len(value) <= 256
-
-
-def _executable(value):
-    return (isinstance(value, str) and 0 < len(value) <= 4096
-            and not any(ord(char) < 32 or ord(char) == 127 for char in value)
-            and Path(value).is_absolute())
-
-
-_ARTIFACT = {"executable": Field(_executable, unique=True), "version": Field(_text, unique=True)}
-
-
-def artifact_field():
-    """The optional member of a result that names one executable and its version."""
-    return Field(_is_object, inner=_ARTIFACT, required=False, unique=True)
-
-
-def error_field(codes):
-    """The optional typed error of an installer or update result."""
-    return Field(_is_object, inner={
-        "code": Field(_one_of(*codes), unique=True),
-        "message": Field(_text, unique=True),
-        "reason": Field(_one_of(*_REASONS), required=False, unique=True),
-    }, required=False, unique=True)
+def known_setup(provider, url) -> bool:
+    """Whether a result names no page or the provider's own, which an app may open."""
+    return url in (None, tables.INSTALL_SOURCES[provider][1])
 
 
 def decode_artifact(raw):
     return InstalledCli(Path(raw["executable"]), raw["version"]) if raw is not None else None
 
 
-def accept_operation(operation, line, member, frames):
+def accept_operation(operation, line, member, frames, label="installer", order_first=False):
     """Admit the hello, then the one `finished` frame that answers `operation`.
 
     Returns `(hello, None)` for the handshake and `(None, result)` after it.
+    With `order_first` a frame out of order is refused before its members are read.
     """
     frame = parse_frame(line, tables=frames)
     kind = frame["type"]
-    _validate(frame, kind, frames[kind])
-    if not operation.greeted and kind == "hello":
-        hello = _decode_hello(frame)
-        if member not in hello.features:
-            raise MissingCoreFeature("unsupported_setting", f"The core does not support {member}.")
+    hello = not operation.greeted and kind == "hello"
+    expected = hello or operation.greeted and not operation.terminal and kind == "finished"
+    if expected or not order_first:
+        _validate(frame, kind, frames[kind])
+    if hello:
+        decoded = _decode_hello(frame)
         operation.greeted = True
-        return hello, None
-    if not operation.greeted or operation.terminal or kind != "finished":
-        raise _bad_frame("Unexpected installer frame.")
+        return decoded, None
+    if not expected:
+        raise _bad_frame(f"Unexpected {label} frame.")
     data = frame[member]
     if (data["operation_id"], data["provider"]) != (operation.operation_id, operation.provider):
-        raise _bad_frame("Installer result identity mismatch.")
+        raise _bad_frame(f"{label.capitalize()} result identity mismatch.")
     return None, data
 
 
-_RESULT = {
-    "operation_id": Field(_text, unique=True),
-    "provider": Field(_one_of(*_SOURCES), unique=True),
-    "outcome": Field(_one_of("installed", "error"), unique=True),
-    "destination": artifact_field(),
-    "selected": artifact_field(),
-    "error": error_field(_CODES),
-    "remedy": Field(_one_of("manual_install", "update_override", "use_verified_executable"),
-                    required=False, unique=True),
-    "setup_url": Field(_text, required=False, unique=True),
-}
-_FRAMES = {"hello": _HELLO, "finished": {
-    "install_cli": Field(_is_object, inner=_RESULT, unique=True),
-    "result": _FORBIDDEN, "providers": _FORBIDDEN, "session": _FORBIDDEN, "auth": _FORBIDDEN,
-    "workspace_trust": _FORBIDDEN, "cli_update": _FORBIDDEN,
-}}
+_FRAMES = {"hello": frames.HELLO, "finished": frames.INSTALL_FINISHED}
 
 
 @dataclass(slots=True)
@@ -176,20 +123,9 @@ class InstallOperation:
             return hello
         destination, selected = data.get("destination"), data.get("selected")
         error, remedy, setup = data.get("error"), data.get("remedy"), data.get("setup_url")
-        code = error["code"] if error else None
-        reason = error.get("reason") if error else None
-        no_artifacts = destination is None and selected is None
-        if data["outcome"] == "installed":
-            valid = error is None and destination is not None and destination == selected and remedy is None and setup is None
-        elif code == "installer_selection_mismatch":
-            valid = (reason is None and destination is not None and destination != selected
-                     and remedy == "use_verified_executable" and setup is None)
-        elif code == "installer_unavailable":
-            valid = (no_artifacts and reason in _REASONS and setup == _SOURCES[self.provider][1]
-                     and remedy == ("update_override" if reason == "custom_executable" else "manual_install"))
-        else:
-            valid = error is not None and reason is None and no_artifacts and remedy is None and setup is None
-        if not valid:
+        promised = destination is not None and selected is not None
+        if not (outcome_holds(data["outcome"] == "installed", error, promised)
+                and known_setup(self.provider, setup)):
             raise _bad_frame("Invalid installer outcome.")
         self.terminal = True
 

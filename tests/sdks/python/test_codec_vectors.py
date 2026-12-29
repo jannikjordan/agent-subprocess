@@ -4,12 +4,13 @@ import base64
 import json
 import unittest
 
-from _repository import REPOSITORY
+from _repository import REPOSITORY, CURRENT
 
 from agent_subprocess._models import SessionRequest
 from agent_subprocess._session_events import SessionEvent, public_event
-from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
-from agent_subprocess._wire import InboundFrames, WireError
+from agent_subprocess._codec.session import SessionFrames, encode_command, encode_open_session
+from agent_subprocess._codec.inbound import InboundFrames
+from agent_subprocess._codec.errors import WireError
 
 _VECTORS = REPOSITORY / "tests/conformance/codec"
 
@@ -33,7 +34,7 @@ def _decoder(context):
         opted = frozenset(field for field in ("native_tools", "workspace_trusted") if context.get(field))
         decoder = InboundFrames(context.get("run_id"), context.get("provider"), opted)
     if context.get("start", "after_open") == "after_open":
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive","native_tools","run_user_cli"]}')
+        decoder.accept(json.dumps({"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": CURRENT}).encode())
     if operation == "session" and context.get("event_credit"):
         decoder.select_credit(True)
         for command in context.get("sent_commands", []):

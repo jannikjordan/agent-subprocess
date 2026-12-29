@@ -20,8 +20,9 @@ from _scenarios import (
     Handler, ScopedCoreTestMixin, install_sidecar, serve, wait_for_path, wait_until, workspace_directory,
     write_scenario,
 )
-from agent_subprocess import Client, _core
-from agent_subprocess._core import CoreTransport
+from agent_subprocess import Client
+from agent_subprocess._transport import core_process as _process
+from agent_subprocess._transport.core_transport import CoreTransport
 from agent_subprocess._install import InstallOperation
 from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, completed, read_account, start
 
@@ -57,7 +58,8 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         tls = self.certificate() if self.secure else None
         self.requests = []
         self.reply = (200, b":\n", {})
-        self.before_reply = lambda: None
+        self.before_reply = self.after_reply = lambda: None
+        self.served = []
         case = self
 
         class Bootstrap(Handler):
@@ -85,6 +87,9 @@ class InstallerFixture(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         self.wfile.write(b"0\r\n\r\n")
                     else:
                         self.wfile.write(body)
+                    # Only a reply that could be written was served.
+                    case.served.append((status, body, headers))
+                    case.after_reply()
 
         self.port = self.enterContext(serve(Bootstrap, tls))
         self.host_path = os.environ.get("PATH", os.defpath)
@@ -192,7 +197,7 @@ class UnixInstallTest(InstallerFixture):
         self.offer("codex", "codex-cli 0.179.0")
         status, script, headers = self.reply
         self.reply = (status, f"{shlex.quote(str(recorder))} --version\n".encode() + script, headers)
-        with patch.object(_core, "_spawn_core", core_terminal.plain_child):
+        with patch.object(_process, "_spawn_core", core_terminal.plain_child):
             self.assertEqual((await self.install()).outcome, "installed")
         (record,) = core_terminal.terminal_records(recorder)
         self.assertEqual((record["terminal"], record["terminal_after_pty"]), (False, False))

@@ -27,9 +27,7 @@ _CODEX_ARGUMENTS = [
 _ENV = ["CODEX_NON_INTERACTIVE", "NoDefaultCurrentDirectoryInExePath", "PSModulePath"]
 
 
-@needs_debug_core
-@skipUnless(os.name == "nt", "the Windows recipes")
-class WindowsInstallTest(InstallerFixture):
+class WindowsInstallerFixture(InstallerFixture):
     """What the vendors' installers leave behind, from scripted stand-ins."""
 
     async def asyncSetUp(self):
@@ -88,7 +86,8 @@ class WindowsInstallTest(InstallerFixture):
                       for path, target in ((source, native), (sidecar, native.with_name("codex.exe.scenario.json")))]
             self.powershell([*steps, *({"copy": pair} for pair in copies)])
 
-    def fail(self, provider):
+    def broken(self, provider):
+        """An installer that exits with an error. Never name this `fail`: the assertions call that."""
         if provider == "claude":
             self.serve_script("exit /b 1")
         else:
@@ -119,6 +118,11 @@ class WindowsInstallTest(InstallerFixture):
     async def install(self, provider, deadline=30):
         return await self.client.install_cli(provider, deadline_seconds=deadline)
 
+@needs_debug_core
+@skipUnless(os.name == "nt", "the Windows recipes")
+class WindowsInstallTest(WindowsInstallerFixture):
+    """The recipes through the public installer."""
+
     async def test_success_no_change_and_failure(self):
         for provider in _PROVIDERS:
             with self.subTest(provider=provider):
@@ -130,7 +134,7 @@ class WindowsInstallTest(InstallerFixture):
                 self.assertEqual(first.selected, first.destination)
                 self.nothing(provider)
                 self.assertEqual((await self.install(provider)).error.code, "installer_no_change")
-                self.fail(provider)
+                self.broken(provider)
                 self.assertEqual((await self.install(provider)).error.code, "installer_execution_failed")
                 self.offer(provider)
                 updated = await self.install(provider)

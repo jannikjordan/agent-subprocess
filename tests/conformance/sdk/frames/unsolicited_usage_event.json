@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/sdk-case.schema.json",
-  "description": "Unsolicited usage event.",
+  "description": "A core that does not list run_usage is older than the SDK: it gets nothing, so its usage event is never read.",
   "scope": "transport",
   "operation": "run",
   "request": {
@@ -65,7 +65,7 @@
       "text": null
     },
     "core": {
-      "stdin_closed": true
+      "stdin": "untouched"
     }
   }
 }

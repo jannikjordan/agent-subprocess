@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import importlib.util
 import io
@@ -27,6 +28,7 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "release" / "package.
 SPEC = importlib.util.spec_from_file_location("package_script", SCRIPT)
 package = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(package)
+import process_tree  # noqa: E402  (on the path once package.py ran)
 # The SDK test helpers locate (or build) the debug core and the fake CLI.
 sys.path.insert(0, str(SCRIPT.parents[2] / "tests" / "sdks" / "python"))
 import _binaries  # noqa: E402
@@ -553,7 +555,7 @@ class PackageTest(unittest.TestCase):
         """A copy of the fake CLI in `directory` that answers any command line with `steps`."""
         core = (directory or self.root) / ("core.exe" if os.name == "nt" else "core")
         scenario = {"run": {"steps": list(steps)}, "observe": observe}
-        shutil.copy2(_binaries.fake_cli(), core)
+        _binaries.copy_binary(_binaries.fake_cli(), core)
         core.with_name(core.name + ".scenario.json").write_text(json.dumps(scenario), "utf-8")
         return core
 
@@ -648,6 +650,41 @@ class PackageTest(unittest.TestCase):
             checker.join(3 * package.ARGUMENT_GATE_SECONDS + 5)
         self.assertFalse(checker.is_alive(), "the gate waited without bound")
         self.assertRegex(str(failures[0]), "got no exit")
+
+    def test_argument_gate_closes_its_streams_when_the_group_cannot_be_ended(self):
+        started = []
+        popen = subprocess.Popen
+
+        def recorded(*args, **options):
+            started.append(popen(*args, **options))
+            return started[-1]
+
+        def refuse(*_):
+            raise PermissionError(1, "not permitted")
+
+        core = self.stand_in_core({"exit": 2})
+        with (
+            patch.object(package.subprocess, "Popen", recorded),
+            patch.object(package, "windows_job" if os.name == "nt" else "group_kill",
+                         (lambda process: refuse) if os.name == "nt" else refuse),
+            self.assertRaises(PermissionError),
+        ):  # fmt: skip
+            package.run_refused([str(core)], dict(os.environ), self.root)
+        self.assertTrue(started[0].stdin.closed)
+        self.assertTrue(started[0].stdout.closed)
+
+    def test_argument_gate_ends_the_core_when_waiting_for_it_fails(self):
+        failure = OSError(24, "too many open files")
+        with (
+            patch.object(package, "await_exit", side_effect=failure),
+            patch.object(package, "reap", wraps=package.reap) as reap,
+            self.assertRaises(OSError) as raised,
+        ):
+            package.run_refused([str(self.stand_in_core({"read_stdin": {}}))], dict(os.environ), self.root)
+        self.assertIs(raised.exception, failure)
+        process = reap.call_args.args[0]
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
 
     def test_argument_gate_gives_exit_and_stdout_one_deadline(self):
         # The core exits in time, but its descendant holds stdout past the deadline.
@@ -818,14 +855,13 @@ class PackageTest(unittest.TestCase):
         ntdll.NtResumeProcess.return_value = resume
         libraries = {"kernel32": kernel32, "ntdll": ntdll}
         with (
-            patch.object(package.ctypes, "WinDLL", lambda name, **_: libraries[name], create=True),
-            patch.object(package.ctypes, "get_last_error", return_value=5, create=True),
+            patch.object(process_tree.ctypes, "WinDLL", lambda name, **_: libraries[name], create=True),
+            patch.object(process_tree.ctypes, "get_last_error", return_value=5, create=True),
         ):
             try:
-                kill = package.windows_job(process)
+                package.windows_job(process)()
             except OSError as error:
                 return kernel32, process, error
-        kill()
         return kernel32, process, None
 
     def test_a_failed_job_step_kills_reaps_and_closes_everything(self):
@@ -834,13 +870,13 @@ class PackageTest(unittest.TestCase):
                 kernel32, process, error = self.windows_job(**failure)
                 self.assertRegex(str(error), message)
                 process.kill.assert_called_once_with()
-                process.wait.assert_called_with(timeout=package.ARGUMENT_GATE_SECONDS)
+                process.wait.assert_called_with(timeout=process_tree.END_SECONDS)
                 closed = kernel32.CloseHandle.call_args_list
                 self.assertEqual(closed, [] if failure == {"create": 0} else [call(1)])
 
-    def test_a_job_that_cannot_be_terminated_still_kills_the_core(self):
+    def test_a_job_that_cannot_be_terminated_still_kills_the_core_and_raises(self):
         kernel32, process, error = self.windows_job(terminate=0)
-        self.assertIsNone(error)
+        self.assertRegex(str(error), "terminate the job")
         process.kill.assert_called_once_with()
         kernel32.CloseHandle.assert_called_once_with(1)
         kernel32, process, _ = self.windows_job()
@@ -857,6 +893,88 @@ class PackageTest(unittest.TestCase):
             (root / "src/sdks/python/LICENSE").read_bytes(), (root / "LICENSE").read_bytes()
         )
         self.assertTrue((root / "src/sdks/python/README.md").is_file())
+
+
+@unittest.skipIf(os.name == "nt", "POSIX process groups")
+class GroupKillTest(unittest.TestCase):
+    """`group_kill` over real process groups."""
+
+    def start(self, code: str, group: int = 0) -> subprocess.Popen:
+        """Start Python running `code` in the process group `group`, or in its own."""
+        process = subprocess.Popen([sys.executable, "-c", code], process_group=group)
+        self.addCleanup(process.wait, 30)
+        self.addCleanup(process.kill)
+        return process
+
+    def await_unsignalable(self, group: int) -> None:
+        """Wait until macOS answers EPERM for `group`: only ended, unreaped processes are left."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(group, 0)
+            except PermissionError:
+                return
+            time.sleep(0.02)
+        self.fail("the group never held only ended processes")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS answers EPERM for such a group")
+    def test_a_group_of_ended_processes_counts_as_killed(self):
+        for name, reap_leader in (("an unreaped leader", False), ("a reaped leader", True)):
+            with self.subTest(name):
+                leader = self.start("import time; time.sleep(60)" if reap_leader else "")
+                if reap_leader:
+                    # The member stays unreaped: this test is its parent.
+                    self.start("", leader.pid)
+                    leader.kill()
+                    leader.wait(timeout=30)
+                self.await_unsignalable(leader.pid)
+                package.group_kill(leader)
+
+    def test_a_living_process_that_cannot_be_killed_is_an_error_that_names_it(self):
+        leader = self.start("import time; time.sleep(60)")
+        member = self.start("import time; time.sleep(60)", leader.pid)
+        with (
+            patch.object(package.os, "killpg", side_effect=PermissionError(1, "not permitted")),
+            patch.object(process_tree, "END_SECONDS", 1),
+            self.assertRaisesRegex(OSError, rf"\b{member.pid}\b" if sys.platform == "darwin" else "not permitted"),
+        ):
+            package.group_kill(leader)
+
+    def test_waiting_for_the_leader_leaves_it_unreaped(self):
+        leader = self.start("")
+        self.assertTrue(package.await_exit(leader, 30))
+        self.assertIsNone(leader.returncode)
+        self.assertEqual(os.waitpid(leader.pid, os.WNOHANG)[0], leader.pid)
+
+    @unittest.skipUnless(sys.platform == "darwin", "kqueue")
+    def test_a_failed_exit_registration_is_an_error_unless_the_process_is_gone(self):
+        for code in (errno.ESRCH, errno.ENOMEM):
+            event = MagicMock(flags=process_tree.select.KQ_EV_ERROR, data=code)
+            with self.subTest(code=code), patch.object(process_tree.select, "kqueue") as queue:
+                queue.return_value.control.return_value = [event]
+                if code == errno.ESRCH:
+                    self.assertTrue(package.await_exit(MagicMock(pid=1), 1))
+                else:
+                    self.assertRaises(OSError, package.await_exit, MagicMock(pid=1), 1)
+
+    def test_a_ps_row_without_a_command_counts_and_an_unreadable_one_is_an_error(self):
+        with patch.object(process_tree.subprocess, "run", return_value=MagicMock(stdout="8 7 S\n9 7 Z x\n")):
+            self.assertEqual(process_tree.living_members(7, 1), ["8"])
+        with (
+            patch.object(process_tree.subprocess, "run", return_value=MagicMock(stdout="8 ?\n")),
+            self.assertRaisesRegex(OSError, "8 \\?"),
+        ):
+            process_tree.living_members(7, 1)
+
+    def test_a_refused_kill_stays_an_error_outside_macos(self):
+        refusal = PermissionError(1, "not permitted")
+        with (
+            patch.object(package.sys, "platform", "linux"),
+            patch.object(package.os, "killpg", side_effect=refusal),
+            self.assertRaises(PermissionError) as raised,
+        ):
+            package.group_kill(MagicMock(pid=1))
+        self.assertIs(raised.exception, refusal)
 
 
 if __name__ == "__main__":

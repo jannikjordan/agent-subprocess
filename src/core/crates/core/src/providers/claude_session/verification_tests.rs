@@ -15,6 +15,8 @@ fn settings() -> Settings {
     let environment = crate::system::platform::Environment::default();
     Settings {
         child_requests: ChildRequests::AsBefore,
+        provider_turns: false,
+        sub_agents: Default::default(),
         configured: Some(configured::Policy::new(
             None,
             Arc::new(Screen::new(
@@ -373,6 +375,9 @@ async fn writer_verification_orders_tool_use_and_results_and_discards_on_failure
                 interrupt_ack: false,
                 outcome: None,
                 pending_usage: None,
+                initialized: false,
+                refused: false,
+                answered: false,
             });
             if existing_call {
                 connection.receive(tool_use(), false).await.unwrap();
@@ -616,6 +621,9 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
                 interrupt_ack: false,
                 outcome: None,
                 pending_usage: None,
+                initialized: false,
+                refused: false,
+                answered: false,
             });
             connection.configured_turn.prompt = Some("prompt-1".into());
             let release = pending_verification(&mut connection);
@@ -750,6 +758,9 @@ async fn session_turn_usage_preserves_legacy_usage_before_writer_verification() 
             interrupt_ack: false,
             outcome: None,
             pending_usage: None,
+            initialized: false,
+            refused: false,
+            answered: false,
         });
         let release = pending_verification(&mut connection);
         let usage = json!({"input_tokens":11, "cache_read_input_tokens":9, "output_tokens":2});
@@ -803,6 +814,9 @@ async fn refused_after(
         interrupt_ack: false,
         outcome: None,
         pending_usage: None,
+        initialized: false,
+        refused: false,
+        answered: false,
     });
     events.ledger(|ledger| ledger.verifying());
     let _release = pending_verification(&mut connection);
@@ -895,6 +909,9 @@ async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
         interrupt_ack: false,
         outcome: None,
         pending_usage: None,
+        initialized: false,
+        refused: false,
+        answered: false,
     });
     events.ledger(|ledger| ledger.verifying());
     let _release = pending_verification(&mut connection);
@@ -909,4 +926,52 @@ async fn a_refusal_that_cannot_be_queued_leaves_its_request_to_be_refused() {
     events.ledger(|ledger| ledger.refuse_unshown());
     connection.sweep().await.unwrap_err();
     assert_eq!(connection.asked.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reset_whose_refusals_cannot_be_queued_fails_the_session() {
+    let mut settings = settings();
+    settings.configured = None;
+    let root = crate::system::platform::TemporaryDirectory::for_test();
+    let path = crate::system::platform::resolve(root.path()).unwrap();
+    let store = Store::new(Provider::Claude, Some(path.clone())).with_fixture_namespace(path);
+    let (events, _received) = ProviderEvents::for_test_with_store(store.clone());
+    let (input, _unread) = input_pipe();
+    let (_stdout, output) = tokio::io::duplex(64);
+    let mut connection = Connection::new(&settings, &events, &store, false, input, Box::new(output));
+    // Frames larger than the pipe, so that the writer cannot drain the queue.
+    let filler = json!({"type":"keep_alive", "pad":"x".repeat(10_000)});
+    while connection.send(filler.clone()).is_ok() {}
+    // The writer takes one and blocks on the full pipe.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    while connection.send(filler.clone()).is_ok() {}
+    connection.asked.insert(1, json!({"request_id":"held"}));
+    assert!(connection.revoke_old_session(ID).await.is_err());
+}
+
+#[tokio::test]
+async fn a_configured_run_follows_no_reset() {
+    let settings = settings();
+    let (events, _received) = ProviderEvents::for_test();
+    let store = Store::new(Provider::Claude, None);
+    let (input, _peer) = input_pipe();
+    let (_stdout, output) = tokio::io::duplex(64);
+    let mut connection = Connection::new(&settings, &events, &store, false, input, Box::new(output));
+    connection.native_id = Some(ID.into());
+    connection.turn = Some(Turn {
+        id: 1,
+        prompt_id: "prompt-1".into(),
+        interrupt: None,
+        interrupt_ack: false,
+        outcome: None,
+        pending_usage: None,
+        initialized: false,
+        refused: false,
+        answered: false,
+    });
+    let mut reset = json!({"type":"conversation_reset", "trigger":"clear", "session_id":ID,
+        "user_message_uuid":"prompt-1"});
+    assert!(!connection.observe_clear(&mut reset, false).await.unwrap());
+    assert_eq!(connection.native_id.as_deref(), Some(ID));
+    assert!(!connection.cleared.awaits_init());
 }

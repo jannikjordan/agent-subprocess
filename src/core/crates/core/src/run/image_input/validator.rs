@@ -80,10 +80,7 @@ pub(crate) fn failed() -> Failure {
 }
 
 fn invalid_media() -> Failure {
-    Failure::new(
-        "invalid_request",
-        "An image is malformed or outside the supported media limits.",
-    )
+    Failure::invalid_request("An image is malformed or outside the supported media limits.")
 }
 
 #[cfg(test)]
@@ -132,7 +129,7 @@ pub(crate) async fn validate(
         None,
         &|primary, exit| {
             let failure = validation_failure(primary, exit, reply.lock().unwrap().is_some(), batch == deadline);
-            cleanup.image_unsettled(failure.as_ref());
+            cleanup.image_unsettled(failure.as_ref(), Vec::new());
         },
     )
     .await;
@@ -146,7 +143,7 @@ pub(crate) async fn validate(
             .unwrap_or_else(failed)),
     };
     while settle_orphans(batch.min(Instant::now())).await.is_err() {
-        cleanup.image_unsettled(validated.as_ref().err());
+        cleanup.image_unsettled(validated.as_ref().err(), Vec::new());
     }
     if cleanup.reported() {
         return Err(validated.err().unwrap_or_else(super::cleanup_failed).into());

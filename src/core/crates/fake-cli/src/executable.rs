@@ -75,6 +75,12 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// Copy the executable `source` to `path`, as [`write`] does.
 #[cfg(unix)]
 pub fn copy(source: &Path, path: &Path) -> io::Result<()> {
+    // Overwriting in place keeps the file that macOS already checked, and it
+    // kills a process started from it with new bytes. A new file is checked anew.
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     copy_while(source, path, || {})
 }
 
@@ -360,6 +366,20 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["foo", "foo.source"], "a staging file was left");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_over_an_executable_leaves_the_old_file_as_it_was() {
+        let directory = directory("replace");
+        let [target, kept, source] = ["foo", "kept", "bar"].map(|name| directory.join(name));
+        write(&target, b"first").unwrap();
+        std::fs::hard_link(&target, &kept).unwrap();
+        std::fs::write(&source, b"second").unwrap();
+        super::copy(&source, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"first", "the old file was overwritten");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

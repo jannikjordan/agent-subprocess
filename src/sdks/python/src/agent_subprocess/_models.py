@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from ._image_input import ImageInput, snapshot_images
+from ._protocol_tables import STATUS_OF_CODE
 
 MAX_PROMPT_BYTES = 1_048_576
 
@@ -22,6 +23,11 @@ EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
+
+
+def _status_of(code: str) -> RunStatus:
+    """The status of a result that failed with `code`."""
+    return STATUS_OF_CODE.get(code, "failed")
 
 
 def _restore_slots(instance: object, state: list[object]) -> None:
@@ -203,28 +209,20 @@ class RunRequest(_ModelSelection, _RunInput):
 
     Use `model_literal=True` to send a bare Codex model ID without family selection.
 
-    `session="persistent"` lets the CLI keep the session; the result's
-    `native_session_id` names it. `resume_session_id` continues such a
-    session and needs `persistent`. Resume only an ID your application
-    stored for the same provider, account and workspace.
-    Pass `output_schema` to request a final object validated against a
-    supported JSON Schema, or `reports` to receive typed milestone events.
-    Use `answer_deltas=True` to require verified native live text.
-    Pass `max_turns` to require native turn enforcement on a qualified route.
-    Use `max_used_percent` to request thresholds for the session or weekly
-    subscription windows. Unavailable readings refuse by default. Choose
-    `on_unavailable="allow"` to permit independently verified inference
-    with missing readings.
-    Configured ordinary text uses `permissions="user_cli"` with keyword-only
-    `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
-    Only qualified ephemeral routes can launch. Optional approval policies and
-    native deltas require their own qualification; request deltas explicitly with
-    answer_deltas=True. Use events and reply for manual cards.
-    The app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.
-    It also accepts `system_prompt`, up to 16 KiB of text that replaces
-    Claude's default system prompt.
-    An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
-    starts, before a handle or event exists. Catch around `client.run`,
+    `session="persistent"` lets the CLI keep the session; the result's `native_session_id` names it.
+    `resume_session_id` continues such a session and needs `persistent`. Resume only an ID your application stored
+    for the same provider, account and workspace.
+    Pass `output_schema` to request a final object validated against a supported JSON Schema, or `reports` to
+    receive typed milestone events. Use `answer_deltas=True` to require verified native live text. Pass `max_turns`
+    to require native turn enforcement on a qualified route. Use `max_used_percent` to request thresholds for the
+    session or weekly subscription windows. Unavailable readings refuse by default. Choose `on_unavailable="allow"`
+    to permit independently verified inference with missing readings. Configured ordinary text uses
+    `permissions="user_cli"` with keyword-only `workspace_trusted=True`, acknowledging the workspace and native CLI
+    setup. Only qualified ephemeral routes can launch. Optional approval policies and native deltas require their
+    own qualification; request deltas explicitly with answer_deltas=True. Use events and reply for manual cards. The
+    app_tools profile takes an AppToolsConfig or an AppToolsServers mapping. It also accepts `system_prompt`, up to
+    16 KiB of text that replaces Claude's default system prompt. An excluded schema, report, delta or turn limit
+    raises `RunSettingError` when the operation starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
     """
 
@@ -268,12 +266,25 @@ class RunRequest(_ModelSelection, _RunInput):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class SubAgents:
+    """Show a chat's sub-agents, within these limits. None takes the core's default.
+
+    `ProviderInfo.feature_status(operation="interactive", selected=("sub_agents",))`
+    says whether a chat can have this view.
+    """
+
+    max_active: int | None = None
+    max_starts: int | None = None
+    max_depth: int | None = None
+    __setstate__ = _restore_slots
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SessionRequest(_ModelSelection, _ProviderTarget):
     """Settings for opening or resuming an interactive session.
 
-    The default user_cli profile requires workspace_trusted=True. A fresh
-    ephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.
-    That profile also accepts `system_prompt`, up to 16 KiB of text that
+    The default user_cli profile requires workspace_trusted=True. A fresh ephemeral Claude session can use app_tools
+    with AppToolsConfig or AppToolsServers. That profile also accepts `system_prompt`, up to 16 KiB of text that
     replaces Claude's default system prompt for the whole session.
     """
 
@@ -294,11 +305,18 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     native_tools: tuple[str, ...] | list[str] = ()
     app_tools: AppToolsConfig | AppToolsServers | None = field(default=None, repr=False)
     system_prompt: str | None = field(default=None, repr=False)
+    sub_agents: SubAgents | Literal[False] | None = None
+    """None leaves sub-agents to the CLI, False switches them off, SubAgents shows them."""
+    model_literal: bool = False
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        # Releases up to 0.18.0 sent a bare Codex ID as written.
+        _restore_slots(self, state)
+        if len(state) < len(fields(self)):
+            object.__setattr__(self, "model_literal", True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +332,11 @@ class RunError:
     resets_at: datetime | None = None
 
     __setstate__ = _restore_slots
+
+
+def _as_error(kind, error):
+    """Another error type with the five fields that every one of them shares."""
+    return kind(error.code, error.message, error.reason, error.tool, error.remedy)
 
 
 class RunSettingError(ValueError):
@@ -378,16 +401,45 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class ModelInfo:
-    """A CLI catalog entry with its model ID and native launch selector."""
+    """A model of a CLI's catalog. Launch with `id`, or with `family` for the latest one."""
 
     id: str
-    model: str
     display_name: str
     effort_levels: tuple[str, ...] = ()
     context_window: int | None = None
-    aliases: tuple[str, ...] = ()
+    family: str | None = None
+    is_latest: bool = False
+    is_default: bool = False
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        # Releases up to 0.18.0 had `model` after `id` and `aliases` at the end.
+        if len(state) == 6:
+            state = [state[0], *state[2:5]]
+        _restore_slots(self, state)
+
+
+@dataclass(frozen=True, slots=True)
+class _Origin:
+    """The core that listed an inventory, and the system it ran on."""
+
+    #: Text: a pickled path of one system does not load on another.
+    path: str = field(repr=False)
+    core_version: str
+    features: tuple[str, ...]
+    system: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Inventory:
+    """What `feature_status` needs of one listed entry: the facts as the core
+    sent them and its default answers. The origin is added once they are read.
+    A listing that failed has its error only, and no core is asked for it."""
+
+    facts: dict = field(default_factory=dict, repr=False)
+    answers: dict = field(default_factory=dict, repr=False)
+    origin: _Origin | None = field(default=None, repr=False)
+    requested: str | None = None
+    failure: "RunError | None" = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,17 +457,18 @@ class ProviderInfo:
     error: RunError | None = None
     features: tuple[str, ...] = ()
 
-    _hello_features: tuple[str, ...] = field(default=(), repr=False, compare=False, init=False)
-    _feature_checks: tuple = field(default=(), repr=False, compare=False, init=False)
-    _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
-    _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
+    _inventory: "_Inventory | None" = field(default=None, repr=False, compare=False, init=False)
     installer: "InstallerAvailability | None" = field(default=None, compare=False, init=False)
-    _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
     models: tuple[ModelInfo, ...] | None = None
     model_catalog_error: RunError | None = None
     auth_source: AuthSource | None = None
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        # Releases 0.7.0 to 0.18.0 kept their facts in members of their own, so
+        # their pickles have these lengths. They load as never probed.
+        if len(state) in (13, 16, 18, 19):
+            state = [*state[:10], None, *state[14:15], *state[16:19]]
+        _restore_slots(self, state)
 
     def feature_status(
         self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
@@ -423,7 +476,7 @@ class ProviderInfo:
         operation: Literal["run", "interactive", "auth"] | None = None, approval_mode: str = "ask",
         native_tools: tuple[str, ...] | list[str] = (),
     ) -> tuple[FeatureStatus, ...]:
-        """Check feature eligibility without launching a process.
+        """Check feature eligibility without starting a provider CLI.
 
         Omit operation for the legacy static schema, report and delta rules.
         Explicit run or interactive queries use this inventory's worker and
@@ -431,34 +484,15 @@ class ProviderInfo:
         is checked together with selected. Availability means eligible to
         request, with deferred_checks still required at launch. Workspace trust
         is a launch prerequisite and is never authorized by discovery.
+
+        A question without selected features or native tools is answered from
+        the inventory. Every other one, and any about a `ProviderInfo` built by
+        hand or changed with dataclasses.replace, blocks for one start of the core.
         """
-        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection, operation_status
+        from ._status import feature_status
 
-        if operation is not None:
-            return operation_status(self, operation, permissions, session, resume, selected, approval_mode, native_tools)
-        if native_tools != () and native_tools != []:
-            raise ValueError('native_tools requires operation="run" or operation="interactive".')
-
-        session = "ephemeral" if session is None else session
-        if type(resume) is not bool:
-            raise ValueError("resume must be a boolean.")
-        failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)
-        if failed:
-            raise ValueError(failed[1])
-        if type(selected) is not tuple or any(type(name) is not str or name not in FEATURES for name in selected):
-            raise ValueError("selected must be a tuple of registered run feature names.")
-        checks = []
-        for name in FEATURES:
-            mode = RunMode(self.provider, host_os(), permissions, "resume" if resume else session, (*selected, name))
-            failed = refusal(mode)
-            message = failed[1] if failed else None
-            deferred = () if failed else ("installation", "capabilities", "account", "workspace", "runtime")
-            if not failed and self.provider == "codex" and name == "reports":
-                deferred += ("developer_instructions",)
-                message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
-            checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
-                                        deferred_checks=deferred))
-        return tuple(checks)
+        return feature_status(self, permissions=permissions, session=session, resume=resume, selected=selected,
+                              operation=operation, approval_mode=approval_mode, native_tools=native_tools)
 
 
 @dataclass(frozen=True, slots=True)
