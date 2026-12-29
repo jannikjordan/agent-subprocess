@@ -16,7 +16,7 @@ from _rule_answers import UNLISTED_MODELS, error_fields, settle, tracked
 from _rule_usage import _codex as usage_dialogue
 from _rule_values import _CLAUDE_ACCOUNT, CASES, CODEX_ACCOUNT, request_fields, values
 from _rule_values import scenario as provider_scenario
-from _scenarios import install_fake, open_observations, write_scenario
+from _scenarios import install_fake, open_observations, wait_until, write_scenario
 from agent_subprocess import (
     AppToolsConfig,
     AppToolsServers,
@@ -54,6 +54,8 @@ _KNOWN_IDS = frozenset({_APP_ID, scripts.CLAUDE_ID, scripts.CODEX_ID, scripts.CO
 _LAUNCHES = 6
 _EITHER = "$either message"
 _ENDED = "The session has ended."
+# How long a chat waits, before it closes, for the fake to record a request.
+_RECORDED_SECONDS = 20
 # What a script sees when the session ends before it does.
 _LATE = ("stdout closed", '"subtype":"interrupt"')
 
@@ -116,11 +118,9 @@ def _app_script(workspace: Path) -> list:
         {"send": {"type": "system", "subtype": "init", "cwd": str(workspace), "model": "claude-haiku-5-5",
                   "permissionMode": "dontAsk", "apiKeySource": "none", "session_id": _APP_ID,
                   "tools": ["mcp__app__ping"], "mcp_servers": [{"name": "app", "source": "sdk", "status": "connected"}]}},
-        answered({"mcpServers": [server]}),
-        # The result goes last: after it the chat may close, and a later send would
-        # fail and end the fake before it read what the core still asked.
         {"send": {"type": "result", "subtype": "success", "session_id": _APP_ID, "is_error": False,
                   "result": "Synthetic answer", "num_turns": 1, "uuid": _APP_ID}},
+        answered({"mcpServers": [server]}),
     ]
 
 
@@ -230,22 +230,37 @@ def _scrub(recorder, value):
     return json.loads(text)
 
 
+def _entries(observed: Path) -> list:
+    """What the fake has recorded so far."""
+    if not observed.is_file():
+        return []
+    with open_observations(observed) as log:
+        return [json.loads(line) for line in log]
+
+
+async def _context_asked(observed: Path) -> None:
+    """Wait until the fake has recorded the request a Claude chat makes after a
+    turn: it reads apart from its script, and a close can outrun it. A request
+    that never comes ends the wait, and the recording then differs."""
+    await wait_until(lambda: any(entry.get("received", {}).get("request", {}).get("subtype") == "get_context_usage"
+                                 for entry in _entries(observed)), _RECORDED_SECONDS)
+
+
 def _reached(recorder, directory: Path, provider: str) -> dict:
     """The session launch and what the provider then read. Status polls and the
     interrupt of a closing session are left out: they depend on timing."""
     launches, received = [], []
-    with open_observations(directory / f"{provider}.observations.jsonl") as log:
-        for entry in map(json.loads, log):
-            # A script step that lost the race with the end of the session says nothing.
-            # A broken fixture answers nothing about the SDK, so it is never recorded.
-            if "assertion_failed" in entry and not any(
-                    known in entry["assertion_failed"] for known in (*_LATE, UNLISTED_MODELS)):
-                raise RuntimeError(f"The fake CLI did not get what {directory.name} scripts: {entry['assertion_failed']}")
-            if "argv" in entry and entry["kind"] in ("session", "run"):
-                launches.append(entry["argv"])
-            message = entry.get("received")
-            if message and message.get("request", {}).get("subtype") not in ("mcp_status", "interrupt"):
-                received.append(message)
+    for entry in _entries(directory / f"{provider}.observations.jsonl"):
+        # A script step that lost the race with the end of the session says nothing.
+        # A broken fixture answers nothing about the SDK, so it is never recorded.
+        if "assertion_failed" in entry and not any(
+                known in entry["assertion_failed"] for known in (*_LATE, UNLISTED_MODELS)):
+            raise RuntimeError(f"The fake CLI did not get what {directory.name} scripts: {entry['assertion_failed']}")
+        if "argv" in entry and entry["kind"] in ("session", "run"):
+            launches.append(entry["argv"])
+        message = entry.get("received")
+        if message and message.get("request", {}).get("subtype") not in ("mcp_status", "interrupt"):
+            received.append(message)
     return {"argv": _scrub(recorder, launches), "received": _scrub(recorder, received)}
 
 
@@ -267,8 +282,9 @@ def _told(event) -> list:
     return named
 
 
-async def _told_by(recorder, client, operation: str, fields: dict) -> list:
-    """What the application sees of one accepted run or one turn of a chat."""
+async def _told_by(recorder, client, operation: str, fields: dict, asked: Path | None) -> list:
+    """What the application sees of one accepted run or one turn of a chat.
+    `asked` is where a Claude fake records its input."""
     told = []
     try:
         if operation == "run":
@@ -290,6 +306,8 @@ async def _told_by(recorder, client, operation: str, fields: dict) -> list:
                     told.append(_told(event))
                     if event.kind in ("turn_finished", "finished"):
                         break
+                if asked and isinstance(event, TurnFinished) and event.outcome == "completed":
+                    await _context_asked(asked)
                 await session.close()
                 async for event in events:
                     told.append(_told(event))
@@ -315,7 +333,8 @@ async def _launch(recorder, name: str, operation: str, provider: str, scenario: 
     client = Client(executables=dict.fromkeys(("claude", "codex"), executable))
     with tracked():
         async with asyncio.timeout(60):
-            told = await _told_by(recorder, client, operation, fields)
+            asked = directory / "claude.observations.jsonl" if provider == "claude" else None
+            told = await _told_by(recorder, client, operation, fields, asked)
         await settle()
     # Command receipts and usage updates race with the events around them, so they go last.
     loose = [item for item in told if item[1] in ("usage", "command_result")]
