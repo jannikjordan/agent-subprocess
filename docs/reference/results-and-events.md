@@ -81,7 +81,7 @@ To stream Codex text, use a [configured run](../guides/configured-runs.md) with
   have type `AuthSource | None`.
 - `AuthSource` is the literal union of `"subscription"` and `"api_key"`.
 - Routes without verified evidence yield `None`.
-- See [authentication source](sign-in-status.md#authentication-source) for the
+- See [authentication source](host-auth.md#authentication-source) for the
   admission rules.
 
 ### Terminal result

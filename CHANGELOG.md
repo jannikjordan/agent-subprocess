@@ -301,14 +301,14 @@
 - Added immutable PNG and JPEG attachments to Python prompts and image input negotiation. Claude routes stay unavailable until live qualification. Codex returns `unsupported_input` before CLI discovery. (#252) [Image input](docs/session-contract.md#image-input)
 - Claude `app_tools` checks exact MCP inventory before prompting and supervisor generation before prompts or success. It emits typed app calls and stays disabled until live qualification. (#253) [App tool runs](docs/providers.md#app-tool-runs)
 - Claude reports typed tool and MCP inventory when available: `app_tools` reports MCP inventory before prompting, other routes at init. Codex reports unavailable. (#268) [Tool inventory](docs/session-contract.md#tool-inventory)
-- Qualified macOS Codex terminal usage for fresh restricted prompt runs and pre-terminal usage for configured ephemeral runs. [Run usage evidence](docs/verification.md#run-usage-qualification)
-- macOS Claude terminal usage is qualified for default `prompt_only` fresh and resumed runs and fresh ephemeral `workspace_read`. (#275) [Run usage evidence](docs/verification.md#run-usage-qualification)
+- Qualified macOS Codex terminal usage for fresh restricted prompt runs and pre-terminal usage for configured ephemeral runs. [Run usage evidence](docs/evidence/usage.md#run-usage-qualification)
+- macOS Claude terminal usage is qualified for default `prompt_only` fresh and resumed runs and fresh ephemeral `workspace_read`. (#275) [Run usage evidence](docs/evidence/usage.md#run-usage-qualification)
 - Prepare persistent and resumed structured runs for both providers with per-invocation output validation and live qualification gates.
 - Add CLI model inventories and Codex family selectors for configured runs.
 - Add Linux x64 support for structured output on fresh persistent and resumed Claude `prompt_only` runs and pre-terminal usage on configured Codex runs.
 - Qualify terminal run usage on Linux for fresh Claude and Codex prompt runs and Claude prompt resume.
-- On macOS, fresh persistent and resumed `prompt_only` runs support structured output with Claude and Codex. Claude task reports are available for fresh ephemeral, fresh persistent and resumed `prompt_only` runs. [Structured output evidence](docs/verification.md#persistent-and-resumed-structured-output) and [task report evidence](docs/verification.md#claude-task-report-qualification).
-- Qualify persistent and resumed `prompt_only` structured output with both providers on Windows and with Codex on Linux. On Windows, qualify run usage for fresh and resumed Claude prompt runs and fresh Codex prompt runs, and Codex pre-terminal usage in configured runs. Verify the model catalog inventory and Codex family selectors in configured runs on macOS, Linux and Windows. [Schema](docs/verification.md#persistent-and-resumed-structured-output), [usage](docs/verification.md#run-usage-qualification) and [model catalog](docs/verification.md#model-catalog-qualification) evidence
+- On macOS, fresh persistent and resumed `prompt_only` runs support structured output with Claude and Codex. Claude task reports are available for fresh ephemeral, fresh persistent and resumed `prompt_only` runs. [Structured output evidence](docs/evidence/output.md#persistent-and-resumed-structured-output) and [task report evidence](docs/evidence/output.md#claude-task-report-qualification).
+- Qualify persistent and resumed `prompt_only` structured output with both providers on Windows and with Codex on Linux. On Windows, qualify run usage for fresh and resumed Claude prompt runs and fresh Codex prompt runs, and Codex pre-terminal usage in configured runs. Verify the model catalog inventory and Codex family selectors in configured runs on macOS, Linux and Windows. [Schema](docs/evidence/output.md#persistent-and-resumed-structured-output), [usage](docs/evidence/usage.md#run-usage-qualification) and [model catalog](docs/evidence/output.md#model-catalog-qualification) evidence
 - Added opt-in `max_turns` and typed cutoff results. Fresh ephemeral Claude `workspace_read` runs on macOS are qualified; other routes refuse it. (#250) [Native turn limit](docs/session-contract.md#native-turn-limit)
 
 ### Fixed
@@ -339,7 +339,7 @@ Released 2026-12-20.
 
 ### Added
 
-- Claude GUI sign-in now works in macOS Aqua sessions. If the desktop check fails, inventory reports `desktop_unavailable` and sign-in returns `auth_terminal_required` before launch. Live macOS checks covered success, cancellation and SSH refusal. (#247) [Claude GUI sign-in](docs/verification.md#claude-gui-sign-in)
+- Claude GUI sign-in now works in macOS Aqua sessions. If the desktop check fails, inventory reports `desktop_unavailable` and sign-in returns `auth_terminal_required` before launch. Live macOS checks covered success, cancellation and SSH refusal. (#247) [Claude GUI sign-in](docs/evidence/accounts.md#claude-gui-sign-in)
 
 ### Changes for consuming projects
 
@@ -347,7 +347,7 @@ Released 2026-12-20.
 
 ### Verification
 
-- Codex device sign-in from a GUI host passed live checks for success and timeout on Linux. [Authentication verification](docs/verification.md#host-authentication-qualification)
+- Codex device sign-in from a GUI host passed live checks for success and timeout on Linux. [Authentication verification](docs/evidence/accounts.md#host-authentication-qualification)
 
 ### Maintenance
 
@@ -597,7 +597,7 @@ location. See the entries below for supported routes and migration details.
 - Verify persistent Claude Code handoff from Python to the native terminal
   UI and back, keeping the same native session ID without a fork. The
   workspace must already be trusted in the terminal UI.
-  [Handoff evidence](docs/verification.md#claude-code-terminal-handoff)
+  [Handoff evidence](docs/evidence/interactive.md#claude-code-terminal-handoff)
 
 - The `analysis_job` and `stream_run` examples now refuse schema-valid
   results the application did not authorize, show task reports as
@@ -676,7 +676,7 @@ location. See the entries below for supported routes and migration details.
 - Add maintainer tooling for sandboxed elevated checks: `scripts/live-run`
   (`start --elevated`), `scripts/live-elevated` (with `--dry-run` for fake
   CLIs) and `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
-  See each script's `--help` and [verification](docs/verification.md).
+  See each script's `--help` and [verification](docs/maintain/live-checks.md#live-checks).
 - Add ephemeral interactive sessions in the Python SDK with
   `SessionRequest(session="ephemeral")`. Verified on Claude Code 2.1.346
   and Codex CLI 0.177.4.
@@ -776,7 +776,7 @@ location. See the entries below for supported routes and migration details.
   `open_session` frame, the session commands
   with one `command_result` each, `session_event` kinds with per-kind
   approval rules, a session `finished`, session error codes with a typed
-  `reason`, and the backpressure and draining rules in `docs/protocol.md`.
+  `reason`, and the [backpressure and draining rules](docs/protocol/flow-control.md#backpressure-draining-and-order).
   Run and inventory errors omit `reason`.
   `protocol/conformance/codec` holds the first common codec vectors, and
   `scripts/gen_protocol_tables.py` generates the Python SDK's
@@ -795,7 +795,7 @@ location. See the entries below for supported routes and migration details.
   session API against a scripted adapter, raw `frames` cases for the wire
   rules, and the first cases for turns, approvals, close and
   backpressure. Python runs the shared session cases in the debug suite.
-  `docs/sdk-conformance.md` starts the SDK runner contract,
+  The [SDK runner contract](docs/protocol/runner-contract.md) starts here,
   `protocol/conformance/runner.json` holds the shared runner constants the
   runners read, and `protocol/conformance/core-features.json` lists the
   features each core build must advertise, so a core cannot skip a
@@ -927,7 +927,7 @@ The Rust core now runs every operation. Consuming projects have to adapt:
 
 ### Added
 
-- Specify version 1 of the core wire protocol in `docs/protocol.md`, with
+- Specify [version 1 of the core wire protocol](docs/protocol/overview.md), with
   JSON Schemas for every message in `protocol/schema`. The protocol adds
   the `core_error` code.
 - Add a shared conformance suite in `protocol/conformance` and a Rust fake
