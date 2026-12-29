@@ -470,6 +470,8 @@ impl<'a> Session<'a> {
             state.revoke_agents();
             if !self.any_turn() && !self.agents_running {
                 self.resolve_interrupt(None);
+                // Trees settled before this end, so the next stop starts afresh here.
+                self.trees.limit_said &= self.interrupt.is_some();
                 self.reset_idle();
             }
         }

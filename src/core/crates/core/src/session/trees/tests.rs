@@ -207,3 +207,14 @@ fn a_late_event_of_an_unmoved_execution_is_kept_after_many_moves() {
     assert!(!trees.is_hidden(&unmoved));
     assert_eq!(trees.turn_of(&unmoved), None, "its event keeps its own turn");
 }
+
+#[test]
+fn updating_an_entry_of_a_full_map_drops_no_other() {
+    let mut trees = Trees::new(Some(LIMITS));
+    move_many(&mut trees);
+    let [first, last] = ["c0000", "c1023"].map(|agent| data(agent, 1, "running", None));
+    trees.reassign(&last, 4);
+    assert_eq!(trees.reassigned.len(), HIDDEN);
+    assert_eq!(trees.reassigned_turn(&first), Some(3));
+    assert_eq!(trees.reassigned_turn(&last), Some(4));
+}
