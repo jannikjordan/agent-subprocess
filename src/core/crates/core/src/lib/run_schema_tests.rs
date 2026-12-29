@@ -797,6 +797,7 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
         let fake = Fake::new(provider, true, vec![], steps);
         let request = fake.request(Some(SCHEMA), Permission::PromptOnly);
         let budget = Duration::from_secs_f64(request.deadline_seconds);
+        let began = tokio::time::Instant::now();
         let (entered, at_settlement) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         let gate = RefCell::new(Some(SettlementGate { entered, resume }));
@@ -839,7 +840,8 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
                     // The deadline passes only now, however long the start took.
                     _ => {
                         tokio::time::pause();
-                        tokio::time::advance(budget).await;
+                        // Only what is left, so the harness guard keeps its own time.
+                        tokio::time::advance(budget.saturating_sub(began.elapsed())).await;
                         tokio::time::resume();
                     }
                 }
