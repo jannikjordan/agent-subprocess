@@ -88,6 +88,11 @@ impl Connection<'_> {
             self.refuse(&frame)?;
             return Ok(None);
         }
+        // Before any attribution, whatever else the result says about itself.
+        if frame.kind() == Kind::Result && self.cleared.left_run(&frame) {
+            self.left_result(&frame, closing).await?;
+            return Ok(None);
+        }
         if !self.tracks_agents() || self.failed {
             return Ok(Some(frame));
         }

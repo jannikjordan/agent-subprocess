@@ -399,6 +399,32 @@ class ClearTest(ClearCase):
                     await self.close(session, events)
 
     @needs_debug_core
+    async def test_a_result_of_a_left_run_neither_answers_nor_ends_a_turn_of_the_user(self):
+        other = "00000000-0000-4000-8000-00000000f00d"
+        unknown = {"origin": {"kind": "other", "runId": "run-1"}}
+        for name, left, cli in (("named, CLI turn", {**origin(), "user_message_uuid": MINE}, True),
+                                ("named", {**origin(), "user_message_uuid": MINE}, False),
+                                ("unknown kind, other ID", {**unknown, "user_message_uuid": other}, True)):
+            with self.subTest(result=name):
+                busy = [init(NEW_ID), said("busy", session_id=NEW_ID)] if cli else []
+                script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), *busy, user("Next", NEW_ID),
+                          ended("stale", 4, session_id=NEW_ID, **left),
+                          said("next", user_message_uuid=MINE, session_id=NEW_ID),
+                          ended("next", 5, user_message_uuid=MINE, session_id=NEW_ID)]
+                async with self.old_agent(script) as (_, session):
+                    events = session.events()
+                    await self.turn(session, events, "First")
+                    await self.turn(session, events, "/clear")
+                    if cli:
+                        await self.until(events, AnswerSnapshot, text="busy")
+                    seen = await self.turn(session, events, "Next")
+                    if cli:
+                        self.assertEqual(seen[-1].outcome, "interrupted")
+                        seen = [await self.until(events, AnswerSnapshot), await self.until(events, TurnFinished)]
+                    self.assertEqual((self.texts(seen), seen[-1].outcome), (["next"], "completed"))
+                    await self.close(session, events)
+
+    @needs_debug_core
     async def test_a_cli_turn_open_at_the_reset_ends_as_interrupted(self):
         script = [*notified(), init(CLAUDE_ID), said("busy"), user("/clear"), reset(), init(NEW_ID),
                   cleared_result(NEW_ID), *message("Next", NEW_ID, 3)]
