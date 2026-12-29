@@ -7,7 +7,7 @@ use super::output::write_frames;
 use super::protocol::{MAX_CORE_FRAME, WRITER_QUEUE};
 use super::queue::{EventCredit, Pending, Queue, SessionCapacity, droppable};
 use crate::providers::EventKind;
-use crate::rules::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, TITLE_PERMITS};
+use crate::rules::run_rules::{COMPACTION_PLACES, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, TITLE_PERMITS};
 use crate::system::process::{StopHandle, StopReason};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
@@ -38,8 +38,6 @@ pub(crate) fn validate_event_window(window: &Value) -> Result<(usize, usize), ()
 /// and always has room for `finished`, which then carries `truncated: true`.
 /// Ends of turns the CLI started that may wait to be written.
 const CLI_TURN_PLACES: usize = 16;
-/// Starts and ends of compactions that wait to be written.
-const COMPACTION_PLACES: usize = 32;
 
 /// Sequence numbers are assigned when a frame is written, so they stay
 /// contiguous among the frames the SDK receives.

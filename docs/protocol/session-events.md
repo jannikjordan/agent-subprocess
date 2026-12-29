@@ -69,8 +69,12 @@ generates its table from it with `scripts/checks/gen_protocol_tables.py`.
 - Each `compaction` with `status: started` has one end before the turn's
   `turn_finished`. The core writes a missing end: `interrupted` if the turn was
   interrupted or a plan accepted, else `failed`.
-- Both are kept when a slow reader makes a queue drop events. The annotation
-  `x-kept` lists the kinds that an SDK never discards.
+- A `compaction` is never discarded. While an SDK closes or drains, its
+  compaction frames wait in a lane of their own, as large as the core's places
+  (`compaction_places` in `x-limits`). Over that it reports `consumer_stalled`.
+- A `context` reading is optional. Without event credit it waits, the newest
+  one only, and starts no credit deadline. A draining SDK with a full queue
+  drops it.
 
 ## Sub-agents
 

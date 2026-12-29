@@ -9,6 +9,7 @@ pub(crate) const RECEIPT_BYTES: usize = 2048;
 pub(crate) const RECEIPT_FRAMES: usize = 16385;
 pub(crate) const TITLE_PERMITS: usize = 256;
 pub(crate) const COMPACTION_MESSAGE_BYTES: usize = 4096;
+pub(crate) const COMPACTION_PLACES: usize = 32;
 pub(crate) const IMAGE_CLEANUP_MESSAGE: &str = "Image processing could not be fully cleaned up.";
 pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";

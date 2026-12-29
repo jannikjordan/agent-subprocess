@@ -585,6 +585,7 @@ internal static class Limits
     public const long MaxRunTagKeyBytes = 64;
     public const long MaxRunTagValueBytes = 256;
     public const long MaxRunTagsBytes = 2048;
+    public const long MaxCompactionPlaces = 32;
     public const long SessionQueueFrames = 256;
     public const long ControlReserveBytes = 34603008;
     public const long EventWindowFrames = 512;

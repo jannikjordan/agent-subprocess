@@ -5,7 +5,6 @@
   "description": "Core to SDK, opt-in feature interactive. One update from an interactive session. Kinds and their data are listed in $defs; events of a turn carry its turn_id, others null.",
   "x-droppable": [{"kind": "answer_delta"}, {"kind": "tool_call", "status": "updated"}, {"kind": "approval_review_started"}],
   "x-protected": ["command_result", "turn_finished", "session", "agent_update", "agents_finished", "compaction"],
-  "x-kept": ["session", "compaction"],
   "x-tool-data": {
     "limit_bytes": 1048576,
     "fields": {
@@ -19,7 +18,7 @@
       ]
     }
   },
-  "$comment": "x-droppable lists the frames a queue may drop (kind, and tool_call status). x-kept lists the frames an SDK keeps room for while it closes. Everything else is never dropped. scripts/checks/gen_protocol_tables.py turns it into each SDK's table.",
+  "$comment": "x-droppable lists the frames a queue may drop (kind, and tool_call status). Everything else is never dropped. scripts/checks/gen_protocol_tables.py turns it into each SDK's table.",
   "type": "object",
   "required": ["type", "session_ref", "provider", "sequence", "kind", "turn_id", "data"],
   "properties": {

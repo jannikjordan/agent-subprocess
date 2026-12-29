@@ -83,7 +83,6 @@ COMPACTION_STATUSES = frozenset({"completed", "failed", "interrupted", "started"
 COMPACTION_TRIGGERS = frozenset({"automatic", "requested"})
 PROTECTED_KINDS = frozenset({"agent_update", "agents_finished", "command_result", "compaction",
     "session", "turn_finished"})
-KEPT_KINDS = frozenset({"compaction", "session"})
 APPROVAL_DECISIONS = {
     "command": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
     "file_change": frozenset({"accept", "accept_for_session", "cancel", "decline"}),
@@ -161,6 +160,7 @@ MAX_RUN_TAGS = 16
 MAX_RUN_TAG_KEY_BYTES = 64
 MAX_RUN_TAG_VALUE_BYTES = 256
 MAX_RUN_TAGS_BYTES = 2048
+MAX_COMPACTION_PLACES = 32
 PROTOCOL_VERSION = 1
 WIRE_ID_PATTERN = '[A-Za-z0-9._:-]{1,128}'
 IDENTIFIER_PATTERN = '-{0,2}[A-Za-z][A-Za-z0-9_-]{0,63}'

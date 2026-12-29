@@ -152,7 +152,7 @@ def tables() -> dict:
     result["RUN_ONLY_ERROR_CODES"].extend(result["CONFIGURED_RUN_ONLY_ERROR_CODES"])
     session_event = load("session-event")
     result["DROPPABLE"] = [(rule["kind"], rule.get("status")) for rule in session_event["x-droppable"]]
-    result["PROTECTED_KINDS"], result["KEPT_KINDS"] = session_event["x-protected"], session_event["x-kept"]
+    result["PROTECTED_KINDS"] = session_event["x-protected"]
     approval_rules = session_event["$defs"]["approval"]["allOf"]
     result["APPROVAL_DECISIONS"] = {
         rule["if"]["properties"]["kind"]["const"]: values(decisions["items"])
