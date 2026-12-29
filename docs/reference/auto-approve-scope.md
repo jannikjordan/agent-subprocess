@@ -1,10 +1,10 @@
-# Configured run approvals
+# Approval policies and file scope
 
 Choose a policy and check the exact scope of automatic approvals.
 
 ## Manual approvals
 
-Manual approval is the default. Omit `approval_policy` to use it.
+Omit `approval_policy` for manual approvals.
 
 ```mermaid
 sequenceDiagram
@@ -62,19 +62,6 @@ sequenceDiagram
 
 ## Optional approval policies
 
-A policy answers approval requests for you.
-
-```mermaid
-flowchart TD
-    act["CLI wants to act"] --> asks{"Does it ask?"}
-    asks -->|"no: own allow rule, hook, MCP"| runs["Runs without a card"]
-    asks -->|yes| policy{"approval_policy"}
-    policy -->|omitted| card["You get a card"]
-    policy -->|auto_deny| deny["Refused"]
-    policy -->|auto_approve| scope{"In the allowed<br>file scope?"}
-    scope -->|yes| once["Granted once"]
-    scope -->|no| deny
-```
 
 | `approval_policy` | Use it when | Requests are |
 | --- | --- | --- |
@@ -82,14 +69,73 @@ flowchart TD
 | `"auto_deny"` | Nobody answers and nothing may be approved | Always refused |
 | `"auto_approve"` | The run should change files in the workspace | Granted only for the file scope below |
 
-- ⚠️ A policy covers only requests the CLI forwards. Rules, hooks and MCP servers can
-  act without asking. `auto_deny` gives no isolation from those actions.
+- ⚠️ A policy covers only requests the CLI forwards. Native allow rules, preauthorized tools, hooks and MCP servers can
+  act without asking. Manual approvals and `auto_deny` give no isolation from those actions.
 - A policy does not bypass workspace consent or the ephemeral-only rule. Schemas,
   reports and unqualified live text stay refused.
 - While a policy is active, manual replies are rejected.
 - You do not need to read events. Receipts and resolutions still appear in
   `events()`. A full queue ends the run with an error.
-- Elevated modes stay rejected for configured runs.
+
+### Policy availability
+
+Both request types accept keyword-only `approval_policy=None`, `"auto_approve"` or `"auto_deny"`.
+
+| Operation | Qualified policies for both providers on macOS, Linux and Windows |
+| --- | --- |
+| Configured ephemeral run | `auto_deny`, `auto_approve` |
+| Ephemeral chat in `ask` mode | `auto_deny` |
+
+Claude configured `auto_approve` was qualified with Claude Code 2.1.351 and Haiku.
+Configured policies also require a qualified manual route.
+
+### Unavailable policies
+
+Disabled-cell errors and `ProviderInfo.feature_status()` use the same provider and OS
+cell:
+
+> auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
+
+OS labels are `macOS`, `Linux` and `Windows`. A disabled Codex cell reports `file-change scope qualification incomplete`.
+
+The [feature table](support-table.md#feature-support) shows the open cells per OS. A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry with `unsupported_setting`. The core decides this before the SDK sends the request, so no provider CLI starts.
+
+Run requests accept `approval_timeout_seconds=None` or a positive finite override, with or without a policy.
+
+The `approval_policy` hello bit declares vocabulary, not qualification or permission.
+
+### Qualification rules
+
+Qualification is separate for each operation, provider, OS, approval mode, retention and policy value. Policies require `ask`, `accept_edits` or `plan`.
+
+Opening an elevated mode with a policy, or switching an active policy into `auto_review` or `full_access`, is refused. No fallback removes the policy. Configured runs refuse elevated modes.
+
+### Preflight example
+
+Check availability before showing a policy option. This example keeps manual
+approvals until the selected policy cell has evidence:
+
+```python
+checks = provider.feature_status(operation="interactive", approval_mode="ask", session="ephemeral")
+auto_deny = next(item for item in checks if item.name == "auto_deny")
+request = SessionRequest(
+    "codex", workspace, workspace_trusted=True, approval_mode="ask", session="ephemeral",
+    approval_timeout_seconds=30,
+    approval_policy="auto_deny" if auto_deny.available else None,
+)
+```
+
+### Automatic refusal
+
+With `auto_deny`, the app still receives `approval_request`, `approval_resolved` and the reply's `command_result`. A `deny` or `decline` lets the turn continue.
+
+When `cancel` is the only refusal, it interrupts the turn and the session can accept the next prompt. Without a refusal choice, the adapter sends its native denial without publishing a card.
+
+Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`, then `cancel`. Without an offered safe refusal, the core uses native denial or interrupts the exact turn under the existing control timeout, even without a chat approval timer.
+
+A card without an offered decision cancels the run or interrupts the chat turn. A missing or rejected SDK policy reply cancels the exchange.
+
+Pending IDs are invalidated when their action changes or the turn stops.
 
 ## Approve file changes
 
@@ -110,7 +156,6 @@ See the [examples for both policies](../guides/configured-runs.md#deny-everythin
 ### Protected folders
 
 `auto_approve` refuses requests to change a file below these folders inside the workspace.
-Actions that run without a card fall outside this policy.
 
 ```text
 .git   .agents   .codex   .aws   .claude
@@ -165,8 +210,7 @@ Everything else is refused:
   these exclusions even if nothing changes in the workspace.
 - The CLI reopens the file after the last check. That gap is not atomic, so there is no
   isolation from other processes that change files.
-- Tools your own setup already allows run without a card. The policy never sees them.
-- Inherited hooks and plugins are outside this boundary too.
+- Inherited plugins are also outside this boundary.
 
 ### Codex scope
 
@@ -196,27 +240,28 @@ The paths are checked when the card is made, when the reply arrives and right be
 - The [folder name limits](#protected-folders) apply here too. Build scripts, CI files and Git directories with another name stay in scope.
 - A refusal does not end the run except a network request for which Codex offers only `cancel`.
 - Many Codex models write with shell commands. Tell the model to use `apply_patch`. Keep manual approvals for runs that need a shell.
-- Hooks and MCP servers act without a card and are outside the policy.
 
 ### Command refusals
 
 - A request for a command or for network access is never granted.
-- Commands that Codex or the user's own rules allow without asking never reach the
-  policy.
 - Codex accepts `decline` for a command even when it offers only `accept` and `cancel`.
 - Under `auto_approve` the core therefore adds `decline` to command cards, also when the
   command is too long to show, and one refused command does not end the run.
 - Complete network requests, manual cards and `auto_deny` keep the choices Codex offers.
 
-### How the core decides
+### Decision enforcement
 
-- The core decides which requests a policy may answer. It uses the same evaluator and
-  scope checks as chat.
-- It keeps the native evidence until the decision is submitted. The Claude file tools use
-  this shared contract too.
-- Without proof of the execution or file effect, it removes all positive choices.
-- The Python SDK picks only a one-use choice the core qualified, or an offered refusal.
-  It settles each decision through the shared receipt dispatcher, with or without an
-  event iterator.
+For a qualified policy, the SDK submits one ordinary reply. It consumes receipts through the shared dispatcher without a public iterator.
+
+The core never creates a positive reply on its own. It rechecks the offered decision, frozen policy, unchanged action and scope at the native write boundary.
+
+A positive automatic reply requires a complete current local preview, an offered refusal and
+a one-use choice. Rust retains the native frame and typed evidence bound to the operation
+instance, provider generation, thread, turn, request, item and action revision.
+
+Without proof of execution or file effects, the core removes all positive choices. The same evaluator filters public choices,
+validates SDK replies and authorizes the final native write.
+
+Python selects an offered one-use choice or refusal without interpreting tools, commands or paths.
 
 See [policy qualification and version checks](../maintain/configured-run-checks.md#versions-for-policies).
