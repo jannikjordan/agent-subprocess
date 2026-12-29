@@ -213,7 +213,7 @@ pub(super) const NATIVE_ARTIFACT_DIR: &str = "Provide a nonempty artifact_dir on
 pub(super) const NATIVE_INVALID_REMEDY: &str = "Pass a list of distinct registered tool names.";
 pub(super) const NATIVE_ARTIFACT_REMEDY: &str = "Supply a destination with image_generation or omit artifact_dir.";
 pub(crate) const NATIVE_WORKER: &str = "The core does not support native_tools. Upgrade the SDK and bundled core together.";
-pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security."), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.")];
+pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[("codex", "device", "If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.", false), ("claude", "gui", "Run `claude auth login` once in a terminal on this host, then try again.", true)];
 #[cfg(test)]
 pub(crate) const AUTH_ERROR_CODES: &[&str] = &["auth_busy", "auth_check_failed", "auth_cleanup_unsafe", "auth_code_rejected", "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded", "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error", "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"];
 #[cfg(test)]

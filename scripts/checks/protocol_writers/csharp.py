@@ -286,7 +286,7 @@ def auth_routes_class(model) -> str:
     terminal = model.load("auth")["x-auth-caller-terminal"]
     routes = ", ".join(f"({literal(provider)}, {literal(method)})" for provider, method in terminal["routes"])
     hints = [f"    [({literal(provider)}, {literal(method)})] = {literal(hint)},"
-             for provider, method, hint in host_tables.timeout_hints(model.load, model.pointer)]
+             for provider, method, hint, _ in host_tables.timeout_hints(model.load, model.pointer)]
     kind = "IReadOnlyDictionary<(string Provider, string Method), string>"
     table = "\n".join([f"public static readonly {kind} TimeoutHints =",
                        "new Dictionary<(string Provider, string Method), string>", "{", *hints, "};"])
