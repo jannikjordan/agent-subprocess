@@ -316,6 +316,7 @@ class SynchronousDeadlineTest(unittest.TestCase):
         signalled = {name for _, name in self.events}
         self.assertEqual(len(signalled), 1, self.events)
         self.assertLessEqual(signalled, set(threads))
+        self.assertIn("kill", [what for what, _ in self.events])  # it did not just exit by itself
         self.assertEqual(self.events[-1][0], "reap")
 
     def dialogue_ends(self, *reapers: str) -> None:
