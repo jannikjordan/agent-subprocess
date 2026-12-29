@@ -92,6 +92,39 @@ without identifying expiry. Offer a retry with a new code.
 
 [Verification record](../evidence/accounts.md#host-authentication-qualification)
 
+## Claude sign-in with a link and a code
+
+Use this route on a server without a desktop or terminal. The person opens the
+link on any device and pastes the code the page shows back into your app.
+Check `code_sign_in` in `ProviderInfo.feature_status(operation="auth")` first.
+
+```python
+async with client.start_sign_in("claude", method="code", deadline_seconds=900) as sign_in:
+    async for event in sign_in.events():
+        if isinstance(event, AuthCodeChallenge):
+            show_link(event.url)
+    result = await sign_in.wait()
+
+# In the handler of your form, while the loop above runs:
+refusal = await sign_in.submit_code(code)
+```
+
+| `submit_code` returns | Meaning |
+| --- | --- |
+| `None` | The CLI has the code. `wait()` says whether it accepted it. |
+| `invalid_request` | Nothing was written: no code is awaited, or it has the wrong format. A wrong format can be corrected. |
+| `auth_flow_failed` | The sign-in ended before the code's delivery was confirmed. `wait()` has the outcome. |
+
+- A code is written once. A wrong or expired one ends the attempt with
+  `auth_code_rejected`: start again for a new link.
+- Show the link only to the person signing in, and keep link and code out of
+  logs, telemetry and durable state.
+- The library changes no credentials itself; the CLI does.
+- Sign-ins that change Claude credentials run one at a time for each OS user,
+  also with different `CLAUDE_CONFIG_DIR` folders. A second one gets `auth_busy`.
+- The library points `BROWSER` at a program that does not exist, so nothing
+  opens on the host. This is tested on macOS only.
+
 ## Claude Code sign-in
 
 1. Before offering sign-in on Linux, macOS and Windows, check `gui_sign_in` in `ProviderInfo.feature_status(operation="auth")`.

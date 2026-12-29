@@ -53,6 +53,7 @@ The core's check of a run can raise `RunSettingError` before a run starts. See [
 | `auth_terminal_required` | GUI sign-in cannot complete on this host | Sign in using a terminal on the CLI host |
 | `auth_cleanup_unsafe` | Claude GUI cleanup could not be confirmed | Account status unknown; core retains claim and continues cleanup |
 | `cli_too_old` | CLI below the required minimum | Upgrade the CLI or select a compatible executable |
+| `auth_code_rejected` | Claude Code did not accept the sign-in code | Start the sign-in again for a new link |
 | `auth_busy` | Another operation is changing provider credentials | Wait for that operation to finish |
 | `auth_superseded` | Codex account changed before sign-in completed | Check account status |
 | `auth_port_conflict` | Codex browser callback port is in use | Check the callback port |

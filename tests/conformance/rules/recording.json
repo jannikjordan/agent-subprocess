@@ -1080,37 +1080,37 @@
 [1076,1077,1078,1079,1080,1081,1082,1083,1084,1085,111,112,1086,1087,1088,1089,1232,1233,1092,1093,1094,1095,1096,1097,1118,29,406,276],
 [1076,1077,1078,1079,1080,1081,1082,1083,1084,1085,111,112,1086,1087,1088,1089,1232,1233,1092,1093,1094,1095,1096,1097,1118,29,406,277],
 [1076,1077,1078,1079,1080,1081,1082,1083,1084,1085,111,112,1086,1087,1088,1089,1232,1233,1092,1093,1094,1095,1096,1097,1118,29,255],
-[1340,1341,1342,1343,1344,1345],
-[1346,1347,1348,1349,1350,1351],
-[1352,1353,1354,1355,1356,1345],
+[1340,1341,1892,1342,1343,1344,1345],
+[1346,1347,1893,1348,1349,1350,1351],
+[3511,3512,1894,3513,3514,3515,3516],
 [3510,3500],
-[1357,1358,1359,1360,1361,1362],
-[1363,1341,1364,1365,1344,1345],
+[1363,1341,1892,1364,1365,1344,1345],
+[1366,1347,2061,1348,1367,1350,1351],
 [null,false,["provider_error","Synthetic.",null,null,null]],
-[1366,1347,1348,1367,1350,1351],
+[1368,1341,1892,1369,1370,1344,1345],
 [3510,3501],
-[1368,1341,1369,1370,1344,1345],
+[1371,1347,2165,1348,1372,1350,1351],
 [null,false,["cli_missing","Synthetic.",null,null,null]],
-[1371,1347,1348,1372,1350,1351],
+[1373,1341,1892,1374,1375,1344,1345],
 [3510,3494],
-[1373,1341,1374,1375,1344,1345],
+[1376,1347,2166,1348,1377,1350,1351],
 ["codex-cli 0.0.1",false,["cli_too_old","Synthetic.",null,null,null]],
-[1376,1347,1348,1377,1350,1351],
+[1378,1341,1892,1379,1380,1344,1345],
 [null,false,["unsupported_setting","Authentication requires an executable without argument prefixes.",null,null,null]],
-[1378,1341,1379,1380,1344,1345],
-[1381,1347,1348,1382,1350,1351],
+[1381,1347,2167,1348,1382,1350,1351],
+[1346,1347,1893,1348,1349,1350,1383],
 ["0.0.1 (Claude Code)",false,["cli_too_old","Synthetic.",null,null,null]],
 [3510,3473],
-[1346,1347,1348,1349,1350,1383],
-[1376,1347,1348,1377,1350,1384],
-[1376,1347,1348,1377,1350,1385],
+[1376,1347,2166,1348,1377,1350,1384],
+[1376,1347,2166,1348,1377,1350,1385],
+[3558,3559,2168,3560,3561,3562,3563],
 [3510,3471],
 [3510,3497],
 [null,false,["core_error","Invalid GUI auth facts presence.",null,null,null]],
 [null,false,["core_error","Invalid installer availability.",null,null,null]],
 [null,false,["core_error","Invalid installer availability presence.",null,null,null]],
-[1386,1353,1387,1388,1356,1345],
-[1389,1358,1359,1390,1391,1351],
+[3564,3565,2169,3566,3567,3568,3569],
+[3570,3571,2170,3572,3573,3574,3575],
 [1378,1392,1379,1380,1393,1345],
 [1376,1394,1395,1377,1396,1351],
 [1076,1077,1078,1079,1080,1081,1082,1083,1084,1085,111,112,1086,1087,1088,1089,1232,1233,1092,1093,1094,1095,1096,1097,1118,29,255,276],
@@ -2879,8 +2879,8 @@
 [2087,2085,79,1997,339,1951,1952,1953,2088,2089,111,112,2090,2091,2092,2093,2094,2095,2096,2097,2098,2099,82,83,29,48,49,32,406,114,35,50,37,38,39,40,41],
 [340,341,342,343,110,2074,89,90,345,346,111,112,347,348,349,350,351,352,353,354,355,356,82,83,29,48,49,32,406,114,35,50,37,38,39,40,41],
 [1980,93,2086,1981,2075,45,1983,1984,1985,1986,111,112,1987,1988,1989,1990,1991,1992,1993,1994,1995,1996,82,83,29,48,49,32,406,114,35,50,37,38,39,40,41],
-[2555,1341,2556,2557,1344,1345],
-[2558,1347,1348,2559,1350,2560],
+[1386,1353,2171,1387,1388,1356,1345],
+[1389,1358,2172,1359,1390,1391,1351],
 [125,126,42,1997,110,45,129,130,13,131,111,112,17,18,19,20,21,22,23,24,25,26,132,133,29,48,49,32,406,114,35,50,37,38,39,40,41],
 [2506,2501,42,157,158,159,2001,2002,13,2507,161,162,17,18,19,20,21,22,23,24,25,26,1998,2508,29,48,49,32,406,163,164,165,166,167,168,169,170],
 [2509,2503,42,157,158,159,2006,2007,13,2510,161,162,17,18,19,20,21,22,23,24,25,26,2511,1999,29,48,49,32,406,163,164,165,166,167,168,169,170],
@@ -5454,7 +5454,7 @@
 [6,2790,2643,9,2835,52,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,523,29,48,49,1926,255,276,526,527,528,37,38,39,40,41],
 [6,2790,2643,9,2835,52,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,523,29,48,49,1926,255,277,526,527,528,37,38,39,40,41],
 [2645,51,2643,642,2902,2646,2903,2904,2647,2648,2649,2650,58,59,60,61,62,63,64,65,66,67,82,83,29,48,49,1926,255,70,71,72,73,74,75,76,77],
-[1376,1347,1348,1377,1396,1351],
+["raise","ValueError","method must be browser, code, device, gui or terminal."],
 [2645,51,2643,520,2836,2646,140,141,2647,2648,2649,2650,58,59,60,61,62,63,64,65,66,67,82,83,29,48,49,1926,255,70,71,72,73,74,75,76,77],
 [2645,51,2643,520,2836,2646,53,54,2647,2648,2649,2650,58,59,60,61,62,63,64,65,66,67,2651,533,29,48,49,1926,255,276,70,71,72,73,74,75,76,77],
 [2645,51,2643,520,2836,2646,53,54,2647,2648,2649,2650,58,59,60,61,62,63,64,65,66,67,2651,533,29,48,49,1926,255,277,70,71,72,73,74,75,76,77],
@@ -5496,7 +5496,7 @@
 [2658,2811,79,2716,80,81,2660,2661,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,82,83,29,48,49,1926,2729,34,35,50,37,38,39,40,41],
 [1928,51,1924,450,451,1929,3207,3208,1930,1931,1932,1933,58,59,60,61,62,63,64,65,66,67,82,83,29,48,49,32,1938,70,71,72,73,74,75,76,77],
 [2791,2790,2766,3195,3196,3197,2795,2796,2797,2798,15,16,2799,2800,2801,2802,2803,2804,2805,2806,2807,2808,2809,2810,29,48,49,32,33,277,34,35,50,37,38,39,40,41],
-null,
+[1352,1353,2171,1354,1355,1356,1345],
 [2658,2812,86,87,2717,88,89,90,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,82,83,29,48,49,1926,2729,34,35,50,37,38,39,40,41],
 [92,2813,2659,94,95,2,96,97,98,99,15,16,100,101,102,103,104,105,106,107,108,109,82,83,29,48,49,1926,2729,34,35,50,37,38,39,40,41],
 [2658,2790,42,2716,110,2,2660,2661,13,2663,111,112,17,18,19,20,21,22,23,24,25,26,2718,113,29,48,49,1926,2729,114,35,50,37,38,39,40,41],
@@ -5544,7 +5544,7 @@ null,
 [2658,51,2659,520,2836,2722,53,54,2662,2663,2723,2724,58,59,60,61,62,63,64,65,66,67,2718,533,29,48,49,1926,255,276,70,71,72,73,74,75,76,77],
 [2658,51,2659,520,2836,2722,53,54,2662,2663,2723,2724,58,59,60,61,62,63,64,65,66,67,2718,533,29,48,49,1926,255,277,70,71,72,73,74,75,76,77],
 [2658,2790,2659,2716,2717,2,2660,2661,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,2718,28,29,2719,2720,32,2729,34,35,2721,37,38,39,40,41],
-null,
+[1357,1358,2173,1359,1360,1361,1362],
 [2658,2811,79,2716,80,81,2660,2661,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,82,83,29,48,49,32,2729,34,35,50,37,38,39,40,41],
 [2658,2812,86,87,2717,88,89,90,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,82,83,29,48,49,32,2729,34,35,50,37,38,39,40,41],
 [92,2813,2659,94,95,2,96,97,98,99,15,16,100,101,102,103,104,105,106,107,108,109,82,83,29,48,49,32,2729,34,35,50,37,38,39,40,41],
@@ -5558,10 +5558,10 @@ null,
 [177,2790,179,180,181,2,182,183,13,184,15,16,17,18,19,20,21,22,23,24,25,26,185,186,29,48,49,32,2729,34,35,187,37,38,39,40,41],
 [2658,2790,2659,2716,2717,2,2660,2661,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,2718,28,29,48,49,32,2729,276,34,35,2721,37,38,39,40,41],
 [2658,2790,2659,2716,2717,2,2660,2661,13,2663,15,16,17,18,19,20,21,22,23,24,25,26,2718,28,29,48,49,32,2729,277,34,35,2721,37,38,39,40,41],
-null,
-null,
-null,
-null,
+[2555,1341,1892,2556,2557,1344,1345],
+[2558,1347,2174,1348,2559,1350,2560],
+[1376,1347,2166,1348,1377,1396,1351],
+[2558,1347,2174,1348,2559,3461,2560],
 null,
 null,
 null,
@@ -5905,7 +5905,7 @@ null,
 [331,51,42,3,332,3209,53,54,334,335,111,112,58,59,60,61,62,63,64,65,66,67,336,337,29,48,49,684,685,277,70,71,72,73,74,75,76,77],
 [331,51,42,3,332,3209,53,54,334,335,111,112,58,59,60,61,62,63,64,65,66,67,82,83,29,48,49,684,685,70,71,72,73,74,75,76,77],
 [331,51,42,3,332,3204,53,54,334,335,111,112,58,59,60,61,62,63,64,65,66,67,82,83,29,48,49,684,685,70,71,72,73,74,75,76,77],
-[2558,1347,1348,2559,3461,2560],
+null,
 [6,2790,8,9,3224,52,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,523,29,2837,525,32,255,975,527,528,37,38,39,40,41],
 [6,2790,8,9,3224,52,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,523,29,48,49,32,255,975,527,528,37,38,39,40,41],
 [6,2790,8,9,3224,52,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,523,29,48,49,32,255,276,975,527,528,37,38,39,40,41],
@@ -6046,7 +6046,7 @@ null,
 [2791,2790,42,3225,3226,3227,2795,2796,2797,2798,111,112,2799,2800,2801,2802,2803,2804,2805,2806,2807,2808,2809,2810,29,48,49,1397,255,117,118,119,120,121,122,123,124],
 [331,51,42,520,2836,3248,53,54,334,335,111,112,58,59,60,61,62,63,64,65,66,67,336,337,29,48,49,1397,255,70,71,72,73,74,75,76,77],
 [6,3228,535,9,2842,537,11,12,13,14,111,112,17,18,19,20,21,22,23,24,25,26,82,83,29,48,49,1397,255,117,118,119,120,121,122,123,124],
-[3511,3512,3513,3514,3515,3516],
+null,
 ["raise","ValueError","Attach at most four images.",0],
 [null,false,null],
 [null,true,["unsupported_setting","Authentication requires an executable without argument prefixes.",null,null,null]],
@@ -6103,10 +6103,10 @@ null,
 [["--print","--input-format","stream-json","--output-format","stream-json","--verbose","--include-partial-messages","--permission-prompts","host","--permission-mode","manual","--model","synthetic-model","--permission-prompt-tool","stdio"]],
 [["--print","--input-format","stream-json","--output-format","stream-json","--verbose","--include-partial-messages","--permission-prompts","host","--permission-mode","manual","--effort","low","--permission-prompt-tool","stdio"]],
 [331,51,42,520,2836,3265,53,54,334,335,111,112,58,59,60,61,62,63,64,65,66,67,336,337,29,48,49,1397,255,70,71,72,73,74,75,76,77],
-[3558,3559,3560,3561,3562,3563],
-[3564,3565,3566,3567,3568,3569],
+null,
+null,
 [["exec","--json","--ephemeral","--ignore-user-config","--ignore-rules","--strict-config","--skip-git-repo-check","--color","never","--sandbox","read-only","--config","approval_policy='never'","--config","model_provider='openai'","--config","chatgpt_base_url='https://chatgpt.com/backend-api/'","--config","openai_base_url=''","--config","cli_auth_credentials_store='auto'","--config","check_for_update_on_startup=false","--config","analytics.enabled=false","--config","feedback.enabled=false","--config","otel.exporter='none'","--config","otel.trace_exporter='none'","--config","otel.metrics_exporter='none'","--config","features.exec_permission_approvals=false","--config","features.request_permissions_tool=false","--config","web_search='disabled'","--config","project_doc_max_bytes=0","--config","project_root_markers=[]","--config","features.apps=false","--config","features.apply_patch_freeform=false","--config","features.browser_use=false","--config","features.code_mode=false","--config","features.computer_use=false","--config","features.fast_mode=false","--config","features.goals=false","--config","features.hooks=false","--config","features.image_generation=false","--config","features.memories=false","--config","features.multi_agent=false","--config","features.remote_control=false","--config","features.shell_snapshot=false","--config","features.ultrafast_mode=false","--config","features.view_image=false","--config","projects={\"$cwd\"={trust_level='untrusted'}}","--config","agents.enabled=false","--config","features.multi_agent_v2=false","--config","features.shell_tool=false","-"]],
-[3570,3571,3572,3573,3574,3575],
+null,
 [[{"class":"AuthStarted","sequence":1},{"class":"AuthFinished","result":{"class":"AuthResult","auth_id":true,"provider":"codex","action":"sign_in","outcome":"failed","status":"unknown","plan":null,"error":{"class":"RunError","code":"auth_busy","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null}}],{"class":"AuthResult","auth_id":true,"provider":"codex","action":"sign_in","outcome":"failed","status":"unknown","plan":null,"error":{"class":"RunError","code":"auth_busy","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null}],
 [["exec","--json","--ephemeral","--ignore-user-config","--ignore-rules","--strict-config","--skip-git-repo-check","--color","never","--config","approval_policy='never'","--config","model_provider='openai'","--config","chatgpt_base_url='https://chatgpt.com/backend-api/'","--config","openai_base_url=''","--config","cli_auth_credentials_store='auto'","--config","check_for_update_on_startup=false","--config","analytics.enabled=false","--config","feedback.enabled=false","--config","otel.exporter='none'","--config","otel.trace_exporter='none'","--config","otel.metrics_exporter='none'","--config","features.exec_permission_approvals=false","--config","features.request_permissions_tool=false","--config","web_search='disabled'","--config","project_doc_max_bytes=0","--config","project_root_markers=[]","--config","features.apps=false","--config","features.apply_patch_freeform=false","--config","features.browser_use=false","--config","features.code_mode=false","--config","features.computer_use=false","--config","features.fast_mode=false","--config","features.goals=false","--config","features.hooks=false","--config","features.image_generation=false","--config","features.memories=false","--config","features.multi_agent=false","--config","features.remote_control=false","--config","features.shell_snapshot=false","--config","features.ultrafast_mode=false","--config","features.view_image=false","--config","projects={\"$cwd\"={trust_level='untrusted'}}","--config","agents.enabled=false","--config","features.multi_agent_v2=false","--config","features.shell_tool=true","--config","default_permissions='provider-proxy'","--config","permissions.provider-proxy.filesystem={':root'='deny', ':minimal'='read', ':workspace_roots'={'.'='read'}, ':slash_tmp'='deny', ':tmpdir'='deny', '/private/var/tmp'='deny'}","--config","permissions.provider-proxy.network.enabled=false","--config","shell_environment_policy.inherit='none'","-"]],
 [["exec","--json","--ignore-user-config","--ignore-rules","--strict-config","--skip-git-repo-check","--color","never","--sandbox","read-only","--config","approval_policy='never'","--config","model_provider='openai'","--config","chatgpt_base_url='https://chatgpt.com/backend-api/'","--config","openai_base_url=''","--config","cli_auth_credentials_store='auto'","--config","check_for_update_on_startup=false","--config","analytics.enabled=false","--config","feedback.enabled=false","--config","otel.exporter='none'","--config","otel.trace_exporter='none'","--config","otel.metrics_exporter='none'","--config","features.exec_permission_approvals=false","--config","features.request_permissions_tool=false","--config","web_search='disabled'","--config","project_doc_max_bytes=0","--config","project_root_markers=[]","--config","features.apps=false","--config","features.apply_patch_freeform=false","--config","features.browser_use=false","--config","features.code_mode=false","--config","features.computer_use=false","--config","features.fast_mode=false","--config","features.goals=false","--config","features.hooks=false","--config","features.image_generation=false","--config","features.memories=false","--config","features.multi_agent=false","--config","features.remote_control=false","--config","features.shell_snapshot=false","--config","features.ultrafast_mode=false","--config","features.view_image=false","--config","projects={\"$cwd\"={trust_level='untrusted'}}","--config","agents.enabled=false","--config","features.multi_agent_v2=false","--config","features.shell_tool=false","-"]],
@@ -6640,7 +6640,7 @@ null,
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"signed_out","plan":null,"error":{"class":"RunError","code":"core_error","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
 ["raise","ValueError","provider must be codex or claude."],
 ["raise","ValueError","The deadline must be a finite number of seconds above zero."],
-["raise","ValueError","method must be browser, device, gui or terminal."],
+null,
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"unknown","plan":null,"error":{"class":"RunError","code":"invalid_request","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"signed_out","plan":null,"error":{"class":"RunError","code":"invalid_request","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
 {"class":"AuthResult","auth_id":true,"provider":"codex","action":"status","outcome":"failed","status":"unknown","plan":null,"error":{"class":"RunError","code":"permission_denied","message":"Synthetic.","reason":null,"tool":null,"remedy":null,"resets_at":null},"cancellation":null},
@@ -10143,9 +10143,9 @@ null,
 ["usage",false,"model_catalog_unavailable","Codex family selectors require a compatible Codex run or chat.",null,[],null,null,false,[]],
 ["image_input",false,"model_catalog_unavailable","Codex family selectors require a compatible Codex run or chat.",null,[],null,null,false,[]],
 ["workspace_read",false,"model_catalog_unavailable","Codex family selectors require a compatible Codex run or chat.",null,[],null,null,false,[]],
-null,
-null,
-null,
+["code_sign_in",false,"unsupported_setting","This provider has no code sign-in route.","0.178.0",[],null,null,null,[]],
+["code_sign_in",false,"unsupported_setting","Authentication requires an executable without argument prefixes.","2.1.351",[],null,null,null,[]],
+["code_sign_in",false,"core_error","The core exited without a result.",null,[],null,null,null,[]],
 ["text",false,"unsupported_setting","Interactive sessions require permissions=\"user_cli\" and workspace_trusted=True.","2.1.346",[],null,null,null,[]],
 ["workspace_read",false,"unsupported_setting","Interactive sessions require permissions=\"user_cli\" and workspace_trusted=True.","2.1.346",[],null,null,null,[]],
 ["output_schema",false,"unsupported_setting","Interactive sessions require permissions=\"user_cli\" and workspace_trusted=True.","2.1.346",[],null,null,null,[]],
@@ -10312,7 +10312,7 @@ null,
 ["max_turns",false,"unsupported_setting","Turn usage has no live evidence for this route.",null,[],null,null,null,[]],
 ["text",false,"limit_unsupported","Claude max_turns requires Claude CLI 2.1.353 or newer. Detected 2.1.339. Upgrade the CLI or select a compatible installation with Client(executables=...).",null,[],null,"Omit max_turns or use a worker and Claude CLI with verified native turn limits for fresh ephemeral workspace_read runs on macOS.",null,[]],
 ["timeout",false,"limit_unsupported","Claude max_turns requires Claude CLI 2.1.353 or newer. Detected 2.1.339. Upgrade the CLI or select a compatible installation with Client(executables=...).",null,[],null,"Omit max_turns or use a worker and Claude CLI with verified native turn limits for fresh ephemeral workspace_read runs on macOS.",null,[]],
-null,
+["code_sign_in",false,"auth_check_failed","Authentication requires an executable without argument prefixes.","2.1.351",[],"auth_check_failed","Verify the CLI installation and its authentication status.",null,[]],
 ["app_tools",false,"unsupported_setting","Claude app_tools requires Claude CLI 2.1.354 or newer. Detected 2.1.339. Upgrade the CLI or select a compatible installation with Client(executables=...).","2.1.354",[],"candidate",null,true,["Read","Grep","Glob"]],
 ["app_tools_multi_server",false,"unsupported_setting","Claude app_tools requires Claude CLI 2.1.357 or newer. Detected 2.1.339. Upgrade the CLI or select a compatible installation with Client(executables=...).","2.1.357",[],"candidate",null,true,["Read","Grep","Glob"]],
 ["app_tools_system_prompt",false,"unsupported_setting","Claude app_tools requires Claude CLI 2.1.357 or newer. Detected 2.1.339. Upgrade the CLI or select a compatible installation with Client(executables=...).","2.1.357",[],"candidate",null,true,["Read","Grep","Glob"]],
@@ -10416,16 +10416,16 @@ null,
 ["image_input",false,"unsupported_setting","Run usage evidence covers default options for the selected profile and retention.",null,[],null,null,false,[]],
 ["image_input",false,"unsupported_setting","Turn usage has no live evidence for this route.",null,[],null,null,false,[]],
 ["image_input",false,"limit_unsupported","Native tools have no verified max_turns route.",null,[],null,"Omit max_turns or use a worker and Claude CLI with verified native turn limits for fresh ephemeral workspace_read runs on macOS.",false,[]],
-null,
-null,
-null,
-null,
-null,
-null,
-null,
-null,
-null,
-null,
+["code_sign_in",false,"cli_missing","Authentication requires an executable without argument prefixes.","2.1.351",[],"cli_missing","Install the requested official provider CLI.",null,[]],
+["code_sign_in",false,"unsupported_setting","Authentication requires an executable without argument prefixes.","2.1.351",[],"unsupported_setting","Select an installation that supports the requested auth operation.",null,[]],
+["code_sign_in",false,"cli_too_old","Authentication requires an executable without argument prefixes.","2.1.351",[],"cli_too_old","Upgrade the CLI or select a compatible executable.",null,[]],
+["code_sign_in",false,"core_error","Invalid GUI auth facts presence.",null,[],null,null,null,[]],
+["code_sign_in",false,"core_error","Invalid installer availability.",null,[],null,null,null,[]],
+["code_sign_in",false,"core_error","Invalid installer availability presence.",null,[],null,null,null,[]],
+["code_sign_in",false,"unsupported_setting","Request an auth inventory for this candidate.","0.178.0",[],null,null,null,[]],
+["code_sign_in",false,"unsupported_setting","Request an auth inventory for this candidate.","2.1.351",[],"unsupported_setting","Select an installation that supports the requested auth operation.",null,[]],
+["code_sign_in",false,"unsupported_setting","Request an auth inventory for this candidate.","2.1.351",[],null,null,null,[]],
+["code_sign_in",false,"cli_missing","Install the requested official provider CLI.","2.1.351",[],"cli_missing","Install the requested official provider CLI.",null,[]],
 null,
 null,
 null,
@@ -25806,87 +25806,87 @@ null,
 "inventory":243
 },
 "darwin facts auth/reason_unknown/codex":{
-"auth":6046,
+"auth":1082,
 "inventory":1096
 },
 "darwin facts auth/reason_without_error/codex":{
-"auth":6046,
+"auth":1082,
 "inventory":6048
 },
 "darwin facts auth/reason_but_compatible/codex":{
-"auth":6046,
+"auth":1082,
 "inventory":6049
 },
 "darwin facts auth/check_failed/codex":{
-"auth":1085,
+"auth":1084,
 "inventory":1086
 },
 "darwin facts auth/check_failed/claude":{
-"auth":1087,
+"auth":1085,
 "inventory":1086
 },
 "darwin facts auth/cli_missing/codex":{
-"auth":1089,
+"auth":1087,
 "inventory":1090
 },
 "darwin facts auth/cli_missing/claude":{
-"auth":1091,
+"auth":1089,
 "inventory":1090
 },
 "darwin facts auth/cli_missing_with_version/codex":{
-"auth":6046,
+"auth":1082,
 "inventory":6050
 },
 "darwin facts auth/codex_too_old/codex":{
-"auth":1093,
+"auth":1091,
 "inventory":1094
 },
 "darwin facts auth/codex_too_old/claude":{
-"auth":1095,
+"auth":1093,
 "inventory":1096
 },
 "darwin facts auth/claude_too_old/codex":{
-"auth":1097,
+"auth":1095,
 "inventory":1096
 },
 "darwin facts auth/claude_too_old/claude":{
-"auth":1098,
+"auth":1097,
 "inventory":1099
 },
 "darwin facts auth/too_old_but_new/codex":{
-"auth":6046,
+"auth":1082,
 "inventory":6051
 },
 "darwin facts auth/gui_open/claude":{
-"auth":1101,
+"auth":1098,
 "inventory":243
 },
 "darwin facts auth/gui_desktop/claude":{
-"auth":1102,
+"auth":1101,
 "inventory":1096
 },
 "darwin facts auth/gui_platform/claude":{
-"auth":1103,
+"auth":1102,
 "inventory":1096
 },
 "darwin facts auth/gui_missing/codex":{
-"auth":6103,
+"auth":1103,
 "inventory":1106
 },
 "darwin facts auth/install_bad_source/codex":{
-"auth":6104,
+"auth":1109,
 "inventory":1107
 },
 "darwin facts auth/install_missing/codex":{
-"auth":6106,
+"auth":1110,
 "inventory":1108
 },
 "darwin facts auth/facts_missing/codex":{
-"auth":1109,
+"auth":2879,
 "inventory":1096
 },
 "darwin facts auth/facts_missing/claude":{
-"auth":1110,
+"auth":2880,
 "inventory":1096
 },
 "darwin facts auth/all_open/codex":{
@@ -30635,7 +30635,38 @@ null,
 "gui/chat_model_names":1293,
 "install_cli/chat_model_names":1294,
 "check_cli_update/chat_model_names":1595,
-"inspect_workspace_trust/chat_model_names":1596
+"inspect_workspace_trust/chat_model_names":1596,
+"run plain/claude_code_sign_in":7601,
+"run usage guard/claude_code_sign_in":7601,
+"run images/claude_code_sign_in":7603,
+"run guard and images/claude_code_sign_in":7601,
+"run multi server/claude_code_sign_in":7601,
+"run system prompt/claude_code_sign_in":7601,
+"run model alias/claude_code_sign_in":7603,
+"run max turns/claude_code_sign_in":7601,
+"run approval policy/claude_code_sign_in":7601,
+"run native tools/claude_code_sign_in":6550,
+"run artifact dir/claude_code_sign_in":7603,
+"run output schema/claude_code_sign_in":7601,
+"run reports/claude_code_sign_in":7601,
+"run answer deltas/claude_code_sign_in":7601,
+"run persistent/claude_code_sign_in":7601,
+"open_session chat/claude_code_sign_in":7614,
+"open_session auto review/claude_code_sign_in":7614,
+"open_session full access/claude_code_sign_in":7617,
+"open_session ephemeral/claude_code_sign_in":7614,
+"open_session app tools/claude_code_sign_in":7614,
+"open_session approval policy/claude_code_sign_in":7614,
+"open_session app multi server/claude_code_sign_in":7614,
+"open_session app system prompt/claude_code_sign_in":7614,
+"open_session ephemeral auto review/claude_code_sign_in":7614,
+"open_session ephemeral full access/claude_code_sign_in":7617,
+"list_providers/claude_code_sign_in":7625,
+"auth_status/claude_code_sign_in":7627,
+"gui/claude_code_sign_in":7630,
+"install_cli/claude_code_sign_in":7631,
+"check_cli_update/claude_code_sign_in":7632,
+"inspect_workspace_trust/claude_code_sign_in":7633
 },
 "darwin replay approvals":{
 "run/claude/None/allow,deny/first/accepted":7634,
@@ -30822,7 +30853,7 @@ null,
 "answer":6639
 },
 "darwin operations start_sign_in/method":{
-"answer":6640
+"answer":5454
 },
 "darwin operations start_sign_in/codex terminal":{
 "answer":7725
@@ -31175,7 +31206,7 @@ null,
 "image_generation,image_input":1125
 },
 "darwin status codex/below_ephemeral/None auth":{
-"":1082
+"":5496
 },
 "darwin status codex/below_ephemeral/None bad":{
 "0":1463,
@@ -31188,7 +31219,7 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":1082
+"10":5496
 },
 "darwin status codex/below_ephemeral/None info":{
 "":7772
@@ -31376,7 +31407,7 @@ null,
 "image_generation,image_input":1037
 },
 "darwin status claude/below_ephemeral/None auth":{
-"":1084
+"":5544
 },
 "darwin status claude/below_ephemeral/None bad":{
 "0":1463,
@@ -31389,13 +31420,13 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":1084
+"10":5544
 },
 "darwin status claude/below_ephemeral/None info":{
 "":7773
 },
 "darwin status codex/below_ephemeral/auth auth":{
-"":1097
+"":1095
 },
 "darwin status codex/below_ephemeral/auth bad":{
 "0":1463,
@@ -31408,13 +31439,13 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":1097
+"10":1095
 },
 "darwin status codex/below_ephemeral/auth info":{
 "":7774
 },
 "darwin status claude/below_ephemeral/auth auth":{
-"":1095
+"":1093
 },
 "darwin status claude/below_ephemeral/auth bad":{
 "0":1463,
@@ -31427,7 +31458,7 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":1095
+"10":1093
 },
 "darwin status claude/below_ephemeral/auth info":{
 "":7775
@@ -45977,7 +46008,7 @@ null,
 "":7786
 },
 "darwin status codex/missing/auth auth":{
-"":2879
+"":5558
 },
 "darwin status codex/missing/auth bad":{
 "0":1463,
@@ -45990,13 +46021,13 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":2879
+"10":5558
 },
 "darwin status codex/missing/auth info":{
 "":7787
 },
 "darwin status claude/missing/auth auth":{
-"":2880
+"":5559
 },
 "darwin status claude/missing/auth bad":{
 "0":1463,
@@ -46009,7 +46040,7 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":2880
+"10":5559
 },
 "darwin status claude/missing/auth info":{
 "":7788
@@ -61251,7 +61282,38 @@ null,
 "inspect_workspace_trust/codex_model_aliases":7633,
 "inspect_workspace_trust/model_names":7633,
 "inspect_workspace_trust/chat_model_names":1596,
-"inspect_workspace_trust/all":7181
+"inspect_workspace_trust/all":7181,
+"run plain/claude_code_sign_in":7601,
+"run usage guard/claude_code_sign_in":7601,
+"run images/claude_code_sign_in":7603,
+"run guard and images/claude_code_sign_in":7601,
+"run multi server/claude_code_sign_in":7601,
+"run system prompt/claude_code_sign_in":7601,
+"run model alias/claude_code_sign_in":7603,
+"run max turns/claude_code_sign_in":6917,
+"run approval policy/claude_code_sign_in":7601,
+"run native tools/claude_code_sign_in":6550,
+"run artifact dir/claude_code_sign_in":7603,
+"run output schema/claude_code_sign_in":7601,
+"run reports/claude_code_sign_in":6918,
+"run answer deltas/claude_code_sign_in":7601,
+"run persistent/claude_code_sign_in":7601,
+"open_session chat/claude_code_sign_in":7614,
+"open_session auto review/claude_code_sign_in":7614,
+"open_session full access/claude_code_sign_in":7617,
+"open_session ephemeral/claude_code_sign_in":7614,
+"open_session app tools/claude_code_sign_in":7614,
+"open_session approval policy/claude_code_sign_in":7614,
+"open_session app multi server/claude_code_sign_in":7614,
+"open_session app system prompt/claude_code_sign_in":7614,
+"open_session ephemeral auto review/claude_code_sign_in":7614,
+"open_session ephemeral full access/claude_code_sign_in":7617,
+"list_providers/claude_code_sign_in":7625,
+"auth_status/claude_code_sign_in":7627,
+"gui/claude_code_sign_in":7630,
+"install_cli/claude_code_sign_in":7631,
+"check_cli_update/claude_code_sign_in":7632,
+"inspect_workspace_trust/claude_code_sign_in":7633
 },
 "linux usage inventory/40/None":{
 "codex":7713,
@@ -84168,7 +84230,38 @@ null,
 "inspect_workspace_trust/codex_model_aliases":7633,
 "inspect_workspace_trust/model_names":7633,
 "inspect_workspace_trust/chat_model_names":1596,
-"inspect_workspace_trust/all":7181
+"inspect_workspace_trust/all":7181,
+"run plain/claude_code_sign_in":7601,
+"run usage guard/claude_code_sign_in":7601,
+"run images/claude_code_sign_in":7603,
+"run guard and images/claude_code_sign_in":7601,
+"run multi server/claude_code_sign_in":7601,
+"run system prompt/claude_code_sign_in":7601,
+"run model alias/claude_code_sign_in":7603,
+"run max turns/claude_code_sign_in":6917,
+"run approval policy/claude_code_sign_in":7601,
+"run native tools/claude_code_sign_in":6550,
+"run artifact dir/claude_code_sign_in":7603,
+"run output schema/claude_code_sign_in":7601,
+"run reports/claude_code_sign_in":6977,
+"run answer deltas/claude_code_sign_in":7601,
+"run persistent/claude_code_sign_in":7601,
+"open_session chat/claude_code_sign_in":7614,
+"open_session auto review/claude_code_sign_in":7614,
+"open_session full access/claude_code_sign_in":7617,
+"open_session ephemeral/claude_code_sign_in":7614,
+"open_session app tools/claude_code_sign_in":7614,
+"open_session approval policy/claude_code_sign_in":7614,
+"open_session app multi server/claude_code_sign_in":7614,
+"open_session app system prompt/claude_code_sign_in":7614,
+"open_session ephemeral auto review/claude_code_sign_in":7614,
+"open_session ephemeral full access/claude_code_sign_in":7617,
+"list_providers/claude_code_sign_in":7625,
+"auth_status/claude_code_sign_in":7627,
+"gui/claude_code_sign_in":7630,
+"install_cli/claude_code_sign_in":7631,
+"check_cli_update/claude_code_sign_in":7632,
+"inspect_workspace_trust/claude_code_sign_in":7633
 },
 "win32 usage inventory/40/None":{
 "codex":107,
@@ -84355,7 +84448,7 @@ null,
 "":141
 },
 "win32 status claude/below_ephemeral/auth auth":{
-"":5454
+"":5560
 },
 "win32 status claude/below_ephemeral/auth bad":{
 "0":1463,
@@ -84368,7 +84461,7 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":5454
+"10":5560
 },
 "win32 status codex/below_ephemeral/interactive interactive|prompt_only|None|False|ask":{
 "":1014,
@@ -94183,7 +94276,7 @@ null,
 "":5904
 },
 "win32 status claude/missing/auth auth":{
-"":5905
+"":5561
 },
 "win32 status claude/missing/auth bad":{
 "0":1463,
@@ -94196,7 +94289,7 @@ null,
 "7":1468,
 "8":1469,
 "9":1470,
-"10":5905
+"10":5561
 },
 "win32 status codex/missing/interactive interactive|prompt_only|None|False|ask":{
 "":3257,

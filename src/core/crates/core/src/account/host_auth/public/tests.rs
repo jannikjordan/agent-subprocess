@@ -18,6 +18,7 @@ fn every_recorded_row_reads_as_the_sdk_showed_it() {
             Some("device") => Some(Method::Device),
             Some("gui") => Some(Method::Gui),
             Some("terminal") => Some(Method::Terminal),
+            Some("code") => Some(Method::Code),
             Some(other) => panic!("unknown method {other}"),
         };
         let provider = Provider::parse(text(&row[0])).unwrap();
@@ -91,7 +92,7 @@ fn every_sentence_fits_the_shared_message_limit() {
     ];
     let routes = [Provider::Codex, Provider::Claude].into_iter().flat_map(|provider| {
         [Action::Status, Action::SignIn, Action::SignOut].into_iter().flat_map(move |action| {
-            let methods = [Method::Browser, Method::Device, Method::Gui, Method::Terminal];
+            let methods = [Method::Browser, Method::Code, Method::Device, Method::Gui, Method::Terminal];
             std::iter::once(None).chain(methods.map(Some)).flat_map(move |method| {
                 [false, true].map(|gui_started| Route { provider, action, method, gui_started })
             })

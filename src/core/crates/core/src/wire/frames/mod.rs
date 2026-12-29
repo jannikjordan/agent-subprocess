@@ -26,6 +26,27 @@ use session::SESSION_IDENTITY;
 use status::parse_status_frame;
 pub(in crate::wire) use session::OPEN_SESSION;
 
+/// A sign-in code on its way to the CLI. Its text never prints.
+pub struct SignInCode(String);
+
+impl SignInCode {
+    /// The code without its outer whitespace; none when it is too long to keep.
+    pub(crate) fn read(code: &str) -> Option<Self> {
+        let code = code.trim();
+        (code.len() <= crate::rules::run_rules::table::AUTH_CODE_LENGTH.1).then(|| Self(code.into()))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SignInCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SignInCode")
+    }
+}
+
 /// Run identity echoed in every event frame.
 #[derive(Clone, Debug)]
 pub struct RunIdentity {
@@ -44,6 +65,8 @@ pub enum Inbound {
         crate::account::host_auth::Identity,
         Option<crate::account::host_auth::Request>,
     ),
+    /// A code the app submits to a running sign-in; none for one refused unread.
+    AuthCode(Option<SignInCode>),
     WorkspaceTrust(RunIdentity, Option<crate::account::trust::Request>),
     InstallCli(RunIdentity, Option<crate::install::host_install::Request>),
     CliUpdate(RunIdentity, Option<crate::install::host_install::update::Request>),

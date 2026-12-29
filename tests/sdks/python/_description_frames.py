@@ -144,6 +144,9 @@ EXTRA_FRAMES += [
           ("browser_challenge", {"url": "https://auth.openai.com/oauth/authorize?a=b"}),
           ("device_challenge", {"url": "https://auth.openai.com/codex/device", "code": "ABCD-1234"}))),
     {"type": "auth_event", **_SIGN_IN, "provider": "claude", "sequence": 2, "kind": "gui_started", "data": {}},
+    *({"type": "auth_event", **_SIGN_IN, "provider": "claude", "sequence": 2, "kind": kind, "data": data}
+      for kind, data in (("code_challenge", {"url": "https://claude.ai/oauth/authorize?z-a"}),
+                         ("code_answer", {"error_code": None, "message": None}))),
     *({"type": "finished", "auth": {**_AUTH_DONE, **changed}} for changed in (
         {}, {"action": "sign_out", "status": "signed_out", "plan": None},
         {"action": "status", "status": "unknown", "plan": None},

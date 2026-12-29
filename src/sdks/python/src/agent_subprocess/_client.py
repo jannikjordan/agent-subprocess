@@ -419,7 +419,7 @@ class Client:
         (device code authorization). The library cannot enable it.
         """
         if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
-            raise ValueError("method must be browser, device, gui or terminal.")
+            raise ValueError("method must be browser, code, device, gui or terminal.")
         session = self._auth(provider, "sign_in", method, deadline_seconds)
         try:
             yield session

@@ -79,6 +79,10 @@ if frame.keys() & {"text", "usage"}: pass
         self.assertEqual(sdk_rules.python_lines('if frame["data"]["sub_agents"]: pass', words), set())
         self.assertEqual(sdk_rules.python_lines('if frame.get("kind") == "sub_agents": pass', words), set())
 
+    def test_a_value_compared_with_a_read_member_is_a_decision(self):
+        words = sdk_rules.vocabulary()
+        self.assertEqual(sdk_rules.python_lines('if error["code"] == "browser": pass', words), {1})
+
     def test_brace_languages(self):
         words = sdk_rules.vocabulary()
         for text in (

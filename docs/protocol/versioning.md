@@ -16,6 +16,7 @@ Check wire compatibility and gate opt-in fields on the core feature list.
 | `turn_usage` | Interactive operation | Optional `usage_summary` | [Events](session-events.md) |
 | `auth` | `auth` or auth inventory | Auth progress and result | [Auth](auth.md) |
 | `claude_gui_auth` | `method: "gui"` | `gui_started`, GUI eligibility | [Auth](auth.md) |
+| `claude_code_sign_in` | `method: "code"`, `auth_code` | `code_challenge`, `code_answer` | [Auth](auth.md#sign-in-with-a-link-and-a-code) |
 | `operation_facts_v1` | `operation_facts_v1: true` | Structured operation facts | [Auth inventory](auth.md#authentication-inventory) |
 | `install_cli` | `install_cli` | Installer result | [Installation](inventory.md#install-cli) |
 | `cli_update` | `cli_update` | Check or update result | [Updates](inventory.md#check-and-update) |

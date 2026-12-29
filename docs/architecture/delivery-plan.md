@@ -108,6 +108,12 @@ and sorted the core source by topic. On macOS and Linux the core leaves the
 host's terminal by itself.
 [Starting the core](../protocol/transport.md#starting-the-core)
 
+**0.19.0.** Named the models of both providers one way, with Codex short
+names in chats and restricted runs. Chats show sub-agent work and go on
+after `/clear` in Claude chats. The core checks settings for the Python SDK.
+[Model catalog](../guides/model-catalog.md),
+[sub-agents](../reference/chat-events.md#sub-agents)
+
 Claude reports are supported on macOS for fresh ephemeral, fresh
 persistent and resumed `prompt_only` runs. Both providers support schemas
 on those routes on macOS, Linux x64 and Windows 11.
