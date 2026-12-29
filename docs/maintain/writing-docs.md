@@ -86,7 +86,15 @@ Code, released packages and other projects link to these pages.
 
 1. Search for the old path and its headings: `git grep "old-page.md"`.
 2. Change every link in the repository.
-3. Leave a signpost at the old path. It keeps each old anchor:
+3. Check all release tags for links to the old page on `main`:
+
+   ```sh
+   git grep -n -F 'blob/main/docs/old-page.md' $(git tag --list)
+   ```
+
+4. Leave a signpost only if a released package links to that old path on `main`, or
+   if `CHANGELOG.md` links to it. Released changelog text never changes.
+   Keep each old anchor:
 
 ```markdown
 # Images

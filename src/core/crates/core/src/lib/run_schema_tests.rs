@@ -795,10 +795,9 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
             _ => terminal(provider),
         };
         let fake = Fake::new(provider, true, vec![], steps);
-        let mut request = fake.request(Some(SCHEMA), Permission::PromptOnly);
-        if matches!(completion, Completion::Timeout) {
-            request.deadline_seconds = 4.0;
-        }
+        let request = fake.request(Some(SCHEMA), Permission::PromptOnly);
+        let budget = Duration::from_secs_f64(request.deadline_seconds);
+        let began = tokio::time::Instant::now();
         let (entered, at_settlement) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         let gate = RefCell::new(Some(SettlementGate { entered, resume }));
@@ -830,17 +829,22 @@ async fn schema_file_stays_owned_through_settlement_on_every_exit() {
         let fixture = &fake;
         let seen = &owned_path;
         let control = |sender: mpsc::Sender<Inbound>, writer: Writer| async move {
-            if matches!(completion, Completion::Cancel | Completion::SdkEof) {
+            if matches!(completion, Completion::Cancel | Completion::Timeout | Completion::SdkEof) {
                 let ready = fixture.root.path().join("prompt-read");
                 while !ready.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                let frame = if matches!(completion, Completion::Cancel) {
-                    Inbound::Cancel
-                } else {
-                    Inbound::Eof
-                };
-                sender.send(frame).await.unwrap();
+                match completion {
+                    Completion::Cancel => sender.send(Inbound::Cancel).await.unwrap(),
+                    Completion::SdkEof => sender.send(Inbound::Eof).await.unwrap(),
+                    // The deadline passes only now, however long the start took.
+                    _ => {
+                        tokio::time::pause();
+                        // Only what is left, so the harness guard keeps its own time.
+                        tokio::time::advance(budget.saturating_sub(began.elapsed())).await;
+                        tokio::time::resume();
+                    }
+                }
             }
             at_settlement.await.unwrap();
             assert!(writer.take_finished_for_test().is_none());

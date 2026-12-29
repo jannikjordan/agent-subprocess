@@ -181,6 +181,8 @@ AUTH_DEVICE_ADDRESS = {'url': 'https://auth.openai.com/codex/device', 'code_min'
 AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
 AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
+AUTH_TIMEOUT_REQUIRES_GUI = {('codex', 'device'): False, ('claude', 'gui'): True}
+AUTH_GUI_PROGRESS = {('claude', 'gui'): 2}
 AUTH_CODE_NOT_AWAITED = 'No sign-in code is awaited now.'
 AUTH_CODE_UNCONFIRMED = "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."
 # ((Unix source, Windows source), setup page) of each provider's installer.

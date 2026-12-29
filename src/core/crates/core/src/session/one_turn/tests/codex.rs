@@ -1626,12 +1626,7 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
         }
         let mut steps = codex.turn(traffic);
         let mut tail = tail;
-        let marker = json!({"touch":"close-blocked"});
-        if name == "stalled after closing stdout" {
-            tail.insert(3, marker);
-        } else {
-            tail.insert(0, marker);
-        }
+        tail.insert(0, json!({"touch":"close-blocked"}));
         steps.extend(tail);
         codex.script(steps);
         let hold = (name == "stalled after closing stdout")
@@ -1645,11 +1640,12 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
                     tokio::time::advance(Duration::from_secs(6)).await;
                     tokio::time::resume();
                     fs::write(codex.base.join("release-stdout"), []).unwrap();
-                    wait_file(&codex.base.join("close-blocked")).await.unwrap();
+                    // The core must have read the end of stdout before the clock moves.
+                    let gate = &hold.as_ref().unwrap().gate;
+                    gate.exchanged.notified().await;
                     tokio::time::pause();
                     tokio::time::advance(CODEX_ONE_TURN_CLOSE - Duration::from_secs(6) + Duration::from_millis(100)).await;
                     // Cleanup must start at the shared deadline, even though stdout ended later.
-                    let gate = &hold.as_ref().unwrap().gate;
                     tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())
                         .await
                         .expect("settlement used the remaining close budget");

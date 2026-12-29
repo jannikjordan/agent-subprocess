@@ -24,14 +24,23 @@ NOT_IN_PYTHON = ("AUTH_STATES", "AUTH_OUTCOMES", "AUTH_CANCELLATIONS", "AUTH_PLA
 
 
 def timeout_hints(load, pointer) -> tuple:
-    """(provider, method, hint) of each sign-in route whose timeout says what to try."""
+    """(provider, method, hint, requires GUI progress) of each sign-in route whose timeout says what to try."""
     auth = load("auth")
-    return tuple((provider, method, pointer(auth, path)) for provider, method, path in auth["x-auth-timeout-hints"])
+    return tuple((provider, method, pointer(auth, path), progress)
+                 for provider, method, path, progress in auth["x-auth-timeout-hints"])
 
 
 def sign_in_kinds(load) -> dict:
     """The event kind of the challenge that each sign-in method answers with."""
     return load("auth-event")["x-sign-in-kinds"]
+
+
+def gui_progress(load) -> dict:
+    """The route and sequence of the native GUI start event."""
+    kinds = sign_in_kinds(load)
+    (event,) = [frame["properties"] for frame in load("auth-event")["oneOf"]
+                if frame["properties"]["kind"]["const"] == kinds["gui"]]
+    return {(event["provider"]["const"], "gui"): event["sequence"]["const"]}
 
 
 def addresses(load) -> tuple[dict, dict]:
@@ -118,7 +127,8 @@ def _member_lines(load) -> list[str]:
 def python_lines(load, pointer) -> list[str]:
     """What an SDK needs before a core runs, or after it died, and to check an installer answer."""
     terminal = load("auth")["x-auth-caller-terminal"]
-    hints = {(provider, method): hint for provider, method, hint in timeout_hints(load, pointer)}
+    hints = {(provider, method): hint for provider, method, hint, _ in timeout_hints(load, pointer)}
+    progress = {(provider, method): required for provider, method, _, required in timeout_hints(load, pointer)}
     sources = {
         name: ((entry["unix"], entry["windows"]), entry["setup"])
         for name, entry in _install_sources(load, pointer).items()
@@ -133,6 +143,8 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_TERMINAL_ROUTES = frozenset(({routes},))",
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
+        f"AUTH_TIMEOUT_REQUIRES_GUI = {progress!r}",
+        f"AUTH_GUI_PROGRESS = {gui_progress(load)!r}",
         f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",
         f"AUTH_CODE_UNCONFIRMED = {code_sign_in(load)['code']['unconfirmed']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
@@ -143,8 +155,8 @@ def python_lines(load, pointer) -> list[str]:
 
 def rust_lines(load, pointer, rust_str) -> list[str]:
     """The core's constants of the same tables."""
-    rows = ", ".join(f"({', '.join(map(rust_str, row))})" for row in timeout_hints(load, pointer))
-    lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str)] = &[{rows}];"]
+    rows = ", ".join(f"({', '.join(map(rust_str, row[:3]))}, {str(row[3]).lower()})" for row in timeout_hints(load, pointer))
+    lines = [f"pub(crate) const AUTH_TIMEOUT_HINTS: &[(&str, &str, &str, bool)] = &[{rows}];"]
     codes = ", ".join(map(rust_str, load("auth")["$defs"]["error_code"]["enum"]))
     lines += ["#[cfg(test)]", f"pub(crate) const AUTH_ERROR_CODES: &[&str] = &[{codes}];"]
     for name, values in _installer_codes(load).items():

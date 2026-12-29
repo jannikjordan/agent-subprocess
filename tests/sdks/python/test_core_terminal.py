@@ -3,7 +3,7 @@
 Every test runs in a worker that owns a pty as its controlling terminal. The
 Python SDK starts the core in its own session or group. An SDK that cannot do
 that, such as one for .NET, starts it as a plain child; `plain_child` does the
-same here and follows the contract in docs/protocol.md.
+same here and follows the contract in docs/protocol/transport.md.
 """
 
 import asyncio

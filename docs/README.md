@@ -31,14 +31,13 @@ $ python docs/examples/python/analysis_job/minimal.py
 | --- | --- |
 | Set up the library and install or upgrade a provider CLI | [Set up a worker](guides/setup.md) |
 | Sign in, check the account or sign out | [Sign in to a provider](guides/sign-in.md) |
-| Look up authentication operations | [Host auth](reference/host-auth.md#host-authentication) |
 | Select a model or read the CLI catalog | [Choose a model](guides/model-catalog.md) |
 | Learn how native workspace trust works | [Maintain workspace trust](guides/workspace-trust.md#maintain-native-workspace-trust) |
 | Check native trust stores, limits and trust operations | [Native trust stores](reference/workspace-trust.md) |
 | Check feature support by provider and OS | [Support table](reference/support-table.md) |
 | Check official installer requirements | [Installers](reference/installers.md) |
 | Check for a CLI update and run it | [Check and update a CLI](reference/installers.md#check-and-update-a-cli) |
-| Check account status, authentication methods and subscription or API key use | [Sign in status](reference/sign-in-status.md) |
+| Check account status, authentication methods and subscription or API key use | [Host authentication](reference/host-auth.md) |
 | Check CLI versions and discovery paths | [Discovery and versions](reference/discovery-and-versions.md) |
 
 ### Run one prompt
@@ -57,7 +56,7 @@ $ python docs/examples/python/analysis_job/minimal.py
 | Check image validation and cleanup | [Images](reference/images.md) |
 | Check which built-in CLI tools a run may use | [Native tools](reference/native-tools.md#native-tools) |
 | Use my own CLI setup, or an approval policy | [Configured one-turn runs](guides/configured-runs.md) |
-| Check configured approvals and file scope | [Configured run approvals](reference/auto-approve-scope.md) |
+| Check approvals and file scope | [Approval policies and file scope](reference/auto-approve-scope.md) |
 | Look up configured results and refusals | [Configured run behavior](reference/configured-run-behavior.md) |
 | Know which CLI settings are checked first | [Configured-run screening](reference/configuration-screening.md) |
 
@@ -77,7 +76,7 @@ $ python docs/examples/python/analysis_job/minimal.py
 | Try a chat offline | [Interactive console chat](examples/python/assistant_sidebar/README.md) |
 | Choose persistent or ephemeral chat | [Chat sessions](reference/chat-sessions.md#interactive-sessions) |
 | Check mode and trust attestation | [Chat modes](reference/chat-modes.md) |
-| Check approval policy qualification | [Approval policies](reference/approval-policies.md) |
+| Check approval policy qualification | [Approval policy availability](reference/auto-approve-scope.md#policy-availability) |
 | Look up chat events and receipts | [Chat events](reference/chat-events.md) |
 | Use app-owned tools in chat | [App tool sessions](reference/app-tool-sessions.md) |
 | Answer approval cards | [Answer chat approvals](guides/chat-approvals.md) |
@@ -144,10 +143,10 @@ $ python docs/examples/python/analysis_job/minimal.py
 | Check security acceptance criteria | [Trust boundary](architecture/trust.md) |
 | Understand package layout and core discovery | [Packaging and core resolution](architecture/packaging.md) |
 | Understand the test strategy | [Architecture testing](architecture/testing.md) |
-| Read past milestones and planned SDKs | [Delivery plan](architecture/delivery-plan.md) |
+| Read the delivery plan and planned SDKs | [Delivery plan](architecture/delivery-plan.md) |
 | Test a change or a project that uses the library | [Test the library](maintain/testing.md) |
 | Check process cleanup across operating systems | [Process containment](reference/process-containment.md) |
-| Inspect private configured adapter checks | [Configured adapters](reference/configured-adapters.md) |
+| Inspect private configured adapter checks | [Configured adapters](maintain/configured-adapters.md) |
 | Qualify configured runs | [Configured run checks](maintain/configured-run-checks.md) |
 | Prepare a release | [Prepare a release](maintain/release.md) |
 | Recover a release | [Recover a failed release](maintain/release-recovery.md) |

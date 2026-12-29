@@ -38,7 +38,7 @@ Check which features have live evidence for each provider and OS.
 | [Configured `auto_deny`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Ephemeral interactive `ask` with `auto_deny`](../evidence/approvals.md#interactive-approval-policy-qualification) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
-| [Authentication source](sign-in-status.md#authentication-source) [13] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Authentication source](host-auth.md#authentication-source) [13] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Claude sign-in with a link and a pasted code](../guides/sign-in.md#claude-sign-in-with-a-link-and-a-code), real code tested on Linux only | ⚠️ | ❌ | ✅ | ❌ | ⚠️ | ❌ |
 | [Typed run usage](usage.md#provider-run-accounting) | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | Gated |
@@ -122,7 +122,7 @@ Check which features have live evidence for each provider and OS.
 
 - **[11]** Guarded runs require fresh ephemeral restricted `prompt_only`, with qualified quota windows. See [minimum versions and windows](usage-guard.md#provider-guard-support).
 - **[12]** Images require fresh ephemeral restricted `prompt_only` without the usage guard. Claude accepts CLI model selectors. Codex requires a model listed with image input. [Provider limits](images.md#provider-image-support)
-- **[13]** Subscription evidence depends on the route. Claude chat reports `None`; API-key reporting has fake-CLI coverage only. [Authentication source coverage](sign-in-status.md#authentication-source)
+- **[13]** Subscription evidence depends on the route. Claude chat reports `None`; API-key reporting has fake-CLI coverage only. [Authentication source coverage](host-auth.md#authentication-source)
 - **[14]** Generation requires a fresh ephemeral restricted `prompt_only` run and codex-cli 0.180.0 or newer. [Template images](native-tools.md#template-images) have their own live runs. [Limits and evidence](native-tools.md#codex-image-generation)
 
 ## Provider compatibility

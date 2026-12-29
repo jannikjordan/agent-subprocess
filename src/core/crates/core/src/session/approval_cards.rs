@@ -88,7 +88,7 @@ impl<'a> Session<'a> {
         let frame = self.event_frame("approval_request", Some(shown_turn), frame);
         if let Some(slot) = self.writer.approval_slot() {
             if self.writer.session_event(frame, SessionCapacity::Event) {
-                pending.visible = Some((id, slot));
+                pending.visible = Some((id, shown_turn, slot));
             }
         } else {
             self.writer.count_session_discard(&frame);
@@ -113,7 +113,7 @@ impl<'a> Session<'a> {
                         && pending
                             .visible
                             .as_ref()
-                            .is_some_and(|(issued, _)| issued == id)
+                            .is_some_and(|(issued, _, _)| issued == id)
                 })
                 .ok_or_else(|| approval::rejected("request_not_pending"))?;
             let reply = self.approvals[index].validate_reply(frame)?;
@@ -259,13 +259,12 @@ impl<'a> Session<'a> {
     fn resolved_card(
         &mut self,
         key: &approval::Key,
-        (id, slot): (String, OwnedSemaphorePermit),
+        (id, turn, slot): (String, u64, OwnedSemaphorePermit),
         reason: &str,
         decision: Option<String>,
     ) {
         let mut data = json!({"request_id": id, "reason": reason, "decision": decision});
         name_agent(&mut data, key);
-        let turn = self.trees.reassigned_turn(&data).unwrap_or(key.turn);
         self.emit("approval_resolved", Some(turn), data, SessionCapacity::ApprovalEnd(slot));
     }
 

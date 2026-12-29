@@ -68,6 +68,8 @@ SessionRequest(..., sub_agents=False)        # switch them off
   interrupts fails with `agent_limit`.
 - With no turn open, you get one `SessionNotice` with reason `agent_limit`, the
   agents end as `stopped` and `AgentsFinished.complete` is `False`.
+- A turn the CLI starts by itself can join its agents to those of an earlier turn
+  and so break a limit. This is reported during `interrupt` or `close` too.
 - A session also keeps places for the ends of 32 tasks and 8 turns with agents
   at once; past that it stops the same way.
 - `AgentsFinished` follows `TurnFinished` once, only for a turn that had agents.
