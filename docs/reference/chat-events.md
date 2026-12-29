@@ -112,6 +112,7 @@ A chat reports how full it is and when the CLI compacts it. Nothing has to be se
 | Claude | After a turn, often after `TurnFinished`. Nothing before the first turn |
 
 - `TurnFinished` never waits for a reading.
+- A newer reading can replace one that has not arrived yet, so you may not see every change.
 - Claude: if the CLI answers the request with an error, this process is not asked again.
 - After `/clear`, the next reading follows the turn after it.
 
