@@ -116,6 +116,18 @@ def _inventory_facts(raw: dict[str, Any]) -> dict:
     return json.loads(json.dumps(plain, default=_json_number))
 
 
+def _models(rows: list[dict[str, Any]]) -> tuple[ModelInfo, ...]:
+    """The rows in the shape the request negotiated: with names."""
+    try:
+        return tuple(
+            ModelInfo(row["id"], row["display_name"], tuple(row["effort_levels"]), row["context_window"],
+                      row["family"], row["is_latest"], row["is_default"])
+            for row in rows
+        )
+    except KeyError:
+        raise _bad_frame("The core sent an invalid providers (models).") from None
+
+
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
@@ -139,11 +151,7 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         usage_status=raw["usage_status"],
         error=error,
         features=tuple(raw.get("features", ())),
-        models=None if "models" not in raw else tuple(
-            ModelInfo(row["id"], row["display_name"], tuple(row["effort_levels"]), row["context_window"],
-                      row["family"], row["is_latest"], row["is_default"])
-            for row in raw["models"]
-        ),
+        models=None if "models" not in raw else _models(raw["models"]),
         model_catalog_error=_run_error(raw.get("model_catalog_error")),
     )
 

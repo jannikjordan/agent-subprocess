@@ -178,7 +178,10 @@ impl Server {
             expect(3, "config/read", json!({"includeLayers":false})),
             respond(3, self.config.clone()),
             expect(4, "model/list", json!({"limit":50, "cursor":null, "includeHidden":true})),
-            respond(4, self.models.clone()),
+            match self.models["rejected"].as_str() {
+                Some(message) => reject(4, message),
+                None => respond(4, self.models.clone()),
+            },
             expect(5, "thread/start", json!({
                 "ephemeral":true, "isolatedDynamicTools":true, "environments":[], "experimentalRawEvents":true,
                 "sandbox":"read-only", "approvalPolicy":"never", "modelProvider":"openai",
@@ -345,6 +348,13 @@ async fn a_short_name_takes_its_model_from_the_catalog_of_the_image_turn() {
     let broken = Server { models: json!({"nextCursor":null}), ..unknown };
     let outcome = broken.run().await;
     assert_eq!(outcome.result["error"]["code"], "model_catalog_unavailable", "{}", outcome.result);
+
+    let rejected = Server { models: json!({"rejected":"invalid request"}), ..broken };
+    let outcome = rejected.run().await;
+    assert_eq!(outcome.result["error"]["code"], "model_catalog_unavailable", "{}", outcome.result);
+    let signed_out = Server { models: json!({"rejected":"Not logged in"}), ..rejected };
+    let outcome = signed_out.run().await;
+    assert_eq!(outcome.result["error"]["code"], "auth_required", "{}", outcome.result);
 }
 
 #[tokio::test]

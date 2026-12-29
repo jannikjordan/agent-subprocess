@@ -14,7 +14,7 @@ use crate::base::failure::{Error, Failure};
 use crate::rules::model_catalog::CodexCatalog;
 use crate::run::operation::{MAX_ANSWER_BYTES, check_answer_bytes};
 use crate::system::process::{Reply, Stop, check_deadline};
-use crate::providers::{CodexTurnAnswer, foreign_tool, other_turn, turn_failed};
+use crate::providers::{CodexTurnAnswer, foreign_tool, other_turn, recognized_error, turn_failed};
 use crate::run::run_usage::{RunUsage, ThreadUsage, Totals};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -262,6 +262,12 @@ impl<R: Route> HeldTurn<R> {
                     Stage::Released | Stage::Finished => Rejected::Turn,
                     _ => Rejected::Startup,
                 };
+                // A short name fails as with an unreadable list, unless the account is why.
+                if self.stage == Stage::Models && self.family.is_some() {
+                    let signed_out = recognized_error(&error.message)
+                        .filter(|failure| failure.code == "auth_required");
+                    return Err(signed_out.unwrap_or_else(crate::rules::model_catalog::unavailable));
+                }
                 return Err(self.route.rejected(request, &error));
             }
             // A restricted run answers no request of the server.

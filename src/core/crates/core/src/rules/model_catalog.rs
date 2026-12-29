@@ -262,6 +262,10 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
                 (Some(resolved), Some(suffix)) if !resolved.ends_with(suffix) => format!("{resolved}{suffix}"),
                 _ => resolved.unwrap_or(model).to_owned(),
             };
+            // The suffix can take an ID over the limit of every model ID.
+            if !is_model_token(Provider::Claude, &id) {
+                return Err(unavailable());
+            }
             Ok(Model {
                 id,
                 model: model.into(),
@@ -314,6 +318,15 @@ mod tests {
         ]});
         let ids: Vec<_> = claude_models(&rows).unwrap().into_iter().map(|row| row.id).collect();
         assert_eq!(ids, ["claude-opus-5", "claude-opus-5[1m]"]);
+    }
+
+    #[test]
+    fn a_suffix_that_takes_the_id_over_the_limit_is_a_bad_row() {
+        let resolved = format!("claude-{}", "a".repeat(190));
+        let rows = json!({"models":[
+            {"value":"opus[1m]","resolvedModel":resolved,"displayName":"Opus 1M"},
+        ]});
+        assert!(claude_models(&rows).is_err());
     }
 
     #[test]
