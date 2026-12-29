@@ -54,9 +54,10 @@ _KNOWN_IDS = frozenset({_APP_ID, scripts.CLAUDE_ID, scripts.CODEX_ID, scripts.CO
 _LAUNCHES = 6
 _EITHER = "$either message"
 _ENDED = "The session has ended."
-# How long a chat waits, before it closes, for the fake to record a request. Short
-# enough that a core which never asks still ends as differences, not a timed out test.
-_RECORDED_SECONDS = 10
+# How long a chat waits, before it closes, for the fake to record a request. It is
+# below the 10 s the fake waits for the end of its input, so a core which never asks
+# ends as differences from the recording, not as a broken fixture.
+_RECORDED_SECONDS = 5
 # What a script sees when the session ends before it does.
 _LATE = ("stdout closed", '"subtype":"interrupt"')
 
