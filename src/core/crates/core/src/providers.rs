@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod claude_session;
 pub(crate) mod codex_app_server;
+pub(crate) mod compaction;
+pub(crate) mod context;
 mod decode;
 mod launch;
 pub(crate) mod session_events;

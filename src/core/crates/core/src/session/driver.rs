@@ -18,6 +18,8 @@ pub(super) struct Turn {
     pub(super) follows: Option<u64>,
     /// And the execution it answers for, by agent and number.
     pub(super) ran: Option<(String, u64)>,
+    /// The open compaction: its trigger and the place of its end.
+    pub(super) compaction: Option<(Value, OwnedSemaphorePermit)>,
 }
 
 impl Turn {
@@ -33,6 +35,7 @@ impl Turn {
             next_mode: None,
             follows: None,
             ran: None,
+            compaction: None,
         }
     }
 }

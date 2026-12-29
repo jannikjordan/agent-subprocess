@@ -38,6 +38,8 @@ pub(crate) enum SessionCapacity {
     TurnStart,
     TurnEnd(OwnedSemaphorePermit),
     ApprovalEnd(OwnedSemaphorePermit),
+    // The start or end of a compaction; its place is free once written.
+    Compaction(OwnedSemaphorePermit),
 }
 
 pub(super) struct EventCredit {

@@ -79,6 +79,11 @@ impl<'a> Session<'a> {
             ProviderEvent::Late(id, kind, data) if self.mode.one_turn().is_none() => {
                 self.late_event(id, kind, data)?
             }
+            ProviderEvent::Event(turn, kind, data)
+                if kind == crate::providers::compaction::KIND && self.is_active_turn(turn) =>
+            {
+                self.compaction_event(turn, data)?
+            }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
                 if kind == "usage" && let Some(usage) = self.turn.as_ref().and_then(|turn| turn.usage_summary) {
                     data["usage_summary"] = json!(usage);
@@ -386,7 +391,9 @@ impl<'a> Session<'a> {
         if !self.closing {
             self.interrupt_ack = false;
         }
-        if let Some(turn) = self.turn.take() {
+        if let Some(mut turn) = self.turn.take() {
+            let interrupted = outcome == "interrupted" || next_mode.is_some();
+            self.end_compaction(&mut turn, interrupted);
             let mut data = json!({
                 "outcome": outcome, "error": if outcome == "failed" { error.map(Failure::to_json) } else { None },
             });

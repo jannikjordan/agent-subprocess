@@ -38,6 +38,8 @@ pub(crate) fn validate_event_window(window: &Value) -> Result<(usize, usize), ()
 /// and always has room for `finished`, which then carries `truncated: true`.
 /// Ends of turns the CLI started that may wait to be written.
 const CLI_TURN_PLACES: usize = 16;
+/// Starts and ends of compactions that wait to be written.
+const COMPACTION_PLACES: usize = 32;
 
 /// Sequence numbers are assigned when a frame is written, so they stay
 /// contiguous among the frames the SDK receives.
@@ -49,6 +51,7 @@ pub struct Writer {
     cli_slots: Arc<Semaphore>,
     approval_slots: Arc<Semaphore>,
     agent_slots: Arc<Semaphore>,
+    compaction_slots: Arc<Semaphore>,
     tree_slots: Arc<Semaphore>,
     close_slot: Arc<Semaphore>,
     pub(super) title_slots: Arc<Semaphore>,
@@ -63,6 +66,7 @@ impl Writer {
             cli_slots: Arc::new(Semaphore::new(CLI_TURN_PLACES)),
             approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             agent_slots: Arc::new(Semaphore::new(sub_agents::EXECUTION_PLACES)),
+            compaction_slots: Arc::new(Semaphore::new(COMPACTION_PLACES)),
             tree_slots: Arc::new(Semaphore::new(sub_agents::TREE_PLACES)),
             close_slot: Arc::new(Semaphore::new(1)),
             title_slots: Arc::new(Semaphore::new(TITLE_PERMITS)),
@@ -299,6 +303,12 @@ impl Writer {
 
     pub(crate) fn turn_slot(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.turn_slots).try_acquire_owned().ok()
+    }
+
+    /// The places for the start and the end of one compaction.
+    pub(crate) fn compaction_places(&self) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let place = || Arc::clone(&self.compaction_slots).try_acquire_owned().ok();
+        Some((place()?, place()?))
     }
 
     /// The places for the ends of turns the CLI started by itself.

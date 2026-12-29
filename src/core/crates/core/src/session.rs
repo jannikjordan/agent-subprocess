@@ -5,6 +5,7 @@ mod approval_cards;
 pub(crate) mod authority;
 mod cli_turns;
 mod commands;
+mod compaction;
 mod dispatch;
 mod driver;
 mod events;
@@ -682,6 +683,7 @@ mod tests {
             policy_decision,
             child_requests: authority::ChildRequests::Detached,
             provider_turns: false,
+            context_events: false,
             sub_agents: Default::default(),
             app_tools,
             idle: None,
