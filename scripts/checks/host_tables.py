@@ -45,8 +45,28 @@ def gui_progress(load) -> dict:
 
 def _transport_facts(load) -> list[str]:
     """How an SDK ends the core of a sign-in operation."""
-    facts = load("auth")["x-auth-transport"]
-    unverifiable = {tuple(route): True for route in facts["unverifiable_cleanup_routes"]}
+    auth = load("auth")
+    facts = auth.get("x-auth-transport")
+    keys = {"kill_core_at_expiry", "trace_frames", "unverifiable_cleanup_routes"}
+    if not isinstance(facts, dict) or facts.keys() != keys:
+        raise ValueError(f"x-auth-transport must contain exactly {sorted(keys)}; got {facts!r}")
+    for key in ("kill_core_at_expiry", "trace_frames"):
+        if not isinstance(facts[key], bool):
+            raise ValueError(f"x-auth-transport {key} must be a boolean")
+    routes = facts["unverifiable_cleanup_routes"]
+    if not isinstance(routes, list) or not routes:
+        raise ValueError("x-auth-transport unverifiable_cleanup_routes must be a nonempty list")
+    providers = load("common")["$defs"]["provider"]["enum"]
+    methods = auth["$defs"]["method"]["enum"]
+    unverifiable = {}
+    for route in routes:
+        if (not isinstance(route, list) or len(route) != 2
+                or route[0] not in providers or route[1] not in methods):
+            raise ValueError(f"x-auth-transport unverifiable_cleanup_routes has an unknown route: {route!r}")
+        pair = tuple(route)
+        if pair in unverifiable:
+            raise ValueError(f"x-auth-transport unverifiable_cleanup_routes has a duplicate route: {route!r}")
+        unverifiable[pair] = True
     return [
         "# Whether a sign-in's core is killed at watchdog expiry, and whether its frames may be traced.",
         f"AUTH_KILL_CORE_AT_EXPIRY = {facts['kill_core_at_expiry']!r}",

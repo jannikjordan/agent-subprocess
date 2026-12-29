@@ -106,15 +106,14 @@ class CoreTextTests(TestCase):
                     self.assertEqual(operation.needs_caller_terminal, route == ("claude", "terminal"))
 
     def test_each_kind_of_operation_tells_the_transport_how_to_end_it(self):
-        for action, method, provider in (("status", None, "codex"), ("sign_out", None, "claude"),
-                                         ("sign_in", "browser", "codex"), ("sign_in", "device", "codex"),
-                                         ("sign_in", "code", "claude"), ("sign_in", "terminal", "claude"),
-                                         ("sign_in", "gui", "claude")):
-            with self.subTest(action=action, method=method):
-                operation = _auth.AuthOperation(_ID, provider, action, method, 10.0, None)
-                self.assertEqual(
-                    (operation.kill_core_at_expiry, operation.trace_frames, operation.unverifiable_cleanup),
-                    (False, False, method == "gui"))
+        for provider in tables.PROVIDERS:
+            for action in tables.AUTH_ACTIONS:
+                for method in tables.AUTH_METHODS if action == "sign_in" else (None,):
+                    with self.subTest(provider=provider, action=action, method=method):
+                        operation = _auth.AuthOperation(_ID, provider, action, method, 10.0, None)
+                        self.assertEqual(
+                            (operation.kill_core_at_expiry, operation.trace_frames, operation.unverifiable_cleanup),
+                            (False, False, (provider, action, method) == ("claude", "sign_in", "gui")))
         for kind in (RunOperation, InventoryOperation, SessionOperation, _trust.TrustOperation,
                      _install.InstallOperation, UpdateOperation):
             with self.subTest(kind=kind.__name__):
