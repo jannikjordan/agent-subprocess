@@ -337,9 +337,10 @@ impl<'a> Connection<'a> {
         if self.context.is_none() || params["item"]["type"] != "contextCompaction" {
             return Ok(());
         }
+        let item = params["item"]["id"].as_str();
         let events = match method {
-            "item/started" => turn.compaction.start(Some(compaction::Trigger::Automatic)),
-            "item/completed" => turn.compaction.end(compaction::End::Completed, None).into_iter().collect(),
+            "item/started" => turn.compaction.start_item(item, Some(compaction::Trigger::Automatic)),
+            "item/completed" => turn.compaction.end_item(item).into_iter().collect(),
             _ => Vec::new(),
         };
         for data in events {

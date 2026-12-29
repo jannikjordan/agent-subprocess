@@ -2,10 +2,8 @@
 //! per turn; the driver adds the end that the CLI never reported.
 
 use crate::providers::session_events::prefix;
+use crate::rules::run_rules::COMPACTION_MESSAGE_BYTES;
 use serde_json::{Value, json};
-
-/// The CLI's own sentence for a failure, at most.
-const MESSAGE_BYTES: usize = 4096;
 
 /// The kind of the event.
 pub(crate) const KIND: &str = "compaction";
@@ -51,7 +49,7 @@ impl End {
 fn data(status: &str, trigger: Value, message: Option<&str>) -> Value {
     let message = message
         .filter(|text| !text.is_empty())
-        .map(|text| prefix(text, MESSAGE_BYTES));
+        .map(|text| prefix(text, COMPACTION_MESSAGE_BYTES));
     json!({"status":status, "trigger":trigger, "message":message})
 }
 
@@ -61,6 +59,8 @@ pub(crate) fn missing_end(end: End, trigger: Value) -> Value {
 }
 
 struct Open {
+    /// The CLI's ID of it, where it names one.
+    item: Option<String>,
     trigger: Option<Trigger>,
     /// The CLI reported success; the record that names the trigger is due.
     succeeded: bool,
@@ -83,9 +83,30 @@ impl Compaction {
             return events;
         }
         events.extend(self.end(End::Completed, None));
-        self.open = Some(Open { trigger, succeeded: false });
+        self.open = Some(Open { item: None, trigger, succeeded: false });
         events.push(data("started", json!(trigger.map(Trigger::name)), None));
         events
+    }
+
+    /// The start of an item. The one that ended last starts nothing again.
+    pub(crate) fn start_item(&mut self, item: Option<&str>, trigger: Option<Trigger>) -> Vec<Value> {
+        if item.is_some() && item == self.record.as_deref() {
+            return Vec::new();
+        }
+        let events = self.start(trigger);
+        if !events.is_empty()
+            && let Some(open) = &mut self.open
+        {
+            open.item = item.map(str::to_owned);
+        }
+        events
+    }
+
+    /// The end of an item. Another one than the open one ends nothing.
+    pub(crate) fn end_item(&mut self, item: Option<&str>) -> Option<Value> {
+        self.open.as_ref().filter(|open| open.item.as_deref() == item)?;
+        self.record = item.map(str::to_owned);
+        self.end(End::Completed, None)
     }
 
     /// The CLI reports success, and a record still follows.
@@ -182,8 +203,8 @@ mod tests {
     fn a_long_message_is_cut_at_the_limit() {
         let mut open = Compaction::default();
         open.start(None);
-        let long = "é".repeat(MESSAGE_BYTES);
+        let long = "é".repeat(COMPACTION_MESSAGE_BYTES);
         let message = open.end(End::Failed, Some(&long)).expect("open")["message"].clone();
-        assert_eq!(message.as_str().map(str::len), Some(MESSAGE_BYTES));
+        assert_eq!(message.as_str().map(str::len), Some(COMPACTION_MESSAGE_BYTES));
     }
 }
