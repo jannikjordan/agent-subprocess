@@ -196,7 +196,7 @@ class OperationDiscoveryTest(unittest.TestCase):
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))
         chat = a.feature_status(operation='interactive', session='ephemeral')
-        self.assertEqual(tuple(x.name for x in chat), (*expected_names[:-1], "turn_usage", "context_usage", "max_turns", "codex_model_aliases"))
+        self.assertEqual(tuple(x.name for x in chat), (*expected_names[:-1], "turn_usage", "context_usage", "compact", "context_window", "max_turns", "codex_model_aliases"))
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',

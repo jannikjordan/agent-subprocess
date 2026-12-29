@@ -161,6 +161,7 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 | `interrupt` | During turn, pending send or idle | Provider acknowledgement; idle accepted; pending send rejected before dispatch |
 | `set_mode` | Between turns | Reopen same native session; `turn_active` during turn; `unsupported_operation` in ephemeral sessions and before a fresh Codex thread's first turn |
 | `set_title` | Provider supports official path | Otherwise `unsupported_operation` |
+| `compact` | Between turns | A turn of its own; `turn_active` during a turn; `unsupported_operation` where the CLI offers none |
 | `approval_reply` | Pending request, offered decision | [Approval results](approvals.md#reply-and-resolution) |
 | `close` | Any time | Drain; further commands rejected with `session_closing` |
 
@@ -212,6 +213,11 @@ See [session attestation](session-attestation.md) for the core's store and mode 
 - Values such as `approval_mode`, `decision` and `next_mode` are open
   identifiers in commands: the SDK forwards them unchanged and the core
   decides. In core frames every enumeration is closed.
+- `compact` takes no other member; a frame with one is rejected.
+
+```jsonl
+{"type":"compact","command_id":"c7"}
+```
 
 ## Turns the CLI starts by itself
 
