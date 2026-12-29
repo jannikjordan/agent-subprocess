@@ -9,9 +9,24 @@ Authentication methods, events and outcomes in the Python SDK.
 | Device | Codex | Qualified routes | 0.178.0 | `AuthDeviceChallenge` |
 | GUI | Claude | Qualified Linux, macOS, Windows desktops | 2.1.351 | `AuthGuiStarted` |
 | Terminal | Claude | macOS, Linux with subreaper, Windows console | 2.1.351 | `AuthTerminalStarted` |
-| Code | Claude | No desktop or terminal needed | 2.1.351 | `AuthCodeChallenge` |
+| Code | Claude | macOS, Windows, Linux with subreaper support. No desktop or terminal needed | 2.1.351 | `AuthCodeChallenge` |
 
 See [authentication evidence](../evidence/accounts.md#authentication-route-observations).
+
+## Subscription sign-in
+
+- The library checks the selected CLI account before sending run prompts.
+- Codex uses a one-shot App Server `account/read` probe.
+- Claude Code uses `auth status --json`.
+- The check reads account and plan, keeping identities and diagnostics out of results.
+
+See [authentication errors](errors.md) for account remedies.
+
+The check is a snapshot. Quota, workspace policy and concurrent sign-in
+changes still affect what the provider accepts when a job starts.
+
+[Codex account status](https://learn.chatgpt.com/docs/app-server#1-check-auth-state)
+[Claude CLI authentication](https://code.claude.com/docs/en/cli-reference)
 
 ## Host authentication
 
@@ -19,6 +34,15 @@ See [authentication evidence](../evidence/accounts.md#authentication-route-obser
 | --- | --- |
 | `await client.auth_status("codex")` | Read an account snapshot |
 | `await client.sign_out("codex")` | Sign out explicitly, succeeding only after a fresh `signed_out` snapshot |
+
+Host auth checks candidates in discovery order and skips those failing the version floor or read-only compatibility checks. Explicit overrides are checked individually.
+
+| Provider | Compatibility checks |
+| --- | --- |
+| Codex | App Server help, initialization and the account RPC used by the operation |
+| Claude | Restricted status and a declared command before mutation |
+
+Discovery can advance before mutation starts. Once a mutation starts, it stays bound to that executable and store.
 
 Both calls accept `deadline_seconds` and operate on the worker's installed CLI and credential store.
 
@@ -30,17 +54,72 @@ The same status and sign-out calls accept `"claude"`. For the default
 Claude credential store, auth leaves `CLAUDE_CONFIG_DIR` unset. A configured
 store is passed to the CLI explicitly.
 
+### Claude status
+
+- Status uses the restricted `auth status --json` probe and checks the reported
+  configuration directory, exit code and signed-in state.
+- The installed CLI must declare the mutation in its `auth --help` output.
+- Logout requires a zero exit and a fresh signed-out snapshot, including when the
+  account was already signed out.
+
 ### Claude GUI sign-in
 
-On qualified Linux, macOS and Windows desktops, call `client.start_sign_in("claude", method="gui")`. Claude starts its browser flow on the CLI host and manages input, output and credentials.
+Call `client.start_sign_in("claude", method="gui")`.
 
-`AuthGuiStarted` confirms launch and carries only a sequence number. Success requires fresh eligible account status and a successful child exit. The SDK provides a terminal remedy when GUI sign-in cannot complete.
+`AuthGuiStarted` confirms launch and carries only a sequence number. The SDK provides a terminal remedy when GUI sign-in cannot complete.
+
+- GUI sign-in runs exactly `claude auth login` with null standard handles on qualified
+  Linux, macOS and Windows hosts.
+- The CLI opens the browser on the same host and handles the callback.
+- Linux forwards `DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` from the worker environment.
+- The Unix process starts a new session without a controlling terminal.
+- Windows uses a contained process without a console window.
+- The core discards login output at the OS handles, including URLs and codes.
+
+### macOS GUI requirements
+
+- macOS GUI sign-in requires graphics access in the caller's own Aqua login session.
+- A headless caller, such as a plain SSH session or a system LaunchDaemon, gets
+  `desktop_unavailable` in inventory and `auth_terminal_required` before launch.
+- A positive inventory check leaves browser and callback checks deferred.
+- GUI sign-in requires safe cleanup, exit zero and a fresh eligible account from the
+  same credential store.
+- If the CLI needs a pasted code, finish sign-in with `claude auth login` in a terminal
+  on the CLI host.
 
 ### Claude terminal sign-in
 
-Call `client.start_sign_in("claude", method="terminal")` from a foreground controlling terminal on macOS, Linux with child subreaper support, or an existing Windows console.
+Call `client.start_sign_in("claude", method="terminal")` from the foreground terminal on macOS or Linux, or an existing Windows console.
 
-`AuthTerminalStarted` signals launch with direct terminal handles. Complete sign-in there. Whoever provides the terminal, such as an IDE or SSH session, can see Claude's output as with `claude auth login`.
+`AuthTerminalStarted` signals launch with direct terminal handles and only a sequence number. Complete sign-in there. The core runs exactly `claude auth login`.
+
+The terminal provider (IDE, terminal emulator or SSH) can see Claude's output as with `claude auth login`.
+
+- A missing terminal or a background POSIX caller returns `unsupported_setting`.
+- Linux refuses terminal sign-in without child subreaper support.
+
+### macOS descendant cleanup
+
+- On macOS, the core repeatedly lists descendants during GUI, terminal and code sign-in and cleanup.
+- It watches observed descendants that leave Claude's process group without signalling
+  their reusable process IDs.
+- If any remains after the sign-in deadline and a short grace period, sign-in fails with
+  unknown account state and skips the status probe.
+- A descendant can keep running after sign-in ends, including one that reparented before
+  the core observed it.
+- Helpers launched by `launchd` are outside the login process tree.
+
+### Claude mutation locking
+
+- Claude mutations use the same OS-backed locking as Codex.
+- The locks cover the configuration directory identity and the provider's shared native
+  credential namespace.
+- The core owns cancellation, cleanup, terminal mode restoration and the fresh status
+  read after the SDK watchdog expires.
+- Logout uses null handles.
+- A failed terminal restore makes sign-in fail.
+- [Claude authentication
+  verification](../evidence/accounts.md#claude-host-authentication)
 
 ### Claude sign-in with a link and a code
 
@@ -57,9 +136,20 @@ Call `client.start_sign_in("claude", method="code")`. The core runs `claude auth
 | No usable link within 30 seconds, or output the library cannot read | `unsupported_setting` |
 | The CLI failed otherwise | `auth_flow_failed` |
 
-Only the subscription sign-in is offered. See the [guide](../guides/sign-in.md#claude-sign-in-with-a-link-and-a-code).
+Only the subscription sign-in is offered. A real code is tested on Linux only. See the [guide](../guides/sign-in.md#claude-sign-in-with-a-link-and-a-code).
 
 ### Codex device sign-in
+
+**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
+Settings > Security (device code authorization). The library cannot enable it.
+
+Codex host auth uses a dedicated restricted App Server over stdio and validates account RPC replies at runtime.
+
+| Operation | Native behavior |
+| --- | --- |
+| Account status | `account/read` with `refreshToken=false` |
+| Device sign-in | `chatgptDeviceCode`; user completes it in ChatGPT on any device |
+| Device authorization disabled | `auth_device_disabled` |
 
 ```python
 from agent_subprocess import AuthDeviceChallenge, Client
@@ -82,6 +172,31 @@ async def sign_in(client: Client, show_device_challenge):
   pending attempt.
 - Leaving the context cancels and cleans up an unfinished attempt.
 
+### Codex method restrictions
+
+- The SDK refuses `method="browser"` with `unsupported_setting` before CLI launch.
+- The App Server's `chatgpt` browser flow stays guarded because Codex may cancel another
+  login when it tries to claim the loopback callback on ports 1455 and 1457.
+- Browser qualification needs a callback isolation mechanism.
+- [Codex callback
+  implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
+
+### Mutation locking
+
+- The core binds the Codex executable, launch environment and home for the operation.
+- Sign-in and sign-out hold OS-backed locks through process cleanup and verification.
+- The locks cover the native file-store identity and the provider's OS account
+  credential namespace, including when `auto` falls back to files.
+- The shared native lock conservatively serializes mutations for different Codex homes
+  in the same OS account.
+- A CLI launched outside the library can still change the account.
+- Codex manages its credentials.
+- The library exposes the URL and code only in the transient challenge event and redacts
+  them from every other output it produces, including results, errors, logs and
+  transcripts.
+- Codex's own log files and SQLite traces under the Codex home are CLI state outside the
+  library's redaction guarantee.
+
 ### Sign-in result
 
 - `AuthResult` includes the operation's `outcome`, a `status`, an optional `plan` and an
@@ -102,14 +217,60 @@ continues cleanup and retains the store claim after returning the result.
 - Use `list_providers(operation="auth")` and `entry.feature_status(operation="auth")`
   for the worker's candidate checks.
 - Both providers return entries for status, browser, device, GUI, terminal, code and sign-out.
-- Codex offers device sign-in.
-- Claude offers GUI sign-in on qualified desktops and terminal sign-in when the caller
-  provides supported handles.
-- Claude offers code sign-in when the CLI declares `auth login`. A real code is tested on Linux only.
-- On macOS, the GUI route requires graphics access in the caller's login session.
-- If that check fails, `gui_sign_in` reports `desktop_unavailable` and sign-in returns
-  `auth_terminal_required` before launching login.
+- Claude offers code sign-in when the CLI declares `auth login`.
 - Discovery can still report `not live-verified` for eligible sign-in and sign-out
   routes.
 - [Authentication
   verification](../evidence/accounts.md#host-authentication-qualification)
+
+## Authentication source
+
+Verified live on macOS arm64, Linux x86-64 and Windows x64:
+`subscription` on inventory, restricted `prompt_only` runs, configured runs,
+Claude app-only runs, ephemeral Claude app-only sessions and ephemeral Codex
+chat. Claude chat reports `None`.
+`api_key` has fake-CLI coverage only.
+[Evidence](../evidence/accounts.md#authentication-source-qualification)
+
+- `subscription` means the provider reported sign-in with a supported ChatGPT or Claude
+  plan, regardless of how its token was obtained.
+- `ProviderInfo.auth_source` reports `api_key` for Codex `apiKey` on an OpenAI auth
+  route or Claude `api_key` and `api_key_helper` on a first-party route or when the
+  provider is unspecified.
+- Claude's explicit `oauth_token` method, third-party methods, signed-out accounts and
+  unrecognized or conflicting evidence leave the field empty.
+- Inventory can report an API key alongside a `subscription_required` error.
+
+- Restricted and configured runs require a supported subscription and refuse API-key
+  accounts.
+- Their results can report `subscription` once the selected route has verified the
+  account.
+- An earlier refusal leaves the result field empty, as does a later sign-in
+  contradiction.
+- The account's address, organization, plan and IDs never enter a result.
+
+| Route | Evidence for `subscription` | Otherwise |
+| --- | --- | --- |
+| Restricted run | Account check before the run | Refused |
+| Configured run | Account check, and Codex `account/read` or Claude's keyless `system/init` in the run's own process | Refused |
+| Claude app-only run or session | Account check and the keyless `system/init` of the first turn | Refused |
+| Codex chat | The `account/updated` notice Codex sends on its own, with a supported ChatGPT plan and the `openai` model provider | `None` |
+| Claude chat | None | `None` |
+
+- Chat accepts any account the CLI accepts, including an API key, so its `auth_source`
+  never affects admission.
+- `None` in a chat result can mean an API key, a sign-in the library does not recognize,
+  or a session that ended before the evidence arrived.
+- Use inventory to look up the category before a chat.
+
+- A Claude chat stays at `None` because its stream does not name the credential in use.
+- With `ANTHROPIC_AUTH_TOKEN` set, the `initialize` reply can still name the stored plan
+  ([observation](../evidence/accounts.md#authentication-source-qualification)).
+- A Codex mode switch starts a new process that has to report the account again.
+- A reported plan or sign-in change, a completed login, another model provider, a
+  reported API key or a rejected sign-in clears the value for the rest of the session.
+- Codex names no account in its notice, so a switch between two accounts with the same
+  plan can go unnoticed.
+
+Source formats are documented in the [Codex App Server account API](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
+and the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).

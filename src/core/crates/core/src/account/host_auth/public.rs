@@ -85,15 +85,14 @@ fn hint(route: &Route, status: &Status, code: &str) -> Option<&'static str> {
     let (provider, method) = (route.provider.name(), route.method?);
     let listed = table::AUTH_TIMEOUT_HINTS
         .iter()
-        .find(|row| row.0 == provider && row.1 == method.name())
-        .map(|row| row.2)?;
-    if method != Method::Gui {
-        return Some(listed);
+        .find(|row| row.0 == provider && row.1 == method.name())?;
+    if !listed.3 {
+        return Some(listed.2);
     }
     // The GUI sign-in says what the account looks like once the CLI has started.
     match status {
         _ if !route.gui_started => None,
-        Status::Out | Status::Unknown => Some(listed),
+        Status::Out | Status::Unknown => Some(listed.2),
         Status::Ineligible => Some(table::AUTH_MESSAGE_SUBSCRIPTION_REQUIRED),
         Status::Eligible => None,
     }

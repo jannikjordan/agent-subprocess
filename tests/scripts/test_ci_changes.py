@@ -16,7 +16,7 @@ SDKS = {"node": True, "dotnet": True, "packaging": False}
 # One row per rule of scripts/ci/ci_changes.py: path, then the flags it sets.
 TABLE = (
     ("README.md", NONE),
-    ("docs/protocol.md", NONE),
+    ("docs/protocol/overview.md", NONE),
     ("docs/protocol/transport.md", NONE),
     ("src/sdks/python/src/agent_subprocess/_client.py", NONE),
     ("tests/sdks/python/test_wire.py", NONE),

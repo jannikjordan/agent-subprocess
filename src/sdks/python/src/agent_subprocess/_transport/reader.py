@@ -122,7 +122,7 @@ class Reader:
             return
         if error.code == "consumer_stalled":
             self._facts.session_failure = error.run_error()
-        if isinstance(self._operation, AuthOperation) and self._operation.is_gui:
+        if isinstance(self._operation, AuthOperation) and self._operation.gui_progress_sequence is not None:
             self._facts.session_failure = RunError("protocol_error", error.message)
         if self._facts.problem is None:
             self._facts.problem = error.message

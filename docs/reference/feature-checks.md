@@ -72,9 +72,8 @@ Codex reports remain absent from the flat `features` tuple. An eligible report r
 
 Configured one-shot runs, native deltas and `auto_deny` are available on macOS, Linux and Windows for both providers. Claude and Codex configured `auto_approve` have separate file scopes.
 
-- [Approval scope](auto-approve-scope.md) covers automatic decisions, protected targets and manual routes.
-- [Approval policies](approval-policies.md) describes separate qualification by operation, OS, mode, retention and policy.
-- [Configured adapters](configured-adapters.md) describes screening and adapter checks.
+- [Approval policies and scope](auto-approve-scope.md) covers automatic decisions, protected targets, manual routes and qualification by operation, OS, mode, retention and policy.
+- [Configured adapters](../maintain/configured-adapters.md) describes screening and adapter checks.
 
 The typed Rust fixtures reuse the session driver for approvals, interruption and drain. They screen settings before adapter preparation and check configuration stability through cleanup.
 
