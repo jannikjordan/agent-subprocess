@@ -18,13 +18,16 @@ pub(super) fn is_record(frame: &Value) -> bool {
 /// What one record makes of the turn's compaction. `starts` is the trigger of
 /// one that begins here; `interrupted` says that the app asked to stop.
 fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupted: bool) -> Vec<Value> {
+    if !open.first(frame["uuid"].as_str()) {
+        return Vec::new();
+    }
     if frame["subtype"] == "compact_boundary" {
         let trigger = match frame["compact_metadata"]["trigger"].as_str() {
             Some("manual") => Some(Trigger::Requested),
             Some("auto") => Some(Trigger::Automatic),
             _ => None,
         };
-        return open.boundary(frame["uuid"].as_str(), trigger).into_iter().collect();
+        return open.boundary(trigger).into_iter().collect();
     }
     match frame["compact_result"].as_str() {
         None if frame["status"] == "compacting" => open.start(starts),

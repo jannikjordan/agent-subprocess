@@ -178,6 +178,14 @@ class ClaudeContextTest(ContextCase):
                 self.assertEqual(shown(seen), [*rows, ("turn", "completed")])
 
     @needs_debug_core
+    async def test_a_repeated_failed_verdict_does_not_end_the_next_compaction(self):
+        first = [compacting(1), verdict("failed", 2, compact_error="too_few_groups")]
+        seen = await self.one_turn(*first, compacting(4), first[1], verdict("success", 5), boundary("auto", 6),
+                                   answered(1))
+        self.assertEqual(shown(seen), [("started", "automatic"), ("failed", None), ("started", "automatic"),
+                                       ("completed", "automatic"), ("turn", "completed")])
+
+    @needs_debug_core
     async def test_an_interrupt_ends_an_automatic_compaction_as_interrupted(self):
         script = self.script(
             compacting(), *claude_interrupt(1), verdict("failed", compact_error="aborted"),
@@ -395,6 +403,18 @@ class CodexContextTest(ContextCase):
         self.assertEqual(shown(seen), [
             ("started", "automatic"), ("completed", "automatic"), ("started", "automatic"),
             ("failed", "automatic"), ("turn", "completed")])
+
+    @needs_debug_core
+    async def test_a_repeated_start_of_an_older_item_does_not_hide_the_next_compaction(self):
+        items = [step for item in ("one", "two") for step in (codex_item("started", item=item),
+                                                             codex_item("completed", item=item))]
+        script = self.script(
+            *codex_turn(7, "First"), *items, codex_item("started", item="one"),
+            codex_item("started", item="three"), codex_item("completed", item="three"), codex_completed(),
+        )
+        seen = await self.chat("codex", script, [("First", 1, 0)])
+        pair = [("started", "automatic"), ("completed", "automatic")]
+        self.assertEqual(shown(seen), [*pair, *pair, *pair, ("turn", "completed")])
 
     @needs_debug_core
     async def test_a_resume_reports_the_replayed_reading(self):
