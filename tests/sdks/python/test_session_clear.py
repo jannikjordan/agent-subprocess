@@ -425,6 +425,45 @@ class ClearTest(ClearCase):
                     await self.close(session, events)
 
     @needs_debug_core
+    async def test_a_result_of_a_left_run_changes_nothing_without_a_turn_of_the_cli(self):
+        shell = {"task_id": "shell", "run_id": "run-2", "session_id": NEW_ID}
+        script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), user("Next", NEW_ID), init(NEW_ID),
+                  task("task_started", task_type="local_bash", **shell),
+                  task("task_notification", status="completed", **shell),
+                  ended("stale", 4, session_id=NEW_ID, **origin()), said("other", session_id=NEW_ID),
+                  ended("other", 5, session_id=NEW_ID, **origin("run-2")),
+                  said("next", user_message_uuid=MINE, session_id=NEW_ID),
+                  ended("next", 6, user_message_uuid=MINE, session_id=NEW_ID)]
+        async with self.old_agent(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.turn(session, events, "/clear")
+            seen = await self.turn(session, events, "Next")
+            shown = [(event.text, event.turn_id) for event in seen if isinstance(event, AnswerSnapshot)]
+            self.assertEqual(shown, [("other", seen[-1].turn_id)])
+            own = await self.until(events, AnswerSnapshot)
+            self.assertEqual(own.text, "next")
+            self.assertNotEqual(own.turn_id, seen[-1].turn_id)
+            await self.until(events, TurnFinished)
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_foreign_result_that_names_a_left_run_ends_nothing(self):
+        foreign = ended("stale", 4, session_id=THIRD_ID, **origin())
+        turns = []
+        for number in (5, 6):
+            turns += [init(NEW_ID), said(f"busy {number}", session_id=NEW_ID), foreign,
+                      ended("done", number, session_id=NEW_ID, **origin("run-9"))]
+        script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), *turns]
+        async with self.old_agent(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.turn(session, events, "/clear")
+            for _ in turns[::4]:
+                self.assertEqual((await self.until(events, TurnFinished)).outcome, "completed")
+            await self.close(session, events)
+
+    @needs_debug_core
     async def test_a_cli_turn_open_at_the_reset_ends_as_interrupted(self):
         script = [*notified(), init(CLAUDE_ID), said("busy"), user("/clear"), reset(), init(NEW_ID),
                   cleared_result(NEW_ID), *message("Next", NEW_ID, 3)]

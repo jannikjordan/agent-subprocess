@@ -117,8 +117,9 @@ impl Cleared {
 
     /// Whether the frame is agent activity that no start of this generation
     /// proves. Before the first reset everything is of this generation. A
-    /// result of a left run passes: the attribution decides it first.
-    fn is_unproven(&self, frame: &Value) -> bool {
+    /// result of a left run passes in the current session alone: the
+    /// attribution decides it first.
+    fn is_unproven(&self, frame: &Value, native: Option<&str>) -> bool {
         if self.sessions.is_empty() {
             return false;
         }
@@ -130,7 +131,10 @@ impl Cleared {
         let parent = frame["parent_tool_use_id"].as_str();
         let of_old_agent = frame["agent_id"].as_str().is_some_and(|agent| self.retired.contains(agent));
         of_old_agent
-            || frame["type"] != "result" && self.left_run(frame)
+            || self.left_run(frame)
+                && (frame["type"] != "result"
+                    || native.is_none()
+                    || frame["session_id"].as_str() != native)
             || asker.is_some_and(|agent| !self.started.contains(agent))
             || task.is_some_and(|task| {
                 self.retired.contains(task)
@@ -178,7 +182,7 @@ impl Cleared {
                 _ => Admission::Hold,
             };
         }
-        if self.is_unproven(frame) {
+        if self.is_unproven(frame, native) {
             return refused;
         }
         self.record(frame, native);

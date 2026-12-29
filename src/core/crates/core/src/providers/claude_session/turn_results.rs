@@ -98,15 +98,15 @@ impl Connection<'_> {
     /// A result of a run that a reset left. Nothing shows whose it is: it ends
     /// a turn of the CLI's own as interrupted and is nothing to a user turn,
     /// which its own result, its deadline or the end of the CLI still ends.
-    pub(super) async fn left_result(&mut self, frame: &Checked, closing: bool) -> Result<()> {
-        self.unplaced(closing).await?;
+    pub(super) async fn left_result(&mut self, frame: &Checked) -> Result<()> {
+        if !matches!(self.turns.lane, Lane::Cli(_)) {
+            // Held frames and background evidence stay the current turn's.
+            self.consume(frame);
+            return Ok(());
+        }
         self.turns.fresh = false;
         self.turns.result();
-        if matches!(self.turns.lane, Lane::Cli(_)) {
-            return self.end_cli("interrupted", None, Some(frame)).await;
-        }
-        self.consume(frame);
-        Ok(())
+        self.end_cli("interrupted", None, Some(frame)).await
     }
 
     /// A result that background work caused ends a turn of the CLI's own.
