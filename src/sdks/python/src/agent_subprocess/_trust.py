@@ -10,7 +10,7 @@ from ._models import Provider, RunError
 from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame, _bad_request
 from ._codec.outbound import _encode, _path_text, _provider
-from ._codec.results import Finished
+from ._codec.results import Finished, OperationFacts
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +69,7 @@ _FRAMES = {"hello": frames.HELLO, "finished": frames.TRUST_FINISHED}
 
 
 @dataclass(slots=True)
-class TrustOperation:
+class TrustOperation(OperationFacts):
     provider: Provider
     folder: str | Path = field(repr=False)
     action: str

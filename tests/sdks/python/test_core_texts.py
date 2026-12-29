@@ -16,6 +16,9 @@ from _repository import REPOSITORY, SCHEMA_DIR
 from agent_subprocess import RunError, _auth, _install, _trust
 from agent_subprocess import _protocol_tables as tables
 from agent_subprocess._codec.errors import WireError
+from agent_subprocess._codec.results import OperationFacts
+from agent_subprocess._operations.requests import InventoryOperation, RunOperation, SessionOperation
+from agent_subprocess._update import UpdateOperation
 
 def _schema(name):
     return json.loads((SCHEMA_DIR / f"{name}.schema.json").read_text("utf-8"))
@@ -101,6 +104,23 @@ class CoreTextTests(TestCase):
                     route = (provider, method)
                     self.assertEqual(operation.gui_progress_sequence, 2 if route == ("claude", "gui") else None)
                     self.assertEqual(operation.needs_caller_terminal, route == ("claude", "terminal"))
+
+    def test_each_kind_of_operation_tells_the_transport_how_to_end_it(self):
+        for action, method, provider in (("status", None, "codex"), ("sign_out", None, "claude"),
+                                         ("sign_in", "browser", "codex"), ("sign_in", "device", "codex"),
+                                         ("sign_in", "code", "claude"), ("sign_in", "terminal", "claude"),
+                                         ("sign_in", "gui", "claude")):
+            with self.subTest(action=action, method=method):
+                operation = _auth.AuthOperation(_ID, provider, action, method, 10.0, None)
+                self.assertEqual(
+                    (operation.kill_core_at_expiry, operation.trace_frames, operation.unverifiable_cleanup),
+                    (False, False, method == "gui"))
+        for kind in (RunOperation, InventoryOperation, SessionOperation, _trust.TrustOperation,
+                     _install.InstallOperation, UpdateOperation):
+            with self.subTest(kind=kind.__name__):
+                self.assertTrue(issubclass(kind, OperationFacts))
+                self.assertEqual((kind.kill_core_at_expiry, kind.trace_frames, kind.unverifiable_cleanup),
+                                 (True, True, False))
 
     def test_installer_sources_and_codes_are_those_of_the_schemas(self):
         install = _schema("install-cli")

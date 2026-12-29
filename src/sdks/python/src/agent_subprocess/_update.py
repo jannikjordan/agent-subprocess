@@ -9,7 +9,7 @@ from ._models import Provider, RunError
 from ._outcome import outcome_holds
 from ._codec.errors import _bad_frame
 from ._codec.outbound import _encode, _provider
-from ._codec.results import Finished
+from ._codec.results import Finished, OperationFacts
 
 @dataclass(frozen=True, slots=True)
 class CliUpdateCheck:
@@ -47,7 +47,7 @@ _FRAMES = {"hello": frames.HELLO, "finished": frames.UPDATE_FINISHED}
 
 
 @dataclass(slots=True)
-class UpdateOperation:
+class UpdateOperation(OperationFacts):
     provider: Provider
     action: str
     budget: float

@@ -43,6 +43,19 @@ def gui_progress(load) -> dict:
     return {(event["provider"]["const"], "gui"): event["sequence"]["const"]}
 
 
+def _transport_facts(load) -> list[str]:
+    """How an SDK ends the core of a sign-in operation."""
+    facts = load("auth")["x-auth-transport"]
+    unverifiable = {tuple(route): True for route in facts["unverifiable_cleanup_routes"]}
+    return [
+        "# Whether a sign-in's core is killed at watchdog expiry, and whether its frames may be traced.",
+        f"AUTH_KILL_CORE_AT_EXPIRY = {facts['kill_core_at_expiry']!r}",
+        f"AUTH_TRACE_FRAMES = {facts['trace_frames']!r}",
+        "# (provider, sign-in method) of each route whose cleanup no result of the SDK can verify.",
+        f"AUTH_UNVERIFIABLE_CLEANUP = {unverifiable!r}",
+    ]
+
+
 def addresses(load) -> tuple[dict, dict]:
     """The constraints of the browser and the device sign-in address, from the event frame."""
     frames = {
@@ -145,6 +158,7 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         f"AUTH_TIMEOUT_REQUIRES_GUI = {progress!r}",
         f"AUTH_GUI_PROGRESS = {gui_progress(load)!r}",
+        *_transport_facts(load),
         f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",
         f"AUTH_CODE_UNCONFIRMED = {code_sign_in(load)['code']['unconfirmed']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
