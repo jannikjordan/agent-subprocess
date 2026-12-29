@@ -74,7 +74,8 @@ generates its table from it with `scripts/checks/gen_protocol_tables.py`.
   (`compaction_places` in `x-limits`). Over that it reports `consumer_stalled`.
 - A `context` reading is optional. Without event credit it waits, the newest
   one only, and starts no credit deadline. A draining SDK with a full queue
-  drops it.
+  drops it, also a waiting one that a required frame needs the place of. The
+  identity after a reset removes a waiting one of the old session.
 
 ## Sub-agents
 

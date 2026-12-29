@@ -85,6 +85,22 @@ class SessionQueue:
         self._lane.append(event)
         return True
 
+    def _drop_reading(self) -> bool:
+        """Discard a waiting context reading, which is optional."""
+        for queued in self._ready:
+            if queued["kind"] == "context":
+                self._ready.remove(queued)
+                self._reserve_bytes -= self._refill(self._ready, self._reserve)
+                break
+        else:
+            entry = next((entry for entry in self._reserve if entry[0]["kind"] == "context"), None)
+            if entry is None:
+                return False
+            self._reserve.remove(entry)
+            self._reserve_bytes -= entry[1]
+        self._sdk_discarded += 1
+        return True
+
     def begin_close(self, command_id: str) -> None:
         """Switch to close draining when the caller initiates close."""
         self._closing = True
@@ -125,6 +141,9 @@ class SessionQueue:
             return True
 
         control = closing or awaiting_result or settled_result
+        while (closing and not _droppable(event) and kind != "context" and len(self._ready) >= self._frames
+               and not self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes) and self._drop_reading()):
+            pass
         if len(self._ready) < self._frames or (
             control and not _droppable(event) and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
         ):
@@ -289,9 +308,14 @@ class CreditedSessionQueue(SessionQueue):
     def _draining(self) -> bool:
         return self._closing or self._terminal_drain
 
-    def _expendable(self, kind: str) -> bool:
-        """Whether a queued frame makes way for a protected one in a drain."""
-        return kind not in PROTECTED_KINDS if self._closing else kind == "context"
+    def _drop_reading(self) -> bool:
+        entry = next((entry for entry in self._fifo if entry[0]["kind"] == "context"), None)
+        if entry is None:
+            return False
+        self._fifo.remove(entry)
+        self._used -= entry[1]
+        self._sdk_discarded += 1
+        return True
 
     def _fits(self, size: int) -> bool:
         return len(self._fifo) < self._frames and self._used + size <= self._window_bytes
@@ -330,11 +354,13 @@ class CreditedSessionQueue(SessionQueue):
             if kind == "context" and self._draining():
                 self._sdk_discarded += 1
                 return True
+            if self._draining() and self._drop_reading():
+                continue
             victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
             if victim is None:
-                if self._draining() and kind in PROTECTED_KINDS:
+                if self._closing and kind in PROTECTED_KINDS:
                     discard = next((index for index in range(len(self._fifo) - 1, -1, -1)
-                                    if self._expendable(self._fifo[index][0]["kind"])), None)
+                                    if self._fifo[index][0]["kind"] not in PROTECTED_KINDS), None)
                     if discard is not None:
                         _, size = self._fifo[discard]
                         del self._fifo[discard]

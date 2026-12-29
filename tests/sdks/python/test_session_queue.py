@@ -133,6 +133,30 @@ class SessionQueueTest(unittest.TestCase):
         self.assertTrue(queue.offer(frames[1], 4))
         self.assertEqual(self.drain(queue)[:2], frames)
 
+    def test_a_waiting_context_reading_makes_way_for_every_required_frame_in_a_drain(self):
+        reading, finished, snapshot = (
+            {**_event(kind, turn), "sequence": number} for number, (kind, turn) in
+            enumerate((("context", None), ("turn_finished", "t0"), ("answer_snapshot", "t1")), 1))
+        # Full by frames, then by bytes.
+        for frames, window_bytes, size in ((2, 100, 1), (4, 8, 4)):
+            credited = CreditedSessionQueue("s1", "claude", frames=frames, window_bytes=window_bytes)
+            with self.subTest("credited", frames=frames):
+                credited.offer(reading, size)
+                credited.offer(finished, size)
+                credited.commands_done()
+                self.assertTrue(credited.offer(snapshot, size))
+                self.assertEqual(self.drain(credited)[:2], [finished, snapshot])
+        for reserve_bytes, sizes in ((100, (1, 1)), (2, (2,))):
+            queue = SessionQueue("s1", "claude", frames=2, reserve_bytes=reserve_bytes)
+            with self.subTest("uncredited", reserve_bytes=reserve_bytes):
+                queue.offer(reading, 1)
+                queue.offer(finished, 1)
+                queue.begin_close("c1")
+                for size in sizes:
+                    queue.offer(finished, size)
+                self.assertTrue(queue.offer(snapshot, 1))
+                self.assertIn(snapshot, self.drain(queue))
+
     def test_runner_supplies_the_default_reserve_limits(self):
         runner = json.loads((REPOSITORY / "tests/conformance/runner.json").read_text("utf-8"))
         queue = SessionQueue("s1", "codex")
