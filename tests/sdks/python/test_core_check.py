@@ -98,14 +98,15 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = self.base = Path(folder.name)
         self.core = self.root / ("synthetic-core.exe" if os.name == "nt" else "synthetic-core")
 
     def transport(self, *steps, run=None, **options):
+        # A folder of its own: Windows may still hold the core of the case before.
+        self.root = Path(tempfile.mkdtemp(dir=self.base))
+        self.core = self.root / self.core.name
         install_sidecar(fake_core(), self.core, {"stdin": "on_demand", "steps": [{"emit": _HELLO}, *steps]},
                         _OBSERVED)
-        for name in (_OBSERVED, "asked"):
-            self.core.with_name(name).unlink(missing_ok=True)
         return _core_transport.CoreTransport(self.core, run or operation(), lambda _: None, **options)
 
     async def settle(self, transport):
@@ -179,7 +180,6 @@ class CheckStageTest(unittest.IsolatedAsyncioTestCase):
                 run = operation(lambda: release.wait(BOUND))
                 extra = {"emit": more} if more else {"stdout_hex": b'{"type"'.hex()}
                 received = _process._CorePipe.data_received
-                (self.root / "go").unlink(missing_ok=True)
                 transport = self.transport(_LINE, checked(), {"wait_for_file": "go", "timeout_ms": 30_000}, extra,
                                            _EOF, run=run)
                 self.assertTrue(await wait_until(lambda: transport.answer is not None, BOUND))
