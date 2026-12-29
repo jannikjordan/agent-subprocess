@@ -53,9 +53,9 @@ impl Connection<'_> {
         }
         if of_background_work(frame) {
             // As above: held frames first, so that what they show still counts.
-            self.unplaced(closing).await?;
+            Box::pin(self.unplaced(closing)).await?;
             self.turns.result();
-            self.finish_cli(frame, closing).await?;
+            Box::pin(self.finish_cli(frame, closing)).await?;
             return Ok(true);
         }
         let open = self.open_turn();
@@ -73,9 +73,9 @@ impl Connection<'_> {
                 return Ok(false);
             }
             if apart {
-                self.unplaced(closing).await?;
+                Box::pin(self.unplaced(closing)).await?;
                 self.turns.result();
-                self.end_cli(outcome(frame), None, Some(frame)).await?;
+                Box::pin(self.end_cli(outcome(frame), None, Some(frame))).await?;
             } else {
                 // Nobody's: it counts once, what ended stays unexplained and
                 // what was granted for its part grants nothing.
@@ -89,7 +89,7 @@ impl Connection<'_> {
         }
         self.turns.result();
         if matches!(self.turns.lane, Lane::Cli(_)) {
-            self.end_cli(outcome(frame), None, Some(frame)).await?;
+            Box::pin(self.end_cli(outcome(frame), None, Some(frame))).await?;
             return Ok(true);
         }
         Ok(false)

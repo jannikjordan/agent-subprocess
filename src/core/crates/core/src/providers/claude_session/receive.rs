@@ -55,7 +55,7 @@ impl<'a> Connection<'a> {
             return self.finish_turn().await;
         };
         // After the attribution, which says whose turn a record is.
-        self.observe_answers(&frame).await?;
+        Box::pin(self.observe_answers(&frame)).await?;
         if self.tracks_agents() {
             self.observe_spawns(&frame);
         }

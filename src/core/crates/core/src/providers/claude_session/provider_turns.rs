@@ -90,7 +90,7 @@ impl Connection<'_> {
         }
         // Before any attribution, whatever else the result says about itself.
         if frame.kind() == Kind::Result && frame.own() && self.cleared.left_run(&frame) {
-            self.left_result(&frame).await?;
+            Box::pin(self.left_result(&frame)).await?;
             return Ok(None);
         }
         if !self.tracks_agents() || self.failed {
