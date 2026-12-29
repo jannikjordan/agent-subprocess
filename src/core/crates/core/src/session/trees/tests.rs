@@ -174,3 +174,26 @@ fn a_later_join_keeps_the_limit_an_earlier_one_broke() {
     trees.followed(4, Some(3), None);
     assert!(trees.take_broken().is_some());
 }
+
+#[test]
+fn a_late_event_never_carries_the_turn_an_execution_was_moved_from() {
+    let mut trees = Trees::new(Some(LIMITS));
+    let [ended, running] = ["a", "b"].map(|agent| data(agent, 1, "running", None));
+    for moved in [&ended, &running] {
+        trees.reassign(moved, 2);
+    }
+    start(&mut trees, 2, "b", true);
+    assert!(!trees.is_hidden(&ended));
+    // Later moves push both entries out.
+    for number in 0..HIDDEN {
+        trees.reassign(&data(&format!("c{number:04}"), 1, "running", None), 3);
+    }
+    assert!(trees.is_hidden(&ended), "its turn is no longer known, so it is dropped");
+    assert!(!trees.is_hidden(&running));
+    assert_eq!(trees.turn_of(&running), Some(2));
+    assert_eq!(trees.reassigned_turn(&running), Some(2));
+    let kept = data("c0000", 1, "completed", None);
+    assert!(!trees.is_hidden(&kept));
+    assert_eq!(trees.turn_of(&kept), Some(3));
+    assert!(!trees.is_hidden(&data("d", 1, "completed", None)), "never forgotten");
+}
