@@ -33,6 +33,7 @@ enum Method {
     Device,
     Gui,
     Terminal,
+    Code,
 }
 
 impl Method {
@@ -42,6 +43,7 @@ impl Method {
             Self::Device => "device",
             Self::Gui => "gui",
             Self::Terminal => "terminal",
+            Self::Code => "code",
         }
     }
 }
@@ -83,6 +85,11 @@ pub struct Request {
 }
 
 impl Request {
+    /// Whether this sign-in shows a prompt that takes codes.
+    pub(crate) fn reads_codes(&self, id: &Identity) -> bool {
+        id.provider == Provider::Claude && self.method == Some(Method::Code)
+    }
+
     pub(crate) fn parse(id: &Identity, frame: Map<String, Value>) -> Option<Self> {
         let keys = [
             "type",
@@ -102,6 +109,7 @@ impl Request {
                 "device" => Method::Device,
                 "gui" => Method::Gui,
                 "terminal" => Method::Terminal,
+                "code" => Method::Code,
                 _ => return None,
             }),
             (Action::SignIn, None) | (_, Some(_)) => return None,
@@ -122,6 +130,9 @@ pub(crate) enum Progress {
     Device(String, String),
     Terminal,
     Gui,
+    Code(String),
+    /// What became of a submitted code: the sentence of a refusal, if any.
+    CodeAnswer(Option<&'static str>),
 }
 
 pub(crate) struct Event<'a> {
@@ -191,6 +202,11 @@ impl Progress {
             Self::Started => ("started", json!({})),
             Self::Browser(url) => ("browser_challenge", json!({"url":url})),
             Self::Device(url, code) => ("device_challenge", json!({"url":url, "code":code})),
+            Self::Code(url) => ("code_challenge", json!({"url":url})),
+            Self::CodeAnswer(refusal) => (
+                "code_answer",
+                json!({"error_code":refusal.map(|_| "invalid_request"), "message":refusal}),
+            ),
         };
         envelope["type"] = json!("auth_event");
         envelope["kind"] = json!(kind);
@@ -204,7 +220,7 @@ impl Progress {
     }
 
     pub(crate) fn is_challenge(&self) -> bool {
-        !matches!(self, Self::Started | Self::Gui)
+        !matches!(self, Self::Started | Self::Gui | Self::CodeAnswer(_))
     }
 }
 
@@ -274,6 +290,7 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     start: Instant,
+    codes: Codes,
 ) {
     let events = Event {
         identity: &id,
@@ -289,6 +306,7 @@ pub(crate) async fn run(
         && request
             .as_ref()
             .is_some_and(|request| request.method == Some(Method::Gui));
+    let takes_codes = request.as_ref().is_some_and(|request| request.reads_codes(&id));
     let deadline = request
         .as_ref()
         .map(|request| operation::deadline_after(request.seconds, start));
@@ -308,7 +326,7 @@ pub(crate) async fn run(
                     .await
                 }
                 Provider::Claude => {
-                    claude::execute(&id, request, &events, deadline, &mut snapshot).await
+                    claude::execute(&id, request, &events, deadline, &mut snapshot, &codes).await
                 }
             }
         }
@@ -317,6 +335,7 @@ pub(crate) async fn run(
     let error = finish_error(
         result,
         gui,
+        takes_codes,
         stop.reason(),
         deadline.is_some_and(|end| Instant::now() >= end),
     );
@@ -327,11 +346,12 @@ pub(crate) async fn run(
 fn finish_error(
     result: Result<()>,
     gui: bool,
+    takes_codes: bool,
     reason: Option<StopReason>,
     expired: bool,
 ) -> Option<Failure> {
     match (result, reason) {
-        (Err(error), _) if gui && error.code() == Some("auth_cleanup_unsafe") => {
+        (Err(error), _) if (gui || takes_codes) && error.code() == Some("auth_cleanup_unsafe") => {
             Some(error.into_failure())
         }
         (_, Some(reason)) if gui => Some(match reason {
@@ -356,9 +376,13 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
     result["error"] = error.map_or(Value::Null, |error| error.to_json());
 }
 
+mod address;
 mod claude;
 mod codex;
 pub(crate) mod public;
+
+mod codes;
+pub(crate) use codes::Codes;
 
 /// The reasons of a failed CLI detection, then those only the GUI route has.
 pub(crate) const DETECTION_REASONS: [&str; 4] =
@@ -495,12 +519,11 @@ async fn select<'a, T>(
 }
 
 /// The sign-in routes that rest on the CLI probe; the others refuse on their own.
-pub(crate) fn probe_routes(provider: Provider) -> [&'static str; 3] {
-    let sign_in = match provider {
-        Provider::Codex => "device_sign_in",
-        Provider::Claude => "terminal_sign_in",
-    };
-    ["auth_status", "sign_out", sign_in]
+pub(crate) fn probe_routes(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Codex => &["auth_status", "sign_out", "device_sign_in"],
+        Provider::Claude => &["auth_status", "sign_out", "terminal_sign_in", "code_sign_in"],
+    }
 }
 
 pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
@@ -585,12 +608,23 @@ mod tests {
             let failure = finish_error(
                 Err(Failure::new(error, "synthetic").into()),
                 true,
+                false,
                 stop,
                 expired,
             );
             assert_eq!(failure.unwrap().code, expected);
         }
-        assert!(finish_error(Ok(()), true, None, false).is_none());
+        assert!(finish_error(Ok(()), true, false, None, false).is_none());
+    }
+
+    #[test]
+    fn unsafe_cleanup_wins_on_the_code_route_and_not_on_the_terminal_route() {
+        for (takes_codes, expected) in [(true, "auth_cleanup_unsafe"), (false, "invalid_request")] {
+            let result = Err(Failure::new("auth_cleanup_unsafe", "synthetic").into());
+            let stop = Some(StopReason::Invalid);
+            let failure = finish_error(result, false, takes_codes, stop, true);
+            assert_eq!(failure.unwrap().code, expected);
+        }
     }
 
     #[test]

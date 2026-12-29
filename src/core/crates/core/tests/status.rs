@@ -70,7 +70,7 @@ fn a_question_is_answered_and_ends_cleanly_at_the_end_of_input() {
     assert_eq!(answer["type"], "status");
     assert_eq!(answer["id"], "asked");
     assert_eq!(answer["refusal"], Value::Null);
-    assert_eq!(answer["features"].as_array().unwrap().len(), 6);
+    assert_eq!(answer["features"].as_array().unwrap().len(), 7);
 }
 
 #[test]

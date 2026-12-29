@@ -4,6 +4,7 @@ use super::{
     CANCEL_GRACE, EARLY_LIMIT, Exchange, LOGOUT_POLL_INTERVAL, SNAPSHOT_GRACE,
     account_method_missing, failed,
 };
+pub(super) use crate::account::host_auth::address::browser_url;
 use crate::account::host_auth::{Method, Progress, Snapshot, Status};
 use crate::base::failure::{Failure, Result};
 use crate::providers::codex_app_server::rpc::{self, Message, Received, RequestId};
@@ -146,7 +147,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         let variant = match method {
             Method::Browser => "chatgpt",
             Method::Device => "chatgptDeviceCode",
-            Method::Terminal | Method::Gui => return Err(failed().into()),
+            Method::Terminal | Method::Gui | Method::Code => return Err(failed().into()),
         };
         op.check()?;
         let request = self
@@ -299,70 +300,8 @@ pub(super) fn challenge(method: Method, answer: &Value) -> Option<Progress> {
                 }))
             .then(|| Progress::Device(url.into(), code.into()))
         }
-        Method::Terminal | Method::Gui => None,
+        Method::Terminal | Method::Gui | Method::Code => None,
     }
-}
-
-pub(super) fn browser_url(value: &str) -> bool {
-    if value.len() > table::AUTH_BROWSER_MAX_LENGTH
-        || value
-            .bytes()
-            .any(|byte| !byte.is_ascii_graphic() || table::AUTH_BROWSER_REFUSED.as_bytes().contains(&byte))
-    {
-        return false;
-    }
-    let Some(query) = value.strip_prefix(table::AUTH_BROWSER_PREFIX) else {
-        return false;
-    };
-    let mut keys = std::collections::HashSet::new();
-    let mut redirect = false;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            return false;
-        };
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || table::AUTH_BROWSER_KEY_PUNCTUATION.as_bytes().contains(&byte)
-                })
-            || !keys.insert(key)
-            || !valid_query_value(value)
-        {
-            return false;
-        }
-        if key == "redirect_uri" {
-            let value = value.replace("%3a", "%3A").replace("%2f", "%2F");
-            redirect = table::AUTH_BROWSER_REDIRECTS.contains(&value.as_str());
-        }
-    }
-    redirect
-}
-
-fn valid_query_value(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'%' => {
-                let decoded = bytes
-                    .next()
-                    .and_then(|byte| char::from(byte).to_digit(16))
-                    .zip(bytes.next().and_then(|byte| char::from(byte).to_digit(16)))
-                    .map(|(high, low)| high * 16 + low);
-                if !decoded.is_some_and(|byte| {
-                    (32..127).contains(&byte)
-                        && !table::AUTH_BROWSER_REFUSED_ESCAPED.as_bytes().contains(&(byte as u8))
-                }) {
-                    return false;
-                }
-            }
-            byte if byte.is_ascii_alphanumeric()
-                || table::AUTH_BROWSER_VALUE_PUNCTUATION.as_bytes().contains(&byte) => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn parse_snapshot(data: &Value) -> Option<Snapshot> {

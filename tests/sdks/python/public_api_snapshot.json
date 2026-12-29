@@ -3,6 +3,7 @@
     "AuthAction",
     "AuthBrowserChallenge",
     "AuthCancellation",
+    "AuthCodeChallenge",
     "AuthDeviceChallenge",
     "AuthEvent",
     "AuthFinished",
@@ -113,6 +114,22 @@
         "missing_acknowledgment"
       ]
     },
+    "AuthCodeChallenge": {
+      "kind": "class",
+      "doc": "A transient sign-in link; pass the code its page shows to `AuthSession.submit_code`.",
+      "methods": {
+        "url": {
+          "kind": "property",
+          "doc": "Read the URL for immediate presentation.",
+          "signature": "(self) -> str"
+        },
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, sequence: int, url: str)",
+          "doc": "Initialize self.  See help(type(self)) for accurate signature."
+        }
+      }
+    },
     "AuthDeviceChallenge": {
       "kind": "class",
       "doc": "A transient verification URL and user code for immediate presentation.",
@@ -139,6 +156,7 @@
       "members": [
         "agent_subprocess.AuthStarted",
         "agent_subprocess.AuthBrowserChallenge",
+        "agent_subprocess.AuthCodeChallenge",
         "agent_subprocess.AuthDeviceChallenge",
         "agent_subprocess.AuthTerminalStarted",
         "agent_subprocess.AuthGuiStarted",
@@ -168,6 +186,7 @@
       "kind": "literal",
       "values": [
         "browser",
+        "code",
         "device",
         "gui",
         "terminal"
@@ -261,8 +280,13 @@
         },
         "events": {
           "kind": "async generator",
-          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthGuiStarted | agent_subprocess.AuthFinished]",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthCodeChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthGuiStarted | agent_subprocess.AuthFinished]",
           "doc": "Yield progress and one terminal event."
+        },
+        "submit_code": {
+          "kind": "coroutine",
+          "signature": "(self, code: str) -> agent_subprocess.RunError | None",
+          "doc": "Hand a `method=\"code\"` sign-in the code the person got for its link.\n\nNone means the CLI has the code: `wait` says whether it accepted it.\n`invalid_request` says why nothing was written, and the sign-in goes on.\n`auth_flow_failed` means the sign-in ended first: `wait` has its outcome."
         },
         "wait": {
           "kind": "coroutine",
@@ -851,7 +875,7 @@
         },
         "start_sign_in": {
           "kind": "function",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'gui', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'code', 'device', 'gui', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
           "doc": "Start sign-in and cancel any pending attempt on context exit.\n\nCodex device-code sign-in must be enabled in ChatGPT Settings > Security\n(device code authorization). The library cannot enable it."
         },
         "update_cli": {

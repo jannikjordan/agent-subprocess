@@ -58,6 +58,7 @@ fn by_code(code: &str) -> String {
         "auth_busy" => table::AUTH_MESSAGE_AUTH_BUSY,
         "auth_check_failed" => table::AUTH_MESSAGE_AUTH_CHECK_FAILED,
         "auth_cleanup_unsafe" => table::AUTH_MESSAGE_AUTH_CLEANUP_UNSAFE,
+        "auth_code_rejected" => table::AUTH_MESSAGE_AUTH_CODE_REJECTED,
         "auth_device_disabled" => table::AUTH_MESSAGE_AUTH_DEVICE_DISABLED,
         "auth_flow_failed" => table::AUTH_MESSAGE_AUTH_FLOW_FAILED,
         "auth_port_conflict" => table::AUTH_MESSAGE_AUTH_PORT_CONFLICT,

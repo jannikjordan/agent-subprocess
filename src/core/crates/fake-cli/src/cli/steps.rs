@@ -1,6 +1,6 @@
 //! Running the scripted steps of `fake-cli`, also in a grandchild.
 
-use super::input::read_stdin;
+use super::input::{read_line, read_stdin};
 use super::system::{
     change_terminal_mode, descriptor_open, exit_main_thread, hold_lock, ignore_sigterm,
     non_dumpable, start_session,
@@ -73,6 +73,13 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
             && !stdin.starts_with(prefix)
         {
             return Err(format!("stdin does not start with {prefix:?}"));
+        }
+    } else if let Some(expectation) = step.get("read_line") {
+        let line = read_line(context)?;
+        if let Some(expected) = expectation.get("expect").and_then(Value::as_str)
+            && line != expected
+        {
+            return Err("stdin carried another line".to_owned());
         }
     } else if step.contains_key("expect_anthropic_profiles") {
         check_anthropic_profiles()?;
