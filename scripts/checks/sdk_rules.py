@@ -23,6 +23,8 @@ ROOT = code_size.ROOT
 SOURCES = ("src/sdks/**/*.py", "src/sdks/**/*.cs", "src/sdks/**/*.ts")
 RULE = "SDKs are wrappers: the decision belongs in src/core/."
 # Names an SDK can only use to decide by what a CLI can do or how a sign-in runs.
+# The names the SDKs give a frame of the core and its parts.
+FRAMES = frozenset({"frame", "raw", "data", "result", "row", "entry"})
 FLAGS = re.compile(r"(?i)^(_?is_?gui|needs_?caller_?terminal|(hello_?)?features|\w*_FEATURE)$")
 
 
@@ -106,11 +108,19 @@ def validation(node: ast.AST, names: dict[str, str]) -> bool:
     return constants().get(name, set()) in [*groups(), *operations]
 
 
+def reads_frame(node: ast.AST) -> bool:
+    """Whether `node` is a frame the core sent, or a member read from one."""
+    if isinstance(node, ast.Subscript):
+        return reads_frame(node.value)
+    name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", "")
+    return name in FRAMES
+
+
 def not_values(node: ast.AST) -> list[ast.AST]:
     """The expressions inside `node` whose strings name a member or a kind of event,
     which decides nothing."""
     if isinstance(node, ast.Subscript):
-        return [node.slice]
+        return [node.slice] if reads_frame(node.value) else []
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
         return [node.right] if "keys" in ast.dump(node.left) else []
     if not isinstance(node, ast.Compare):
@@ -118,6 +128,8 @@ def not_values(node: ast.AST) -> list[ast.AST]:
     subject = node.left
     if isinstance(subject, ast.Subscript):
         subject = subject.slice
+    elif isinstance(subject, ast.Call) and getattr(subject.func, "attr", "") == "get" and subject.args:
+        subject = subject.args[0]
     name = subject.value if isinstance(subject, ast.Constant) else getattr(subject, "attr", getattr(subject, "id", ""))
     return node.comparators if name == "kind" else []
 

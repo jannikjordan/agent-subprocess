@@ -73,6 +73,11 @@ impl Guard {
         Shape::from(request).fresh_restricted() && !request.uses_native_tools()
     }
 
+    #[cfg(test)]
+    pub(crate) fn allows_unavailable(&self) -> bool {
+        self.allow
+    }
+
     pub(crate) fn threshold(&self, kind: LimitKind) -> Option<f64> {
         match kind {
             LimitKind::Session => self.thresholds.session,
