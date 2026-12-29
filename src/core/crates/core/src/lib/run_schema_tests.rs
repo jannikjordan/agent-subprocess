@@ -2024,6 +2024,23 @@ async fn guarded_claude_run_follows_its_own_usage_record() {
 }
 
 #[tokio::test]
+async fn a_guard_refusal_keeps_its_readings_when_cleanup_is_late() {
+    let (fake, mut request) = guarded_claude(|_| ());
+    request.usage_guard = guard(r#"{"weekly":39}"#, "refuse");
+    write_claude_state(&fake, |_| ());
+    let mut env = crate::providers::child_environment();
+    env.retain(|(key, _)| key != "HOME" && key != "USERPROFILE");
+    for name in ["HOME", "USERPROFILE"] {
+        env.push((name.into(), fake.root.path().into()));
+    }
+    let result = process::CHILD_ENVIRONMENT
+        .scope(env, with_guard_route(result_during_cleanup(request, "run", false)))
+        .await;
+    assert_eq!(result["error"]["code"], "usage_headroom", "{result}");
+    assert_eq!(result["usage_readings"][0]["used_percent"], 40.0, "{result}");
+}
+
+#[tokio::test]
 async fn guarded_claude_run_waits_for_the_record_of_a_cold_cache() {
     let (fake, mut request) = guarded_claude(|script| {
         script.insert(5, json!({"touch":"usage-sent"}));

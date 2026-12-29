@@ -36,25 +36,26 @@ impl<'a> RunCleanup<'a> {
         self.reported.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn image_unsettled(&self, primary: Option<&Failure>) {
-        self.publish(primary.cloned().unwrap_or_else(image_input::cleanup_failed), true);
+    /// `readings` are the usage readings the run already has for its result.
+    pub(crate) fn image_unsettled(&self, primary: Option<&Failure>, readings: Vec<Window>) {
+        self.publish(primary.cloned().unwrap_or_else(image_input::cleanup_failed), true, readings);
     }
 
-    pub(crate) fn probe_unsettled(&self, failure: Failure) {
-        self.publish(failure, false);
+    pub(crate) fn probe_unsettled(&self, failure: Failure, readings: Vec<Window>) {
+        self.publish(failure, false, readings);
     }
 
-    fn publish(&self, failure: Failure, image: bool) {
+    fn publish(&self, failure: Failure, image: bool, readings: Vec<Window>) {
         if self
             .reported
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return;
         }
-        let failure = if self.stop.reason() == Some(StopReason::Invalid) {
-            Failure::invalid_frame()
+        let (failure, readings) = if self.stop.reason() == Some(StopReason::Invalid) {
+            (Failure::invalid_frame(), Vec::new())
         } else {
-            failure
+            (failure, readings)
         };
         let mut result = crate::wire::protocol::failed_result(self.run_id, self.provider, &failure);
         result.status = match failure.code {
@@ -63,6 +64,7 @@ impl<'a> RunCleanup<'a> {
             _ => "failed",
         };
         result.image_cleanup_error = image.then_some("process_unsettled");
+        result.usage_readings = readings;
         self.writer.finish_run(result);
     }
 }
@@ -96,7 +98,7 @@ impl RunOutcome {
         while crate::system::process::settle_orphans(deadline.min(Instant::now())).await.is_err() {
             if !self.early_reported {
                 let report = RunCleanup::new(writer, &self.run_id, self.provider, stop);
-                report.image_unsettled(self.error.as_ref());
+                report.image_unsettled(self.error.as_ref(), self.usage_readings.clone());
                 self.early_reported = true;
             }
         }
