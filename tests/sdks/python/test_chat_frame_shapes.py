@@ -81,11 +81,10 @@ class ChatSnapshotTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
 
     async def frames_of(self, request, client=None, change=lambda: None):
         self.script(_LINE, {"touch": "asked"}, {"wait_for_file": "go", "timeout_ms": 30_000}, answer(), _LINE)
-        (self.root / "go").unlink(missing_ok=True)
         opening = asyncio.create_task((client or Client()).open_session(request))
-        self.assertTrue(await wait_until((self.root / "asked").exists, 15))
+        self.assertTrue(await wait_until(self.core.with_name("asked").exists, 15))
         change()
-        (self.root / "go").touch()
+        self.core.with_name("go").touch()
         async with asyncio.timeout(15):
             session = await opening
             [event async for event in session.events()]
