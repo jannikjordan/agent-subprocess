@@ -50,3 +50,65 @@ fn a_limit_broken_by_a_join_during_a_stop_is_said_and_marks_the_tree() {
         });
     }
 }
+
+#[test]
+fn two_joins_in_one_stop_say_the_limit_once() {
+    // The second join ends a stop in the last case: no user turn runs beside it.
+    for (closing, user_turn) in [(false, true), (true, true), (false, false)] {
+        crate::session::tests::with_turn(|mut session, _controls, provider, _events, _| {
+            break_a_limit_by_joining(&mut session, provider.cli_place());
+            session.open_cli_turn(3, provider.cli_place());
+            let third = json!({"agent_id":"c", "execution":1, "state":"running"});
+            session.agent_event(3, third, false).unwrap();
+            if !user_turn {
+                session.turn = None;
+                session.trees.turn_ended(1, true);
+            }
+            if closing {
+                session.closing = true;
+            } else {
+                let command = json!({"type":"interrupt"}).as_object().unwrap().clone();
+                let result = session.writer.reserve_command_slot();
+                session.command("interrupt".into(), command, result).unwrap();
+            }
+            frames(&mut session);
+            join(&mut session);
+            session.turn_result(3, "completed", Some(1), None);
+            session.finish_cli_turns();
+            session.settle_trees().unwrap();
+            let said = frames(&mut session);
+            let notices = said.iter().filter(|frame| frame["data"]["reason"] == "agent_limit");
+            assert_eq!(notices.count(), 1, "closing={closing} user_turn={user_turn}: {said:?}");
+        });
+    }
+}
+
+#[test]
+fn an_approval_ends_in_the_turn_its_card_named() {
+    crate::session::tests::with_turn(|mut session, _controls, provider, mut events, _| {
+        crate::session::tests::runtime().block_on(async {
+            let (_, close) = tokio::sync::watch::channel(None);
+            session.trees = Trees::new(Some(Limits { max_active: 3, max_starts: 3, max_depth: 1 }));
+            let moved = json!({"agent_id":"a", "execution":1});
+            session.trees.reassign(&moved, 2);
+            let mut native = crate::session::tests::request("native");
+            native.key.owner = Some(approval::Owner {
+                agent_id: "a".into(),
+                execution: Some(1),
+                detached: true,
+            });
+            provider.send(ProviderEvent::Approval(native)).await.unwrap();
+            session.pump(&mut events, &close, false).unwrap();
+            let card = session.writer.take_session_event().unwrap();
+            // Later moves push the entry of the ended execution out.
+            for number in 0..1024 {
+                session.trees.reassign(&json!({"agent_id":format!("c{number}"), "execution":1}), 3);
+            }
+            assert_eq!(session.trees.reassigned_turn(&moved), None);
+            session.resolve_approval(0, approval::Outcome::Gone);
+            let resolved = session.writer.take_session_event().unwrap();
+            assert_eq!(resolved["turn_id"], card["turn_id"], "{resolved}");
+            assert_eq!(card["turn_id"], "t2");
+        });
+    });
+}
