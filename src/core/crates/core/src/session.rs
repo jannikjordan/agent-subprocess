@@ -362,7 +362,7 @@ async fn run_open(
                 .unwrap()
                 .graceful_close_deadline
                 .unwrap_or_else(Instant::now);
-            let cleanup = crate::system::process::settle_orphans(cleanup_deadline).await;
+            let cleanup = crate::system::process::settle_operation(cleanup_deadline).await;
             let outcome = outcome.and(cleanup).and(claim.release());
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())

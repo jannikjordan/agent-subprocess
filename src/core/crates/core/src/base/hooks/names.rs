@@ -50,7 +50,8 @@ pub const SETTLE_HOLD: &str = "AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD";
 /// `<label>:<directory>`: once the core observed that invocation's exit
 /// within the budget, create `exited` in the directory and block the thread
 /// until `resume` exists there, as if the core were descheduled across the
-/// deadline. Waits at most a minute.
+/// deadline. Waits at most a minute. The label `operation-settlement` holds a
+/// run or chat before its final orphan drain instead.
 pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
 /// `<label>:<milliseconds>`: override post-exit pipe drain grace in debug tests
 /// and log when the deadline ends the drain.

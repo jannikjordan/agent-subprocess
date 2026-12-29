@@ -87,7 +87,7 @@ The wording of the answer varies.
 | [Token usage](docs/reference/usage.md#provider-run-accounting) for runs and qualified chat turns | ✅ | ⚠️ Windows chat excluded |
 | [Usage guard](docs/guides/usage-guard.md#guard-a-subscription-run): check subscription thresholds before inference | ⚠️ fresh ephemeral `prompt_only` | ⚠️ fresh ephemeral `prompt_only` |
 | [Sign-in and sign-out](docs/reference/host-auth.md#host-authentication) from Python | ✅ | ✅ |
-| [Sign-in with a link and a pasted code](docs/guides/sign-in.md#claude-sign-in-with-a-link-and-a-code) for servers | ⚠️ not tested with a real code | ❌ device code |
+| [Sign-in with a link and a pasted code](docs/guides/sign-in.md#claude-sign-in-with-a-link-and-a-code) for servers | ⚠️ real code tested on Linux only | ❌ device code |
 | [Browser sign-in for GUI apps](docs/guides/sign-in.md#claude-code-sign-in) on qualified desktops | ✅ | ❌ device code |
 | [Workspace trust](docs/guides/workspace-trust.md#maintain-native-workspace-trust) from Python | ✅ | ✅ |
 | [CLI installation](docs/guides/setup.md#install-the-provider-cli) on Linux x86-64, macOS arm64 and Windows | ⚠️ | ⚠️ |

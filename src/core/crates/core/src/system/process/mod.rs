@@ -66,7 +66,7 @@ pub(crate) use session::{
     CloseDiagnostic, Closed, with_one_turn_child, with_one_turn_child_diagnostics, with_session_child,
     with_session_child_diagnostics,
 };
-pub use settle::settle_orphans;
+pub use settle::{settle_operation, settle_orphans};
 #[cfg(test)]
 use settle::observe_settlement;
 use settle::{cleanup, cleanup_with_notice, poll_until};

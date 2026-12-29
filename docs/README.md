@@ -204,7 +204,7 @@ A checklist for coding agents that add this library to a project.
 3. For Claude GUI sign-in on Linux, macOS and Windows desktops, check
    `gui_sign_in` with `ProviderInfo.feature_status(operation="auth")`.
 4. For servers without a desktop, check `code_sign_in` the same way and use
-   `method="code"`. It is not tested with a real code.
+   `method="code"`. A real code is tested on Linux only.
 
 **Tests**
 
