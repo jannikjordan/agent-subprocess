@@ -27,8 +27,6 @@ struct Execution {
     turn: u64,
     data: Value,
     place: Option<OwnedSemaphorePermit>,
-    /// Given to another turn than its own.
-    moved: bool,
 }
 
 #[derive(Default)]
@@ -109,11 +107,13 @@ pub(super) struct Trees {
     /// Turns up to this one may have been reported and forgotten.
     floor: u64,
     hidden: BTreeSet<Key>,
-    reassigned: BTreeMap<Key, u64>,
-    /// The highest key whose entry in `reassigned` was dropped for room.
-    forgotten: Option<Key>,
+    /// Executions given to another turn: when, counted, and to which.
+    reassigned: BTreeMap<Key, (u64, u64)>,
+    reassignments: u64,
     /// The limit a joined tree breaks, until the driver takes it.
     broken: Option<String>,
+    /// A notice said a broken limit, and the stop it belongs to still runs.
+    pub(super) limit_said: bool,
 }
 
 impl Trees {
@@ -127,8 +127,9 @@ impl Trees {
             floor: 0,
             hidden: BTreeSet::new(),
             reassigned: BTreeMap::new(),
-            forgotten: None,
+            reassignments: 0,
             broken: None,
+            limit_said: false,
         }
     }
 
@@ -160,34 +161,32 @@ impl Trees {
         self.hidden.insert(key(data));
     }
 
-    /// Whether later events of this execution are dropped: it was never shown,
-    /// or it may have been moved and its turn is no longer known.
     pub(super) fn is_hidden(&self, data: &Value) -> bool {
-        let key = key(data);
-        self.hidden.contains(&key)
-            || (self.forgotten.as_ref().is_some_and(|forgotten| key <= *forgotten)
-                && self.turn_of(data).is_none())
+        self.hidden.contains(&key(data))
     }
 
     /// An execution that was given to another turn than its own: the app saw
     /// that turn on its start, so everything later of it has it too.
     pub(super) fn reassign(&mut self, data: &Value, turn: u64) {
-        if self.reassigned.len() == HIDDEN
-            && let Some((dropped, _)) = self.reassigned.pop_first()
-        {
-            self.forgotten = self.forgotten.take().max(Some(dropped));
+        if self.reassigned.len() >= HIDDEN {
+            self.forget_reassigned();
         }
-        self.reassigned.insert(key(data), turn);
+        self.reassignments += 1;
+        self.reassigned.insert(key(data), (self.reassignments, turn));
     }
 
-    /// The turn an execution was moved to, while that is known.
+    /// Make room: drop the oldest entry of an execution that no longer runs.
+    fn forget_reassigned(&mut self) {
+        let ended = |key: &Key| !self.trees.values().any(|tree| tree.running.contains_key(key));
+        let entries = self.reassigned.iter().filter(|(key, _)| ended(key));
+        let oldest = entries.min_by_key(|(_, (when, _))| *when).map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            self.reassigned.remove(&oldest);
+        }
+    }
+
     pub(super) fn reassigned_turn(&self, data: &Value) -> Option<u64> {
-        let key = key(data);
-        let running = || {
-            let mut trees = self.trees.values();
-            trees.find_map(|tree| Some(tree.running.get(&key).filter(|run| run.moved)?.turn))
-        };
-        self.reassigned.get(&key).copied().or_else(running)
+        self.reassigned.get(&key(data)).map(|(_, turn)| *turn)
     }
 
     /// The turn of a running or reassigned execution.
@@ -204,7 +203,6 @@ impl Trees {
     pub(super) fn started(&mut self, turn: u64, data: Value, room: Room) -> Option<String> {
         let limits = self.limits?;
         let key = key(&data);
-        let moved = self.reassigned.contains_key(&key);
         let running: usize = self.trees.values().map(|tree| tree.running.len()).sum();
         let parent = data["parent_agent_id"].as_str();
         let depth = parent.map_or(1, |parent| {
@@ -223,7 +221,7 @@ impl Trees {
         tree.starts += 1;
         tree.depths.insert(key.0.clone(), depth);
         let broken = sub_agents::broken_limit(limits, running as u64 + 1, tree.starts, depth);
-        let execution = Execution { turn, data, place: room.execution, moved };
+        let execution = Execution { turn, data, place: room.execution };
         tree.running.insert(key, execution);
         broken
     }

@@ -61,8 +61,8 @@ impl<'a> Session<'a> {
     }
 
     /// Stop every turn and agent, and say why: the turns that run fail. With
-    /// none the app sees, a broken limit gets a notice. One stop says it once;
-    /// a limit broken by joining two trees is said during a running stop too.
+    /// none the app sees, a broken limit gets a notice. A limit broken by
+    /// joining two trees is said during a running stop too. One stop says it once.
     fn stop_agents(&mut self, failure: Failure, joined: bool) -> Result<()> {
         // After the user's own interrupt a limit leaves the turn interrupted.
         let limit = failure.code == LIMIT_CODE;
@@ -89,6 +89,9 @@ impl<'a> Session<'a> {
     /// No failed turn says that a limit broke, so the end of each tree does too.
     fn say_limit(&mut self, message: &str) {
         self.trees.mark_incomplete();
+        if std::mem::replace(&mut self.trees.limit_said, true) {
+            return;
+        }
         let data = json!({"reason": LIMIT_CODE, "message": message});
         self.emit("notice", None, data, SessionCapacity::TurnStart);
     }
@@ -98,6 +101,8 @@ impl<'a> Session<'a> {
         if let Some(broken) = self.trees.take_broken() {
             self.stop_agents(Failure::new(LIMIT_CODE, broken), true)?;
         }
+        // Only now: the join that ended a stop still belongs to it.
+        self.trees.limit_said &= self.closing || self.interrupt.is_some();
         let idle = !self.any_turn() && !self.closing;
         if self.trees.advance(Instant::now(), idle, !self.cli.is_empty()) && !self.closing {
             self.interrupt(None)?;

@@ -76,6 +76,10 @@ A chat decides with `sub_agents` in `open_session` what happens with sub-agents.
   Codex `agents.max_concurrent_threads_per_session`.
 - Over a limit, the whole session tree is stopped. Each interrupted turn fails
   with `agent_limit`; with no turn open a `notice` with that reason is sent.
+- A limit broken when a turn of the CLI's own joins the tree of an earlier turn
+  is reported during an interrupt or close too.
+- After more than 1,024 executions of one chat moved to a later turn, a late
+  event of an ended one can name its first turn.
 - A session keeps places for the ends of 32 executions and 8 trees.
 - `agents_finished` (`turn_id`, `complete`) follows the `turn_finished` of a
   turn that had agents, once every execution of it has ended.
