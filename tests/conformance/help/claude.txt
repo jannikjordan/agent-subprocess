@@ -53,4 +53,5 @@ Options:
       --restricted is mentioned in a wrapped description
   --effort <level>
       --restricted is mentioned in a wrapped description
+  --autocompact <auto|tokens>
   --json-schema <schema>

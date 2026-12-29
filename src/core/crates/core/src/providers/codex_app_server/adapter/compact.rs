@@ -62,12 +62,13 @@ impl<'a> Connection<'a> {
     /// A notification of the thread while the compaction has no turn yet. A
     /// late one of a known turn says nothing.
     pub(super) async fn adopt(&mut self, turn: &mut Turn, method: &str, params: &Value) -> Result<()> {
-        let Some(id) = named_turn(params).filter(|id| !self.known.contains(id)) else {
+        let (Some(id), Some(requested)) = (named_turn(params), &mut turn.requested) else {
             return Ok(());
         };
-        let Some(requested) = &mut turn.requested else {
+        // Its start makes the candidate known too.
+        if requested.candidate.as_deref() != Some(id) && self.known.contains(id) {
             return Ok(());
-        };
+        }
         match method {
             "turn/started" => {
                 if requested.candidate.get_or_insert_with(|| id.to_owned()) != id {

@@ -51,11 +51,21 @@ impl<'a> Connection<'a> {
         }
     }
 
+    /// The commands the latest lists advertise. A list that waits for the
+    /// attestation can already withdraw one, never add one.
+    pub(super) fn advertised(&self) -> codec::Builtins {
+        match &self.pending_commands {
+            Some((_, pending)) => self.builtins.and(*pending),
+            None => self.builtins,
+        }
+    }
+
     /// Tell the driver whether `compact` is available, when that changes.
     pub(super) async fn report_commands(&mut self) -> Result<()> {
-        if self.app.is_none() && self.compact_reported != Some(self.builtins.compact) {
-            self.compact_reported = Some(self.builtins.compact);
-            self.events.send(ProviderEvent::CompactCommand(self.builtins.compact)).await?;
+        let compact = self.advertised().compact;
+        if self.app.is_none() && self.compact_reported != Some(compact) {
+            self.compact_reported = Some(compact);
+            self.events.send(ProviderEvent::CompactCommand(compact)).await?;
         }
         Ok(())
     }

@@ -308,6 +308,8 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     sub_agents: SubAgents | Literal[False] | None = None
     """None leaves sub-agents to the CLI, False switches them off, SubAgents shows them."""
     model_literal: bool = False
+    context_window: int | None = None
+    """The context window, in tokens, the CLI works with. None leaves it to the CLI."""
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -315,7 +317,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     def __setstate__(self, state: list[object]) -> None:
         # Releases up to 0.18.0 sent a bare Codex ID as written.
         _restore_slots(self, state)
-        if len(state) < len(fields(self)):
+        if len(state) <= [member.name for member in fields(self)].index("model_literal"):
             object.__setattr__(self, "model_literal", True)
 
 

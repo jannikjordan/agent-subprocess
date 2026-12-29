@@ -80,8 +80,9 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn dispatch_prompt(&mut self) -> Result<()> {
+        let advertised = self.advertised();
         let prompt = self.prompt.as_mut().expect("checked prompt");
-        if prompt.input.withdrawn(self.builtins) {
+        if prompt.input.withdrawn(advertised) {
             // A commands-changed report can withdraw a command while it is queued.
             let started = prompt
                 .write
@@ -155,7 +156,7 @@ impl<'a> Connection<'a> {
             ..
         } = self.prompt.take().expect("ready prompt");
         if !written {
-            if input.withdrawn(self.builtins) {
+            if input.withdrawn(self.advertised()) {
                 self.withdrawn(&input).await?;
             }
             return Ok(());
