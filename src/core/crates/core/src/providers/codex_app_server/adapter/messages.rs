@@ -4,7 +4,12 @@ use super::*;
 use crate::providers::{session_events, turn_failed};
 
 impl<'a> Connection<'a> {
-    pub(super) async fn handle(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
+    pub(super) async fn handle(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
+        self.handle_message(message, turn).await?;
+        self.report_context().await
+    }
+
+    async fn handle_message(&mut self, message: Message, mut turn: Option<&mut Turn>) -> Result<()> {
         if !self.drifted()
             && let Err(error) = self.observe_settings(&message)
         {

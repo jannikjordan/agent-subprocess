@@ -100,6 +100,32 @@ After a background agent or shell command ended, Claude can write a new answer w
 - Your own turn may run at the same time, and its events come in between.
 - When the CLI does not say whose answer it is, you see it as a turn of its own. If it never says, your turn fails with reason `answer_unassigned`: the text is on the screen but not marked as the answer.
 
+### Context use and compaction
+
+A chat reports how full it is and when the CLI compacts it. Nothing has to be set.
+
+`ContextUpdate` carries `used_tokens` and `window_tokens`. A number the CLI did not report is `None`, and an unchanged reading is not repeated. It belongs to no turn (`turn_id` is `None`).
+
+| Provider | When it arrives |
+| --- | --- |
+| Codex | During a turn, on each change. After a resume, from the replayed usage |
+| Claude | After a turn, often after `TurnFinished`. Nothing before the first turn |
+
+- `TurnFinished` never waits for a reading.
+- Claude: if the CLI answers the request with an error, this process is not asked again.
+- After `/clear`, the next reading follows the turn after it.
+
+`CompactionUpdate` has `status`, `trigger` and `message`.
+
+- `status` is `started`, `completed`, `failed` or `interrupted`. Every `started` has exactly one end, before the turn's `TurnFinished`.
+- `trigger` is `requested`, `automatic` or `None`. When you send a text that starts with `/` to Claude, `started` has `None` and the end names it.
+- `message` is the CLI's own sentence for a failure, at most 4096 bytes. It can quote your content, so keep it out of logs.
+- A `failed` end does not end the chat. A turn you interrupt can still report `failed` first, when the compaction had already failed.
+- Codex: your message is kept even when a compaction before the turn fails or is interrupted. Do not send it again.
+- A sub-agent's own compaction is not shown.
+
+`feature_status(operation="interactive", selected=("context_usage",))` on a `ProviderInfo` says whether a chat reports both. Runs and image runs do not, and an image run still fails on a compaction.
+
 ### Command receipts
 
 - Each command returns a `CommandResult`, also present in the event stream.

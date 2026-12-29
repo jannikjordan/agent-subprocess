@@ -1279,6 +1279,7 @@
         "agent_approvals",
         "provider_turns",
         "sub_agents",
+        "chat_context",
         "app_tools_multi_server",
         "app_tools_system_prompt",
         "output_schema",

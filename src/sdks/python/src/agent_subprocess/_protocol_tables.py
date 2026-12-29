@@ -79,6 +79,8 @@ SDK_NOTICE_REASONS = frozenset({"stream_truncated"})
 COMMAND_OUTCOMES = frozenset({"accepted", "rejected"})
 TURN_OUTCOMES = frozenset({"completed", "failed", "interrupted", "plan_accepted"})
 AGENT_STATES = frozenset({"completed", "failed", "running", "stopped"})
+COMPACTION_STATUSES = frozenset({"completed", "failed", "interrupted", "started"})
+COMPACTION_TRIGGERS = frozenset({"automatic", "requested"})
 PROTECTED_KINDS = frozenset({"agent_update", "agents_finished", "command_result", "compaction",
     "session", "turn_finished"})
 KEPT_KINDS = frozenset({"compaction", "session"})

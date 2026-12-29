@@ -132,15 +132,7 @@ impl<'a> Session<'a> {
                     return Err(event_backlog());
                 }
             }
-            ProviderEvent::SessionEvent(kind, _) if is_review_event(kind) => {}
-            ProviderEvent::SessionEvent("title", data) => {
-                self.emit("title", None, data, SessionCapacity::TitleUpdate);
-            }
-            ProviderEvent::SessionEvent(kind, data) => {
-                if !self.emit(kind, None, data, SessionCapacity::Event) && self.turn.is_some() {
-                    self.fail_turn_for_backlog()?;
-                }
-            }
+            ProviderEvent::SessionEvent(kind, data) => self.session_wide(kind, data)?,
             ProviderEvent::TitleResult(outcome) => {
                 if let Some((command, _)) = self.pending_title.take() {
                     match outcome {
@@ -213,6 +205,19 @@ impl<'a> Session<'a> {
                 return Err(error);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// An event of the session that belongs to no turn.
+    fn session_wide(&mut self, kind: &'static str, data: Value) -> Result<()> {
+        if kind == "title" {
+            self.emit(kind, None, data, SessionCapacity::TitleUpdate);
+        } else if !is_review_event(kind)
+            && !self.emit(kind, None, data, SessionCapacity::Event)
+            && self.turn.is_some()
+        {
+            self.fail_turn_for_backlog()?;
         }
         Ok(())
     }

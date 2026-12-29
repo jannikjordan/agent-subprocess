@@ -18,7 +18,7 @@ pub(super) struct ContextUsage {
     refused: bool,
     /// The session was reset in this turn, and the CLI names no window yet.
     reset: bool,
-    pub(super) closing: bool,
+    closing: bool,
     readings: Readings,
 }
 
@@ -71,6 +71,12 @@ impl ContextUsage {
             answered.request = Some(self.request());
         }
         Some(answered)
+    }
+
+    /// No request is sent while the chat closes; true, as the loop's flag.
+    pub(super) fn close(&mut self) -> bool {
+        self.closing = true;
+        true
     }
 
     /// The CLI goes on in a new session.

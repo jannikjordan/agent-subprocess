@@ -553,6 +553,22 @@ internal static class AgentStates
     public static readonly IReadOnlyList<string> All = [Running, Completed, Failed, Stopped];
 }
 
+internal static class CompactionStatuses
+{
+    public const string Started = "started";
+    public const string Completed = "completed";
+    public const string Failed = "failed";
+    public const string Interrupted = "interrupted";
+    public static readonly IReadOnlyList<string> All = [Started, Completed, Failed, Interrupted];
+}
+
+internal static class CompactionTriggers
+{
+    public const string Requested = "requested";
+    public const string Automatic = "automatic";
+    public static readonly IReadOnlyList<string> All = [Requested, Automatic];
+}
+
 internal static class Limits
 {
     public const long MaxOutboundFrameBytes = 8388608;

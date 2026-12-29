@@ -86,6 +86,8 @@ ENUMS = (
     ("COMMAND_OUTCOMES", "session-event", "/$defs/command_result/properties/outcome"),
     ("TURN_OUTCOMES", "session-event", "/$defs/turn_finished/properties/outcome"),
     ("AGENT_STATES", "session-event", "/$defs/agent_update/properties/state"),
+    ("COMPACTION_STATUSES", "session-event", "/$defs/compaction/properties/status"),
+    ("COMPACTION_TRIGGERS", "session-event", "/$defs/compaction/properties/trigger/oneOf/1"),
 )
 
 
@@ -150,8 +152,7 @@ def tables() -> dict:
     result["RUN_ONLY_ERROR_CODES"].extend(result["CONFIGURED_RUN_ONLY_ERROR_CODES"])
     session_event = load("session-event")
     result["DROPPABLE"] = [(rule["kind"], rule.get("status")) for rule in session_event["x-droppable"]]
-    result["PROTECTED_KINDS"] = session_event["x-protected"]
-    result["KEPT_KINDS"] = session_event["x-kept"]
+    result["PROTECTED_KINDS"], result["KEPT_KINDS"] = session_event["x-protected"], session_event["x-kept"]
     approval_rules = session_event["$defs"]["approval"]["allOf"]
     result["APPROVAL_DECISIONS"] = {
         rule["if"]["properties"]["kind"]["const"]: values(decisions["items"])

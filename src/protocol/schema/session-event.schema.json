@@ -259,7 +259,7 @@
       "required": ["status", "trigger", "message"],
       "properties": {
         "status": {"enum": ["started", "completed", "failed", "interrupted"]},
-        "trigger": {"enum": ["requested", "automatic", null]},
+        "trigger": {"oneOf": [{"type": "null"}, {"type": "string", "enum": ["requested", "automatic"]}]},
         "message": {"$ref": "common.schema.json#/$defs/optional_string"}
       }
     },

@@ -11,7 +11,11 @@ impl<'a> Connection<'a> {
         close_by: &std::sync::OnceLock<Instant>,
         diagnostic: Option<&process::CloseDiagnostic>,
     ) -> Result<Next> {
-        let next = self.serve(controls, store, close_by, diagnostic).await;
+        // Startup calls can have read the replay of a resumed thread.
+        let next = match self.report_context().await {
+            Ok(()) => self.serve(controls, store, close_by, diagnostic).await,
+            Err(error) => Err(error),
+        };
         // The one way an error leaves the session loop.
         if next.is_err() {
             self.abandon().await;
@@ -33,8 +37,6 @@ impl<'a> Connection<'a> {
         let mut approval_changes = self.events.approval_changes();
         #[cfg(debug_assertions)]
         let writer_gate = crate::base::hooks::exit_gate_directory("codex-approval-write");
-        // Startup calls can have read the replay of a resumed thread.
-        self.report_context().await?;
         loop {
             if closing {
                 if self.events.close_input(|| {}).await? {
@@ -205,7 +207,6 @@ impl<'a> Connection<'a> {
                     self.handle(incoming?, turn.as_mut().or(ended.as_mut())).await?;
                 },
             }
-            self.report_context().await?;
             if let Some(active) = turn.as_mut() {
                 active.interrupt |= self.drifted();
                 if active.interrupt

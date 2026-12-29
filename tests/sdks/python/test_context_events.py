@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import test_native_sessions as sessions
 from _binaries import needs_debug_core
+from _scenarios import observations
 from agent_subprocess import CompactionUpdate, ContextUpdate, SessionFinished, TurnFinished
 from agent_subprocess._transport import handshake as _handshake
 from test_native_sessions import (
@@ -119,6 +120,12 @@ class ContextCase(sessions.NativeSessionCase):
 
 
 class ClaudeContextTest(ContextCase):
+    def requests(self):
+        """The IDs of the context requests the CLI received, asked for or not."""
+        received = (entry.get("received", {}) for entry in observations(self.root, "claude"))
+        return [frame["request_id"] for frame in received
+                if frame.get("request", {}).get("subtype") == "get_context_usage"]
+
     def script(self, *steps):
         return claude_scenario(self.workspace, "manual", claude_input("First", "default"),
                                native("claude.system_init"), *steps)
@@ -218,6 +225,18 @@ class ClaudeContextTest(ContextCase):
         self.assertEqual(end, ("interrupted" if outcome == "interrupted" else "failed", "automatic"))
 
     @needs_debug_core
+    async def test_a_turn_claude_starts_by_itself_settles_its_own_compaction(self):
+        origin = {"kind": "task-notification", "producer": "session-task", "runId": "run-1"}
+        script = self.script(answered(1), native("claude.system_init"), compacting(), verdict("success"),
+                             answered(2, origin=origin))
+        seen = await self.chat("claude", script, [("First", 2, 0)])
+        self.assertEqual(shown(seen), [("turn", "completed"), ("started", "automatic"),
+                                       ("completed", "automatic"), ("turn", "completed")])
+        own = [e for e in seen if isinstance(e, (CompactionUpdate, TurnFinished))]
+        self.assertEqual(len({e.turn_id for e in own[1:]}), 1)
+        self.assertNotEqual(own[0].turn_id, own[1].turn_id)
+
+    @needs_debug_core
     async def test_an_error_reply_ends_the_asking(self):
         script = self.script(
             answered(1), asked(1),
@@ -227,6 +246,7 @@ class ClaudeContextTest(ContextCase):
         )
         seen = await self.chat("claude", script, [("First", 1, 0), ("Second", 1, 0), ("Third", 1, 0)])
         self.assertEqual(shown(seen), [("turn", "completed")] * 3)
+        self.assertEqual(self.requests(), ["context-1"])
 
     @needs_debug_core
     async def test_a_late_reply_and_two_turns_never_mix_readings(self):
@@ -239,6 +259,7 @@ class ClaudeContextTest(ContextCase):
         seen = await self.chat("claude", script, [("First", 1, 0), ("Second", 1, 2), ("Third", 1, 0)])
         self.assertEqual(shown(seen), [("turn", "completed"), ("turn", "completed"), ("context", 10, 200000),
                                        ("context", 20, 200000), ("turn", "completed")])
+        self.assertEqual(self.requests(), ["context-1", "context-2", "context-3"])
 
     @needs_debug_core
     async def test_an_sdk_without_the_consent_sees_nothing_new(self):
@@ -247,6 +268,7 @@ class ClaudeContextTest(ContextCase):
         with patch.object(_handshake, "CHAT_CONTEXT_FEATURE", "absent"):
             seen = await self.chat("claude", script, [("First", 1, 0), ("Second", 1, 0)])
         self.assertEqual(shown(seen), [("turn", "completed")] * 2)
+        self.assertEqual(self.requests(), [])
 
 
 class CodexContextTest(ContextCase):
