@@ -8,7 +8,8 @@ from .._codec.errors import WireError
 from .._codec.inbound import InboundFrames
 from .._codec.outbound import MAX_OUTBOUND_FRAME_BYTES
 from .._codec.results import Hello
-from .._codec.session import AGENT_APPROVALS_FEATURE, PROVIDER_TURNS_FEATURE, SessionFrames, SessionOpenEncodings
+from .._codec.session import (AGENT_APPROVALS_FEATURE, CHAT_CONTEXT_FEATURE, PROVIDER_TURNS_FEATURE, SessionFrames,
+                              SessionOpenEncodings)
 from .._install import WINDOWS_INSTALL, InstallOperation
 from .._models import RunError
 from .._operations.requests import InventoryOperation, RequestFrame, RunOperation, SessionOperation
@@ -147,9 +148,12 @@ class Handshake:
             assert isinstance(self._request, SessionOpenEncodings)
             enabled = "interactive_event_credit" in hello.features
             selected = self._request.credited if enabled else self._request.legacy
-            for consent in (AGENT_APPROVALS_FEATURE, PROVIDER_TURNS_FEATURE):
-                if consent in hello.features:
-                    selected = selected[:-2] + f',"{consent}":true}}\n'.encode()
+            # Each feature and the request member that accepts it.
+            for feature, member in ((AGENT_APPROVALS_FEATURE, "agent_approvals"),
+                                    (PROVIDER_TURNS_FEATURE, "provider_turns"),
+                                    (CHAT_CONTEXT_FEATURE, "context_events")):
+                if feature in hello.features:
+                    selected = selected[:-2] + f',"{member}":true}}\n'.encode()
             if len(selected) > MAX_OUTBOUND_FRAME_BYTES:
                 self.session_failed(WireError("invalid_request", "The session request is too large."))
                 return

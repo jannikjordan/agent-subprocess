@@ -4,7 +4,7 @@ from collections import deque
 from typing import Any
 
 from ._models import Provider
-from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, PROTECTED_KINDS, SESSION_QUEUE_FRAMES,
+from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, KEPT_KINDS, PROTECTED_KINDS, SESSION_QUEUE_FRAMES,
                                EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES, RECEIPT_FRAMES, RECEIPT_BYTES)
 from ._codec.errors import WireError, _bad_frame
 
@@ -113,11 +113,11 @@ class SessionQueue:
             return True
         if self._offer_overflow(event, wire_bytes):
             return True
-        if closing and kind == "session" and self._make_room(wire_bytes):
+        if closing and kind in KEPT_KINDS and self._make_room(wire_bytes):
             self._append(event, wire_bytes)
             return True
-        # An identity report is never discarded: it arrives, or the delivery fails.
-        if kind != "session" and (self._close_ack or (closing and kind not in PROTECTED_KINDS)):
+        # Kept kinds are never discarded: they arrive, or the delivery fails.
+        if kind not in KEPT_KINDS and (self._close_ack or (closing and kind not in PROTECTED_KINDS)):
             self._sdk_discarded += 1
             if _ends(event):
                 self._truncated.discard(_stream(event))
@@ -306,7 +306,7 @@ class CreditedSessionQueue(SessionQueue):
                         self._used -= size
                         self._sdk_discarded += 1
                         continue
-                if kind != "session" and (self._close_ack or (self._closing and kind not in PROTECTED_KINDS)):
+                if kind not in KEPT_KINDS and (self._close_ack or (self._closing and kind not in PROTECTED_KINDS)):
                     self._sdk_discarded += 1
                     if _ends(event):
                         self._truncated.discard(_stream(event))

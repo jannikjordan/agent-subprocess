@@ -65,6 +65,8 @@ from ._session_events import (
     TurnFinished,
     AgentUpdate,
     AgentsFinished,
+    CompactionUpdate,
+    ContextUpdate,
     TurnStarted,
     UsageUpdate,
 )
@@ -138,6 +140,8 @@ __all__ = [
     "TurnFinished",
     "AgentUpdate",
     "AgentsFinished",
+    "CompactionUpdate",
+    "ContextUpdate",
     "TurnStarted",
     "UsageUpdate",
 ]
