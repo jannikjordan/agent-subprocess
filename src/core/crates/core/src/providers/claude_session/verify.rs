@@ -48,7 +48,7 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn publish_inventory(&mut self, frame: &Value) -> Result<()> {
-        self.listed.observe(frame);
+        self.compact_proof.observe_init(frame);
         self.report_commands().await?;
         if self.settings.configured.is_some()
             && let Some(inventory) = crate::rules::tool_inventory::ToolInventory::from_init(frame)
@@ -171,10 +171,8 @@ impl<'a> Connection<'a> {
         }
         let first = !self.attested;
         let cleared = self.cleared.settled();
-        if let Some((id, builtins)) = self.pending_commands.take() {
-            let ours = id.is_some() && id == self.native_id;
-            self.builtins = self.builtins.and(if ours { builtins } else { Default::default() });
-            self.report_commands().await?;
+        if let Some((id, builtin)) = self.pending_commands.take() {
+            self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
         }
         self.attested = true;
         // The new identity is published before anything of its session.

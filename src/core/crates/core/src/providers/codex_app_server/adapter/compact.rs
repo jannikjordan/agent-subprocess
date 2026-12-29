@@ -32,6 +32,14 @@ pub(super) struct KnownTurns {
 }
 
 impl KnownTurns {
+    /// Remember the turn a notification starts or ends; other records can
+    /// arrive ahead of their turn.
+    pub(super) fn observe(&mut self, method: &str, id: &str) {
+        if matches!(method, "turn/started" | "turn/completed") {
+            self.remember(id);
+        }
+    }
+
     pub(super) fn remember(&mut self, id: &str) {
         if id.len() <= TURN_ID_BYTES && !self.contains(id) {
             if self.ids.len() == KNOWN_TURNS {
@@ -42,7 +50,7 @@ impl KnownTurns {
         }
     }
 
-    fn contains(&self, id: &str) -> bool {
+    pub(super) fn contains(&self, id: &str) -> bool {
         self.ids.iter().any(|known| known == id)
     }
 
@@ -53,6 +61,11 @@ impl KnownTurns {
 }
 
 impl Requested {
+    /// Whether the completed turn did compact, without reporting an error.
+    pub(super) fn done(&self, params: &Value) -> bool {
+        self.compacted && params["turn"]["error"].is_null()
+    }
+
     /// A turn started after the request.
     pub(super) fn seen(&self) -> bool {
         self.candidate.is_some()

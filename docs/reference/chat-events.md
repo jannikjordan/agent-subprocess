@@ -147,7 +147,7 @@ if receipt.outcome == "accepted":
 - `interrupt()` ends it as `interrupted`.
 - After a failed or interrupted compaction the chat stays usable. Codex keeps your messages, so do not send them again.
 - Claude needs its own `/compact` command. If your settings, a skill or a plugin take that name, it is rejected with `unsupported_operation`, as in a chat with app tools.
-- After `/clear`, Claude has to list `/compact` again before you can use it.
+- After `/clear`, the new session has to list `/compact` again. Claude names a command's origin only when the chat starts, so a project command named `compact` that you add later is not refused: its turn ends `failed`.
 - Check `feature_status(operation="interactive", selected=("compact",))`.
 
 ### Context window

@@ -14,13 +14,6 @@ impl<'a> Connection<'a> {
         controls: &mut mpsc::Receiver<Control>,
         store: &Store,
     ) -> Result<(Option<Turn>, bool)> {
-        if text.is_none()
-            && let Some(refusal) = self.known.refusal()
-        {
-            self.events.send(ProviderEvent::TurnFailure(id, refusal)).await?;
-            self.events.send(ProviderEvent::Finished(id, "failed")).await?;
-            return Ok((None, false));
-        }
         let home = self.home.clone();
         let deadline = Instant::now() + CONTROL_TIMEOUT;
         let checked = Self::verify_store(&home, store, hook_label!("store-send"), deadline);
@@ -65,7 +58,17 @@ impl<'a> Connection<'a> {
             }
             self.sweep(None).await?;
         };
-        let turn = if send { Some(self.request_turn(id, text)?) } else { None };
+        // Asked at dispatch: the history can run out while the store is checked.
+        let forgotten = self.known.refusal().filter(|_| send && text.is_none());
+        let turn = match forgotten {
+            Some(refusal) => {
+                self.events.send(ProviderEvent::TurnFailure(id, refusal)).await?;
+                self.events.send(ProviderEvent::Finished(id, "failed")).await?;
+                None
+            }
+            None if send => Some(self.request_turn(id, text)?),
+            None => None,
+        };
         if let Some(title) = title.filter(|_| !closing && !self.drifted()) {
             self.rename(title)?;
         }

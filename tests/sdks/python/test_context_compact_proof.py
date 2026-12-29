@@ -17,7 +17,7 @@ from test_context_events import answered, asked, boundary, codex_item, compactin
 from test_core_check import _HELLO
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, claude_input, codex_completed, codex_config, codex_notification, codex_open,
-    codex_opened, codex_preflight, codex_scenario, native,
+    codex_opened, codex_preflight, codex_scenario, codex_turn, native,
 )
 
 OTHER_SESSION = "00000000-0000-4000-8000-00000000beef"
@@ -81,29 +81,131 @@ class ClaudeProofTest(CompactCase):
             with self.subTest(name):
                 await self.refused_after_a_turn(**init)
 
+    def cleared(self, init, *after, commands=(BUILTIN,)):
+        """A chat that runs `/clear`; `init` names what the new session lists."""
+        script = claude_chat(
+            self.workspace, claude_input("/clear"),
+            {"send": {"type": "conversation_reset", "trigger": "clear", "session_id": CLAUDE_ID,
+                      "new_conversation_id": NEW_ID, "uuid": NEW_ID, "user_message_uuid": {"$var": "prompt"}}},
+            native("claude.system_init", session_id=NEW_ID, **init),
+            answered(1, session_id=NEW_ID, num_turns=0, user_message_uuid={"$var": "prompt"}), *after,
+            commands=commands,
+        )
+        script["session"]["script"][2]["capture"] = {"prompt": "/uuid"}
+        return script
+
     @needs_debug_core
-    async def test_a_new_session_has_to_list_the_command_again(self):
-        for listed in ([], ["compact"]):
-            after = [command(NEW_ID), compacting(), verdict("success", session_id=NEW_ID),
-                     answered(3, session_id=NEW_ID), asked(1)] if listed else [asked(1)]
-            script = claude_chat(
-                self.workspace, claude_input("/clear"),
-                {"send": {"type": "conversation_reset", "trigger": "clear", "session_id": CLAUDE_ID,
-                          "new_conversation_id": NEW_ID, "uuid": NEW_ID, "user_message_uuid": {"$var": "prompt"}}},
-                native("claude.system_init", session_id=NEW_ID, slash_commands=listed),
-                answered(1, session_id=NEW_ID, num_turns=0, user_message_uuid={"$var": "prompt"}),
-                *after,
-            )
-            script["session"]["script"][2]["capture"] = {"prompt": "/uuid"}
+    async def test_after_clear_the_new_session_has_to_offer_the_command(self):
+        after = [command(NEW_ID), compacting(), verdict("success", session_id=NEW_ID),
+                 answered(3, session_id=NEW_ID), asked(1)]
+        custom = [{"name": "compact", "source": "project"}]
+        cases = {
+            "offers it": ({}, [BUILTIN], True),
+            "does not list it": ({"slash_commands": ["rename"]}, [BUILTIN], False),
+            "a skill takes it": ({"skills": ["compact"]}, [BUILTIN], False),
+            "the process never had its own": ({}, custom, False),
+        }
+        for name, (init, commands, offered) in cases.items():
+            script = self.cleared(init, *(after if offered else [asked(1)]), commands=commands)
 
             async def use(session, events):
                 await self.one(session, events, session.send("/clear"))
-                if not listed:
+                if not offered:
                     return await self.refused(session, "unsupported_operation", UNADVERTISED)
-                await self.one(session, events)
+                self.assertEqual(self.finish(await self.one(session, events)).outcome, "completed")
 
-            with self.subTest(listed=listed):
+            with self.subTest(name):
                 await self.session("claude", script, use)
+
+    @needs_debug_core
+    async def test_a_later_inventory_replaces_an_earlier_one_and_rename_stays(self):
+        script = self.cleared(
+            {"slash_commands": []}, claude_input("Next", NEW_ID), native("claude.system_init", session_id=NEW_ID),
+            answered(2, session_id=NEW_ID), asked(1), command(NEW_ID), compacting(),
+            verdict("success", session_id=NEW_ID), answered(3, session_id=NEW_ID), asked(2),
+            commands=(BUILTIN, {"name": "rename", "builtin": True}),
+        )
+
+        async def use(session, events):
+            await self.one(session, events, session.send("/clear"))
+            await self.refused(session, "unsupported_operation", UNADVERTISED)
+            title = await session.set_title(" padded ")
+            self.assertEqual(title.error.code, "invalid_request", "rename is still offered")
+            await self.one(session, events, session.send("Next"))
+            self.assertEqual(self.finish(await self.one(session, events)).outcome, "completed")
+
+        await self.session("claude", script, use)
+
+    @needs_debug_core
+    async def test_a_list_that_names_another_origin_ends_the_proof_for_the_process(self):
+        def changed(commands):
+            return {"send": {"type": "system", "subtype": "commands_changed", "session_id": CLAUDE_ID,
+                             "commands": commands}}
+
+        script = claude_chat(
+            self.workspace, claude_input("First"), native("claude.system_init"),
+            changed([{"name": "compact", "source": "project"}]), changed([BUILTIN]), answered(1), asked(1),
+        )
+
+        async def use(session, events):
+            await self.one(session, events, session.send("First"))
+            await self.refused(session, "unsupported_operation", UNADVERTISED)
+
+        await self.session("claude", script, use)
+
+    @needs_debug_core
+    async def test_a_name_without_a_verdict_is_never_a_success(self):
+        # A project command added while the chat runs looks like the built-in.
+        said = native("claude.assistant", message={"content": [{"type": "text", "text": "The project's text."}]})
+        script = claude_chat(self.workspace, command(), native("claude.system_init"), said, answered(1), asked(1))
+        seen = await self.session("claude", script, lambda session, events: self.one(session, events))
+        self.assertEqual(self.finish(seen).outcome, "failed")
+
+    async def second_compaction(self, first, late):
+        """Two `compact()` calls; what the second one hears before its result."""
+        script = claude_chat(
+            self.workspace, claude_input("First"), native("claude.system_init"), answered(1), asked(1),
+            command(CLAUDE_ID), compacting(), *first, answered(2),
+            command(CLAUDE_ID), *late, answered(3),
+        )
+
+        async def use(session, events):
+            await self.one(session, events, session.send("First"))
+            return [self.finish(await self.one(session, events)).outcome for _ in range(2)]
+
+        return await self.session("claude", script, use)
+
+    @needs_debug_core
+    async def test_an_earlier_verdict_never_completes_the_next_compaction(self):
+        cases = {
+            "owed": ([], [verdict("success", 7)], ["failed", "failed"]),
+            "owed, then its own": ([], [verdict("success", 7), compacting(8), verdict("success", 9)],
+                                   ["failed", "completed"]),
+            "repeated": ([verdict("success")], [verdict("success")], ["completed", "failed"]),
+        }
+        for name, (first, late, outcomes) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(await self.second_compaction(first, late), outcomes)
+
+    @needs_debug_core
+    async def test_nothing_is_shown_before_claude_names_the_session(self):
+        script = claude_chat(
+            self.workspace, command(), record("status", 8, status="compacting", session_id=OTHER_SESSION),
+            verdict("failed", 9, session_id=OTHER_SESSION), compacting(), verdict("success"), native("claude.system_init"), boundary("manual"), answered(1),
+            asked(1),
+        )
+        seen = await self.session("claude", script, lambda session, events: self.one(session, events))
+        self.assertEqual(shown(seen), [("started", "requested"), ("completed", "requested"),
+                                       ("turn", "completed")])
+
+    @needs_debug_core
+    async def test_the_compaction_ends_as_its_turn_does(self):
+        script = claude_chat(
+            self.workspace, command(), native("claude.system_init"), compacting(), verdict("success"),
+            boundary("manual"), answered(1, subtype="error_during_execution", is_error=True), asked(1),
+        )
+        seen = await self.session("claude", script, lambda session, events: self.one(session, events))
+        self.assertEqual(shown(seen), [("started", "requested"), ("failed", "requested"), ("turn", "failed")])
 
     @needs_debug_core
     async def test_the_users_own_window_variable_reaches_claude_beside_the_flag(self):
@@ -148,16 +250,54 @@ class CodexProofTest(CompactCase):
                 await self.chat_fails(*frames)
 
     @needs_debug_core
-    async def test_only_the_end_of_the_started_item_is_a_success(self):
-        script = codex_compaction_script(self, *compaction(
-            7, COMPACT_TURN, codex_item("completed", COMPACT_TURN, item="another"),
-            codex_completed(turn_id=COMPACT_TURN)))
+    async def test_one_decision_makes_the_event_and_the_outcome(self):
+        unnamed = {"type": "contextCompaction", "id": None}
+        error = {"message": "No.", "codexErrorInfo": None, "additionalDetails": None}
+        done = codex_completed(turn_id=COMPACT_TURN)
+        broken = native("codex.turn_completed", params={
+            "turn": {"$template": "codex.turn", "id": COMPACT_TURN, "status": "completed", "error": error}})
+        cases = {
+            "another item": [codex_item("started", COMPACT_TURN),
+                             codex_item("completed", COMPACT_TURN, item="another"), done],
+            "items without an ID": [
+                *(codex_notification(f"item/{phase}", turnId=COMPACT_TURN, item=unnamed)
+                  for phase in ("started", "completed")), done],
+            "an error beside completed": [codex_item("started", COMPACT_TURN),
+                                          codex_item("completed", COMPACT_TURN), broken],
+        }
+        for name, tail in cases.items():
+            script = codex_compaction_script(self, requested(7), reply(7), started(), *tail)
+            with self.subTest(name):
+                seen = await self.session("codex", script, lambda session, events: self.one(session, events))
+                self.assertEqual(shown(seen), [("started", "requested"), ("failed", "requested"),
+                                               ("turn", "failed")])
+
+    @needs_debug_core
+    async def test_a_turn_replayed_at_start_stays_known(self):
+        old = [started(OTHER_TURN), codex_completed(turn_id=OTHER_TURN)]
+        script = codex_compaction_script(
+            self, requested(8), reply(8), codex_item("completed", OTHER_TURN), *compaction(8)[2:],
+            resume=True, replay=old,
+        )
+        seen = await self.session("codex", script, lambda session, events: self.one(session, events),
+                                  resume_session_id=CODEX_ID)
+        self.assertEqual(self.finish(seen).outcome, "completed")
+
+    @needs_debug_core
+    async def test_a_late_record_of_a_known_turn_beside_a_refusal_changes_nothing(self):
+        script = codex_compaction_script(
+            self, *codex_turn(7, "First"), codex_completed(), requested(8), codex_item("started"),
+            {"send": {"id": 8, "error": {"code": -32601, "message": "Method not found"}}},
+            *codex_turn(9, "Next", OTHER_TURN), codex_completed(turn_id=OTHER_TURN),
+        )
 
         async def use(session, events):
-            return await self.one(session, events)
+            await self.one(session, events, session.send("First"))
+            refused = self.finish(await self.one(session, events))
+            self.assertEqual((refused.outcome, refused.error.code), ("failed", "unsupported_operation"))
+            await self.one(session, events, session.send("Next"))
 
-        seen = await self.session("codex", script, use)
-        self.assertEqual(shown(seen), [("started", "requested"), ("failed", "requested"), ("turn", "failed")])
+        await self.session("codex", script, use)
 
     @needs_debug_core
     async def test_a_usage_report_ahead_of_the_turn_does_not_hide_it(self):

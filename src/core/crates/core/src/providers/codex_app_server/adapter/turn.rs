@@ -1,6 +1,7 @@
 //! The state of one turn and its outcome.
 
 use super::*;
+use compact::KnownTurns;
 
 #[derive(Default)]
 pub(super) struct Turn {
@@ -88,7 +89,7 @@ impl Turn {
         self.outcome.is_some()
     }
 
-    pub(super) fn receive(&mut self, message: Message) -> Result<()> {
+    pub(super) fn receive(&mut self, message: Message, known: &KnownTurns) -> Result<()> {
         match message {
             // A compaction is acknowledged without its turn, which keeps the limit.
             Message::Response { id, result } if self.requested.is_some() && self.start.as_ref() == Some(&id) => {
@@ -104,9 +105,12 @@ impl Turn {
                     && compact::unknown_method(&error).is_some() =>
             {
                 // A refusal beside a started turn leaves that turn unexplained. Its
-                // start may still wait for this reply.
+                // start may still wait for this reply; a late record of a known
+                // turn says nothing.
                 let waiting = self.early.iter().any(|early| {
-                    matches!(early, Message::Notification { method, .. } if method == "turn/started" || method == "item/started")
+                    matches!(early, Message::Notification { method, params: Some(params) }
+                        if (method == "turn/started" || method == "item/started")
+                            && compact::named_turn(params).is_none_or(|id| !known.contains(id)))
                 });
                 if waiting || self.requested.as_ref().is_some_and(compact::Requested::seen) {
                     return Err(compact::unowned());

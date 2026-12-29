@@ -51,6 +51,15 @@ impl End {
         }
     }
 
+    /// The end of the compaction `compact()` asked for: what its turn's end says.
+    pub(crate) fn of_outcome(outcome: &str) -> Self {
+        match outcome {
+            "completed" => Self::Completed,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Failed,
+        }
+    }
+
     /// The end of a compaction without a verdict, by how its turn ended. A
     /// turn that succeeded proves no success of the compaction.
     pub(crate) fn of_turn(interrupted: bool) -> Self {
@@ -132,8 +141,15 @@ impl Compaction {
 
     /// The end of an item. Another one than the open one ends nothing.
     pub(crate) fn end_item(&mut self, item: Option<&str>) -> Option<Value> {
-        self.open.as_ref().filter(|open| open.item.as_deref() == item)?;
+        if !self.runs(item) {
+            return None;
+        }
         self.end(End::Completed, None)
+    }
+
+    /// Whether `item` is the one that started. An item without an ID is none.
+    pub(crate) fn runs(&self, item: Option<&str>) -> bool {
+        item.is_some() && self.open.as_ref().is_some_and(|open| open.item.as_deref() == item)
     }
 
     /// The CLI reports success, and a record still follows.

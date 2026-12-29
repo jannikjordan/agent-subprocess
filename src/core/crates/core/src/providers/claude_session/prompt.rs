@@ -21,11 +21,11 @@ impl Input {
     }
 
     /// Whether the CLI no longer advertises the command this one sends.
-    fn withdrawn(&self, builtins: codec::Builtins) -> bool {
+    fn withdrawn(&self, compact: bool, rename: bool) -> bool {
         match self {
             Self::Turn(..) => false,
-            Self::Compact(_) => !builtins.compact,
-            Self::Rename(_) => !builtins.rename,
+            Self::Compact(_) => !compact,
+            Self::Rename(_) => !rename,
         }
     }
 }
@@ -81,10 +81,10 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn dispatch_prompt(&mut self) -> Result<()> {
-        let advertised = self.advertised();
+        let (compact, rename) = (self.can_compact(), self.rename_builtin);
         let overtaken = self.overtaken();
         let prompt = self.prompt.as_mut().expect("checked prompt");
-        if overtaken || prompt.input.withdrawn(advertised) {
+        if overtaken || prompt.input.withdrawn(compact, rename) {
             // A commands-changed report can withdraw a command while it is queued,
             // and a turn of the CLI's own can start meanwhile.
             let started = prompt
@@ -170,13 +170,16 @@ impl<'a> Connection<'a> {
                 && overtaken
             {
                 self.fail_compaction_request(turn, turn_active()).await?;
-            } else if input.withdrawn(self.advertised()) {
+            } else if input.withdrawn(self.can_compact(), self.rename_builtin) {
                 self.withdrawn(&input).await?;
             }
             return Ok(());
         }
         let prompt_id = write.expect("written prompt").id;
         let requested = matches!(input, Input::Compact(_)).then(Default::default);
+        if let Input::Compact(turn) = input {
+            self.records.sent(turn);
+        }
         let id = match input {
             Input::Turn(id, _) | Input::Compact(id) => id,
             Input::Rename(title) => {

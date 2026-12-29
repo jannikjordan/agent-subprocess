@@ -52,8 +52,9 @@ impl<'a> Connection<'a> {
             model: None,
             title: settings.title.clone(),
             rename: None,
-            builtins: Default::default(),
-            listed: Default::default(),
+            rename_builtin: false,
+            compact_proof: Default::default(),
+            records: Default::default(),
             compact_reported: None,
             pending_commands: None,
             prompt_ids: PromptIds::default(),
@@ -168,7 +169,9 @@ impl<'a> Connection<'a> {
                     if self.settings.requires_initialize_mode() || mode.is_some() {
                         check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
-                    self.builtins = body.get("commands").map(codec::Builtins::of).unwrap_or_default();
+                    let commands = &body["commands"];
+                    self.rename_builtin = codec::supports_builtin(commands, "rename");
+                    self.compact_proof.initialized(commands);
                     return Ok(());
                 }
                 Some("control_request") => {

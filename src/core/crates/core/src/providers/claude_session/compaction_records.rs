@@ -6,6 +6,7 @@ use super::*;
 use crate::providers::compaction::{self, Compaction, End, Trigger};
 use crate::providers::turn_active;
 use crate::run::run_usage::claude_top_level;
+use std::collections::VecDeque;
 
 /// Whether a frame is one of them.
 pub(super) fn is_record(frame: &Value) -> bool {
@@ -17,43 +18,91 @@ pub(super) fn is_record(frame: &Value) -> bool {
         }
 }
 
+/// How many record IDs are remembered.
+const SEEN_RECORDS: usize = 256;
+/// How many records wait for a session that is not named yet.
+const EARLY_RECORDS: usize = 8;
+
 /// What the turn of `compact()` has heard of its verdict.
 #[derive(Default)]
 pub(super) struct Requested {
     succeeded: bool,
     /// Sticky: no later record revokes a failure.
     failed: bool,
-    /// The session the verdicts name. A fresh chat learns its own only later.
-    session: Option<String>,
+    /// Records of a fresh chat, which names its session only later.
+    early: Vec<Value>,
 }
 
 impl Requested {
     fn record(&mut self, frame: &Value) {
-        let success = match frame["compact_result"].as_str() {
-            Some("success") => true,
-            Some("failed") => false,
-            _ => return,
-        };
-        let session = frame["session_id"].as_str();
-        self.failed |= !success || self.session.as_deref().is_some_and(|seen| Some(seen) != session);
-        self.succeeded |= success;
-        self.session = session.map(str::to_owned);
+        match frame["compact_result"].as_str() {
+            Some("success") => self.succeeded = true,
+            Some("failed") => self.failed = true,
+            _ => {}
+        }
     }
 
     /// How its turn ends. A success needs the CLI's verdict for this session,
     /// and the result of the command must not have failed.
-    pub(super) fn outcome(&self, result: &'static str, interrupted: bool, native: Option<&str>) -> &'static str {
+    pub(super) fn outcome(&self, result: &'static str, interrupted: bool) -> &'static str {
         if interrupted || result == "interrupted" {
             "interrupted"
-        } else if result == "completed"
-            && self.succeeded
-            && !self.failed
-            && self.session.as_deref() == native
-        {
+        } else if result == "completed" && self.succeeded && !self.failed {
             "completed"
         } else {
             "failed"
         }
+    }
+}
+
+/// What the records of one session leave behind across its turns.
+#[derive(Default)]
+pub(super) struct Records {
+    /// IDs already read, the latest ones.
+    seen: VecDeque<String>,
+    /// The turn whose compaction still waits for its verdict.
+    open: Option<u64>,
+    /// Compactions that ended without their verdict.
+    owed: u32,
+}
+
+impl Records {
+    /// `/compact` was written: its turn now waits for a verdict.
+    pub(super) fn sent(&mut self, turn: u64) {
+        self.open = Some(turn);
+    }
+
+    /// The turn ended. A verdict it still waited for is owed.
+    pub(super) fn turn_ended(&mut self, turn: u64) {
+        if self.open == Some(turn) {
+            self.open = None;
+            self.owed += 1;
+        }
+    }
+
+    /// Whether a record may speak: a new one, and not the verdict an ended
+    /// compaction still owes. A verdict naming the turn's prompt is its own.
+    fn admit(&mut self, frame: &Value, turn: Option<u64>, own_prompt: bool) -> bool {
+        if let Some(id) = frame["uuid"].as_str() {
+            if self.seen.iter().any(|seen| seen == id) {
+                return false;
+            }
+            if self.seen.len() == SEEN_RECORDS {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id.to_owned());
+        }
+        if frame["compact_result"].is_null() {
+            if frame["status"] == "compacting" {
+                self.open = self.open.or(turn);
+            }
+        } else if self.owed > 0 && !own_prompt {
+            self.owed -= 1;
+            return false;
+        } else {
+            self.open = None;
+        }
+        true
     }
 }
 
@@ -66,9 +115,6 @@ fn of_prompt(frame: &Value, prompt: &str) -> bool {
 /// What one record makes of the turn's compaction. `starts` is the trigger of
 /// one that begins here; `interrupted` says that the app asked to stop.
 fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupted: bool) -> Vec<Value> {
-    if !open.first(frame["uuid"].as_str()) {
-        return Vec::new();
-    }
     if frame["subtype"] == "compact_boundary" {
         let trigger = match frame["compact_metadata"]["trigger"].as_str() {
             Some("manual") => Some(Trigger::Requested),
@@ -79,7 +125,8 @@ fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupt
     }
     match frame["compact_result"].as_str() {
         None if frame["status"] == "compacting" => open.start(starts),
-        Some("success") => {
+        // The end of the requested one is decided with its turn.
+        Some("success") if starts != Some(Trigger::Requested) => {
             open.succeed();
             Vec::new()
         }
@@ -103,20 +150,55 @@ fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupt
 impl Connection<'_> {
     /// A record in the open turn of the app.
     pub(super) async fn turn_compaction(&mut self, frame: &Checked) -> Result<()> {
-        // A fresh chat names its session only after `/compact` has begun.
-        let early = self.native_id.is_none();
-        let Some(turn) = self.turn.as_mut().filter(|turn| turn.outcome.is_none()) else {
+        if self.native_id.is_none() {
+            // A fresh chat names its session only after `/compact` has begun;
+            // nothing is taken from a record before that.
+            let requested = self.turn.as_mut().and_then(|turn| turn.requested.as_mut());
+            if let Some(requested) = requested
+                && is_record(frame)
+                && frame["session_id"].is_string()
+                && requested.early.len() < EARLY_RECORDS
+            {
+                requested.early.push(Value::clone(frame));
+            }
+            return Ok(());
+        }
+        self.release_compaction().await?;
+        if !frame.own() || !is_record(frame) {
+            return Ok(());
+        }
+        self.app_record(frame, frame.kind() == Kind::Compaction).await
+    }
+
+    /// Read what waited for the session's name, once it has one.
+    pub(super) async fn release_compaction(&mut self) -> Result<()> {
+        let Some(native) = self.native_id.clone() else {
             return Ok(());
         };
-        let record = frame.kind() == Kind::Compaction
-            || early && turn.requested.is_some() && is_record(frame) && frame["session_id"].is_string();
-        if self.failed || !record || !of_prompt(frame, &turn.prompt_id) {
+        let requested = self.turn.as_mut().and_then(|turn| turn.requested.as_mut());
+        for frame in requested.map(|requested| std::mem::take(&mut requested.early)).unwrap_or_default() {
+            if frame["session_id"] == native.as_str() {
+                self.app_record(&frame, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A record of the named session. An owed verdict is taken even where the
+    /// turn shows nothing of it.
+    async fn app_record(&mut self, frame: &Value, shown: bool) -> Result<()> {
+        let Some(turn) = self.turn.as_mut().filter(|turn| turn.outcome.is_none()) else {
+            self.records.admit(frame, None, false);
+            return Ok(());
+        };
+        let own_prompt = codec::prompt_match(frame, &turn.prompt_id) == Some(true);
+        if self.failed || !of_prompt(frame, &turn.prompt_id) || !self.records.admit(frame, Some(turn.id), own_prompt) {
             return Ok(());
         }
         if let Some(requested) = &mut turn.requested {
             requested.record(frame);
         }
-        if !self.settings.context_events {
+        if !shown || !self.settings.context_events {
             return Ok(());
         }
         // Claude names the trigger of the app's own `/compact` only at the end.
@@ -150,12 +232,18 @@ impl Connection<'_> {
 
     /// A record in a turn the CLI started by itself.
     pub(super) async fn cli_compaction(&mut self, frame: &Checked) -> Result<()> {
-        if !self.settings.context_events || frame.kind() != Kind::Compaction {
+        if !frame.own() || !is_record(frame) || !frame.as_object().is_some_and(claude_top_level) {
             return Ok(());
         }
         let attribution::Lane::Cli(cli) = &mut self.turns.lane else {
             return Ok(());
         };
+        if !self.records.admit(frame, Some(cli.turn), false)
+            || !self.settings.context_events
+            || frame.kind() != Kind::Compaction
+        {
+            return Ok(());
+        }
         let data = read(&mut cli.compaction, frame, Some(Trigger::Automatic), cli.interrupted);
         let id = cli.turn;
         self.report_compaction(id, data).await

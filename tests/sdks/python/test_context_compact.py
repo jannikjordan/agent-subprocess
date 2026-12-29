@@ -182,7 +182,7 @@ class ClaudeCompactTest(CompactCase):
     @needs_debug_core
     async def test_an_interrupt_ends_it_as_interrupted_and_nothing_runs_beside_it(self):
         script = claude_chat(
-            self.workspace, command(), compacting(), *claude_interrupt(1),
+            self.workspace, command(CLAUDE_ID), compacting(), *claude_interrupt(1),
             verdict("failed", compact_error="API Error: Request was aborted."), *attested(), answered(1), asked(1),
         )
 
@@ -198,7 +198,8 @@ class ClaudeCompactTest(CompactCase):
             self.assertEqual((await stop).outcome, "accepted")
             return seen
 
-        seen = await self.session("claude", script, use)
+        # A resumed chat: a fresh one shows nothing before Claude names its session.
+        seen = await self.session("claude", script, use, resume_session_id=CLAUDE_ID)
         self.assertEqual(shown(seen), [("started", "requested"), ("interrupted", "requested"),
                                        ("turn", "interrupted")])
         self.assertIsNone([e for e in seen if isinstance(e, CompactionUpdate)][-1].message)

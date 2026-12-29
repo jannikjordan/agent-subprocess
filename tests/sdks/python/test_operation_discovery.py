@@ -212,6 +212,11 @@ class OperationDiscoveryTest(unittest.TestCase):
         for bits, available in (((), False), (("chat_context",), True)):
             chat = entry(bits=(*BITS, *bits)).feature_status(operation="interactive", selected=("context_usage",))
             self.assertEqual({item.available for item in chat if item.name == "context_usage"}, {available})
+        # An older core lists chat_context alone and takes neither of these.
+        for bits, available in ((("chat_context",), False), (("chat_context", "chat_compact"), True)):
+            names = ("compact", "context_window")
+            chat = entry(bits=(*BITS, *bits)).feature_status(operation="interactive", selected=names)
+            self.assertEqual({item.available for item in chat if item.name in names}, {available})
 
     def test_named_app_servers_require_the_app_tools_profile(self):
         for operation in ("run", "interactive"):

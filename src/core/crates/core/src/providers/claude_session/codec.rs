@@ -24,81 +24,19 @@ pub(super) fn id(value: &Value) -> Result<&str> {
         .ok_or_else(|| invalid().into())
 }
 
-/// Which of the commands the library sends the CLI advertises as its own.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) struct Builtins {
-    pub(super) rename: bool,
-    pub(super) compact: bool,
-}
-
-impl Builtins {
-    pub(super) fn of(commands: &Value) -> Self {
-        Self {
-            rename: supports_builtin(commands, "rename"),
-            compact: supports_builtin(commands, "compact"),
-        }
-    }
-
-    /// Only what both lists advertise stays.
-    pub(super) fn and(self, other: Self) -> Self {
-        Self {
-            rename: self.rename && other.rename,
-            compact: self.compact && other.compact,
-        }
-    }
-}
-
-/// What the inventories of `system/init` leave of the proof. Those name no
-/// origin, so they can only take a command away.
-#[derive(Clone, Copy, Default)]
-pub(super) enum Listed {
-    /// No init yet: the command list alone decides.
-    #[default]
-    Unseen,
-    /// A session replaced another one and has not listed its commands yet.
-    Replaced,
-    Seen(Builtins),
-}
-
-impl Listed {
-    pub(super) fn observe(&mut self, init: &Value) {
-        let relisted = matches!(self, Self::Replaced);
-        let free = |name: &str| {
-            let named = |list: &str| {
-                init[list].as_array().map(|names| names.iter().filter(|entry| *entry == name).count())
-            };
-            let listed = named("slash_commands");
-            named("skills").is_none_or(|count| count == 0)
-                // A replaced session proves a command again by naming it.
-                && if relisted { listed == Some(1) } else { listed.is_none_or(|count| count <= 1) }
-        };
-        let found = Builtins { rename: free("rename"), compact: free("compact") };
-        *self = match self {
-            Self::Seen(before) => Self::Seen(before.and(found)),
-            _ => Self::Seen(found),
-        };
-    }
-
-    pub(super) fn allows(self) -> Builtins {
-        match self {
-            Self::Unseen => Builtins { rename: true, compact: true },
-            Self::Replaced => Builtins::default(),
-            Self::Seen(builtins) => builtins,
-        }
-    }
-}
-
-/// Exactly one command answers to the name, and it is the CLI's own.
-fn supports_builtin(commands: &Value, name: &str) -> bool {
-    let Some(commands) = commands.as_array() else {
-        return false;
-    };
-    let mut candidates = commands.iter().filter(|command| {
+/// The commands of a list that answer to the name.
+pub(super) fn answers_to<'a>(commands: &'a Value, name: &'a str) -> impl Iterator<Item = &'a Value> {
+    commands.as_array().into_iter().flatten().filter(move |command| {
         command["name"] == name
             || command["aliases"]
                 .as_array()
                 .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
-    });
+    })
+}
+
+/// Exactly one command answers to the name, and it is the CLI's own.
+pub(super) fn supports_builtin(commands: &Value, name: &str) -> bool {
+    let mut candidates = answers_to(commands, name);
     candidates
         .next()
         .is_some_and(|command| command["name"] == name && command["builtin"] == true)
