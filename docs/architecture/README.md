@@ -15,7 +15,7 @@ The core and Python SDK support host authentication and native workspace trust m
 The core offers opt-in CLI installation on Linux x86-64 and macOS arm64.
 It provides detailed authentication inventory and Claude GUI sign-in on qualified Linux, macOS and Windows desktops.
 
-Claude sign-in with a link and a pasted code is not tested with a real code.
+Claude sign-in with a link and a pasted code is tested with a real code on Linux only.
 
 See [feature support](../reference/support-table.md#feature-support) for configured runs, clean runs and interactive sessions.
 See the [project vision](../../VISION.md) for the goals.
