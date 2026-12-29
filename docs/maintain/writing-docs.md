@@ -92,7 +92,8 @@ Code, released packages and other projects link to these pages.
    git grep -n -F 'blob/main/docs/old-page.md' $(git tag --list)
    ```
 
-4. Leave a signpost only if a released package links to that old path on `main`.
+4. Leave a signpost only if a released package links to that old path on `main`, or
+   if `CHANGELOG.md` links to it. Released changelog text never changes.
    Keep each old anchor:
 
 ```markdown

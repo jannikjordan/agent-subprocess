@@ -1,0 +1,1 @@
+- The documentation has fewer pages: sign-in status is part of host auth, and approval policies are part of the approval scope page.
