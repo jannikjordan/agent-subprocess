@@ -231,7 +231,7 @@ fn later(outcome: &[Value]) -> String {
 /// A rule that `check` loses moves a case into a kind and changes its count.
 const LEFT: &[(&str, [usize; 3])] = &[
     ("built by the SDK", [136, 120, 120]),
-    ("starts a CLI", [469, 431, 431]),
+    ("starts a CLI", [469, 429, 429]),
     ("A session ID must be a lowercase UUID.", [4, 4, 4]),
     ("An image is malformed or outside the supported media limits.", [9, 12, 12]),
     ("Choose an existing working directory.", [34, 34, 34]),
@@ -248,7 +248,7 @@ const LEFT: &[(&str, [usize; 3])] = &[
     ("The task report specification is invalid.", [12, 5, 5]),
     ("The terminal outcome does not match the command barrier.", [6, 6, 6]),
     ("Unknown permission profile.", [40, 40, 40]),
-    ("Workspace-only reads are supported on macOS.", [0, 38, 38]),
+    ("Workspace-only reads are supported on macOS.", [0, 40, 40]),
 ];
 
 /// The accepted runs recorded beside the grid, on macOS, Linux, Windows.

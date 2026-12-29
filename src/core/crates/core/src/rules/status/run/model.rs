@@ -1,5 +1,6 @@
 //! The model catalog and the model families.
 
+use super::evaluate::Selected;
 use super::{Ask, Status};
 use crate::providers::Provider;
 use crate::rules::model_catalog::{ALIASES, CHAT_NAMES, FEATURE as CATALOG};
@@ -27,22 +28,28 @@ fn refusal(ask: &Ask, name: &str) -> Option<(&'static str, String)> {
     alias_refusal(ask, name)
 }
 
+/// Short names are Codex's, and a configured run that takes them is ephemeral.
+/// `check` and the status answer share this, so that both judge the same run.
+pub(super) fn alias_shape(ask: &Ask, selected: &Selected) -> bool {
+    ask.facts.provider == Provider::Codex
+        && (ask.query.chat || selected.profile != "user_cli" || selected.keep == "ephemeral")
+}
+
 /// Short names work in chats and restricted runs, and in ephemeral configured ones.
 fn alias_refusal(ask: &Ask, name: &str) -> Option<(&'static str, String)> {
     let facts = ask.facts;
-    let profile = ask.query.permissions.as_str();
-    let configured = profile == "user_cli" && !ask.query.chat;
-    let shaped = match ask.query.chat {
-        true => profile == "user_cli",
-        false => !configured || ask.retention() == "ephemeral",
+    let selected = Selected::new(ask, &ask.query.selected);
+    let (profile, keep) = match ask.query.chat {
+        true => (ask.query.permissions.as_str(), ask.retention()),
+        false => (selected.profile, selected.keep),
     };
-    if facts.provider != Provider::Codex || !shaped {
+    if !alias_shape(ask, &selected) || (ask.query.chat && profile != "user_cli") {
         return Some(("unsupported_route", table::STATUS_ALIAS_SHAPE.to_owned()));
     }
     if ask.query.chat && !facts.has_core(CHAT_NAMES) {
         return Some(("worker", table::STATUS_MODEL_UPGRADE.to_owned()));
     }
-    let route = ask.route(&format!("{profile}/{}", ask.retention()));
+    let route = ask.route(&format!("{profile}/{keep}"));
     if let Some(Some(problem)) = route {
         return Some(("unsupported_route", problem.clone()));
     }

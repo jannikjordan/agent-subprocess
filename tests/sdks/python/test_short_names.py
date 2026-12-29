@@ -8,6 +8,7 @@ from agent_subprocess import Client, Prompt, RunRequest, SessionRequest, Session
 from _scenarios import (ANSWER, CODEX_ACCOUNT, ScopedCoreTestMixin, install_fake, launches, observations,
                         write_scenario)
 from test_chat_check import ChatFixture, _HELLO
+from test_conformance import CONFINE_HOOK
 from test_native_sessions import (CODEX_ID, NativeSessionCase, codex_completed, codex_config, codex_opened,
                                   codex_preflight, codex_ready, codex_scenario, codex_turn, rpc)
 
@@ -76,8 +77,12 @@ class RestrictedShortNameTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
 
     async def test_a_resumed_session_takes_the_id_too(self):
         async with self.case_directory() as root:
-            result = await self.run_named(root, listed(NEWEST), session="persistent",
-                                          resume_session_id=CODEX_ID)
+            # A restricted launch gets no CODEX_HOME, and Windows ignores USERPROFILE for Codex:
+            # the confined core looks for the store here.
+            (root / "elsewhere" / ".codex").mkdir(parents=True)
+            with patch.dict(os.environ, {CONFINE_HOOK: str(root)}):
+                result = await self.run_named(root, listed(NEWEST), session="persistent",
+                                              resume_session_id=CODEX_ID)
             self.assertEqual(result.resolved_model, NEWEST, result.error)
             self.assertEqual(exec_models(root), [NEWEST])
 
