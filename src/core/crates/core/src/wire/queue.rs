@@ -26,6 +26,8 @@ pub(super) enum Pending {
 pub(crate) enum SessionCapacity {
     Event,
     Report,
+    // The newest context reading. It waits in a place of its own and never fails a turn.
+    Context,
     // The identity after a reset. Never merged; its turn bounds how many wait.
     Identity,
     // At saturation one reserved slot carries the latest provider title.
@@ -187,6 +189,7 @@ impl Queue {
                     frame,
                     SessionCapacity::Event
                     | SessionCapacity::Report
+                    | SessionCapacity::Context
                     | SessionCapacity::DrainEvent
                     | SessionCapacity::TitleUpdate,
                 ) => self.count(&frame, false),

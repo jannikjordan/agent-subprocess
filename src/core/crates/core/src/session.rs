@@ -732,6 +732,25 @@ mod tests {
     }
 
     #[test]
+    fn a_context_reading_on_a_full_queue_replaces_the_older_one_and_fails_no_turn() {
+        with_request_turn(None, None, |mut session, _, _, _, _| {
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit("plan", Some(1), json!({}), SessionCapacity::Event));
+            }
+            for used in [1, 2] {
+                let data = json!({"used_tokens":used, "window_tokens":100});
+                session.provider_event(ProviderEvent::SessionEvent("context", data), None).unwrap();
+            }
+            assert!(!session.backlog);
+            let readings: Vec<Value> = std::iter::from_fn(|| session.writer.take_session_event())
+                .filter(|frame| frame["kind"] == "context")
+                .map(|frame| frame["data"]["used_tokens"].clone())
+                .collect();
+            assert_eq!(readings, [json!(2)]);
+        });
+    }
+
+    #[test]
     fn a_reported_sign_in_failure_revokes_the_source_before_it_is_consumed() {
         for (code, expected) in [
             ("provider_error", Some(crate::account::auth::AuthSource::Subscription)),

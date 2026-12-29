@@ -361,6 +361,9 @@ impl Writer {
                 SessionCapacity::Report => queue.frames.retain(|pending| {
                     !matches!(pending, Pending::Session(_, SessionCapacity::Report))
                 }),
+                SessionCapacity::Context => queue.frames.retain(|pending| {
+                    !matches!(pending, Pending::Session(_, SessionCapacity::Context))
+                }),
                 SessionCapacity::TitleUpdate => {
                     let reserved = queue.frames.iter().position(|pending| {
                         matches!(pending, Pending::Session(_, SessionCapacity::TitleUpdate))

@@ -1,6 +1,7 @@
 //! What the driver does with provider events, and how a turn ends.
 
 use super::*;
+use crate::providers::context;
 
 fn is_review_event(kind: &str) -> bool {
     matches!(
@@ -213,6 +214,8 @@ impl<'a> Session<'a> {
     fn session_wide(&mut self, kind: &'static str, data: Value) -> Result<()> {
         if kind == "title" {
             self.emit(kind, None, data, SessionCapacity::TitleUpdate);
+        } else if kind == context::KIND {
+            self.emit(kind, None, data, SessionCapacity::Context);
         } else if !is_review_event(kind)
             && !self.emit(kind, None, data, SessionCapacity::Event)
             && self.turn.is_some()
