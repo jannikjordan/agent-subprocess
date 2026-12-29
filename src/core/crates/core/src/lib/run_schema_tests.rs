@@ -1608,8 +1608,10 @@ async fn image_run_keeps_the_run_deadline_when_validation_is_interrupted() {
     assert!(!fake.observations().iter().any(|row| row["kind"] == "session"));
 }
 
+/// `asked` holds the members of the request that its early result must fit.
 async fn result_during_cleanup(
     request: RunFrame,
+    asked: Value,
     label: &'static str,
     pending_spawn: bool,
 ) -> Value {
@@ -1647,6 +1649,10 @@ async fn result_during_cleanup(
     }).await.expect("the terminal frame must arrive while cleanup still owns the child");
     assert_eq!(code, 0);
     assert!(writer.take_finished_for_test().is_none());
+    let frame = json!({"type": "finished", "result": result});
+    let opted = crate::consistency::opt_ins(&asked);
+    let provider = result["provider"].as_str().unwrap();
+    crate::consistency::check_run_frame(&frame, &asked, &opted, provider).unwrap();
     result
 }
 
@@ -1671,7 +1677,7 @@ async fn delayed_image_cleanup_preserves_validation_and_native_errors() {
             helper_success()
         };
         let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper),
-            TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, label, false))).await;
+            TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, json!({"images": []}), label, false))).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
     }
@@ -1682,7 +1688,7 @@ async fn guarded_account_probe_reports_unsettled_before_releasing_ownership() {
     let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
     let mut request = fake.request(None, Permission::PromptOnly);
     request.usage_guard = crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-    let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
+    let result = with_guard_route(result_during_cleanup(request, json!({"max_used_percent": {"session": 80}}), "account", false)).await;
     assert_eq!(result["error"]["code"], "usage_probe_failed", "{result}");
     assert!(result.get("image_cleanup_error").is_none());
     assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
@@ -1708,7 +1714,7 @@ async fn guarded_account_probe_preserves_diagnosis_during_delayed_cleanup() {
         let mut request = fake.request(None, Permission::PromptOnly);
         request.usage_guard =
             crate::rules::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-        let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
+        let result = with_guard_route(result_during_cleanup(request, json!({"max_used_percent": {"session": 80}}), "account", false)).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
     }
@@ -1722,7 +1728,7 @@ async fn image_run_reports_stalled_spawn_before_receiving_the_handle() {
     let root = fake.root.path();
     let helper = validator_fixture(root, vec![json!({"touch":"helper-ready"}), json!({"sleep_ms":10000})]);
     let result = TEST_VALIDATOR_ARGV.scope(helper, TEST_IMAGE_ROUTE.scope((),
-        result_during_cleanup(request, "image-validator", true))).await;
+        result_during_cleanup(request, json!({"images": []}), "image-validator", true))).await;
     assert_eq!(result["error"]["code"], "cancelled", "{result}");
     assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
 }
@@ -2034,7 +2040,7 @@ async fn a_guard_refusal_keeps_its_readings_when_cleanup_is_late() {
         env.push((name.into(), fake.root.path().into()));
     }
     let result = process::CHILD_ENVIRONMENT
-        .scope(env, with_guard_route(result_during_cleanup(request, "run", false)))
+        .scope(env, with_guard_route(result_during_cleanup(request, json!({"max_used_percent": {"weekly": 39}}), "run", false)))
         .await;
     assert_eq!(result["error"]["code"], "usage_headroom", "{result}");
     assert_eq!(result["usage_readings"][0]["used_percent"], 40.0, "{result}");

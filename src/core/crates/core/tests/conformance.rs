@@ -89,60 +89,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// Time a case may take beyond its own deadline before the harness gives
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
-/// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 16] = [
-    "model_selector",
-    "output_schema",
-    "session",
-    "resume_session_id",
-    "reports",
-    "answer_deltas",
-    "native_tools",
-    "artifact_dir",
-    "run_usage",
-    "max_turns",
-    "max_used_percent",
-    "on_unavailable",
-    "images",
-    "tool_inventory",
-    "app_tools",
-    "system_prompt",
-];
-/// Values a core sends only for a request that carried the opt-in field
-/// named here (docs/protocol/versioning.md): event kinds, result fields,
-/// error codes.
-const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
-    ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
-];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 8] = [
-    ("artifacts", "artifact_dir"),
-    ("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory"),
-    ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
-    ("usage_readings", "max_used_percent"), ("image_cleanup_error", "images"),
-];
-const OPT_IN_ERROR_CODES: [(&str, &str); 16] = [
-    ("image_generation_failed", "artifact_dir"),
-    ("model_catalog_unavailable", "model_selector"),
-    ("unknown_model_family", "model_selector"),
-    ("model_family_unverifiable", "model_selector"),
-    ("model_effort_unsupported", "model_selector"),
-    ("model_selection_mismatch", "model_selector"),
-    ("output_invalid", "output_schema"),
-    ("session_not_found", "resume_session_id"),
-    ("session_busy", "resume_session_id"),
-    ("limit_turns", "max_turns"),
-    ("usage_headroom", "max_used_percent"),
-    ("usage_unavailable", "max_used_percent"),
-    ("usage_probe_failed", "max_used_percent"),
-    ("unsupported_input", "images"),
-    ("image_validation_failed", "images"),
-    ("image_cleanup_failed", "images"),
-];
-/// The pseudo field for an interactive session: its operation frame opts
-/// into every interactive value at once.
-const INTERACTIVE: &str = "open_session";
-
-type Outcome = Result<(), String>;
+use consistency::{INTERACTIVE, OPT_IN_FIELDS, Outcome, check_solicited, opt_ins, session_only_codes};
 
 macro_rules! ensure {
     ($condition:expr, $($message:tt)+) => {
@@ -442,116 +389,6 @@ impl Event {
             "tool_inventory": self.tool_inventory, "app_tool": self.app_tool,
         })
     }
-}
-
-/// The opt-in fields a case's request carries.
-fn opt_ins(request: &Value) -> Vec<&'static str> {
-    OPT_IN_FIELDS
-        .into_iter()
-        .filter(|field| {
-            request.get(*field).is_some() && (*field != "answer_deltas" || request[*field] == true)
-        })
-        .collect()
-}
-
-/// Fail when `frame` carries an opt-in value whose request field is not in
-/// `opted`. `hello.features` and inventory `features` are always-on.
-fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
-    let find = |table: &[(&str, &'static str)], key: Option<&str>| {
-        table
-            .iter()
-            .find(|(name, _)| Some(*name) == key)
-            .map(|(_, feature)| *feature)
-    };
-    let result = &frame["result"];
-    let mut errors: Vec<&Value> = vec![&result["error"]];
-    errors.extend(
-        frame["providers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|entry| &entry["error"]),
-    );
-    for error in &errors {
-        let code = error["code"].as_str().unwrap_or_default();
-        if code == "limit_unsupported" {
-            ensure!(opted.contains(&"max_turns") || opted.contains(&"max_used_percent"),
-                "unsolicited limit refusal");
-            ensure!(
-                error["remedy"].as_str().is_some_and(|text| !text.is_empty())
-                    && error.get("tool").is_none() && error.get("reason").is_none(),
-                "inconsistent turn-limit error details: {error}"
-            );
-        } else if ["reason", "tool", "remedy"]
-            .iter()
-            .any(|key| error.get(key).is_some())
-        {
-            ensure!(
-                (opted.contains(&"app_tools") && error["reason"].is_string() && error.get("tool").is_none() && error.get("remedy").is_none()) || ["native_tools", "artifact_dir"]
-                    .iter()
-                    .any(|key| opted.contains(key))
-                    && ["reason", "tool", "remedy"]
-                        .iter()
-                        .all(|key| error[*key].is_string()),
-                "unsolicited or incomplete native tool error: {error}"
-            );
-        }
-        ensure!(
-            !session_only_codes().iter().any(|only| only == code),
-            "a run or inventory error with the session code {code}"
-        );
-    }
-    let mut used: Vec<(String, &str)> = Vec::new();
-    if frame["type"] == "session_event" || frame.get("session").is_some() {
-        used.push(("a session frame".to_owned(), INTERACTIVE));
-    }
-    if frame["type"] == "event" {
-        used.extend(
-            find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
-                .map(|f| (format!("event kind {}", frame["kind"]), f)),
-        );
-        if frame.get("usage_summary").is_some() {
-            used.push(("an event usage summary".to_owned(), "run_usage"));
-        }
-        if frame.get("report").is_some() {
-            used.push(("an event report".to_owned(), "reports"));
-        }
-    }
-    for (field, feature) in OPT_IN_RESULT_FIELDS {
-        if result.get(field).is_some() {
-            used.push((format!("result.{field}"), feature));
-        }
-    }
-    for code in errors.iter().filter_map(|error| error["code"].as_str()) {
-        used.extend(
-            find(&OPT_IN_ERROR_CODES, Some(code)).map(|f| (format!("error code {code}"), f)),
-        );
-    }
-    for (value, field) in used {
-        ensure!(
-            opted.contains(&field),
-            "the core sent {value} for a request without {field}"
-        );
-    }
-    Ok(())
-}
-
-/// The codes only a session error carries, read from the schema so the
-/// list is written once.
-fn session_only_codes() -> &'static [String] {
-    static CODES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    CODES.get_or_init(|| {
-        let path = repository().join("src/protocol/schema/common.schema.json");
-        let schema: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        schema["$defs"]["session_error_code"]["anyOf"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|branch| branch["enum"].as_array())
-            .flatten()
-            .filter_map(|code| code.as_str().map(str::to_owned))
-            .collect()
-    })
 }
 
 /// The S7 timing of a run that timed out: the core counts the deadline from
@@ -1209,7 +1046,12 @@ impl Case<'_> {
          -> Result<bool, String> {
             match core.next_line_with_size(remaining()) {
                 Some((Line::Frame(frame), size)) => {
-                    check_solicited(&frame, &opted)?;
+                    if operation["type"] == "run" {
+                        let provider = operation["provider"].as_str().unwrap_or_default();
+                        consistency::check_run_frame(&frame, &operation, &opted, provider)?;
+                    } else {
+                        check_solicited(&frame, &opted)?;
+                    }
                     check_reply_sent(&frame, sent)?;
                     if frame["type"] == "finished" {
                         if self.expect()["cleanup_before_finished"] == true {
