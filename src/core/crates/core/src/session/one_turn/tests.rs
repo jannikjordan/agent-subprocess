@@ -1142,20 +1142,6 @@ mod claude_configured {
         }).to_string()).unwrap();
         (case, request, fixture)
     }
-    /// Answer the model list read first, then leave the run its own script.
-    fn list_models(case: &Case, rows: Value) {
-        let root = case.root.path();
-        fs::copy(root.join("native.json"), root.join("turn.json")).unwrap();
-        edit(case, |value| {
-            value["session"]["script"] = json!([
-                {"expect":{"type":"control_request","request_id":"catalog"}},
-                {"copy":["turn.json","native.json"]},
-                {"send":{"type":"control_response","response":{"request_id":"catalog","subtype":"success",
-                    "response":{"models":rows}}}},
-                {"expect_eof":true}
-            ]);
-        });
-    }
     fn records(case: &Case) -> Vec<Value> {
         fs::read_to_string(case.root.path().join("native-observed.jsonl"))
             .unwrap_or_default()
@@ -1482,10 +1468,6 @@ mod claude_configured {
             steps[3]["send"]["effort"] = json!("high");
             steps[4]["send"]["message"]["model"] = json!(reported);
         });
-        list_models(&case, json!([
-            {"value":"sonnet","resolvedModel":"claude-sonnet-5","displayName":"Sonnet"},
-            {"value":"opus","resolvedModel":"claude-opus-5","displayName":"Opus"},
-        ]));
 
         let (result, _) = case.run(request, fixture).await;
         assert_eq!(result["result"]["status"], "succeeded", "{result}");

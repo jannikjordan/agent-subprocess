@@ -2,7 +2,7 @@
 use crate::base::failure::Failure;
 use crate::providers::{Provider, is_model_token, is_token, split_variant};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 mod listing;
 mod names;
@@ -279,11 +279,6 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
             })
         })
         .collect()
-}
-
-/// The ID that each listed selector stands for, where the CLI says so.
-pub(crate) fn selector_ids(models: Vec<Model>) -> HashMap<String, String> {
-    models.into_iter().filter(|row| row.resolved).map(|row| (row.model, row.id)).collect()
 }
 
 /// Whether a model the app wrote names a Codex family instead of a model ID.

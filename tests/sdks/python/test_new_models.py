@@ -12,7 +12,7 @@ import test_model_catalog
 import test_short_names
 from _scenarios import ANSWER, CODEX_ACCOUNT, install_fake, launches, observations, write_scenario
 from agent_subprocess import Prompt, RunRequest, SessionState, TurnFinished
-from test_native_sessions import (CODEX_ID, NativeSessionCase, claude_input, claude_interrupt, claude_scenario, codex_completed,
+from test_native_sessions import (CODEX_ID, NativeSessionCase, claude_input, claude_scenario, codex_completed,
                                   codex_config, codex_opened, codex_preflight, codex_ready, codex_scenario,
                                   codex_turn, expected, native, rpc)
 
@@ -112,63 +112,30 @@ class NewModelTest(NativeSessionCase):
                         await self.accepted(session.close())
                         await self.terminal(events, "closed", error=None)
 
-    def capped_claude(self, limited, reported, listed):
-        """A configured Claude run under a low effort limit on `limited`. With
-        `listed` rows the CLI answers the model list before the turn."""
+    async def test_an_effort_limit_on_another_model_lets_a_new_short_name_run(self):
         # Screening reads the settings under resolved folders, the home folder included.
         self.root = self.root.resolve()
         self.workspace, self.claude_config = self.root / "workspace", self.root / "claude-config"
         (self.root / "elsewhere").mkdir(exist_ok=True)
-        settings = {"modelSettings": {limited: {"maxEffortLevel": "low"}}}
+        settings = {"modelSettings": {"claude-opus-5-7": {"maxEffortLevel": "low"}}}
         (self.claude_config / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
-        # A bare word the CLI reports under another family is interrupted.
-        answer = claude_interrupt(1) if reported == CLAUDE_IDS[0] else [native("claude.result")]
-        turn = self.signed_in_claude(session=claude_scenario(
-            self.workspace, "manual", claude_input("Synthetic"),
-            native("claude.system_init", model=reported), *answer,
-        )["session"])
-        if listed is None:
-            return turn
-        write_scenario(self.root / "turn.json", turn, "claude.observations.jsonl")
-        rows = [{"value": name, "resolvedModel": model, "displayName": name} for name, model in listed]
-        script = [
-            expected({"type": "control_request", "request_id": "catalog"}),
-            {"copy": ["turn.json", "claude.scenario.json"]},
-            {"send": {"type": "control_response", "response": {
-                "subtype": "success", "request_id": "catalog", "response": {"models": rows}}}},
-            {"expect_eof": True},
-        ]
-        return self.signed_in_claude(session={"script": script})
-
-    async def test_an_effort_limit_is_compared_with_the_id_a_short_name_stands_for(self):
-        listed = (("mythos", CLAUDE_IDS[1]), ("opusplan", CLAUDE_IDS[0]))
-        other = "claude-haiku-4-5"
-        # Model, limited model, rows the CLI lists (None: no list is read), allowed.
-        cases = (
-            ("mythos", other, listed, True), ("opusplan", other, listed, True),
-            ("mythos", CLAUDE_IDS[1], listed, False), ("opusplan", CLAUDE_IDS[0], listed, False),
-            ("opusplan", other, listed[:1], False), ("mythos", other, (), False),
-            (CLAUDE_IDS[1], other, None, True), (CLAUDE_IDS[1], CLAUDE_IDS[1], None, False),
-        )
-        for model, limited, rows, allowed in cases:
-            with self.subTest(model=model, limited=limited, rows=rows):
+        for model, allowed in (("mythos", True), ("opus", False), ("opusplan", False), ("default", False),
+                               ("best", False)):
+            with self.subTest(model=model):
                 (self.root / "claude.observations.jsonl").unlink(missing_ok=True)
-                reported = dict(listed).get(model, model)
-                async with self.client("claude", self.capped_claude(limited, reported, rows)) as client:
+                turn = claude_scenario(self.workspace, "manual", claude_input("Synthetic"),
+                                       native("claude.system_init", model=CLAUDE_IDS[1]), native("claude.result"))
+                async with self.client("claude", self.signed_in_claude(session=turn["session"])) as client:
                     result = await client.run(RunRequest(
                         "claude", self.workspace, Prompt.text("Synthetic"), model=model, effort="high",
                         permissions="user_cli", workspace_trusted=True))
-                if allowed and model == "opusplan":
-                    # The limit lets it start. The check of the reported model, which
-                    # knows a bare word only as a family name, turns it down afterwards.
-                    self.assertIn("differs from requested model", result.error.message)
-                elif allowed:
+                if allowed:
                     self.assertEqual(result.status, "succeeded", result.error)
                 else:
                     self.assertEqual(result.error.code, "unsupported_setting", result.error)
                     self.assertIn("maxEffortLevel", result.error.message)
-                # The list once, and the turn only where the limit does not apply.
-                self.assertEqual(len(self.session_launches("claude")), (rows is not None) + allowed)
+                    # Refused before any CLI starts.
+                    self.assertFalse((self.root / "claude.observations.jsonl").exists())
 
     async def chat(self, provider, model, effort, scenario):
         (self.root / f"{provider}.observations.jsonl").unlink(missing_ok=True)
