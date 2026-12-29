@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from _repository import REPOSITORY, CURRENT, OLDER_CORE
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
+from _rule_frames import _SEEN, _auth_call
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
 from _windows_console import run_consoleless_worker
@@ -107,12 +108,12 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             completed(STALE_ID, False, self.sentinel),
             completed(LOGIN_ID, True),
             challenge(self.sentinel),
+            # The end drops a challenge nobody has read.
+            {"wait_for_file": _SEEN, "timeout_ms": 10000},
             *read_account(3, ELIGIBLE),
         ])
         with self.assertNoLogs("agent_subprocess", level="DEBUG"):
-            async with client.start_sign_in("codex", method="device") as session:
-                events = [event async for event in session.events()]
-                result = await session.wait()
+            events, result = await _auth_call(client, "codex", "sign_in", "device", self.root / _SEEN)
         self.assertEqual(list(map(type, events)), [AuthStarted, AuthDeviceChallenge, AuthFinished])
         self.assertEqual(events[1].code, self.sentinel)
         with self.assertRaises(TypeError):
@@ -1583,7 +1584,7 @@ asyncio.run(main())
             "version": "codex-cli 0.178.0",
             "session": {"script": [
                 *HANDSHAKE, start(), challenge(self.sentinel), completed(LOGIN_ID, True),
-                *read_account(3, ELIGIBLE),
+                {"wait_for_file": _SEEN, "timeout_ms": 10000}, *read_account(3, ELIGIBLE),
             ]},
         }, "native.observed")
         path = path_dir / ("codex" + suffix)
@@ -1604,9 +1605,9 @@ asyncio.run(main())
                     }, "path.observed")
                 before = read_observations(native_log)
                 client = Client(executables={"codex": path} if explicit else None)
-                async with client.start_sign_in("codex", method="device") as session:
-                    events = [event async for event in session.events()]
-                    result = await session.wait()
+                seen = native_dir / _SEEN
+                seen.unlink(missing_ok=True)
+                events, result = await _auth_call(client, "codex", "sign_in", "device", seen)
                 if succeeds:
                     self.assertEqual(list(map(type, events)), [AuthStarted, AuthDeviceChallenge, AuthFinished])
                     self.assertEqual(result.status, "signed_in_eligible")
