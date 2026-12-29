@@ -6,8 +6,6 @@ use crate::base::hooks;
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
-#[cfg(test)]
-use tokio::time::timeout_at;
 use super::{BACKOFF_AFTER, Child, GRACE, POLL, SLOW_POLL, sys};
 
 /// Stop the tree, confirm it has left the system, and release it.
@@ -57,7 +55,7 @@ async fn settle_child(child: &mut Child) {
 pub async fn settle_orphans(deadline: Instant) -> std::result::Result<(), Failure> {
     let end = deadline + GRACE;
     #[cfg(test)]
-    let _ = timeout_at(end, crate::run_test_hooks::pause_settlement()).await;
+    crate::run_test_hooks::pause_settlement().await;
     #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
@@ -79,6 +77,14 @@ pub async fn settle_orphans(deadline: Instant) -> std::result::Result<(), Failur
         };
         tokio::time::sleep_until((now + pause).min(end)).await;
     }
+}
+
+/// [`settle_orphans`] at the end of a run or chat, which still holds its
+/// writer claim. A test can hold the operation here.
+pub async fn settle_operation(deadline: Instant) -> std::result::Result<(), Failure> {
+    #[cfg(debug_assertions)]
+    hooks::pause_at("operation-settlement").await;
+    settle_orphans(deadline).await
 }
 
 /// Poll `gone` every few milliseconds until it holds or `limit` passes.

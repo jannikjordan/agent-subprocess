@@ -812,10 +812,16 @@ pub fn observations(path: &Path) -> Result<Vec<Value>, String> {
 
 /// True when some process still holds the lock file at `path`.
 pub fn lock_held(path: &Path) -> bool {
-    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) else {
-        return false;
+    let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => panic!("open lock file {}: {error}", path.display()),
     };
-    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(error)) => panic!("lock {}: {error}", path.display()),
+    }
 }
 
 /// Wait until `condition` holds, at most `limit`.
