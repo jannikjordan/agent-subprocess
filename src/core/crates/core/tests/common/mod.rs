@@ -810,17 +810,27 @@ pub fn observations(path: &Path) -> Result<Vec<Value>, String> {
     Ok(entries)
 }
 
-/// True when some process still holds the lock file at `path`.
+/// True when some process still holds the lock file at `path`. Panics when
+/// that stays unclear: Windows can refuse an open for a moment.
 pub fn lock_held(path: &Path) -> bool {
+    let mut held = Ok(false);
+    eventually(Duration::from_secs(2), || {
+        held = probe_lock(path);
+        held.is_ok()
+    });
+    held.unwrap_or_else(|error| panic!("lock file {}: {error}", path.display()))
+}
+
+fn probe_lock(path: &Path) -> std::io::Result<bool> {
     let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(error) => panic!("open lock file {}: {error}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
     match file.try_lock() {
-        Ok(()) => false,
-        Err(fs::TryLockError::WouldBlock) => true,
-        Err(fs::TryLockError::Error(error)) => panic!("lock {}: {error}", path.display()),
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }
 

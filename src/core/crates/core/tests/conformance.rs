@@ -716,13 +716,13 @@ impl Case<'_> {
         }
         let mut core = start(&run_id, exact_output.is_some());
         self.check_redacted(&core.hello(), "")?;
+        let sent = Instant::now();
         if let Some(raw) = raw_request {
             core.send_within(raw.as_bytes(), GIVE_UP)
                 .map_err(|error| format!("write raw schema fixture: {error}"))?;
         } else {
             core.send(&frame);
         }
-        let sent = Instant::now();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
         ensure!(
@@ -2057,9 +2057,10 @@ fn close_bypasses_occupied_result_slots() {
     stop_with_saturated_session_queues(false, true);
 }
 
-/// The fake never answers an interrupt, and a core that waits for the answer
-/// gives up only after its 30 s control timeout. A stop takes at most the 5 s
-/// close grace; the rest is room for a stalled machine.
+/// Counted from before the first interrupt. The fake never answers one, and a
+/// core that waits for the answer gives up only after its 30 s control timeout.
+/// A stop takes at most the 5 s close grace; the rest is room for a stalled
+/// machine.
 const UNANSWERED_STOP_LIMIT: Duration = Duration::from_secs(20);
 
 fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
@@ -2096,6 +2097,7 @@ fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
         core.send(&json!({"type":"send","command_id":"work","text":"Synthetic task."}));
         case.wait_for_file(&json!({"path":"turn-running"}), GIVE_UP)
             .unwrap();
+        let deadline = Instant::now() + UNANSWERED_STOP_LIMIT;
         send_interrupts(&mut core, "i", slots);
         case.wait_for_file(&json!({"path":"slots-occupied"}), GIVE_UP)
             .unwrap();
@@ -2111,7 +2113,6 @@ fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
             tail.push_str("{\"type\":\"cancel\"}\n");
         }
         core.send_within(tail.as_bytes(), GIVE_UP).unwrap();
-        let deadline = Instant::now() + UNANSWERED_STOP_LIMIT;
         if eof {
             core.close_stdin();
         }
@@ -2132,6 +2133,8 @@ fn stop_with_saturated_session_queues(malformed: bool, close: bool) {
                 panic!("settlement waited for a provider reply with eof={eof}");
             };
             if frame["type"] == "finished" {
+                // A stalled reader may only now see a result that came too late.
+                assert!(Instant::now() < deadline, "too late to judge with eof={eof}");
                 assert_eq!(frame["session"]["status"], status, "{frame}");
                 if close {
                     assert!(close_accepted);
