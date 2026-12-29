@@ -169,6 +169,11 @@ where
             }
         }
     };
+    // A test may move the clock during close only after this point.
+    #[cfg(test)]
+    if let Some(gate) = &cleanup_gate {
+        gate.exchanged.notify_one();
+    }
     let tree = &mut child.tree;
     let mut exit = None;
     let seen = &mut exit;
