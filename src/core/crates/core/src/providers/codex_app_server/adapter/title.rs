@@ -33,6 +33,21 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    /// The setter of the pending rename succeeded.
+    pub(super) async fn rename_confirmed(&mut self, result: &Value) -> Result<()> {
+        name_ack(result)?;
+        let rename = self.rename.take().expect("matching rename");
+        let title = self.update_title(json!(rename.title.trim()), true);
+        self.events.send(ProviderEvent::TitleResult(Ok(title))).await?;
+        Ok(())
+    }
+
+    pub(super) async fn rename_refused(&mut self, error: &RemoteError) -> Result<()> {
+        self.rename = None;
+        self.events.send(ProviderEvent::TitleResult(Err(remote_failure(error, None)))).await?;
+        Ok(())
+    }
+
     pub(super) fn update_title(&mut self, title: Value, set: bool) -> Value {
         self.title = title;
         self.title_set = set;

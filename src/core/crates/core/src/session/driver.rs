@@ -1,6 +1,7 @@
 //! The session driver: its state and its loops.
 
 use super::*;
+use crate::providers::compaction;
 use std::collections::VecDeque;
 
 pub(super) struct Turn {
@@ -67,7 +68,10 @@ pub(super) struct Session<'a> {
     pub(super) observations: watch::Sender<scripted::Observations>,
     pub(super) request: &'a OpenSession,
     pub(super) commands: HashSet<String>,
-    pub(super) pending_send: Option<(Command, String)>,
+    /// The turn that waits for dispatch: a message, or none for a compaction.
+    pub(super) pending_send: Option<(Command, Option<String>)>,
+    /// Why `compact` is refused on this session.
+    pub(super) compact_refusal: Option<&'static str>,
     pub(super) pending_mode: Option<(Option<Command>, String)>,
     pub(super) pending_title: Option<(Command, Option<String>)>,
     pub(super) pending_title_slot: Option<OwnedSemaphorePermit>,
@@ -129,7 +133,10 @@ impl<'a> Session<'a> {
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
-            pending_send: mode.one_turn_mut().and_then(|run| run.initial_send(writer)),
+            pending_send: mode.one_turn_mut()
+                .and_then(|run| run.initial_send(writer))
+                .map(|(command, text)| (command, Some(text))),
+            compact_refusal: request.app_tools.is_some().then_some(compaction::APP_ONLY),
             pending_mode: None,
             pending_title: None,
             pending_title_slot: None,

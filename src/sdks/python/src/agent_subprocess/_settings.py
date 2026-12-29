@@ -112,8 +112,9 @@ def read_chat(request: SessionRequest) -> Settings:
         value = getattr(request, name)
         if name == "env_passthrough":
             value = _as_tuple(value)
-        if name == "sub_agents":
+        if name in ("sub_agents", "context_window"):
             # Left out while unset, so that an older core still answers.
+            # _sub_agents takes anything else as it is.
             if value is not None:
                 selection[name], kept[name] = _sub_agents(value)
         else:

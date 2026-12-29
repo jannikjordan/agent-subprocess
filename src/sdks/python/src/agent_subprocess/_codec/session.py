@@ -80,6 +80,7 @@ def encode_open_session(
         "resume_session_id": request.resume_session_id,
         "title": request.title,
         "approval_policy": request.approval_policy,
+        "context_window": request.context_window,
     }.items():
         if value is not None:
             frame[key] = value

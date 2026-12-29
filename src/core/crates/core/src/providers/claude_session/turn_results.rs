@@ -40,7 +40,8 @@ impl Connection<'_> {
         if self.names_open_turn(frame) {
             self.turns.result();
             self.claim(true, closing).await?;
-            let silent = self.open_turn().filter(|turn| !turn.answered && !turn.refused);
+            let silent = self.open_turn()
+                .filter(|turn| !turn.answered && !turn.refused && turn.requested.is_none());
             if let Some(turn) = silent.map(|turn| turn.id)
                 && outcome(frame) == "completed"
             {

@@ -3,7 +3,7 @@
 use super::{Ask, Status, chat};
 use crate::base::failure::Failure;
 use crate::install::compat::release_triplet;
-use crate::providers::{Provider, context};
+use crate::providers::{Provider, compaction, context};
 use crate::providers::claude_session::app_tools::{MULTI_SERVER, Needs, Route, SYSTEM_PROMPT, minimum};
 use crate::rules::run_rules::table;
 use crate::run::run_usage::TURN_USAGE;
@@ -26,7 +26,7 @@ pub(super) fn part_refusal(name: &str) -> Option<Status> {
 }
 
 /// What a chat of the profile reports on top; they ride on the profile.
-const CHAT_PARTS: [&str; 2] = [TURN_USAGE, context::USAGE];
+const CHAT_PARTS: [&str; 4] = [TURN_USAGE, context::USAGE, context::WINDOW, compaction::COMMAND];
 
 /// What a query of the profile can ask beside it.
 fn parts(ask: &Ask) -> impl Iterator<Item = &'static str> {
@@ -61,6 +61,12 @@ fn reported(ask: &Ask, name: &'static str) -> Found {
         let unverified = table::STATUS_TURN_USAGE_UNVERIFIED.to_owned();
         return (Some(unverified), None, part.is_some());
     }
+    if name == context::WINDOW && problem.is_none() {
+        // The app launch takes the flag from the same CLI as a chat does.
+        let key = format!("user_cli/ephemeral/{}", context::WINDOW);
+        let known = ask.route(&key);
+        return (known.cloned().flatten(), minimum, part.is_some() && known.is_some());
+    }
     (problem, minimum, part.is_some())
 }
 
@@ -70,6 +76,7 @@ fn bits(ask: &Ask, name: &'static str) -> Vec<&'static str> {
     let bit = match name {
         PROFILE => base,
         context::USAGE => context::FEATURE,
+        context::WINDOW | compaction::COMMAND => compaction::FEATURE,
         _ => name,
     };
     let session = ["interactive", "interactive_ephemeral", base];
@@ -138,6 +145,12 @@ fn floor(ask: &Ask, name: &str) -> Result<[u32; 3], Failure> {
 
 fn status(ask: &Ask, name: &'static str) -> Status {
     let (problem, reason, minimum) = problem(ask, name);
+    if problem.is_none() && name == compaction::COMMAND {
+        return Status {
+            live_verified: Some(false),
+            ..Status::closed(name, "unsupported_operation", compaction::APP_ONLY)
+        };
+    }
     let qualified = minimum.is_some();
     let open = problem.is_none();
     let native: &[&str] = if qualified && !ask.query.chat { table::APP_TOOLS_NATIVE } else { &[] };

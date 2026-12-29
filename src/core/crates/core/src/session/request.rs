@@ -70,6 +70,8 @@ pub(crate) struct OpenSession {
     pub(crate) provider_turns: bool,
     /// The SDK accepts context and compaction events.
     pub(crate) context_events: bool,
+    /// The context window, in tokens, the app asked the CLI to work with.
+    pub(crate) context_window: Option<u64>,
     pub(crate) sub_agents: SubAgents,
     /// The app server of an app-only session.
     pub(super) app_tools: Option<Arc<claude_session::app_tools::Config>>,
@@ -101,6 +103,7 @@ fn readable(frame: &Map<String, Value>) -> Result<()> {
             ],
             Value::is_number,
         )
+        && typed(&["context_window"], Value::is_number)
         && typed(&["env_passthrough"], |value| {
             value
                 .as_array()
@@ -190,6 +193,8 @@ impl OpenSession {
             sub_agents: sub_agents(provider, &frame)?,
             provider_turns: switch(&frame, "provider_turns")?,
             context_events: switch(&frame, "context_events")?,
+            // A run has no such setting; the chat check has judged the value.
+            context_window: frame.get("context_window").filter(|_| !one_turn).and_then(Value::as_u64),
         })
     }
 }

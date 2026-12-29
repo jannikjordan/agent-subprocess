@@ -2,6 +2,7 @@ mod account;
 mod child_view;
 mod children;
 mod close;
+mod compact;
 mod exchange;
 mod failures;
 mod messages;
@@ -9,6 +10,7 @@ mod open;
 mod requests;
 mod resume;
 mod serve;
+mod start;
 mod title;
 mod turn;
 
@@ -18,7 +20,7 @@ pub(super) use failures::{
 };
 pub(super) use turn::turn_id;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +58,7 @@ use resume::ResumeUsage;
 use rpc::{ExchangeError, Message, Received, RemoteError, RequestId};
 use title::Rename;
 use turn::{Turn, usage_turn_id};
+use compact::{KnownTurns, Requested};
 
 pub(super) struct AppServer {
     argv: Vec<OsString>,
@@ -193,6 +196,7 @@ struct NativeSession {
     screen: Option<Arc<crate::screening::user_cli::screen::Screen>>,
     close_diagnostic: Option<bool>,
     context_events: bool,
+    context_window: Option<u64>,
 }
 
 enum Next {
@@ -235,6 +239,7 @@ impl Adapter for AppServer {
             screen: self.settings.screen.clone(),
             close_diagnostic: self.settings.close_diagnostic,
             context_events: request.context_events,
+            context_window: request.context_window,
         };
         transport::worker(
             events,
@@ -395,6 +400,9 @@ struct Connection<'a> {
     interactive_usage: InteractiveUsage,
     /// Present when the SDK accepts context and compaction events.
     context: Option<context::Readings>,
+    /// The resumed thread was last counted under another window.
+    stale_window: bool,
+    known: KnownTurns,
     agents: children::Children,
 }
 

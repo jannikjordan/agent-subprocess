@@ -684,6 +684,7 @@ mod tests {
             child_requests: authority::ChildRequests::Detached,
             provider_turns: false,
             context_events: false,
+            context_window: None,
             sub_agents: Default::default(),
             app_tools,
             idle: None,
@@ -791,7 +792,7 @@ mod tests {
                             id: "send".into(),
                             result: session.writer.command_slots_for_test(),
                         },
-                        "first".into(),
+                        Some("first".into()),
                     ));
                     let control = session.control.clone();
                     session.begin_turn(control.try_reserve().unwrap(), &mut provider.gate.lock().unwrap());

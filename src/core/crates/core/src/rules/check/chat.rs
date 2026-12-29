@@ -49,7 +49,8 @@ fn refused(chat: &Selection) -> Result<(), Refusal> {
     let result = raise(RaiseAs::Result);
     encodable(chat).map_err(result)?;
     mode_offered(chat).map_err(result)?;
-    launchable(chat).map_err(result)
+    launchable(chat).map_err(result)?;
+    context_window(chat).map_err(result)
 }
 
 fn app_only(chat: &Selection) -> bool {
@@ -262,6 +263,21 @@ fn launchable(chat: &Selection) -> Checked {
     provider(chat).map_or(Ok(()), |provider| {
         validate_model_effort(provider, name("model"), name("effort"))
     })
+}
+
+/// The window the CLI is told to work with, judged before it starts.
+fn context_window(chat: &Selection) -> Checked {
+    match chat.get("context_window") {
+        Setting::Null => Ok(()),
+        &Setting::Integer(tokens) if tokens > 0 => {
+            if provider(chat) == Some(Provider::Claude) && tokens < table::CLAUDE_CONTEXT_WINDOW_MINIMUM {
+                Err(Failure::unsupported(table::CHAT_CONTEXT_WINDOW_SMALL))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(invalid(table::CHAT_CONTEXT_WINDOW)),
+    }
 }
 
 /// A name of the wire's open identifiers, such as an approval mode.

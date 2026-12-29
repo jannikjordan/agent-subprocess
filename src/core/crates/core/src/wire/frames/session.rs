@@ -4,7 +4,9 @@ use super::{Inbound, REMOVED_ATTESTATION, WINDOW};
 use crate::session::approval::POLICY_DECISION;
 use crate::wire::fields::is_wire_id;
 use crate::wire::members::{Field, Members, Projection, consent, payload, plain, raw_payload};
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub(super) const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
 
@@ -27,6 +29,7 @@ pub(in crate::wire) const OPEN_SESSION: &[Field] = &[
     plain("startup_timeout_seconds"),
     plain("turn_deadline_seconds"),
     plain("idle_close_seconds"),
+    plain("context_window"),
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
     consent(POLICY_DECISION),
@@ -63,6 +66,12 @@ const APPROVAL_REPLY: &[Field] = &[
     payload("answers"),
     payload("next_mode"),
 ];
+
+/// Whether the object holds more than the type and the command ID.
+fn has_other_members(text: &str) -> bool {
+    serde_json::from_str::<BTreeMap<String, IgnoredAny>>(text)
+        .is_ok_and(|members| members.keys().any(|name| name != "type" && name != "command_id"))
+}
 
 pub(in crate::wire) fn parse_session_frame(text: &str) -> Inbound {
     // The frame type decides which fields can affect the operation.
@@ -102,7 +111,7 @@ pub(in crate::wire) fn parse_session_frame(text: &str) -> Inbound {
         "set_mode" => SET_MODE,
         "set_title" => SET_TITLE,
         "approval_reply" => APPROVAL_REPLY,
-        "interrupt" | "close" => &[COMMAND_ID],
+        "compact" | "interrupt" | "close" => &[COMMAND_ID],
         _ => return Inbound::Invalid,
     };
     let command = Members {
@@ -119,7 +128,8 @@ pub(in crate::wire) fn parse_session_frame(text: &str) -> Inbound {
     if !is_wire_id(&id) {
         return Inbound::Invalid;
     }
-    if repeated {
+    // `compact` takes no argument: a text beside it must not reach the CLI unnoticed.
+    if repeated || kind == "compact" && has_other_members(text) {
         frame.clear();
     } else {
         frame.insert("type".to_owned(), json!(kind));

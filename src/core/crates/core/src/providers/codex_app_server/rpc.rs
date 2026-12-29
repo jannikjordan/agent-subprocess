@@ -207,6 +207,18 @@ impl Writer {
         })
     }
 
+    /// As `turn_start`, for the turn a compaction runs.
+    pub(super) fn compaction_start(
+        &mut self,
+        params: Value,
+        events: Arc<ProviderEvents>,
+        turn: u64,
+    ) -> io::Result<(RequestId, oneshot::Receiver<()>)> {
+        self.request_with(|writer, id| {
+            writer.turn_start(request_frame(id, "thread/compact/start", params), events, turn)
+        })
+    }
+
     /// Queue a notification, which has no request ID.
     pub(crate) fn notify(&self, method: &str, params: Option<Value>) -> io::Result<()> {
         self.wire.send(notification_frame(method, params))

@@ -247,6 +247,10 @@ class AssistantSession:
         """Submit a message for a new turn."""
         return await self._command("send", text=text)
 
+    async def compact(self) -> CommandResult:
+        """Compact the context in a turn of its own, while no turn runs."""
+        return await self._command("compact")
+
     async def reply(
         self, request_id: str, decision: str, message: str | None = None,
         answers: Mapping[str, str] | None = None, next_mode: str | None = None,

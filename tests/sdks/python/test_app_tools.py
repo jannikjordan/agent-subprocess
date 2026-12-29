@@ -276,7 +276,7 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "model_literal", "app_tools"})
         self.assertNotIn("--literal", repr(request))
         old = object.__new__(SessionRequest)
-        old.__setstate__(request.__getstate__()[:-4])
+        old.__setstate__(request.__getstate__()[:-5])
         self.assertIsNone(old.app_tools)
         self.assertIsNone(old.system_prompt)
 

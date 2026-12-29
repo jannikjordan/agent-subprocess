@@ -47,7 +47,7 @@ impl<'a> Connection<'a> {
         if self
             .prompt
             .as_ref()
-            .is_some_and(|prompt| matches!(prompt.input, Input::Turn(turn, _) if turn == id))
+            .is_some_and(|prompt| prompt.input.turn() == Some(id))
         {
             let started = self
                 .prompt

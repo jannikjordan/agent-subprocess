@@ -291,7 +291,13 @@ impl Script {
             return Ok(());
         }
         while let Some(control) = controls.recv().await {
+            // A scripted turn reads a compaction as a message without text.
+            let control = match control {
+                Control::Compact { turn } => Control::Send { turn, text: String::new() },
+                other => other,
+            };
             match control {
+                Control::Compact { .. } => unreachable!("read as a message above"),
                 Control::Send { turn, text } => {
                     #[cfg(test)]
                     if let Some(child) = self.one_turn_child.take() {

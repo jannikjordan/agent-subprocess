@@ -12,7 +12,7 @@ pub(crate) use app::PROFILE as APP_PROFILE;
 use crate::rules::sub_agents;
 use super::Status;
 use super::facts::{Candidate, ChatFacts, Facts, RunFacts};
-use crate::providers::Provider;
+use crate::providers::{Provider, compaction};
 use crate::rules::run_rules::{NativeTool, table};
 use crate::system::platform::Platform;
 use serde_json::Value;
@@ -264,6 +264,10 @@ fn plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
 fn open_plain(ask: &Ask, name: &'static str, names: &[&str]) -> Status {
     let mut status = Status::open(name);
     status.deferred_checks = ask.candidate().map_or_else(Vec::new, |facts| facts.deferred.clone());
+    // Claude names its commands only once the session has started.
+    if name == compaction::COMMAND && ask.facts.provider == Provider::Claude {
+        status.deferred_checks.push("cli_commands".to_owned());
+    }
     if !ask.query.chat && ask.facts.provider == Provider::Codex && names.contains(&"reports") {
         status.deferred_checks.push("developer_instructions".to_owned());
         status.message = Some(table::STATUS_REPORTS_CODEX.to_owned());
