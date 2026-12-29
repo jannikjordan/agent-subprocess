@@ -72,13 +72,14 @@ def _check_legacy(permissions: object, session: object, resume: object, selected
     """Refuse an argument no question without an operation can carry."""
     if type(resume) is not bool:
         raise ValueError("resume must be a boolean.")
-    session = "ephemeral" if session is None else session
+    session = tables.RUN_SESSION_DEFAULT if session is None else session
     for parameter, value, domain in (("permissions", permissions, tables.RUN_LABELS["permissions"]),
                                      ("session", session, tables.QUERY_SESSIONS)):
         if type(value) is not str or value not in domain:
             raise ValueError(tables.RUN_VALIDATION_MESSAGES["selector"].format(
                 parameter=parameter, domain=tables.RUN_SELECTOR_DOMAINS[parameter]))
-    if resume and session != "persistent":
+    allowed = tables.QUERY_RETENTION_PAIRS[None]
+    if (session, resume) not in allowed:
         raise ValueError(tables.RUN_VALIDATION_MESSAGES["retention_pair"])
     names = tuple(feature["name"] for feature in tables.RUN_FEATURES)
     if type(selected) is not tuple or any(type(name) is not str or name not in names for name in selected):
@@ -90,10 +91,8 @@ def _check_operation(operation: object, permissions: object, session: object, re
     """Refuse an argument no question about a run or a chat can carry."""
     if operation not in tables.QUERY_OPERATIONS:
         raise ValueError("operation must be run or interactive.")
-    # A chat's session is persistent unless it says otherwise.
-    persistent = session == "persistent" or session is None and operation == "interactive"
-    if (type(resume) is not bool or session not in (None, *tables.QUERY_SESSIONS)
-            or resume and not persistent):
+    allowed = tables.QUERY_RETENTION_PAIRS[operation]
+    if type(resume) is not bool or (session, resume) not in allowed:
         raise ValueError("Invalid session or resume selector.")
     if permissions not in tables.PERMISSIONS:
         raise ValueError("Invalid permissions selector.")
@@ -158,16 +157,14 @@ def _names(query: dict) -> tuple[str, ...]:
         return (*sorted(tables.AUTH_FEATURES), "gui_sign_in")
     if operation is None:
         return tuple(feature["name"] for feature in tables.RUN_FEATURES)
-    chat, selected, scopes = operation == "interactive", query["selected"], tables.DISCOVERY_SCOPES
-    if query["permissions"] == tables.APP_TOOLS_PERMISSION:
-        # The profile's row, then what the question selects: the parts first.
-        order = sorted((name for name in tables.DISCOVERY_FEATURES if name in selected),
-                       key=lambda name: (scopes.get(name) != "selected", scopes.get(name) != "chat"))
-        return (tables.APP_TOOLS_PERMISSION, *order)
-    everywhere = (None, "chat" if chat else "run")
+    selected, scopes = query["selected"], tables.DISCOVERY_SCOPES
+    profile_order = tables.QUERY_PROFILE_SELECTION_ORDER.get(query["permissions"])
+    if profile_order is not None:
+        return (query["permissions"], *(name for name in profile_order if name in selected))
+    everywhere, native_by_default = tables.QUERY_DISCOVERY[operation]
     names = tuple(name for name in tables.DISCOVERY_FEATURES if scopes.get(name) in everywhere or name in selected)
     # The core lists the native tools for every run, and for a chat that names one.
-    if not chat or query["native_tools"]:
+    if native_by_default or query["native_tools"]:
         names += tuple(tables.NATIVE_TOOL_RULES["tools"])
     return names
 

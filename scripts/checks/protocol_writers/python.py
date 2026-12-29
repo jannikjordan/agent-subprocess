@@ -37,7 +37,66 @@ def sdk_lines(load) -> list[str]:
                       ("MAX_IMAGE_BASE64_BYTES", "x-aggregate-encoded-bytes")):
         lines.append(f"{name} = {images[key]}")
     lines.append(f"APP_TOOLS_PERMISSION = {query['x-app-profile']!r}")
+    lines += run_request_lines(load)
+    lines += status_query_lines(load)
     return lines
+
+
+def run_request_lines(load) -> list[str]:
+    """The session fields and nested opt-ins of a run request."""
+    run = load("run")
+    session = run["properties"]["session"]
+    default = session["default"]
+    if default not in session["enum"]:
+        raise ValueError("The default run session must be a session value")
+    fields = {value: {} if value == default else {"session": value} for value in session["enum"]}
+    variants = run["$defs"]["app_tools_request"]["oneOf"]
+    nested = []
+    for variant in variants:
+        if "x-opt-in" not in variant:
+            continue
+        members, feature = tuple(variant["required"]), variant["x-opt-in"]
+        if not members or not set(members) <= variant["properties"].keys() \
+                or feature not in load("common")["x-discovery-features"]:
+            raise ValueError("Invalid nested run opt-in")
+        nested.append(("app_tools", members, feature))
+    return [f"RUN_SESSION_DEFAULT = {default!r}",
+            f"RUN_SESSION_FIELDS = {fields!r}",
+            f"RUN_SESSION_ERROR = {run['x-run-check']['session']!r}",
+            f"RUN_NESTED_OPT_INS = {tuple(nested)!r}"]
+
+
+def status_query_lines(load) -> list[str]:
+    """The accepted retention pairs and fallback row layout of status questions."""
+    definitions = load("feature-status")["$defs"]
+    legacy, run = definitions["legacy_query"], definitions["run_query"]
+    operations = run["properties"]["operation"]["enum"]
+    pairs = {}
+    resumable = {None: legacy["x-resume-sessions"], **run["x-resume-sessions"]}
+    if set(resumable) != {None, *operations}:
+        raise ValueError("Resume sessions must cover each query operation")
+    for operation, sessions in resumable.items():
+        domain = (legacy if operation is None else run)["properties"]["session"]["enum"]
+        if not set(sessions) <= set(domain):
+            raise ValueError("Resume sessions must be in the query session domain")
+        pairs[operation] = tuple((session, resume) for session in domain for resume in (False, True)
+                                 if not resume or session in sessions)
+    scopes = feature_tables.discovery_scopes(load)
+    layouts = run["x-discovery-operations"]
+    if set(layouts) != set(operations) or any(
+        layout["scope"] not in scopes.values() or type(layout["native_tools"]) is not bool
+        for layout in layouts.values()
+    ):
+        raise ValueError("Invalid discovery operation layout")
+    discovery = {operation: ((None, layout["scope"]), layout["native_tools"])
+                 for operation, layout in layouts.items()}
+    # The app profile lists its selected parts first, then chat features, then other selections.
+    ordered = tuple(sorted(load("common")["x-discovery-features"],
+                           key=lambda name: (scopes.get(name) != "selected", scopes.get(name) != "chat")))
+    profile_order = {run["x-app-profile"]: ordered}
+    return [f"QUERY_RETENTION_PAIRS = {pairs!r}",
+            f"QUERY_DISCOVERY = {discovery!r}",
+            f"QUERY_PROFILE_SELECTION_ORDER = {profile_order!r}"]
 
 
 def render(data: dict, model) -> str:
