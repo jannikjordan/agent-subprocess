@@ -359,6 +359,7 @@ class CodexCompactTest(CompactCase):
             await self.refused(session, "turn_active")
             # The interrupt is acknowledged only once its turn is known.
             stop = asyncio.create_task(session.interrupt())
+            await asyncio.sleep(0)  # The task writes its command first.
             # This command runs behind the interrupt and proves it was taken.
             await self.refused(session, "turn_active")
             (self.root / "stopped").touch()

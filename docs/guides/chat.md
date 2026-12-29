@@ -92,6 +92,10 @@ Follow-up messages during a turn return `turn_active`.
 ⚠️ In a `user_cli` chat Claude runs commands from text that starts with `/`, so send only trusted input.
 `/clear` starts a new native session: save the ID of the new `SessionState`. See [text that starts with "/"](../reference/claude.md#text-that-starts-with-).
 
+### Keep a long chat small
+
+Between turns, `await session.compact()` shortens the context and `ContextUpdate` shows how full it is. `SessionRequest(context_window=...)` sets when the CLI compacts by itself. [Rules and limits](../reference/chat-events.md#compact-now)
+
 ### Render updates
 
 | Event or data | UI action |

@@ -127,6 +127,35 @@ A chat reports how full it is and when the CLI compacts it. Nothing has to be se
 
 `feature_status(operation="interactive", selected=("context_usage",))` on a `ProviderInfo` says whether a chat reports both. Runs and image runs do not, and an image run still fails on a compaction.
 
+### Compact now
+
+`await session.compact()` asks the CLI to shorten its own context, in a turn of its own.
+
+```python
+receipt = await session.compact()
+if receipt.outcome == "accepted":
+    ...  # TurnStarted, CompactionUpdate, TurnFinished
+```
+
+- It works only while no turn runs, yours or one the CLI started by itself. Otherwise it is rejected with `turn_active`.
+- The turn has no answer and no `usage_summary`. `CompactionUpdate.trigger` is `requested`.
+- It succeeds only when the CLI says so. Else `TurnFinished` is `failed` and `CompactionUpdate` carries the CLI's sentence, if it gave one.
+- `interrupt()` ends it as `interrupted`.
+- After a failed or interrupted compaction the chat stays usable. Codex keeps your messages, so do not send them again.
+- Claude needs its own `/compact` command, which it does not offer if your settings replace it. The command is then rejected with `unsupported_operation`, as in a chat with app tools.
+- Check `feature_status(operation="interactive", selected=("compact",))`.
+
+### Context window
+
+`SessionRequest(context_window=200_000)` makes the CLI work as if the window had that many tokens, so it compacts earlier.
+
+- It applies to every start and resume of the chat. `None`, the default, leaves it to the CLI.
+- Claude takes at least 100,000 and receives `--autocompact`. A Claude CLI that does not list the flag is refused.
+- If `CLAUDE_CODE_AUTO_COMPACT_WINDOW` reaches Claude, for example through `env_passthrough`, it wins over `context_window`.
+- Codex receives `model_context_window`.
+- The CLI may raise or cap the value. `ContextUpdate.window_tokens` shows what it uses.
+- A refused value ends the chat on its event stream with `invalid_request` or `unsupported_setting`, before the CLI starts a session.
+
 ### Command receipts
 
 - Each command returns a `CommandResult`, also present in the event stream.
