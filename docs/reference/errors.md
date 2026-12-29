@@ -51,7 +51,7 @@ The core's check of a run can raise `RunSettingError` before a run starts. See [
 | `auth_check_failed` | Unreadable account status, missing Codex home or inconsistent guard evidence | Check binary, account and routing. See [account checks](sign-in-status.md) |
 | `auth_device_disabled` | Codex device authorization disabled | Enable device code authorization in ChatGPT Security settings |
 | `auth_terminal_required` | GUI sign-in cannot complete on this host | Sign in using a terminal on the CLI host |
-| `auth_cleanup_unsafe` | Claude GUI cleanup could not be confirmed | Account status unknown; core retains claim and continues cleanup |
+| `auth_cleanup_unsafe` | Claude GUI or code sign-in cleanup could not be confirmed | Account status unknown; for GUI, core retains claim and continues cleanup |
 | `cli_too_old` | CLI below the required minimum | Upgrade the CLI or select a compatible executable |
 | `auth_code_rejected` | Claude Code did not accept the sign-in code | Start the sign-in again for a new link |
 | `auth_busy` | Another operation is changing provider credentials | Wait for that operation to finish |

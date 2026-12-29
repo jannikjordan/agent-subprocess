@@ -1,1 +1,1 @@
-**New Claude models:** any suffix such as `[2m]` works, and a limit on one model no longer refuses another's new short name. [Guide](docs/guides/model-catalog.md)
+**New Claude models:** suffixes of 1-16 ASCII letters or digits in brackets, such as `[2m]`, work. [Guide](docs/guides/model-catalog.md)

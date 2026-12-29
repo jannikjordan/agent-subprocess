@@ -93,8 +93,8 @@ async def sign_in(client: Client, show_device_challenge):
 - The snapshot can show an account that finished signing in during cleanup.
 - The terminal outcome still reflects the cancellation or timeout.
 
-For Claude GUI sign-in, `auth_cleanup_unsafe` takes precedence over
-cancellation or timeout. The account status is `unknown`. The core
+For Claude GUI and code sign-in, `auth_cleanup_unsafe` takes precedence over
+cancellation or timeout. The account status is `unknown`. For GUI, the core
 continues cleanup and retains the store claim after returning the result.
 
 ### Check sign-in availability
@@ -105,6 +105,7 @@ continues cleanup and retains the store claim after returning the result.
 - Codex offers device sign-in.
 - Claude offers GUI sign-in on qualified desktops and terminal sign-in when the caller
   provides supported handles.
+- Claude offers code sign-in when the CLI declares `auth login`. It is not tested with a real code.
 - On macOS, the GUI route requires graphics access in the caller's login session.
 - If that check fails, `gui_sign_in` reports `desktop_unavailable` and sign-in returns
   `auth_terminal_required` before launching login.
