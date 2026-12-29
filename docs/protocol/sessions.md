@@ -15,8 +15,8 @@ A peer advertising `interactive_event_credit` also supports the optional
 1. The core writes `hello`; the SDK checks it and writes `open_session`.
 2. The core starts the provider, attests it and writes a `session` event.
 3. The SDK writes commands (`send`, `approval_reply`, `interrupt`,
-   `set_mode`, `set_title`, `close`) at any time; each gets exactly one
-   `command_result` event.
+   `set_mode`, `set_title`, `compact`, `close`) at any time; each gets exactly
+   one `command_result` event.
 4. The core writes `session_event` frames for the session and its turns.
 5. After `close`, `cancel`, stdin EOF, a startup failure or the provider's
    exit, the core drains, cleans up and writes `finished` with a session
@@ -39,6 +39,7 @@ Use the [open-session schema](../../src/protocol/schema/open-session.schema.json
 | Profile | `permissions` (`user_cli` or `app_tools`), `workspace_trusted`, `approval_mode` |
 | Optional model and history | `model`, `model_literal` ([short names](inventory.md#model-catalog-extensions)), `effort`, `session`, `resume_session_id`, `title` |
 | Optional bounds | `startup_timeout_seconds`, `turn_deadline_seconds`, `approval_timeout_seconds`, `idle_close_seconds` ([effects](flow-control.md#session-bounds)) |
+| Optional context | `context_events` (needs `chat_context`), `context_window` (needs `chat_compact`) ([features](versioning.md#version-negotiation)) |
 | Optional launch | `executable`, `env_passthrough`, `trust_workspace`, `acknowledge_unrestricted` |
 
 [App-only sessions](app-tools.md#interactive-app-only-sessions) use their own shape.
