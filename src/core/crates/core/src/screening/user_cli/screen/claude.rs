@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::providers::split_variant;
-use crate::rules::model_catalog::family_token;
+use crate::rules::model_catalog::{family_token, id_family};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -319,11 +319,11 @@ fn model_key(model: &str) -> &str {
 /// `opusplan` runs one model in plan mode and another outside it.
 const NOT_A_MODEL: [&str; 3] = ["default", "best", "opusplan"];
 
-/// The family an ID carries. A plain word is its own family, known here or not.
+/// The family a full ID names. A plain word is its own family, known here or not.
 fn family(model: &str) -> Option<&str> {
     let (model, _) = split_variant(model);
-    if let Some(id) = model.strip_prefix("claude-") {
-        return id.split('-').next();
+    if model.starts_with("claude-") {
+        return id_family(Provider::Claude, model);
     }
     (family_token(model) && !NOT_A_MODEL.contains(&model)).then_some(model)
 }

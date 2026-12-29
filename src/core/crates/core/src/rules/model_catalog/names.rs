@@ -21,12 +21,11 @@ fn number(part: &str) -> bool {
 }
 
 /// The vendor prefix of an ID, then its parts in any order: one word is the
-/// family, numbers are the version, a date is left out.
-pub(super) fn known_name(provider: Provider, id: &str) -> Option<Name> {
-    let (base, suffix) = split_variant(id);
-    let (prefix, vendor, joint) = match provider {
-        Provider::Codex => ("gpt-", "GPT", "-"),
-        Provider::Claude => ("claude-", "Claude", " "),
+/// family, numbers are the version, a date is left out. `base` has no variant.
+fn id_parts(provider: Provider, base: &str) -> Option<(&str, Vec<&str>)> {
+    let prefix = match provider {
+        Provider::Codex => "gpt-",
+        Provider::Claude => "claude-",
     };
     let mut word = None;
     let mut version = Vec::new();
@@ -39,7 +38,21 @@ pub(super) fn known_name(provider: Provider, id: &str) -> Option<Name> {
             return None;
         }
     }
-    let word = word?;
+    Some((word?, version))
+}
+
+/// The family a full ID names, with or without a version.
+pub(crate) fn id_family(provider: Provider, id: &str) -> Option<&str> {
+    id_parts(provider, split_variant(id).0).map(|(word, _)| word)
+}
+
+pub(super) fn known_name(provider: Provider, id: &str) -> Option<Name> {
+    let (base, suffix) = split_variant(id);
+    let (word, version) = id_parts(provider, base)?;
+    let (vendor, joint) = match provider {
+        Provider::Codex => ("GPT", "-"),
+        Provider::Claude => ("Claude", " "),
+    };
     if version.is_empty() {
         return None;
     }

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 mod listing;
 mod names;
 pub(crate) use listing::listing;
+pub(crate) use names::id_family;
 
 pub(crate) const REPLY_BUDGET: usize = 2 * 1024 * 1024;
 pub(crate) const FEATURE: &str = "model_catalog";

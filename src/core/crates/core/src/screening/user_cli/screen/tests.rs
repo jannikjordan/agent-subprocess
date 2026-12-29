@@ -851,6 +851,9 @@ fn a_plain_word_is_its_own_family() {
         assert!(!allowed("claude-opus-5", model), "{model}");
     }
     assert!(!allowed("claude-mythos-1", "mythos"));
+    assert!(!allowed("claude-1-mythos", "mythos"));
+    assert!(!allowed("claude-3-5-sonnet-20241022", "sonnet"));
+    assert!(!allowed("claude-sonnetnext-5", "sonnet"));
     assert!(!allowed("claude-sonnet-5", "opusplan"));
     assert!(!allowed("opus", "opusplan"));
     assert!(allowed("sonnet", "claude-opus-5"));
