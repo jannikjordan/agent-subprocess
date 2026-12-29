@@ -1,4 +1,4 @@
-use super::trees::Trees;
+use super::trees::{Room, Trees};
 use super::*;
 use crate::rules::sub_agents::Limits;
 
@@ -111,4 +111,51 @@ fn an_approval_ends_in_the_turn_its_card_named() {
             assert_eq!(card["turn_id"], "t2");
         });
     });
+}
+
+#[test]
+fn a_stop_after_an_ended_one_says_its_own_limit() {
+    let limit_notices = |session: &mut Session<'_>| {
+        let said = frames(session);
+        said.iter().filter(|frame| frame["data"]["reason"] == "agent_limit").count()
+    };
+    let interrupt = |session: &mut Session<'_>, id: &str| {
+        let command = json!({"type":"interrupt"}).as_object().unwrap().clone();
+        let result = session.writer.reserve_command_slot();
+        session.command(id.into(), command, result).unwrap();
+    };
+    for closing in [false, true] {
+        crate::session::tests::with_turn(|mut session, _controls, provider, mut events, _| {
+            let (_, close) = tokio::sync::watch::channel(None);
+            break_a_limit_by_joining(&mut session, provider.cli_place());
+            session.turn = None;
+            session.trees.turn_ended(1, true);
+            // Only agents hold the first stop, which ends after the trees settled.
+            interrupt(&mut session, "first");
+            session.agents_running = true;
+            join(&mut session);
+            assert!(session.interrupt.is_some());
+            assert_eq!(limit_notices(&mut session), 1);
+            // The pump reads from the ledger that no agent runs any more.
+            session.pump(&mut events, &close, false).unwrap();
+            assert!(session.interrupt.is_none());
+            session.open_cli_turn(3, provider.cli_place());
+            let third = json!({"agent_id":"c", "execution":1, "state":"running"});
+            session.trees.started(3, third, Room {
+                open: true,
+                deadline: None,
+                execution: session.writer.agent_place(),
+                tree: session.writer.tree_place(),
+            });
+            if closing {
+                session.closing = true;
+            } else {
+                interrupt(&mut session, "second");
+            }
+            session.turn_result(3, "completed", Some(1), None);
+            session.finish_cli_turns();
+            session.settle_trees().unwrap();
+            assert_eq!(limit_notices(&mut session), 1, "closing={closing}");
+        });
+    }
 }

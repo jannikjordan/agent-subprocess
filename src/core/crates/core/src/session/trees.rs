@@ -168,11 +168,12 @@ impl Trees {
     /// An execution that was given to another turn than its own: the app saw
     /// that turn on its start, so everything later of it has it too.
     pub(super) fn reassign(&mut self, data: &Value, turn: u64) {
-        if self.reassigned.len() >= HIDDEN {
+        let key = key(data);
+        if self.reassigned.len() >= HIDDEN && !self.reassigned.contains_key(&key) {
             self.forget_reassigned();
         }
         self.reassignments += 1;
-        self.reassigned.insert(key(data), (self.reassignments, turn));
+        self.reassigned.insert(key, (self.reassignments, turn));
     }
 
     /// Make room: drop the oldest entry of an execution that no longer runs.
