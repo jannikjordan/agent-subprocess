@@ -17,6 +17,7 @@ pub(super) fn chat() -> Settings {
         configured: None,
         child_requests: ChildRequests::AsBefore,
         provider_turns: true,
+        context_events: false,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection { model: None, effort: None },
@@ -50,6 +51,8 @@ pub(super) fn open<'a>(
         initialized: true,
         refused: false,
         answered: false,
+        slash: false,
+        compaction: Default::default(),
     });
     events.ledger(|ledger| ledger.turn_opened(1));
     (connection, peer)

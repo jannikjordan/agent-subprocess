@@ -14,7 +14,7 @@ pub(super) struct Prompt {
     pub(super) policy_check: Option<StoreCheck>,
     pub(super) write: Option<PromptWrite>,
     /// The app's text starts with "/".
-    slash: bool,
+    pub(super) slash: bool,
 }
 
 pub(super) struct PromptWrite {
