@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.21.0
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- A chat now also yields `ContextUpdate` and `CompactionUpdate`. Skip event kinds that your app does not handle.
+- Update a separately installed core together with the SDK. A 0.20 core is refused.
+
+### Added
+
+- **Chats:** `compact()` asks the CLI to shorten the context now. [Guide](docs/reference/chat-events.md#compact-now)
+- **Chats:** `ContextUpdate` shows how full a chat is, `CompactionUpdate` when the CLI compacts it. [Guide](docs/reference/chat-events.md)
+- **Chats:** `context_window` sets the window size the CLI works with. [Guide](docs/reference/chat-events.md#context-window)
+
+### Fixed
+
+- **Sub-agents:** Limits broken by joined trees are reported during an interrupt or close too.
+- **Sub-agents:** Moved tasks and approvals keep the turn they are shown with.
+
+### Maintenance
+
+- **Docs:** Sign-in status is now part of host auth, and approval policies are part of the approval scope page.
+- **Tests:** Core tests no longer fail when a busy machine stalls for a few seconds.
+
 ## 0.20.0
 
 <!-- Generated from changes/ -->

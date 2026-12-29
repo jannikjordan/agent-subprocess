@@ -139,6 +139,7 @@ MCP servers and plugins.
 | 0.18.0 | New repository layout with `src/core` and `src/sdks`, core source sorted by topic, the core leaves the host's terminal by itself on macOS and Linux |
 | 0.19.0 | One naming for both model lists, Codex short names in chats and restricted runs, sub-agent work in chats, SDK checks moved to the core |
 | 0.20.0 | Claude sign-in with a link and a pasted code, new Claude models and short bracketed suffixes of letters and digits without a library update |
+| 0.21.0 | Context use and compactions of chats as events, compaction on request, own context window size |
 
 ### Verification goals and limits
 
