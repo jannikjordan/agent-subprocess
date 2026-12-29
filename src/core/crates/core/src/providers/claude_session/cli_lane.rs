@@ -58,6 +58,7 @@ impl Connection<'_> {
             }
             return Box::pin(self.approval(frame, closing, false)).await;
         }
+        self.observe_answers(&frame).await?;
         self.observe_spawns(&frame);
         if !shown || closing {
             return Ok(());

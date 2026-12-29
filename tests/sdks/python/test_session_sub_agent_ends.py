@@ -14,12 +14,12 @@ from agent_subprocess._models import SessionRequest
 from agent_subprocess._settings import read_chat
 from test_native_sessions import (
     CLAUDE_ID, CODEX_ID, CODEX_TURN, claude_control, claude_response, codex_command, codex_completed,
-    codex_decision, codex_notification, codex_turn, expected, native,
+    claude_scenario, codex_decision, codex_notification, codex_turn, expected, native,
 )
 from test_session_agents import (
     CHILD, CHILD_TURN, LATE_TURN, STOP_LIMIT, child_spawned, child_turn, started, task,
 )
-from test_provider_turns import MINE
+from test_provider_turns import MINE, user
 from test_session_clear import NEW_ID, clear, confirmed, message, stop_task
 from test_session_sub_agents import SHORT_WAIT, SHOWN, child_answer, done, read, said, second, stopped, used
 
@@ -278,6 +278,31 @@ class SubAgentEndTest(sessions.NativeSessionCase):
                 script = self.claude(*started(), done(), *steps, native("claude.result"))
                 events = await self.watched(script, until=AgentsFinished, hooks=SHORT_WAIT)
                 self.assertEqual(self.ends(events)[:3], ["completed", "TurnFinished", "finished False"])
+
+    async def held_after_an_end(self, *steps, ended=(done(),)):
+        """What ends a first turn whose frames after a background end are held until one names its message."""
+        script = claude_scenario(
+            self.workspace, "manual", user("First", "default"), native("claude.system_init"), *started(), *ended,
+            native("claude.system_init"), *steps, requested("msg_next", user_message_uuid=MINE),
+            native("claude.result", user_message_uuid=MINE),
+        )
+        events = await self.watched(script, until=AgentsFinished, hooks=SHORT_WAIT)
+        return self.ends(events)
+
+    @needs_debug_core
+    async def test_a_held_tool_result_of_another_turn_answers_no_end(self):
+        ends = await self.held_after_an_end(said("own", uuid="00000000-0000-4000-8000-000000000092"), tool_result())
+        self.assertIn("finished False", ends)
+
+    @needs_debug_core
+    async def test_a_held_tool_result_from_before_an_end_answers_none(self):
+        ends = await self.held_after_an_end(tool_result(), done(), ended=())
+        self.assertIn("finished False", ends)
+
+    @needs_debug_core
+    async def test_a_held_tool_result_of_the_running_turn_still_answers_its_end(self):
+        ends = await self.held_after_an_end(tool_result())
+        self.assertIn("finished True", ends)
 
     @needs_debug_core
     async def test_an_end_the_ledger_refused_answers_no_expected_turn(self):

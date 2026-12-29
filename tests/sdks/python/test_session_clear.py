@@ -10,7 +10,7 @@ from agent_subprocess import AnswerSnapshot, ApprovalRequest, SessionFinished, S
 from test_native_sessions import (
     CLAUDE_ID, claude_approval, claude_response, claude_scenario, expected, native,
 )
-from test_provider_turns import MINE, ended, notified, said, user
+from test_provider_turns import MINE, ended, notified, origin, said, user
 from test_session_agents import claude_child_approval, started, task, wait_for_path
 
 NEW_ID = "00000000-0000-4000-8000-000000000c2b"
@@ -381,6 +381,17 @@ class ClearTest(ClearCase):
             seen = await self.turn(session, events, "/clear")
             seen += await self.turn(session, events, "Next")
             self.assertEqual(self.texts(seen), ["next"])
+            await self.close(session, events)
+
+    @needs_debug_core
+    async def test_a_result_of_a_left_run_completes_no_turn_of_the_cli(self):
+        script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), init(NEW_ID),
+                  said("busy", session_id=NEW_ID), ended("late", 4, session_id=NEW_ID, **origin())]
+        async with self.old_agent(script) as (_, session):
+            events = session.events()
+            await self.turn(session, events, "First")
+            await self.turn(session, events, "/clear")
+            self.assertEqual((await self.until(events, TurnFinished)).outcome, "interrupted")
             await self.close(session, events)
 
     @needs_debug_core

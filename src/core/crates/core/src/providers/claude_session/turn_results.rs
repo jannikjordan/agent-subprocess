@@ -38,8 +38,9 @@ impl Connection<'_> {
         // What an `init` opened ends here, whoever's it was.
         self.turns.fresh = false;
         if self.names_open_turn(frame) {
-            self.turns.result();
+            // Held frames are read before the result closes what they show.
             self.claim(true, closing).await?;
+            self.turns.result();
             let silent = self.open_turn()
                 .filter(|turn| !turn.answered && !turn.refused && turn.requested.is_none());
             if let Some(turn) = silent.map(|turn| turn.id)
@@ -65,8 +66,8 @@ impl Connection<'_> {
         if open.is_some() && !self.turns.named && unclear {
             if open.is_some_and(|turn| turn.interrupt.is_some()) && aborted(frame) {
                 // The app's own stop covers every turn.
-                self.turns.result();
                 self.claim(true, closing).await?;
+                self.turns.result();
                 return Ok(false);
             }
             if apart {
@@ -99,8 +100,10 @@ impl Connection<'_> {
             Lane::Direct => self.open_cli(closing).await?,
             Lane::Cli(_) => {}
         }
-        let cause = self.turns.cause(&frame["origin"]["runId"]);
-        self.end_cli(outcome(frame), cause, Some(frame)).await
+        let run = &frame["origin"]["runId"];
+        let cause = self.turns.cause(run);
+        let outcome = if self.cleared.left_run(run) { "interrupted" } else { outcome(frame) };
+        self.end_cli(outcome, cause, Some(frame)).await
     }
 
     /// No result ends the interrupted turn except as the proof that it ended.
