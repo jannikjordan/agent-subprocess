@@ -899,6 +899,8 @@ STATUS_ROW = {
             'live_usage',
             'turn_usage',
             'context_usage',
+            'compact',
+            'context_window',
             'max_turns',
             'usage_headroom',
             'image_input',
@@ -1023,6 +1025,8 @@ STATUS = _ClosedMembers({
                         'live_usage',
                         'turn_usage',
                         'context_usage',
+                        'compact',
+                        'context_window',
                         'max_turns',
                         'usage_headroom',
                         'image_input',
@@ -1649,6 +1653,7 @@ SESSION_COMMANDS = {
     'set_title': {
         'title': Field(_is_nonempty_str),
     },
+    'compact': {},
     'close': {},
 }
 AUTH_EVENT = _ClosedMembers({

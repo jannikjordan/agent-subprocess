@@ -57,6 +57,7 @@ def render(data: dict, model) -> str:
     lines.append(f"pub(crate) const MAX_ENV_NAMES: usize = {chat['properties']['env_passthrough']['maxItems']};")
     required = [key for key in chat["required"] if key not in ("type", "session_ref", "provider", "cwd")]
     lines += [f"pub(crate) const {name}: &[&str] = {rust_strs(keys)};" for name, keys in (("CHAT_REQUIRED", required), ("CHAT_USER_REQUIRED", chat["else"]["required"]))]
+    lines.append(f"pub(crate) const CLAUDE_CONTEXT_WINDOW_MINIMUM: i64 = {chat['properties']['context_window']['x-claude-minimum']};")
     lines.append('#[cfg(target_os = "macos")]')
     lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(model.macos_installer_routes())};")
     for constant, selection in (("CHECK_SETTINGS", "selection"), ("CHAT_SETTINGS", "chat_selection")):

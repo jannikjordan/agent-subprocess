@@ -76,7 +76,8 @@
         "app_tools": {"$ref": "#/$defs/setting", "default": null},
         "system_prompt": {"$ref": "#/$defs/setting", "default": null},
         "model_literal": {"$ref": "#/$defs/setting", "default": false},
-        "sub_agents": {"$ref": "#/$defs/setting", "default": null}
+        "sub_agents": {"$ref": "#/$defs/setting", "default": null},
+        "context_window": {"$ref": "#/$defs/setting", "default": null}
       }
     },
     "setting": {
