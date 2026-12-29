@@ -6,9 +6,12 @@
 
 ### Upgrade notes
 
+- Set `model_literal=True` in Codex chats whose model ID is one plain lowercase word. Such a word is a short name now.
 - Pass a mapping to `Client(executables=...)`. A truthy value without usable `.items()` raises `ValueError`.
+- Call `feature_status` outside an event loop. It can now start the core and block for a moment.
 - Replace `ModelInfo.model` with `id`, and `aliases` with `family` and `is_latest`. [Table](docs/guides/model-catalog.md#upgrade-from-018)
 - Read stored model lists again. A pickled `ModelInfo` from 0.18 loads with `family` as `None`.
+- List providers again instead of loading a `ProviderInfo` pickled by 0.18. It no longer carries what `feature_status` needs.
 - Match `TurnFinished` by `turn_id`, not by order. Chats can contain turns your app did not send.
 - Update the core together with the SDK. An older core now ends every operation with one `core_error` and receives no request.
 - Handle `session_busy` for `user_cli` runs. It was reported as `core_error` without a resume.
@@ -39,7 +42,7 @@
 
 ### Changed
 
-- **Model list:** Claude has no `default` entry now; `is_default` marks that model. [Guide](docs/guides/model-catalog.md)
+- **Model list:** Claude has no `default` entry now; `is_default` marks that model if the CLI names it. [Guide](docs/guides/model-catalog.md)
 - **Model list:** Both providers list each model once, with `family`, `is_latest` and `is_default`.
 - **Chats:** `TurnStarted.command_id` can be `None` and `TurnFinished.follows_turn_id` is new.
 - **Python:** the core decides whether a chat is allowed and which decision an approval policy sends.

@@ -110,7 +110,7 @@ host's terminal by itself.
 
 **0.19.0.** Named the models of both providers one way, with Codex short
 names in chats and restricted runs. Chats show sub-agent work and go on
-after `/clear`. The core checks settings for the Python SDK.
+after `/clear` in Claude chats. The core checks settings for the Python SDK.
 [Model catalog](../guides/model-catalog.md),
 [sub-agents](../reference/chat-events.md#sub-agents)
 
