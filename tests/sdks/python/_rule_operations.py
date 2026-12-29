@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_native_sessions as scripts
+from _rule_frames import _SEEN, _auth_call
 from _rule_launches import _claude as _claude_chat, _codex as _codex_chat
 from _rule_public import reduce
 from _rule_values import CASES, value
@@ -21,9 +22,7 @@ _TRUST_SERVER = Path(__file__).with_name("_trust_app_server.py")
 
 
 async def _sign_in(client, provider: str, method: str, **options):
-    async with client.start_sign_in(provider, method=method, **options) as session:
-        events = [event async for event in session.events()]
-        return [events, await session.wait()]
+    return await _auth_call(client, provider, "sign_in", method, **options)
 
 
 def _cli(recorder, directory: Path, name: str, scenario: dict) -> str:
@@ -69,10 +68,13 @@ async def _accounts(recorder, directory: Path, result: dict) -> None:
         client = Client(executables={"codex": _cli(recorder, directory, f"logout-{name}", _codex(script))})
         await _answer(recorder, result, f"sign_out/codex/{name}",
                       lambda: client.sign_out("codex", deadline_seconds=_DEADLINE))
-    device = _codex([start(), completed(LOGIN_ID, True), challenge("SYNT-HETIC"), *read_account(3, ELIGIBLE)])
+    # A challenge nobody has read is dropped when the sign-in ends, so the CLI ends it only after that.
+    device = _codex([start(), completed(LOGIN_ID, True), challenge("SYNT-HETIC"),
+                     {"wait_for_file": _SEEN, "timeout_ms": 10000}, *read_account(3, ELIGIBLE)])
     client = Client(executables={"codex": _cli(recorder, directory, "device", device)})
     await _answer(recorder, result, "start_sign_in/codex/device",
-                  lambda: _sign_in(client, "codex", "device", deadline_seconds=_DEADLINE))
+                  lambda: _sign_in(client, "codex", "device", seen=directory / _SEEN,
+                                   deadline_seconds=_DEADLINE))
     for name, account in CASES["operations"]["claude_accounts"].items():
         client = Client(executables={"claude": _cli(recorder, directory, f"claude-{name}", _claude(account))})
         await _answer(recorder, result, f"auth_status/claude/{name}",
