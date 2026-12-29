@@ -98,9 +98,10 @@ Before offering Claude browser sign-in, check `gui_sign_in` with
 ## Output and reports
 
 Structured output, task reports and explicit answer deltas can raise
-`RunSettingError` at operation entry, before a handle, event or core process exists.
+`RunSettingError` at operation entry, before a handle, an event or a provider CLI exists. The core decides it.
 
-1. Check static eligibility with `ProviderInfo.feature_status(...)` for the selected permission and session mode, without a subprocess.
+1. Check eligibility with `ProviderInfo.feature_status(...)` for the selected permission and session mode.
+   It starts no provider CLI, but can briefly block to start the core.
 2. Catch `RunSettingError` around `await client.run(...)` or the whole `async with client.start(...)` block.
 
 At run start, installation and runtime checks still happen.
