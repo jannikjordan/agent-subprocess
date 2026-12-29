@@ -169,8 +169,10 @@ impl<'a> Connection<'a> {
         }
         let first = !self.attested;
         let cleared = self.cleared.settled();
-        if let Some((id, builtin)) = self.pending_commands.take() {
-            self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
+        if let Some((id, builtins)) = self.pending_commands.take() {
+            let ours = id.is_some() && id == self.native_id;
+            self.builtins = self.builtins.and(if ours { builtins } else { Default::default() });
+            self.report_commands().await?;
         }
         self.attested = true;
         // The new identity is published before anything of its session.

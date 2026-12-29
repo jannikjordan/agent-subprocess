@@ -35,19 +35,29 @@ pub(super) fn invalid_title() -> Failure {
 impl<'a> Connection<'a> {
     pub(super) fn observe_commands(&mut self, frame: &Value) {
         let id = frame["session_id"].as_str().filter(|id| is_session_id(id));
-        let builtin = codec::supports_rename(&frame["commands"]);
+        let builtins = codec::Builtins::of(&frame["commands"]);
         if self.attested {
             if id.is_some() && id == self.native_id.as_deref() {
-                self.rename_builtin &= builtin;
+                self.builtins = self.builtins.and(builtins);
             }
         } else {
             // Reconcile the latest list at attestation and retain any conflict.
-            let consistent = self
-                .pending_commands
-                .as_ref()
-                .is_none_or(|(previous, builtin)| previous.as_deref() == id && *builtin);
-            self.pending_commands = Some((id.map(str::to_owned), builtin && consistent));
+            let builtins = match &self.pending_commands {
+                Some((previous, kept)) if previous.as_deref() == id => builtins.and(*kept),
+                Some(_) => Default::default(),
+                None => builtins,
+            };
+            self.pending_commands = Some((id.map(str::to_owned), builtins));
         }
+    }
+
+    /// Tell the driver whether `compact` is available, when that changes.
+    pub(super) async fn report_commands(&mut self) -> Result<()> {
+        if self.app.is_none() && self.compact_reported != Some(self.builtins.compact) {
+            self.compact_reported = Some(self.builtins.compact);
+            self.events.send(ProviderEvent::CompactCommand(self.builtins.compact)).await?;
+        }
+        Ok(())
     }
 
     pub(super) fn observe_title(&mut self, frame: &Value) {
@@ -62,7 +72,7 @@ impl<'a> Connection<'a> {
             self.rename_notice_ids.insert(id.to_owned());
         }
         // A full history cannot vouch for a later notice.
-        self.rename_builtin &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
+        self.builtins.rename &= self.rename_notice_ids.len() < RENAME_NOTICE_IDS;
         if let Some(rename) = &mut self.rename
             && codec::prompt_match(frame, &rename.prompt_id) != Some(false)
         {
@@ -81,7 +91,7 @@ impl<'a> Connection<'a> {
                 "unsupported_operation",
                 "Claude has not attested the session.",
             )
-        } else if !self.rename_builtin {
+        } else if !self.builtins.rename {
             rename_unavailable()
         } else if !valid_title(&title) {
             invalid_title()

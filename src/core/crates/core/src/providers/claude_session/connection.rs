@@ -52,7 +52,8 @@ impl<'a> Connection<'a> {
             model: None,
             title: settings.title.clone(),
             rename: None,
-            rename_builtin: false,
+            builtins: Default::default(),
+            compact_reported: None,
             pending_commands: None,
             prompt_ids: PromptIds::default(),
             result_ids: HashSet::new(),
@@ -166,7 +167,7 @@ impl<'a> Connection<'a> {
                     if self.settings.requires_initialize_mode() || mode.is_some() {
                         check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
-                    self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
+                    self.builtins = body.get("commands").map(codec::Builtins::of).unwrap_or_default();
                     return Ok(());
                 }
                 Some("control_request") => {
@@ -207,6 +208,7 @@ impl<'a> Connection<'a> {
         } else {
             "awaiting_attestation"
         };
+        self.report_commands().await?;
         self.events
             .send(ProviderEvent::Ready(self.report(state), self.can_reopen()))
             .await?;

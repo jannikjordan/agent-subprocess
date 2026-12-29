@@ -171,7 +171,8 @@ impl<'a> Session<'a> {
             }
             event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
             | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
-            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent | ProviderEvent::Agent(..) | ProviderEvent::AgentAnswered(..)) => self.turn_event(event)?,
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent | ProviderEvent::Agent(..) | ProviderEvent::AgentAnswered(..)
+            | ProviderEvent::CompactCommand(_)) => self.turn_event(event)?,
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {
@@ -282,6 +283,9 @@ impl<'a> Session<'a> {
     fn turn_event(&mut self, event: ProviderEvent) -> Result<()> {
         match event {
             ProviderEvent::UnwantedAgent => return self.unwanted_agent(),
+            ProviderEvent::CompactCommand(advertised) => {
+                self.compact_refusal = (!advertised).then_some(crate::providers::compaction::UNADVERTISED);
+            }
             ProviderEvent::AgentAnswered(agent, execution) => self.trees.answered(&(agent, execution)),
             ProviderEvent::Agent(turn, data, follows) => return self.agent_event(turn, data, follows),
             ProviderEvent::TurnFailure(turn, failure) => self.note_turn_failure(turn, failure),

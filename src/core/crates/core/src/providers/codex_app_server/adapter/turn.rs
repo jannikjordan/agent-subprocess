@@ -24,6 +24,8 @@ pub(super) struct Turn {
     pub(super) early_bytes: usize,
     pub(super) usage: Option<ThreadUsage>,
     pub(super) compaction: compaction::Compaction,
+    /// Set on a turn that only compacts.
+    pub(super) requested: Option<Requested>,
 }
 
 impl Turn {
@@ -88,6 +90,22 @@ impl Turn {
 
     pub(super) fn receive(&mut self, message: Message) -> Result<()> {
         match message {
+            // A compaction is acknowledged without its turn, which keeps the limit.
+            Message::Response { id, .. } if self.requested.is_some() && self.start.as_ref() == Some(&id) => {
+                self.start = None;
+            }
+            Message::Error { id, error }
+                if self.start.as_ref() == Some(&id)
+                    && self.requested.is_some()
+                    && compact::unknown_method(&error).is_some() =>
+            {
+                self.start = None;
+                self.start_by = None;
+                self.outcome = Some("failed");
+                if let Some(requested) = &mut self.requested {
+                    requested.refusal = compact::unknown_method(&error);
+                }
+            }
             Message::Response { id, result } if self.start.as_ref() == Some(&id) => {
                 self.start = None;
                 self.start_by = None;

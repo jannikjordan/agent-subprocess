@@ -95,6 +95,7 @@ async fn stalled(provider: Provider) {
         child_requests: crate::session::authority::ChildRequests::AsBefore,
         provider_turns: false,
         context_events: false,
+        context_window: None,
         sub_agents: Default::default(),
         app_tools: None,
         cwd: cwd.to_str().unwrap().into(),

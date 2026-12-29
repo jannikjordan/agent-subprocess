@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 pub(crate) const FEATURE: &str = "chat_context";
 /// The name of the feature in a status.
 pub(crate) const USAGE: &str = "context_usage";
+/// The setting and feature that names the window the CLI works with.
+pub(crate) const WINDOW: &str = "context_window";
 /// The kind of the event.
 pub(crate) const KIND: &str = "context";
 

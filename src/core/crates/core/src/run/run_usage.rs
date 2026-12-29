@@ -333,6 +333,14 @@ impl InteractiveUsage {
         self.summary(false)
     }
 
+    /// Counts that a compaction used: no turn of the app pays for them.
+    pub(crate) fn absorb(&mut self, total: Totals) {
+        self.awaiting_replay = false;
+        self.totals.record_counts(total);
+        self.baseline = self.totals.live;
+        self.previous = None;
+    }
+
     pub(crate) fn summary(&self, completed: bool) -> Option<RunUsage> {
         if !self.sampled {
             return None;

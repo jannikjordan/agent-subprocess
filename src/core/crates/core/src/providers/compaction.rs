@@ -11,6 +11,12 @@ const USED_IDS: usize = 64;
 
 /// The kind of the event.
 pub(crate) const KIND: &str = "compaction";
+/// The session command and feature that asks for a compaction.
+pub(crate) const COMMAND: &str = "compact";
+/// Claude's own command list has no `compact`, or not its own.
+pub(crate) const UNADVERTISED: &str = "Claude did not advertise a local compact command.";
+/// The app profile blocks the CLI's commands.
+pub(crate) const APP_ONLY: &str = "A Claude app_tools session blocks the CLI's commands, so compact() is unavailable. Use a user_cli session.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trigger {

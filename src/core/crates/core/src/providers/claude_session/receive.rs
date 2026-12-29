@@ -62,7 +62,8 @@ impl<'a> Connection<'a> {
         self.turn_compaction(&frame).await?;
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
-                self.observe_commands(&frame)
+                self.observe_commands(&frame);
+                self.report_commands().await?;
             }
             Some("system")
                 if frame["subtype"] == "session_title_changed"
@@ -143,6 +144,11 @@ impl<'a> Connection<'a> {
     /// text as a command it does not run.
     async fn turn_record(&mut self, frame: &Checked) -> Result<()> {
         let turn = self.turn.as_mut().expect("open turn");
+        // A compaction has no answer to show, and Claude's sentence about a
+        // failure is the compaction's message.
+        if turn.requested.is_some() {
+            return Ok(());
+        }
         if codec::prompt_match(frame, &turn.prompt_id) != Some(false)
             && let Some(failure) = frame.as_object().and_then(|record| {
                 let ended = turn.outcome.is_some();
@@ -193,6 +199,12 @@ impl<'a> Connection<'a> {
             _ if self.failed => "failed",
             _ => return Err(codec::invalid().into()),
         };
+        let turn = self.turn.as_ref().expect("open turn");
+        let requested = turn.requested.as_ref().filter(|_| !self.failed);
+        let outcome = match requested {
+            Some(requested) => requested.outcome(turn.interrupt.is_some() || outcome == "interrupted"),
+            None => outcome,
+        };
         // What waits for a record of this turn is shown or refused
         // while the turn is still open.
         let id = self.turn.as_ref().unwrap().id;
@@ -202,6 +214,9 @@ impl<'a> Connection<'a> {
         self.events.stop_grants(id);
         let turn = self.turn.as_mut().unwrap();
         turn.outcome = Some(outcome);
+        if turn.requested.is_some() {
+            return Ok(());
+        }
         let summary = if self.settings.configured.is_none()
             && !self.failed
             && self.native_id.is_some()

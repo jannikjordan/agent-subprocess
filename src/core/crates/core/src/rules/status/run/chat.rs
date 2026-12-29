@@ -2,8 +2,8 @@
 //! and what the inventory found about its candidate.
 
 use super::Ask;
-use super::evaluate::{Closed, Selected, closed, policy_route, unsupported};
-use crate::providers::context;
+use super::evaluate::{Closed, Selected, closed, needs, policy_route, unsupported};
+use crate::providers::{Provider, compaction, context};
 use crate::rules::check::chat::validate_mode;
 use crate::rules::evidence;
 use crate::rules::run_rules::table;
@@ -49,7 +49,7 @@ pub(super) fn worker_bits(ask: &Ask, selected: &Selected) -> Vec<&'static str> {
     if elevated(ask, selected).next().is_some() {
         bits.push(PERMISSION_MODES_BIT);
     }
-    if selected.has(context::USAGE) {
+    if [context::USAGE, context::WINDOW, compaction::COMMAND].iter().any(|name| selected.has(name)) {
         bits.push(context::FEATURE);
     }
     // The view needs the fields and turns of both earlier features.
@@ -95,6 +95,17 @@ pub(super) fn compatible(ask: &Ask) -> Result<(), Closed> {
     Err(unsupported(problem.unwrap_or_else(|| {
         table::STATUS_CHAT_INCOMPATIBLE.replace("{label}", ask.label())
     })))
+}
+
+/// What the CLI's help says about the window flag. Only Claude has a launch
+/// flag for it.
+pub(super) fn window(ask: &Ask, selected: &Selected) -> Result<(), Closed> {
+    if ask.facts.provider != Provider::Claude || !selected.has(context::WINDOW) {
+        return Ok(());
+    }
+    let key = format!("{}/{}/{}", selected.profile, selected.keep, context::WINDOW);
+    let problem = ask.route(&key).ok_or_else(|| needs(ask, context::WINDOW, "feature_checks"))?;
+    problem.clone().map_or(Ok(()), |problem| Err(unsupported(problem)))
 }
 
 /// What the session version facts refuse for a fresh ephemeral chat.

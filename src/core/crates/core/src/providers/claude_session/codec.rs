@@ -24,19 +24,44 @@ pub(super) fn id(value: &Value) -> Result<&str> {
         .ok_or_else(|| invalid().into())
 }
 
-pub(super) fn supports_rename(commands: &Value) -> bool {
+/// Which of the commands the library sends the CLI advertises as its own.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Builtins {
+    pub(super) rename: bool,
+    pub(super) compact: bool,
+}
+
+impl Builtins {
+    pub(super) fn of(commands: &Value) -> Self {
+        Self {
+            rename: supports_builtin(commands, "rename"),
+            compact: supports_builtin(commands, "compact"),
+        }
+    }
+
+    /// Only what both lists advertise stays.
+    pub(super) fn and(self, other: Self) -> Self {
+        Self {
+            rename: self.rename && other.rename,
+            compact: self.compact && other.compact,
+        }
+    }
+}
+
+/// Exactly one command answers to the name, and it is the CLI's own.
+fn supports_builtin(commands: &Value, name: &str) -> bool {
     let Some(commands) = commands.as_array() else {
         return false;
     };
     let mut candidates = commands.iter().filter(|command| {
-        command["name"] == "rename"
+        command["name"] == name
             || command["aliases"]
                 .as_array()
-                .is_some_and(|aliases| aliases.iter().any(|alias| alias == "rename"))
+                .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
     });
     candidates
         .next()
-        .is_some_and(|command| command["name"] == "rename" && command["builtin"] == true)
+        .is_some_and(|command| command["name"] == name && command["builtin"] == true)
         && candidates.next().is_none()
 }
 

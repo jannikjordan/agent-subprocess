@@ -1,10 +1,32 @@
 //! A prompt or rename from its checks to the write.
 
 use super::*;
+use crate::providers::compaction;
 
 pub(super) enum Input {
     Turn(u64, String),
+    /// The turn of `compact()`; the command's text is the core's own.
+    Compact(u64),
     Rename(String),
+}
+
+impl Input {
+    /// The turn the input starts.
+    pub(super) fn turn(&self) -> Option<u64> {
+        match self {
+            Self::Turn(turn, _) | Self::Compact(turn) => Some(*turn),
+            Self::Rename(_) => None,
+        }
+    }
+
+    /// Whether the CLI no longer advertises the command this one sends.
+    fn withdrawn(&self, builtins: codec::Builtins) -> bool {
+        match self {
+            Self::Turn(..) => false,
+            Self::Compact(_) => !builtins.compact,
+            Self::Rename(_) => !builtins.rename,
+        }
+    }
 }
 
 pub(super) struct Prompt {
@@ -59,8 +81,8 @@ impl<'a> Connection<'a> {
 
     pub(super) async fn dispatch_prompt(&mut self) -> Result<()> {
         let prompt = self.prompt.as_mut().expect("checked prompt");
-        if matches!(prompt.input, Input::Rename(_)) && !self.rename_builtin {
-            // A commands-changed report can withdraw rename while it is queued.
+        if prompt.input.withdrawn(self.builtins) {
+            // A commands-changed report can withdraw a command while it is queued.
             let started = prompt
                 .write
                 .as_mut()
@@ -69,9 +91,11 @@ impl<'a> Connection<'a> {
         }
         if prompt.write.is_none() {
             let id = self.prompt_ids.next();
-            let (turn, text) = match &mut prompt.input {
-                Input::Turn(id, text) => (Some(*id), std::mem::take(text)),
-                Input::Rename(title) => (None, format!("/rename {title}")),
+            let turn = prompt.input.turn();
+            let text = match &mut prompt.input {
+                Input::Turn(_, text) => std::mem::take(text),
+                Input::Compact(_) => "/compact".to_owned(),
+                Input::Rename(title) => format!("/rename {title}"),
             };
             let frame = codec::user(text, self.native_id.as_deref(), &id);
             let receipt = self
@@ -86,6 +110,27 @@ impl<'a> Connection<'a> {
             prompt.write = Some(PromptWrite { receipt, id });
         }
         self.prompt_gate.set_deadline(prompt.deadline);
+        Ok(())
+    }
+
+    /// The command of a queued input is gone: its caller learns why.
+    async fn withdrawn(&mut self, input: &Input) -> Result<()> {
+        match input.turn() {
+            Some(turn) => {
+                let failure = Failure::new("unsupported_operation", compaction::UNADVERTISED);
+                self.fail_compaction_request(turn, failure).await
+            }
+            None => {
+                self.events.send(ProviderEvent::TitleResult(Err(rename_unavailable()))).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// End a compaction the CLI never received.
+    pub(super) async fn fail_compaction_request(&mut self, turn: u64, failure: Failure) -> Result<()> {
+        self.events.send(ProviderEvent::TurnFailure(turn, failure)).await?;
+        self.events.send(ProviderEvent::Finished(turn, "failed")).await?;
         Ok(())
     }
 
@@ -110,16 +155,15 @@ impl<'a> Connection<'a> {
             ..
         } = self.prompt.take().expect("ready prompt");
         if !written {
-            if matches!(input, Input::Rename(_)) && !self.rename_builtin {
-                self.events
-                    .send(ProviderEvent::TitleResult(Err(rename_unavailable())))
-                    .await?;
+            if input.withdrawn(self.builtins) {
+                self.withdrawn(&input).await?;
             }
             return Ok(());
         }
         let prompt_id = write.expect("written prompt").id;
+        let requested = matches!(input, Input::Compact(_)).then(Default::default);
         let id = match input {
-            Input::Turn(id, _) => id,
+            Input::Turn(id, _) | Input::Compact(id) => id,
             Input::Rename(title) => {
                 self.rename = Some(Rename {
                     title,
@@ -156,6 +200,7 @@ impl<'a> Connection<'a> {
             answered: false,
             slash,
             compaction: Default::default(),
+            requested,
         });
         Ok(())
     }

@@ -84,6 +84,7 @@ impl<'a> Connection<'a> {
     /// Keep how full the thread is. A replay after a resume counts too.
     fn observe_context(&mut self, method: &str, params: &Value) {
         if method == "thread/tokenUsage/updated"
+            && !self.stale_window
             && params["threadId"] == self.thread
             && let Some(readings) = &mut self.context
         {
@@ -100,6 +101,9 @@ impl<'a> Connection<'a> {
 
     pub(super) fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         self.observe_context(method, params);
+        if let Some(id) = compact::named_turn(params).filter(|_| params["threadId"] == self.thread) {
+            self.known.remember(id);
+        }
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);
         } else if !self.configured
@@ -118,6 +122,10 @@ impl<'a> Connection<'a> {
         };
         let total = Totals::app_server(params);
         let active = turn.filter(|turn| !turn.ended());
+        if active.is_some_and(|turn| turn.requested.is_some()) {
+            self.interactive_usage.absorb(total);
+            return Ok(());
+        }
         if let Some(turn) = active.filter(|turn| turn.matches(params)) {
             let summary = self.interactive_usage.sample(total);
             self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
@@ -166,6 +174,7 @@ impl<'a> Connection<'a> {
                 method,
                 params: Some(params),
             } if params["threadId"] == self.thread => {
+                let named = compact::named_turn(&params).map(str::to_owned);
                 self.observe_spawn(&method, &params, None).await?;
                 match method.as_str() {
                     SETTINGS_UPDATED => {}
@@ -194,6 +203,8 @@ impl<'a> Connection<'a> {
                     _ => {
                         let interactive_sample = !self.configured && method == "thread/tokenUsage/updated";
                         if interactive_sample && !self.drifted() {
+                            // A replay names the window of before; a live count ends that.
+                            self.stale_window &= !turn.as_deref().is_some_and(|turn| turn.matches(&params));
                             self.observe_context(&method, &params);
                             self.interactive_sample(turn.as_deref(), &params).await?;
                         }
@@ -203,6 +214,9 @@ impl<'a> Connection<'a> {
                             self.observe_idle_usage(&method, &params);
                         }
                     }
+                }
+                if let Some(id) = named {
+                    self.known.remember(&id);
                 }
                 Ok(())
             }
@@ -239,6 +253,9 @@ impl<'a> Connection<'a> {
         method: &str,
         params: Value,
     ) -> Result<()> {
+        if turn.requested.is_some() && turn.native.is_none() && !turn.ended() {
+            return self.adopt(turn, method, &params).await;
+        }
         if self.configured
             && turn.answer.is_none()
             && let Some(native) = turn.native.as_deref()
@@ -259,7 +276,11 @@ impl<'a> Connection<'a> {
             if turn.native.as_deref() != Some(turn_id(&params)?) {
                 return Ok(());
             }
-            let outcome = turn_outcome(&params)?;
+            let mut outcome = turn_outcome(&params)?;
+            // Success of a compaction is what the CLI reported for it, never a guess.
+            if outcome == "completed" && turn.requested.as_ref().is_some_and(|requested| !requested.compacted) {
+                outcome = "failed";
+            }
             // Interactive turns keep their first outcome while an interrupt is pending.
             if turn.ended() {
                 return Ok(());
@@ -273,7 +294,7 @@ impl<'a> Connection<'a> {
             turn.outcome = Some(outcome);
             self.compaction_without_item(turn, &params["turn"]["error"]).await?;
             self.events.stop_grants(turn.id);
-            if !self.configured {
+            if !self.configured && turn.requested.is_none() {
                 let completed = outcome == "completed" && params["turn"]["error"].is_null();
                 let summary = self.interactive_usage.summary(completed);
                 self.interactive_usage.finish(
@@ -297,6 +318,10 @@ impl<'a> Connection<'a> {
             // A retried error does not end the turn; a final one explains the failure.
             turn.observe_error(&params)?;
         } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
+            // A compaction has no answer, tools or usage of its own to show.
+            if turn.requested.is_some() {
+                return self.observe_compaction(turn, method, &params).await;
+            }
             if self.settings.mode == PermissionMode::AutoReview
                 && let Some(phase) = reviews::Phase::from_method(method)
             {
@@ -333,13 +358,23 @@ impl<'a> Connection<'a> {
     }
 
     /// Codex shows a compaction as an item of the turn that caused it.
-    async fn observe_compaction(&mut self, turn: &mut Turn, method: &str, params: &Value) -> Result<()> {
-        if self.context.is_none() || params["item"]["type"] != "contextCompaction" {
+    pub(super) async fn observe_compaction(&mut self, turn: &mut Turn, method: &str, params: &Value) -> Result<()> {
+        if params["item"]["type"] != "contextCompaction" {
+            return Ok(());
+        }
+        let trigger = match &mut turn.requested {
+            Some(requested) => {
+                requested.compacted |= method == "item/completed";
+                compaction::Trigger::Requested
+            }
+            None => compaction::Trigger::Automatic,
+        };
+        if self.context.is_none() {
             return Ok(());
         }
         let item = params["item"]["id"].as_str();
         let events = match method {
-            "item/started" => turn.compaction.start_item(item, Some(compaction::Trigger::Automatic)),
+            "item/started" => turn.compaction.start_item(item, Some(trigger)),
             "item/completed" => turn.compaction.end_item(item).into_iter().collect(),
             _ => Vec::new(),
         };

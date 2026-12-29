@@ -71,6 +71,7 @@ use super::{
 };
 use codec::Approval;
 use command::{OPT_IN_MODES, check_mode, configured_overlay, launch, sub_agent_launch};
+pub(crate) use command::add_window;
 use connection::{connection_closed, read_failure, result_failure};
 #[cfg(test)]
 use drive::checked;
@@ -101,11 +102,13 @@ pub(crate) async fn prepare(
     {
         return Err(invalid_title());
     }
-    let requirements = if policy.is_some() {
+    let mut requirements = if policy.is_some() {
         configured_requirements()
     } else {
         requirements_for(request.ephemeral, request.title.is_some())
     };
+    // A CLI whose help lacks the flag is refused before the start.
+    add_window(&mut requirements, request.context_window);
     let required = [&requirements];
     let discovery = find_installation(
         policy.is_some(),
@@ -181,6 +184,8 @@ struct Settings {
     provider_turns: bool,
     /// The SDK accepts context and compaction events.
     context_events: bool,
+    /// The window every process of the session is started with.
+    context_window: Option<u64>,
     sub_agents: crate::rules::sub_agents::SubAgents,
     cwd: String,
     selection: ModelSelection,
@@ -228,6 +233,8 @@ struct Turn {
     /// The app's text starts with "/", so Claude may take it as a command.
     slash: bool,
     compaction: crate::providers::compaction::Compaction,
+    /// Set on the turn of `compact()`.
+    requested: Option<compaction_records::Requested>,
 }
 
 type StoreCheck = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -249,8 +256,10 @@ struct Connection<'a> {
     model: Option<String>,
     title: Option<String>,
     rename: Option<Rename>,
-    rename_builtin: bool,
-    pending_commands: Option<(Option<String>, bool)>,
+    builtins: codec::Builtins,
+    /// What the driver was last told about `compact`.
+    compact_reported: Option<bool>,
+    pending_commands: Option<(Option<String>, codec::Builtins)>,
     prompt_ids: PromptIds,
     // At most one terminal result per admitted command.
     result_ids: HashSet<String>,
@@ -282,6 +291,7 @@ async fn a_run_reported_before_the_reopen_ends_with_the_old_process() {
         child_requests: ChildRequests::Detached,
         provider_turns: false,
         context_events: false,
+        context_window: None,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {
@@ -339,6 +349,7 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         child_requests: ChildRequests::AsBefore,
         provider_turns: false,
         context_events: false,
+        context_window: None,
         sub_agents: Default::default(),
         cwd: String::new(),
         selection: ModelSelection {

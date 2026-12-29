@@ -15,6 +15,26 @@ pub(super) fn is_record(frame: &Value) -> bool {
         }
 }
 
+/// What the turn of `compact()` has heard of its verdict.
+#[derive(Default)]
+pub(super) struct Requested {
+    pub(super) succeeded: bool,
+}
+
+impl Requested {
+    /// How its turn ends: the result of the command says nothing about the
+    /// compaction, so only the CLI's verdict is a success.
+    pub(super) fn outcome(&self, interrupted: bool) -> &'static str {
+        if interrupted {
+            "interrupted"
+        } else if self.succeeded {
+            "completed"
+        } else {
+            "failed"
+        }
+    }
+}
+
 /// What one record makes of the turn's compaction. `starts` is the trigger of
 /// one that begins here; `interrupted` says that the app asked to stop.
 fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupted: bool) -> Vec<Value> {
@@ -36,8 +56,10 @@ fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupt
             Vec::new()
         }
         Some("failed") => {
-            // Claude names no trigger of a failure.
-            open.forget_trigger();
+            // Claude names no trigger of a failure; the app knows its own.
+            if starts != Some(Trigger::Requested) {
+                open.forget_trigger();
+            }
             let (end, message) = if interrupted {
                 (End::Interrupted, None)
             } else {
@@ -53,17 +75,49 @@ fn read(open: &mut Compaction, frame: &Value, starts: Option<Trigger>, interrupt
 impl Connection<'_> {
     /// A record in the open turn of the app.
     pub(super) async fn turn_compaction(&mut self, frame: &Checked) -> Result<()> {
-        if !self.settings.context_events || self.failed || frame.kind() != Kind::Compaction {
-            return Ok(());
-        }
+        // A fresh chat names its session only after `/compact` has begun.
+        let early = self.native_id.is_none();
         let Some(turn) = self.turn.as_mut().filter(|turn| turn.outcome.is_none()) else {
             return Ok(());
         };
+        let record = frame.kind() == Kind::Compaction
+            || early && turn.requested.is_some() && is_record(frame);
+        if self.failed || !record {
+            return Ok(());
+        }
+        if let Some(requested) = &mut turn.requested {
+            requested.succeeded |= frame["compact_result"] == "success";
+        }
+        if !self.settings.context_events {
+            return Ok(());
+        }
         // Claude names the trigger of the app's own `/compact` only at the end.
-        let starts = (!turn.slash).then_some(Trigger::Automatic);
+        let starts = match &turn.requested {
+            Some(_) => Some(Trigger::Requested),
+            None => (!turn.slash).then_some(Trigger::Automatic),
+        };
         let data = read(&mut turn.compaction, frame, starts, turn.interrupt.is_some());
         let id = turn.id;
         self.report_compaction(id, data).await
+    }
+
+    /// Send `compact()`'s command, unless a turn of the CLI's own runs.
+    pub(super) async fn request_compaction(&mut self, turn: u64) -> Result<()> {
+        if self.turns.cli_turn().is_some() {
+            let failure = Failure::new("turn_active", "A turn is already running.");
+            return self.fail_compaction_request(turn, failure).await;
+        }
+        self.queue_input(
+            Input::Compact(turn),
+            hook_label!("claude-first-prompt-store"),
+            hook_label!("claude-attestation"),
+        );
+        Ok(())
+    }
+
+    /// Whether the open turn is one of `compact()`.
+    pub(super) fn compacting_on_request(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.requested.is_some())
     }
 
     /// A record in a turn the CLI started by itself.

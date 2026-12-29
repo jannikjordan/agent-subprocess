@@ -160,6 +160,7 @@ async fn prepare(
     selection: &ModelSelection,
     executable: Option<&[String]>,
     config: &Config,
+    window: Option<u64>,
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
@@ -167,7 +168,8 @@ async fn prepare(
     let platform = crate::run::operation::check_platform()?;
     let (model, effort) = (selection.model.as_deref(), selection.effort.as_deref());
     crate::providers::validate_model_effort(provider, model, effort)?;
-    let (launch, operand) = launch(config, model, effort);
+    let (mut launch, operand) = launch(config, model, effort);
+    super::add_window(&mut launch, window);
     let probe = crate::run::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
         provider,
@@ -368,6 +370,7 @@ pub(crate) async fn run(
         &request.selection,
         request.executable.as_deref(),
         config,
+        None,
         cwd,
         stop,
         deadline,

@@ -95,6 +95,8 @@ impl<'a> Connection<'a> {
                         && self.rename.is_none() && self.prompt.is_none() => {
                         self.queue_input(Input::Turn(turn, text), hook_label!("claude-first-prompt-store"), hook_label!("claude-attestation"));
                     }
+                    Some(Control::Compact { turn }) if !self.failed && !closing && self.turn.is_none()
+                        && self.rename.is_none() && self.prompt.is_none() => self.request_compaction(turn).await?,
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
                         // Also a run reported since an accepted plan.
                         self.events.ledger(|ledger| ledger.process_ended());
