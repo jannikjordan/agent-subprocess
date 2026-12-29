@@ -10,6 +10,7 @@ mod servers;
 mod session;
 mod status;
 mod system_prompt;
+mod window;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
 const BASE_RUN: Needs = Needs {

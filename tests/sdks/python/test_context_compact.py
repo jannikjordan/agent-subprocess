@@ -15,7 +15,7 @@ from test_context_events import (
     shown, verdict,
 )
 from test_native_sessions import (
-    CLAUDE_ID, CODEX_ID, CODEX_TURN, claude_input, claude_interrupt, claude_scenario, codex_completed,
+    CLAUDE_ID, CODEX_ID, CODEX_TURN, CONTROL_TIMEOUT_HOOK, claude_input, claude_interrupt, claude_scenario, codex_completed,
     codex_config, codex_loaded, codex_notification, codex_open, codex_opened, codex_preflight, codex_ready,
     codex_scenario, codex_thread, codex_turn, expected, native,
 )
@@ -467,6 +467,60 @@ class CodexCompactTest(CompactCase):
 
         seen = await self.session("codex", script, use, resume_session_id=CODEX_ID, context_window=150000)
         self.assertEqual(shown(seen), [("context", 20842, 95000), ("turn", "completed")])
+
+
+class WindowRefusalTest(CompactCase):
+    async def refusal(self, provider, scenario, window):
+        """The refusal ends the chat's event stream, before the CLI is asked for a session."""
+        async with self.client(provider, scenario) as client:
+            async with await self.open(client, provider, context_window=window) as session:
+                seen = [event async for event in session.events()]
+            _, claude = await client.list_providers(operation="interactive")
+        self.assertEqual(self.session_launches(provider), [])
+        self.assertEqual((seen[-1].result.status, len(seen)), ("failed", 1))
+        return seen[-1].result.error.code, claude
+
+    @needs_debug_core
+    async def test_an_unusable_window_is_refused_before_any_session_start(self):
+        cases = [(provider, value, "invalid_request") for provider in ("claude", "codex")
+                 for value in (0, -1, 1.5, "200000", True)]
+        cases.append(("claude", 99999, "unsupported_setting"))
+        for provider, value, code in cases:
+            scenario = claude_chat(self.workspace) if provider == "claude" else codex_scenario(self.workspace)
+            with self.subTest(provider=provider, value=value):
+                self.assertEqual((await self.refusal(provider, scenario, value))[0], code)
+
+    @needs_debug_core
+    async def test_a_cli_without_the_flag_is_refused_and_reported_alike(self):
+        scenario = {**claude_chat(self.workspace), "help": {"omit": ["--autocompact"]}}
+        code, claude = await self.refusal("claude", scenario, 200000)
+        window = next(status for status in claude.feature_status(
+            operation="interactive", selected=("context_window",)) if status.name == "context_window")
+        self.assertEqual((code, window.name, window.available, window.code),
+                         ("unsupported_setting", "context_window", False, "unsupported_setting"))
+
+    @needs_debug_core
+    async def test_both_features_are_reported_for_a_chat(self):
+        async with self.client("claude", claude_chat(self.workspace)) as client:
+            _, claude = await client.list_providers(operation="interactive")
+        found = {status.name: status for status in claude.feature_status(
+            operation="interactive", selected=("context_window", "compact"))}
+        self.assertTrue(found["context_window"].available and found["compact"].available)
+        self.assertIn("cli_commands", found["compact"].deferred_checks)
+
+    @needs_debug_core
+    async def test_a_compaction_codex_never_reports_ends_at_the_control_deadline(self):
+        script = codex_scenario(
+            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
+            *codex_open(self.workspace, codex_opened(self.workspace), resume=False, mode="ask"),
+            *codex_ready(self.workspace), requested(7), reply(7), {"expect_eof": True},
+        )
+        async with self.client("codex", script, **{CONTROL_TIMEOUT_HOOK: "codex-turn-start:500"}) as client:
+            async with await self.open(client, "codex") as session:
+                await self.accepted(session.compact())
+                seen = [event async for event in session.events()]
+        self.assertEqual(shown(seen), [("turn", "failed")])
+        self.assertEqual((seen[-1].result.status, seen[-1].result.error.code), ("failed", "provider_error"))
 
 
 if __name__ == "__main__":
