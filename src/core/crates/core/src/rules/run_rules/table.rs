@@ -69,7 +69,7 @@ pub(crate) const STATUS_APP_INVENTORY: &str = "Request a provider inventory with
 pub(crate) const STATUS_APP_MULTI_SERVER: &str = "Named app servers require permissions=\"app_tools\".";
 pub(crate) const STATUS_APP_SYSTEM_PROMPT: &str = "A system prompt requires permissions=\"app_tools\".";
 pub(crate) const STATUS_TURN_UPGRADE: &str = "Upgrade the SDK and bundled core together or omit max_turns.";
-pub(crate) const STATUS_ALIAS_ROUTE: &str = "Codex family selectors require a compatible configured ephemeral run.";
+pub(crate) const STATUS_ALIAS_ROUTE: &str = "Codex family selectors require a compatible Codex run or chat.";
 pub(crate) const STATUS_USAGE_COMBINATION: &str = "Run usage evidence covers default options for the selected profile and retention.";
 pub(crate) const STATUS_WORKSPACE_READ_OS: &str = "workspace_read requires a verified macOS worker. Use permissions=\"prompt_only\".";
 pub(crate) const STATUS_CHAT_FEATURE: &str = "This feature is unavailable for run. Use operation=\"interactive\" for chat features.";
@@ -87,7 +87,7 @@ pub(crate) const STATUS_NATIVE_MINIMUM: &str = "This native tool requires {label
 pub(crate) const STATUS_NATIVE_PENDING: &str = "Requestable. Live verification is pending.";
 pub(crate) const STATUS_MODEL_UPGRADE: &str = "Upgrade the SDK and bundled core together.";
 pub(crate) const STATUS_MODEL_INCLUDE: &str = "Request run inventory with include_models=True.";
-pub(crate) const STATUS_ALIAS_SHAPE: &str = "Codex family selectors require a configured ephemeral run.";
+pub(crate) const STATUS_ALIAS_SHAPE: &str = "Codex family selectors are for Codex, and a configured run has to be ephemeral.";
 pub(crate) const STATUS_ALIAS_INVENTORY: &str = "Request run inventory for a compatible configured Codex CLI.";
 pub(crate) const STATUS_IMAGE_WINDOWS: &str = "Windows trigger delivery has no verified quota deadline bound.";
 pub(crate) const STATUS_IMAGE_UPGRADE: &str = "Upgrade the SDK and bundled core together for {name}.";
@@ -154,7 +154,7 @@ pub(crate) const AUTH_SOURCES: &[&str] = &["subscription", "api_key"];
 pub(crate) const AUTH_STATUSES: &[&str] = &["signed_in", "signed_out", "subscription_required", "unknown"];
 pub(crate) const USAGE_STATUSES: &[&str] = &["not_requested", "available", "unavailable"];
 pub(crate) const APP_TOOLS_NATIVE: &[&str] = &["Read", "Grep", "Glob"];
-pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[("turn_usage", "chat"), ("usage_headroom", "run"), ("image_input", "run"), ("model_catalog", "run"), ("codex_model_aliases", "run"), ("app_tools_multi_server", "selected"), ("app_tools_system_prompt", "selected"), ("sub_agents", "selected")];
+pub(crate) const DISCOVERY_SCOPES: &[(&str, &str)] = &[("turn_usage", "chat"), ("usage_headroom", "run"), ("image_input", "run"), ("model_catalog", "run"), ("app_tools_multi_server", "selected"), ("app_tools_system_prompt", "selected"), ("sub_agents", "selected")];
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 354]), ("linux", "x64", [2, 1, 353]), ("win32", "x64", [2, 1, 353])];
 pub(crate) const APP_TOOLS_MULTI_SERVER_ROUTES: &[(&str, &str, [u32; 3])] = &[("darwin", "arm64", [2, 1, 357]), ("linux", "x64", [2, 1, 357]), ("win32", "x64", [2, 1, 357])];
@@ -167,7 +167,7 @@ pub(crate) const CHAT_USER_REQUIRED: &[&str] = &["workspace_trusted", "approval_
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const CHECK_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("prompt", "{\"$present\": true}"), ("model", "null"), ("effort", "null"), ("permissions", "\"prompt_only\""), ("deadline_seconds", "120"), ("session", "\"ephemeral\""), ("resume_session_id", "null"), ("output_schema", "null"), ("reports", "null"), ("answer_deltas", "false"), ("approval_policy", "null"), ("approval_timeout_seconds", "null"), ("workspace_trusted", "false"), ("native_tools", "{\"$tuple\": []}"), ("artifact_dir", "null"), ("tags", "null"), ("max_turns", "null"), ("app_tools", "null"), ("system_prompt", "null"), ("max_used_percent", "null"), ("on_unavailable", "\"refuse\""), ("model_literal", "false")];
-pub(crate) const CHAT_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("model", "null"), ("effort", "null"), ("permissions", "\"user_cli\""), ("session", "\"persistent\""), ("resume_session_id", "null"), ("workspace_trusted", "false"), ("approval_mode", "\"ask\""), ("acknowledge_unrestricted", "false"), ("title", "null"), ("startup_timeout_seconds", "null"), ("turn_deadline_seconds", "null"), ("approval_timeout_seconds", "null"), ("idle_close_seconds", "null"), ("env_passthrough", "null"), ("trust_workspace", "null"), ("approval_policy", "null"), ("native_tools", "{\"$tuple\": []}"), ("app_tools", "null"), ("system_prompt", "null"), ("sub_agents", "null")];
+pub(crate) const CHAT_SETTINGS: &[(&str, &str)] = &[("provider", "null"), ("cwd", "null"), ("model", "null"), ("effort", "null"), ("permissions", "\"user_cli\""), ("session", "\"persistent\""), ("resume_session_id", "null"), ("workspace_trusted", "false"), ("approval_mode", "\"ask\""), ("acknowledge_unrestricted", "false"), ("title", "null"), ("startup_timeout_seconds", "null"), ("turn_deadline_seconds", "null"), ("approval_timeout_seconds", "null"), ("idle_close_seconds", "null"), ("env_passthrough", "null"), ("trust_workspace", "null"), ("approval_policy", "null"), ("native_tools", "{\"$tuple\": []}"), ("app_tools", "null"), ("system_prompt", "null"), ("model_literal", "false"), ("sub_agents", "null")];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("image_generation_with_images", "codex", "darwin", "prompt_only", "ephemeral", "", Some([0, 180, 0])),
     ("image_generation_with_images", "codex", "linux", "prompt_only", "ephemeral", "", Some([0, 180, 0])),

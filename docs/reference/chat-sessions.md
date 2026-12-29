@@ -7,6 +7,7 @@ Open, close, rename and resume interactive sessions.
 - Use `await client.open_session(SessionRequest(...))` for a conversation with more than
   one turn.
 - Pass the provider, workspace and optional model and effort as you would for a run.
+  A Codex [short name](../guides/model-catalog.md#codex-family-selection) works too.
 - Check `ProviderInfo.features` for `interactive`.
 - Packaged cores advertise it for compatible Claude Code and Codex CLI installations.
 - A disabled provider returns `unsupported_setting` before CLI launch.

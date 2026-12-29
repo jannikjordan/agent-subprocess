@@ -132,6 +132,11 @@ impl Launch {
         }
     }
 
+    /// The model of `codex exec`, filled once the catalog resolved a short name.
+    pub(crate) fn add_model_operand(&mut self) -> FileOperand {
+        self.add_run_option("--model", String::new())
+    }
+
     /// Replace the default prompt. The text stays in a file, out of process listings.
     pub(crate) fn add_system_prompt_file(&mut self) -> FileOperand {
         self.add_run_option(SYSTEM_PROMPT_FILE_FLAG, String::new())

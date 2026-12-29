@@ -10,6 +10,14 @@ pub(crate) struct Config {
     pub(super) system_prompt: Option<SystemPrompt>,
 }
 
+#[cfg(test)]
+impl Config {
+    /// The request named its servers.
+    pub(crate) fn named(&self) -> bool {
+        self.named
+    }
+}
+
 /// App text that replaces Claude's default prompt. It reaches Claude in a
 /// private file only.
 pub(super) struct SystemPrompt(pub(super) String);

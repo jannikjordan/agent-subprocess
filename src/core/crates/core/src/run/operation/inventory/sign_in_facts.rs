@@ -32,6 +32,7 @@ fn detected(provider: Provider, code: Option<&'static str>) -> ProviderInfo {
         usage_status: "not_requested",
         models: None,
         model_catalog_error: None,
+        model_names: false,
         model_aliases: false,
         error: code.map(|code| Failure::new(code, "Synthetic.")),
     }

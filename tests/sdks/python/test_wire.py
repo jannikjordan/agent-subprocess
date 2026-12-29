@@ -125,7 +125,7 @@ class OutboundTest(unittest.TestCase):
             frame,
             '{"type":"run","run_id":"r1","provider":"claude","cwd":"/work",'
             '"prompt":"Grüße \U0001f600","model":"haiku","effort":"low",'
-            '"permissions":"prompt_only","deadline_seconds":120,'
+            '"permissions":"prompt_only","deadline_seconds":120,"model_literal":false,'
             '"executable":["/opt/claude",""]}\n'.encode(),
         )
         self.assertEqual(
@@ -140,6 +140,7 @@ class OutboundTest(unittest.TestCase):
                 "effort": "low",
                 "permissions": "prompt_only",
                 "deadline_seconds": 120,
+                "model_literal": False,
                 "executable": ["/opt/claude", ""],
             },
         )

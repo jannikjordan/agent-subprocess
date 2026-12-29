@@ -36,6 +36,8 @@
     "auth_source",
     "model_catalog",
     "codex_model_aliases",
+    "model_names",
+    "chat_model_names",
     "settings_check",
     "policy_decision",
     "feature_status"
@@ -76,6 +78,8 @@
     "auth_source",
     "model_catalog",
     "codex_model_aliases",
+    "model_names",
+    "chat_model_names",
     "settings_check",
     "policy_decision",
     "feature_status",

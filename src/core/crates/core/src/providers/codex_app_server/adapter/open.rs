@@ -19,7 +19,8 @@ impl<'a> Connection<'a> {
         // The native decision can change while the provider opens the thread.
         connection.check_trust(request, server, startup).await?;
         process::check_deadline(startup)?;
-        let effective = effective_selection(request, &opened, server.configured)?;
+        let effective = effective_selection(request, &opened, server.configured)
+            .map_err(|error| model_error(server.configured, error))?;
         connection.model = json!(effective.model);
         request.selection = effective;
         connection.title = string_value(&opened["thread"]["name"]);
@@ -197,8 +198,10 @@ impl<'a> Connection<'a> {
         server: &AppServer,
         startup: Instant,
     ) -> Result<Value> {
-        if let Some(family) = &request.family {
-            let model = self.resolve_family(&family.name, request.selection.effort.as_deref(), startup).await?;
+        // Resolved once per open: a reopen keeps the ID the thread already has.
+        if let Some(family) = request.family.as_ref().filter(|family| family.resolved.get().is_none()) {
+            let model = self.resolve_family(&family.name, request.selection.effort.as_deref(), startup).await
+                .map_err(|error| model_error(server.configured, error))?;
             let _ = family.resolved.set(model.clone());
             request.selection.model = Some(model);
         }
@@ -409,6 +412,16 @@ impl<'a> Connection<'a> {
                 Ok(false)
             }
         }
+    }
+}
+
+/// A chat reports a model error with the codes a session has.
+fn model_error(configured: bool, error: Error) -> Error {
+    match error {
+        Error::Fail(failure) if !configured => {
+            crate::rules::model_catalog::session_failure(failure).into()
+        }
+        other => other,
     }
 }
 

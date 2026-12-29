@@ -17,6 +17,8 @@ pub struct InventoryFrame {
     pub status_answers: bool,
     pub include_usage: bool,
     pub include_models: bool,
+    /// Whether model entries carry families instead of launch selectors.
+    pub model_names: bool,
     pub deadline_seconds: f64,
     pub codex: Option<Vec<String>>,
     pub claude: Option<Vec<String>>,
@@ -28,6 +30,7 @@ pub(super) const INVENTORY: &[Field] = &[
     plain("type"),
     plain("include_usage"),
     plain("include_models"),
+    plain("model_names"),
     plain("operation"),
     plain("status_answers"),
     plain("deadline_seconds"),
@@ -67,6 +70,10 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
         };
         let requested_operation = operation.clone();
         let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
+        let model_names = match frame.get("model_names") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(())?,
+        };
         let status_answers = match frame.get("status_answers") {
             None => false,
             Some(value) => value.as_bool().ok_or(())?,
@@ -86,6 +93,7 @@ pub(super) fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             status_answers,
             include_usage,
             include_models,
+            model_names,
             deadline_seconds,
             codex,
             claude,

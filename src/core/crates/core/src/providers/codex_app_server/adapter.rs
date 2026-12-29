@@ -221,7 +221,9 @@ impl Adapter for AppServer {
         let requested = NativeSession {
             cwd: PathBuf::from(&request.cwd),
             selection: request.selection.clone(),
-            family: self.settings.family.clone(),
+            family: self.settings.family.clone().or_else(|| {
+                request.family.clone().map(crate::session::one_turn::FamilySelection::new)
+            }),
             generation: 1,
             trust_workspace: request.trust_workspace,
             mode: request.mode.clone(),
