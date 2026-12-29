@@ -71,6 +71,9 @@ def encode_open_session(
         frame["system_prompt"] = request.system_prompt
     if request.approval_policy is not None:
         frame["policy_decision"] = True  # every card then names the answer
+    # The core alone decides whether the word is a short name.
+    if request.model is not None and not request.model_literal:
+        frame["model_literal"] = False
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,

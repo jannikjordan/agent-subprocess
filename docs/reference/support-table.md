@@ -21,7 +21,8 @@ Check which features have live evidence for each provider and OS.
 | [Discovery, compatibility and sign-in checks](discovery-and-versions.md#compatibility-checks) [1] | ⚠️ | ⚠️ | Untested | Untested | Untested | Untested |
 | [Model catalog inventory](discovery-and-versions.md#model-catalog) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Codex family selectors in configured runs](discovery-and-versions.md#model-catalog) | ❌ | ✅ | ❌ | ✅ | ❌ | ✅ |
-| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| [Codex family selectors in restricted runs](discovery-and-versions.md#model-catalog) | ❌ | Untested | ❌ | Untested | ❌ | Untested |
+| [Codex family selectors in chats](discovery-and-versions.md#model-catalog) | ❌ | Untested | ❌ | Untested | ❌ | Untested |
 | [One-shot runs with live events](#provider-compatibility) [2] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Restricted `workspace_read` runs](discovery-and-versions.md#compatibility-checks) [2] | ⚠️ | ⚠️ | ❌ | ❌ | ❌ | ❌ |
 | [Persistent interactive chat](chat-sessions.md#interactive-compatibility) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |

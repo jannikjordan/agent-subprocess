@@ -1,8 +1,9 @@
 //! The model catalog and the model families.
 
+use super::evaluate::{Selected, workspace_read_os};
 use super::{Ask, Status};
 use crate::providers::Provider;
-use crate::rules::model_catalog::{ALIASES, FEATURE as CATALOG};
+use crate::rules::model_catalog::{ALIASES, CHAT_NAMES, FEATURE as CATALOG};
 use crate::rules::run_rules::table;
 
 pub(super) fn is_model_feature(name: &str) -> bool {
@@ -24,19 +25,43 @@ fn refusal(ask: &Ask, name: &str) -> Option<(&'static str, String)> {
             None => ("missing_inventory", table::STATUS_MODEL_INCLUDE.to_owned()),
         });
     }
-    if facts.provider != Provider::Codex
-        || ask.query.permissions != "user_cli"
-        || ask.retention() != "ephemeral"
-    {
+    alias_refusal(ask, name)
+}
+
+/// Short names are Codex's, and a configured run that takes them is ephemeral.
+/// `check` and the status answer share this, so that both judge the same run.
+pub(super) fn alias_shape(ask: &Ask, selected: &Selected) -> bool {
+    ask.facts.provider == Provider::Codex
+        && (ask.query.chat || selected.profile != "user_cli" || selected.keep == "ephemeral")
+}
+
+/// Short names work in chats and restricted runs, and in ephemeral configured ones.
+fn alias_refusal(ask: &Ask, name: &str) -> Option<(&'static str, String)> {
+    let facts = ask.facts;
+    let selected = Selected::new(ask, &ask.query.selected);
+    let (profile, keep) = match ask.query.chat {
+        true => (ask.query.permissions.as_str(), ask.retention()),
+        false => (selected.profile, selected.keep),
+    };
+    if !alias_shape(ask, &selected) || (ask.query.chat && profile != "user_cli") {
         return Some(("unsupported_route", table::STATUS_ALIAS_SHAPE.to_owned()));
     }
-    if facts.features.iter().any(|feature| feature == name) {
-        return None;
+    if ask.query.chat && !facts.has_core(CHAT_NAMES) {
+        return Some(("worker", table::STATUS_MODEL_UPGRADE.to_owned()));
     }
-    Some(match ask.route("user_cli/ephemeral").and_then(Option::as_ref) {
-        Some(problem) => ("unsupported_route", problem.clone()),
-        None => ("missing_inventory", table::STATUS_ALIAS_INVENTORY.to_owned()),
-    })
+    if let Err((_, message)) = workspace_read_os(ask, profile) {
+        return Some(("unsupported_route", message));
+    }
+    let route = ask.route(&format!("{profile}/{keep}"));
+    if let Some(Some(problem)) = route {
+        return Some(("unsupported_route", problem.clone()));
+    }
+    // A chat's inventory says which routes are open; a run's lists the feature.
+    let known = match ask.query.chat {
+        true => route.is_some(),
+        false => facts.features.iter().any(|feature| feature == name),
+    };
+    (!known).then(|| ("missing_inventory", table::STATUS_ALIAS_INVENTORY.to_owned()))
 }
 
 pub(super) fn status(ask: &Ask, name: &'static str) -> Status {

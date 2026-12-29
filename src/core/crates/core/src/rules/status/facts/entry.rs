@@ -118,16 +118,30 @@ fn window(value: &Value) -> Option<()> {
 /// Whether models were listed, after their shape is checked. A CLI's reply
 /// bounds its texts and lists only as a whole.
 fn models(value: &Value) -> Option<bool> {
-    const ROW: [&str; 6] = ["id", "model", "display_name", "effort_levels", "context_window", "aliases"];
+    // The two shapes a listing has, without and with `model_names`.
+    const SELECTORS: [&str; 6] = ["id", "model", "display_name", "effort_levels", "context_window", "aliases"];
+    const NAMES: [&str; 7] =
+        ["id", "display_name", "effort_levels", "context_window", "family", "is_latest", "is_default"];
     let bounded = |value| text_within(value, REPLY_BUDGET);
     let names = |value| list(value, REPLY_BUDGET)?.iter().map(bounded).collect::<Option<Vec<_>>>();
     for model in list(value, MAX_ITEMS)? {
-        let model = object(model, &ROW)?;
-        for name in ["id", "model", "display_name"] {
+        if let Some(model) = object(model, &SELECTORS) {
+            bounded(model.get("model")?)?;
+            names(model.get("aliases")?)?;
+        } else {
+            let model = object(model, &NAMES)?;
+            let family = model.get("family")?;
+            if !family.is_null() {
+                bounded(family)?;
+            }
+            model.get("is_latest")?.as_bool()?;
+            model.get("is_default")?.as_bool()?;
+        }
+        let model = model.as_object()?;
+        for name in ["id", "display_name"] {
             bounded(model.get(name)?)?;
         }
         names(model.get("effort_levels")?)?;
-        names(model.get("aliases")?)?;
         let window = model.get("context_window")?;
         if !window.is_null() {
             window.as_u64()?;

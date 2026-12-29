@@ -26,7 +26,7 @@ Import the public types from `agent_subprocess`. See the
 ### Model selection
 
 - The wrapper forwards explicit model and effort values and surfaces provider errors.
-- A bare lowercase Codex run model selects a [family](../guides/model-catalog.md#model-catalog-and-family-selectors) unless `model_literal=True`.
+- A bare lowercase Codex run or chat model selects a [family](../guides/model-catalog.md#model-catalog-and-family-selectors) unless `model_literal=True`.
 - Compare the reported actual model when the provider resolves an alias.
 
 ### Workspace and prompt

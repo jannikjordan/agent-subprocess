@@ -66,7 +66,8 @@ class SessionRequestPickleTest(unittest.TestCase):
         request = pickle.loads(payload)
         self.assertEqual(request.session, "persistent")
         self.assertEqual(
-            request, SessionRequest("codex", ".", workspace_trusted=True, model="test-model", title="Saved chat"),
+            request, SessionRequest("codex", ".", workspace_trusted=True, model="test-model", title="Saved chat",
+                                    model_literal=True),  # a stored model stays the literal ID
         )
 
     def test_preserves_an_explicit_ephemeral_request(self):

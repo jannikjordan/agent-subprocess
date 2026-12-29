@@ -4,7 +4,7 @@
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
   "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt", "sub_agents"],
-  "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "codex_model_aliases": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected", "sub_agents": "selected"},
+  "x-discovery-scopes": {"turn_usage": "chat", "usage_headroom": "run", "image_input": "run", "model_catalog": "run", "app_tools_multi_server": "selected", "app_tools_system_prompt": "selected", "sub_agents": "selected"},
   "x-public-auth-reasons": ["cli_too_old"],
   "x-image-cleanup-message": "Image processing could not be fully cleaned up.",
   "x-persistent-session-commands": ["set_mode", "set_title"],
@@ -13,7 +13,7 @@
   "x-opt-in": {
     "event_kinds": {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},
     "event_members": {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"},
-    "error_codes": {"model_catalog_unavailable": "model_selector", "unknown_model_family": "model_selector", "model_family_unverifiable": "model_selector", "model_effort_unsupported": "model_selector", "model_selection_mismatch": "model_selector", "output_invalid": "output_schema", "session_not_found": "resume_session_id", "session_busy": "resume_session_id", "limit_turns": "max_turns", "usage_headroom": "max_used_percent", "usage_unavailable": "max_used_percent", "usage_probe_failed": "max_used_percent", "unsupported_input": "images", "image_validation_failed": "images", "image_cleanup_failed": "images", "image_generation_failed": "artifact_dir"},
+    "error_codes": {"model_catalog_unavailable": "model_literal", "unknown_model_family": "model_literal", "model_family_unverifiable": "model_literal", "model_effort_unsupported": "model_literal", "model_selection_mismatch": "model_literal", "output_invalid": "output_schema", "session_not_found": "resume_session_id", "session_busy": "resume_session_id", "limit_turns": "max_turns", "usage_headroom": "max_used_percent", "usage_unavailable": "max_used_percent", "usage_probe_failed": "max_used_percent", "unsupported_input": "images", "image_validation_failed": "images", "image_cleanup_failed": "images", "image_generation_failed": "artifact_dir"},
     "result_fields": {"structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage", "limits_hit": "max_turns", "partial_text": "max_turns", "tool_inventory": "tool_inventory", "usage_readings": "max_used_percent", "image_cleanup_error": "images"}
   },
   "x-native-tool-rules": {
@@ -112,7 +112,7 @@
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"
     },
     "configured_run_only_error_code": {
-      "description": "Additional run errors a configured run can report in its terminal command barrier.",
+      "description": "Additional errors of a run that names a Codex family or a turn limit.",
       "enum": ["limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"]
     },
     "run_error_code": {
@@ -222,7 +222,7 @@
       "allOf": [
         {
           "if": {
-            "properties": {"reason": {"enum": ["workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"]}},
+            "properties": {"reason": {"enum": ["workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"]}},
             "required": ["reason"]
           },
           "then": {"properties": {"code": {"const": "unsupported_setting"}}}
@@ -571,14 +571,18 @@
           "type": "array", "maxItems": 512,
           "items": {
             "type": "object", "additionalProperties": false,
-            "required": ["id", "model", "display_name", "effort_levels", "context_window", "aliases"],
+            "required": ["id", "display_name", "effort_levels", "context_window"],
+            "anyOf": [{"required": ["model", "aliases"]}, {"required": ["family", "is_latest", "is_default"]}],
             "properties": {
               "id": {"type": "string", "minLength": 1},
-              "model": {"type": "string", "minLength": 1},
+              "model": {"description": "Only without model_names, as are aliases.", "type": "string", "minLength": 1},
               "display_name": {"type": "string", "minLength": 1},
               "effort_levels": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "context_window": {"type": ["integer", "null"], "minimum": 1, "x-integer": "whole"},
-              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}
+              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "family": {"description": "Only with model_names, as are is_latest and is_default.", "type": ["string", "null"], "minLength": 1},
+              "is_latest": {"type": "boolean"},
+              "is_default": {"type": "boolean"}
             }
           }
         },
@@ -735,7 +739,7 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. App server startup, loss and MCP timeout refine provider_error, as does answer_unassigned (the answer of a turn could not be told from a turn the CLI started). Managed MCP restrictions refine unsupported_setting. Approval reply reasons refine invalid_request.",
+      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. App server startup, loss and MCP timeout refine provider_error, as does answer_unassigned (the answer of a turn could not be told from a turn the CLI started). Managed MCP restrictions refine unsupported_setting. Approval reply reasons refine invalid_request. A chat that names a Codex family refines unsupported_setting with the model code of a run.",
       "enum": [
         "workspace_untrusted",
         "session_retention_mismatch",
@@ -754,7 +758,7 @@
         "unrestricted_ack_required",
         "configured",
         "invalid",
-        "answer_unassigned"
+        "answer_unassigned", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"
       ]
     },
     "sdk_error_code": {

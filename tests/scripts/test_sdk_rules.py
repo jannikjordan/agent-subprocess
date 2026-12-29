@@ -73,6 +73,12 @@ if frame.keys() & {"text", "usage"}: pass
         self.assertEqual(sdk_rules.python_lines(text, words), set())
         self.assertEqual(sdk_rules.brace_lines('if (kind == "sub_agents") {}', words), set())
 
+    def test_only_a_frame_member_read_is_exempt_from_subscripts(self):
+        words = sdk_rules.vocabulary()
+        self.assertEqual(sdk_rules.python_lines('if support["codex"]: pass', words), {1})
+        self.assertEqual(sdk_rules.python_lines('if frame["data"]["sub_agents"]: pass', words), set())
+        self.assertEqual(sdk_rules.python_lines('if frame.get("kind") == "sub_agents": pass', words), set())
+
     def test_brace_languages(self):
         words = sdk_rules.vocabulary()
         for text in (

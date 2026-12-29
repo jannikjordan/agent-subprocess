@@ -17,8 +17,9 @@ pub(super) type Outcome = Result<(), String>;
 /// controls as a chat does.
 const CONFIGURED: &str = "configured";
 /// Opt-in request fields, which the harness sends as given.
-pub(super) const OPT_IN_FIELDS: [&str; 16] = [
+pub(super) const OPT_IN_FIELDS: [&str; 17] = [
     "model_selector",
+    "model_literal",
     "output_schema",
     "session",
     "resume_session_id",
@@ -49,11 +50,11 @@ const OPT_IN_RESULT_FIELDS: [(&str, &str); 8] = [
 ];
 const OPT_IN_ERROR_CODES: [(&str, &str); 16] = [
     ("image_generation_failed", "artifact_dir"),
-    ("model_catalog_unavailable", "model_selector"),
-    ("unknown_model_family", "model_selector"),
-    ("model_family_unverifiable", "model_selector"),
-    ("model_effort_unsupported", "model_selector"),
-    ("model_selection_mismatch", "model_selector"),
+    ("model_catalog_unavailable", "model_literal"),
+    ("unknown_model_family", "model_literal"),
+    ("model_family_unverifiable", "model_literal"),
+    ("model_effort_unsupported", "model_literal"),
+    ("model_selection_mismatch", "model_literal"),
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
     ("session_busy", "resume_session_id"),
@@ -90,14 +91,21 @@ const NATIVE_TOOL_CODES: [&str; 5] = [
 /// The usage windows in the order a result lists them, with their minutes.
 const WINDOWS: [(&str, u64); 2] = [("session", 300), ("weekly", 10080)];
 
-/// The opt-in fields a case's request carries.
+/// The opt-in fields a case's request carries. A family selector of an older
+/// SDK asks for the same model errors as `model_literal: false`.
 pub(super) fn opt_ins(request: &Value) -> Vec<&'static str> {
-    OPT_IN_FIELDS
+    let mut opted: Vec<&'static str> = OPT_IN_FIELDS
         .into_iter()
         .filter(|field| {
-            request.get(*field).is_some() && (*field != "answer_deltas" || request[*field] == true)
+            request.get(*field).is_some()
+                && (*field != "answer_deltas" || request[*field] == true)
+                && (*field != "model_literal" || request[*field] == false)
         })
-        .collect()
+        .collect();
+    if opted.contains(&"model_selector") && !opted.contains(&"model_literal") {
+        opted.push("model_literal");
+    }
+    opted
 }
 
 /// Fail when `frame` carries an opt-in value whose request field is not in
@@ -346,6 +354,14 @@ pub(super) fn check_inventory(frame: &Value, request: &Value) -> Outcome {
             reported == usize::from(request["include_models"] == true),
             "model catalog facts do not fit the request: {entry}"
         );
+        let named = request["model_names"] == true;
+        for row in entry["models"].as_array().into_iter().flatten() {
+            ensure!(
+                ["family", "is_latest", "is_default"].iter().all(|name| row.get(name).is_some() == named)
+                    && ["model", "aliases"].iter().all(|name| row.get(name).is_some() != named),
+                "a model row does not fit the request: {row}"
+            );
+        }
     }
     Ok(())
 }

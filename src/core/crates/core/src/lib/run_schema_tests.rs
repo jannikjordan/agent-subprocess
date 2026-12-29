@@ -214,6 +214,47 @@ fn route(provider: Provider, permission: Permission, retention: Retention) -> Ru
     }
 }
 
+/// The members of a built request that its final frame is judged by.
+fn asked(request: &RunFrame) -> Value {
+    let guard = request.usage_guard.as_ref();
+    let thresholds = guard.map(|guard| {
+        let set = [("session", crate::account::auth::LimitKind::Session), ("weekly", crate::account::auth::LimitKind::Weekly)]
+            .into_iter()
+            .filter_map(|(name, kind)| Some((name.to_owned(), json!(guard.threshold(kind)?))));
+        Value::Object(set.collect())
+    });
+    let app_tools = request.app_tools.as_ref().map(|config| {
+        if config.named() { json!({"servers": {}}) } else { json!({}) }
+    });
+    let members = [
+        ("permissions", Some(json!(request.permissions))),
+        ("workspace_trusted", request.workspace_trusted.then(|| json!(true))),
+        ("model_selector", request.model_family.as_ref().map(|family| json!({"family": family}))),
+        ("session", request.persistent.then(|| json!("persistent"))),
+        ("resume_session_id", request.resume_session_id.as_ref().map(|id| json!(id))),
+        ("output_schema", request.output_schema.as_ref().map(|_| json!({}))),
+        ("reports", request.reports.as_ref().map(|_| json!({}))),
+        ("answer_deltas", request.answer_deltas.then(|| json!(true))),
+        ("run_usage", request.run_usage.then(|| json!(true))),
+        ("max_turns", request.max_turns.map(|turns| json!(turns))),
+        ("max_used_percent", thresholds),
+        ("on_unavailable", guard.filter(|guard| guard.allows_unavailable()).map(|_| json!("allow"))),
+        ("images", (!request.images.is_empty()).then(|| json!([]))),
+        ("tool_inventory", request.inventory_events.then(|| json!(true))),
+        ("app_tools", app_tools),
+        ("native_tools", request.native_web_search.then(|| json!(["web_search"]))),
+        ("artifact_dir", request.artifact_dir.as_ref().map(|dir| json!(dir))),
+    ];
+    let set = members.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?)));
+    Value::Object(set.collect())
+}
+
+/// Fail when a final frame does not fit the request it answers.
+fn judge(frame: &Value, asked: &Value, provider: &str) {
+    let opted = crate::consistency::opt_ins(asked);
+    crate::consistency::check_run_frame(frame, asked, &opted, provider).unwrap();
+}
+
 async fn drive<C: Future<Output = ()>>(
     request: RunFrame,
     routes: Vec<RunRoute>,
@@ -222,6 +263,7 @@ async fn drive<C: Future<Output = ()>>(
     process::start_test_spawner();
     let writer = Writer::new();
     let (opened, open) = oneshot::channel();
+    let (asked, provider) = (asked(&request), request.provider.name());
     let serve = super::serve(|_, sender: mpsc::Sender<Inbound>, _, _| {
         sender.try_send(Inbound::Run(request)).expect("send run");
         assert!(opened.send(sender).is_ok());
@@ -235,10 +277,9 @@ async fn drive<C: Future<Output = ()>>(
     .await
     .expect("run or control did not finish");
     assert_eq!(code, 0);
-    writer
-        .take_finished_for_test()
-        .expect("expected terminal frame")["result"]
-        .clone()
+    let frame = writer.take_finished_for_test().expect("expected terminal frame");
+    judge(&frame, &asked, provider);
+    frame["result"].clone()
 }
 
 fn only_route(provider: Provider) -> Vec<RunRoute> {
@@ -1650,9 +1691,7 @@ async fn result_during_cleanup(
     assert_eq!(code, 0);
     assert!(writer.take_finished_for_test().is_none());
     let frame = json!({"type": "finished", "result": result});
-    let opted = crate::consistency::opt_ins(&asked);
-    let provider = result["provider"].as_str().unwrap();
-    crate::consistency::check_run_frame(&frame, &asked, &opted, provider).unwrap();
+    judge(&frame, &asked, result["provider"].as_str().unwrap());
     result
 }
 
