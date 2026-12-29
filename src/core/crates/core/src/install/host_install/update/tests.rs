@@ -218,8 +218,14 @@ fn a_failed_update_result_carries_only_what_its_code_does() {
             };
             for error in errors {
                 for members in members_before_failure(action, code) {
-                    let mut result = result_with(action, members);
-                    report_error(&mut result, Provider::Codex, &error);
+                    // Only the check of Claude reads a release channel.
+                    let provider = if members.contains(&"channel_unknown") {
+                        Provider::Claude
+                    } else {
+                        Provider::Codex
+                    };
+                    let mut result = result_with(provider, action, members);
+                    report_error(&mut result, provider, &error);
                     let expected = members_kept(&result, code);
                     trim_failed(&mut result, error.code);
                     assert_eq!(result, expected, "{action} {code} {members:?}");
@@ -249,16 +255,17 @@ fn members_before_failure(action: &str, code: &str) -> Vec<&'static [&'static st
         ("check", _) => vec![CHECKED],
         // The CLI that discovery offers afterwards can be gone.
         (_, "installer_selection_mismatch") => vec![SELECTED, &["before", "after", "remedy"]],
-        // Only the update command ends like this, and it starts after `before`.
-        (_, "installer_execution_failed") => vec![SELECTED, &["before", "after"]],
-        _ => vec![&[], SELECTED, &["before", "after"]],
+        // Only the update command ends like this: after `before`, ahead of `after`.
+        (_, "installer_execution_failed") => vec![&["before"]],
+        _ => vec![&[], &["before"], SELECTED, &["before", "after"]],
     }
 }
 
 /// An unfinished result that holds these members.
-fn result_with(action: &str, members: &[&str]) -> Value {
-    let artifact = json!({"executable": std::env::temp_dir().join("codex"), "version": "1.2.3"});
-    let mut result = json!({"operation_id": "r1", "provider": "codex", "action": action});
+fn result_with(provider: Provider, action: &str, members: &[&str]) -> Value {
+    let name = provider.name();
+    let artifact = json!({"executable": std::env::temp_dir().join(name), "version": "1.2.3"});
+    let mut result = json!({"operation_id": "r1", "provider": name, "action": action});
     for &member in members {
         match member {
             "available_version" => result[member] = json!("1.2.4"),
@@ -267,7 +274,7 @@ fn result_with(action: &str, members: &[&str]) -> Value {
             "package_managed" => {
                 let reason = "package_managed_installation";
                 result["reason"] = json!(reason);
-                offer_manual_route(&mut result, Provider::Codex, reason);
+                offer_manual_route(&mut result, provider, reason);
             }
             "channel_unknown" => result["reason"] = json!("update_channel_unknown"),
             _ => result[member] = artifact.clone(),
