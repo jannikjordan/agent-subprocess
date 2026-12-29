@@ -27,6 +27,8 @@ struct Execution {
     turn: u64,
     data: Value,
     place: Option<OwnedSemaphorePermit>,
+    /// Given to another turn than its own.
+    moved: bool,
 }
 
 #[derive(Default)]
@@ -108,6 +110,8 @@ pub(super) struct Trees {
     floor: u64,
     hidden: BTreeSet<Key>,
     reassigned: BTreeMap<Key, u64>,
+    /// The highest key whose entry in `reassigned` was dropped for room.
+    forgotten: Option<Key>,
     /// The limit a joined tree breaks, until the driver takes it.
     broken: Option<String>,
 }
@@ -123,6 +127,7 @@ impl Trees {
             floor: 0,
             hidden: BTreeSet::new(),
             reassigned: BTreeMap::new(),
+            forgotten: None,
             broken: None,
         }
     }
@@ -155,21 +160,34 @@ impl Trees {
         self.hidden.insert(key(data));
     }
 
+    /// Whether later events of this execution are dropped: it was never shown,
+    /// or it may have been moved and its turn is no longer known.
     pub(super) fn is_hidden(&self, data: &Value) -> bool {
-        self.hidden.contains(&key(data))
+        let key = key(data);
+        self.hidden.contains(&key)
+            || (self.forgotten.as_ref().is_some_and(|forgotten| key <= *forgotten)
+                && self.turn_of(data).is_none())
     }
 
     /// An execution that was given to another turn than its own: the app saw
     /// that turn on its start, so everything later of it has it too.
     pub(super) fn reassign(&mut self, data: &Value, turn: u64) {
-        if self.reassigned.len() == HIDDEN {
-            self.reassigned.pop_first();
+        if self.reassigned.len() == HIDDEN
+            && let Some((dropped, _)) = self.reassigned.pop_first()
+        {
+            self.forgotten = self.forgotten.take().max(Some(dropped));
         }
         self.reassigned.insert(key(data), turn);
     }
 
+    /// The turn an execution was moved to, while that is known.
     pub(super) fn reassigned_turn(&self, data: &Value) -> Option<u64> {
-        self.reassigned.get(&key(data)).copied()
+        let key = key(data);
+        let running = || {
+            let mut trees = self.trees.values();
+            trees.find_map(|tree| Some(tree.running.get(&key).filter(|run| run.moved)?.turn))
+        };
+        self.reassigned.get(&key).copied().or_else(running)
     }
 
     /// The turn of a running or reassigned execution.
@@ -186,6 +204,7 @@ impl Trees {
     pub(super) fn started(&mut self, turn: u64, data: Value, room: Room) -> Option<String> {
         let limits = self.limits?;
         let key = key(&data);
+        let moved = self.reassigned.contains_key(&key);
         let running: usize = self.trees.values().map(|tree| tree.running.len()).sum();
         let parent = data["parent_agent_id"].as_str();
         let depth = parent.map_or(1, |parent| {
@@ -204,7 +223,7 @@ impl Trees {
         tree.starts += 1;
         tree.depths.insert(key.0.clone(), depth);
         let broken = sub_agents::broken_limit(limits, running as u64 + 1, tree.starts, depth);
-        let execution = Execution { turn, data, place: room.execution };
+        let execution = Execution { turn, data, place: room.execution, moved };
         tree.running.insert(key, execution);
         broken
     }

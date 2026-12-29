@@ -52,33 +52,36 @@ impl<'a> Session<'a> {
     }
 
     fn agent_limit(&mut self, broken: String) -> Result<()> {
-        self.stop_agents(Failure::new(LIMIT_CODE, broken))
+        self.stop_agents(Failure::new(LIMIT_CODE, broken), false)
     }
 
     /// The CLI started an agent it was told not to.
     pub(super) fn unwanted_agent(&mut self) -> Result<()> {
-        self.stop_agents(Failure::unsupported(STARTED_ANYWAY))
+        self.stop_agents(Failure::unsupported(STARTED_ANYWAY), false)
     }
 
     /// Stop every turn and agent, and say why: the turns that run fail. With
-    /// none the app sees, a broken limit gets a notice. One stop says it once.
-    fn stop_agents(&mut self, failure: Failure) -> Result<()> {
+    /// none the app sees, a broken limit gets a notice. One stop says it once;
+    /// a limit broken by joining two trees is said during a running stop too.
+    fn stop_agents(&mut self, failure: Failure, joined: bool) -> Result<()> {
         // After the user's own interrupt a limit leaves the turn interrupted.
         let limit = failure.code == LIMIT_CODE;
         let by_user = self.interrupt.as_ref().is_some_and(|stop| !stop.commands.is_empty());
-        if self.closing || limit && by_user {
-            return Ok(());
-        }
+        let left_alone = self.closing || limit && by_user;
         let mut told = false;
-        for turn in self.turn.iter_mut().chain(&mut self.cli).filter(|turn| turn.end.is_none()) {
-            turn.provider_failure.get_or_insert_with(|| failure.clone());
-            told |= turn.terminal.is_some();
+        if !left_alone {
+            let turns = self.turn.iter_mut().chain(&mut self.cli);
+            for turn in turns.filter(|turn| turn.end.is_none()) {
+                turn.provider_failure.get_or_insert_with(|| failure.clone());
+                told |= turn.terminal.is_some();
+            }
         }
-        if self.interrupt.is_some() {
-            return Ok(());
-        }
-        if !told && limit {
+        let stopping = left_alone || self.interrupt.is_some();
+        if limit && !told && (joined || !stopping) {
             self.say_limit(&failure.message);
+        }
+        if stopping {
+            return Ok(());
         }
         self.interrupt(None)
     }
@@ -93,7 +96,7 @@ impl<'a> Session<'a> {
     /// Run the waits of the trees and report those that are final.
     pub(super) fn settle_trees(&mut self) -> Result<()> {
         if let Some(broken) = self.trees.take_broken() {
-            self.agent_limit(broken)?;
+            self.stop_agents(Failure::new(LIMIT_CODE, broken), true)?;
         }
         let idle = !self.any_turn() && !self.closing;
         if self.trees.advance(Instant::now(), idle, !self.cli.is_empty()) && !self.closing {
@@ -130,3 +133,6 @@ impl<'a> Session<'a> {
         self.finished_trees(true);
     }
 }
+
+#[cfg(test)]
+mod tests;
