@@ -51,8 +51,14 @@ def addresses(load) -> tuple[dict, dict]:
 
 def code_sign_in(load) -> dict:
     """The addresses, code format and CLI sentences of the sign-in with link and code."""
-    (address,) = [frame["properties"]["data"]["properties"]["url"] for frame in load("auth-event")["oneOf"]
+    schema = load("auth-event")
+    (address,) = [frame["properties"]["data"]["properties"]["url"] for frame in schema["oneOf"]
                   if frame["properties"]["kind"]["const"] == "code_challenge"]
+    messages = load("auth")["x-auth-messages"]
+    (answers,) = [rule["then"]["properties"]["data"]["oneOf"] for rule in schema["allOf"]]
+    refusals = answers[1]["properties"]["message"]["enum"]
+    if set(refusals) != {messages["code_format"], messages["code_not_awaited"]}:
+        raise ValueError(f"the code_answer frame and x-auth-messages word the refusals differently: {refusals}")
     frame = load("auth")["$defs"]["code_frame"]
     return {**address["x-address"], "max_length": address["maxLength"], "code": frame["x-code"],
             "output": frame["x-cli-output"]}
@@ -128,6 +134,7 @@ def python_lines(load, pointer) -> list[str]:
         f"AUTH_NO_CONSOLE = {terminal['no_windows_console']!r}",
         f"AUTH_TIMEOUT_HINTS = {hints!r}",
         f"AUTH_CODE_NOT_AWAITED = {load('auth')['x-auth-messages']['code_not_awaited']!r}",
+        f"AUTH_CODE_UNCONFIRMED = {code_sign_in(load)['code']['unconfirmed']!r}",
         "# ((Unix source, Windows source), setup page) of each provider's installer.",
         f"INSTALL_SOURCES = {sources!r}",
         *_member_lines(load),

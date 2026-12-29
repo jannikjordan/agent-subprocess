@@ -1689,6 +1689,26 @@ AUTH_EVENT_RULE = _all(
         ),
         _all(_member('action', _in('sign_in')), _member('kind', _in('code_answer'))),
     ),
+    _if(
+        _member('kind', _in('code_answer')),
+        _member(
+            'data',
+            _one(
+                _all(_member('error_code', _in(None)), _member('message', _in(None))),
+                _all(
+                    _member('error_code', _in('invalid_request')),
+                    _member(
+                        'message',
+                        _in(
+                            'The code does not have the format of a sign-in code.',
+                            'No sign-in code is awaited now.',
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        _all(),
+    ),
 )
 AUTH_RESULT_RULE = _all(
     _if(

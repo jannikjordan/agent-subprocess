@@ -167,6 +167,7 @@ AUTH_TERMINAL_ROUTES = frozenset((('claude', 'terminal'),))
 AUTH_NO_CONSOLE = 'Terminal sign-in needs an existing Windows console.'
 AUTH_TIMEOUT_HINTS = {('codex', 'device'): 'If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.', ('claude', 'gui'): 'Run `claude auth login` once in a terminal on this host, then try again.'}
 AUTH_CODE_NOT_AWAITED = 'No sign-in code is awaited now.'
+AUTH_CODE_UNCONFIRMED = "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."
 # ((Unix source, Windows source), setup page) of each provider's installer.
 INSTALL_SOURCES = {'claude': (('https://claude.ai/install.sh', 'https://claude.ai/install.cmd'), 'https://code.claude.com/docs/en/setup'), 'codex': (('https://chatgpt.com/codex/install.sh', 'https://chatgpt.com/codex/install.ps1'), 'https://developers.openai.com/codex/cli/')}
 AUTH_SIGN_IN_KINDS = {'code': 'code_challenge', 'browser': 'browser_challenge', 'device': 'device_challenge', 'terminal': 'terminal_started', 'gui': 'gui_started'}

@@ -30,8 +30,10 @@ pub(in crate::wire) use session::OPEN_SESSION;
 pub struct SignInCode(String);
 
 impl SignInCode {
-    pub(crate) fn new(code: String) -> Self {
-        Self(code)
+    /// The code without its outer whitespace; none when it is too long to keep.
+    pub(crate) fn read(code: &str) -> Option<Self> {
+        let code = code.trim();
+        (code.len() <= crate::rules::run_rules::table::AUTH_CODE_LENGTH.1).then(|| Self(code.into()))
     }
 
     pub(crate) fn expose(&self) -> &str {
@@ -63,8 +65,8 @@ pub enum Inbound {
         crate::account::host_auth::Identity,
         Option<crate::account::host_auth::Request>,
     ),
-    /// A code the app submits to a running sign-in.
-    AuthCode(SignInCode),
+    /// A code the app submits to a running sign-in; none for one refused unread.
+    AuthCode(Option<SignInCode>),
     WorkspaceTrust(RunIdentity, Option<crate::account::trust::Request>),
     InstallCli(RunIdentity, Option<crate::install::host_install::Request>),
     CliUpdate(RunIdentity, Option<crate::install::host_install::update::Request>),

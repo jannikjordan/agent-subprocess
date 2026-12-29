@@ -286,7 +286,7 @@
         "submit_code": {
           "kind": "coroutine",
           "signature": "(self, code: str) -> agent_subprocess.RunError | None",
-          "doc": "Hand a `method=\"code\"` sign-in the code the person got for its link.\n\nNone means the CLI has the code: `wait` says whether it accepted it.\nOtherwise the error says why nothing was written, and the sign-in goes on."
+          "doc": "Hand a `method=\"code\"` sign-in the code the person got for its link.\n\nNone means the CLI has the code: `wait` says whether it accepted it.\n`invalid_request` says why nothing was written, and the sign-in goes on.\n`auth_flow_failed` means the sign-in ended first: `wait` has its outcome."
         },
         "wait": {
           "kind": "coroutine",

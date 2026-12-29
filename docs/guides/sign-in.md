@@ -113,6 +113,7 @@ refusal = await sign_in.submit_code(code)
 | --- | --- |
 | `None` | The CLI has the code. `wait()` says whether it accepted it. |
 | `invalid_request` | Nothing was written: no code is awaited, or it has the wrong format. A wrong format can be corrected. |
+| `auth_flow_failed` | The sign-in ended before the code's delivery was confirmed. `wait()` has the outcome. |
 
 - A code is written once. A wrong or expired one ends the attempt with
   `auth_code_rejected`: start again for a new link.

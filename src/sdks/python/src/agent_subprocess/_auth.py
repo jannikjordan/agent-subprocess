@@ -321,10 +321,10 @@ class AuthSession:
 
     def _finished(self, terminal: Finished) -> None:
         assert isinstance(terminal.result, AuthResult)
-        if terminal.result.outcome == "timed_out":
-            self._discard_challenges()
+        self._discard_challenges()
+        # A code still unanswered may have reached the CLI.
         while self._answers:
-            self._answered(_not_awaited())
+            self._answered(RunError("auth_flow_failed", tables.AUTH_CODE_UNCONFIRMED))
         self._receive(AuthFinished(terminal.result))
 
     def _answered(self, error: RunError | None) -> None:
@@ -364,7 +364,8 @@ class AuthSession:
         """Hand a `method="code"` sign-in the code the person got for its link.
 
         None means the CLI has the code: `wait` says whether it accepted it.
-        Otherwise the error says why nothing was written, and the sign-in goes on.
+        `invalid_request` says why nothing was written, and the sign-in goes on.
+        `auth_flow_failed` means the sign-in ended first: `wait` has its outcome.
         """
         if not isinstance(code, str):
             raise TypeError("code must be a string.")

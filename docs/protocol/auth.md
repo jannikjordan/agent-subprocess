@@ -70,9 +70,12 @@ The core can send a keepalive while waiting.
 ## Sign-in with a link and a code
 
 - `method="code"` answers with `code_challenge`, whose `data` is `{"url": ...}`. It follows once the CLI has printed both the link and its code prompt.
-- While the sign-in runs, the SDK may send `{"type":"auth_code","code":"..."}`.
-- The core answers each with `code_answer`: `error_code` and `message` are null if it wrote the code, and say why it did not otherwise. A refusal leaves the sign-in running.
+- While the sign-in runs, the SDK may send `{"type":"auth_code","code":"..."}`. Every other operation treats that frame as invalid.
+- The core answers each with `code_answer`, after `started`: `error_code` and `message` are null if it wrote the code, else `invalid_request` with the reason. A refusal leaves the sign-in running.
+- A sign-in that ends first may leave a code unanswered; the SDK then cannot say whether it was written.
+- A code over the length limit is refused unread, and so is every code past the few that may wait.
 - The core trims the code, checks its length and characters and writes it once, as one line, to the CLI's stdin.
+- The link counts only when the CLI's code prompt ends its output; other output before a code is written ends the attempt.
 - A core advertising `claude_code_sign_in` has this route.
 
 ## Cancellation and frame errors

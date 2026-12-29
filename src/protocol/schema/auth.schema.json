@@ -259,7 +259,7 @@
         "type": {"const": "auth_code"},
         "code": {"type": "string"}
       },
-      "x-code": {"min_length": 8, "max_length": 2048, "punctuation": "-._~#+/="},
+      "x-code": {"min_length": 8, "max_length": 2048, "punctuation": "-._~#+/=", "unconfirmed": "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."},
       "x-cli-output": {"prompt": "Paste code here if prompted > ", "rejected": "That code wasn't accepted"}
     },
     "result": {

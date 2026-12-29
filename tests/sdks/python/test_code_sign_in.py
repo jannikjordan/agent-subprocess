@@ -4,19 +4,23 @@ import asyncio
 import json
 import os
 import pickle
+import sys
 import uuid
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from _binaries import fake_cli, needs_debug_core, real_core
-from _scenarios import install_sidecar, launches, workspace_directory
+from _scenarios import install_sidecar, launches, observations, wait_for_path, workspace_directory
 
 from agent_subprocess import AuthCodeChallenge, AuthFinished, AuthStarted, Client
+from agent_subprocess import _protocol_frames as frames
+from agent_subprocess._auth import _admitted
 
 PROMPT = "Paste code here if prompted > "
 NOT_AWAITED = "No sign-in code is awaited now."
 FORMAT = "The code does not have the format of a sign-in code."
+UNCONFIRMED = "The sign-in ended before the code's delivery was confirmed. Its result says how it ended."
 OUT = {"loggedIn": False, "authMethod": "none"}
 ELIGIBLE = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
 
@@ -54,10 +58,11 @@ class CodeSignInTest(IsolatedAsyncioTestCase):
     def shown(self, link=None):
         return {"stdout": f"Opening browser to sign in\nIf the browser didn't open, visit:\n{link or self.link}\n{PROMPT}"}
 
-    def accepting(self, **login):
+    def accepting(self, then=(), checking=()):
+        """A CLI that takes the code; `checking` delays the account check after it."""
         account = {"expect_argv": ["--safe-mode", "--restricted", "auth", "status", "--json"],
-                   "report_config_dir": True, "result": ELIGIBLE}
-        return self.install([self.shown(), {"read_line": {"expect": self.code}}], next_account=account, **login)
+                   "report_config_dir": True, "result": ELIGIBLE, "before": list(checking)}
+        return self.install([self.shown(), {"read_line": {"expect": self.code}}, *then], next_account=account)
 
     async def sign_in(self, client, act=None, deadline=30):
         """The event types, the result and what `act` returned at the challenge."""
@@ -137,7 +142,7 @@ class CodeSignInTest(IsolatedAsyncioTestCase):
         async def twice(session, _event):
             return await asyncio.gather(session.submit_code(self.code), session.submit_code(self.code))
 
-        _, result, (first, second) = await self.sign_in(self.accepting(), twice)
+        _, result, (first, second) = await self.sign_in(self.accepting(then=[{"sleep_ms": 500}]), twice)
         self.assertEqual((first, second.message, result.outcome), (None, NOT_AWAITED, "succeeded"))
 
     async def test_a_badly_formed_code_is_refused_and_the_attempt_goes_on(self):
@@ -186,6 +191,83 @@ class CodeSignInTest(IsolatedAsyncioTestCase):
 
         _, _, other = await self.sign_in(first, while_held)
         self.assert_failed(other, "auth_busy", "unknown")
+
+    async def test_a_code_the_sign_in_never_answered_is_not_called_unwritten(self):
+        marker = self.root / "checking"
+        client = self.accepting(checking=[{"touch": marker.name}, {"sleep_ms": 800}])
+
+        async def during_the_check(session, _event):
+            await session.submit_code(self.code)
+            self.assertTrue(await wait_for_path(marker, 6))
+            return await session.submit_code(self.code)
+
+        _, result, late = await self.sign_in(client, during_the_check)
+        self.assertEqual((result.outcome, late.code, late.message), ("succeeded", "auth_flow_failed", UNCONFIRMED))
+
+    async def test_output_after_the_prompt_ends_the_attempt_without_the_code(self):
+        question = {"stdout": "\nDelete everything? "}
+        for before in ([{"stdout": self.shown()["stdout"] + question["stdout"]}],
+                       [self.shown(), {"sleep_ms": 500}, question]):
+            with self.subTest(before=len(before)):
+                client = self.install([*before, {"sleep_ms": 30000}])
+                _, result, _ = await self.sign_in(client)
+                self.assert_failed(result, "unsupported_setting")
+        self.assertFalse([row for row in observations(self.root, "claude") if "line" in row])
+
+    async def test_an_exit_without_a_written_code_is_no_success(self):
+        client = self.install([self.shown(), {"sleep_ms": 500}, {"exit": 0}], account=ELIGIBLE)
+        _, result, _ = await self.sign_in(client)
+        self.assert_failed(result, "auth_flow_failed", "signed_in_eligible")
+
+    async def test_the_rejection_text_counts_only_after_the_code(self):
+        earlier = {"stderr": "That code wasn't accepted\n"}
+        client = self.install([earlier, {"sleep_ms": 300}, self.shown(), {"read_line": {}}, {"exit": 1}])
+        _, result, _ = await self.sign_in(client, self.submit_right)
+        self.assert_failed(result, "auth_flow_failed")
+
+    async def test_the_end_drops_unread_challenges(self):
+        client = self.install([self.shown(), {"sleep_ms": 500}, {"exit": 1}])
+        async with client.start_sign_in("claude", method="code", deadline_seconds=30) as session:
+            await session.wait()
+            seen = [type(event) async for event in session.events()]
+        self.assertEqual(seen, [AuthStarted, AuthFinished])
+
+    async def test_a_process_left_behind_keeps_the_sign_in_unverified(self):
+        if sys.platform != "darwin":
+            self.skipTest("Darwin observes escaped descendants without signalling them")
+        for end in ("cancel", "failure"):
+            with self.subTest(end=end):
+                running = f"{end}-running"
+                escaped = {"spawn": {"steps": [{"setsid": True}, {"touch": running}, {"sleep_ms": 12000}]}}
+                last = {"sleep_ms": 30000} if end == "cancel" else {"exit": 1}
+                # The pause lets the core see the child before it is reparented.
+                client = self.install([escaped, {"wait_for_file": running}, {"sleep_ms": 500}, self.shown(), last])
+
+                async def cancel(session, _event):
+                    return await session.cancel() if end == "cancel" else None
+
+                _, result, _ = await self.sign_in(client, cancel, deadline=6)
+                self.assert_failed(result, "auth_cleanup_unsafe", "unknown")
+
+    async def test_the_status_offers_the_route(self):
+        client = self.install([])
+        claude = next(info for info in await client.list_providers(operation="auth") if info.provider == "claude")
+        check = next(row for row in claude.feature_status(operation="auth") if row.name == "code_sign_in")
+        self.assertEqual((check.available, check.message, check.minimum_version), (True, None, "2.1.351"))
+
+    def test_a_code_answer_carries_only_the_core_texts(self):
+        def admitted(error_code, message):
+            frame = {"type": "auth_event", "auth_id": "a", "provider": "claude", "action": "sign_in", "sequence": 2,
+                     "kind": "code_answer", "data": {"error_code": error_code, "message": message}}
+            members = {name: value for name, value in frame.items() if name != "type"}
+            return _admitted(members, frames.AUTH_EVENT) and frames.AUTH_EVENT_RULE(members)
+
+        self.assertTrue(admitted(None, None))
+        self.assertTrue(admitted("invalid_request", FORMAT))
+        self.assertTrue(admitted("invalid_request", NOT_AWAITED))
+        for pair in ((None, FORMAT), ("invalid_request", None), ("invalid_request", self.code),
+                     ("auth_flow_failed", FORMAT)):
+            self.assertFalse(admitted(*pair), pair)
 
     async def test_link_and_code_stay_out_of_errors_repr_logs_and_arguments(self):
         client = self.install([self.shown(), {"read_line": {}}, {"stderr": f"{self.link} {self.code}\n"},

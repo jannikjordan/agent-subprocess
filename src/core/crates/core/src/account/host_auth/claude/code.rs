@@ -41,7 +41,7 @@ pub(super) async fn login(
     mut spec: Spec,
     events: &Event<'_>,
     deadline: Instant,
-    codes: &mut Codes,
+    codes: &Codes,
 ) -> Result<()> {
     spec.label = "claude-auth-code";
     spec.env.retain(|(name, _)| !name.eq_ignore_ascii_case("BROWSER"));
@@ -54,20 +54,23 @@ pub(super) async fn login(
         step: Cell::new(Step::Link),
         rejected: Cell::new(false),
     };
-    let exit = process::with_login_child(spec, events.stop, deadline, |input, output, errors| {
-        attempt.talk(input, output, errors, codes)
-    })
-    .await?;
-    match exit {
-        None => Err(Failure::new("auth_cleanup_unsafe", process::AUTH_VERIFICATION_UNSAFE).into()),
-        Some(_) if attempt.rejected.get() => Err(Failure::new(
+    let (exit, settled) =
+        process::with_login_child(spec, events.stop, deadline, |input, output, errors| {
+            attempt.talk(input, output, errors, codes)
+        })
+        .await;
+    if !settled {
+        return Err(Failure::new("auth_cleanup_unsafe", process::AUTH_VERIFICATION_UNSAFE).into());
+    }
+    match exit? {
+        _ if attempt.rejected.get() => Err(Failure::new(
             "auth_code_rejected",
             table::AUTH_MESSAGE_AUTH_CODE_REJECTED,
         )
         .into()),
-        Some(0) if attempt.step.get() != Step::Link => Ok(()),
-        Some(0) => Err(unreadable().into()),
-        Some(_) => Err(failed().into()),
+        0 if attempt.step.get() == Step::Used => Ok(()),
+        0 if attempt.step.get() == Step::Link => Err(unreadable().into()),
+        _ => Err(failed().into()),
     }
 }
 
@@ -78,7 +81,7 @@ impl Attempt<'_> {
         mut input: ChildInput,
         mut output: ChildOutput,
         errors: Option<ChildOutput>,
-        codes: &mut Codes,
+        codes: &Codes,
     ) -> Result<()> {
         let mut errors: ChildOutput = errors.unwrap_or_else(|| Box::new(tokio::io::empty()));
         let (mut shown, mut warned) = (Vec::new(), Vec::new());
@@ -92,15 +95,23 @@ impl Attempt<'_> {
             tokio::select! {
                 biased;
                 // First, so that a code sent before the link is refused.
-                Some(code) = codes.recv() => self.answer(code, &mut input).await?,
+                code = codes.recv() => {
+                    if self.answer(code, &mut input).await? {
+                        // What the CLI says about the code comes after it.
+                        shown.clear();
+                        warned.clear();
+                    }
+                }
                 () = tokio::time::sleep_until(link_until), if self.step.get() == Step::Link => {
                     return Err(unreadable().into());
                 }
-                read = output.read(&mut first), if shown_open => {
-                    shown_open = self.keep(&mut shown, &first[..read.unwrap_or(0)])?;
-                }
+                // Before the other output: a warning printed ahead of the prompt
+                // is read ahead of it too.
                 read = errors.read(&mut second), if warned_open => {
                     warned_open = self.keep(&mut warned, &second[..read.unwrap_or(0)])?;
+                }
+                read = output.read(&mut first), if shown_open => {
+                    shown_open = self.keep(&mut shown, &first[..read.unwrap_or(0)])?;
                 }
             }
             match self.step.get() {
@@ -124,6 +135,10 @@ impl Attempt<'_> {
 
     /// Add what one output printed; false at its end.
     fn keep(&self, buffer: &mut Vec<u8>, read: &[u8]) -> Result<bool> {
+        // Anything after the prompt may be a question the code would answer.
+        if self.step.get() == Step::Code && !blank(read) {
+            return Err(unreadable().into());
+        }
         buffer.extend_from_slice(read);
         if let Some(excess) = buffer.len().checked_sub(OUTPUT_LIMIT) {
             if self.step.get() == Step::Link {
@@ -134,29 +149,29 @@ impl Attempt<'_> {
         Ok(!read.is_empty())
     }
 
-    /// Write an awaited, well-formed code once; tell the app what became of it.
-    async fn answer(&self, code: SignInCode, input: &mut ChildInput) -> Result<()> {
-        let code = code.expose().trim();
-        let refusal = if self.step.get() != Step::Code {
-            Some(table::AUTH_MESSAGE_CODE_NOT_AWAITED)
-        } else if !well_formed(code) {
-            Some(table::AUTH_MESSAGE_CODE_FORMAT)
-        } else {
-            None
-        };
-        if refusal.is_none() {
-            if self.events.stop.is_set() {
-                return Err(interruption(self.events.stop).into());
+    /// Write an awaited, well-formed code once and tell the app what became of
+    /// it. No code is one the reader refused. True when it was written.
+    async fn answer(&self, code: Option<SignInCode>, input: &mut ChildInput) -> Result<bool> {
+        let code = code.as_ref().map(SignInCode::expose);
+        let (refusal, written) = match code {
+            _ if self.step.get() != Step::Code => (Some(table::AUTH_MESSAGE_CODE_NOT_AWAITED), false),
+            Some(code) if well_formed(code) => {
+                if self.events.stop.is_set() {
+                    return Err(interruption(self.events.stop).into());
+                }
+                process::check_deadline(self.deadline)?;
+                // Used before the write: an unclear write is never tried again.
+                self.step.set(Step::Used);
+                let line = format!("{code}\n");
+                input.write_all(line.as_bytes()).await.map_err(|_| failed())?;
+                input.flush().await.map_err(|_| failed())?;
+                (None, true)
             }
-            process::check_deadline(self.deadline)?;
-            // Used before the write: an unclear write is never tried again.
-            self.step.set(Step::Used);
-            let line = format!("{code}\n");
-            input.write_all(line.as_bytes()).await.map_err(|_| failed())?;
-            input.flush().await.map_err(|_| failed())?;
-        }
+            _ => (Some(table::AUTH_MESSAGE_CODE_FORMAT), false),
+        };
         self.events
-            .emit(Progress::CodeAnswer(refusal), self.deadline)
+            .emit(Progress::CodeAnswer(refusal), self.deadline)?;
+        Ok(written)
     }
 }
 
@@ -168,16 +183,24 @@ fn well_formed(code: &str) -> bool {
         })
 }
 
+fn blank(text: &[u8]) -> bool {
+    text.iter().all(u8::is_ascii_whitespace)
+}
+
 fn find(text: &[u8], part: &str) -> Option<usize> {
     text.windows(part.len())
         .position(|window| window == part.as_bytes())
 }
 
-/// The one link printed ahead of the code prompt; none while the prompt is not out.
+/// The one link printed ahead of the code prompt, which ends the output; none
+/// while the prompt is not out.
 fn link(shown: &[u8]) -> Result<Option<String>> {
     let Some(prompt) = find(shown, table::AUTH_CODE_PROMPT) else {
         return Ok(None);
     };
+    if !blank(&shown[prompt + table::AUTH_CODE_PROMPT.len()..]) {
+        return Err(unreadable().into());
+    }
     let text = std::str::from_utf8(&shown[..prompt]).map_err(|_| unreadable())?;
     let mut links = text.split_ascii_whitespace().filter(|word| word.contains("://"));
     match (links.next(), links.next()) {

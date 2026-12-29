@@ -60,21 +60,22 @@ where
 }
 
 /// Run a login that talks over pipes and ends with the CLI's exit. `talk`
-/// reads until both outputs end. None for the exit code: the CLI's processes
-/// could not be confirmed gone.
+/// reads until both outputs end. The flag says, on every end, whether the
+/// CLI's processes are confirmed gone.
 pub(crate) async fn with_login_child<F, Fut>(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
     talk: F,
-) -> Result<Option<i32>>
+) -> (Result<i32>, bool)
 where
     F: FnOnce(ChildInput, ChildOutput, Option<ChildOutput>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let mut child = start_observed(spec, stop, deadline)
-        .await
-        .map_err(|(error, _)| error)?;
+    let mut child = match start_observed(spec, stop, deadline).await {
+        Ok(child) => child,
+        Err((error, settled)) => return (Err(error), settled),
+    };
     let Pipes { input, output, stderr } = Pipes::take(&mut child);
     let exchange = async {
         let mut talk = std::pin::pin!(talk(input, output, stderr));
@@ -94,9 +95,14 @@ where
         }
     };
     let outcome = before_stop(exchange, stop, deadline).await;
-    let settled = settle_observed(child, deadline).await;
-    let code = outcome??;
-    Ok(settled.then_some(code))
+    // Like the terminal sign-in, a follow-up may use what is left of the deadline,
+    // but a cancelled one has to report before the caller gives up on the core.
+    let mut until = deadline + GRACE;
+    if stop.is_set() {
+        until = until.min(Instant::now() + GRACE);
+    }
+    let settled = settle_observed(child, until).await;
+    (outcome.map_err(Error::from).and_then(|result| result), settled)
 }
 
 /// Start a child whose descendants are followed. The flag of a failure says

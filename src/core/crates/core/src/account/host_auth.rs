@@ -85,6 +85,11 @@ pub struct Request {
 }
 
 impl Request {
+    /// Whether this sign-in shows a prompt that takes codes.
+    pub(crate) fn reads_codes(&self, id: &Identity) -> bool {
+        id.provider == Provider::Claude && self.method == Some(Method::Code)
+    }
+
     pub(crate) fn parse(id: &Identity, frame: Map<String, Value>) -> Option<Self> {
         let keys = [
             "type",
@@ -285,7 +290,7 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     start: Instant,
-    mut codes: Codes,
+    codes: Codes,
 ) {
     let events = Event {
         identity: &id,
@@ -307,12 +312,7 @@ pub(crate) async fn run(
     let result = match request {
         Some(request) => {
             let deadline = deadline.expect("parsed requests have a deadline");
-            // Only the code route reads codes; every other one refuses them.
-            let (mut awaited, unawaited) = match (id.provider, request.method) {
-                (Provider::Claude, Some(Method::Code)) => (Some(&mut codes), None),
-                _ => (None, Some(&mut codes)),
-            };
-            let operation = async { match id.provider {
+            match id.provider {
                 Provider::Codex => {
                     codex::execute(
                         &id,
@@ -325,13 +325,8 @@ pub(crate) async fn run(
                     .await
                 }
                 Provider::Claude => {
-                    claude::execute(&id, request, &events, deadline, &mut snapshot, awaited.take())
-                        .await
+                    claude::execute(&id, request, &events, deadline, &mut snapshot, &codes).await
                 }
-            } };
-            tokio::select! {
-                result = operation => result,
-                () = refuse_codes(unawaited, &events, deadline) => unreachable!(),
             }
         }
         None => Err(Failure::invalid_frame().into()),
@@ -344,18 +339,6 @@ pub(crate) async fn run(
     );
     let error = error.map(|error| if gui { error } else { legacy_failure(error) });
     events.finish(snapshot, cancellation, error);
-}
-
-/// Answer every code a route without a prompt is handed. Never returns.
-async fn refuse_codes(codes: Option<&mut Codes>, events: &Event<'_>, deadline: Instant) {
-    if let Some(codes) = codes {
-        while codes.recv().await.is_some() {
-            let refusal = Some(table::AUTH_MESSAGE_CODE_NOT_AWAITED);
-            // A sign-in that no longer delivers events ends on its own.
-            let _ = events.emit(Progress::CodeAnswer(refusal), deadline);
-        }
-    }
-    std::future::pending().await
 }
 
 fn finish_error(
@@ -395,8 +378,8 @@ mod claude;
 mod codex;
 pub(crate) mod public;
 
-/// The codes the app submits, in the order they arrive.
-pub(crate) type Codes = tokio::sync::mpsc::UnboundedReceiver<crate::wire::protocol::SignInCode>;
+mod codes;
+pub(crate) use codes::Codes;
 
 /// The reasons of a failed CLI detection, then those only the GUI route has.
 pub(crate) const DETECTION_REASONS: [&str; 4] =

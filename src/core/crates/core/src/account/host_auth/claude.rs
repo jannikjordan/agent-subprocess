@@ -279,7 +279,7 @@ pub(super) async fn execute(
     events: &Event<'_>,
     deadline: Instant,
     snapshot: &mut Snapshot,
-    codes: Option<&mut Codes>,
+    codes: &Codes,
 ) -> Result<()> {
     let gui = request.method == Some(Method::Gui);
     match request.method {
@@ -337,9 +337,10 @@ pub(super) async fn execute(
                 AuthProgress::Quiet
             };
             let command = bound.command(id.action, false);
-            let result = match codes {
-                Some(codes) => code::login(command, events, deadline, codes).await,
-                None => process::run_auth_command(command, stop, deadline, progress).await,
+            let result = if request.method == Some(Method::Code) {
+                code::login(command, events, deadline, codes).await
+            } else {
+                process::run_auth_command(command, stop, deadline, progress).await
             };
             if matches!(&result, Err(crate::base::failure::Error::Fail(failure))
                 if failure.message == process::AUTH_VERIFICATION_UNSAFE)
@@ -523,7 +524,7 @@ pub(super) async fn inventory(
         "browser_sign_in":"Claude Code owns the browser flow from its terminal.",
         "device_sign_in":"This provider has no device sign-in route.",
         "terminal_sign_in":if !process::native_auth_terminal() { TERMINAL_REFUSAL } else { unavailable.unwrap_or(if login { "not live-verified" } else { "The CLI does not declare auth login." }) },
-        "code_sign_in":unavailable.unwrap_or(if login { "not live-verified" } else { "The CLI does not declare auth login." }),
+        "code_sign_in":unavailable.or((!login).then_some("The CLI does not declare auth login.")),
         "sign_out":unavailable.unwrap_or(if logout { "not live-verified" } else { "The CLI does not declare auth logout." }),
     }}));
 }

@@ -254,12 +254,13 @@ async fn dispatch(
     if matches!(&first, Inbound::Auth(..)) {
         writer.monitor_auth_output(stop_handle.clone());
     }
-    let (code_sender, codes) = mpsc::unbounded_channel();
+    let codes = account::host_auth::Codes::default();
+    let submitted = codes.clone();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
                 // Only the reader of a sign-in yields one.
-                Inbound::AuthCode(code) => drop(code_sender.send(code)),
+                Inbound::AuthCode(code) => submitted.push(code),
                 Inbound::Cancel | Inbound::Eof => stop_handle.request(StopReason::Cancel),
                 _ => stop_handle.request(StopReason::Invalid),
             }

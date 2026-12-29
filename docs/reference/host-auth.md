@@ -49,7 +49,7 @@ Call `client.start_sign_in("claude", method="code")`. The core runs `claude auth
 | Member | Effect |
 | --- | --- |
 | `AuthCodeChallenge.url` | The provider's sign-in link, usable on any device |
-| `await session.submit_code(code)` | Write the code once; returns `None` or a `RunError` that says why nothing was written |
+| `await session.submit_code(code)` | Write the code once; returns `None`, `invalid_request` when nothing was written, or `auth_flow_failed` when the sign-in ended before the answer |
 
 | Ending | `error.code` |
 | --- | --- |
