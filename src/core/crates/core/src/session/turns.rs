@@ -171,8 +171,7 @@ impl<'a> Session<'a> {
             }
             event @ (ProviderEvent::TurnFailure(..) | ProviderEvent::Finished(..)
             | ProviderEvent::FinishedAfterInterrupt(..) | ProviderEvent::CliStarted(..)
-            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent | ProviderEvent::Agent(..) | ProviderEvent::AgentAnswered(..)
-            | ProviderEvent::CompactCommand(_)) => self.turn_event(event)?,
+            | ProviderEvent::CliFinished(..) | ProviderEvent::Unassigned(_) | ProviderEvent::UnwantedAgent | ProviderEvent::Agent(..) | ProviderEvent::AgentAnswered(..) | ProviderEvent::CompactCommand(_)) => self.turn_event(event)?,
             ProviderEvent::Interrupted(turn)
                 if self.is_current(turn) && self.interrupt.as_ref().is_some_and(|it| it.sent) =>
             {

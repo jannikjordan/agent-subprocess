@@ -151,24 +151,12 @@ impl<'a> Connection<'a> {
             Message::Response { id, result }
                 if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
             {
-                name_ack(&result)?;
-                let rename = self.rename.take().expect("matching rename");
-                let title = self.update_title(json!(rename.title.trim()), true);
-                self.events
-                    .send(ProviderEvent::TitleResult(Ok(title)))
-                    .await?;
-                Ok(())
+                self.rename_confirmed(&result).await
             }
             Message::Error { id, error }
                 if self.rename.as_ref().is_some_and(|rename| rename.id == id) =>
             {
-                self.rename = None;
-                self.events
-                    .send(ProviderEvent::TitleResult(Err(remote_failure(
-                        &error, None,
-                    ))))
-                    .await?;
-                Ok(())
+                self.rename_refused(&error).await
             }
             Message::Notification {
                 method,
@@ -295,12 +283,7 @@ impl<'a> Connection<'a> {
             self.compaction_without_item(turn, &params["turn"]["error"]).await?;
             self.events.stop_grants(turn.id);
             if !self.configured && turn.requested.is_none() {
-                let completed = outcome == "completed" && params["turn"]["error"].is_null();
-                let summary = self.interactive_usage.summary(completed);
-                self.interactive_usage.finish(
-                    turn.id, turn.native.clone().expect("matching turn"), completed,
-                );
-                self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+                self.finish_usage(turn, outcome == "completed" && params["turn"]["error"].is_null()).await?;
             }
             if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
                 answer.complete(turn.id, self.events).await?;
@@ -340,19 +323,33 @@ impl<'a> Connection<'a> {
             {
                 return Ok(());
             }
-            if !self.configured
-                && matches!(method, "item/started" | "item/completed")
-                && params["item"]["type"] == "contextCompaction"
-            {
-                self.interactive_usage.ambiguous();
-                self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
-            }
+            self.hide_usage_of_compaction(turn, method, &params).await?;
             self.observe_compaction(turn, method, &params).await?;
             self.patch_notification(&mut turn.patches, None, method, &params)
                 .await?;
             turn.events
                 .notification(turn.id, method, &params, self.events)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Report what a message's turn used, and remember it for the next one.
+    async fn finish_usage(&mut self, turn: &Turn, completed: bool) -> Result<()> {
+        let summary = self.interactive_usage.summary(completed);
+        self.interactive_usage.finish(turn.id, turn.native.clone().expect("matching turn"), completed);
+        self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
+        Ok(())
+    }
+
+    /// A compaction inside a turn leaves its token counts without a clear owner.
+    async fn hide_usage_of_compaction(&mut self, turn: &Turn, method: &str, params: &Value) -> Result<()> {
+        if !self.configured
+            && matches!(method, "item/started" | "item/completed")
+            && params["item"]["type"] == "contextCompaction"
+        {
+            self.interactive_usage.ambiguous();
+            self.events.send(ProviderEvent::TurnUsage(turn.id, None)).await?;
         }
         Ok(())
     }
