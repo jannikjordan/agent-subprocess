@@ -156,7 +156,7 @@ class ClaudeCompactTest(CompactCase):
                            "failed", None),
             "no record": (attested(), [], "failed", None),
             "no boundary": ([compacting(), verdict("success"), *attested()],
-                            [("started", "requested"), ("completed", "requested")], "completed", None),
+                            [("started", "requested"), ("failed", "requested")], "failed", None),
         }
         for name, (records, rows, outcome, message) in cases.items():
             script = claude_chat(self.workspace, command(), *records, answered(1), asked(1),

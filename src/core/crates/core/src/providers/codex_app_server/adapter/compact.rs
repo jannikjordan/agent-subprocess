@@ -29,6 +29,8 @@ pub(super) struct KnownTurns {
     ids: VecDeque<String>,
     /// An ID was dropped, so an unknown one may be an old one.
     forgot: bool,
+    /// Turns seen before the thread was known, each with its thread.
+    early: Vec<(String, String)>,
 }
 
 impl KnownTurns {
@@ -37,6 +39,26 @@ impl KnownTurns {
     pub(super) fn observe(&mut self, method: &str, id: &str) {
         if matches!(method, "turn/started" | "turn/completed") {
             self.remember(id);
+        }
+    }
+
+    /// Keep a turn until the chat's thread is known.
+    pub(super) fn hold(&mut self, thread: &str, method: &str, id: &str) {
+        if matches!(method, "turn/started" | "turn/completed") && thread.len() <= TURN_ID_BYTES {
+            if self.early.len() == KNOWN_TURNS {
+                self.forgot = true;
+            } else {
+                self.early.push((thread.to_owned(), id.to_owned()));
+            }
+        }
+    }
+
+    /// The chat's thread is known: the turns of other threads are not its own.
+    pub(super) fn settle(&mut self, own: &str) {
+        for (thread, id) in std::mem::take(&mut self.early) {
+            if thread == own {
+                self.remember(&id);
+            }
         }
     }
 
@@ -148,6 +170,15 @@ impl<'a> Connection<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_turns_of_the_chats_own_thread_stay_known() {
+        let mut known = KnownTurns::default();
+        known.hold("own", "turn/started", "a");
+        known.hold("foreign", "turn/started", "b");
+        known.settle("own");
+        assert!(known.contains("a") && !known.contains("b"));
+    }
 
     #[test]
     fn a_history_that_forgot_a_turn_attributes_nothing_more() {

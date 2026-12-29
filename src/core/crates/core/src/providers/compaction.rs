@@ -141,9 +141,7 @@ impl Compaction {
 
     /// The end of an item. Another one than the open one ends nothing.
     pub(crate) fn end_item(&mut self, item: Option<&str>) -> Option<Value> {
-        if !self.runs(item) {
-            return None;
-        }
+        self.open.as_ref().filter(|open| open.item.as_deref() == item)?;
         self.end(End::Completed, None)
     }
 

@@ -263,6 +263,7 @@ impl<'a> Connection<'a> {
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
         self.thread = thread.to_owned();
+        self.known.settle(thread);
         let history = opened["thread"]["turns"].as_array().into_iter().flatten();
         for id in history.filter_map(|turn| turn["id"].as_str()) {
             self.known.remember(id);

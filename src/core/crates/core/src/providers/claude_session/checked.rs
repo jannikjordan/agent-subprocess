@@ -79,7 +79,7 @@ impl Checked {
                 }
                 if top_level { Kind::Reply } else { Kind::Child }
             }
-            Some("system") if own && top_level && super::compaction_records::is_record(&frame) => Kind::Compaction,
+            Some("system") if own && super::compaction_records::is_record(&frame) => Kind::Compaction,
             _ => Kind::Other,
         };
         Some(Self { frame, kind, own, delivered: false })

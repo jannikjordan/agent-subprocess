@@ -6,8 +6,10 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct CompactProof {
-    /// The process's own `compact` is the built-in one.
+    /// The `initialize` reply marks the process's own `compact` as built in.
     builtin: bool,
+    /// A list named another origin; that stands for the whole process.
+    replaced: bool,
     /// The session's latest inventory: the session it named, and whether it
     /// offers the command. Unknown after a reset until one arrives.
     offered: Option<(Option<String>, bool)>,
@@ -16,13 +18,14 @@ pub(super) struct CompactProof {
 impl CompactProof {
     pub(super) fn initialized(&mut self, commands: &Value) {
         self.builtin = codec::supports_builtin(commands, "compact");
-        self.offered = Some((None, self.builtin));
+        // An inventory that came first says what the session offers.
+        self.offered.get_or_insert((None, self.builtin));
     }
 
     /// A list that names origins. Another origin takes the mark away for good.
     pub(super) fn listed(&mut self, session: Option<&str>, commands: &Value) {
         let named = codec::answers_to(commands, "compact").next().is_some();
-        self.builtin &= !named || codec::supports_builtin(commands, "compact");
+        self.replaced |= named && !codec::supports_builtin(commands, "compact");
         self.offered = Some((session.map(str::to_owned), named));
     }
 
@@ -44,6 +47,7 @@ impl CompactProof {
 
     fn proven(&self, native: Option<&str>) -> bool {
         self.builtin
+            && !self.replaced
             && self.offered.as_ref().is_some_and(|(session, offered)| {
                 *offered && session.as_deref().zip(native).is_none_or(|(listed, own)| listed == own)
             })

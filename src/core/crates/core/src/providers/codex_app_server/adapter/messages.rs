@@ -102,10 +102,12 @@ impl<'a> Connection<'a> {
     pub(super) fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         self.observe_context(method, params);
         // A replay at startup can start and end turns too.
-        if (self.thread.is_empty() || params["threadId"] == self.thread)
-            && let Some(id) = compact::named_turn(params)
-        {
-            self.known.observe(method, id);
+        if let Some(id) = compact::named_turn(params) {
+            if self.thread.is_empty() {
+                self.known.hold(params["threadId"].as_str().unwrap_or_default(), method, id);
+            } else if params["threadId"] == self.thread {
+                self.known.observe(method, id);
+            }
         }
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);

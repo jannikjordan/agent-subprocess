@@ -1,7 +1,6 @@
 //! A prompt or rename from its checks to the write.
 
 use super::*;
-use crate::providers::turn_active;
 use crate::providers::compaction;
 
 pub(super) enum Input {
@@ -82,11 +81,11 @@ impl<'a> Connection<'a> {
 
     pub(super) async fn dispatch_prompt(&mut self) -> Result<()> {
         let (compact, rename) = (self.can_compact(), self.rename_builtin);
-        let overtaken = self.overtaken();
+        let refused = self.queued_refusal().is_some();
         let prompt = self.prompt.as_mut().expect("checked prompt");
-        if overtaken || prompt.input.withdrawn(compact, rename) {
+        if refused || prompt.input.withdrawn(compact, rename) {
             // A commands-changed report can withdraw a command while it is queued,
-            // and a turn of the CLI's own can start meanwhile.
+            // and what refuses a compaction can happen meanwhile.
             let started = prompt
                 .write
                 .as_mut()
@@ -117,10 +116,10 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    /// The queued input is a compaction, and the CLI runs a turn of its own now.
-    fn overtaken(&self) -> bool {
-        matches!(self.prompt.as_ref().map(|prompt| &prompt.input), Some(Input::Compact(_)))
-            && self.turns.cli_turn().is_some()
+    /// Why the queued input, a compaction, must not be sent any more.
+    fn queued_refusal(&self) -> Option<Failure> {
+        let input = self.prompt.as_ref().map(|prompt| &prompt.input);
+        matches!(input, Some(Input::Compact(_))).then(|| self.compaction_refusal()).flatten()
     }
 
     /// The command of a queued input is gone: its caller learns why.
@@ -157,7 +156,7 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) async fn input_written(&mut self, written: bool) -> Result<()> {
-        let overtaken = self.overtaken();
+        let refusal = self.queued_refusal();
         let Prompt {
             input,
             deadline,
@@ -167,9 +166,9 @@ impl<'a> Connection<'a> {
         } = self.prompt.take().expect("ready prompt");
         if !written {
             if let Input::Compact(turn) = input
-                && overtaken
+                && let Some(refusal) = refusal
             {
-                self.fail_compaction_request(turn, turn_active()).await?;
+                self.fail_compaction_request(turn, refusal).await?;
             } else if input.withdrawn(self.can_compact(), self.rename_builtin) {
                 self.withdrawn(&input).await?;
             }
@@ -177,9 +176,6 @@ impl<'a> Connection<'a> {
         }
         let prompt_id = write.expect("written prompt").id;
         let requested = matches!(input, Input::Compact(_)).then(Default::default);
-        if let Input::Compact(turn) = input {
-            self.records.sent(turn);
-        }
         let id = match input {
             Input::Turn(id, _) | Input::Compact(id) => id,
             Input::Rename(title) => {
