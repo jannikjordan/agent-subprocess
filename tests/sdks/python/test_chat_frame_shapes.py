@@ -79,9 +79,10 @@ class ChatSnapshotTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
     """What `open_session` carries is what was checked, whatever the caller's
     objects do between the two frames."""
 
-    async def frames_of(self, request, client=None, change=lambda: None):
+    async def frames_of(self, request, executables=None, change=lambda: None):
         self.script(_LINE, {"touch": "asked"}, {"wait_for_file": "go", "timeout_ms": 30_000}, answer(), _LINE)
-        opening = asyncio.create_task((client or Client()).open_session(request))
+        # A client reads the core path when it is made, so only after `script`.
+        opening = asyncio.create_task(Client(executables=executables).open_session(request))
         self.assertTrue(await wait_until(self.core.with_name("asked").exists, 15))
         change()
         self.core.with_name("go").touch()
@@ -127,7 +128,7 @@ class ChatSnapshotTest(ChatFixture, unittest.IsolatedAsyncioTestCase):
                 return 0
 
         check, opened = await self.frames_of(self.request(provider=Lying("codex")),
-                                             Client(executables={"codex": CLI}))
+                                             {"codex": CLI})
         self.assertEqual((check["executable"], opened["executable"]), ([CLI], [CLI]))
 
 
