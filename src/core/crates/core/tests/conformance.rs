@@ -723,6 +723,9 @@ impl Case<'_> {
         } else {
             core.send(&frame);
         }
+        // Counting from before the write keeps the early bound strict; the
+        // late bound gets the write's own time back.
+        let writing = sent.elapsed().as_secs_f64();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
         ensure!(
@@ -810,7 +813,7 @@ impl Case<'_> {
             Some(_) => HELD_RUN_SLACK_SECONDS,
             None => common::runner_seconds("slack_seconds"),
         };
-        check_deadline_timing(result, deadline, settled, slack)?;
+        check_deadline_timing(result, deadline, settled, slack + writing)?;
         ensure!(result["provider"] == provider, "result provider");
         ensure!(result["run_id"] == run_id.as_str(), "result run id");
         if let Some(Line::Frame(extra)) = core.next_line(Duration::from_secs(10)) {
