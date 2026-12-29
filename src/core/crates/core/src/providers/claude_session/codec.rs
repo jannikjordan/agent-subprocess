@@ -48,6 +48,46 @@ impl Builtins {
     }
 }
 
+/// What the inventories of `system/init` leave of the proof. Those name no
+/// origin, so they can only take a command away.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Listed {
+    /// No init yet: the command list alone decides.
+    #[default]
+    Unseen,
+    /// A session replaced another one and has not listed its commands yet.
+    Replaced,
+    Seen(Builtins),
+}
+
+impl Listed {
+    pub(super) fn observe(&mut self, init: &Value) {
+        let relisted = matches!(self, Self::Replaced);
+        let free = |name: &str| {
+            let named = |list: &str| {
+                init[list].as_array().map(|names| names.iter().filter(|entry| *entry == name).count())
+            };
+            let listed = named("slash_commands");
+            named("skills").is_none_or(|count| count == 0)
+                // A replaced session proves a command again by naming it.
+                && if relisted { listed == Some(1) } else { listed.is_none_or(|count| count <= 1) }
+        };
+        let found = Builtins { rename: free("rename"), compact: free("compact") };
+        *self = match self {
+            Self::Seen(before) => Self::Seen(before.and(found)),
+            _ => Self::Seen(found),
+        };
+    }
+
+    pub(super) fn allows(self) -> Builtins {
+        match self {
+            Self::Unseen => Builtins { rename: true, compact: true },
+            Self::Replaced => Builtins::default(),
+            Self::Seen(builtins) => builtins,
+        }
+    }
+}
+
 /// Exactly one command answers to the name, and it is the CLI's own.
 fn supports_builtin(commands: &Value, name: &str) -> bool {
     let Some(commands) = commands.as_array() else {

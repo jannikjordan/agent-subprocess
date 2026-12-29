@@ -53,6 +53,7 @@ impl<'a> Connection<'a> {
             title: settings.title.clone(),
             rename: None,
             builtins: Default::default(),
+            listed: Default::default(),
             compact_reported: None,
             pending_commands: None,
             prompt_ids: PromptIds::default(),

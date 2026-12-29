@@ -66,6 +66,19 @@ def compaction(number, turn=COMPACT_TURN, *tail):
             *(tail or (codex_item("completed", turn), codex_completed(turn_id=turn)))]
 
 
+def codex_compaction_script(case, *steps, resume=False, replay=(), window=None):
+    """A Codex chat opened in `case`'s workspace, then `steps`."""
+    opened = codex_opened(case.workspace, resume=resume)
+    open_thread = codex_open(case.workspace, opened, resume=resume, mode="ask")
+    if window is not None:
+        open_thread[0]["expect"]["params"]["config"]["model_context_window"] = window
+    return codex_scenario(
+        case.workspace, *codex_preflight(case.home), *codex_config(case.workspace, 3, "trusted"),
+        *open_thread, *replay, *codex_ready(case.workspace),
+        *(codex_loaded(codex_thread(case.workspace)) if resume else []), *steps,
+    )
+
+
 class CompactCase(recorded.ContextCase):
     async def one(self, session, events, command=None, contexts=0):
         """Accept one command and read its turn."""
@@ -269,15 +282,7 @@ class ClaudeCompactTest(CompactCase):
 
 class CodexCompactTest(CompactCase):
     def script(self, *steps, resume=False, replay=(), window=None):
-        opened = codex_opened(self.workspace, resume=resume)
-        open_thread = codex_open(self.workspace, opened, resume=resume, mode="ask")
-        if window is not None:
-            open_thread[0]["expect"]["params"]["config"]["model_context_window"] = window
-        return codex_scenario(
-            self.workspace, *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
-            *open_thread, *replay, *codex_ready(self.workspace),
-            *(codex_loaded(codex_thread(self.workspace)) if resume else []), *steps,
-        )
+        return codex_compaction_script(self, *steps, resume=resume, replay=replay, window=window)
 
     async def compacted(self, script, **values):
         return await self.session("codex", script, lambda session, events: self.one(session, events), **values)

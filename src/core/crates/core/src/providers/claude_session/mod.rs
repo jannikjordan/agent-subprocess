@@ -257,6 +257,8 @@ struct Connection<'a> {
     title: Option<String>,
     rename: Option<Rename>,
     builtins: codec::Builtins,
+    /// What the current session's own inventories leave of `builtins`.
+    listed: codec::Listed,
     /// What the driver was last told about `compact`.
     compact_reported: Option<bool>,
     pending_commands: Option<(Option<String>, codec::Builtins)>,

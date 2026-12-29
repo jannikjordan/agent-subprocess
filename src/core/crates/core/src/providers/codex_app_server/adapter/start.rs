@@ -14,6 +14,13 @@ impl<'a> Connection<'a> {
         controls: &mut mpsc::Receiver<Control>,
         store: &Store,
     ) -> Result<(Option<Turn>, bool)> {
+        if text.is_none()
+            && let Some(refusal) = self.known.refusal()
+        {
+            self.events.send(ProviderEvent::TurnFailure(id, refusal)).await?;
+            self.events.send(ProviderEvent::Finished(id, "failed")).await?;
+            return Ok((None, false));
+        }
         let home = self.home.clone();
         let deadline = Instant::now() + CONTROL_TIMEOUT;
         let checked = Self::verify_store(&home, store, hook_label!("store-send"), deadline);

@@ -4,6 +4,8 @@
 use super::checked::{Checked, Kind};
 use super::*;
 use crate::providers::compaction::{self, Compaction, End, Trigger};
+use crate::providers::turn_active;
+use crate::run::run_usage::claude_top_level;
 
 /// Whether a frame is one of them.
 pub(super) fn is_record(frame: &Value) -> bool {
@@ -18,21 +20,47 @@ pub(super) fn is_record(frame: &Value) -> bool {
 /// What the turn of `compact()` has heard of its verdict.
 #[derive(Default)]
 pub(super) struct Requested {
-    pub(super) succeeded: bool,
+    succeeded: bool,
+    /// Sticky: no later record revokes a failure.
+    failed: bool,
+    /// The session the verdicts name. A fresh chat learns its own only later.
+    session: Option<String>,
 }
 
 impl Requested {
-    /// How its turn ends: the result of the command says nothing about the
-    /// compaction, so only the CLI's verdict is a success.
-    pub(super) fn outcome(&self, interrupted: bool) -> &'static str {
-        if interrupted {
+    fn record(&mut self, frame: &Value) {
+        let success = match frame["compact_result"].as_str() {
+            Some("success") => true,
+            Some("failed") => false,
+            _ => return,
+        };
+        let session = frame["session_id"].as_str();
+        self.failed |= !success || self.session.as_deref().is_some_and(|seen| Some(seen) != session);
+        self.succeeded |= success;
+        self.session = session.map(str::to_owned);
+    }
+
+    /// How its turn ends. A success needs the CLI's verdict for this session,
+    /// and the result of the command must not have failed.
+    pub(super) fn outcome(&self, result: &'static str, interrupted: bool, native: Option<&str>) -> &'static str {
+        if interrupted || result == "interrupted" {
             "interrupted"
-        } else if self.succeeded {
+        } else if result == "completed"
+            && self.succeeded
+            && !self.failed
+            && self.session.as_deref() == native
+        {
             "completed"
         } else {
             "failed"
         }
     }
+}
+
+/// Whether a record can speak for the turn: the main agent's, and naming no
+/// other prompt.
+fn of_prompt(frame: &Value, prompt: &str) -> bool {
+    frame.as_object().is_some_and(claude_top_level) && codec::prompt_match(frame, prompt) != Some(false)
 }
 
 /// What one record makes of the turn's compaction. `starts` is the trigger of
@@ -81,12 +109,12 @@ impl Connection<'_> {
             return Ok(());
         };
         let record = frame.kind() == Kind::Compaction
-            || early && turn.requested.is_some() && is_record(frame);
-        if self.failed || !record {
+            || early && turn.requested.is_some() && is_record(frame) && frame["session_id"].is_string();
+        if self.failed || !record || !of_prompt(frame, &turn.prompt_id) {
             return Ok(());
         }
         if let Some(requested) = &mut turn.requested {
-            requested.succeeded |= frame["compact_result"] == "success";
+            requested.record(frame);
         }
         if !self.settings.context_events {
             return Ok(());
@@ -104,7 +132,7 @@ impl Connection<'_> {
     /// Send `compact()`'s command, unless a turn of the CLI's own runs.
     pub(super) async fn request_compaction(&mut self, turn: u64) -> Result<()> {
         if self.turns.cli_turn().is_some() {
-            let failure = Failure::new("turn_active", "A turn is already running.");
+            let failure = turn_active();
             return self.fail_compaction_request(turn, failure).await;
         }
         self.queue_input(

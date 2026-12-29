@@ -202,7 +202,9 @@ impl<'a> Connection<'a> {
         let turn = self.turn.as_ref().expect("open turn");
         let requested = turn.requested.as_ref().filter(|_| !self.failed);
         let outcome = match requested {
-            Some(requested) => requested.outcome(turn.interrupt.is_some() || outcome == "interrupted"),
+            Some(requested) => {
+                requested.outcome(outcome, turn.interrupt.is_some(), self.native_id.as_deref())
+            }
             None => outcome,
         };
         // What waits for a record of this turn is shown or refused

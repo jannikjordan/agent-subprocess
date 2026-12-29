@@ -4,8 +4,13 @@
 
 use super::*;
 
-/// How many native turn IDs are remembered.
-const KNOWN_TURNS: usize = 256;
+/// How many native turn IDs are remembered: far more than a chat runs, and
+/// small in memory.
+const KNOWN_TURNS: usize = 4096;
+/// The longest native turn ID taken.
+const TURN_ID_BYTES: usize = 128;
+/// Why a chat that forgot turns cannot tell a late one from the compaction's.
+const FORGOTTEN: &str = "This chat has run too many turns to compact. Close it and resume the session.";
 
 /// What a compaction turn has seen so far.
 #[derive(Default)]
@@ -18,22 +23,39 @@ pub(super) struct Requested {
     pub(super) refusal: Option<Failure>,
 }
 
-/// The native turns this connection has seen, the latest ones only.
+/// The native turns this connection has seen start or end.
 #[derive(Default)]
-pub(super) struct KnownTurns(VecDeque<String>);
+pub(super) struct KnownTurns {
+    ids: VecDeque<String>,
+    /// An ID was dropped, so an unknown one may be an old one.
+    forgot: bool,
+}
 
 impl KnownTurns {
     pub(super) fn remember(&mut self, id: &str) {
-        if !self.contains(id) {
-            if self.0.len() == KNOWN_TURNS {
-                self.0.pop_front();
+        if id.len() <= TURN_ID_BYTES && !self.contains(id) {
+            if self.ids.len() == KNOWN_TURNS {
+                self.ids.pop_front();
+                self.forgot = true;
             }
-            self.0.push_back(id.to_owned());
+            self.ids.push_back(id.to_owned());
         }
     }
 
     fn contains(&self, id: &str) -> bool {
-        self.0.iter().any(|known| known == id)
+        self.ids.iter().any(|known| known == id)
+    }
+
+    /// Why no compaction can be attributed any more.
+    pub(super) fn refusal(&self) -> Option<Failure> {
+        self.forgot.then(|| Failure::new("unsupported_operation", FORGOTTEN))
+    }
+}
+
+impl Requested {
+    /// A turn started after the request.
+    pub(super) fn seen(&self) -> bool {
+        self.candidate.is_some()
     }
 }
 
@@ -54,11 +76,24 @@ pub(super) fn unknown_method(error: &RemoteError) -> Option<Failure> {
     })
 }
 
-fn unowned() -> Error {
+pub(super) fn unowned() -> Error {
     Failure::protocol("Codex did not report which turn runs the compaction.").into()
 }
 
 impl<'a> Connection<'a> {
+    /// After the adoption no other turn may start until this one has ended.
+    pub(super) fn refuse_competing(&self, turn: &Turn, method: &str, params: &Value) -> Result<()> {
+        if turn.requested.is_none() || turn.ended() {
+            return Ok(());
+        }
+        let other = named_turn(params)
+            .is_some_and(|id| turn.native.as_deref() != Some(id) && !self.known.contains(id));
+        if other && matches!(method, "turn/started" | "item/started" | "item/completed") {
+            return Err(unowned());
+        }
+        Ok(())
+    }
+
     /// A notification of the thread while the compaction has no turn yet. A
     /// late one of a known turn says nothing.
     pub(super) async fn adopt(&mut self, turn: &mut Turn, method: &str, params: &Value) -> Result<()> {
@@ -68,6 +103,9 @@ impl<'a> Connection<'a> {
         // Its start makes the candidate known too.
         if requested.candidate.as_deref() != Some(id) && self.known.contains(id) {
             return Ok(());
+        }
+        if id.len() > TURN_ID_BYTES {
+            return Err(unowned());
         }
         match method {
             "turn/started" => {
@@ -91,5 +129,24 @@ impl<'a> Connection<'a> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_history_that_forgot_a_turn_attributes_nothing_more() {
+        let mut known = KnownTurns::default();
+        known.remember(&"x".repeat(TURN_ID_BYTES + 1));
+        assert!(known.ids.is_empty(), "a long ID is not kept");
+        for number in 0..KNOWN_TURNS {
+            known.remember(&number.to_string());
+        }
+        known.remember("0");
+        assert!(known.refusal().is_none());
+        known.remember("one more");
+        assert_eq!(known.refusal().expect("forgot a turn").code, "unsupported_operation");
     }
 }

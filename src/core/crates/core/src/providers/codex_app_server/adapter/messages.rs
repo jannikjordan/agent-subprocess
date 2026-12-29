@@ -101,9 +101,6 @@ impl<'a> Connection<'a> {
 
     pub(super) fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         self.observe_context(method, params);
-        if let Some(id) = compact::named_turn(params).filter(|_| params["threadId"] == self.thread) {
-            self.known.remember(id);
-        }
         if let Some(resume) = self.resume_usage.as_mut() {
             resume.observe(method, params);
         } else if !self.configured
@@ -203,7 +200,8 @@ impl<'a> Connection<'a> {
                         }
                     }
                 }
-                if let Some(id) = named {
+                // Only a start or an end proves a turn.
+                if let Some(id) = named.filter(|_| matches!(method.as_str(), "turn/started" | "turn/completed")) {
                     self.known.remember(&id);
                 }
                 Ok(())
@@ -244,6 +242,7 @@ impl<'a> Connection<'a> {
         if turn.requested.is_some() && turn.native.is_none() && !turn.ended() {
             return self.adopt(turn, method, &params).await;
         }
+        self.refuse_competing(turn, method, &params)?;
         if self.configured
             && turn.answer.is_none()
             && let Some(native) = turn.native.as_deref()
@@ -359,23 +358,26 @@ impl<'a> Connection<'a> {
         if params["item"]["type"] != "contextCompaction" {
             return Ok(());
         }
-        let trigger = match &mut turn.requested {
-            Some(requested) => {
-                requested.compacted |= method == "item/completed";
-                compaction::Trigger::Requested
-            }
+        let trigger = match turn.requested {
+            Some(_) => compaction::Trigger::Requested,
+            None if self.context.is_none() => return Ok(()),
             None => compaction::Trigger::Automatic,
         };
-        if self.context.is_none() {
-            return Ok(());
-        }
         let item = params["item"]["id"].as_str();
-        let events = match method {
+        let events: Vec<Value> = match method {
             "item/started" => turn.compaction.start_item(item, Some(trigger)),
             "item/completed" => turn.compaction.end_item(item).into_iter().collect(),
             _ => Vec::new(),
         };
-        for data in events {
+        // Success is the end of the very item that started.
+        if method == "item/completed"
+            && item.is_some()
+            && !events.is_empty()
+            && let Some(requested) = &mut turn.requested
+        {
+            requested.compacted = true;
+        }
+        for data in events.into_iter().filter(|_| self.context.is_some()) {
             session_events::emit(self.events, turn.id, compaction::KIND, data).await?;
         }
         Ok(())
@@ -384,7 +386,9 @@ impl<'a> Connection<'a> {
     /// A turn that ends while a compaction is open reports no end of its item.
     async fn compaction_without_item(&mut self, turn: &mut Turn, error: &Value) -> Result<()> {
         let end = compaction::End::of_turn(turn.outcome == Some("interrupted"));
-        if let Some(data) = turn.compaction.end(end, error["message"].as_str()) {
+        if let Some(data) = turn.compaction.end(end, error["message"].as_str())
+            && self.context.is_some()
+        {
             session_events::emit(self.events, turn.id, compaction::KIND, data).await?;
         }
         Ok(())

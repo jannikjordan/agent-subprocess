@@ -11,6 +11,8 @@ const USED_IDS: usize = 64;
 
 /// The kind of the event.
 pub(crate) const KIND: &str = "compaction";
+/// The core takes the `compact` command and the `context_window` setting.
+pub(crate) const FEATURE: &str = "chat_compact";
 /// The session command and feature that asks for a compaction.
 pub(crate) const COMMAND: &str = "compact";
 /// Claude's own command list has no `compact`, or not its own.

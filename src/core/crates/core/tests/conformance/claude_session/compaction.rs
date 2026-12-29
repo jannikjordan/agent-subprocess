@@ -43,3 +43,43 @@ fn claude_withdraws_a_queued_compaction_with_its_command() {
     work.close_after_output(&mut core, true);
     finish(core, None, "compaction");
 }
+
+/// A turn Claude starts while the command waits for its store check would take
+/// the command: nothing is sent, and the compaction fails.
+#[test]
+fn claude_withdraws_a_queued_compaction_behind_a_turn_of_its_own() {
+    if hooks_ignored() {
+        return;
+    }
+    let mut work = Workspace::new();
+    work.gate("claude-first-prompt-store");
+    let mut steps = initialize(Some("default"));
+    steps.last_mut().unwrap()["send"]["response"]["response"]["commands"] =
+        json!([{"name":"compact","builtin":true}]);
+    steps.extend([
+        json!({"wait_for_file":"queued", "timeout_ms":30_000}),
+        init("default"),
+        send(json!({"type":"assistant","session_id":ID,"message":{"role":"assistant",
+            "model":"claude-haiku-5-5","content":[{"type":"text","text":"Background."}]}})),
+        send(json!({"type":"control_request","request_id":"probe","request":{"subtype":"unknown"}})),
+        json!({"expect":{"type":"control_response","response":{"request_id":"probe"}}}),
+        json!({"touch":"read"}),
+        json!({"wait_for_file":"refused", "timeout_ms":30_000}),
+        result(),
+    ]);
+    let mut script = work.script(steps, "manual", true);
+    script["session"].as_object_mut().unwrap().remove("expect_argv");
+    let mut core = work.open(&script, json!({"resume_session_id":ID}));
+    session(&core, "awaiting_attestation", "ask");
+    core.send(&json!({"type":"compact","command_id":"compact"}));
+    status(&core, "compact", true);
+    work.wait("exited");
+    work.touch("queued");
+    work.wait("read");
+    work.touch("resume");
+    let ended = until(&core, |frame| frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "failed");
+    assert_eq!(ended["data"]["error"]["code"], "turn_active", "{ended}");
+    work.touch("refused");
+    work.close_after_output(&mut core, true);
+    finish(core, None, "compaction_behind_cli_turn");
+}

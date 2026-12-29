@@ -54,9 +54,10 @@ impl<'a> Connection<'a> {
     /// The commands the latest lists advertise. A list that waits for the
     /// attestation can already withdraw one, never add one.
     pub(super) fn advertised(&self) -> codec::Builtins {
+        let listed = self.builtins.and(self.listed.allows());
         match &self.pending_commands {
-            Some((_, pending)) => self.builtins.and(*pending),
-            None => self.builtins,
+            Some((_, pending)) => listed.and(*pending),
+            None => listed,
         }
     }
 
@@ -101,7 +102,7 @@ impl<'a> Connection<'a> {
                 "unsupported_operation",
                 "Claude has not attested the session.",
             )
-        } else if !self.builtins.rename {
+        } else if !self.advertised().rename {
             rename_unavailable()
         } else if !valid_title(&title) {
             invalid_title()
