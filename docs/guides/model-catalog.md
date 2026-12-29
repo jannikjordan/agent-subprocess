@@ -29,6 +29,7 @@ Auth and interactive inventory ignore the flag.
 - Launch with `id`, or with `family` for the latest one. See
   [where Codex short names work](#codex-family-selection).
 - Each model is listed once, in the CLI's order. A variant such as `[1m]` has its own ID.
+  Any short suffix of letters and digits is accepted.
 - Claude's `default` entry is not listed; `is_default` marks the model it stands for.
 - Older Claude CLIs do not say which model that is, so no model is marked. Omitting
   `model` still takes the CLI's default.

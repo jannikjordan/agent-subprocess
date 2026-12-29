@@ -37,6 +37,7 @@ Check which features have live evidence for each provider and OS.
 | [Ephemeral interactive `ask` with `auto_deny`](../evidence/approvals.md#interactive-approval-policy-qualification) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | [Configured `auto_approve`](auto-approve-scope.md#optional-approval-policies) [9] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Authentication source](sign-in-status.md#authentication-source) [13] | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
+| [Claude sign-in with a link and a pasted code](../guides/sign-in.md#claude-sign-in-with-a-link-and-a-code), not tested with a real code | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |
 | [Typed run usage](usage.md#provider-run-accounting) | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ |
 | [Interactive turn usage](../evidence/usage.md#interactive-turn-usage-qualification), persistent `ask` | ⚠️ | ⚠️ | ⚠️ | ⚠️ | ⚠️ | Gated |
 | [Interactive turn usage in Claude app tool sessions](../evidence/usage.md#interactive-turn-usage-qualification) | ⚠️ | ❌ | ⚠️ | ❌ | ⚠️ | ❌ |

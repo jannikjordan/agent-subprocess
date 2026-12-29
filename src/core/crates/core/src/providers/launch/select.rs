@@ -42,14 +42,25 @@ pub fn is_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
 }
 
-/// Split a Claude selector into its model and extended-context flag.
-pub(crate) fn claude_context_selector(value: &str) -> (&str, bool) {
-    value.strip_suffix("[1m]").map_or((value, false), |base| (base, true))
+/// The longest suffix of a model ID that names a variant of the model.
+const VARIANT: usize = 16;
+
+/// Split a model ID from its variant suffix, such as the `1m` of `[1m]`: a few
+/// letters and digits in brackets. No variant is known here by name.
+pub(crate) fn split_variant(value: &str) -> (&str, Option<&str>) {
+    value
+        .strip_suffix(']')
+        .and_then(|value| value.rsplit_once('['))
+        .filter(|(_, variant)| {
+            (1..=VARIANT).contains(&variant.len())
+                && variant.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .map_or((value, None), |(base, variant)| (base, Some(variant)))
 }
 
 pub(crate) fn is_model_token(provider: Provider, value: &str) -> bool {
     let base = match provider {
-        Provider::Claude => claude_context_selector(value).0,
+        Provider::Claude => split_variant(value).0,
         Provider::Codex => value,
     };
     value.len() <= 200 && is_token(base)

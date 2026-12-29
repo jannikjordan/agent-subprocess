@@ -117,7 +117,7 @@ fn requirements(needs: Needs) -> Launch {
         native_tools: Vec::new(),
     });
     example.system_prompt = needs.system_prompt.then(|| SystemPrompt(String::new()));
-    launch(&example, Some("haiku"), Some("low")).0
+    launch(&example, Some("model"), Some("low")).0
 }
 
 /// Select a CLI that supports the whole launch and meets the minimum version.

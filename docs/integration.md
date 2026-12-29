@@ -12,6 +12,7 @@ This page moved.
 | <a id="sign-in-to-the-provider-cli"></a>Sign in to the provider CLI | [Sign in](guides/sign-in.md#sign-in-to-the-provider-cli) |
 | <a id="codex-device-sign-in-from-a-gui"></a>Codex device sign-in from a GUI | [Sign in](guides/sign-in.md#codex-device-sign-in-from-a-gui) |
 | <a id="claude-code-sign-in"></a>Claude Code sign-in | [Sign in](guides/sign-in.md#claude-code-sign-in) |
+| <a id="claude-sign-in-with-a-link-and-a-code"></a>Claude sign-in with a link and a code | [Sign in](guides/sign-in.md#claude-sign-in-with-a-link-and-a-code) |
 | <a id="wait-for-a-one-shot-result"></a>Wait for a one-shot result | [One shot](guides/one-shot.md#wait-for-a-one-shot-result) |
 | <a id="structured-results-and-task-reports"></a>Structured results and task reports | [One shot](guides/one-shot.md#structured-results-and-task-reports) |
 | <a id="stream-an-assistant-response"></a>Stream an assistant response | [Streaming](guides/streaming.md#stream-an-assistant-response) |

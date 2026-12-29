@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A Claude CLI without the options only the usage read needs stays signed in with unavailable usage.",
+  "description": "A Claude CLI without --effort still reports usage, because the read names no effort.",
   "operation": "list_providers",
   "request": {
     "include_usage": true,
@@ -119,8 +119,21 @@
         "compatible": true,
         "auth_status": "signed_in",
         "plan": "max",
-        "limits": [],
-        "usage_status": "unavailable",
+        "limits": [
+          {
+            "kind": "session",
+            "used_percent": 0.0,
+            "resets_at": "2026-06-15T18:00:00+00:00",
+            "window_minutes": 300
+          },
+          {
+            "kind": "weekly",
+            "used_percent": 58.5,
+            "resets_at": null,
+            "window_minutes": 10080
+          }
+        ],
+        "usage_status": "available",
         "error": null
       }
     ],
@@ -143,9 +156,11 @@
           "help",
           "help",
           "account",
+          "usage",
           "version"
         ],
-        "usage_requested": false
+        "usage_requested": true,
+        "control_eof": true
       }
     }
   }

@@ -2,7 +2,7 @@
 
 use super::checked::{Checked, Kind};
 use super::*;
-use crate::providers::claude_context_selector;
+use crate::providers::split_variant;
 use crate::screening::user_cli::screen::Screen;
 
 const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
@@ -15,9 +15,9 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
     if !valid(requested) || !valid(reported) {
         return false;
     }
-    let (requested, requested_context) = claude_context_selector(requested);
-    let (reported, reported_context) = claude_context_selector(reported);
-    if requested_context != reported_context {
+    let (requested, requested_variant) = split_variant(requested);
+    let (reported, reported_variant) = split_variant(reported);
+    if requested_variant != reported_variant {
         return false;
     }
     if let Some(id) = requested.strip_prefix("claude-") {

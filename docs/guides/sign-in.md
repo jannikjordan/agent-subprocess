@@ -115,8 +115,9 @@ refusal = await sign_in.submit_code(code)
 | `invalid_request` | Nothing was written: no code is awaited, or it has the wrong format. A wrong format can be corrected. |
 | `auth_flow_failed` | The sign-in ended before the code's delivery was confirmed. `wait()` has the outcome. |
 
-- A code is written once. A wrong or expired one ends the attempt with
-  `auth_code_rejected`: start again for a new link.
+- A code is written once. A wrong or expired one ends the attempt:
+  `auth_code_rejected` if Claude Code says so, else possibly `auth_flow_failed`.
+  Start again for a new link.
 - Show the link only to the person signing in, and keep link and code out of
   logs, telemetry and durable state.
 - The library changes no credentials itself; the CLI does.
@@ -126,6 +127,8 @@ refusal = await sign_in.submit_code(code)
   opens on the host. This is tested on macOS only.
 
 ## Claude Code sign-in
+
+These steps are for `method="gui"`.
 
 1. Before offering sign-in on Linux, macOS and Windows, check `gui_sign_in` in `ProviderInfo.feature_status(operation="auth")`.
 2. Ensure the user can access the CLI host desktop, where Claude opens its browser.

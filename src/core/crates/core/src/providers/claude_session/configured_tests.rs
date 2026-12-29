@@ -31,6 +31,11 @@ fn configured_model_aliases_match_only_their_canonical_family() {
         ("sonnet[1m]", "claude-sonnet-[1m]", false),
         ("sonnet[1m]", "claude-sonnet-5", false),
         ("haiku", "claude-haiku-5[1m]", false),
+        ("claude-mythos-1[2m]", "claude-mythos-1[2m]", true),
+        ("mythos[2m]", "claude-mythos-1[2m]", true),
+        ("mythos", "claude-mythos-1[2m]", false),
+        ("mythos[2m]", "claude-mythos-1[1m]", false),
+        ("mythos[]", "claude-mythos-1", false),
     ] {
         assert_eq!(
             model_matches(requested, reported),
