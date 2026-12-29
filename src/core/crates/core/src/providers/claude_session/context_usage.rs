@@ -50,6 +50,12 @@ impl ContextUsage {
         Some(self.request())
     }
 
+    /// The last request was not queued, so it was never asked.
+    fn unsent(&mut self) {
+        self.asked -= 1;
+        self.open = None;
+    }
+
     /// The number of the request a reply answers; None for any other frame.
     fn number(&self, frame: &Value) -> Option<u64> {
         if frame["type"] != "control_response" {
@@ -116,8 +122,15 @@ impl Connection<'_> {
             return;
         }
         if let Some(request) = self.context.turn_ended() {
-            // A lost pipe is reported by the writer.
-            let _ = self.send(request);
+            self.put_context(request);
+        }
+    }
+
+    /// A request counts as asked only once it is queued. A full queue means
+    /// the next turn end asks again; a lost pipe is reported by the writer.
+    fn put_context(&mut self, request: Value) {
+        if self.send(request).is_err() {
+            self.context.unsent();
         }
     }
 
@@ -130,7 +143,7 @@ impl Connection<'_> {
             self.events.send(ProviderEvent::SessionEvent(KIND, data)).await?;
         }
         if let Some(request) = answered.request {
-            let _ = self.send(request);
+            self.put_context(request);
         }
         Ok(true)
     }
