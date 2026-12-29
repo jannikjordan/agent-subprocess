@@ -157,6 +157,13 @@ impl Queue {
                 return None;
             }
             if credit.ledger.len() >= credit.frames || size > credit.bytes - credit.used {
+                // A context reading is optional: it starts no deadline and
+                // waits behind everything else.
+                if matches!(capacity, SessionCapacity::Context) {
+                    let behind = !self.frames.is_empty();
+                    self.frames.push_back(pending);
+                    return behind.then(|| self.next_write(sequence)).flatten();
+                }
                 credit.blocked_since.get_or_insert_with(Instant::now);
                 if matches!(capacity, SessionCapacity::Event) {
                     self.session_events += 1;

@@ -909,6 +909,20 @@ mod tests {
     }
 
     #[test]
+    fn policy_context_reading_without_credit_starts_no_deadline() {
+        with_policy_turn(Some("auto_approve"), |mut session, _, _, _, _| {
+            let window = json!({"event_window":{"frames":1,"bytes":33554432}});
+            session.writer.configure_event_window("s", window.as_object().unwrap()).unwrap();
+            session.emit("answer_snapshot", Some(1), json!({"text":"synthetic"}), SessionCapacity::Event);
+            assert!(session.writer.select_credit_for_test(0));
+            let data = json!({"used_tokens":1, "window_tokens":100});
+            session.provider_event(ProviderEvent::SessionEvent("context", data), None).unwrap();
+            assert!(!session.writer.select_credit_for_test(1));
+            assert!(session.writer.credit_deadline().is_none());
+        });
+    }
+
+    #[test]
     fn policy_withdrawal_and_cancel_preserve_a_credit_blocked_terminal_backlog() {
         for cancel in [false, true] {
             with_policy_turn(

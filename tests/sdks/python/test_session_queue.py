@@ -73,6 +73,53 @@ class SessionQueueTest(unittest.TestCase):
                     delivered.append(event)
                 self.assertEqual(delivered, [start, protected, end])
 
+    @staticmethod
+    def queues():
+        yield SessionQueue("s1", "claude", frames=2, reserve_bytes=2)
+        yield CreditedSessionQueue("s1", "claude", frames=2, window_bytes=8)
+
+    @staticmethod
+    def compaction(sequence, turn_id, status="started"):
+        return {**_event("compaction", turn_id, status=status), "sequence": sequence}
+
+    @staticmethod
+    def drain(queue):
+        queue.finish()
+        delivered = []
+        while (event := queue.pop()) is not None:
+            delivered.append(event)
+        return delivered
+
+    def full(self, queue):
+        """Two protected frames and, uncredited, a full reserve."""
+        frames = [{**_event("turn_finished", f"t{number}"), "sequence": number} for number in (1, 2)]
+        for frame in frames:
+            self.assertTrue(queue.offer(frame, 4))
+        return frames
+
+    def test_a_context_reading_is_dropped_by_a_full_draining_queue(self):
+        reading = {**_event("context", None), "sequence": 3}
+        for queue in self.queues():
+            with self.subTest(type(queue).__name__):
+                frames = self.full(queue)
+                if isinstance(queue, CreditedSessionQueue):
+                    queue.commands_done()
+                    self.assertTrue(queue.offer(reading, 4))
+                else:
+                    self.assertTrue(queue.offer(frames[0], 1, awaiting_result=True))
+                    self.assertTrue(queue.offer(frames[0], 1, awaiting_result=True))
+                    self.assertTrue(queue.offer(reading, 4, awaiting_result=True))
+                self.assertNotIn(reading, self.drain(queue))
+
+    def test_a_queued_context_reading_makes_way_for_a_protected_frame_in_a_drain(self):
+        queue = CreditedSessionQueue("s1", "claude", frames=2, window_bytes=8)
+        queue.offer({**_event("context", None), "sequence": 1}, 4)
+        frames = [{**_event("turn_finished", f"t{number}"), "sequence": number} for number in (2, 3)]
+        queue.offer(frames[0], 4)
+        queue.commands_done()
+        self.assertTrue(queue.offer(frames[1], 4))
+        self.assertEqual(self.drain(queue)[:2], frames)
+
     def test_runner_supplies_the_default_reserve_limits(self):
         runner = json.loads((REPOSITORY / "tests/conformance/runner.json").read_text("utf-8"))
         queue = SessionQueue("s1", "codex")

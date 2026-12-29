@@ -136,7 +136,9 @@ class SessionQueue:
             self._append(event, wire_bytes)
             return True
         # Kept kinds are never discarded: they arrive, or the delivery fails.
-        if kind not in KEPT_KINDS and (self._close_ack or (closing and kind not in PROTECTED_KINDS)):
+        # A context reading is optional and never a reason to fail.
+        if (kind == "context" and control) or (
+                kind not in KEPT_KINDS and (self._close_ack or (closing and kind not in PROTECTED_KINDS))):
             self._sdk_discarded += 1
             if _ends(event):
                 self._truncated.discard(_stream(event))
@@ -283,6 +285,13 @@ class CreditedSessionQueue(SessionQueue):
         if self._closing:
             self._close_ack = True
 
+    def _draining(self) -> bool:
+        return self._closing or self._terminal_drain
+
+    def _expendable(self, kind: str) -> bool:
+        """Whether a queued frame makes way for a protected one in a drain."""
+        return kind not in PROTECTED_KINDS if self._closing else kind == "context"
+
     def _fits(self, size: int) -> bool:
         return len(self._fifo) < self._frames and self._used + size <= self._window_bytes
 
@@ -316,11 +325,14 @@ class CreditedSessionQueue(SessionQueue):
             return True
         reserved = self._takes_reserved(event)
         while not reserved and not self._fits(wire_bytes):
+            if kind == "context" and self._draining():
+                self._sdk_discarded += 1
+                return True
             victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
             if victim is None:
-                if self._closing and kind in PROTECTED_KINDS:
+                if self._draining() and kind in PROTECTED_KINDS:
                     discard = next((index for index in range(len(self._fifo) - 1, -1, -1)
-                                    if self._fifo[index][0]["kind"] not in PROTECTED_KINDS), None)
+                                    if self._expendable(self._fifo[index][0]["kind"])), None)
                     if discard is not None:
                         _, size = self._fifo[discard]
                         del self._fifo[discard]

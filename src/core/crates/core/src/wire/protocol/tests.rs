@@ -647,6 +647,33 @@ fn writing_turn_finished_allows_an_immediate_follow_up() {
     );
 }
 
+#[test]
+fn a_context_reading_without_credit_starts_no_deadline_and_holds_nothing_back() {
+    let writer = Writer::new();
+    writer
+        .configure_event_window(
+            "s1",
+            json!({"event_window":{"frames":1,"bytes":33554432}}).as_object().unwrap(),
+        )
+        .unwrap();
+    writer.session_event(json!({"kind":"approval_resolved"}), SessionCapacity::Event);
+    assert!(writer.select_credit_for_test(0));
+    writer.session_event(json!({"kind":"context"}), SessionCapacity::Context);
+    assert!(writer.next_credit_frame_for_test(1).is_none());
+    assert!(writer.credit_deadline().is_none());
+    // A frame that needs no credit passes the waiting reading.
+    writer.session_event(json!({"kind":"answer_delta","data":{}}), SessionCapacity::Event);
+    assert_eq!(writer.next_credit_frame_for_test(1).expect("passes")["kind"], "answer_delta");
+    // A required frame behind it starts the deadline as ever.
+    writer.session_event(json!({"kind":"approval_resolved"}), SessionCapacity::Event);
+    assert!(writer.next_credit_frame_for_test(2).is_none());
+    assert!(writer.credit_deadline().is_some());
+    writer.acknowledge("s1", 1).unwrap();
+    assert_eq!(writer.next_credit_frame_for_test(2).expect("due")["kind"], "approval_resolved");
+    writer.acknowledge("s1", 3).unwrap();
+    assert_eq!(writer.next_credit_frame_for_test(3).expect("waited")["kind"], "context");
+}
+
 #[tokio::test]
 async fn negotiated_command_saturation_does_not_block_credit_or_barrier() {
     use std::future::Future;
