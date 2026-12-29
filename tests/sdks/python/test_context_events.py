@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_native_sessions as sessions
@@ -76,6 +77,16 @@ def codex_failed(message, turn=CODEX_TURN):
                 "turn": {"$template": "codex.turn", "id": turn, "status": "failed", "error": error}})]
 
 
+def held(name):
+    """Keep the fake here until the chat's steps reach the same name.
+
+    A reading can arrive before the end of its turn, a newer one replaces one the
+    core has not written yet, and a turn of Claude's own can start before the
+    turn before it has ended. The hold fixes which of these a test sees.
+    """
+    return {"wait_for_file": name}
+
+
 def shown(events):
     """The events of this feature and the turn ends, in order."""
     rows = []
@@ -106,13 +117,19 @@ class ContextCase(sessions.NativeSessionCase):
         self.fail(f"the stream ended: {seen!r}")
 
     async def chat(self, provider, scenario, turns, after=None):
-        """Send each text and read its turn and reading; then close and read the rest."""
+        """Send each text and read its turn and reading; then close and read the rest.
+
+        A path in place of a text sends nothing: it releases the fake's `held` step.
+        """
         seen = []
         async with self.client(provider, scenario) as client:
             async with await self.open(client, provider) as session:
                 events = session.events()
                 for text, ends, contexts in turns:
-                    await self.accepted(session.send(text))
+                    if isinstance(text, Path):
+                        text.touch()
+                    else:
+                        await self.accepted(session.send(text))
                     if after:
                         await after(session, events, seen)
                     seen += await self.read(events, ends, contexts)
@@ -141,8 +158,8 @@ class ClaudeContextTest(ContextCase):
     @needs_debug_core
     async def test_an_automatic_compaction_with_hook_records_and_a_reading(self):
         script = self.script(compacting(), *hooks(), verdict("success"), boundary("auto"), answered(1),
-                             asked(1), reading(1, 16194, 100000))
-        seen = await self.chat("claude", script, [("First", 1, 1)])
+                             asked(1), held("ended"), reading(1, 16194, 100000))
+        seen = await self.chat("claude", script, [("First", 1, 0), (self.root / "ended", 0, 1)])
         self.assertEqual(shown(seen), [("started", "automatic"), ("completed", "automatic"),
                                        ("turn", "completed"), ("context", 16194, 100000)])
         self.assertIsNone(next(e for e in seen if isinstance(e, ContextUpdate)).turn_id)
@@ -238,9 +255,9 @@ class ClaudeContextTest(ContextCase):
     @needs_debug_core
     async def test_a_turn_claude_starts_by_itself_settles_its_own_compaction(self):
         origin = {"kind": "task-notification", "producer": "session-task", "runId": "run-1"}
-        script = self.script(answered(1), native("claude.system_init"), compacting(), verdict("success"),
-                             answered(2, origin=origin))
-        seen = await self.chat("claude", script, [("First", 2, 0)])
+        script = self.script(answered(1), held("ended"), native("claude.system_init"), compacting(),
+                             verdict("success"), answered(2, origin=origin))
+        seen = await self.chat("claude", script, [("First", 1, 0), (self.root / "ended", 1, 0)])
         self.assertEqual(shown(seen), [("turn", "completed"), ("started", "automatic"),
                                        ("completed", "automatic"), ("turn", "completed")])
         own = [e for e in seen if isinstance(e, (CompactionUpdate, TurnFinished))]
@@ -278,7 +295,7 @@ class ClaudeContextTest(ContextCase):
     @needs_debug_core
     async def test_an_interrupted_turn_of_claudes_own_ends_its_compaction_as_interrupted(self):
         script = self.script(
-            answered(1), native("claude.system_init"), compacting(), *claude_interrupt(1),
+            answered(1), held("ended"), native("claude.system_init"), compacting(), *claude_interrupt(1),
             verdict("failed", compact_error="aborted"), native("claude.result_interrupted"),
         )
 
@@ -294,6 +311,7 @@ class ClaudeContextTest(ContextCase):
                 events = session.events()
                 await self.accepted(session.send("First"))
                 seen = await self.read(events)
+                (self.root / "ended").touch()
                 await stop(session, events, seen)
                 seen += await self.read(events)
                 await self.accepted(session.close())
@@ -317,10 +335,12 @@ class ClaudeContextTest(ContextCase):
         script = self.script(
             answered(1), asked(1), claude_input("Second", CLAUDE_ID), answered(2),
             # The reply to the first turn's request arrives after the second turn.
-            reading(1, 10), asked(2), reading(2, 20), reading(1, 30),
+            held("ended"), reading(1, 10), asked(2), held("shown"), reading(2, 20), reading(1, 30),
             claude_input("Third", CLAUDE_ID), answered(3), asked(3),
         )
-        seen = await self.chat("claude", script, [("First", 1, 0), ("Second", 1, 2), ("Third", 1, 0)])
+        seen = await self.chat("claude", script, [
+            ("First", 1, 0), ("Second", 1, 0), (self.root / "ended", 0, 1), (self.root / "shown", 0, 1),
+            ("Third", 1, 0)])
         self.assertEqual(shown(seen), [("turn", "completed"), ("turn", "completed"), ("context", 10, 200000),
                                        ("context", 20, 200000), ("turn", "completed")])
         self.assertEqual(self.requests(), ["context-1", "context-2", "context-3"])
@@ -348,13 +368,14 @@ class CodexContextTest(ContextCase):
     @needs_debug_core
     async def test_a_compaction_between_tool_calls_stays_in_the_turn_and_a_childs_is_ignored(self):
         script = self.script(
-            *codex_turn(7, "First"), codex_usage(20842),
+            *codex_turn(7, "First"), codex_usage(20842), held("first"),
             codex_item("started", turn="child-turn", thread=CHILD), codex_usage(5, "child-turn", CHILD),
-            codex_item("started"), codex_usage(20850), codex_item("completed"),
+            codex_item("started"), codex_usage(20850), held("second"), codex_item("completed"),
             codex_item("completed", turn="child-turn", thread=CHILD), codex_usage(20850), codex_usage(17966),
             codex_completed(),
         )
-        seen = await self.chat("codex", script, [("First", 1, 0)])
+        seen = await self.chat("codex", script, [
+            ("First", 0, 1), (self.root / "first", 0, 1), (self.root / "second", 1, 1)])
         self.assertEqual(shown(seen), [
             ("context", 20842, 95000), ("started", "automatic"), ("context", 20850, 95000),
             ("completed", "automatic"), ("context", 17966, 95000), ("turn", "completed")])

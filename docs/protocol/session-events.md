@@ -72,8 +72,9 @@ generates its table from it with `scripts/checks/gen_protocol_tables.py`.
 - A `compaction` is never discarded. While an SDK closes or drains, its
   compaction frames wait in a lane of their own, as large as the core's places
   (`compaction_places` in `x-limits`). Over that it reports `consumer_stalled`.
-- A `context` reading is optional. Without event credit only the newest one waits,
-  and it starts no credit deadline. A draining SDK with a full queue drops it.
+- A `context` reading is optional, and a newer one replaces one the core has not
+  written yet. Waiting for event credit, it starts no credit deadline. A draining
+  SDK with a full queue drops it.
 - Required frames of a drain take the place of a waiting reading. A new identity
   after a reset removes it.
 

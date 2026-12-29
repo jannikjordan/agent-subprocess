@@ -3347,7 +3347,11 @@ mod report_tests {
         } else {
             "final_answer"
         };
-        let mut steps = vec![emit(codex_item("burst", Some(first_phase), &burst))];
+        // The writer must have taken `started`: one still queued holds a report's place.
+        let mut steps = vec![
+            json!({"wait_for_file":"started-read"}),
+            emit(codex_item("burst", Some(first_phase), &burst)),
+        ];
         if let Some(text) = later_snapshot {
             steps.push(emit(codex_item("last", Some("final_answer"), text)));
         }
@@ -3369,12 +3373,13 @@ mod report_tests {
                             remaining: 2,
                             resume: paused,
                         },
-                        |_, _, output| async move {
+                        |_, fixture, output| async move {
                             tokio::task::spawn_blocking(move || {
                                 let mut reader = BufReader::new(output);
                                 let mut bytes = Vec::new();
                                 assert_eq!(read_frame(&mut reader, &mut bytes)["type"], "hello");
                                 assert_eq!(read_frame(&mut reader, &mut bytes)["kind"], "started");
+                                std::fs::write(fixture.join("started-read"), b"").unwrap();
                                 wait_for_settlement
                                     .recv_timeout(Duration::from_secs(25))
                                     .unwrap();
