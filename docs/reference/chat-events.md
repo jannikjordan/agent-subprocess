@@ -38,6 +38,8 @@ The CLI can start sub-agents on its own. Their approval requests reach the chat.
 - An unanswered request makes the sub-agent wait. `approval_timeout_seconds` denies it.
 - `interrupt` stops the running turn and every sub-agent, also between turns. `close` ends the session and its agents.
 - Claude: `/clear` stops the sub-agents of the old session. A new turn waits for the stops. If Claude does not confirm a stop, the chat ends with `provider_error`.
+- Claude: after `/clear`, a late result of an old background shell ends the turn that the CLI started itself as `interrupted`, also when it answered in full.
+- Claude: `/clear` ends the chat with `unsupported_setting` once it had more than 4,096 background runs.
 - ⚠️ Codex: a shell command that was already approved can still finish after `interrupt`, for the main agent too. Whether `close` ends it was not tested.
 - ⚠️ Claude: you stop a turn after a sub-agent has finished, and a later turn resumes that agent. If it then starts its own sub-agent, the library stops both and shows no request.
   - Start a new sub-agent instead of resuming the old one.

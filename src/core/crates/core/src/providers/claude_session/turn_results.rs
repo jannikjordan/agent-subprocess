@@ -52,6 +52,8 @@ impl Connection<'_> {
             return Ok(false);
         }
         if of_background_work(frame) {
+            // As above: held frames first, so that what they show still counts.
+            self.unplaced(closing).await?;
             self.turns.result();
             self.finish_cli(frame, closing).await?;
             return Ok(true);
@@ -71,8 +73,8 @@ impl Connection<'_> {
                 return Ok(false);
             }
             if apart {
-                self.turns.result();
                 self.unplaced(closing).await?;
+                self.turns.result();
                 self.end_cli(outcome(frame), None, Some(frame)).await?;
             } else {
                 // Nobody's: it counts once, what ended stays unexplained and
@@ -100,10 +102,8 @@ impl Connection<'_> {
             Lane::Direct => self.open_cli(closing).await?,
             Lane::Cli(_) => {}
         }
-        let run = &frame["origin"]["runId"];
-        let cause = self.turns.cause(run);
-        let outcome = if self.cleared.left_run(run) { "interrupted" } else { outcome(frame) };
-        self.end_cli(outcome, cause, Some(frame)).await
+        let cause = self.turns.cause(&frame["origin"]["runId"]);
+        self.end_cli(outcome(frame), cause, Some(frame)).await
     }
 
     /// No result ends the interrupted turn except as the proof that it ended.

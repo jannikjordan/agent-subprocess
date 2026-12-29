@@ -117,6 +117,9 @@ impl Connection<'_> {
         let Lane::Cli(mut cli) = std::mem::take(&mut self.turns.lane) else {
             return Ok(());
         };
+        // Nothing shows that a result of a left session is this turn's.
+        let left = result.is_some_and(|result| self.cleared.left_run(result));
+        let outcome = if left { "interrupted" } else { outcome };
         let interrupted = cli.interrupted || outcome == "interrupted";
         let settled = cli.compaction.settle(interrupted).or_else(|| {
             // Without a verdict the app's own stop says how it ended.

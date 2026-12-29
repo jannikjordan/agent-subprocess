@@ -19,7 +19,7 @@ from test_native_sessions import (
 from test_session_agents import (
     CHILD, CHILD_TURN, LATE_TURN, STOP_LIMIT, child_spawned, child_turn, started, task,
 )
-from test_provider_turns import MINE, user
+from test_provider_turns import MINE, ended, user
 from test_session_clear import NEW_ID, clear, confirmed, message, stop_task
 from test_session_sub_agents import SHORT_WAIT, SHOWN, child_answer, done, read, said, second, stopped, used
 
@@ -303,6 +303,21 @@ class SubAgentEndTest(sessions.NativeSessionCase):
     async def test_a_held_tool_result_of_the_running_turn_still_answers_its_end(self):
         ends = await self.held_after_an_end(tool_result())
         self.assertIn("finished True", ends)
+
+    @needs_debug_core
+    async def test_held_frames_answer_their_end_before_a_result_of_another_turn(self):
+        # The result names another run, so only the held frames can answer the end.
+        background = {"origin": {"kind": "task-notification", "producer": "session-task", "runId": "run-9"}}
+        for name, fields in (("background", background), ("unnamed", {})):
+            with self.subTest(result=name):
+                script = claude_scenario(
+                    self.workspace, "manual", user("First", "default"), native("claude.system_init"), *started(),
+                    done(), native("claude.system_init"), tool_result(), requested("msg_next"),
+                    ended("own", 92, **fields), native("claude.system_init"),
+                    requested("msg_last", user_message_uuid=MINE), native("claude.result", user_message_uuid=MINE),
+                )
+                events = await self.watched(script, until=AgentsFinished, hooks=SHORT_WAIT)
+                self.assertIn("finished True", self.ends(events))
 
     @needs_debug_core
     async def test_an_end_the_ledger_refused_answers_no_expected_turn(self):

@@ -385,14 +385,18 @@ class ClearTest(ClearCase):
 
     @needs_debug_core
     async def test_a_result_of_a_left_run_completes_no_turn_of_the_cli(self):
-        script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), init(NEW_ID),
-                  said("busy", session_id=NEW_ID), ended("late", 4, session_id=NEW_ID, **origin())]
-        async with self.old_agent(script) as (_, session):
-            events = session.events()
-            await self.turn(session, events, "First")
-            await self.turn(session, events, "/clear")
-            self.assertEqual((await self.until(events, TurnFinished)).outcome, "interrupted")
-            await self.close(session, events)
+        unnamed = {"origin": {"runId": "run-1"}}
+        unknown = {"origin": {"kind": "other", "runId": "run-1"}}
+        for name, left in (("background", origin()), ("no kind", unnamed), ("unknown kind", unknown)):
+            with self.subTest(origin=name):
+                script = [user("/clear"), reset(), init(NEW_ID), cleared_result(NEW_ID), init(NEW_ID),
+                          said("busy", session_id=NEW_ID), ended("late", 4, session_id=NEW_ID, **left)]
+                async with self.old_agent(script) as (_, session):
+                    events = session.events()
+                    await self.turn(session, events, "First")
+                    await self.turn(session, events, "/clear")
+                    self.assertEqual((await self.until(events, TurnFinished)).outcome, "interrupted")
+                    await self.close(session, events)
 
     @needs_debug_core
     async def test_a_cli_turn_open_at_the_reset_ends_as_interrupted(self):

@@ -103,11 +103,12 @@ impl Cleared {
         self.stopping.remove(&task).then_some(task)
     }
 
-    /// Whether a run of a session that a reset left caused this result. It may
-    /// end an open turn of the CLI's own, but nothing shows that it is its
-    /// result.
-    pub(super) fn left_run(&self, run: &Value) -> bool {
-        run.as_str().is_some_and(|run| self.retired_runs.contains(run))
+    /// Whether the frame names a run of a session that a reset left, whatever
+    /// its origin says it is.
+    pub(super) fn left_run(&self, frame: &Value) -> bool {
+        frame["origin"]["runId"]
+            .as_str()
+            .is_some_and(|run| self.retired_runs.contains(run))
     }
 
     fn is_retired_session(&self, id: Option<&str>) -> bool {
@@ -128,9 +129,8 @@ impl Cleared {
         let task = frame["task_id"].as_str().filter(|_| frame["type"] == "system");
         let parent = frame["parent_tool_use_id"].as_str();
         let of_old_agent = frame["agent_id"].as_str().is_some_and(|agent| self.retired.contains(agent));
-        let run = frame["origin"]["runId"].as_str().filter(|_| !ends_turn);
         of_old_agent
-            || run.is_some_and(|run| self.retired_runs.contains(run))
+            || !ends_turn && self.left_run(frame)
             || asker.is_some_and(|agent| !self.started.contains(agent))
             || task.is_some_and(|task| {
                 self.retired.contains(task)
@@ -434,23 +434,24 @@ mod tests {
 
     #[test]
     fn a_reset_that_cannot_remember_every_retired_run_ends_the_chat() {
-        let run = |cleared: &mut Cleared, number: usize| {
-            let mut frame = started(&format!("task-{number}"), "new");
+        // One task and call, so that only the runs pass a bound.
+        let run = |cleared: &mut Cleared, task: &str, number: usize| {
+            let mut frame = started(task, "new");
             frame["run_id"] = json!(format!("run-{number}"));
             admit(cleared, frame);
         };
         let mut cleared = Cleared::default();
         for number in 0..=AGENTS {
-            run(&mut cleared, number);
+            run(&mut cleared, "task", number);
         }
         assert!(cleared.accept("old").is_err());
         // Nor across two resets.
         let mut cleared = Cleared::default();
-        run(&mut cleared, 0);
+        run(&mut cleared, "first", 0);
         cleared.accept("old").unwrap();
         cleared.settled();
         for number in 1..=AGENTS {
-            run(&mut cleared, number);
+            run(&mut cleared, "second", number);
         }
         assert!(cleared.accept("newer").is_err());
     }
