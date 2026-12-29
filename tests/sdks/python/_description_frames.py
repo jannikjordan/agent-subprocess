@@ -16,7 +16,7 @@ SCHEMA_OF_TYPE = {
     "hello": "hello", "event": "event", "finished": "finished", "status": "status",
     "checked": "checked", "session_event": "session-event", "commands_done": "commands-done",
     "auth_event": "auth-event",
-    **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "close"), "session-command"),
+    **dict.fromkeys(("send", "approval_reply", "interrupt", "set_mode", "set_title", "compact", "close"), "session-command"),
 }
 # Above this length a limit is tried at one place only, not in every frame.
 LARGE = 5000

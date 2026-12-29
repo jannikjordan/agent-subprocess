@@ -161,7 +161,7 @@ def commands(walker: Walker) -> Variants:
         # The encoder writes these two itself, so they are no members of the table.
         head = {**walker.head(branch), "command_id": command_id}
         stated["properties"] = {name: node for name, node in branch["properties"].items() if name not in head}
-        tables[kind] = Table(entries, rules=rules.across(walker, "session-command", stated), head=head)
+        tables[kind] = Table(entries, walker.closed(branch), rules=rules.across(walker, "session-command", stated), head=head)
     return Variants("type", tables)
 
 
